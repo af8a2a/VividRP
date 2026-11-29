@@ -71,6 +71,7 @@ Respond in the user's language with concise progress updates and a final explana
 - If 8 runs are still inconclusive, stop and report "no measurable difference" with the observed numbers. Do not rerun to seek a clearer result. Exceeding 8 runs, or adding scenes/resolutions/settings beyond those the change affects, requires the user's approval with a stated reason.
 - Iterate on candidates with a single quick A/B or diagnostic. Run the full A-B-A-B protocol and the correctness check only for the final candidate, not for every intermediate attempt.
 - Functional changes follow the same principle: run the focused tests and one runtime check that cover the changed behavior; do not repeat a passing check for reassurance.
+- For motion-dependent visual regressions (shimmer, moiré, ghosting, or convergence), follow the [VividRP frame-by-frame comparison skill](.agents/skills/vivid-render-comparison/SKILL.md): render paired lossless frames at identical poses and show a synchronized side-by-side video. Measure from the original frames, not the encoded video; keep this capture separate from performance timing.
 
 
 ## 7. Reference Code Porting Rules (Ground Truth Contract)

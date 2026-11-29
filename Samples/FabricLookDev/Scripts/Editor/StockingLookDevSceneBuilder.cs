@@ -17,7 +17,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
     ///   - 03: 80D Opaque Velvet Espresso Tights (rich matte velvet-tights density with soft fuzz rim)
     ///   - 04: 25D Sheer Black Floral Lace (ornamental diamond trellis + floral lace medallion over sheer base)
     /// </summary>
-    public static class StockingLookDevSceneBuilder
+    public static partial class StockingLookDevSceneBuilder
     {
         private const string PackageRoot = "Packages/com.vivid.render-pipelines/Samples/FabricLookDev";
         private const string MeshesRoot = PackageRoot + "/Meshes";

@@ -1,0 +1,88 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: 15D_FishnetTexture
+  m_Shader: {fileID: -6465566751694194690, guid: 7a664c91078fe824c9c23c0161c48189, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap:
+    RenderType: Opaque
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MainTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _PatternMap:
+        m_Texture: {fileID: 2800000, guid: a7c8e8e95d0ac494690aa3d5948cd904, type: 3}
+        m_Scale: {x: 60, y: 96}
+        m_Offset: {x: 0, y: 0}
+    m_Ints:
+    - _VSMRasterWindowPages: 1
+    m_Floats:
+    - _Anisotropy: 0.5
+    - _AnisotropyRotation: 0
+    - _BumpScale: 1
+    - _Cull: 2
+    - _Denier: 15
+    - _DensityScale: 1
+    - _FuzzRoughness: 0.5
+    - _FuzzWeight: 0.24
+    - _KnitAndLace: 1
+    - _PatternMapStrength: 1
+    - _ProceduralKnitScale: 155
+    - _ProceduralKnitStrength: 0
+    - _ProceduralPatternMode: 0
+    - _ProceduralPatternScale: 60
+    - _ProceduralPatternWeight: 0
+    - _ReceiveDecals: 1
+    - _ReceiveSSR: 0
+    - _ReceiveShadows: 1
+    - _RimThicknessPower: 1
+    - _SilkSpecularBoost: 0.45
+    - _SkinIor: 1.4
+    - _SkinRoughness: 0.46
+    - _SkinUnderlayer: 1
+    - _Smoothness: 0.53
+    - _StockingLayer: 1
+    - _StretchFactor: 0
+    - _SubsurfaceRadiusMm: 4.6
+    - _SubsurfaceTransmission: 0.3
+    - _SubsurfaceWeight: 0.9
+    - _SurfaceOptions: 1
+    - _UseProceduralKnit: 0
+    - _ZTest: 4
+    - _ZWrite: 1
+    m_Colors:
+    - _Color: {r: 0.02, g: 0.018, b: 0.024, a: 1}
+    - _PatternColor: {r: 0.012, g: 0.01, b: 0.013, a: 1}
+    - _SheenColor: {r: 0.53, g: 0.5, b: 0.49, a: 1}
+    - _SkinColor: {r: 0.58, g: 0.38, b: 0.27, a: 1}
+    - _StockingColor: {r: 0.02, g: 0.018, b: 0.024, a: 1}
+    - _SubsurfaceColor: {r: 0.92, g: 0.56, b: 0.44, a: 1}
+    - _SubsurfaceRadiusScale: {r: 1, g: 0.35, b: 0.19, a: 0}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

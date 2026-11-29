@@ -302,6 +302,16 @@ namespace VividRP.Runtime
             {
                 if (stagingTexture == null)
                     throw new ArgumentNullException(nameof(stagingTexture));
+
+                // SetPixelData(byte[]) calls Marshal.SizeOf<byte>(data[0]), boxing on Mono.
+                NativeArray<byte> destination = stagingTexture.GetPixelData<byte>(0, slice);
+                CopyEncodedUploadLayer(destination, 0, layerIndex);
+            }
+
+            public void CopyEncodedUploadLayer(NativeArray<byte> destination, int destinationByteOffset, int layerIndex)
+            {
+                if (!destination.IsCreated)
+                    throw new ArgumentException("Destination buffer must be created.", nameof(destination));
                 if (!m_Payload.IsValid)
                     throw new InvalidOperationException("[VividRP] Invalid encoded virtual texture tile payload.");
                 if (layerIndex < 0 || layerIndex >= m_Layers.Count)
@@ -313,11 +323,11 @@ namespace VividRP.Runtime
                 int layerByteSize = GetLayerByteSize(m_Layers[layerIndex], m_PhysicalPageSize);
                 if (relativeOffset > m_Payload.ByteSize - layerByteSize)
                     throw new InvalidOperationException("[VividRP] Encoded VT layer payload is truncated.");
+                if (destinationByteOffset < 0 || destinationByteOffset > destination.Length - layerByteSize)
+                    throw new ArgumentOutOfRangeException(nameof(destinationByteOffset));
 
-                // SetPixelData(byte[]) calls Marshal.SizeOf<byte>(data[0]), boxing on Mono.
-                NativeArray<byte> destination = stagingTexture.GetPixelData<byte>(0, slice);
                 NativeArray<byte>.Copy(m_Payload.Data, m_Payload.ByteOffset + relativeOffset,
-                    destination, 0, layerByteSize);
+                    destination, destinationByteOffset, layerByteSize);
             }
 
             public void Dispose()

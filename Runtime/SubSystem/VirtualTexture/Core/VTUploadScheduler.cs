@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -278,6 +279,14 @@ namespace VividRP.Runtime
             private readonly RenderTexture[] m_ConvertedStagingTextures;
             private readonly RenderTexture[] m_BlockCompressedStagingTextures;
             private readonly Texture2DArray[] m_EncodedStagingTextures;
+            private readonly NativeArray<byte>[] m_EncodedUploadCpuBytes;
+            private readonly GraphicsBuffer[] m_EncodedUploadBuffers;
+            private readonly RenderTexture[] m_EncodedGpuStagingTextures;
+            private readonly int[] m_EncodedWrittenSliceCounts;
+            private readonly int[] m_EncodedUploadSourceSlices;
+            private readonly bool[] m_UsesEncodedGpuBufferStaging;
+            private readonly int[] m_CpuUploadSourceSlices;
+            private readonly bool[] m_UsesCpuGpuBufferStaging;
 
             private int m_RequestCount;
             private IVTUploadFenceHandle m_Fence;
@@ -285,6 +294,10 @@ namespace VividRP.Runtime
             private bool m_HasGraphicsFence;
             private Texture2DArray m_CpuStagingTexture;
             private RenderTexture m_GpuStagingTexture;
+            private NativeArray<byte> m_CpuUploadBytes;
+            private GraphicsBuffer m_CpuUploadBuffer;
+            private RenderTexture m_CpuGpuStagingTexture;
+            private int m_CpuWrittenSliceCount;
 
             internal UploadBatch(
                 string spaceName,
@@ -299,13 +312,22 @@ namespace VividRP.Runtime
                 m_SpaceName = spaceName;
                 m_PhysicalPageSize = physicalPageSize;
                 m_Key = key;
+                int groupCount = Mathf.Max(1, key.PhysicalGroupCount);
                 m_Requests = new VTRequest[Capacity];
                 m_PhysicalPools = new VTPhysicalPool[Capacity];
                 m_UsesGpuStaging = new bool[Capacity];
                 m_UsesEncodedStaging = new bool[Capacity];
-                m_ConvertedStagingTextures = new RenderTexture[Mathf.Max(1, key.PhysicalGroupCount)];
-                m_BlockCompressedStagingTextures = new RenderTexture[Mathf.Max(1, key.PhysicalGroupCount)];
-                m_EncodedStagingTextures = new Texture2DArray[Mathf.Max(1, key.PhysicalGroupCount)];
+                m_ConvertedStagingTextures = new RenderTexture[groupCount];
+                m_BlockCompressedStagingTextures = new RenderTexture[groupCount];
+                m_EncodedStagingTextures = new Texture2DArray[groupCount];
+                m_EncodedUploadCpuBytes = new NativeArray<byte>[groupCount];
+                m_EncodedUploadBuffers = new GraphicsBuffer[groupCount];
+                m_EncodedGpuStagingTextures = new RenderTexture[groupCount];
+                m_EncodedWrittenSliceCounts = new int[groupCount];
+                m_EncodedUploadSourceSlices = new int[Capacity * LayerCount];
+                m_UsesEncodedGpuBufferStaging = new bool[Capacity * LayerCount];
+                m_CpuUploadSourceSlices = new int[Capacity * LayerCount];
+                m_UsesCpuGpuBufferStaging = new bool[Capacity];
                 BatchIndex = batchIndex;
             }
 
@@ -412,6 +434,190 @@ namespace VividRP.Runtime
                     $"EncodedUploadBatch{BatchIndex}_Group{physicalGroup}");
                 m_EncodedStagingTextures[physicalGroup] = stagingTexture;
                 return stagingTexture;
+            }
+
+            internal void BeginBatchEncoding()
+            {
+                Array.Clear(m_EncodedWrittenSliceCounts, 0, m_EncodedWrittenSliceCounts.Length);
+                Array.Clear(m_UsesEncodedGpuBufferStaging, 0, m_UsesEncodedGpuBufferStaging.Length);
+                Array.Clear(m_UsesCpuGpuBufferStaging, 0, m_UsesCpuGpuBufferStaging.Length);
+                m_CpuWrittenSliceCount = 0;
+            }
+
+            internal void EnsureEncodedGpuBufferStaging(int physicalGroup)
+            {
+                if (physicalGroup < 0 || physicalGroup >= m_EncodedGpuStagingTextures.Length)
+                    throw new ArgumentOutOfRangeException(nameof(physicalGroup));
+
+                GraphicsFormat storageFormat = m_Key.GetGroupStorageFormat(physicalGroup);
+                if (!VTRuntimeBlockCompressor.TryGetGpuUploadSpec(
+                    storageFormat,
+                    out GraphicsFormat stagingFormat,
+                    out _,
+                    out bool isBlockCompressed))
+                {
+                    throw new InvalidOperationException(
+                        $"[VividRP] GPU buffer upload does not support {storageFormat}.");
+                }
+
+                int groupLayerCount = Mathf.Max(1, m_Key.GetGroupLayerCount(physicalGroup));
+                int maxSlices = Capacity * groupLayerCount;
+                int sliceByteSize = VTRuntimeBlockCompressor.GetUploadSliceByteSize(
+                    storageFormat,
+                    m_PhysicalPageSize);
+                int totalBytes = checked(maxSlices * sliceByteSize);
+
+                if (!m_EncodedUploadCpuBytes[physicalGroup].IsCreated)
+                {
+                    m_EncodedUploadCpuBytes[physicalGroup] = new NativeArray<byte>(
+                        totalBytes,
+                        Allocator.Persistent,
+                        NativeArrayOptions.UninitializedMemory);
+                }
+
+                if (m_EncodedUploadBuffers[physicalGroup] == null)
+                {
+                    m_EncodedUploadBuffers[physicalGroup] = new GraphicsBuffer(
+                        GraphicsBuffer.Target.Raw,
+                        totalBytes >> 2,
+                        sizeof(uint));
+                }
+
+                if (m_EncodedGpuStagingTextures[physicalGroup] == null)
+                {
+                    int stagingDim = isBlockCompressed
+                        ? Mathf.CeilToInt(m_PhysicalPageSize / 4.0f)
+                        : m_PhysicalPageSize;
+                    m_EncodedGpuStagingTextures[physicalGroup] = VTPageUploadUtility.CreateGpuStagingTexture(
+                        m_SpaceName,
+                        stagingDim,
+                        maxSlices,
+                        stagingFormat,
+                        $"EncodedGpuUploadBatch{BatchIndex}_Group{physicalGroup}",
+                        enableRandomWrite: true);
+                }
+            }
+
+            internal int AllocateEncodedGpuSlot(int physicalGroup)
+            {
+                return m_EncodedWrittenSliceCounts[physicalGroup]++;
+            }
+
+            internal int GetEncodedWrittenSliceCount(int physicalGroup)
+            {
+                return m_EncodedWrittenSliceCounts[physicalGroup];
+            }
+
+            internal NativeArray<byte> GetEncodedUploadCpuBytes(int physicalGroup)
+            {
+                EnsureEncodedGpuBufferStaging(physicalGroup);
+                return m_EncodedUploadCpuBytes[physicalGroup];
+            }
+
+            internal GraphicsBuffer GetEncodedUploadBuffer(int physicalGroup)
+            {
+                EnsureEncodedGpuBufferStaging(physicalGroup);
+                return m_EncodedUploadBuffers[physicalGroup];
+            }
+
+            internal RenderTexture GetEncodedGpuStagingTexture(int physicalGroup)
+            {
+                EnsureEncodedGpuBufferStaging(physicalGroup);
+                return m_EncodedGpuStagingTextures[physicalGroup];
+            }
+
+            internal void SetEncodedGpuBufferSlice(int uploadIndex, int layerIndex, int slot)
+            {
+                int flatIndex = uploadIndex * LayerCount + layerIndex;
+                m_UsesEncodedGpuBufferStaging[flatIndex] = true;
+                m_EncodedUploadSourceSlices[flatIndex] = slot;
+            }
+
+            internal bool UsesEncodedGpuBufferStaging(int uploadIndex, int layerIndex)
+            {
+                int flatIndex = uploadIndex * LayerCount + layerIndex;
+                return flatIndex >= 0
+                    && flatIndex < m_UsesEncodedGpuBufferStaging.Length
+                    && m_UsesEncodedGpuBufferStaging[flatIndex];
+            }
+
+            internal int GetEncodedUploadSourceSlice(int uploadIndex, int layerIndex)
+            {
+                return m_EncodedUploadSourceSlices[uploadIndex * LayerCount + layerIndex];
+            }
+
+            internal void EnsureCpuGpuBufferStaging()
+            {
+                int maxSlices = Capacity * LayerCount;
+                int sliceByteSize = checked(m_PhysicalPageSize * m_PhysicalPageSize * 4);
+                int totalBytes = checked(maxSlices * sliceByteSize);
+                if (!m_CpuUploadBytes.IsCreated)
+                {
+                    m_CpuUploadBytes = new NativeArray<byte>(
+                        totalBytes,
+                        Allocator.Persistent,
+                        NativeArrayOptions.UninitializedMemory);
+                }
+
+                m_CpuUploadBuffer ??= new GraphicsBuffer(
+                    GraphicsBuffer.Target.Raw,
+                    totalBytes >> 2,
+                    sizeof(uint));
+
+                m_CpuGpuStagingTexture ??= VTPageUploadUtility.CreateGpuStagingTexture(
+                    m_SpaceName,
+                    m_PhysicalPageSize,
+                    maxSlices,
+                    GraphicsFormat.R8G8B8A8_UNorm,
+                    $"CpuGpuUploadBatch{BatchIndex}",
+                    enableRandomWrite: true);
+            }
+
+            internal int AllocateCpuGpuSlot()
+            {
+                return m_CpuWrittenSliceCount++;
+            }
+
+            internal int CpuWrittenSliceCount => m_CpuWrittenSliceCount;
+
+            internal NativeArray<byte> GetCpuUploadBytes()
+            {
+                EnsureCpuGpuBufferStaging();
+                return m_CpuUploadBytes;
+            }
+
+            internal GraphicsBuffer GetCpuUploadBuffer()
+            {
+                EnsureCpuGpuBufferStaging();
+                return m_CpuUploadBuffer;
+            }
+
+            internal RenderTexture GetCpuGpuStagingTexture()
+            {
+                EnsureCpuGpuBufferStaging();
+                return m_CpuGpuStagingTexture;
+            }
+
+            internal void SetUsesCpuGpuBufferStaging(int uploadIndex, bool uses)
+            {
+                m_UsesCpuGpuBufferStaging[uploadIndex] = uses;
+            }
+
+            internal bool UsesCpuGpuBufferStaging(int uploadIndex)
+            {
+                return uploadIndex >= 0
+                    && uploadIndex < m_RequestCount
+                    && m_UsesCpuGpuBufferStaging[uploadIndex];
+            }
+
+            internal void SetCpuGpuBufferSlice(int uploadIndex, int layerIndex, int slot)
+            {
+                m_CpuUploadSourceSlices[uploadIndex * LayerCount + layerIndex] = slot;
+            }
+
+            internal int GetCpuUploadSourceSlice(int uploadIndex, int layerIndex)
+            {
+                return m_CpuUploadSourceSlices[uploadIndex * LayerCount + layerIndex];
             }
 
             internal bool InFlight => m_HasGraphicsFence || m_Fence != null;
@@ -539,6 +745,10 @@ namespace VividRP.Runtime
                 Array.Clear(m_PhysicalPools, 0, m_PhysicalPools.Length);
                 Array.Clear(m_UsesGpuStaging, 0, m_UsesGpuStaging.Length);
                 Array.Clear(m_UsesEncodedStaging, 0, m_UsesEncodedStaging.Length);
+                Array.Clear(m_EncodedWrittenSliceCounts, 0, m_EncodedWrittenSliceCounts.Length);
+                Array.Clear(m_UsesEncodedGpuBufferStaging, 0, m_UsesEncodedGpuBufferStaging.Length);
+                Array.Clear(m_UsesCpuGpuBufferStaging, 0, m_UsesCpuGpuBufferStaging.Length);
+                m_CpuWrittenSliceCount = 0;
                 m_RequestCount = 0;
             }
 
@@ -601,6 +811,14 @@ namespace VividRP.Runtime
                 if (m_GpuStagingTexture != null)
                     CoreUtils.Destroy(m_GpuStagingTexture);
                 m_GpuStagingTexture = null;
+                if (m_CpuGpuStagingTexture != null)
+                    CoreUtils.Destroy(m_CpuGpuStagingTexture);
+                m_CpuGpuStagingTexture = null;
+                m_CpuUploadBuffer?.Release();
+                m_CpuUploadBuffer = null;
+                if (m_CpuUploadBytes.IsCreated)
+                    m_CpuUploadBytes.Dispose();
+                m_CpuUploadBytes = default;
                 for (int groupIndex = 0; groupIndex < m_ConvertedStagingTextures.Length; groupIndex++)
                 {
                     if (m_ConvertedStagingTextures[groupIndex] != null)
@@ -612,6 +830,14 @@ namespace VividRP.Runtime
                     if (m_EncodedStagingTextures[groupIndex] != null)
                         CoreUtils.Destroy(m_EncodedStagingTextures[groupIndex]);
                     m_EncodedStagingTextures[groupIndex] = null;
+                    if (m_EncodedGpuStagingTextures[groupIndex] != null)
+                        CoreUtils.Destroy(m_EncodedGpuStagingTextures[groupIndex]);
+                    m_EncodedGpuStagingTextures[groupIndex] = null;
+                    m_EncodedUploadBuffers[groupIndex]?.Release();
+                    m_EncodedUploadBuffers[groupIndex] = null;
+                    if (m_EncodedUploadCpuBytes[groupIndex].IsCreated)
+                        m_EncodedUploadCpuBytes[groupIndex].Dispose();
+                    m_EncodedUploadCpuBytes[groupIndex] = default;
                 }
             }
 
@@ -701,7 +927,12 @@ namespace VividRP.Runtime
             private void PrepareEncodedStaging(UploadBatch batch)
             {
                 for (int group = 0; group < m_Key.PhysicalGroupCount; group++)
-                    batch.GetEncodedStagingTexture(group);
+                {
+                    if (VTRuntimeBlockCompressor.IsGpuBufferUploadSupported(m_Key.GetGroupStorageFormat(group)))
+                        batch.EnsureEncodedGpuBufferStaging(group);
+                    else
+                        batch.GetEncodedStagingTexture(group);
+                }
             }
 
             internal void EnsureBatchCapacity(int batchCapacity)
@@ -817,7 +1048,10 @@ namespace VividRP.Runtime
 
                 int requestCount = 0;
                 bool usedCpuStaging = false;
+                bool usedCpuGpuBufferStaging = false;
+                bool cpuGpuBufferSupported = VTRuntimeBlockCompressor.IsGpuBufferUploadSupported(GraphicsFormat.R8G8B8A8_UNorm);
                 Array.Clear(m_TouchedEncodedGroups, 0, m_TouchedEncodedGroups.Length);
+                batch.BeginBatchEncoding();
                 try
                 {
                     using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeRenderPayloadsMarker.Auto())
@@ -852,14 +1086,31 @@ namespace VividRP.Runtime
                                 for (int layerIndex = 0; layerIndex < batch.LayerCount; layerIndex++)
                                 {
                                     int physicalGroup = upload.PhysicalPool.GetLayerPhysicalGroup(layerIndex);
-                                    int groupLayerCount = Mathf.Max(1, upload.PhysicalPool.GetGroupLayerCount(physicalGroup));
-                                    int physicalLayerIndex = upload.PhysicalPool.GetLayerPhysicalLayerIndex(layerIndex);
-                                    int encodedSlice = requestCount * groupLayerCount + physicalLayerIndex;
-                                    encodedFinalizer.FinalizeEncodedUploadLayer(
-                                        batch.GetEncodedStagingTexture(physicalGroup),
-                                        encodedSlice,
-                                        layerIndex);
-                                    m_TouchedEncodedGroups[physicalGroup] = true;
+                                    GraphicsFormat storageFormat = m_Key.GetGroupStorageFormat(physicalGroup);
+                                    if (VTRuntimeBlockCompressor.IsGpuBufferUploadSupported(storageFormat))
+                                    {
+                                        int sliceByteSize = VTRuntimeBlockCompressor.GetUploadSliceByteSize(
+                                            storageFormat,
+                                            m_Key.PhysicalPageSize);
+                                        int slot = batch.AllocateEncodedGpuSlot(physicalGroup);
+                                        NativeArray<byte> cpuBytes = batch.GetEncodedUploadCpuBytes(physicalGroup);
+                                        encodedFinalizer.CopyEncodedUploadLayer(
+                                            cpuBytes,
+                                            slot * sliceByteSize,
+                                            layerIndex);
+                                        batch.SetEncodedGpuBufferSlice(requestCount, layerIndex, slot);
+                                    }
+                                    else
+                                    {
+                                        int groupLayerCount = Mathf.Max(1, upload.PhysicalPool.GetGroupLayerCount(physicalGroup));
+                                        int physicalLayerIndex = upload.PhysicalPool.GetLayerPhysicalLayerIndex(layerIndex);
+                                        int encodedSlice = requestCount * groupLayerCount + physicalLayerIndex;
+                                        encodedFinalizer.FinalizeEncodedUploadLayer(
+                                            batch.GetEncodedStagingTexture(physicalGroup),
+                                            encodedSlice,
+                                            layerIndex);
+                                        m_TouchedEncodedGroups[physicalGroup] = true;
+                                    }
                                 }
 
                                 usesGpuStaging = false;
@@ -885,19 +1136,37 @@ namespace VividRP.Runtime
                                 using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeWriteCpuStagingMarker.Auto())
                                 {
                                     VTPageUploadUtility.FinalizePayloadRender(payload, cmd);
+                                    int cpuSliceByteSize = checked(m_Key.PhysicalPageSize * m_Key.PhysicalPageSize * 4);
                                     for (int layerIndex = 0; layerIndex < batch.LayerCount; layerIndex++)
                                     {
+                                        int cpuSlice = baseSlice + layerIndex;
                                         VTPageUploadUtility.WritePayloadLayerToStagingTexture(
                                             batch.CpuStagingTexture,
-                                            baseSlice + layerIndex,
+                                            cpuSlice,
                                             scratchPixels,
                                             payload,
                                             layerIndex);
+                                        if (cpuGpuBufferSupported)
+                                        {
+                                            int slot = batch.AllocateCpuGpuSlot();
+                                            NativeArray<byte> srcBytes = batch.CpuStagingTexture.GetPixelData<byte>(0, cpuSlice);
+                                            NativeArray<byte> dstBytes = batch.GetCpuUploadBytes();
+                                            NativeArray<byte>.Copy(srcBytes, 0, dstBytes, slot * cpuSliceByteSize, cpuSliceByteSize);
+                                            batch.SetCpuGpuBufferSlice(requestCount, layerIndex, slot);
+                                        }
                                     }
                                 }
 
                                 usesGpuStaging = false;
-                                usedCpuStaging = true;
+                                if (cpuGpuBufferSupported)
+                                {
+                                    batch.SetUsesCpuGpuBufferStaging(requestCount, true);
+                                    usedCpuGpuBufferStaging = true;
+                                }
+                                else
+                                {
+                                    usedCpuStaging = true;
+                                }
                                 cpuProducedPageCount += 1;
                             }
                             else
@@ -923,15 +1192,66 @@ namespace VividRP.Runtime
                     return false;
 
                 batch.SealRequests(requestCount);
-                if (usedCpuStaging)
+                if (usedCpuGpuBufferStaging)
+                {
+                    using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeApplyStagingMarker.Auto())
+                    {
+                        int writtenCpuSlices = batch.CpuWrittenSliceCount;
+                        if (writtenCpuSlices > 0)
+                        {
+                            int sliceByteSize = checked(m_Key.PhysicalPageSize * m_Key.PhysicalPageSize * 4);
+                            int totalUints = checked(writtenCpuSlices * sliceByteSize) >> 2;
+                            GraphicsBuffer uploadBuffer = batch.GetCpuUploadBuffer();
+                            NativeArray<uint> uintView = batch.GetCpuUploadBytes().Reinterpret<uint>(1);
+                            cmd.SetBufferData(uploadBuffer, uintView, 0, 0, totalUints);
+                            VTRuntimeBlockCompressor.RecordEncodedBufferUpload(
+                                cmd,
+                                uploadBuffer,
+                                batch.GetCpuGpuStagingTexture(),
+                                GraphicsFormat.R8G8B8A8_UNorm,
+                                m_Key.PhysicalPageSize,
+                                writtenCpuSlices,
+                                0);
+                        }
+                    }
+                }
+                else if (usedCpuStaging)
                 {
                     using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeApplyStagingMarker.Auto())
                         batch.CpuStagingTexture.Apply(false, false);
                 }
+
                 for (int physicalGroup = 0; physicalGroup < m_TouchedEncodedGroups.Length; physicalGroup++)
                 {
+                    int writtenEncodedSlices = batch.GetEncodedWrittenSliceCount(physicalGroup);
+                    if (writtenEncodedSlices > 0)
+                    {
+                        using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeApplyStagingMarker.Auto())
+                        {
+                            GraphicsFormat storageFormat = m_Key.GetGroupStorageFormat(physicalGroup);
+                            int sliceByteSize = VTRuntimeBlockCompressor.GetUploadSliceByteSize(
+                                storageFormat,
+                                m_Key.PhysicalPageSize);
+                            int totalUints = checked(writtenEncodedSlices * sliceByteSize) >> 2;
+                            GraphicsBuffer uploadBuffer = batch.GetEncodedUploadBuffer(physicalGroup);
+                            NativeArray<uint> uintView = batch.GetEncodedUploadCpuBytes(physicalGroup).Reinterpret<uint>(1);
+                            cmd.SetBufferData(uploadBuffer, uintView, 0, 0, totalUints);
+                            VTRuntimeBlockCompressor.RecordEncodedBufferUpload(
+                                cmd,
+                                uploadBuffer,
+                                batch.GetEncodedGpuStagingTexture(physicalGroup),
+                                storageFormat,
+                                m_Key.PhysicalPageSize,
+                                writtenEncodedSlices,
+                                0);
+                        }
+                    }
+
                     if (m_TouchedEncodedGroups[physicalGroup])
-                        batch.GetEncodedStagingTexture(physicalGroup).Apply(false, false);
+                    {
+                        using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeApplyStagingMarker.Auto())
+                            batch.GetEncodedStagingTexture(physicalGroup).Apply(false, false);
+                    }
                 }
 
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsFinalizeCopyToCacheMarker.Auto())
@@ -947,9 +1267,6 @@ namespace VividRP.Runtime
                         for (int layerIndex = 0; layerIndex < batch.LayerCount; layerIndex++)
                         {
                             int physicalGroup = physicalPool.GetLayerPhysicalGroup(layerIndex);
-                            Texture stagingTexture = batch.GetStagingTexture(uploadIndex, physicalGroup);
-                            if (stagingTexture == null)
-                                continue;
                             Texture2D physicalCache = physicalPool.GetTextureForGroup(physicalGroup);
                             if (physicalCache == null)
                                 continue;
@@ -961,9 +1278,59 @@ namespace VividRP.Runtime
                                 physicalGroup,
                                 request.PhysicalPageId,
                                 physicalLayerIndex);
-                            int sourceSlice = batch.UsesEncodedStaging(uploadIndex)
-                                ? convertedSlice
-                                : sourceBaseSlice + layerIndex;
+
+                            if (batch.UsesEncodedGpuBufferStaging(uploadIndex, layerIndex))
+                            {
+                                GraphicsFormat storageFormat = m_Key.GetGroupStorageFormat(physicalGroup);
+                                if (storageFormat != physicalCache.graphicsFormat)
+                                {
+                                    throw new InvalidOperationException(
+                                        $"[VividRP] Encoded VT staging format {storageFormat} does not "
+                                        + $"match physical cache format {physicalCache.graphicsFormat}. Runtime BC "
+                                        + "conversion is intentionally disabled.");
+                                }
+
+                                RenderTexture encodedGpuStaging = batch.GetEncodedGpuStagingTexture(physicalGroup);
+                                int encodedSlot = batch.GetEncodedUploadSourceSlice(uploadIndex, layerIndex);
+                                bool isCompressed = GraphicsFormatUtility.IsCompressedFormat(physicalCache.graphicsFormat);
+                                int copyWidth = isCompressed
+                                    ? Mathf.CeilToInt(destinationTile.width / 4.0f)
+                                    : destinationTile.width;
+                                int copyHeight = isCompressed
+                                    ? Mathf.CeilToInt(destinationTile.height / 4.0f)
+                                    : destinationTile.height;
+                                cmd.CopyTexture(
+                                    encodedGpuStaging,
+                                    encodedSlot,
+                                    0,
+                                    0,
+                                    0,
+                                    copyWidth,
+                                    copyHeight,
+                                    physicalCache,
+                                    0,
+                                    0,
+                                    destinationTile.x,
+                                    destinationTile.y);
+                                continue;
+                            }
+
+                            Texture stagingTexture;
+                            int sourceSlice;
+                            if (batch.UsesCpuGpuBufferStaging(uploadIndex))
+                            {
+                                stagingTexture = batch.GetCpuGpuStagingTexture();
+                                sourceSlice = batch.GetCpuUploadSourceSlice(uploadIndex, layerIndex);
+                            }
+                            else
+                            {
+                                stagingTexture = batch.GetStagingTexture(uploadIndex, physicalGroup);
+                                sourceSlice = batch.UsesEncodedStaging(uploadIndex)
+                                    ? convertedSlice
+                                    : sourceBaseSlice + layerIndex;
+                            }
+                            if (stagingTexture == null)
+                                continue;
                             if (stagingTexture.graphicsFormat == physicalCache.graphicsFormat)
                             {
                                 cmd.CopyTexture(

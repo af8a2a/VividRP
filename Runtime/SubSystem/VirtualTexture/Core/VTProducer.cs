@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -198,6 +199,8 @@ namespace VividRP.Runtime
         int LayerCount { get; }
 
         void FinalizeEncodedUploadLayer(Texture2DArray stagingTexture, int slice, int layerIndex);
+
+        void CopyEncodedUploadLayer(NativeArray<byte> destination, int destinationByteOffset, int layerIndex);
     }
 
     internal readonly struct VTPageUploadPayload

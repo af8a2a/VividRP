@@ -79,6 +79,9 @@ namespace VividRP.Editor.Tests
             Assert.That(shader.HasKernel("EncodeBC7"), Is.True);
             Assert.That(shader.HasKernel("EncodeBC5"), Is.True);
             Assert.That(shader.HasKernel("EncodeBC4"), Is.True);
+            Assert.That(shader.HasKernel("UploadEncodedBC128"), Is.True);
+            Assert.That(shader.HasKernel("UploadEncodedBC64"), Is.True);
+            Assert.That(shader.HasKernel("UploadPixels32"), Is.True);
 
             foreach (UnityEditor.ShaderMessage message in UnityEditor.ShaderUtil.GetComputeShaderMessages(shader))
             {

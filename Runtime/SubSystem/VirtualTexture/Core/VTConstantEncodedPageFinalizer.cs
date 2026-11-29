@@ -1,4 +1,5 @@
 using System;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 
@@ -30,7 +31,22 @@ namespace VividRP.Runtime
             if (layerIndex < 0 || layerIndex >= m_EncodedLayers.Length)
                 throw new ArgumentOutOfRangeException(nameof(layerIndex));
 
-            stagingTexture.SetPixelData(m_EncodedLayers[layerIndex], 0, slice, 0);
+            NativeArray<byte> destination = stagingTexture.GetPixelData<byte>(0, slice);
+            CopyEncodedUploadLayer(destination, 0, layerIndex);
+        }
+
+        public void CopyEncodedUploadLayer(NativeArray<byte> destination, int destinationByteOffset, int layerIndex)
+        {
+            if (!destination.IsCreated)
+                throw new ArgumentException("Destination buffer must be created.", nameof(destination));
+            if (layerIndex < 0 || layerIndex >= m_EncodedLayers.Length)
+                throw new ArgumentOutOfRangeException(nameof(layerIndex));
+
+            byte[] encoded = m_EncodedLayers[layerIndex];
+            if (destinationByteOffset < 0 || destinationByteOffset > destination.Length - encoded.Length)
+                throw new ArgumentOutOfRangeException(nameof(destinationByteOffset));
+
+            NativeArray<byte>.Copy(encoded, 0, destination, destinationByteOffset, encoded.Length);
         }
 
         public void Dispose()

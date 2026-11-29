@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -693,13 +694,28 @@ namespace VividRP.Editor.Tests
             foreach (System.Collections.DictionaryEntry pair in pools)
                 pool = pair.Value;
             var batches = (System.Collections.IList)pool.GetType().GetField("m_Batches", flags).GetValue(pool);
-            var oldTextures = new Texture2DArray[batches.Count];
+            bool usesGpuBufferUpload = VTRuntimeBlockCompressor.IsGpuBufferUploadSupported(
+                VTPhysicalPoolDesc.ResolveStorageFormat(desc.GraphicsFormat));
+            var oldTextures = new Texture[batches.Count];
             for (int index = 0; index < batches.Count; index++)
             {
-                var textures = (Texture2DArray[])batches[index].GetType()
-                    .GetField("m_EncodedStagingTextures", flags).GetValue(batches[index]);
-                Assert.That(textures[0], Is.Not.Null);
-                oldTextures[index] = textures[0];
+                if (usesGpuBufferUpload)
+                {
+                    var textures = (RenderTexture[])batches[index].GetType()
+                        .GetField("m_EncodedGpuStagingTextures", flags).GetValue(batches[index]);
+                    var buffers = (GraphicsBuffer[])batches[index].GetType()
+                        .GetField("m_EncodedUploadBuffers", flags).GetValue(batches[index]);
+                    Assert.That(textures[0], Is.Not.Null);
+                    Assert.That(buffers[0], Is.Not.Null);
+                    oldTextures[index] = textures[0];
+                }
+                else
+                {
+                    var textures = (Texture2DArray[])batches[index].GetType()
+                        .GetField("m_EncodedStagingTextures", flags).GetValue(batches[index]);
+                    Assert.That(textures[0], Is.Not.Null);
+                    oldTextures[index] = textures[0];
+                }
             }
 
             desc = CreateDesc("PreparedEncoded", maxUploadsPerFrame: 4);
@@ -707,23 +723,46 @@ namespace VividRP.Editor.Tests
             Assert.That(batches.Count, Is.EqualTo(2));
             for (int index = 0; index < batches.Count; index++)
             {
-                var textures = (Texture2DArray[])batches[index].GetType()
-                    .GetField("m_EncodedStagingTextures", flags).GetValue(batches[index]);
-                Texture2DArray expected = textures[0];
-                Assert.That(expected, Is.Not.Null);
-                Assert.That(expected, Is.Not.SameAs(oldTextures[index]));
-                Assert.That(expected.depth, Is.EqualTo(4));
-                var getTexture = (System.Func<int, Texture2DArray>)batches[index].GetType()
-                    .GetMethod("GetEncodedStagingTexture", flags)
-                    .CreateDelegate(typeof(System.Func<int, Texture2DArray>), batches[index]);
-                getTexture(0);
-                bool reused = true;
-                long before = System.GC.GetAllocatedBytesForCurrentThread();
-                for (int iteration = 0; iteration < 256; iteration++)
-                    reused &= ReferenceEquals(getTexture(0), expected);
-                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
-                Assert.That(reused, Is.True);
-                Assert.That(allocated, Is.Zero);
+                if (usesGpuBufferUpload)
+                {
+                    var textures = (RenderTexture[])batches[index].GetType()
+                        .GetField("m_EncodedGpuStagingTextures", flags).GetValue(batches[index]);
+                    RenderTexture expected = textures[0];
+                    Assert.That(expected, Is.Not.Null);
+                    Assert.That(expected, Is.Not.SameAs(oldTextures[index]));
+                    Assert.That(expected.volumeDepth, Is.EqualTo(4));
+                    var getTexture = (System.Func<int, RenderTexture>)batches[index].GetType()
+                        .GetMethod("GetEncodedGpuStagingTexture", flags)
+                        .CreateDelegate(typeof(System.Func<int, RenderTexture>), batches[index]);
+                    getTexture(0);
+                    bool reused = true;
+                    long before = System.GC.GetAllocatedBytesForCurrentThread();
+                    for (int iteration = 0; iteration < 256; iteration++)
+                        reused &= ReferenceEquals(getTexture(0), expected);
+                    long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                    Assert.That(reused, Is.True);
+                    Assert.That(allocated, Is.Zero);
+                }
+                else
+                {
+                    var textures = (Texture2DArray[])batches[index].GetType()
+                        .GetField("m_EncodedStagingTextures", flags).GetValue(batches[index]);
+                    Texture2DArray expected = textures[0];
+                    Assert.That(expected, Is.Not.Null);
+                    Assert.That(expected, Is.Not.SameAs(oldTextures[index]));
+                    Assert.That(expected.depth, Is.EqualTo(4));
+                    var getTexture = (System.Func<int, Texture2DArray>)batches[index].GetType()
+                        .GetMethod("GetEncodedStagingTexture", flags)
+                        .CreateDelegate(typeof(System.Func<int, Texture2DArray>), batches[index]);
+                    getTexture(0);
+                    bool reused = true;
+                    long before = System.GC.GetAllocatedBytesForCurrentThread();
+                    for (int iteration = 0; iteration < 256; iteration++)
+                        reused &= ReferenceEquals(getTexture(0), expected);
+                    long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                    Assert.That(reused, Is.True);
+                    Assert.That(allocated, Is.Zero);
+                }
             }
         }
 
@@ -1751,6 +1790,185 @@ namespace VividRP.Editor.Tests
                 maxUploadsPerFrame: 1,
                 feedbackCapacity: 32);
             return new VirtualTextureSpaceDesc(name, 4, 4, 3, stackDesc);
+        }
+
+        [TestCase(GraphicsFormat.RGBA_BC7_UNorm)]
+        [TestCase(GraphicsFormat.RG_BC5_UNorm)]
+        [TestCase(GraphicsFormat.R_BC4_UNorm)]
+        [TestCase(GraphicsFormat.R8G8B8A8_UNorm)]
+        public void GpuBufferUpload_MatchesTexture2DArrayApplyAndAllocatesZero(GraphicsFormat format)
+        {
+            Assume.That(VTRuntimeBlockCompressor.IsGpuBufferUploadSupported(format), Is.True);
+            Assert.That(
+                VTRuntimeBlockCompressor.TryGetGpuUploadSpec(
+                    format,
+                    out GraphicsFormat stagingFormat,
+                    out _,
+                    out bool isCompressed),
+                Is.True);
+
+            const int pageSize = 32;
+            int stagingDim = isCompressed ? pageSize / 4 : pageSize;
+            int sliceBytes = VTRuntimeBlockCompressor.GetUploadSliceByteSize(format, pageSize);
+
+            var srcBytes = new NativeArray<byte>(sliceBytes, Allocator.Temp);
+            Texture2DArray refStaging = null;
+            Texture2D refDst = null;
+            Texture2D newDst = null;
+            GraphicsBuffer gpuBuf = null;
+            RenderTexture gpuStaging = null;
+            RenderTexture rtRef = null;
+            RenderTexture rtNew = null;
+            Texture2D readRef = null;
+            Texture2D readNew = null;
+            var cmd = new CommandBuffer();
+            try
+            {
+                if (isCompressed)
+                {
+                    int blockBytes = format == GraphicsFormat.R_BC4_UNorm ? 8 : 16;
+                    for (int by = 0; by < stagingDim; by++)
+                    {
+                        for (int bx = 0; bx < stagingDim; bx++)
+                        {
+                            byte r = (byte)(bx * 31 + 7);
+                            byte g = (byte)(by * 29 + 11);
+                            byte b = (byte)((bx + by) * 17 + 3);
+                            byte a = (byte)(255 - bx * 13);
+                            byte[] block = format == GraphicsFormat.R_BC4_UNorm
+                                ? VTConstantEncodedPageFinalizer.EncodeBc4Block(r)
+                                : format == GraphicsFormat.RG_BC5_UNorm
+                                    ? VTConstantEncodedPageFinalizer.EncodeBc5Block(r, g)
+                                    : VTConstantEncodedPageFinalizer.EncodeBc7Mode6Block(new Color32(r, g, b, a));
+                            int offset = (by * stagingDim + bx) * blockBytes;
+                            for (int k = 0; k < blockBytes; k++)
+                                srcBytes[offset + k] = block[k];
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < sliceBytes; i++)
+                        srcBytes[i] = (byte)((i * 37 + 13) & 0xFF);
+                }
+
+                refStaging = new Texture2DArray(pageSize, pageSize, 1, format, TextureCreationFlags.None);
+                NativeArray<byte>.Copy(srcBytes, refStaging.GetPixelData<byte>(0, 0), sliceBytes);
+                refStaging.Apply(false, false);
+
+                refDst = new Texture2D(pageSize, pageSize, format, TextureCreationFlags.None);
+                refDst.Apply(false, true);
+
+                gpuBuf = new GraphicsBuffer(GraphicsBuffer.Target.Raw, sliceBytes >> 2, sizeof(uint));
+                gpuStaging = VTPageUploadUtility.CreateGpuStagingTexture(
+                    "ParityTest",
+                    stagingDim,
+                    1,
+                    stagingFormat,
+                    format.ToString(),
+                    enableRandomWrite: true);
+
+                newDst = new Texture2D(pageSize, pageSize, format, TextureCreationFlags.None);
+                newDst.Apply(false, true);
+
+                rtRef = new RenderTexture(pageSize, pageSize, 0, GraphicsFormat.R8G8B8A8_UNorm);
+                rtNew = new RenderTexture(pageSize, pageSize, 0, GraphicsFormat.R8G8B8A8_UNorm);
+                rtRef.Create();
+                rtNew.Create();
+
+                NativeArray<uint> uintView = srcBytes.Reinterpret<uint>(1);
+                int uintCount = sliceBytes >> 2;
+                cmd.CopyTexture(refStaging, 0, 0, 0, 0, pageSize, pageSize, refDst, 0, 0, 0, 0);
+                cmd.SetBufferData(gpuBuf, uintView, 0, 0, uintCount);
+                VTRuntimeBlockCompressor.RecordEncodedBufferUpload(
+                    cmd,
+                    gpuBuf,
+                    gpuStaging,
+                    format,
+                    pageSize,
+                    1,
+                    0);
+                cmd.CopyTexture(gpuStaging, 0, 0, 0, 0, stagingDim, stagingDim, newDst, 0, 0, 0, 0);
+                cmd.Blit(refDst, rtRef);
+                cmd.Blit(newDst, rtNew);
+                Graphics.ExecuteCommandBuffer(cmd);
+
+                RenderTexture prevActive = RenderTexture.active;
+                try
+                {
+                    readRef = new Texture2D(pageSize, pageSize, TextureFormat.RGBA32, false);
+                    RenderTexture.active = rtRef;
+                    readRef.ReadPixels(new Rect(0, 0, pageSize, pageSize), 0, 0);
+                    readRef.Apply();
+
+                    readNew = new Texture2D(pageSize, pageSize, TextureFormat.RGBA32, false);
+                    RenderTexture.active = rtNew;
+                    readNew.ReadPixels(new Rect(0, 0, pageSize, pageSize), 0, 0);
+                    readNew.Apply();
+                }
+                finally
+                {
+                    RenderTexture.active = prevActive;
+                }
+
+                NativeArray<byte> refPixels = readRef.GetRawTextureData<byte>();
+                NativeArray<byte> newPixels = readNew.GetRawTextureData<byte>();
+                Assert.That(newPixels.Length, Is.EqualTo(refPixels.Length));
+                int diffCount = 0;
+                for (int i = 0; i < refPixels.Length; i++)
+                {
+                    if (refPixels[i] != newPixels[i])
+                        diffCount += 1;
+                }
+                Assert.That(diffCount, Is.Zero, $"Decoded pixels differed for {format}.");
+
+                // Warm up and verify zero managed allocation in hot upload recording path.
+                cmd.Clear();
+                cmd.SetBufferData(gpuBuf, uintView, 0, 0, uintCount);
+                VTRuntimeBlockCompressor.RecordEncodedBufferUpload(cmd, gpuBuf, gpuStaging, format, pageSize, 1, 0);
+                cmd.Clear();
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int iteration = 0; iteration < 128; iteration++)
+                {
+                    cmd.SetBufferData(gpuBuf, uintView, 0, 0, uintCount);
+                    VTRuntimeBlockCompressor.RecordEncodedBufferUpload(cmd, gpuBuf, gpuStaging, format, pageSize, 1, 0);
+                    cmd.Clear();
+                }
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+            }
+            finally
+            {
+                cmd.Dispose();
+                gpuBuf?.Release();
+                if (gpuStaging != null)
+                {
+                    gpuStaging.Release();
+                    Object.DestroyImmediate(gpuStaging);
+                }
+                if (rtRef != null)
+                {
+                    rtRef.Release();
+                    Object.DestroyImmediate(rtRef);
+                }
+                if (rtNew != null)
+                {
+                    rtNew.Release();
+                    Object.DestroyImmediate(rtNew);
+                }
+                if (readRef != null)
+                    Object.DestroyImmediate(readRef);
+                if (readNew != null)
+                    Object.DestroyImmediate(readNew);
+                if (refStaging != null)
+                    Object.DestroyImmediate(refStaging);
+                if (refDst != null)
+                    Object.DestroyImmediate(refDst);
+                if (newDst != null)
+                    Object.DestroyImmediate(newDst);
+                if (srcBytes.IsCreated)
+                    srcBytes.Dispose();
+            }
         }
 
         private static void IssueFeedback(int spaceId, params VirtualTexturePageCoord[] coords)

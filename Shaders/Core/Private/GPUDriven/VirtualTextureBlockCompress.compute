@@ -1,6 +1,9 @@
 #pragma kernel EncodeBC7
 #pragma kernel EncodeBC5
 #pragma kernel EncodeBC4
+#pragma kernel UploadEncodedBC128
+#pragma kernel UploadEncodedBC64
+#pragma kernel UploadPixels32
 // Unity imports Direct3D compute kernels through the d3d11 renderer token on DX12.
 #pragma only_renderers d3d11
 
@@ -8,10 +11,14 @@
 #pragma target 5.0
 
 Texture2DArray<float4> _SourcePages;
+ByteAddressBuffer _EncodedUploadData;
 RWTexture2DArray<uint4> _OutputBC128;
 RWTexture2DArray<uint2> _OutputBC64;
+RWTexture2DArray<uint4> _OutputBC64U16;
+RWTexture2DArray<float4> _OutputRGBA8;
 
 int4 _VTBlockCompressParams;
+int4 _VTBlockUploadParams;
 
 static const uint kBC7Weights[16] =
 {
@@ -432,4 +439,57 @@ void EncodeBC4(const uint3 dispatchThreadID : SV_DispatchThreadID)
     for (uint texelIndex = 0u; texelIndex < 16u; ++texelIndex)
         values[texelIndex] = LoadSourceTexel(dispatchThreadID.xy, texelIndex).r;
     _OutputBC64[uint3(dispatchThreadID.xy, _VTBlockCompressParams.y)] = EncodeBC4Block(values);
+}
+
+[numthreads(8, 8, 1)]
+void UploadEncodedBC128(const uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    const uint2 blockDims = (uint2)_VTBlockUploadParams.xy;
+    const uint sliceCount = (uint)_VTBlockUploadParams.z;
+    if (any(dispatchThreadID.xy >= blockDims) || dispatchThreadID.z >= sliceCount)
+        return;
+
+    const uint blockIndex =
+        (dispatchThreadID.z * blockDims.y + dispatchThreadID.y) * blockDims.x + dispatchThreadID.x;
+    const uint dstSlice = dispatchThreadID.z + (uint)_VTBlockUploadParams.w;
+    _OutputBC128[uint3(dispatchThreadID.xy, dstSlice)] = _EncodedUploadData.Load4(blockIndex * 16u);
+}
+
+[numthreads(8, 8, 1)]
+void UploadEncodedBC64(const uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    const uint2 blockDims = (uint2)_VTBlockUploadParams.xy;
+    const uint sliceCount = (uint)_VTBlockUploadParams.z;
+    if (any(dispatchThreadID.xy >= blockDims) || dispatchThreadID.z >= sliceCount)
+        return;
+
+    const uint blockIndex =
+        (dispatchThreadID.z * blockDims.y + dispatchThreadID.y) * blockDims.x + dispatchThreadID.x;
+    const uint dstSlice = dispatchThreadID.z + (uint)_VTBlockUploadParams.w;
+    const uint2 raw64 = _EncodedUploadData.Load2(blockIndex * 8u);
+    _OutputBC64U16[uint3(dispatchThreadID.xy, dstSlice)] = uint4(
+        raw64.x & 0xFFFFu,
+        raw64.x >> 16u,
+        raw64.y & 0xFFFFu,
+        raw64.y >> 16u);
+}
+
+[numthreads(8, 8, 1)]
+void UploadPixels32(const uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    const uint2 pixelDims = (uint2)_VTBlockUploadParams.xy;
+    const uint sliceCount = (uint)_VTBlockUploadParams.z;
+    if (any(dispatchThreadID.xy >= pixelDims) || dispatchThreadID.z >= sliceCount)
+        return;
+
+    const uint pixelIndex =
+        (dispatchThreadID.z * pixelDims.y + dispatchThreadID.y) * pixelDims.x + dispatchThreadID.x;
+    const uint dstSlice = dispatchThreadID.z + (uint)_VTBlockUploadParams.w;
+    const uint packed = _EncodedUploadData.Load(pixelIndex * 4u);
+    const float4 unpacked = float4(
+        (packed & 0xFFu) * (1.0 / 255.0),
+        ((packed >> 8u) & 0xFFu) * (1.0 / 255.0),
+        ((packed >> 16u) & 0xFFu) * (1.0 / 255.0),
+        ((packed >> 24u) & 0xFFu) * (1.0 / 255.0));
+    _OutputRGBA8[uint3(dispatchThreadID.xy, dstSlice)] = unpacked;
 }

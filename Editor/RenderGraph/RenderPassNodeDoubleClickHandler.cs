@@ -16,14 +16,23 @@ namespace VividRP.Editor.RenderGraph
     [InitializeOnLoad]
     internal static class RenderPassNodeDoubleClickHandler
     {
+        private const double FallbackScanIntervalSeconds = 1.0d;
+
         private static readonly HashSet<VisualElement> s_registeredGraphViews = new HashSet<VisualElement>(ReferenceComparer.Instance);
+        private static readonly Dictionary<EditorWindow, VisualElement> s_registeredWindows = new Dictionary<EditorWindow, VisualElement>();
+        private static readonly List<EditorWindow> s_staleWindows = new List<EditorWindow>();
+        private static bool s_scanPending;
+        private static double s_nextFallbackScanTime;
 
         static RenderPassNodeDoubleClickHandler()
         {
             RenderGraphEditorWindowReflectionUtility.TryRepairPersistedInvalidSubgraphStacksFromUserLayouts();
             EditorApplication.wantsToQuit += RepairPersistedRestoreStateBeforeQuit;
-            EditorApplication.delayCall += RegisterCallbacks;
-            EditorApplication.update += RegisterCallbacks;
+            EditorApplication.projectChanged += RequestScan;
+            Selection.selectionChanged += RequestScan;
+            EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            EditorApplication.delayCall += RequestScan;
+            EditorApplication.update += TickRegisterCallbacks;
         }
 
         private static bool RepairPersistedRestoreStateBeforeQuit()
@@ -32,11 +41,47 @@ namespace VividRP.Editor.RenderGraph
             return true;
         }
 
+        private static void OnPlayModeStateChanged(PlayModeStateChange state)
+        {
+            if (state == PlayModeStateChange.EnteredEditMode)
+                RequestScan();
+        }
+
+        private static void RequestScan()
+        {
+            s_scanPending = true;
+        }
+
+        private static void TickRegisterCallbacks()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                return;
+
+            double currentTime = EditorApplication.timeSinceStartup;
+            if (!s_scanPending && currentTime < s_nextFallbackScanTime)
+                return;
+
+            s_scanPending = false;
+            s_nextFallbackScanTime = currentTime + FallbackScanIntervalSeconds;
+            RegisterCallbacks();
+        }
+
         private static void RegisterCallbacks()
         {
+            PruneStaleWindows();
+
             foreach (var window in Resources.FindObjectsOfTypeAll<EditorWindow>())
             {
-                RenderGraphEditorWindowReflectionUtility.TryRepairInvalidSubgraphStack(window, out _);
+                if (window == null || !RenderGraphEditorWindowReflectionUtility.IsGraphViewEditorWindow(window.GetType()))
+                    continue;
+
+                if (s_registeredWindows.TryGetValue(window, out var trackedGraphView)
+                    && trackedGraphView != null
+                    && trackedGraphView.panel != null
+                    && s_registeredGraphViews.Contains(trackedGraphView))
+                {
+                    continue;
+                }
 
                 try
                 {
@@ -54,6 +99,7 @@ namespace VividRP.Editor.RenderGraph
                     continue;
 
                 RenderGraphParentNavigation.EnsureToolbar(window);
+                s_registeredWindows[window] = graphView;
 
                 if (!s_registeredGraphViews.Add(graphView))
                     continue;
@@ -62,6 +108,23 @@ namespace VividRP.Editor.RenderGraph
                 graphView.RegisterCallback<ContextualMenuPopulateEvent>(OnContextualMenuPopulate, TrickleDown.TrickleDown);
                 graphView.RegisterCallback<DetachFromPanelEvent>(OnGraphViewDetached);
             }
+        }
+
+        private static void PruneStaleWindows()
+        {
+            if (s_registeredWindows.Count == 0)
+                return;
+
+            s_staleWindows.Clear();
+            foreach (var pair in s_registeredWindows)
+            {
+                if (pair.Key == null || pair.Value == null || pair.Value.panel == null)
+                    s_staleWindows.Add(pair.Key);
+            }
+
+            for (int i = 0; i < s_staleWindows.Count; i++)
+                s_registeredWindows.Remove(s_staleWindows[i]);
+            s_staleWindows.Clear();
         }
 
         private static void OnGraphViewMouseDown(MouseDownEvent evt)
@@ -112,8 +175,20 @@ namespace VividRP.Editor.RenderGraph
 
         private static void OnGraphViewDetached(DetachFromPanelEvent evt)
         {
-            if (evt.currentTarget is VisualElement graphView)
-                s_registeredGraphViews.Remove(graphView);
+            if (evt.currentTarget is not VisualElement graphView)
+                return;
+
+            s_registeredGraphViews.Remove(graphView);
+            s_staleWindows.Clear();
+            foreach (var pair in s_registeredWindows)
+            {
+                if (pair.Key == null || ReferenceEquals(pair.Value, graphView))
+                    s_staleWindows.Add(pair.Key);
+            }
+            for (int i = 0; i < s_staleWindows.Count; i++)
+                s_registeredWindows.Remove(s_staleWindows[i]);
+            s_staleWindows.Clear();
+            RequestScan();
         }
 
         private static VisualElement FindAncestorNodeView(VisualElement element)
@@ -298,6 +373,9 @@ namespace VividRP.Editor.RenderGraph
             window.rootVisualElement.Insert(0, toolbar);
             void Refresh()
             {
+                if (EditorApplication.isPlayingOrWillChangePlaymode)
+                    return;
+
                 var isRenderGraph = RenderGraphEditorWindowReflectionUtility.TryGetCurrentGraph(window, out _);
                 toolbar.style.display = isRenderGraph ? DisplayStyle.Flex : DisplayStyle.None;
                 if (!isRenderGraph)
@@ -1358,22 +1436,43 @@ namespace VividRP.Editor.RenderGraph
     [InitializeOnLoad]
     internal static class RenderGraphExecutionOrderOverlayBootstrap
     {
+        private const double FallbackScanIntervalSeconds = 1.0d;
+
+        private static bool s_scanPending;
         private static double s_nextScanTime;
 
         static RenderGraphExecutionOrderOverlayBootstrap()
         {
             RenderGraphEditorWindowReflectionUtility.TryRepairPersistedInvalidSubgraphStacksFromUserLayouts();
-            EditorApplication.delayCall += EnsureOverlays;
+            EditorApplication.projectChanged += RequestScan;
+            Selection.selectionChanged += RequestScan;
+            EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            EditorApplication.delayCall += RequestScan;
             EditorApplication.update += EnsureOverlays;
+        }
+
+        private static void OnPlayModeStateChanged(PlayModeStateChange state)
+        {
+            if (state == PlayModeStateChange.EnteredEditMode)
+                RequestScan();
+        }
+
+        private static void RequestScan()
+        {
+            s_scanPending = true;
         }
 
         private static void EnsureOverlays()
         {
-            var currentTime = EditorApplication.timeSinceStartup;
-            if (currentTime < s_nextScanTime)
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
                 return;
 
-            s_nextScanTime = currentTime + 0.5d;
+            var currentTime = EditorApplication.timeSinceStartup;
+            if (!s_scanPending && currentTime < s_nextScanTime)
+                return;
+
+            s_scanPending = false;
+            s_nextScanTime = currentTime + FallbackScanIntervalSeconds;
             RegisterOpenWindows();
         }
 
@@ -1386,9 +1485,10 @@ namespace VividRP.Editor.RenderGraph
                     if (window == null || !RenderGraphEditorWindowReflectionUtility.IsGraphViewEditorWindow(window.GetType()))
                         continue;
 
-                    RenderGraphEditorWindowReflectionUtility.TryRepairInvalidSubgraphStack(window, out _);
-
                     if (window.overlayCanvas == null)
+                        continue;
+
+                    if (window.TryGetOverlay(RenderGraphExecutionOrderOverlay.OverlayId, out _))
                         continue;
 
                     if (!RenderGraphEditorWindowReflectionUtility.TryGetCurrentGraph(window, out _))
@@ -1396,9 +1496,6 @@ namespace VividRP.Editor.RenderGraph
 
                     var graphView = RenderGraphEditorWindowReflectionUtility.GetGraphView(window);
                     if (graphView?.panel == null)
-                        continue;
-
-                    if (window.TryGetOverlay(RenderGraphExecutionOrderOverlay.OverlayId, out _))
                         continue;
 
                     var overlay = new RenderGraphExecutionOrderOverlay();
@@ -1466,6 +1563,9 @@ namespace VividRP.Editor.RenderGraph
 
         private void Refresh()
         {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                return;
+
             if (!RenderGraphEditorWindowReflectionUtility.TryGetCurrentGraph(m_Overlay.containerWindow, out var graph))
             {
                 ApplyUnavailableState();

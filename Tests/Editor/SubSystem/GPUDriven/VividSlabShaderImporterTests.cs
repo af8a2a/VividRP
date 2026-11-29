@@ -20,6 +20,8 @@ namespace VividRP.Editor.Tests
             "Shaders/Material/Samples/ClearCoatDualNormal.slab.shader";
         private const string FabricSlabRelativePath =
             "Shaders/Material/Fabric/FabricSlab.slab.shader";
+        private const string StockingSlabRelativePath =
+            "Shaders/Material/Fabric/StockingSlab.slab.shader";
         private const string FurSlabRelativePath =
             "Shaders/Material/Fur/FurSlab.slab.shader";
         private const string BaseTemplateRelativePath =
@@ -1472,6 +1474,47 @@ namespace VividRP.Editor.Tests
             StringAssert.Contains("VividSlabPostEvaluateSurface(", wrapped.RasterShaderSource);
             StringAssert.Contains("VividSlabPostEvaluateSurface(", wrapped.ComputeResolveSource);
             StringAssert.Contains("VividLoadSlabParam__TintStrength", wrapped.ComputeResolveSource);
+        }
+
+        [Test]
+        public void Assemble_StockingSlab_EstimatesFuzzAnisotropySubsurfaceBudgetAndEmitsBothTargets()
+        {
+            string stockingPath = VividPackagePathUtility.GetPreferredAssetPath(StockingSlabRelativePath);
+            string templatePath = VividPackagePathUtility.GetPreferredAssetPath(BaseTemplateRelativePath);
+
+            VividSlabShaderAssemblyResult assembled = VividSlabShaderAssembler.Assemble(
+                stockingPath,
+                File.ReadAllText(stockingPath),
+                templatePath,
+                File.ReadAllText(templatePath),
+                resolvedLinkedGraphPath: string.Empty,
+                compiledGraphProgram: null);
+
+            Assert.That(assembled.Succeeded, Is.True, string.Join("\n", assembled.Diagnostics));
+            Assert.That(assembled.ShaderName, Is.EqualTo("VividRP/Material/Fabric/StockingSlab"));
+            Assert.That(assembled.HasCustomSurfaceHook, Is.True);
+            Assert.That(assembled.IsMultiClosure, Is.False);
+            Assert.That(
+                assembled.EstimatedSubstrateBytesPerPixel,
+                Is.EqualTo(
+                    VividSubstrateContract.ComputeSingleClosureTotalSlices(
+                        VividSubstrateFeatureMask.OpenPBROpaque
+                        | VividSubstrateFeatureMask.Fuzz
+                        | VividSubstrateFeatureMask.Anisotropy
+                        | VividSubstrateFeatureMask.Subsurface)
+                    * VividSubstrateContract.BytesPerSlice));
+
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_Denier").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_StockingColor").WordCount, Is.EqualTo(4));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_SubsurfaceWeight").WordCount, Is.EqualTo(1));
+            Assert.That(FindResourceSlot(assembled.ResourceSlots, "_PatternMap").PropertyName, Is.EqualTo("_PatternMap"));
+
+            StringAssert.DoesNotContain("VividSlabIdeContract.hlsl", assembled.RasterShaderSource);
+            StringAssert.Contains("CustomEditor \"VividRP.Editor.StockingShaderGUI\"", assembled.RasterShaderSource);
+            StringAssert.Contains("VividStockingParamsToOpenPBRV2Inputs(", assembled.RasterShaderSource);
+            StringAssert.Contains("VividStockingParamsToOpenPBRV2Inputs(", assembled.ComputeResolveSource);
+            StringAssert.DoesNotContain("switch (", assembled.ComputeResolveSource);
+            StringAssert.DoesNotContain("switch(", assembled.ComputeResolveSource);
         }
 
         private static VividSlabParameterSlot FindParamSlot(VividSlabParameterSlot[] slots, string propName)

@@ -587,15 +587,22 @@ namespace VividRP.Editor.GPUDriven
                         hookFeatures |= VividSubstrateFeatureMask.DualNormal;
                 }
                 if (userSurfaceHook.IndexOf("fuzzWeight", StringComparison.Ordinal) >= 0
-                    || userSurfaceHook.IndexOf("VividFurParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0)
+                    || userSurfaceHook.IndexOf("VividFurParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0
+                    || userSurfaceHook.IndexOf("VividStockingParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0)
                 {
                     hookFeatures |= VividSubstrateFeatureMask.Fuzz;
                 }
                 if (userSurfaceHook.IndexOf("specularAnisotropy", StringComparison.Ordinal) >= 0
                     || userSurfaceHook.IndexOf("VividFabricParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0
+                    || userSurfaceHook.IndexOf("VividStockingParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0
                     || userSurfaceHook.IndexOf("VividFurParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0)
                 {
                     hookFeatures |= VividSubstrateFeatureMask.Anisotropy;
+                }
+                if (userSurfaceHook.IndexOf("subsurfaceWeight", StringComparison.Ordinal) >= 0
+                    || userSurfaceHook.IndexOf("VividStockingParamsToOpenPBRV2Inputs", StringComparison.Ordinal) >= 0)
+                {
+                    hookFeatures |= VividSubstrateFeatureMask.Subsurface;
                 }
 
                 estimatedBytes = Math.Max(

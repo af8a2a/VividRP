@@ -11,7 +11,7 @@
 1. **初次接触 VividRP**：先阅读 [VividRP Wizard](VividRPWizard.md) 与 [Bindless 插件设置](Bindless.md) 完成环境配置，再通过 [RenderGraph 编辑器](RenderGraphEditor.md) 了解 `.vrdg` 渲染图的搭建方式。
 2. **编写自定义 RenderPass**：阅读 [RenderGraph 编辑器](RenderGraphEditor.md)、[RenderGraph 可序列化资源描述符](RenderGraphResourceDescriptors.md) 与 [RenderGraph SubSystem](RenderGraphSubSystem.md)。
 3. **深入 GPU Driven 与场景管线**：依次阅读 [PrimitiveScene V1](PrimitiveSceneV1.md) → [保守实例视锥裁剪](GPUDrivenInstanceCulling.md) → [Cluster LOD 生成与选择](GPUDrivenClusterLOD.md) → [保守 Meshlet 裁剪](GPUDrivenMeshletCulling.md)。
-4. **材质与着色开发**：参阅 [SimpleSlab V1 冻结合约](Material/SimpleSlabV1.md)、[OpenPBROpaque V1 默认材质合约](Material/OpenPBROpaqueV1.md) 与 [FurSlab DCC 资产制作与 Houdini 烘焙指南](Material/FurDCCAuthoringGuide.md)。
+4. **材质与着色开发**：先阅读 [Slab & Substrate 材质系统架构与设计理念](Material/SlabMaterialSystemArchitecture.md) 了解双目标 `.slab.shader` 编译器与 Substrate Closure Buffer 设计，再按需查阅 [OpenPBROpaque V1 默认材质合约](Material/OpenPBROpaqueV1.md)、[SimpleSlab V1 冻结合约](Material/SimpleSlabV1.md)、[实体光学玻璃与焦散架构](SolidOpticalGlass.md) 与 [FurSlab DCC 资产制作与 Houdini 烘焙指南](Material/FurDCCAuthoringGuide.md)。
 5. **虚拟阴影图（VSM）与光照烘焙**：阅读 [VirtualShadowMap 代码布局](VirtualShadowMapCodeLayout.md)、[VSM Shader 与 Unreal 参考关系](VirtualShadowMapShaderReference.md) 与 [Meshlet APV 烘焙验证](MeshletAPVBaking.md)。
 
 ---
@@ -32,8 +32,10 @@
 
 | 文档 | 内容概要 |
 | --- | --- |
-| [Material/SimpleSlabV1.md](Material/SimpleSlabV1.md) | 第一代默认实时 BSDF（`SimpleSlabV1`）冻结合约：版本指纹、单层/双层 Slab 输入、Kulla-Conty 能量补偿、LUT 规范与延迟光照集成 |
+| [Material/SlabMaterialSystemArchitecture.md](Material/SlabMaterialSystemArchitecture.md) | Slab（`.slab.shader`）与 Substrate Closure Buffer 材质系统的核心动机、六大设计理念、双目标编译器与模板钩子、ABI v1 字节预算、Tier 0–3 分档与延迟/前向选型边界 |
 | [Material/OpenPBROpaqueV1.md](Material/OpenPBROpaqueV1.md) | 下一代默认 PBR（`OpenPBROpaqueV1`）冻结合约：OpenPBR 1.1 原生 11 项输入、能力边界、校验规则、Prepare/Eval/Sample 语义与原生延迟光照闭环 |
+| [Material/SimpleSlabV1.md](Material/SimpleSlabV1.md) | 第一代默认实时 BSDF（`SimpleSlabV1`）冻结合约：版本指纹、单层/双层 Slab 输入、Kulla-Conty 能量补偿、LUT 规范与延迟光照集成 |
+| [SolidOpticalGlass.md](SolidOpticalGlass.md) | 实体光学玻璃与实时焦散架构：`TransparentBackfacePass` + `ForwardRefractionPass` + `TransmissiveCausticsPass`、双面 Snell 折射、RGB 色散、Beer–Lambert 吸收与 HG 内散射 |
 | [Material/FurDCCAuthoringGuide.md](Material/FurDCCAuthoringGuide.md) | `FurSlab` DCC 毛发贴图通道契约（FlowMap / 2D Pattern / 3D Flipbook 图集）、Houdini 22 `hython` 烘焙脚本与 GPUDriven DesktopBCn SVT 绑定指南 |
 | [LWGUI.md](LWGUI.md) | 内嵌 LWGUI 版本说明、相对路径图标适配，以及面向 D3D12 Shader Model 6 DXIL 的 DXC 静态性能分析后端 |
 | [Hlsl2021.md](Hlsl2021.md) | UberPost 中的 HLSL 2021 语言标准试点（`#pragma hlsl_version 2021`）与独立 DXC 编译矩阵验证 |

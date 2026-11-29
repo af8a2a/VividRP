@@ -2,7 +2,7 @@
 
 [English](README_EN.md) | 简体中文
 
-VividRP 是一个面向新世代 Unity 的实验性可编程渲染管线（Scriptable Render Pipeline, SRP）包。它以**可视化、数据驱动的 RenderGraph 工作流**为核心，并在此基础上探索延迟渲染、Substrate 多 Closure 材质体系（`.slab.shader`）与实时 Hybrid Shell / Marschner 毛发系统、实时发丝级毛发（3-Layer Visibility Atlas + Strand-Space 着色与 Biased L1 SH）、GPU Driven（GPUScene / Visibility Buffer）、Bindless、基于 Mesh/Global SDF 与 Surface Cache 的实时全局光照（Screen Probe Gather GI 与 UE5 Lumen 架构高光反射）、光线追踪（DXR）、参考路径追踪、Meshlet APV 光照烘焙、体积雾、虚拟纹理（VT/SVT）、虚拟阴影图（VSM）和时域超分辨率等高端渲染技术。
+VividRP 是一个面向新世代 Unity 的实验性可编程渲染管线（Scriptable Render Pipeline, SRP）包。它以**可视化、数据驱动的 RenderGraph 工作流**为核心，并在此基础上探索延迟渲染、Substrate 多 Closure 材质体系（IDE-valid `.slab.shader`，覆盖默认 `StandardLitSlab`、Burley SSS 皮肤、原生 Substrate 眼球、实体光学玻璃与焦散、丝绸/闪光丝、延迟贴身丝袜与双 Pass 半透明薄纱、Hybrid Shell / Marschner 短毛）、实时发丝级毛发（3-Layer Visibility Atlas + Strand-Space 着色与 Biased L1 SH）、GPU Driven（GPUScene / Visibility Buffer）、Bindless、基于 Mesh/Global SDF 与 Surface Cache 的实时全局光照（Screen Probe Gather GI 与 UE5 Lumen 架构高光反射）、光线追踪（DXR）、参考路径追踪、Meshlet APV 光照烘焙、体积雾、虚拟纹理（VT/SVT）、虚拟阴影图（VSM）和时域超分辨率等高端渲染技术。
 
 > [!IMPORTANT]
 > - **Unity 版本基线**：当前开发与验证基线为 Unity `7000.0.0a22`（提交 `dbac4d68c4de`；历史升级记录见 [Unity 7000.0.0a16 兼容性说明](Documentation~/Unity7000a16Upgrade.md)）。
@@ -25,9 +25,38 @@ VividRP 是一个面向新世代 Unity 的实验性可编程渲染管线（Scrip
 
 ---
 
-## Substrate 材质体系与实时毛发展示（`FurSlab` & `FurLookDev`）
+## Substrate 材质体系与 LookDev 进展（Skin / Eye / Glass / Fabric & Sheer）
 
-VividRP 现已构建起**双目标 `.slab.shader` 材质编译器 + Substrate Closure Buffer（Tier 1/2/3）+ Hybrid Shells 实时毛发管线**，实现 Raster 与 GPU Driven（Visibility Buffer + DesktopBCn SVT）双路径同源着色：
+VividRP 已将管线默认材质全面迁移至基于 **Substrate Closure Buffer** 与 **双目标 `.slab.shader` 编译器** 的现代材质体系，并与前向折射/薄纱管线协同覆盖皮肤、眼球、光学玻璃、丝绸与多层半透明织物（完整设计理念、动机与 ABI 规范见 [Slab & Substrate 材质系统架构文档](Documentation~/Material/SlabMaterialSystemArchitecture.md)）：
+
+- **为什么设计 Slab & Substrate**：用**单一 `.slab.shader` 源码**同时编译多 Pass 光栅着色器与零 `switch` GPUDriven 独立 ComputeShader，消除 Raster/GPUDriven 双源分裂与巨型 Uber-Shader 寄存器膨胀；用 **Surface Summary（RT0–RT4）+ 按特性付费的 Substrate Closure Buffer（默认 64 B/px）+ Wave 级 Tier 0–3 分档** 解耦下游全屏 Pass 与异构物理模型；并明确划分延迟 Substrate 与前向双 Pass 光学折射的物理边界。
+- **默认化与 IDE-Valid `.slab.shader` 架构**：`VividRP/Material/StandardLitSlab` 现已作为管线默认着色器（单份源码同时编译 10 Pass Raster/Meta/Motion/DXR/VisibilityRaster 着色器与零 switch GPUDriven 独立 ComputeShader，并打通 Surface Cache）；`StandardLitShaderGUI` 提供一键迁移至 `StandardLitSlab` 的 Inspector 工具，旧版 `StandardLit` / `StandardLayeredLit` / `SimpleLit` / `SimpleForward` / `VirtualTextureDemo` 已归档至 `Shaders/Material/Archived/`（保留 `.meta` GUID 兼容既有场景）。`.slab.shader` 全面升级为 **IDE-valid ShaderLab 语法**（`SubShader { // @vivid-use-base-subshader HLSLINCLUDE ... ENDHLSL }` + `// @vivid-graph-properties` + `VividSlabIdeContract.hlsl`），恢复 Rider / VS / VS Code 原生语法检查与 HLSL 补全。
+- **标定 LookDev 环境**：`Indoors` 场景模板升级为中性 D65 `white_studio_02_4k` HDRI（1855 Lux、EV100 = 9.0）与 24 色 Macbeth ColorChecker 标定架；各专项材质均配套独立 LookDev 验证场景。
+
+| 材质着色器 | 渲染路径与 Substrate 预算 | 核心物理特性 | LookDev 验证场景 |
+| --- | --- | --- | --- |
+| `VividRP/Material/StandardLitSlab` | Deferred Slab（Raster + GPUDriven，Tier 1/2/3） | OpenPBR 1.1 默认材质、清漆/织物/薄壁透射、Surface Cache 接入 | `Indoors` / `Outdoors` 模板 |
+| `VividRP/Material/Skin/SkinSlab` | Deferred Slab + Inline MFP SSS（`48 B/px`） | OpenPBR V2 表皮高光 + 油脂清漆 + 绒毛 Peach Fuzz + UE5 风格 2-uint 内联 MFP Burley Normalized Diffusion SSS | `Samples/SubsurfaceScatteringLookDev` |
+| `VividRP/Material/Eye/SubstrateEye` | Deferred Native Eye Closure（9-Slice / `36 B/px`） | 解剖角膜穹顶、角膜/虹膜双法线、Snell 虹膜视差折射、解析角膜焦散、动态瞳孔缩放、巩膜 Burley SSS | `Samples/EyeLookDev` |
+| `VividRP/Material/Glass/OpticalGlass` | Forward Optical Refraction + Caustics | `TransparentBackfacePass` + `ForwardRefractionPass` + `TransmissiveCausticsPass`；双面折射、TIR、Cauchy/Abbe RGB 色散、Beer-Lambert 吸收、HG 内散射、磨砂模糊与实时焦散 | `Samples/GlassLookDev` |
+| `VividRP/Material/FabricSlab` | Deferred Slab（Raster + GPUDriven） | HDRP 风格 CottonWool & Silk / Satin / 双色闪光丝（Shot Silk）：各向异性 GGX、着色介电 IOR 增益、掠射 Disney LTC Fuzz、3/1 缎纹与 ThreadMap | `Samples/FabricLookDev/FabricLookDev.unity` |
+| `VividRP/Material/Fabric/StockingSlab` | Deferred Slab + Inline MFP SSS（12-Slice / `48 B/px`） | **Phase 1 贴身半透明丝袜**：单网格延迟渲染，双程 Beer-Lambert 丹尼尔（`5D–120D`）掠射增厚、拉伸透肤、底层皮肤 Burley SSS、抗锯齿微针织与蕾丝/后缝 | `Samples/FabricLookDev/StockingLookDev.unity` |
+| `VividRP/Material/Fabric/SheerFabric` | Forward Two-Pass Refraction（SRP Batcher） | **Phase 2 独立半透明薄纱/欧根纱/雪纺**：`ForwardRefractionPass` 逐物体背面优先双 Pass（`VividRefractionBack` → `VividRefraction`）、预乘 Alpha、掠射增厚、各向异性丝光、Charlie 虹彩、HG 背光透射、距离感知 `_OpaqueColorPyramid` 微散射与 IGN 抖动半透明阴影 | `Samples/FabricLookDev/SheerFabricLookDev.unity` |
+| `VividRP/Material/FurSlab` | Deferred Hybrid Shells（6-Slice Hair / `24 B/px`） | 4–8 层稀疏壳 × 层内光线步进、OpenPBR V2 / Karis Marschner + Yan 2017 Medulla 双模型、GPUDriven 动态壳放大与 Houdini 22 DCC 烘焙 | `Samples/FurLookDev` |
+
+| `SkinSlab`：Burley SSS 对照（Opaque 0 mm / Skin 6.5 mm / Wax 18 mm） | `SubstrateEye`：原生 9-Slice 眼球 Closure（`36 B/px`，角膜折射/焦散/巩膜 SSS） |
+| :---: | :---: |
+| ![SkinSlab Burley SSS LookDev](Documentation~/Image/Material_Skin_BurleySSS.png) | ![SubstrateEye LookDev](Documentation~/Image/Material_Eye_Overview.png) |
+| **`OpticalGlass`：实体光学玻璃与实时焦散（琥珀龙 + 4 组光学材质预设）** | **`FabricSlab`：经典真丝 / 缎面与双色闪光丝（Shot Silk）垂坠对照** |
+| ![OpticalGlass LookDev](Documentation~/Image/Material_Glass_OpticalOverview.png) | ![FabricSlab Silk & Shot Silk LookDev](Documentation~/Image/Material_Fabric_SilkOverview.png) |
+| **`StockingSlab`（Phase 1）：延迟单网格丝袜（15D / 40D / 80D / 25D 蕾丝 + 皮肤 SSS）** | **`SheerFabric`（Phase 2）：双 Pass 薄纱（珍珠欧根纱 / 极光虹彩 / 雪纺 / 刺绣黑纱）** |
+| ![StockingSlab LookDev](Documentation~/Image/Material_Fabric_StockingOverview.png) | ![SheerFabric LookDev](Documentation~/Image/Material_Fabric_SheerOverview.png) |
+
+---
+
+## 实时短毛系统展示（`FurSlab` & `FurLookDev`）
+
+在统一的 `.slab.shader` 与 Substrate Closure Buffer 体系下，`FurSlab` 通过 **Hybrid Shells 稀疏壳光线步进 + 6-Slice Hair/Fur Closure** 实现了 Raster 与 GPU Driven（Visibility Buffer + DesktopBCn SVT）双路径同源实时短毛渲染：
 
 - **Hybrid Shells 稀疏壳光线步进**：采用 **4–8 层物理壳 × 层内 4–6 步光线步进**（保持壳级硬件 Early-Z、不写 `SV_Depth`），在保持掠射轮廓与逆光透射一致的前提下实现 **3×–6× 几何压缩**与 **14%–41% GPU 降耗**（RTX 5070 Ti @ 1920×1080 Hero 场景相对 24 层纯壳基线 `0.826 ms`：`8×4` 降至 `0.710 ms` / `-14.0%`，`6×4` 降至 `0.597 ms` / `-27.7%`，`4×6` 降至 `0.486 ms` / `-41.2%`），并打通 GPUDriven 动态壳层放大、距离壳 LOD 与可编程 VSM/CSM 阴影。
 - **Substrate 6-Slice Hair/Fur Closure**：`FurSlab` 支持 **OpenPBR V2（Fuzz + Anisotropy）** 与 **Karis Marschner + Dual Scattering + Yan 2017 Medulla** 双光照模型；后者打包为 6-Slice（24 B/px）`Substrate Hair Closure` 走 Tier 3 延迟光照，在 RTX 5070 Ti 1080p Hero 场景下 `GBufferPass`（`0.178 ms` vs `0.346 ms`）与 `DeferredLightingPass`（`0.620 ms` vs `0.825 ms`）均优于 OpenPBR Tier 2，且 256 组白炉球面积分 **0/256 能量越界**。
@@ -103,10 +132,10 @@ Pass 通过字段上的 `[RenderGraphResource]` 特性自动生成图端口。�
 
 | 领域 | 核心模块与特性 |
 | --- | --- |
-| **基础渲染** | Pre-Depth、Early-Z GBuffer（Surface Summary + Substrate Closure Buffer UAV，支持 Tier 1/2 单 Closure、Tier 3 多 Closure 与 6-Slice `Hair` Closure）、延迟光照（SimpleSlab / OpenPBR V2 / Karis Marschner Hair）、Motion Vector（含动态 WPO 与 Visibility 壳层解包）、HZB、通用物体绘制、Color Pyramid |
+| **基础渲染** | Pre-Depth、Early-Z GBuffer（Surface Summary + Substrate Closure Buffer UAV，支持 Tier 1/2 单 Closure、Tier 3 多 Closure、6-Slice `Hair` Closure、9-Slice `Eye` Closure 与 12-Slice Inline MFP `Subsurface`）、延迟光照（SimpleSlab / OpenPBR V2 / Karis Marschner Hair / Native Eye / Burley Normalized Diffusion SSS）、前向光学折射与焦散（`TransparentBackfacePass`、`ForwardRefractionPass` 逐物体 `VividRefractionBack` → `VividRefraction` 双 Pass、`OpaqueColorPyramidPass`、`TransmissiveCausticsPass`）、Motion Vector（含动态 WPO 与 Visibility 壳层解包）、HZB、通用物体绘制 |
 | **实时全局光照与高光反射** | • **Surface Cache 与多跳 Radiosity**：自动化 Mesh Card 分配、动态光/天光重照、渐进多跳 Radiosity 累积与采样反馈<br>• **Screen Probe Gather Diffuse GI**：Full-Sphere 屏幕探针采集、HZB 屏幕追踪 + Mesh SDF + Global SDF + Far Radiance Cache + Occluded Sky 混合追踪、重要性采样引导、Adaptive Probe、像素级时域稳定与空间滤波、Rough Specular 输出<br>• **Lumen Specular Reflections（UE5 移植）**：首期 Software SDF 追踪后端（Tile 分类、VNDF GGX + STBN 光线生成、HZB Screen Trace、Wave/ZOrder2D 压缩、Mesh/Global SDF + Surface Cache）+ UE5 原生 Lumen Reflection Denoiser（BRDF 空间重建 Resolve、虚像命中点重投影时间滤波、方差引导双边滤波），支持 `Overview` / `ReflectionView` / `DedicatedReflectionRays` 调试视图（二期 HWRT 路线见 [LumenReflectionMigration.md](Documentation~/LumenReflectionMigration.md)） |
 | **阴影与光照** | • **阴影**：CSM / PCSS、虚拟阴影图（VSM，含静态/动态双池缓存、SMRT 自适应射线与 GPUDriven 可编程毛发/WPO 阴影投射）、方向光 DXR 阴影 + SIGMA 降噪<br>• **Meshlet APV**：支持静态 MeshletRenderer 参与原生 Adaptive Probe Volumes 烘焙（`MeshletAPVBaking`），支持自动代理几何生成、无损还原与 Meta Pass 投影矩阵修正<br>• **光照与反射**：簇状光照（Clustered Lighting）、LTC 面光源、反射探针图集（支持 Proxy Box 与影响域可视化 Gizmo）、ReGIR、天空与大气散射（Physically Based Sky / HDRI Sky） |
-| **材质与着色** | • **Substrate `.slab.shader` 体系**：双目标 Importer 自动编译 Raster Shader + GPUDriven 零 switch 独立 ComputeShader，支持 `@vivid-vertex` / `@vivid-coverage` / `@vivid-surface` / `@vivid-instancing` 钩子、手写参数与贴图自动反射进 GPU Buffer / SVT、Multi-Closure Tier 3 与 O(1) 方向反照率 LUT<br>• **内置 Slab 着色器**：`StandardLitSlab`、`FabricSlab`（HDRP 风格 CottonWool & Silk，双面与微织物细节）、`FurSlab`（Hybrid Shells 实时毛发）、`ClearCoatDualNormal`（双法线清漆碳纤维），并保留 `StandardLit` / `SimpleLit` / `SimpleForward` / `StandardLayeredLit`<br>• **现代 HLSL 与 BSDF 合约**：`UberPost.shader` **HLSL 2021** 试点（`#pragma hlsl_version 2021`）、`SimpleSlabV1`、`OpenPBROpaqueV1`（OpenPBR 1.1）与 6-Slice `Substrate Hair` ABI<br>• **LookDev 与迁移工具**：Outdoors Material LookDev Playground 模板、URP Lit 与 HDRP Lit 材质转换工具 |
+| **材质与着色** | • **Substrate `.slab.shader` 体系**：双目标 Importer 自动编译 Raster Shader + GPUDriven 零 switch 独立 ComputeShader，采用 **IDE-valid ShaderLab 语法**（`@vivid-use-base-subshader` + `@vivid-graph-properties` + `VividSlabIdeContract.hlsl`），支持 `@vivid-vertex` / `@vivid-coverage` / `@vivid-surface` / `@vivid-instancing` 钩子、手写参数与贴图自动反射进 GPU Buffer / SVT、Multi-Closure Tier 3、Inline MFP Subsurface 与 O(1) 方向反照率 LUT<br>• **内置材质库**：`StandardLitSlab`（默认材质，含 `StandardLit` 一键迁移 UI；旧版 `StandardLit` / `StandardLayeredLit` / `SimpleLit` / `SimpleForward` / `VirtualTextureDemo` 已归档至 `Shaders/Material/Archived/`）、`SkinSlab`（Burley SSS 皮肤）、`SubstrateEye`（9-Slice 原生眼球）、`OpticalGlass`（双面折射/色散/Beer-Lambert/焦散）、`FabricSlab`（CottonWool & Silk / Shot Silk）、`StockingSlab`（延迟单网格 5D–120D 丝袜 + 皮肤 SSS）、`SheerFabric`（双 Pass 前向欧根纱/雪纺/刺绣薄纱，SRP Batcher 兼容）、`FurSlab`（Hybrid Shells 实时短毛）与 `ClearCoatDualNormal`（双法线清漆碳纤维）<br>• **现代 HLSL 与 BSDF 合约**：`UberPost.shader` **HLSL 2021** 试点（`#pragma hlsl_version 2021`）、`SimpleSlabV1`、`OpenPBROpaqueV1`（OpenPBR 1.1）、6-Slice `Substrate Hair` 与 9-Slice `Substrate Eye` ABI<br>• **LookDev 与迁移工具**：标定 `Indoors`（D65 `white_studio_02_4k` HDRI + 24 色 Macbeth ColorChecker）与 `Outdoors` 场景模板、全套材质专项 LookDev 场景、URP Lit / HDRP Lit / Legacy `StandardLit` 材质转换工具 |
 | **GPU Driven** | • **GPUScene 与裁剪**：直消费 `PrimitiveScene` 的 Compute Scatter 增量上传与 SoA 热路径读取、meshoptimizer Cluster LOD 生成、16B 共享组表、保守 FP16 实例/Meshlet 视锥裁剪（含材质级 `MaxWPO` 包围球膨胀）、法线锥裁剪、双阶段 HZB 遮挡剔除<br>• **Visibility Buffer 与可编程光栅**：支持常规 Meshlet 与可编程 WPO/Coverage 光栅（含 GPUDriven 动态壳层放大与距离壳 LOD）、活跃材质 Bin 位图驱动的 Compute Resolve（零无效空桶 Dispatch）<br>• **有向距离场 (SDF)**：<br>&nbsp;&nbsp;– **Mesh SDF**：离线网格 SDF 烘焙（`VividMeshSdfBaker`）、`.meshsdf` 资产与 Importer、砖块化显存管理（`VividMeshSdfBricks`）、GPU 场景管理（`VividMeshSdfGpuScene`）及可视化/追踪调试 Pass（`MeshSdfVizDebugPass`、`MeshSdfTraceDebugPass`）<br>&nbsp;&nbsp;– **Global SDF**：多级分级裁剪图（Clipmap）体系（`VividGlobalSdfClipmap`）、分级区域更新与合成 Compute Shader（`GlobalSdfClipmapPass`）、GPU-Driven 帧级集成（`VividGlobalSdfFrameData`）与光线步进求交调试（`GlobalSdfTraceDebugPass`）<br>• **场景表示与地形**：`PrimitiveScene`（Author Handle + Camera Burst 粗剔除 `DrawSet`）、`VividTerrain`（Unity Terrain 无损复制转换、分块锁边界 Meshlet 烘焙、多级 LOD、最多 8 层材质与 Control Map 混合） |
 | **抗锯齿与超分** | CMAA2、TAA、TSR、FSR3；支持 NVIDIA DLSS Super Resolution 与 Ray Reconstruction（需额外插件集成） |
 | **后处理** | • **曝光与色调**：自动曝光（Unity / HDRP / Unreal 三套 Inspector 预设，支持直方图曲线重映射）、双边网格局部曝光（Local Exposure）、色彩分级（Color Grading）<br>• **光学与模糊**：Bloom（Mip Scattering 与 FFT 卷积模式）、景深（DoF）、镜头光晕（Data-Driven Lens Flare）<br>• **环境光与反射**：环境光遮蔽（XeGTAO 或 FidelityFX CACAO）、屏幕空间反射 SSR（含 REBLUR 时域稳定、Checkerboard 交织与 Hit-Distance 重建） |
@@ -186,16 +215,22 @@ VividRP 支持使用静态 `MeshletRenderer` 参与 Unity 原生 Adaptive Probe 
 - **收敛与降噪**：屏幕底部会显示采样累积进度，达到 `Target Sample Count` 后自动停止采样并冻结历史。当 `com.unity.rendering.denoising` 可用时，可在 Editor 或 64 位 Standalone 下启用 **OIDN** 后端（每个收敛周期结束时提交一次降噪）。
 - **RTX Texture Filtering (RTXTF)**：可在 Reference Path Tracing Volume 中启用，默认仅作用于不透明 `StandardLit` 表面的纹理采样（详见 [RTXTF 文档](Documentation~/RTXTextureFiltering.md)）。
 
-### 6. Substrate `.slab.shader`、实时毛发（`FurSlab`）与 `FurLookDev` 摄影棚
+### 6. Substrate `.slab.shader`、专项材质 LookDev 与实时毛发（`FurSlab`）
 
-VividRP 通过 `.slab.shader` 将光栅与 GPUDriven 材质统一到同一份源码与 Substrate 延迟光照体系下，并以 `FurSlab` 验证了复杂微表面与动物毛发的完整链路：
+VividRP 通过 `.slab.shader` 将光栅与 GPUDriven 材质统一到同一份 IDE-valid 源码与 Substrate 延迟光照体系下，并结合前向光学折射管线覆盖复杂生物组织与半透明织物：
 
-- **Hybrid Shells 实时毛发工作流**：
+- **默认材质与旧版迁移**：
+  - 新建材质推荐使用 `VividRP/Material/StandardLitSlab`；已使用归档版 `VividRP/Material/StandardLit (Archived)` 的材质可在 Inspector 顶部点击一键按钮无损迁移至 `StandardLitSlab`。
+  - 编写自定义 `.slab.shader` 时在 `SubShader` 中使用 `// @vivid-use-base-subshader` + `HLSLINCLUDE ... ENDHLSL` 与 `// @vivid-graph-properties`，即可获得完整 IDE 语法校验与补全（公共合约见 `Shaders/Core/Public/VividSlabIdeContract.hlsl`）。
+- **专项材质 LookDev 摄影棚**：
+  - **皮肤 SSS**：打开 `Samples/SubsurfaceScatteringLookDev/SubsurfaceScatteringLookDev.unity` 检视 `SkinSlab` 的 0 mm / 6.5 mm / 18 mm Burley SSS 对照。
+  - **原生眼球**：打开 `Samples/EyeLookDev/EyeLookDev.unity` 检视 `SubstrateEye`（`36 B/px`）的角膜折射视差、解析焦散、动态瞳孔与巩膜 SSS。
+  - **光学玻璃与焦散**：打开 `Samples/GlassLookDev/GlassLookDev.unity` 检视 `OpticalGlass` 的双面折射、RGB 色散、Beer-Lambert 吸收、HG 内散射与实时焦散（架构见 [实体光学玻璃文档](Documentation~/SolidOpticalGlass.md)）。
+  - **织物与半透明织物**：分别打开 `Samples/FabricLookDev/FabricLookDev.unity`（丝绸 / 闪光丝）、`StockingLookDev.unity`（Phase 1 `StockingSlab` 5D–120D 丝袜 + 皮肤 SSS）与 `SheerFabricLookDev.unity`（Phase 2 `SheerFabric` 双 Pass 欧根纱 / 雪纺 / 刺绣薄纱）。
+- **Hybrid Shells 实时毛发工作流（`FurSlab` & `Samples/FurLookDev`）**：
   - 在目标网格上挂载 `VividFurShellRenderer` 并指定 `VividRP/Material/FurSlab` 材质，推荐使用 **Hybrid 8×4（极致掠射轮廓）** 或 **6×4（最佳性价比）** 配置，开启距离壳 LOD 与稀疏 VSM 阴影以兼顾性能与画质。
   - 在 `FurShaderGUI` Inspector 中可无缝切换 **OpenPBR V2（Fuzz + Anisotropy）** 与 **Marschner Hair/Fur（R/TT/TRT + Dual Scattering + Yan Medulla）** 两种光照模型，面板会自动按当前光照模型过滤对应参数。
-- **Houdini 22 DCC 烘焙与 SVT 接入**：
   - 使用 [Tools~/Houdini/Bake-VividFurPatterns.py](Tools~/Houdini/Bake-VividFurPatterns.py) 或打开 [Tools~/Houdini/VividFur_PatternBaker.hipnc](Tools~/Houdini/VividFur_PatternBaker.hipnc) 一键烘焙切线空间 `FlowMap`、`2D Pattern Map` 与 `4×4 3D Flipbook Atlas`，并通过 GPUDriven DesktopBCn SVT 驱动（完整通道编码与导入规范见 [FurSlab DCC 资产制作指南](Documentation~/Material/FurDCCAuthoringGuide.md)）。
-- **物理验证摄影棚（`Samples/FurLookDev`）**：
   - 打开 `Samples/FurLookDev/FurLookDev.unity` 即可在固定曝光（`EV100 = 0.0`）环境下实时运行 `VividFurLookDevController` 诊断板，涵盖 **Case 01 单纤维测角仪**、**Case 02 16×16 白炉能量守恒网格**与 **Case 03 髓质四轴扫描 + Yan 2017 实测物种数据（Human / Cat / Rabbit / Raccoon / Deer）对照**。
 
 ### 7. 实时发丝级毛发（Strand Hair）与毛发路径追踪
@@ -231,8 +266,8 @@ Packages/VividRP/
 │   ├── Hair/               # .vividhair Importer、GPU Biased L1 SH 烘焙器与 Chiang 验证资产工具
 │   ├── Lighting/           # Meshlet APV 烘焙工具与场景验证辅助
 │   └── AgenticDebugger/    # 面向 CLI/Agent 的 PIX、Frame Debugger 与 GC 诊断集成
-├── Shaders/                # HLSL 着色器库（Core Public/Private、Substrate/Slab 材质、FurSlab、StrandHair、OpenPBR、ThirdParty）
-├── Samples/                # 验证与展示场景（HairLookDev、FurLookDev 摄影棚、SurfaceCacheCornellBox、MeshletAPV、DragonAttenuation 等）
+├── Shaders/                # HLSL 着色器库（Core Public/Private、StandardLitSlab、SkinSlab、SubstrateEye、OpticalGlass、Fabric/Stocking/SheerFabric、FurSlab、StrandHair、OpenPBR、Archived）
+├── Samples/                # 验证与展示场景（SubsurfaceScatteringLookDev、EyeLookDev、GlassLookDev、FabricLookDev/Stocking/SheerFabric、FurLookDev、HairLookDev、SurfaceCacheCornellBox、MeshletAPV 等）
 ├── SourceGenerators~/      # 独立的 Roslyn Pass 节点增量生成器与 .NET 测试
 ├── Tools~/                 # Houdini 22 毛发导出/烘焙脚本、DXC / GPU 独立几何与材质校验脚本、PIX 与诊断 CLI 工具
 ├── Documentation~/         # 架构、子系统、合约与工作流文档（含分类索引）
@@ -266,8 +301,10 @@ Packages/VividRP/
 - [Per-Object Buffer 逐物体数据系统](Documentation~/PerObjectBuffer.md)
 
 ### 材质与着色系统
-- [SimpleSlab V1 实时 BSDF 冻结合约](Documentation~/Material/SimpleSlabV1.md)
+- [Slab & Substrate 材质系统设计理念、动机与架构规范](Documentation~/Material/SlabMaterialSystemArchitecture.md)
 - [OpenPBROpaque V1 默认材质冻结合约](Documentation~/Material/OpenPBROpaqueV1.md)
+- [SimpleSlab V1 实时 BSDF 冻结合约](Documentation~/Material/SimpleSlabV1.md)
+- [实体光学玻璃与实时焦散架构说明](Documentation~/SolidOpticalGlass.md)
 - [FurSlab DCC 资产制作与 Houdini 22 烘焙指南](Documentation~/Material/FurDCCAuthoringGuide.md)
 - [LWGUI 集成与 DXC Shader 性能分析](Documentation~/LWGUI.md)
 - [HLSL 2021 Pilot: UberPost 与 DXC 编译验证](Documentation~/Hlsl2021.md)

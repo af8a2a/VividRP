@@ -23,6 +23,10 @@
 #define VIVID_SUBSTRATE_HAIR_FLAG_DUAL_SCATTER (1u << 0)
 #define VIVID_SUBSTRATE_HAIR_FLAG_MEDULLA (1u << 1)
 #define VIVID_SUBSTRATE_HAIR_MAX_CUTICLE_RAD 0.20943951f // 12 degrees
+#define VIVID_SUBSTRATE_EYE_CORE_UINT_COUNT 6u
+#define VIVID_SUBSTRATE_EYE_PAYLOAD_UINT_COUNT 8u
+#define VIVID_SUBSTRATE_EYE_SINGLE_TOTAL_SLICES 9u
+#define VIVID_SUBSTRATE_EYE_MAX_CAUSTIC_STRENGTH 4.0f
 #define VIVID_SUBSTRATE_COAT_BASE_EXT_UINTS 2u
 #define VIVID_SUBSTRATE_COAT_DUAL_NORMAL_EXT_UINTS 3u
 #define VIVID_SUBSTRATE_FUZZ_EXT_UINTS 2u
@@ -44,6 +48,7 @@
 #define VIVID_SUBSTRATE_MODE_SINGLE_COMPLEX 2u
 #define VIVID_SUBSTRATE_MODE_MULTI_CLOSURE 3u
 #define VIVID_SUBSTRATE_MODE_HAIR 4u
+#define VIVID_SUBSTRATE_MODE_EYE 5u
 #define VIVID_SUBSTRATE_MODE_ERROR 15u
 
 // Multi-closure topology operator (4 bits, Phase 2+)
@@ -1229,9 +1234,186 @@ VividSurfaceSummaryData VividBuildHairSubstrateTopLayerSummary(
     return summary;
 }
 
+// Stage 3.3 Substrate Eye Closure payload (9 slices total = 36 B/px, routed to Tier 3).
+// Includes inline 2-uint Christensen-Burley SSS extension so Sclera automatically integrates
+// with SubsurfaceScatteringPass while Iris (irisMask -> 1) stays crisp and unscattered.
+struct VividSubstrateEyeInputs
+{
+    float3 diffuseColor;           // Linear iris or sclera diffuse albedo (after cornea refraction)
+    float3 corneaNormalWS;         // Unit outer cornea / wet sclera normal
+    float3 irisNormalWS;           // Unit concave iris normal + fiber micro-bump
+    float3 irisPlaneNormalWS;      // Unit forward iris plane axis (eye look direction)
+    float  irisMask;               // 0 = sclera, 1 = iris (smooth across limbus)
+    float  corneaRoughness;        // Wet cornea perceptual roughness [0.01 .. 1.0]
+    float  scleraRoughness;        // Wet sclera perceptual roughness [0.05 .. 1.0]
+    float  corneaIor;              // Cornea IOR (default ~1.376)
+    float  causticStrength;        // Cornea-to-iris caustic intensity [0 .. 4.0]
+    float  irisShadow;             // Iris edge/cavity darkening & occlusion [0 .. 1]
+    float  ambientOcclusion;       // Macro socket/eyelid AO [0 .. 1]
+    float  scleraSubsurfaceWeight; // Sclera Burley SSS weight (auto-modulated by 1 - irisMask)
+    float3 scleraSubsurfaceColor;  // Linear sclera SSS scattering tint
+    float3 scleraSubsurfaceMfp;    // Sclera Mean Free Path in world meters
+    float  scleraTransmissionScale;// Optional thin-tissue transmission scale
+};
+
+VividSubstrateEyeInputs VividCreateDefaultSubstrateEyeInputs()
+{
+    VividSubstrateEyeInputs inputs;
+    inputs.diffuseColor = float3(0.75f, 0.72f, 0.70f);
+    inputs.corneaNormalWS = float3(0.0f, 0.0f, 1.0f);
+    inputs.irisNormalWS = float3(0.0f, 0.0f, 1.0f);
+    inputs.irisPlaneNormalWS = float3(0.0f, 0.0f, 1.0f);
+    inputs.irisMask = 0.0f;
+    inputs.corneaRoughness = 0.03f;
+    inputs.scleraRoughness = 0.14f;
+    inputs.corneaIor = 1.376f;
+    inputs.causticStrength = 1.35f;
+    inputs.irisShadow = 1.0f;
+    inputs.ambientOcclusion = 1.0f;
+    inputs.scleraSubsurfaceWeight = 0.85f;
+    inputs.scleraSubsurfaceColor = float3(0.92f, 0.45f, 0.38f);
+    inputs.scleraSubsurfaceMfp = float3(0.0055f, 0.0022f, 0.0014f);
+    inputs.scleraTransmissionScale = 0.2f;
+    return inputs;
+}
+
+void VividWriteSubstrateEye(
+    RWTexture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    VividSubstrateEyeInputs inputs,
+    uint headerFlags)
+{
+    float effectiveSssWeight = saturate((1.0f - saturate(inputs.irisMask)) * saturate(inputs.scleraSubsurfaceWeight));
+    uint featureMask = effectiveSssWeight > 1e-4f ? VIVID_SUBSTRATE_FEATURE_SUBSURFACE : 0u;
+
+    VividSubstratePixelHeader header;
+    header.mode = VIVID_SUBSTRATE_MODE_EYE;
+    header.closureCount = 1u;
+    header.topologyOp = VIVID_SUBSTRATE_TOPOLOGY_NONE;
+    header.featureMask = featureMask;
+    header.payloadUintCount = VIVID_SUBSTRATE_EYE_PAYLOAD_UINT_COUNT;
+    header.flags = headerFlags;
+    header.abiVersion = VIVID_SUBSTRATE_ABI_VERSION;
+
+    uint word0 = ((VIVID_SUBSTRATE_CLOSURE_TYPE_EYE & VIVID_SUBSTRATE_CLOSURE_TYPE_MASK) << VIVID_SUBSTRATE_CLOSURE_TYPE_SHIFT)
+        | (VividSubstratePackUNorm(inputs.irisMask, 0xFFu) << 4u)
+        | (VividSubstratePackUNorm(inputs.causticStrength / VIVID_SUBSTRATE_EYE_MAX_CAUSTIC_STRENGTH, 0xFFu) << 12u)
+        | (VividSubstratePackUNorm(inputs.scleraRoughness, 0xFFu) << 20u)
+        | ((VIVID_SUBSTRATE_SSS_EXT_UINTS & VIVID_SUBSTRATE_CLOSURE_EXT_UINTS_MASK) << VIVID_SUBSTRATE_CLOSURE_EXT_UINTS_SHIFT);
+
+    float3 srgbDiffuse = LinearToSRGB(saturate(inputs.diffuseColor));
+    uint word1 = VividSubstratePackRGBA8(float4(srgbDiffuse, saturate(inputs.ambientOcclusion)));
+    uint word2 = VividSubstratePackNormalOct16x2(inputs.corneaNormalWS);
+    uint word3 = VividSubstratePackNormalOct16x2(inputs.irisNormalWS);
+    uint word4 = VividSubstratePackNormalOct16x2(inputs.irisPlaneNormalWS);
+
+    uint word5 = VividSubstratePackUNorm(inputs.corneaRoughness, 0xFFu)
+        | (VividSubstratePackCoatIor8(inputs.corneaIor) << 8u)
+        | (VividSubstratePackUNorm(inputs.irisShadow, 0xFFu) << 16u)
+        | (VividSubstratePackUNorm(inputs.scleraSubsurfaceWeight, 0xFFu) << 24u);
+
+    uint sss0, sss1;
+    VividSubstratePackSubsurfaceExtWords(
+        saturate(inputs.scleraSubsurfaceColor),
+        effectiveSssWeight,
+        max(inputs.scleraSubsurfaceMfp, VIVID_SUBSTRATE_SSS_MFP_MIN_METERS.xxx),
+        saturate(inputs.scleraTransmissionScale),
+        sss0,
+        sss1);
+
+    closureBuffer[uint3(pixelCoord, 0u)] = VividPackSubstratePixelHeader(header);
+    closureBuffer[uint3(pixelCoord, 1u)] = word0;
+    closureBuffer[uint3(pixelCoord, 2u)] = word1;
+    closureBuffer[uint3(pixelCoord, 3u)] = word2;
+    closureBuffer[uint3(pixelCoord, 4u)] = word3;
+    closureBuffer[uint3(pixelCoord, 5u)] = word4;
+    closureBuffer[uint3(pixelCoord, 6u)] = word5;
+    closureBuffer[uint3(pixelCoord, 7u)] = sss0;
+    closureBuffer[uint3(pixelCoord, 8u)] = sss1;
+}
+
+bool VividTryLoadSubstrateEye(
+    Texture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    out VividSubstrateEyeInputs inputs,
+    out VividSubstratePixelHeader header)
+{
+    inputs = VividCreateDefaultSubstrateEyeInputs();
+    uint headerWord = closureBuffer.Load(int4(pixelCoord, 0, 0));
+    header = VividUnpackSubstratePixelHeader(headerWord);
+    if (!VividIsSubstrateHeaderValid(header)
+        || header.mode != VIVID_SUBSTRATE_MODE_EYE
+        || header.closureCount != 1u
+        || header.payloadUintCount < VIVID_SUBSTRATE_EYE_PAYLOAD_UINT_COUNT)
+    {
+        return false;
+    }
+
+    uint word0 = closureBuffer.Load(int4(pixelCoord, 1, 0));
+    uint closureType = (word0 >> VIVID_SUBSTRATE_CLOSURE_TYPE_SHIFT) & VIVID_SUBSTRATE_CLOSURE_TYPE_MASK;
+    if (closureType != VIVID_SUBSTRATE_CLOSURE_TYPE_EYE)
+        return false;
+
+    uint word1 = closureBuffer.Load(int4(pixelCoord, 2, 0));
+    uint word2 = closureBuffer.Load(int4(pixelCoord, 3, 0));
+    uint word3 = closureBuffer.Load(int4(pixelCoord, 4, 0));
+    uint word4 = closureBuffer.Load(int4(pixelCoord, 5, 0));
+    uint word5 = closureBuffer.Load(int4(pixelCoord, 6, 0));
+    uint sss0  = closureBuffer.Load(int4(pixelCoord, 7, 0));
+    uint sss1  = closureBuffer.Load(int4(pixelCoord, 8, 0));
+
+    inputs.irisMask = VividSubstrateUnpackUNorm((word0 >> 4u) & 0xFFu, 0xFFu);
+    inputs.causticStrength = VividSubstrateUnpackUNorm((word0 >> 12u) & 0xFFu, 0xFFu) * VIVID_SUBSTRATE_EYE_MAX_CAUSTIC_STRENGTH;
+    inputs.scleraRoughness = VividSubstrateUnpackUNorm((word0 >> 20u) & 0xFFu, 0xFFu);
+
+    float4 diffAo = VividSubstrateUnpackRGBA8(word1);
+    inputs.diffuseColor = saturate(SRGBToLinear(diffAo.rgb));
+    inputs.ambientOcclusion = diffAo.a;
+    inputs.corneaNormalWS = VividSubstrateUnpackNormalOct16x2(word2);
+    inputs.irisNormalWS = VividSubstrateUnpackNormalOct16x2(word3);
+    inputs.irisPlaneNormalWS = VividSubstrateUnpackNormalOct16x2(word4);
+
+    inputs.corneaRoughness = VividSubstrateUnpackUNorm(word5 & 0xFFu, 0xFFu);
+    inputs.corneaIor = VividSubstrateUnpackCoatIor8((word5 >> 8u) & 0xFFu);
+    inputs.irisShadow = VividSubstrateUnpackUNorm((word5 >> 16u) & 0xFFu, 0xFFu);
+    inputs.scleraSubsurfaceWeight = VividSubstrateUnpackUNorm((word5 >> 24u) & 0xFFu, 0xFFu);
+
+    VividSubstrateSubsurfaceData sssData = VividSubstrateUnpackSubsurfaceExtWords(sss0, sss1);
+    inputs.scleraSubsurfaceColor = sssData.color;
+    inputs.scleraSubsurfaceMfp = sssData.mfpMeters;
+    inputs.scleraTransmissionScale = sssData.transmissionScale;
+    return true;
+}
+
+VividSurfaceSummaryData VividBuildEyeSubstrateTopLayerSummary(
+    VividSubstrateEyeInputs inputs,
+    bool receiveSSR,
+    bool receiveDecals)
+{
+    float ior = max(inputs.corneaIor, 1.01f);
+    float f0Scalar = (ior - 1.0f) / (ior + 1.0f);
+    f0Scalar = f0Scalar * f0Scalar;
+    float topRoughness = lerp(inputs.scleraRoughness, inputs.corneaRoughness, saturate(inputs.irisMask));
+
+    VividSurfaceSummaryData summary = (VividSurfaceSummaryData)0;
+    summary.diffuseAlbedo = saturate(inputs.diffuseColor);
+    summary.specularF0 = f0Scalar.xxx;
+    summary.perceptualRoughness = clamp(topRoughness, 0.02f, 1.0f);
+    summary.normalWS = VividSanitizeSurfaceSummaryNormal(inputs.corneaNormalWS);
+    summary.ambientOcclusion = saturate(inputs.ambientOcclusion);
+    summary.emissive = 0.0f.xxx;
+    summary.deferredExportHeader = VividBuildDeferredExportHeader(
+        VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE,
+        false,
+        false,
+        receiveSSR,
+        receiveDecals);
+    return summary;
+}
+
 // Fast O(1) Subsurface reader for DeferredLighting split and SubsurfaceScatteringPass.
-// Supports SingleComplex direct jump (2 uint loads) and MultiClosure per-pixel SSS fold
-// (UE5 Substrate Single-Effective-SSS-Per-Pixel rule).
+// Supports SingleComplex direct jump (2 uint loads), MultiClosure per-pixel SSS fold,
+// and Substrate Eye sclera SSS direct jump (slices 7..8).
 bool VividTryLoadSubstrateSubsurfaceData(
     Texture2DArray<uint> closureBuffer,
     uint2 pixelCoord,
@@ -1250,6 +1432,17 @@ bool VividTryLoadSubstrateSubsurfaceData(
     }
 
     uint maxSlices = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + header.payloadUintCount;
+    if (header.mode == VIVID_SUBSTRATE_MODE_EYE)
+    {
+        uint sssSlice = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + VIVID_SUBSTRATE_EYE_CORE_UINT_COUNT;
+        if (sssSlice + VIVID_SUBSTRATE_SSS_EXT_UINTS > maxSlices)
+            return false;
+
+        uint sss0 = closureBuffer.Load(int4(pixelCoord, (int)(sssSlice + 0u), 0));
+        uint sss1 = closureBuffer.Load(int4(pixelCoord, (int)(sssSlice + 1u), 0));
+        sssData = VividSubstrateUnpackSubsurfaceExtWords(sss0, sss1);
+        return sssData.weight > 1e-4f;
+    }
     if (header.mode == VIVID_SUBSTRATE_MODE_SINGLE_COMPLEX)
     {
         uint word0 = closureBuffer.Load(int4(pixelCoord, (int)VIVID_SUBSTRATE_HEADER_SLICE_COUNT, 0));

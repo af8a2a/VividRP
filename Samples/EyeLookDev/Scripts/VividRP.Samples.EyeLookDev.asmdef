@@ -1,0 +1,19 @@
+{
+    "name": "VividRP.Samples.EyeLookDev",
+    "rootNamespace": "VividRP.Samples.EyeLookDev",
+    "references": [
+        "VividRP.Runtime",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.TextMeshPro",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -1,0 +1,22 @@
+{
+    "name": "VividRP.Samples.EyeLookDev.Editor",
+    "rootNamespace": "VividRP.Samples.EyeLookDev.Editor",
+    "references": [
+        "VividRP.Runtime",
+        "VividRP.Editor",
+        "VividRP.Samples.EyeLookDev",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.TextMeshPro"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

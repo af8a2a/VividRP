@@ -8,6 +8,7 @@
 #include "VividSimpleSlabDirectLighting.hlsl"
 #include "VividSimpleSlabDeferredLighting.hlsl"
 #include "VividOpenPBROpaqueDeferredLighting.hlsl"
+#include "VividEyeBSDF.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapAddressing.hlsl"
 
 // Shared 2D Deferred input contract for compute and retained raster entrypoints.
@@ -36,6 +37,7 @@ uint _VividSlabLutReady;
 uint _VividOpenPBRLutsReady;
 uint _SubstrateClosureBufferEnabled;
 uint _SubsurfaceSplitEnabled;
+uint _VividEyeDebugMode;
 
 #if defined(VIVID_REALTIME_DIFFUSE_GI)
 #include "VividBentNormalPacking.hlsl"
@@ -1324,34 +1326,242 @@ bool TryEvaluateDeferredHairLighting(
     return true;
 }
 
+bool TryEvaluateDeferredEyeLighting(
+    VividSurfaceSummaryData summary,
+    uint2 pixelCoord,
+    float3 positionWS,
+    out VividSimpleSlabDeferredLighting result,
+    out float3 diffuseBounce)
+{
+    result = (VividSimpleSlabDeferredLighting)0;
+    diffuseBounce = 0.0f.xxx;
+
+    VividSubstrateEyeInputs eyeInputs;
+    VividSubstratePixelHeader header;
+    if (!VividTryLoadSubstrateEye(_SubstrateClosureBuffer, pixelCoord, eyeInputs, header))
+        return false;
+
+    eyeInputs.ambientOcclusion *= saturate(summary.ambientOcclusion);
+
+    float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
+    float3 corneaN = SafeNormalize(eyeInputs.corneaNormalWS);
+    float3 irisN = SafeNormalize(eyeInputs.irisNormalWS);
+    float3 irisPlaneN = SafeNormalize(eyeInputs.irisPlaneNormalWS);
+    float irisMask = saturate(eyeInputs.irisMask);
+
+    // Optional real-time Eye LookDev debug views (0 = Composite, 1 = CorneaNormal, 2 = IrisNormal,
+    // 3 = IrisMask, 4 = CorneaCausticsOnly, 5 = ScleraSSSWeight)
+    if (_VividEyeDebugMode == 1u)
+    {
+        result.diffuseLighting = corneaN * 0.5f + 0.5f;
+        return true;
+    }
+    if (_VividEyeDebugMode == 2u)
+    {
+        result.diffuseLighting = irisN * 0.5f + 0.5f;
+        return true;
+    }
+    if (_VividEyeDebugMode == 3u)
+    {
+        result.diffuseLighting = float3(irisMask, saturate(eyeInputs.irisShadow) * irisMask, 1.0f - irisMask);
+        return true;
+    }
+    if (_VividEyeDebugMode == 5u)
+    {
+        float sssW = saturate((1.0f - irisMask) * eyeInputs.scleraSubsurfaceWeight);
+        result.diffuseLighting = eyeInputs.scleraSubsurfaceColor * sssW;
+        return true;
+    }
+
+    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+
+    // 1. Indirect Diffuse (Lumen GI / Probe Volume / Sky Ambient) + Indirect Cornea Specular (Lumen Reflections / Probes / Sky)
+    bool realtimeOpenPbrDiffuse = false;
+    #if defined(VIVID_REALTIME_DIFFUSE_GI)
+        realtimeOpenPbrDiffuse = _RealtimeOpenPbrDiffuse != 0u;
+    #endif
+    float4 realtimeDiffuseGI = LoadVividRealtimeDiffuseGI(pixelCoord, eyeInputs.diffuseColor);
+    float4 realtimeRoughSpecular = LoadVividRealtimeRoughSpecular(pixelCoord);
+    bool hasRealtimeRoughSpecular = VividHasRealtimeRoughSpecular();
+    float3 lumenReflections = LoadVividRealtimeLumenReflections(pixelCoord);
+    bool hasLumenReflections = VividHasRealtimeLumenReflections();
+
+    float3 diffuseNormal = SafeNormalize(lerp(corneaN, irisN, irisMask));
+    float3 diffuseIrradiance = realtimeDiffuseGI.rgb;
+    if (realtimeDiffuseGI.a < 1.0f)
+    {
+        bool allowAmbientFallback = VividAllowUnoccludedSkyFallback();
+        float3 fallbackIrradiance = VividHasProbeVolumeGI()
+            ? SampleVividProbeVolume(positionWS, diffuseNormal, viewDirectionWS, 0xFFFFFFFFu, allowAmbientFallback)
+            : (allowAmbientFallback ? VividSampleAmbientProbe(diffuseNormal) : 0.0f.xxx);
+        diffuseIrradiance = lerp(fallbackIrradiance, diffuseIrradiance, realtimeDiffuseGI.a);
+    }
+
+    float f0 = VividEyeDielectricF0(eyeInputs.corneaIor);
+    float specRoughness = clamp(lerp(eyeInputs.scleraRoughness, eyeInputs.corneaRoughness, irisMask), 0.015f, 1.0f);
+    float corneaNdotV = max(dot(corneaN, viewDirectionWS), 1e-4f);
+    float F_env = VividEyeFresnelSchlick(corneaNdotV, f0) * lerp(1.0f, 0.45f, specRoughness);
+
+    float3 reflDir = GetSpecularDominantDir(corneaN, reflect(-viewDirectionWS, corneaN), specRoughness, corneaNdotV);
+    float3 envSpecRadiance = VividSampleSimpleSlabEnvironment(
+        lightLoop, positionWS, corneaN, reflDir, specRoughness,
+        realtimeRoughSpecular, realtimeDiffuseGI.a, hasRealtimeRoughSpecular,
+        lumenReflections, hasLumenReflections);
+
+    float ao = saturate(eyeInputs.ambientOcclusion);
+    float irisAo = lerp(ao, ao * saturate(eyeInputs.irisShadow), irisMask);
+    if (_VividEyeDebugMode != 4u)
+    {
+        result.indirectDiffuseLighting = max(diffuseIrradiance, 0.0f.xxx) * eyeInputs.diffuseColor * ((1.0f - F_env) * irisAo);
+        result.indirectSpecularLighting = max(envSpecRadiance, 0.0f.xxx) * (F_env * lerp(0.55f, 1.0f, ao));
+        result.diffuseLighting = result.indirectDiffuseLighting;
+        result.specularLighting = result.indirectSpecularLighting;
+        result.screenSpaceReflectionFGD = F_env.xxx;
+    }
+
+    float3 totalCaustics = 0.0f.xxx;
+
+    // 2. Direct Directional Lights
+    [loop]
+    for (uint i = 0u; i < _DirectionalLightCount; ++i)
+    {
+        DirectionalLightData light = GetDirectionalLight(i);
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, i, light);
+        if (shadow <= 0.0f)
+            continue;
+        float3 lightDir = SafeNormalize(light.directionWS);
+        float3 radiance = max(light.color, 0.0f.xxx) * shadow;
+        VividEyeBSDFResponse resp = VividEvaluateEyeDirect(eyeInputs, viewDirectionWS, lightDir);
+        result.diffuseLighting += radiance * resp.diffuse * ao;
+        result.specularLighting += radiance * resp.specular;
+        diffuseBounce += radiance * resp.diffuse * ao;
+        totalCaustics += radiance * resp.caustics * ao;
+    }
+
+    // 3. Direct Punctual Lights
+    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
+    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
+    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
+    if (punctualCount > 0u || areaCount > 0u)
+        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+
+    [loop]
+    for (uint i = 0u; i < punctualCount; ++i)
+    {
+        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, i);
+        PunctualLightData light = GetPunctualLight(punctualLightIndex);
+        float3 direction;
+        float4 distances;
+        GetVividPunctualLightVectors(positionWS, light, direction, distances);
+        if (distances.y <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
+            continue;
+        float attenuation = VividPunctualLightAttenuationWithDistanceModification(
+            light, positionWS - light.positionWS, distances);
+        if (attenuation <= 0.0f)
+            continue;
+        float localShadow = EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+        if (localShadow <= 0.0f)
+            continue;
+
+        float3 radiance = max(light.color, 0.0f.xxx) * (attenuation * localShadow);
+        VividEyeBSDFResponse resp = VividEvaluateEyeDirect(eyeInputs, viewDirectionWS, direction);
+        result.diffuseLighting += radiance * resp.diffuse * ao;
+        result.specularLighting += radiance * resp.specular;
+        diffuseBounce += radiance * resp.diffuse * ao;
+        totalCaustics += radiance * resp.caustics * ao;
+    }
+
+    // 4. Direct Area Lights (exact LTC GGX wet-cornea studio catchlights + concave iris/caustic diffuse)
+    [loop]
+    for (uint i = 0u; i < areaCount; ++i)
+    {
+        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, i);
+        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        if (areaShadow <= 0.0f)
+            continue;
+        AreaLightData areaLight = GetAreaLight(areaLightIndex);
+        ApplyRectangularAreaLightBarnDoor(areaLight, positionWS);
+        float intensity = EvaluateAreaLightIntensity(areaLight, positionWS);
+        if (intensity <= 0.0f)
+            continue;
+
+        float3 lightColor = max(areaLight.color, 0.0f.xxx) * (intensity * areaShadow);
+        bool rectangle = areaLight.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE;
+        float halfW = areaLight.width * 0.5f;
+        float halfH = areaLight.height * 0.5f;
+
+        // 4a. Crisp LTC GGX cornea catchlight
+        if (corneaNdotV > 1e-4f)
+        {
+            float3x3 corneaBasis = GetOrthoBasisViewNormal(viewDirectionWS, corneaN, corneaNdotV);
+            float3 center = mul(corneaBasis, areaLight.positionWS - positionWS);
+            float3 right = mul(corneaBasis, areaLight.rightWS);
+            float3 up = mul(corneaBasis, areaLight.upWS);
+            float3x3 specLtc = SampleLtcMatrix(specRoughness, corneaNdotV, VIVID_LTC_LIGHTING_MODEL_GGX);
+            float4 specEval = EvaluateLTC_Area(rectangle, center, right, up, halfW, halfH, transpose(specLtc));
+            result.specularLighting += lightColor * (specEval.rgb * specEval.a * f0 * 1.25f);
+        }
+
+        // 4b. Representative-direction concave iris + sclera diffuse & caustic crescent
+        float3 toLight = areaLight.positionWS - positionWS;
+        float distSq = max(dot(toLight, toLight), 1e-4f);
+        float3 lightDir = toLight * rsqrt(distSq);
+        float area = max(areaLight.width * max(areaLight.height, 0.05f), 1e-4f);
+        float frontFacing = saturate(dot(areaLight.forwardWS, -lightDir));
+        float solidAngle = saturate(area * frontFacing / (distSq + area * INV_PI));
+        if (solidAngle > 1e-5f)
+        {
+            float3 areaIrradiance = lightColor * (solidAngle * PI);
+            VividEyeBSDFResponse resp = VividEvaluateEyeDirect(eyeInputs, viewDirectionWS, lightDir);
+            result.diffuseLighting += areaIrradiance * resp.diffuse * ao;
+            diffuseBounce += areaIrradiance * resp.diffuse * ao;
+            totalCaustics += areaIrradiance * resp.caustics * ao;
+        }
+    }
+
+    if (_VividEyeDebugMode == 4u)
+    {
+        result.diffuseLighting = totalCaustics * 2.5f;
+        result.specularLighting = 0.0f.xxx;
+        result.indirectDiffuseLighting = 0.0f.xxx;
+        result.indirectSpecularLighting = 0.0f.xxx;
+    }
+
+    return true;
+}
+
 // Compile-time tile tier specialization for DeferredLit compute kernels:
 //   Tier 0 (VIVID_DEFERRED_TIER_0): FastSlab only (minimal VGPR footprint)
 //   Tier 1 (VIVID_DEFERRED_TIER_1): FastSlab + OpenPBR Single Simple
 //   Tier 2 (VIVID_DEFERRED_TIER_2): FastSlab + OpenPBR Single Simple/Complex (Coat/Fuzz/Aniso) + DualSlab
-//   Tier 3 (default):               Full catch-all (Multi-Closure / Hair BCSDF / Error fallback)
+//   Tier 3 (default):               Full catch-all (Multi-Closure / Hair BCSDF / Eye BSDF / Error fallback)
 #if defined(VIVID_DEFERRED_TIER_0)
     #define VIVID_DEFERRED_ENABLE_OPENPBR 0
     #define VIVID_DEFERRED_ENABLE_OPENPBR_V2 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 0
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 0
 #elif defined(VIVID_DEFERRED_TIER_1)
     #define VIVID_DEFERRED_ENABLE_OPENPBR 1
     #define VIVID_DEFERRED_ENABLE_OPENPBR_V2 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 0
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 0
 #elif defined(VIVID_DEFERRED_TIER_2)
     #define VIVID_DEFERRED_ENABLE_OPENPBR 1
     #define VIVID_DEFERRED_ENABLE_OPENPBR_V2 1
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 0
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 1
 #else
     #define VIVID_DEFERRED_ENABLE_OPENPBR 1
     #define VIVID_DEFERRED_ENABLE_OPENPBR_V2 1
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 1
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 1
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 1
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 1
 #endif
 
@@ -1428,6 +1638,13 @@ float3 VividEvaluateDeferredSurfacePixel(
             else if (subHeader.mode == VIVID_SUBSTRATE_MODE_HAIR)
             {
                 evaluatedOpenPbr = TryEvaluateDeferredHairLighting(
+                    summary, pixelCoord, positionWS, lightLoopOutput, nativeDiffuseBounce);
+            }
+            #endif
+            #if VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE
+            else if (subHeader.mode == VIVID_SUBSTRATE_MODE_EYE)
+            {
+                evaluatedOpenPbr = TryEvaluateDeferredEyeLighting(
                     summary, pixelCoord, positionWS, lightLoopOutput, nativeDiffuseBounce);
             }
             #endif
@@ -1509,7 +1726,7 @@ float3 VividEvaluateDeferredSurfacePixel(
         + screenSpaceReflection.rgb * lightLoopOutput.screenSpaceReflectionFGD * reflectionWeight;
     float3 lighting = diffuseLighting + specularLighting;
     #if VIVID_DEFERRED_ENABLE_OPENPBR_V2
-    if (_SubsurfaceSplitEnabled != 0u && _SubstrateClosureBufferEnabled != 0u)
+    if (_SubsurfaceSplitEnabled != 0u && _SubstrateClosureBufferEnabled != 0u && _VividEyeDebugMode == 0u)
     {
         VividSubstrateSubsurfaceData sssData;
         if (VividTryLoadSubstrateSubsurfaceData(_SubstrateClosureBuffer, pixelCoord, sssData))

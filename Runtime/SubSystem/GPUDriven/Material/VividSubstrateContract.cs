@@ -13,6 +13,7 @@ namespace VividRP.Runtime.GPUDriven
         SingleComplex = 2u,
         MultiClosure = 3u,
         Hair = 4u,
+        Eye = 5u,
         Error = 15u,
     }
 
@@ -98,6 +99,12 @@ namespace VividRP.Runtime.GPUDriven
         internal const uint HairFlagDualScatter = 1u << 0;
         internal const uint HairFlagMedulla = 1u << 1;
         internal const float HairMaxCuticleAngleRad = 0.20943951f; // 12 degrees
+
+        // Stage 3.3 Substrate Eye Closure payload (1 header + 6 core + 2 inline SSS ext = 9 uints = 36 B/px)
+        internal const int EyeCoreUintCount = 6;
+        internal const int EyePayloadUintCount = EyeCoreUintCount + SubsurfaceExtUintCount; // 8 uints
+        internal const int EyeSingleTotalSlices = HeaderSliceCount + EyePayloadUintCount;   // 9 uints = 36 B/px
+        internal const float EyeMaxCausticStrength = 4.0f;
 
         // Phase 2.1 optional single-closure extension slice counts (written in canonical bit order: Coat -> Fuzz -> Anisotropy -> Subsurface)
         internal const int CoatBaseExtUintCount = 2;      // weight/rough/darkening/ior + coatColor/flags
@@ -337,6 +344,71 @@ namespace VividRP.Runtime.GPUDriven
             scatter = UnpackUNorm(word4 & 0xFFu, 0xFFu);
             backlit = UnpackUNorm((word4 >> 8) & 0xFFu, 0xFFu);
             medullaWeight = UnpackUNorm((word4 >> 16) & 0xFFu, 0xFFu);
+        }
+
+        internal static void PackEyeWords(
+            float3 diffuseColorSrgb,
+            float ambientOcclusion,
+            float irisMask,
+            float causticStrength,
+            float scleraRoughness,
+            float corneaRoughness,
+            float corneaIor,
+            float irisShadow,
+            float scleraSubsurfaceWeight,
+            out uint word0,
+            out uint word1,
+            out uint word5)
+        {
+            word0 = ((uint)VividSubstrateClosureType.Eye & ClosureTypeMask) << ClosureTypeShift
+                | (PackUNorm(irisMask, 0xFFu) << 4)
+                | (PackUNorm(causticStrength / EyeMaxCausticStrength, 0xFFu) << 12)
+                | (PackUNorm(scleraRoughness, 0xFFu) << 20)
+                | (((uint)SubsurfaceExtUintCount & ClosureExtUintCountMask) << ClosureExtUintCountShift);
+
+            word1 = PackUNorm(diffuseColorSrgb.x, 0xFFu)
+                | (PackUNorm(diffuseColorSrgb.y, 0xFFu) << 8)
+                | (PackUNorm(diffuseColorSrgb.z, 0xFFu) << 16)
+                | (PackUNorm(ambientOcclusion, 0xFFu) << 24);
+
+            word5 = PackUNorm(corneaRoughness, 0xFFu)
+                | (PackCoatIor8(corneaIor) << 8)
+                | (PackUNorm(irisShadow, 0xFFu) << 16)
+                | (PackUNorm(scleraSubsurfaceWeight, 0xFFu) << 24);
+        }
+
+        internal static void UnpackEyeWords(
+            uint word0,
+            uint word1,
+            uint word5,
+            out VividSubstrateClosureType closureType,
+            out float irisMask,
+            out float causticStrength,
+            out float scleraRoughness,
+            out uint extUintCount,
+            out float3 diffuseColorSrgb,
+            out float ambientOcclusion,
+            out float corneaRoughness,
+            out float corneaIor,
+            out float irisShadow,
+            out float scleraSubsurfaceWeight)
+        {
+            closureType = (VividSubstrateClosureType)((word0 >> ClosureTypeShift) & ClosureTypeMask);
+            irisMask = UnpackUNorm((word0 >> 4) & 0xFFu, 0xFFu);
+            causticStrength = UnpackUNorm((word0 >> 12) & 0xFFu, 0xFFu) * EyeMaxCausticStrength;
+            scleraRoughness = UnpackUNorm((word0 >> 20) & 0xFFu, 0xFFu);
+            extUintCount = (word0 >> ClosureExtUintCountShift) & ClosureExtUintCountMask;
+
+            diffuseColorSrgb = new float3(
+                UnpackUNorm(word1 & 0xFFu, 0xFFu),
+                UnpackUNorm((word1 >> 8) & 0xFFu, 0xFFu),
+                UnpackUNorm((word1 >> 16) & 0xFFu, 0xFFu));
+            ambientOcclusion = UnpackUNorm((word1 >> 24) & 0xFFu, 0xFFu);
+
+            corneaRoughness = UnpackUNorm(word5 & 0xFFu, 0xFFu);
+            corneaIor = UnpackCoatIor8((word5 >> 8) & 0xFFu);
+            irisShadow = UnpackUNorm((word5 >> 16) & 0xFFu, 0xFFu);
+            scleraSubsurfaceWeight = UnpackUNorm((word5 >> 24) & 0xFFu, 0xFFu);
         }
 
         internal static int ComputeSingleClosureExtensionSlices(VividSubstrateFeatureMask features)

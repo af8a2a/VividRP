@@ -529,6 +529,59 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void MeshSdfScene_AcceptsStandardLitSlabDiffuseSurface()
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                Assert.Ignore("Mesh SDF scene uploads require a graphics device.");
+
+            var standardLitShader = Shader.Find("VividRP/Material/StandardLit");
+            var standardLitSlabShader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(standardLitShader, Is.Not.Null);
+            Assert.That(standardLitSlabShader, Is.Not.Null);
+
+            var material = new Material(standardLitSlabShader);
+            using var scene = new VividMeshSdfGpuScene(standardLitShader, standardLitSlabShader);
+            var database = new VividMeshletRendererDatabase();
+            var mesh = new Mesh { subMeshCount = 1 };
+            var texture = new Texture3D(2, 2, 2, GraphicsFormat.R16_SFloat, TextureCreationFlags.None);
+            var field = ScriptableObject.CreateInstance<VividMeshSdfAsset>();
+            var obj = new GameObject("MeshSdfSlabInstance");
+            try
+            {
+                texture.SetPixelData(new ushort[8], 0);
+                texture.Apply(false, false);
+                field.Initialize(mesh, texture, new Bounds(Vector3.zero, Vector3.one), Vector3.zero, 1f,
+                    VividMeshSdfSignMode.Solid, 0f);
+                obj.AddComponent<MeshFilter>().sharedMesh = mesh;
+                obj.AddComponent<MeshRenderer>().sharedMaterial = material;
+                var renderer = obj.AddComponent<MeshletRenderer>();
+                renderer.CaptureSourceFromGameObject();
+                using (var serialized = new UnityEditor.SerializedObject(renderer))
+                {
+                    serialized.FindProperty("m_MeshSdf").objectReferenceValue = field;
+                    serialized.ApplyModifiedPropertiesWithoutUndo();
+                }
+
+                database.RegisterRenderer(renderer);
+                scene.Update(database);
+
+                Assert.That(scene.DiffuseSurfaces, Is.Not.Null);
+                Assert.That(scene.DiffuseSurfaces.count, Is.EqualTo(1));
+                var surfaceData = new VividMeshSdfGpuScene.DiffuseSurface[1];
+                scene.DiffuseSurfaces.GetData(surfaceData);
+                Assert.That(surfaceData[0].AlbedoAndValid.w, Is.EqualTo(1f));
+            }
+            finally
+            {
+                Object.DestroyImmediate(obj);
+                Object.DestroyImmediate(field);
+                Object.DestroyImmediate(texture);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(material);
+            }
+        }
+
+        [Test]
         public void MeshLODNodeLayout_PreservesVersion6CPUFieldOffsets()
         {
             Assert.That(typeof(VividMeshLODNode).IsLayoutSequential, Is.True);

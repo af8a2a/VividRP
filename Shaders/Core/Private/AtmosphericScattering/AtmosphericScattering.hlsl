@@ -375,7 +375,8 @@ float4 FragOpaqueAtmosphericScattering(Varyings input) : SV_Target
     float linearDepth = LinearEyeDepth(deviceDepth, _ZBufferParams);
 
     float tFrag = 0.0f;
-    bool hasAtmosphericDistance = _SkyFogParams.x > 0.5f
+    bool hasAtmosphericDistance = !isSky
+        && _SkyFogParams.x > 0.5f
         && TryGetAtmosphericScatteringRay(V, linearDepth, isSky, tFrag);
     float vBufferLightingDistance = ResolveVBufferLightingDistance(positionNDC, deviceDepth, hasAtmosphericDistance, tFrag);
     if (!hasAtmosphericDistance)
@@ -387,8 +388,6 @@ float4 FragOpaqueAtmosphericScattering(Varyings input) : SV_Target
 
     fogColor = SanitizeSkyRadiance(fogColor);
     fogOpacity = saturate(fogOpacity);
-    if (_FogColorMode == FOGCOLORMODE_SKY_COLOR && HasSkyTexture())
-        fogColor = lerp(fogColor, SanitizeSkyRadiance(GetFogColor(V, tFrag)), fogOpacity);
 
     float3 composedColor = fogColor + (1.0f - fogOpacity) * inputColor.rgb;
     return CompositeVBufferLighting(float4(composedColor, inputColor.a), positionNDC, vBufferLightingDistance);

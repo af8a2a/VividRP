@@ -202,6 +202,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private List<DiffuseSurface> m_DiffuseSurfaces;
         private List<DiffuseSurface> m_NextDiffuseSurfaces;
         private readonly Shader m_DiffuseShader;
+        private readonly Shader m_SecondaryDiffuseShader;
         private readonly VividSdfSceneCacheSet m_SceneCaches;
         private long m_LastRejectedBytes;
 
@@ -247,9 +248,10 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         internal readonly VividSparseMeshSdfAtlas SparseAtlas;
         internal VividMeshSdfGpuScene(VividSparseMeshSdfAtlas sparseAtlas) => SparseAtlas = sparseAtlas;
 
-        internal VividMeshSdfGpuScene(Shader diffuseShader)
+        internal VividMeshSdfGpuScene(Shader diffuseShader, Shader secondaryDiffuseShader = null)
         {
             m_DiffuseShader = diffuseShader;
+            m_SecondaryDiffuseShader = secondaryDiffuseShader;
             m_SceneCaches = new VividSdfSceneCacheSet();
             m_DiffuseSurfaces = new List<DiffuseSurface>();
             m_NextDiffuseSurfaces = new List<DiffuseSurface>();
@@ -634,13 +636,16 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             }
         }
 
+        private bool IsSupportedDiffuseShader(Shader shader) =>
+            shader != null && (shader == m_DiffuseShader || shader == m_SecondaryDiffuseShader);
+
         private DiffuseSurface ReadDiffuseSurface(MeshletRenderer renderer)
         {
             var materials = renderer.sourceMaterials;
-            if (m_DiffuseShader == null || materials.Count != 1)
+            if ((m_DiffuseShader == null && m_SecondaryDiffuseShader == null) || materials.Count != 1)
                 return default;
             var material = materials[0];
-            if (material == null || material.shader != m_DiffuseShader
+            if (material == null || !IsSupportedDiffuseShader(material.shader)
                 || material.GetFloat(SurfaceId) != 0f || material.GetFloat(AlphaClipId) != 0f)
                 return default;
 

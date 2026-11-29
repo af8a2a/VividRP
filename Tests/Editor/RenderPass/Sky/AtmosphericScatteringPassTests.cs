@@ -88,6 +88,44 @@ namespace VividRP.Editor.Tests
             Assert.That(typeof(IAllowGlobalStateModificationPass).IsAssignableFrom(typeof(AtmosphericScatteringPass)), Is.True);
         }
 
+        [Test]
+        public void OpaqueAtmosphericScatteringShader_SkipsSkyPixelsAndDoesNotBlendSkyCubemapIntoPhysicalAerialPerspective()
+        {
+            var shaderPath = global::System.IO.Path.GetFullPath("Packages/com.vivid.render-pipelines/Shaders/Core/Private/AtmosphericScattering/AtmosphericScattering.hlsl");
+            if (!global::System.IO.File.Exists(shaderPath))
+                shaderPath = global::System.IO.Path.GetFullPath("Packages/VividRP/Shaders/Core/Private/AtmosphericScattering/AtmosphericScattering.hlsl");
+
+            Assert.That(global::System.IO.File.Exists(shaderPath), Is.True, $"Missing shader file: {shaderPath}");
+            var source = global::System.IO.File.ReadAllText(shaderPath);
+
+            var start = source.IndexOf("FragOpaqueAtmosphericScattering(", global::System.StringComparison.Ordinal);
+            var end = source.IndexOf("FragOpaqueAtmosphericScatteringForHDRISky(", global::System.StringComparison.Ordinal);
+            Assert.That(start, Is.GreaterThanOrEqualTo(0));
+            Assert.That(end, Is.GreaterThan(start));
+
+            var body = source.Substring(start, end - start);
+            Assert.That(body, Does.Contain("!isSky"));
+            Assert.That(body, Does.Not.Contain("GetFogColor("));
+        }
+
+        [Test]
+        public void EvaluateCameraAtmosphericScattering_IntersectsAtmosphereUsingRadialDistance()
+        {
+            var shaderPath = global::System.IO.Path.GetFullPath("Packages/com.vivid.render-pipelines/Shaders/Core/Private/Sky/PhysicallyBasedSkyEvaluation.hlsl");
+            if (!global::System.IO.File.Exists(shaderPath))
+                shaderPath = global::System.IO.Path.GetFullPath("Packages/VividRP/Shaders/Core/Private/Sky/PhysicallyBasedSkyEvaluation.hlsl");
+
+            Assert.That(global::System.IO.File.Exists(shaderPath), Is.True, $"Missing shader file: {shaderPath}");
+            var source = global::System.IO.File.ReadAllText(shaderPath);
+
+            var start = source.IndexOf("EvaluateCameraAtmosphericScattering(", global::System.StringComparison.Ordinal);
+            Assert.That(start, Is.GreaterThanOrEqualTo(0));
+
+            var body = source.Substring(start);
+            Assert.That(body, Does.Contain("IntersectSphere(_AtmosphericRadius, cosChi, r)"));
+            Assert.That(body, Does.Not.Contain("IntersectSphere(_AtmosphericRadius, cosChi, tFrag)"));
+        }
+
         private static T GetFieldValue<T>(AtmosphericScatteringPass pass, string fieldName)
         {
             var field = typeof(AtmosphericScatteringPass).GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic);

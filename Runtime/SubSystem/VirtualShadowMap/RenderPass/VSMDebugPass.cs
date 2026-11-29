@@ -195,10 +195,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LocalPageResourcesAvailable = false;
 
             var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
-            bool prototypeEnabled = settings != null
-                && settings.enableVirtualShadowMapPrototype.value;
+            bool vsmEnabled = settings == null || settings.UseVirtualShadowMaps;
             bool localScope = NormalizeLightScope(m_LightScope) == VSMDebugLightScope.Local;
-            if (prototypeEnabled
+            if (vsmEnabled
                 && VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform())
             {
                 if (localScope)

@@ -103,18 +103,20 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void CascadedShadowSettingsVolume_VirtualShadowMapPrototypeDefaultsOff()
+        public void CascadedShadowSettingsVolume_VirtualShadowMapIsSoleDefault()
         {
             var volume = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
 
             try
             {
                 Assert.That(volume.enableVirtualShadowMapPrototype, Is.Not.Null);
-                Assert.That(volume.enableVirtualShadowMapPrototype.value, Is.False);
-
-                volume.enableVirtualShadowMapPrototype.value = true;
-
                 Assert.That(volume.enableVirtualShadowMapPrototype.value, Is.True);
+                Assert.That(volume.UseVirtualShadowMaps, Is.True);
+
+                volume.enableVirtualShadowMapPrototype.value = false;
+
+                Assert.That(volume.UseVirtualShadowMaps, Is.True,
+                    "VSM remains the sole shadow path even when legacy assets deserialize enableVirtualShadowMapPrototype=false.");
             }
             finally
             {

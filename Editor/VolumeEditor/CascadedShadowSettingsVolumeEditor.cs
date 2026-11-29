@@ -22,7 +22,7 @@ namespace VividRP.Editor
         }
 
         private static readonly GUIContent s_StateLabel =
-            EditorGUIUtility.TrTextContent("State", "When enabled, VividRP renders cascaded shadow maps for the main directional light.");
+            EditorGUIUtility.TrTextContent("Directional Shadows", "When enabled, VividRP renders directional Virtual Shadow Maps for the main directional light.");
         private static readonly GUIContent s_EnableVirtualShadowMapPrototypeLabel =
             EditorGUIUtility.TrTextContent(
                 "Enable Virtual Shadow Map Prototype",
@@ -148,7 +148,6 @@ namespace VividRP.Editor
         public override void OnInspectorGUI()
         {
             PropertyField(m_EnableCSM, s_StateLabel);
-            PropertyField(m_EnableVirtualShadowMapPrototype, s_EnableVirtualShadowMapPrototypeLabel);
             PropertyField(m_VirtualShadowMapLocalLights);
             PropertyField(m_VirtualShadowMapLocalResolution);
             PropertyField(m_VirtualShadowMapResolutionLodBiasLocal);
@@ -175,32 +174,9 @@ namespace VividRP.Editor
             PropertyField(m_MaxShadowDistance, s_MaxShadowDistanceLabel);
             PropertyField(m_ScreenSpaceShadowDenoise, s_ScreenSpaceShadowDenoiseLabel);
 
-            DrawSectionHeader("Directional Light");
-            DrawWorkingUnitField();
-
-            EditorGUI.BeginChangeCheck();
-            PropertyField(m_CascadeCount, s_CascadeCountLabel);
-            if (EditorGUI.EndChangeCheck())
-                NormalizeCascadeSplitOrdering();
-
-            using (new EditorGUI.IndentLevelScope())
-            {
-                var splitParameters = GetCascadeSplitParameters();
-                var borderParameters = GetCascadeBorderParameters();
-                var activeSplitCount = Mathf.Max(0, GetCascadeCount() - 1);
-                for (var i = 0; i < activeSplitCount; i++)
-                    DrawCascadeSplitField(splitParameters, i, activeSplitCount);
-
-                EditorGUILayout.Space();
-                for (var i = 0; i < GetCascadeCount(); i++)
-                    DrawCascadeBorderField(borderParameters, splitParameters, i, GetCascadeCount());
-            }
-
-            DrawCascadePreview();
-
             DrawSectionHeader("Per Light");
             EditorGUILayout.HelpBox(
-                "Screen Space Quality, Cascade Resolution, Depth Bias, Normal Bias, and Slope-Scale Depth Bias are configured on the shadow-casting directional light. VSM applies those biases at the receiver in virtual-texel units; PCF and transition settings above are independent of CSM quality. When Screen Space Quality is set to Very High (VividRP PCSS), blocker and filter tuning also lives on that light.",
+                "Virtual Shadow Maps (VSM) is VividRP's unified shadow path for Directional, Point, Spot, and Area lights. Shadow resolution, angular diameter, depth bias, normal bias, and slope bias are configured on each shadow-casting light.",
                 MessageType.Info);
         }
 
@@ -546,13 +522,18 @@ namespace VividRP.Editor
             VolumeProfile profile,
             bool requireOverride)
         {
-            return profile != null
-                && profile.TryGet(out CascadedShadowSettingsVolume settings)
-                && settings != null
-                && settings.active
-                && settings.enableVirtualShadowMapPrototype.value
-                && (!requireOverride
-                    || settings.enableVirtualShadowMapPrototype.overrideState);
+            if (profile == null
+                || !profile.TryGet(out CascadedShadowSettingsVolume settings)
+                || settings == null
+                || !settings.active)
+            {
+                return false;
+            }
+
+            bool directionalOn = settings.enableCSM.value && (!requireOverride || settings.enableCSM.overrideState);
+            bool localOn = settings.virtualShadowMapLocalLights.value && (!requireOverride || settings.virtualShadowMapLocalLights.overrideState);
+            bool legacyVsmOn = settings.enableVirtualShadowMapPrototype.value && (!requireOverride || settings.enableVirtualShadowMapPrototype.overrideState);
+            return directionalOn || localOn || legacyVsmOn;
         }
     }
 }

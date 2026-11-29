@@ -544,7 +544,7 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             if (csmSettings != null
-                && csmSettings.enableVirtualShadowMapPrototype.value
+                && csmSettings.UseVirtualShadowMaps
                 && VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform()
                 && VirtualShadowMapPrototypeRuntime.IsFramePrepared
                 && m_VSMPhysicalPagePool.IsValid()
@@ -667,7 +667,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             if (!m_DepthTexture.innerHandle.IsValid()
                 || !m_GBuffer1.innerHandle.IsValid()
-                || !m_CSMShadowAtlas.innerHandle.IsValid()
+                || (!m_VirtualShadowMapPrototypeActive && !m_CSMShadowAtlas.innerHandle.IsValid())
                 || !m_DirectionalShadowTexture.innerHandle.IsValid())
                 return;
 
@@ -927,7 +927,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, DepthTextureId, m_DepthTexture.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, GBuffer1Id, m_GBuffer1.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, CSMShadowAtlasId, m_CSMShadowAtlas.innerHandle);
+            if (m_CSMShadowAtlas.innerHandle.IsValid())
+                cmd.SetComputeTextureParam(m_ResolveCompute, kernel, CSMShadowAtlasId, m_CSMShadowAtlas.innerHandle);
             cmd.SetComputeTextureParam(
                 m_ResolveCompute,
                 kernel,

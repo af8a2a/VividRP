@@ -5,6 +5,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Hair/VividStrandHairCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividHairFurBSDF.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapWorldSample.hlsl"
 
 #if !defined(VIVID_STANDALONE_DXC)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
@@ -367,9 +368,17 @@ float3 RotateAroundY(float3 v, float radians)
     return float3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
 }
 
-// World-space CSM lookup at strand vertex position (never samples opaque screen-space shadow buffer).
+// World-space directional shadow lookup at strand vertex position (never samples opaque screen-space shadow buffer).
 float SampleHairWorldSpaceCSM(float3 positionWS, float3 fallbackNormalWS)
 {
+    if (_VSMWorldSampleEnabled != 0)
+    {
+        float camDistVsm = length(positionWS - _HairCameraPosWS);
+        if (_CSMMaxShadowDistance > 0.0f && camDistVsm > _CSMMaxShadowDistance)
+            return 1.0f;
+        return VividSampleDirectionalVSMWorldSpace(positionWS, fallbackNormalWS, max(_CSMNormalBias, 0.5f));
+    }
+
     if (_CSMCascadeCount <= 0 || _CSMCascadeResolution <= 0)
         return 1.0f;
 

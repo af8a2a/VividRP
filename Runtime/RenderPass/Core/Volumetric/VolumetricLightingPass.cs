@@ -180,6 +180,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_PunctualLightCount;
         private int m_AreaLightCount;
         private int m_MainDirectionalLightIndex = -1;
+        private VividShadowData m_ShadowData;
+        private bool m_VSMWorldSamplePrepared;
+        private TextureHandle m_VSMWorldPoolHandle;
         private int m_ClusterTileSize = LightGridPass.ClusterTileSize;
         private int m_ClusterSliceCount = LightGridPass.ClusterSliceCount;
         private int m_ClusterTileCountX = 1;
@@ -416,6 +419,8 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             var shadowData = frameData.GetOrCreate<VividShadowData>();
+            m_ShadowData = shadowData;
+            m_VSMWorldSamplePrepared = VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData, out m_VSMWorldPoolHandle);
             if (!shadowData.isCSMActive)
                 return;
 
@@ -470,7 +475,10 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private void BindDirectionalShadowParameters(ComputePassContext context, ComputeCommandBuffer cmd, int kernel)
         {
-            var hasCSMShadowAtlas = !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas)
+            VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.Bind(
+                cmd, m_Shader, kernel, m_ShadowData, m_VSMWorldSamplePrepared, m_VSMWorldPoolHandle);
+            bool vsmActive = m_VSMWorldSamplePrepared && m_ShadowData != null && m_ShadowData.virtualShadowMapRendered;
+            var hasCSMShadowAtlas = !vsmActive && !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas)
                 && m_CSMShadowAtlas?.innerHandle.IsValid() == true
                 && m_CSMCascadeCount > 0;
 

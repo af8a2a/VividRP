@@ -159,7 +159,7 @@ namespace VividRP.Runtime.RenderPass.Core
             var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
             var shadow = frameData.GetOrCreate<VividShadowData>();
             m_LevelHintShadowData = shadow;
-            if (settings == null || !settings.enableVirtualShadowMapPrototype.value || !shadow.isCSMActive
+            if (settings == null || !settings.UseVirtualShadowMaps || !shadow.isCSMActive
                 || !VirtualShadowMapPrototypeRuntime.HasPageRequestResources
                 || !VirtualShadowMapPrototypeRuntime.IsFramePrepared) return;
             m_CameraId = camera.camera != null ? EntityId.ToULong(camera.camera.GetEntityId()) : 0ul;

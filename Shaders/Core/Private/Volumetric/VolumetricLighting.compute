@@ -7,6 +7,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/LightingLoop.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/Volumetric/VBuffer.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapWorldSample.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GeometricTools.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/VolumeRendering.hlsl"
@@ -405,7 +406,29 @@ float SampleDirectionalShadow(uint2 vBufferPixel, uint lightIndex, DirectionalLi
     if (shadowDimmer <= 0.0)
         return 1.0;
 
-    float shadow = EvaluateDirectionalCSMShadow(vBufferPixel, samplePositionWS, rayDirectionWS);
+    float shadow;
+    if (_VSMWorldSampleEnabled != 0)
+    {
+        shadow = VividSampleDirectionalVSMWorldSpace(samplePositionWS, -rayDirectionWS, _CSMNormalBias);
+        float pixelDistance = length(samplePositionWS - _WorldSpaceCameraPos);
+        if (_CSMMaxShadowDistance > 0.0 && pixelDistance >= _CSMMaxShadowDistance)
+        {
+            shadow = 1.0;
+        }
+        else if (_CSMMaxShadowDistance > 0.0)
+        {
+            float fadeStart = _CSMMaxShadowDistance * 0.9;
+            if (pixelDistance > fadeStart)
+            {
+                float distanceFade = 1.0 - saturate((pixelDistance - fadeStart) / max(_CSMMaxShadowDistance - fadeStart, 1e-4));
+                shadow = lerp(1.0, shadow, distanceFade);
+            }
+        }
+    }
+    else
+    {
+        shadow = EvaluateDirectionalCSMShadow(vBufferPixel, samplePositionWS, rayDirectionWS);
+    }
     return lerp(1.0, shadow, shadowDimmer);
 }
 

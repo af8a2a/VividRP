@@ -336,7 +336,9 @@ namespace VividRP.Runtime
             RenderGraphTexture csmShadowAtlas,
             VividShadowData shadowData)
         {
-            var hasCSMShadowAtlas = shadowData != null
+            VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.Bind(cmd, m_ComputeShader, kernel, shadowData);
+            var vsmActive = shadowData != null && shadowData.virtualShadowMapRendered;
+            var hasCSMShadowAtlas = !vsmActive && shadowData != null
                                     && shadowData.isCSMActive
                                     && csmShadowAtlas?.innerHandle.IsValid() == true;
             var cascadeCount = hasCSMShadowAtlas
@@ -370,7 +372,7 @@ namespace VividRP.Runtime
             cmd.SetComputeMatrixArrayParam(m_ComputeShader, CSMViewProjMatricesId, m_CSMViewProjMatrices);
             cmd.SetComputeVectorArrayParam(m_ComputeShader, CSMCascadeSpheresId, m_CSMCascadeSpheres);
             cmd.SetComputeIntParam(m_ComputeShader, CSMCascadeCountId, cascadeCount);
-            cmd.SetComputeFloatParam(m_ComputeShader, CSMNormalBiasId, hasCSMShadowAtlas ? Mathf.Max(shadowData.normalBias, 0.0f) : 0.0f);
+            cmd.SetComputeFloatParam(m_ComputeShader, CSMNormalBiasId, (hasCSMShadowAtlas || vsmActive) ? Mathf.Max(shadowData.normalBias, 0.0f) : 0.0f);
             cmd.SetComputeIntParam(m_ComputeShader, CSMCascadeResolutionId, hasCSMShadowAtlas ? Mathf.Max(shadowData.cascadeResolution, 1) : 0);
             cmd.SetComputeVectorParam(m_ComputeShader, CSMCascadeWorldTexelSizesId, m_CSMCascadeWorldTexelSizes);
         }

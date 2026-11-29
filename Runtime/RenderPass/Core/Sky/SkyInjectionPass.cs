@@ -54,6 +54,10 @@ namespace VividRP.Runtime.RenderPass.Core
             var cameraData = frameData?.GetOrCreate<VividCameraData>();
             ConfigureRenderTargets(cameraData);
 
+            var shadowData = frameData != null && frameData.Contains<VividShadowData>()
+                ? frameData.Get<VividShadowData>() : null;
+            VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData);
+
             m_ShouldInject = SkyManager.PrepareSkyInjection(
                 frameData,
                 m_ColorTarget,

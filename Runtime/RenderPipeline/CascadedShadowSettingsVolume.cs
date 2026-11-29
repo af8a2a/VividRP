@@ -5,7 +5,7 @@ using UnityEngine.Rendering;
 namespace VividRP.Runtime
 {
     [Serializable]
-    [VolumeComponentMenu("VividRP/Shadows/Cascaded Shadow Maps")]
+    [VolumeComponentMenu("VividRP/Shadows/Virtual Shadow Maps")]
     public sealed class CascadedShadowSettingsVolume : VolumeComponent
     {
         public const int MinShadowResolution = 512;
@@ -18,8 +18,11 @@ namespace VividRP.Runtime
         public const float DefaultCascadeBorder = 0.2f;
 
         public BoolParameter enableCSM = new(false);
-        [Tooltip("Experimental directional-light virtual shadow map. Unity Renderer casters require a VSM-compatible ShadowCaster pass; incompatible content and unsupported platforms fail closed to CSM.")]
-        public BoolParameter enableVirtualShadowMapPrototype = new(false);
+        // Legacy serialized field kept for VolumeProfile asset compatibility.
+        // VividRP now uses Virtual Shadow Maps as the sole default shadow path.
+        [HideInInspector]
+        public BoolParameter enableVirtualShadowMapPrototype = new(true);
+        internal bool UseVirtualShadowMaps => true;
         [Tooltip("Unified Point/Spot local-light Virtual Shadow Maps.")]
         public BoolParameter virtualShadowMapLocalLights = new(true);
         [Tooltip("Maximum virtual shadow resolution per Point face / Spot light. Rounded up to a power of two (default 4096 = 32x32 pages, 6 mips).")]

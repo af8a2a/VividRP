@@ -391,11 +391,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VirtualShadowMapPrototypeCacheKey = default;
             m_IsActive = false;
             var shadowSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
-            if (shadowSettings == null || !shadowSettings.enableVirtualShadowMapPrototype.value)
-            {
-                VirtualShadowMapPerformanceThrottle.Disable();
-                return;
-            }
             m_PageUpdateBudget = 0; // UE produces all requested dirty pages; throttle request resolution instead.
             m_RasterVertexBudget = 0; // Vertex quotas are not UE Nanite load/time feedback.
             var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
@@ -699,9 +694,8 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             m_UseGPUCacheInvalidation = false;
             var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
-            bool prototypeEnabled = settings != null
-                && settings.enableVirtualShadowMapPrototype.value;
-            if (!prototypeEnabled
+            bool vsmEnabled = settings != null && settings.UseVirtualShadowMaps;
+            if (!vsmEnabled
                 || (!m_HasUnityShadowCasters && !m_HasMeshletShadowCasters))
             {
                 return;
@@ -2373,7 +2367,8 @@ namespace VividRP.Runtime.RenderPass.Core
             ContextContainer frameData,
             CascadedShadowSettingsVolume settings)
         {
-            if (settings == null || !settings.virtualShadowMapLocalLights.value
+            bool localLightsEnabled = settings == null || (settings.active && settings.virtualShadowMapLocalLights.value);
+            if (!localLightsEnabled
                 || frameData == null || cameraData?.camera == null
                 || !VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform()
                 || m_VirtualShadowMapPageManagementCompute == null
@@ -2386,6 +2381,15 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 return;
             }
+
+            int localResolution = settings != null ? settings.virtualShadowMapLocalResolution.value : 4096;
+            float localLodBias = settings != null ? settings.virtualShadowMapResolutionLodBiasLocal.value : 0f;
+            float distantThreshold = settings != null ? settings.virtualShadowMapDistantLightPixelThreshold.value : 128f;
+            int distantRefreshBudget = settings != null ? settings.virtualShadowMapDistantLightRefreshBudget.value : 8;
+            int physicalPageBudget = settings != null ? settings.virtualShadowMapPhysicalPageBudget.value : 256;
+            float localFineQuota = settings != null ? settings.virtualShadowMapLocalFinePageQuotaRatio.value : 0.85f;
+            bool pagePressure = settings == null || settings.virtualShadowMapPagePressure.value;
+            bool cullBackfacing = settings == null || settings.virtualShadowMapCullBackfacingPixels.value;
 
             var renderingData = frameData.GetOrCreate<VividRenderingData>();
             var shadowData = frameData.GetOrCreate<VividShadowData>();
@@ -2415,9 +2419,9 @@ namespace VividRP.Runtime.RenderPass.Core
             var registry = VirtualShadowMapPrototypeRuntime.Registry;
             int localCount = localGrid.CollectLocalLights(
                 lightData, cameraData,
-                settings.virtualShadowMapLocalResolution.value,
-                settings.virtualShadowMapResolutionLodBiasLocal.value,
-                settings.virtualShadowMapDistantLightPixelThreshold.value,
+                localResolution,
+                localLodBias,
+                distantThreshold,
                 useReceiverMask: true);
             if (localCount <= 0)
                 return;
@@ -2427,10 +2431,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 directionalLayout: null,
                 localGrid.CollectedDescriptors,
                 localCount,
-                settings.virtualShadowMapDistantLightRefreshBudget.value);
+                distantRefreshBudget);
 
-            if (!localGrid.PrepareForPass(this, registry, clustered, cameraData,
-                settings.virtualShadowMapResolutionLodBiasLocal.value))
+            if (!localGrid.PrepareForPass(this, registry, clustered, cameraData, localLodBias))
             {
                 return;
             }
@@ -2438,22 +2441,23 @@ namespace VividRP.Runtime.RenderPass.Core
             if (!VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.PrepareForPass(
                 this,
                 registry,
-                settings.virtualShadowMapPhysicalPageBudget.value,
-                settings.virtualShadowMapLocalFinePageQuotaRatio.value,
-                settings.virtualShadowMapPagePressure.value))
+                physicalPageBudget,
+                localFineQuota,
+                pagePressure))
             {
                 localGrid.Disable();
                 return;
             }
 
-            if (!VirtualShadowMapPrototypeRuntime.EnsureLocalRasterTargets(settings.virtualShadowMapLocalResolution.value))
+            if (!VirtualShadowMapPrototypeRuntime.EnsureLocalRasterTargets(localResolution))
             {
                 localGrid.Disable();
                 VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.Disable();
                 return;
             }
 
-            if (VirtualShadowMapPerformanceThrottle.Prepare(settings, m_VirtualShadowMapPageManagementCompute)
+            if (settings != null
+                && VirtualShadowMapPerformanceThrottle.Prepare(settings, m_VirtualShadowMapPageManagementCompute)
                 && VirtualShadowMapPerformanceThrottle.Enabled
                 && VirtualShadowMapPerformanceThrottle.PrepareLocal(registry.ProjectionCount))
             {
@@ -2473,8 +2477,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ReceiverViewProjection = cameraData.GetGPUViewProjectionMatrix(renderIntoTexture: true);
             m_ReceiverWidth = cameraData.actualWidth;
             m_ReceiverHeight = cameraData.actualHeight;
-            m_CullBackfacingPixels = settings.virtualShadowMapCullBackfacingPixels.value;
-            m_PagePressureEnabled = settings.virtualShadowMapPagePressure.value;
+            m_CullBackfacingPixels = cullBackfacing;
+            m_PagePressureEnabled = pagePressure;
             var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
             bool forceLocalStaticDirty = registry.RequiresRemap
                 || registry.DistantRefreshedThisFrame > 0

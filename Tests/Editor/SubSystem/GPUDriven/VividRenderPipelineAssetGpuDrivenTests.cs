@@ -503,14 +503,11 @@ namespace VividRP.Editor.Tests
             string conventional = ReadRuntimeSource("Runtime", "RenderPass", "Core", "CSMShadowPass.cs");
             string virtualPass = ReadRuntimeSource("Runtime", "SubSystem", "VirtualShadowMap", "RenderPass", "VSMShadowPass.cs");
             string prepare = SliceSource(common, "bool TryPrepareMeshletShadowDraws(", "bool TryPrepareMeshletShadowPoolDraws(");
-            string draw = SliceSource(conventional, "private void DrawConventionalShadowMap(", "private void BuildShadowCullingContext(");
             string virtualDraw = SliceSource(virtualPass, "private bool DrawVirtualShadowMapPrototypePages(", "private void BindVirtualShadowMapPageManagementBuffers(");
             StringAssert.Contains("system.CompleteShadowDrawSet(", prepare);
             StringAssert.Contains("m_PrimitiveShadowDrawSet", prepare);
             StringAssert.DoesNotContain("system.CullShadowCascades(", prepare);
-            StringAssert.Contains("meshletContext.AggregateDrawSet", draw);
-            StringAssert.DoesNotContain("meshletContext.StaticDrawSet", draw);
-            StringAssert.DoesNotContain("meshletContext.DynamicDrawSet", draw);
+            StringAssert.DoesNotContain("DrawConventionalShadowMap", conventional);
             StringAssert.Contains("meshletContext.StaticDrawSet", virtualDraw);
             StringAssert.Contains("meshletContext.DynamicDrawSet", virtualDraw);
             StringAssert.DoesNotContain("meshletContext.AggregateDrawSet", virtualDraw);
@@ -521,129 +518,32 @@ namespace VividRP.Editor.Tests
         {
             string source = ReadRuntimeSource("Runtime", "SubSystem", "VirtualShadowMap", "RenderPass", "VSMShadowPass.cs");
             string common = ReadRuntimeSource("Runtime", "RenderPass", "Core", "ShadowCasterPass.cs");
-            string conventional = ReadRuntimeSource("Runtime", "RenderPass", "Core", "CSMShadowPass.cs");
             string prepare = SliceSource(source, "public override void Prepare(", "public override void Record(");
             string prepareVsm = SliceSource(source, "private void PrepareVirtualShadowMapPrototype(", "internal static bool ShouldPrepareVirtualShadowMapPrototype(");
             string recordMeshlets = SliceSource(common, "bool TryPrepareMeshletShadowDraws(", "static bool HasMeshletShadowShaderResources(");
             Assert.That(prepare.IndexOf("base.Prepare(frameData)"), Is.LessThan(prepare.IndexOf("PrepareVirtualShadowMapPrototype(")));
             StringAssert.Contains("BuildLODSelectionContext(out m_ShadowLODSelectionContext)", common);
-            StringAssert.Contains("BuildShadowCullingContext(", conventional);
             StringAssert.Contains("cameraData.camera.cullingMask", prepareVsm);
             StringAssert.Contains("Projections.Generation", prepareVsm);
             StringAssert.Contains("PrepareClipmaps(clipmaps)", prepareVsm);
             StringAssert.DoesNotContain("m_ShadowLODSelectionContext", prepareVsm);
             StringAssert.Contains("m_ClipmapCullingContexts", source);
             StringAssert.Contains("m_ClipmapLODContext", source);
-            StringAssert.Contains("m_ShadowLODSelectionContext", conventional);
-            StringAssert.Contains("m_ShadowCullingContexts", conventional);
             StringAssert.DoesNotContain("BuildLODSelectionContext", recordMeshlets);
             StringAssert.DoesNotContain("BuildShadowCullingContext(", recordMeshlets);
         }
 
         [Test]
-        public void CSMShadowPass_DrawsUnityAndMeshletCastersWithOneMatrixArrayAndPerCascadeSlices()
+        public void CSMShadowPass_IsRetiredNoOpCompatibilityShim()
         {
-            string source = ReadRuntimeSource(
-                "Runtime",
-                "RenderPass",
-                "Core",
-                "CSMShadowPass.cs");
-            string shaderVariables = ReadRuntimeSource(
-                "Shaders",
-                "Core",
-                "Public",
-                "ShaderVariablesGlobal.hlsl");
-            string record = SliceSource(
-                source,
-                "public override void Record(",
-                "private void DrawMeshletShadowCascade(");
-            string conventionalDraw = SliceSource(
-                source,
-                "private void DrawConventionalShadowMap(",
-                "private void BuildShadowCullingContext(");
-            string drawMeshletShadowCascade = SliceSource(
-                source,
-                "private void DrawMeshletShadowCascade(",
-                "private void DrawConventionalShadowMap(");
-            string buildCullingContext = SliceSource(
-                source,
-                "private void BuildShadowCullingContext(",
-                "private static Matrix4x4 BuildShadowViewProjectionMatrix(");
-
+            string source = ReadRuntimeSource("Runtime", "RenderPass", "Core", "CSMShadowPass.cs");
             StringAssert.Contains("m_ShadowAtlas.desc.Dimension = TextureDimension.Tex2DArray", source);
             StringAssert.Contains("m_ShadowAtlas.desc.Slices = VividShadowData.MaxCascadeCount", source);
-            StringAssert.Contains("ConstantBuffer.PushGlobal(", record);
-            StringAssert.Contains("ShadowMatricesConstantBufferId", record);
-            StringAssert.Contains("CBUFFER_START(ShaderVariablesShadowMatrices)", shaderVariables);
-            StringAssert.Contains("float4x4 _VividShadowVP[4]", shaderVariables);
-            StringAssert.DoesNotContain("SetGlobalMatrixArray", record);
-            StringAssert.Contains("depthSlice: cascadeIndex", conventionalDraw);
-            StringAssert.DoesNotContain("RenderBufferLoadAction.DontCare", conventionalDraw);
-            StringAssert.Contains(
-                "SetGlobalInt(ShadowCascadeIndexId, cascadeIndex)",
-                conventionalDraw);
-            StringAssert.DoesNotContain("SetViewProjectionMatrices", record);
-            StringAssert.DoesNotContain("SetViewport", record);
-            StringAssert.DoesNotContain("EnableScissorRect", record);
-            StringAssert.Contains("m_ShadowData.viewMatrices", buildCullingContext);
-            StringAssert.Contains("m_ShadowData.projMatrices", buildCullingContext);
-            StringAssert.Contains(
-                "nativeCmd.DrawRendererList(rendererList)",
-                conventionalDraw);
-            StringAssert.Contains("DrawMeshletShadowCascade(", conventionalDraw);
-            StringAssert.Contains(
-                "GPUDrivenVirtualTextureBindingUtility.BindSpaceProperties(",
-                drawMeshletShadowCascade);
-        }
-
-        [Test]
-        public void CSMShadowPass_SetsPerDrawStateWithoutReuploadingShadowMatrices()
-        {
-            string source = ReadRuntimeSource(
-                "Runtime",
-                "RenderPass",
-                "Core",
-                "CSMShadowPass.cs");
-            string prepare = SliceSource(
-                ReadRuntimeSource("Runtime", "RenderPass", "Core", "ShadowCasterPass.cs"),
-                "bool TryPrepareMeshletShadowDraws(",
-                "bool TryPrepareMeshletShadowPoolDraws(");
-            string draw = SliceSource(
-                source,
-                "private void DrawMeshletShadowCascade(",
-                "private void DrawConventionalShadowMap(");
-
-            StringAssert.Contains(
-                "m_DrawProperties.SetInteger(ShadowCascadeIndexId, cascadeIndex)",
-                draw);
-            StringAssert.DoesNotContain("ShadowMatricesConstantBufferId", draw);
-            StringAssert.DoesNotContain("SetGlobalMatrixArray", draw);
-            StringAssert.Contains("BindSpaceProperties", draw);
-            StringAssert.Contains("VirtualTextureSpaceBinding", prepare);
-        }
-
-        [Test]
-        public void CSMShadowPass_UsesPerCascadeSplitDataWithoutBatchShadowCulling()
-        {
-            string csmSource = ReadRuntimeSource(
-                "Runtime",
-                "RenderPass",
-                "Core",
-                "CSMShadowPass.cs");
-            string recorderSource = ReadRuntimeSource(
-                "Runtime",
-                "RenderGraph",
-                "PassRecorder.Execution.cs");
-            string shadowDataSource = ReadRuntimeSource(
-                "Runtime",
-                "RenderGraph",
-                "FrameContext",
-                "VividShadowData.cs");
-
-            StringAssert.Contains("settings.splitData = shadowData.splitData[i]", csmSource);
-            StringAssert.Contains("settings.splitIndex = -1", csmSource);
-            StringAssert.DoesNotContain("CullShadowCasters", recorderSource);
-            StringAssert.DoesNotContain("CullShadowCasters", shadowDataSource);
+            StringAssert.Contains("m_ShadowAtlas.desc.Width = 1;", source);
+            StringAssert.Contains("m_ShadowAtlas.desc.Height = 1;", source);
+            StringAssert.DoesNotContain("DrawConventionalShadowMap", source);
+            StringAssert.DoesNotContain("DrawRendererList", source);
+            StringAssert.DoesNotContain("DrawProceduralIndirect", source);
         }
 
         [Test]
@@ -842,13 +742,12 @@ namespace VividRP.Editor.Tests
             string virtualPass = ReadRuntimeSource("Runtime", "SubSystem", "VirtualShadowMap", "RenderPass", "VSMShadowPass.cs");
             string conventional = ReadRuntimeSource("Runtime", "RenderPass", "Core", "CSMShadowPass.cs");
             string record = SliceSource(virtualPass, "public override void Record(", "private bool RecordReceiverPageRequests(");
-            string fallback = SliceSource(conventional, "public override void Record(", "private void DrawMeshletShadowCascade(");
             StringAssert.Contains("m_ShadowData.virtualShadowMapRendered = RecordReceiverPageRequests(nativeCmd)", record);
             StringAssert.Contains("&& DrawVirtualShadowMapPrototypePages(", record);
             StringAssert.Contains("VirtualShadowMapPrototypeRuntime.MarkFallback(", record);
             StringAssert.Contains("VirtualShadowMapPrototypeRuntime.MarkActive()", virtualPass);
-            Assert.That(fallback.IndexOf("m_ShadowData.virtualShadowMapRendered"), Is.LessThan(fallback.IndexOf("DrawConventionalShadowMap(")));
             StringAssert.DoesNotContain("VirtualShadowMapPrototypeRuntime", conventional);
+            StringAssert.DoesNotContain("DrawConventionalShadowMap", conventional);
             StringAssert.DoesNotContain("DrawConventionalShadowMap", virtualPass);
         }
 
@@ -996,12 +895,10 @@ namespace VividRP.Editor.Tests
         public void VSMQuality_KeepsCasterDepthUnbiasedAndBindsReceiverControls()
         {
             string pass = ReadRuntimeSource("Runtime", "SubSystem", "VirtualShadowMap", "RenderPass", "VSMShadowPass.cs");
-            string conventional = ReadRuntimeSource("Runtime", "RenderPass", "Core", "CSMShadowPass.cs");
             string record = SliceSource(pass, "public override void Record(", "private bool RecordReceiverPageRequests(");
             Assert.That(record.IndexOf("SetGlobalDepthBias(0.0f, 0.0f)"), Is.GreaterThanOrEqualTo(0));
             Assert.That(record.IndexOf("DrawVirtualShadowMapPrototypePages("), Is.GreaterThan(record.IndexOf("SetGlobalDepthBias(0.0f, 0.0f)")));
             StringAssert.DoesNotContain("SetGlobalDepthBias(1.0f", pass);
-            StringAssert.Contains("SetGlobalDepthBias(1.0f, m_SlopeScaleDepthBias)", conventional);
             string prepare = SliceSource(pass, "private void PrepareVirtualShadowMapPrototype(", "internal static bool ShouldPrepareVirtualShadowMapPrototype(");
             StringAssert.DoesNotContain("m_SlopeScaleDepthBias", prepare);
             string resolve = ReadRuntimeSource("Runtime", "RenderPass", "Core", "CSMShadowResolvePass.cs");

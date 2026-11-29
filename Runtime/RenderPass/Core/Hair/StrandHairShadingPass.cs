@@ -171,6 +171,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private float m_CSMMaxShadowDistance;
         private int m_CSMCascadeResolution;
         private float m_CSMNormalBias;
+        private VividShadowData m_ShadowData;
+        private bool m_VSMWorldSamplePrepared;
+        private TextureHandle m_VSMWorldPoolHandle;
 
         public static float GlobalSelfShadowExtinction { get; set; } = DefaultSelfShadowExtinction;
         public static bool EnableClusteredLightGrid { get; set; } = true;
@@ -449,23 +452,32 @@ namespace VividRP.Runtime.RenderPass.Core
             m_CSMMaxShadowDistance = 0.0f;
             m_CSMCascadeResolution = 0;
             m_CSMNormalBias = 0.0f;
+            m_ShadowData = null;
+            m_VSMWorldSamplePrepared = false;
 
-            bool hasBoundCsmAtlas = !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas);
-            if (!hasBoundCsmAtlas || !frameData.Contains<VividShadowData>())
+            if (!frameData.Contains<VividShadowData>())
                 return;
 
             var shadowData = frameData.Get<VividShadowData>();
-            if (shadowData != null && shadowData.cascadeCount > 0 && shadowData.cascadeResolution > 0)
+            m_ShadowData = shadowData;
+            m_VSMWorldSamplePrepared = VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData, out m_VSMWorldPoolHandle);
+
+            if (shadowData != null && shadowData.isCSMActive)
             {
-                m_CSMCascadeCount = Mathf.Min(shadowData.cascadeCount, VividShadowData.MaxCascadeCount);
                 m_CSMMaxShadowDistance = Mathf.Max(shadowData.maxShadowDistance, 0.0f);
-                m_CSMCascadeResolution = shadowData.cascadeResolution;
                 m_CSMNormalBias = Mathf.Max(shadowData.normalBias, 0.0f);
-                for (int i = 0; i < VividShadowData.MaxCascadeCount; i++)
-                {
-                    m_CSMViewProjMatrices[i] = shadowData.viewProjMatrices[i];
-                    m_CSMCascadeSpheres[i] = shadowData.cascadeSpheres[i];
-                }
+            }
+
+            bool hasBoundCsmAtlas = !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas);
+            if (!hasBoundCsmAtlas || shadowData == null || shadowData.cascadeCount <= 0 || shadowData.cascadeResolution <= 0)
+                return;
+
+            m_CSMCascadeCount = Mathf.Min(shadowData.cascadeCount, VividShadowData.MaxCascadeCount);
+            m_CSMCascadeResolution = shadowData.cascadeResolution;
+            for (int i = 0; i < VividShadowData.MaxCascadeCount; i++)
+            {
+                m_CSMViewProjMatrices[i] = shadowData.viewProjMatrices[i];
+                m_CSMCascadeSpheres[i] = shadowData.cascadeSpheres[i];
             }
         }
 
@@ -546,8 +558,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeVectorParam(m_Compute, ScreenSizeId, m_ScreenSize);
                 cmd.SetComputeMatrixParam(m_Compute, ViewMatrixId, m_ViewMatrix);
 
-                // World-space CSM shadow atlas (m_CSMShadowAtlas is always declared on the pass builder)
-                bool hasBoundCsm = !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas)
+                // World-space directional shadow (VSM primary; CSM fallback only if VSM did not render)
+                VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.Bind(
+                    cmd, m_Compute, activeKernel, m_ShadowData, m_VSMWorldSamplePrepared, m_VSMWorldPoolHandle);
+                bool vsmActive = m_VSMWorldSamplePrepared && m_ShadowData != null && m_ShadowData.virtualShadowMapRendered;
+                bool hasBoundCsm = !vsmActive
+                    && !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas)
                     && m_CSMShadowAtlas != null
                     && m_CSMShadowAtlas.innerHandle.IsValid()
                     && m_CSMCascadeCount > 0
@@ -556,9 +572,9 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.SetComputeTextureParam(m_Compute, activeKernel, CSMShadowAtlasId, m_CSMShadowAtlas.innerHandle);
 
                 cmd.SetComputeIntParam(m_Compute, CSMCascadeCountId, hasBoundCsm ? m_CSMCascadeCount : 0);
-                cmd.SetComputeFloatParam(m_Compute, CSMMaxShadowDistanceId, hasBoundCsm ? m_CSMMaxShadowDistance : 0.0f);
+                cmd.SetComputeFloatParam(m_Compute, CSMMaxShadowDistanceId, (hasBoundCsm || vsmActive) ? m_CSMMaxShadowDistance : 0.0f);
                 cmd.SetComputeIntParam(m_Compute, CSMCascadeResolutionId, hasBoundCsm ? m_CSMCascadeResolution : 0);
-                cmd.SetComputeFloatParam(m_Compute, CSMNormalBiasId, hasBoundCsm ? m_CSMNormalBias : 0.0f);
+                cmd.SetComputeFloatParam(m_Compute, CSMNormalBiasId, (hasBoundCsm || vsmActive) ? m_CSMNormalBias : 0.0f);
                 if (hasBoundCsm)
                 {
                     cmd.SetComputeMatrixArrayParam(m_Compute, CSMViewProjMatricesId, m_CSMViewProjMatrices);

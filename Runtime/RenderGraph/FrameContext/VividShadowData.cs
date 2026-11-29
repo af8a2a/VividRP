@@ -179,17 +179,14 @@ namespace VividRP.Runtime
             }
 
             isCSMActive = true;
-            if (csmSettings.enableVirtualShadowMapPrototype.value)
-            {
-                clipmaps.Update(cameraData.camera.transform.position, light.transform.rotation,
-                    shadowCasterBounds, maxShadowDistance,
-                    VirtualShadowMapProjectionSet.ResolveResolution(csmSettings.virtualShadowMapResolution.value, cascadeResolution),
-                    csmSettings.virtualShadowMapClipmapFirstLevel.value, normalBias,
-                    EntityId.ToULong(cameraData.camera.GetEntityId()), EntityId.ToULong(light.GetEntityId()),
-                    csmSettings.virtualShadowMapTransition.value,
-                    cameraData, csmSettings.virtualShadowMapClipmapLastLevel.value,
-                    csmSettings.virtualShadowMapClipmapZRangeScale.value);
-            }
+            clipmaps.Update(cameraData.camera.transform.position, light.transform.rotation,
+                shadowCasterBounds, maxShadowDistance,
+                VirtualShadowMapProjectionSet.ResolveResolution(csmSettings.virtualShadowMapResolution.value, cascadeResolution),
+                csmSettings.virtualShadowMapClipmapFirstLevel.value, normalBias,
+                EntityId.ToULong(cameraData.camera.GetEntityId()), EntityId.ToULong(light.GetEntityId()),
+                csmSettings.virtualShadowMapTransition.value,
+                cameraData, csmSettings.virtualShadowMapClipmapLastLevel.value,
+                csmSettings.virtualShadowMapClipmapZRangeScale.value);
         }
 
         private static bool TryResolveVisibleMainDirectionalLight(

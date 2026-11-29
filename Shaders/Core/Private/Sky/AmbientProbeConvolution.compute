@@ -32,6 +32,7 @@ RWStructuredBuffer<float4> _DiffuseAmbientProbeOutputBuffer;
 RWStructuredBuffer<uint> _ScratchBuffer;
 
 uniform float4 _FogParameters;
+uniform float4 _AmbientProbeInputScale;
 
 #define _FogDimmer _FogParameters.x
 #define _FogAnisotropy _FogParameters.y
@@ -118,6 +119,8 @@ void KERNEL_NAME(uint dispatchThreadId : SV_DispatchThreadID)
     // Sample once per thread
     float4 value = SAMPLE_TEXTURECUBE_LOD(_AmbientProbeInputCubemap, sampler_LinearClamp, n, mipLevel);
 #endif
+    float3 inputScale = _AmbientProbeInputScale.w > 0.0f ? _AmbientProbeInputScale.rgb : 1.0f.xxx;
+    value.rgb *= inputScale;
 
     float outputSHCoeffs[SH_COEFF_COUNT];
 

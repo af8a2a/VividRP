@@ -7,6 +7,8 @@ namespace VividRP.Runtime
     {
         SkyType Type { get; }
 
+        bool HasPendingBake { get; }
+
         bool IsActive();
 
         int GetSkyHash(in SkyRendererContext context);

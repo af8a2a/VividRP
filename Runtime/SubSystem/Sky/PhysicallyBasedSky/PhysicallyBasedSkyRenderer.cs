@@ -93,12 +93,18 @@ namespace VividRP.Runtime
         private bool m_HasRenderMaterialParameters;
         private bool m_UseLocalSkyPrecomputationForRender;
         private bool m_RuntimeSkyTextureBakeLogged;
+        private bool m_HasPendingBake;
         private readonly MaterialPropertyBlock m_RenderPropertyBlock = new();
         private readonly MaterialPropertyBlock m_SkyBakingPropertyBlock = new();
         private readonly PhysicallyBasedSkyAtmosphereLutCache m_AtmosphereLutCache = new();
         private readonly PhysicallyBasedSkyCelestialBodyBuffer m_CelestialBodyBuffer = new();
 
         public SkyType Type => SkyType.PhysicallyBased;
+
+        public bool HasPendingBake =>
+            m_HasPendingBake
+            || (m_RuntimeSkyCubemap != null && !m_RuntimeSkyCubemap.IsCreated())
+            || (m_AmbientProbeCubemap != null && !m_AmbientProbeCubemap.IsCreated());
 
         public void Build(VividRPCoreResources resources)
         {
@@ -187,6 +193,7 @@ namespace VividRP.Runtime
             var volume = VividVolumeManagerUtility.GetPhysicallyBasedSkyVolume();
             if (!volume || !volume.IsActive())
             {
+                m_HasPendingBake = false;
                 skyData.Reset();
                 return;
             }
@@ -256,7 +263,15 @@ namespace VividRP.Runtime
 
             var useBakedAmbientProbe = CanBakeAmbientProbe()
                                        && m_AmbientProbeCubemap != null
+                                       && m_AmbientProbeCubemap.IsCreated()
                                        && m_AmbientProbeSkyHash == hash;
+            var hasValidRuntimeCubemap = m_RuntimeSkyCubemap != null
+                                         && m_RuntimeSkyCubemap.IsCreated()
+                                         && m_RuntimeSkyHash == skyHash;
+            m_HasPendingBake =
+                m_SkyMaterial != null
+                && m_SkyBakingPass >= 0
+                && (!useBakedAmbientProbe || !hasValidRuntimeCubemap);
 
             skyData.activeSkyType = SkyType.PhysicallyBased;
             skyData.specularCubemap = m_RuntimeSkyCubemap;
@@ -411,6 +426,7 @@ namespace VividRP.Runtime
             m_RuntimeCubemapHasCompletedInitialBake = false;
             m_RuntimeCubemapNeedsInitializationRefresh = false;
             m_AmbientProbeSkyHash = 0;
+            m_HasPendingBake = false;
             m_LocalSkyPrecomputationHash = 0;
             m_HasLocalSkyPrecomputation = false;
             m_ColorTarget = null;

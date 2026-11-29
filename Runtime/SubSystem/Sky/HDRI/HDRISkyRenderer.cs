@@ -39,8 +39,13 @@ namespace VividRP.Runtime
         private float m_RenderRotation;
         private Rect m_RenderViewport;
         private bool m_ShouldRenderSky;
+        private bool m_HasPendingAmbientProbeBake;
 
         public SkyType Type => SkyType.HDRI;
+
+        public bool HasPendingBake =>
+            m_HasPendingAmbientProbeBake
+            || (m_AmbientProbeCubemap != null && !m_AmbientProbeCubemap.IsCreated());
 
         public void Build(VividRPCoreResources resources)
         {
@@ -92,6 +97,7 @@ namespace VividRP.Runtime
             var cubemap = GetSkyCubemap();
             if (cubemap == null)
             {
+                m_HasPendingAmbientProbeBake = false;
                 skyData.Reset();
                 return;
             }
@@ -120,7 +126,12 @@ namespace VividRP.Runtime
 
             var useBakedAmbientProbe = CanBakeAmbientProbe()
                 && m_AmbientProbeCubemap != null
+                && m_AmbientProbeCubemap.IsCreated()
                 && m_AmbientProbeSkyHash == skyHash;
+            m_HasPendingAmbientProbeBake =
+                !useBakedAmbientProbe
+                && m_Material != null
+                && m_AmbientProbeBakingPass >= 0;
 
             skyData.ambientProbeCubemap = useBakedAmbientProbe ? m_AmbientProbeCubemap : cubemap;
             skyData.ambientProbeTint = useBakedAmbientProbe ? Color.white : skyData.tint;
@@ -203,6 +214,7 @@ namespace VividRP.Runtime
 
             m_AmbientProbeBakingPass = -1;
             m_AmbientProbeSkyHash = 0;
+            m_HasPendingAmbientProbeBake = false;
             m_ColorTarget = null;
             m_DepthTexture = null;
             m_RenderCubemap = null;

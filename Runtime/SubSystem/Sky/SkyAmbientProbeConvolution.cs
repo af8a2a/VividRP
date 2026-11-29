@@ -30,6 +30,7 @@ namespace VividRP.Runtime
         private static readonly int VolumetricAmbientProbeOutputBufferId = Shader.PropertyToID("_VolumetricAmbientProbeOutputBuffer");
         private static readonly int VolumetricAmbientProbeBufferId = Shader.PropertyToID("_VolumetricAmbientProbeBuffer");
         private static readonly int FogParametersId = Shader.PropertyToID("_FogParameters");
+        private static readonly int AmbientProbeInputScaleId = Shader.PropertyToID("_AmbientProbeInputScale");
         private static readonly int ScratchBufferId = Shader.PropertyToID("_ScratchBuffer");
         private static readonly int VividAmbientProbeDataId = Shader.PropertyToID("_VividAmbientProbeData");
         private static readonly ProfilingSampler s_ConvolutionMissingBufferSampler = new("SkyAmbientProbeConvolution.Convolve (MissingBuffer)");
@@ -114,7 +115,8 @@ namespace VividRP.Runtime
             Texture sourceCubemap,
             int skyHash,
             Vector4 fogParameters,
-            bool forceRebuild = false)
+            bool forceRebuild = false,
+            Vector4 inputScale = default)
         {
             if (!IsSupported || cmd == null || sourceCubemap == null)
                 return;
@@ -126,10 +128,12 @@ namespace VividRP.Runtime
                 return;
 
             EnsureAmbientProbeBuffers();
+            var effectiveInputScale = inputScale.w > 0.0f ? inputScale : Vector4.one;
 
             using (new ProfilingScope(cmd, GetConvolutionSampler(rebuildReason)))
             {
                 cmd.SetComputeTextureParam(m_ComputeShader, m_Kernel, AmbientProbeInputCubemapId, sourceCubemap);
+                cmd.SetComputeVectorParam(m_ComputeShader, AmbientProbeInputScaleId, effectiveInputScale);
                 if (m_UsesHdrpDiffuseKernel)
                 {
                     cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, AmbientProbeOutputBufferId, m_AmbientProbeCoefficientBuffer);

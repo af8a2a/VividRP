@@ -133,7 +133,7 @@ namespace VividRP.Runtime
                     renderer.UpdateFrameResources(context, s_CachedSkyData, cmd);
                     var skyHash = renderer.GetSkyHash(context);
 
-                    if (NeedsUpdate(activeSkyType, skySettings, skyHash, out forceRebuild))
+                    if (NeedsUpdate(renderer, activeSkyType, skySettings, skyHash, out forceRebuild))
                     {
                         s_CachedSkyData.Reset();
                         renderer.Update(context, s_CachedSkyData, cmd, skyHash, forceRebuild);
@@ -314,11 +314,18 @@ namespace VividRP.Runtime
                 PassRecorder.ImportTexture(texture, handle);
         }
 
-        private static bool NeedsUpdate(SkyType skyType, SkySettingsVolume skySettings, int skyHash, out bool forceRebuild)
+        private static bool NeedsUpdate(ISkyRenderer renderer, SkyType skyType, SkySettingsVolume skySettings, int skyHash, out bool forceRebuild)
         {
             forceRebuild = false;
 
-            if (s_CachedSkyData.activeSkyType != skyType || !HasValidSkyTexture(s_CachedSkyData.specularCubemap))
+            if (s_CachedSkyData.activeSkyType != skyType
+                || !HasValidSkyTexture(s_CachedSkyData.specularCubemap)
+                || !HasValidSkyTexture(s_CachedSkyData.ambientProbeCubemap))
+            {
+                return true;
+            }
+
+            if (renderer != null && renderer.HasPendingBake)
                 return true;
 
             if (s_UpdateRequested)
@@ -430,7 +437,13 @@ namespace VividRP.Runtime
         {
             var useDefaultAmbientProbe = skyData == null || skyData.ambientProbeCubemap == null;
             var fogParameters = BuildVolumetricAmbientProbeFogParameters();
-            var ambientProbeHash = BuildVolumetricAmbientProbeHash(skyData?.ambientProbeHash ?? 0, fogParameters);
+            var inputScale = useDefaultAmbientProbe
+                ? Vector4.one
+                : BuildAmbientProbeInputScale(skyData.ambientProbeTint, skyData.ambientProbeExposure);
+            var ambientProbeHash = BuildVolumetricAmbientProbeHash(
+                skyData?.ambientProbeHash ?? 0,
+                fogParameters,
+                inputScale);
             if (!useDefaultAmbientProbe)
             {
                 s_AmbientProbeConvolution.RequestUpdate(
@@ -438,7 +451,8 @@ namespace VividRP.Runtime
                     skyData.ambientProbeCubemap,
                     ambientProbeHash,
                     fogParameters,
-                    forceRebuild || ForceAmbientProbeConvolutionEveryFrame);
+                    forceRebuild || ForceAmbientProbeConvolutionEveryFrame,
+                    inputScale);
             }
 
             s_AmbientProbeConvolution.BindGlobalBuffer(cmd, useDefaultAmbientProbe);
@@ -507,7 +521,20 @@ namespace VividRP.Runtime
                 0.0f);
         }
 
-        private static int BuildVolumetricAmbientProbeHash(int ambientProbeHash, Vector4 fogParameters)
+        private static Vector4 BuildAmbientProbeInputScale(Color tint, float exposure)
+        {
+            var safeExposure = Mathf.Max(exposure, 0.0f);
+            return new Vector4(
+                Mathf.Max(tint.r, 0.0f) * safeExposure,
+                Mathf.Max(tint.g, 0.0f) * safeExposure,
+                Mathf.Max(tint.b, 0.0f) * safeExposure,
+                1.0f);
+        }
+
+        private static int BuildVolumetricAmbientProbeHash(
+            int ambientProbeHash,
+            Vector4 fogParameters,
+            Vector4 inputScale)
         {
             unchecked
             {
@@ -516,6 +543,9 @@ namespace VividRP.Runtime
                 hash = (hash * 397) ^ fogParameters.y.GetHashCode();
                 hash = (hash * 397) ^ fogParameters.z.GetHashCode();
                 hash = (hash * 397) ^ fogParameters.w.GetHashCode();
+                hash = (hash * 397) ^ inputScale.x.GetHashCode();
+                hash = (hash * 397) ^ inputScale.y.GetHashCode();
+                hash = (hash * 397) ^ inputScale.z.GetHashCode();
                 return hash;
             }
         }

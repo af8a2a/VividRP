@@ -120,7 +120,7 @@ namespace VividRP.Runtime
                 && contentHash == m_CachedContentHash
                 && targetResolution == m_CachedResolution;
             var hasReusableCache =
-                m_ConvolvedCubemapHandle != null
+                (m_ConvolvedCubemapHandle != null && IsConvolvedCubemapValid(targetResolution))
                 || (m_CachedSourceCubemapHandle != null
                     && (cmd == null
                         || !m_GgxConvolution.IsSupported

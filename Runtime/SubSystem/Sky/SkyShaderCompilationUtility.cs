@@ -13,7 +13,7 @@ namespace VividRP.Runtime
             if (!UnityEditor.ShaderUtil.IsPassCompiled(material, passIndex))
             {
                 UnityEditor.ShaderUtil.CompilePass(material, passIndex);
-                return false;
+                return UnityEditor.ShaderUtil.IsPassCompiled(material, passIndex);
             }
 #endif
 

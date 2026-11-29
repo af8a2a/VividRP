@@ -195,9 +195,7 @@ MonoBehaviour:
   m_Name: Indoors RayTracing Profile
   m_EditorClassIdentifier: 
   components:
-  - {fileID: 696833525676062292}
-  - {fileID: -9017800197243233644}
-  - {fileID: -7421438735674079228}
+  - {fileID: 1059898998787134606}
 --- !u!114 &696833525676062292
 MonoBehaviour:
   m_ObjectHideFlags: 3
@@ -315,3 +313,130 @@ MonoBehaviour:
   m_RayMaxIterationsRT:
     m_OverrideState: 0
     m_Value: 48
+--- !u!114 &1059898998787134606
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6ca9934f2bd60cd4fbd861c0d01f0ebe, type: 3}
+  m_Name: ReferencedPathTracingSettingsVolume
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.ReferencedPathTracingSettingsVolume
+  active: 1
+  deterministicSampling:
+    m_OverrideState: 1
+    m_Value: 1
+  fixedSeed:
+    m_OverrideState: 0
+    m_Value: 1267611
+  pathSamplingMode:
+    m_OverrideState: 0
+    m_Value: 0
+  maxBounceCount:
+    m_OverrideState: 1
+    m_Value: 8
+  russianRouletteStartBounce:
+    m_OverrideState: 1
+    m_Value: 5
+  enableReGIR:
+    m_OverrideState: 0
+    m_Value: 1
+  shadingPointLightSelection:
+    m_OverrideState: 0
+    m_Value: 1
+  globalLightProposalProbability:
+    m_OverrideState: 0
+    m_Value: 0.25
+  lightSpatialIndex:
+    m_OverrideState: 0
+    m_Value: 1
+  enableShaderExecutionReordering:
+    m_OverrideState: 0
+    m_Value: 1
+  enableFP16:
+    m_OverrideState: 0
+    m_Value: 0
+  enableRTXTF:
+    m_OverrideState: 0
+    m_Value: 1
+  rtxtfFilter:
+    m_OverrideState: 0
+    m_Value: 1
+  rtxtfGaussianSigma:
+    m_OverrideState: 0
+    m_Value: 0.7
+  targetSampleCount:
+    m_OverrideState: 1
+    m_Value: 512
+  environmentMode:
+    m_OverrideState: 0
+    m_Value: 0
+  environmentLighting:
+    m_OverrideState: 1
+    m_Value: 1
+  environmentCameraVisible:
+    m_OverrideState: 1
+    m_Value: 1
+  environmentSamplingMode:
+    m_OverrideState: 0
+    m_Value: 1
+  environmentEstimatorMode:
+    m_OverrideState: 0
+    m_Value: 0
+  referenceAtmosphereTransportMode:
+    m_OverrideState: 0
+    m_Value: 0
+  referenceAtmosphereCameraVisible:
+    m_OverrideState: 0
+    m_Value: 1
+  referenceAtmosphereHoldout:
+    m_OverrideState: 0
+    m_Value: 0
+  referenceClouds:
+    m_OverrideState: 0
+    m_Value: 0
+  referenceCloudsCameraVisible:
+    m_OverrideState: 0
+    m_Value: 1
+  referenceCloudsHoldout:
+    m_OverrideState: 0
+    m_Value: 0
+  referenceCloudBottomAltitude:
+    m_OverrideState: 0
+    m_Value: 1500
+  referenceCloudThickness:
+    m_OverrideState: 0
+    m_Value: 4000
+  referenceCloudCoverage:
+    m_OverrideState: 0
+    m_Value: 0.55
+  referenceCloudExtinction:
+    m_OverrideState: 0
+    m_Value: 0.001
+  referenceCloudScatteringAlbedo:
+    m_OverrideState: 0
+    m_Value: {r: 0.999, g: 0.999, b: 0.999, a: 1}
+  referenceCloudAnisotropy:
+    m_OverrideState: 0
+    m_Value: 0.7
+  referenceCloudNoiseScale:
+    m_OverrideState: 0
+    m_Value: 8000
+  referenceCloudNoiseSeed:
+    m_OverrideState: 0
+    m_Value: 1337
+  referenceCloudMultipleScatteringMode:
+    m_OverrideState: 0
+    m_Value: 0
+  referenceCloudMultipleScatteringStrength:
+    m_OverrideState: 0
+    m_Value: 0.5
+  referenceGroundCameraVisible:
+    m_OverrideState: 0
+    m_Value: 1
+  referenceGroundHoldout:
+    m_OverrideState: 0
+    m_Value: 0

@@ -4,8 +4,8 @@ using UnityEngine.Rendering;
 
 namespace VividRP.Runtime.VirtualShadowMap
 {
-    // Phase 1: Zero-GC CPU frustum-culled Unity MeshRenderer/SkinnedMeshRenderer rasterizer
-    // for local VSM projections (Point, Spot, LTC Rectangle/Tube AreaLight, Full & Single-Page).
+    // Phase 1 & 2: Zero-GC CPU frustum-culled Unity MeshRenderer/SkinnedMeshRenderer rasterizer
+    // with Static (Slice 1) / Dynamic (Slice 0) layer separation for both Local VSMs and Directional Clipmaps.
     internal sealed class VirtualShadowMapUnityLocalCasterRenderer
     {
         private static readonly int PageTableId = Shader.PropertyToID("_VSMPrototypePageTable");
@@ -18,13 +18,18 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int UnityPageTableBaseId = Shader.PropertyToID("_VSMUnityPageTableBase");
         private static readonly int UnityPagesPerAxisId = Shader.PropertyToID("_VSMUnityPagesPerAxis");
         private static readonly int UnityVirtualResolutionId = Shader.PropertyToID("_VSMUnityVirtualResolution");
+        private static readonly int ProjectionIndexId = Shader.PropertyToID("_VSMProjectionIndex");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
         private static readonly GlobalKeyword CasterKeyword = GlobalKeyword.Create(
             VirtualShadowMapUnityCasterCompatibility.CasterKeywordName);
         private static readonly ProfilingSampler LocalUnityRasterSampler = new("VSM.LocalUnityRaster");
+        private static readonly ProfilingSampler DirUnityRasterSampler = new("VSM.DirectionalUnityRaster");
 
         private readonly Vector4[] m_FrustumPlanes = new Vector4[6];
         private int[] m_VisibleIndices = new int[64];
+
+        internal int LastStaticDrawCalls { get; private set; }
+        internal int LastDynamicDrawCalls { get; private set; }
 
         // Extracts 6 inward-facing Reverse-Z GPU clip-space planes (DX12/Vulkan: x,y in [-w,w], z in [0,w]).
         internal static void ExtractReverseZFrustumPlanes(in Matrix4x4 worldToClip, Vector4[] planes)
@@ -69,6 +74,11 @@ namespace VividRP.Runtime.VirtualShadowMap
                     return false;
             }
 
+            return IntersectsFrustumPlanes(planes, center, radius);
+        }
+
+        internal static bool IntersectsFrustumPlanes(Vector4[] planes, Vector3 center, float radius)
+        {
             for (int p = 0; p < 6; p++)
             {
                 Vector4 plane = planes[p];
@@ -76,10 +86,9 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if (lenSq <= 1e-12f)
                     continue;
                 float dist = plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w;
-                if (dist * dist > radius * radius * lenSq && dist < 0.0f)
+                if (dist < 0.0f && dist * dist > radius * radius * lenSq)
                     return false;
             }
-
             return true;
         }
 
@@ -116,100 +125,96 @@ namespace VividRP.Runtime.VirtualShadowMap
             return visibleCount;
         }
 
+        private int CollectVisibleDirectionalEntries(
+            in Matrix4x4 worldToClip,
+            VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] entries,
+            int entryCount,
+            int cameraCullingMask)
+        {
+            if (entries == null || entryCount <= 0)
+                return 0;
+
+            ExtractReverseZFrustumPlanes(in worldToClip, m_FrustumPlanes);
+            int visibleCount = 0;
+            for (int i = 0; i < entryCount; i++)
+            {
+                ref readonly var entry = ref entries[i];
+                Renderer renderer = entry.Renderer;
+                if (renderer == null || !renderer.enabled || renderer.forceRenderingOff
+                    || entry.Material == null || entry.ShadowCasterPassIndex < 0)
+                {
+                    continue;
+                }
+                if ((cameraCullingMask & (1 << entry.Layer)) == 0)
+                    continue;
+
+                Bounds b = renderer.bounds;
+                if (!IntersectsFrustumPlanes(m_FrustumPlanes, b.center, b.extents.magnitude))
+                    continue;
+
+                if (visibleCount >= m_VisibleIndices.Length)
+                    Array.Resize(ref m_VisibleIndices, Mathf.NextPowerOfTwo(visibleCount + 1));
+                m_VisibleIndices[visibleCount++] = i;
+            }
+            return visibleCount;
+        }
+
         internal int RecordLocalUnityRaster(
             CommandBuffer cmd,
             VirtualShadowMapRegistry registry,
+            VirtualShadowMapUnityCasterScene unityScene,
             RTHandle localPhysicalPagePool,
             GraphicsBuffer localPageTable,
             GraphicsBuffer localPageMetadata,
             RTHandle unityRasterDepth,
-            int cameraCullingMask)
+            int cameraCullingMask,
+            bool drawStaticLayer)
         {
-            int entryCount = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasterCount;
-            if (cmd == null || registry == null || entryCount <= 0
+            LastStaticDrawCalls = 0;
+            LastDynamicDrawCalls = 0;
+
+            if (cmd == null || registry == null || unityScene == null
                 || localPhysicalPagePool == null || localPageTable == null || localPageMetadata == null
                 || unityRasterDepth == null || unityRasterDepth.rt == null)
             {
                 return 0;
             }
 
+            bool runStatic = drawStaticLayer && unityScene.StaticEntryCount > 0;
+            bool runDynamic = unityScene.DynamicEntryCount > 0;
+            if (!runStatic && !runDynamic)
+                return 0;
+
             int startVsmId = registry.DirectionalCount;
             int projCount = registry.ProjectionCount;
             if (startVsmId >= projCount)
                 return 0;
 
-            var entries = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasters;
             int pageSize = VirtualShadowMapPrototypeRuntime.PageSize;
             int maxTileSize = unityRasterDepth.rt.width;
             bool uvStartsAtTop = SystemInfo.graphicsUVStartsAtTop;
             bool stateBound = false;
-            int drawCalls = 0;
 
             using (new ProfilingScope(cmd, LocalUnityRasterSampler))
             {
-                for (int vsmId = startVsmId; vsmId < projCount; vsmId++)
+                if (runStatic)
                 {
-                    ref readonly VirtualShadowMapProjection proj = ref registry.Projections[vsmId];
-                    if ((proj.Meta.y & (uint)VividVSMProjectionFlags.Unreferenced) != 0u)
-                        continue;
+                    LastStaticDrawCalls = RecordLocalUnityLayer(
+                        cmd, registry, startVsmId, projCount,
+                        unityScene.StaticEntries, unityScene.StaticEntryCount,
+                        casterLayer: 0, localPhysicalPagePool, localPageTable, localPageMetadata,
+                        unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop, cameraCullingMask,
+                        ref stateBound);
+                }
 
-                    int visibleCount = CollectVisibleEntries(in proj, entries, entryCount, cameraCullingMask);
-                    if (visibleCount == 0)
-                        continue;
-
-                    if (!stateBound)
-                    {
-                        cmd.SetGlobalBuffer(PageTableId, localPageTable);
-                        cmd.SetGlobalBuffer(PageMetadataId, localPageMetadata);
-                        cmd.SetGlobalInt(PageSizeId, pageSize);
-                        cmd.SetGlobalInt(CasterLayerId, 1);
-                        cmd.SetGlobalInt(UnityRasterEnabledId, 1);
-                        // Perspective local lights must not apply directional orthographic pancake clamping (z = 0).
-                        cmd.SetGlobalVector(ShadowBiasId, Vector4.zero);
-                        cmd.EnableKeyword(CasterKeyword);
-                        stateBound = true;
-                    }
-
-                    bool isSinglePage = (proj.Meta.y & (uint)VividVSMProjectionFlags.SinglePage) != 0u;
-                    int basePagesPerAxis = Mathf.Max(1, (int)proj.Addressing.z);
-                    int mipCount = isSinglePage ? 1 : Mathf.Max(1, (int)proj.Addressing.w);
-                    int basePageOffset = (int)proj.Addressing.x;
-
-                    for (int mip = 0; mip < mipCount; mip++)
-                    {
-                        int mipPagesPerAxis = isSinglePage ? 1 : Mathf.Max(1, basePagesPerAxis >> mip);
-                        int mipRes = mipPagesPerAxis * pageSize;
-                        int mipPageTableBase = basePageOffset
-                            + (isSinglePage ? 0 : VirtualShadowMapAddressing.CalculateMipEntryOffset(basePagesPerAxis, mip));
-
-                        cmd.SetGlobalInt(UnityPageTableBaseId, mipPageTableBase);
-                        cmd.SetGlobalInt(UnityPagesPerAxisId, mipPagesPerAxis);
-                        cmd.SetGlobalInt(UnityVirtualResolutionId, mipRes);
-
-                        int tileSize = Mathf.Min(mipRes, maxTileSize);
-                        int tilesPerAxis = CoreUtils.DivRoundUp(mipRes, tileSize);
-
-                        for (int ty = 0; ty < tilesPerAxis; ty++)
-                        for (int tx = 0; tx < tilesPerAxis; tx++)
-                        {
-                            int originX = tx * tileSize;
-                            int originY = ty * tileSize;
-                            CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
-                            cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
-                            cmd.SetGlobalMatrix(RasterViewProjectionId,
-                                VirtualShadowMapProjectionSet.RasterTransform(mipRes, tileSize, originX, originY, uvStartsAtTop)
-                                * proj.WorldToClip);
-                            cmd.SetGlobalVector(RasterOriginId, new Vector4(originX, originY, 0, 0));
-                            cmd.SetRandomWriteTarget(0, localPhysicalPagePool);
-                            for (int v = 0; v < visibleCount; v++)
-                            {
-                                ref readonly var entry = ref entries[m_VisibleIndices[v]];
-                                cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
-                                drawCalls++;
-                            }
-                            cmd.ClearRandomWriteTargets();
-                        }
-                    }
+                if (runDynamic)
+                {
+                    LastDynamicDrawCalls = RecordLocalUnityLayer(
+                        cmd, registry, startVsmId, projCount,
+                        unityScene.DynamicEntries, unityScene.DynamicEntryCount,
+                        casterLayer: 1, localPhysicalPagePool, localPageTable, localPageMetadata,
+                        unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop, cameraCullingMask,
+                        ref stateBound);
                 }
 
                 if (stateBound)
@@ -219,6 +224,223 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.SetGlobalInt(UnityPageTableBaseId, 0);
                     cmd.SetGlobalInt(UnityPagesPerAxisId, 0);
                     cmd.SetGlobalInt(UnityVirtualResolutionId, 0);
+                }
+            }
+
+            return LastStaticDrawCalls + LastDynamicDrawCalls;
+        }
+
+        private int RecordLocalUnityLayer(
+            CommandBuffer cmd,
+            VirtualShadowMapRegistry registry,
+            int startVsmId,
+            int projCount,
+            VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] entries,
+            int entryCount,
+            int casterLayer,
+            RTHandle localPhysicalPagePool,
+            GraphicsBuffer localPageTable,
+            GraphicsBuffer localPageMetadata,
+            RTHandle unityRasterDepth,
+            int pageSize,
+            int maxTileSize,
+            bool uvStartsAtTop,
+            int cameraCullingMask,
+            ref bool stateBound)
+        {
+            int drawCalls = 0;
+            bool layerBound = false;
+
+            for (int vsmId = startVsmId; vsmId < projCount; vsmId++)
+            {
+                ref readonly VirtualShadowMapProjection proj = ref registry.Projections[vsmId];
+                if ((proj.Meta.y & (uint)VividVSMProjectionFlags.Unreferenced) != 0u)
+                    continue;
+
+                int visibleCount = CollectVisibleEntries(in proj, entries, entryCount, cameraCullingMask);
+                if (visibleCount == 0)
+                    continue;
+
+                if (!stateBound)
+                {
+                    cmd.SetGlobalBuffer(PageTableId, localPageTable);
+                    cmd.SetGlobalBuffer(PageMetadataId, localPageMetadata);
+                    cmd.SetGlobalInt(PageSizeId, pageSize);
+                    cmd.SetGlobalInt(UnityRasterEnabledId, 1);
+                    // Perspective local lights must not apply directional orthographic pancake clamping (z = 0).
+                    cmd.SetGlobalVector(ShadowBiasId, Vector4.zero);
+                    cmd.EnableKeyword(CasterKeyword);
+                    stateBound = true;
+                }
+                if (!layerBound)
+                {
+                    cmd.SetGlobalInt(CasterLayerId, casterLayer);
+                    layerBound = true;
+                }
+
+                bool isSinglePage = (proj.Meta.y & (uint)VividVSMProjectionFlags.SinglePage) != 0u;
+                int basePagesPerAxis = Mathf.Max(1, (int)proj.Addressing.z);
+                int mipCount = isSinglePage ? 1 : Mathf.Max(1, (int)proj.Addressing.w);
+                int basePageOffset = (int)proj.Addressing.x;
+
+                for (int mip = 0; mip < mipCount; mip++)
+                {
+                    int mipPagesPerAxis = isSinglePage ? 1 : Mathf.Max(1, basePagesPerAxis >> mip);
+                    int mipRes = mipPagesPerAxis * pageSize;
+                    int mipPageTableBase = basePageOffset
+                        + (isSinglePage ? 0 : VirtualShadowMapAddressing.CalculateMipEntryOffset(basePagesPerAxis, mip));
+
+                    cmd.SetGlobalInt(UnityPageTableBaseId, mipPageTableBase);
+                    cmd.SetGlobalInt(UnityPagesPerAxisId, mipPagesPerAxis);
+                    cmd.SetGlobalInt(UnityVirtualResolutionId, mipRes);
+
+                    int tileSize = Mathf.Min(mipRes, maxTileSize);
+                    int tilesPerAxis = CoreUtils.DivRoundUp(mipRes, tileSize);
+
+                    for (int ty = 0; ty < tilesPerAxis; ty++)
+                    for (int tx = 0; tx < tilesPerAxis; tx++)
+                    {
+                        int originX = tx * tileSize;
+                        int originY = ty * tileSize;
+                        CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
+                        cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
+                        cmd.SetGlobalMatrix(RasterViewProjectionId,
+                            VirtualShadowMapProjectionSet.RasterTransform(mipRes, tileSize, originX, originY, uvStartsAtTop)
+                            * proj.WorldToClip);
+                        cmd.SetGlobalVector(RasterOriginId, new Vector4(originX, originY, 0, 0));
+                        cmd.SetRandomWriteTarget(0, localPhysicalPagePool);
+                        for (int v = 0; v < visibleCount; v++)
+                        {
+                            ref readonly var entry = ref entries[m_VisibleIndices[v]];
+                            cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
+                            drawCalls++;
+                        }
+                        cmd.ClearRandomWriteTargets();
+                    }
+                }
+            }
+
+            return drawCalls;
+        }
+
+        internal int RecordDirectionalUnityRaster(
+            CommandBuffer cmd,
+            VirtualShadowMapProjectionSet projections,
+            VirtualShadowMapUnityCasterScene unityScene,
+            RTHandle physicalPagePool,
+            RTHandle unityRasterDepth,
+            Vector4 shadowBias,
+            int cameraCullingMask,
+            bool drawStaticLayer)
+        {
+            LastStaticDrawCalls = 0;
+            LastDynamicDrawCalls = 0;
+
+            if (cmd == null || projections == null || unityScene == null
+                || physicalPagePool == null || unityRasterDepth == null || unityRasterDepth.rt == null)
+            {
+                return 0;
+            }
+
+            bool runStatic = drawStaticLayer && unityScene.StaticEntryCount > 0;
+            bool runDynamic = unityScene.DynamicEntryCount > 0;
+            if (!runStatic && !runDynamic)
+                return 0;
+
+            int resolution = VirtualShadowMapPrototypeRuntime.VirtualResolution;
+            int tileSize = unityRasterDepth.rt.width;
+            int tilesPerAxis = CoreUtils.DivRoundUp(resolution, tileSize);
+            bool uvStartsAtTop = SystemInfo.graphicsUVStartsAtTop;
+            bool stateBound = false;
+
+            using (new ProfilingScope(cmd, DirUnityRasterSampler))
+            {
+                if (runStatic)
+                {
+                    LastStaticDrawCalls = RecordDirectionalUnityLayer(
+                        cmd, projections, unityScene.StaticEntries, unityScene.StaticEntryCount,
+                        casterLayer: 0, physicalPagePool, unityRasterDepth, shadowBias,
+                        resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
+                }
+
+                if (runDynamic)
+                {
+                    LastDynamicDrawCalls = RecordDirectionalUnityLayer(
+                        cmd, projections, unityScene.DynamicEntries, unityScene.DynamicEntryCount,
+                        casterLayer: 1, physicalPagePool, unityRasterDepth, shadowBias,
+                        resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
+                }
+
+                if (stateBound)
+                {
+                    cmd.DisableKeyword(CasterKeyword);
+                    cmd.SetGlobalInt(UnityRasterEnabledId, 0);
+                }
+            }
+
+            return LastStaticDrawCalls + LastDynamicDrawCalls;
+        }
+
+        private int RecordDirectionalUnityLayer(
+            CommandBuffer cmd,
+            VirtualShadowMapProjectionSet projections,
+            VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] entries,
+            int entryCount,
+            int casterLayer,
+            RTHandle physicalPagePool,
+            RTHandle unityRasterDepth,
+            Vector4 shadowBias,
+            int resolution,
+            int tileSize,
+            int tilesPerAxis,
+            bool uvStartsAtTop,
+            int cameraCullingMask,
+            ref bool stateBound)
+        {
+            int drawCalls = 0;
+            bool layerBound = false;
+            int projCount = projections.Count;
+
+            for (int projectionIndex = 0; projectionIndex < projCount; projectionIndex++)
+            {
+                Matrix4x4 worldToClip = projections.GetWorldToClip(projectionIndex);
+                int visibleCount = CollectVisibleDirectionalEntries(in worldToClip, entries, entryCount, cameraCullingMask);
+                if (visibleCount == 0)
+                    continue;
+
+                if (!stateBound)
+                {
+                    cmd.SetGlobalInt(UnityPagesPerAxisId, 0);
+                    cmd.SetGlobalInt(UnityRasterEnabledId, 1);
+                    cmd.SetGlobalVector(ShadowBiasId, shadowBias);
+                    cmd.EnableKeyword(CasterKeyword);
+                    stateBound = true;
+                }
+                if (!layerBound)
+                {
+                    cmd.SetGlobalInt(CasterLayerId, casterLayer);
+                    layerBound = true;
+                }
+
+                cmd.SetGlobalInt(ProjectionIndexId, projectionIndex);
+                for (int ty = 0; ty < tilesPerAxis; ty++)
+                for (int tx = 0; tx < tilesPerAxis; tx++)
+                {
+                    int originX = tx * tileSize;
+                    int originY = ty * tileSize;
+                    CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
+                    cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
+                    cmd.SetGlobalMatrix(RasterViewProjectionId,
+                        projections.GetRasterMatrix(projectionIndex, resolution, tileSize, originX, originY, uvStartsAtTop));
+                    cmd.SetGlobalVector(RasterOriginId, new Vector4(originX, originY, 0, 0));
+                    cmd.SetRandomWriteTarget(0, physicalPagePool);
+                    for (int v = 0; v < visibleCount; v++)
+                    {
+                        ref readonly var entry = ref entries[m_VisibleIndices[v]];
+                        cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
+                        drawCalls++;
+                    }
+                    cmd.ClearRandomWriteTargets();
                 }
             }
 

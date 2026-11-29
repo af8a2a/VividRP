@@ -681,4 +681,132 @@ void VSMBuildLocalMeshletPagesCS(uint3 groupThreadID : SV_GroupThreadID, uint3 g
     }
 }
 
+// ============================================================================
+// Phase 2: Per-object local VSM physical page cache invalidation.
+// Runs before BuildPageWorkLists so invalidated local static/dynamic pages
+// are cleared, re-rasterized, merged, and finalized in the same frame.
+// ============================================================================
+struct VSMLocalInvalidationBound
+{
+    float4 boundsMin; // xyz = minWS, asuint(w) = flags (bit0 = static kVSMPageDirty, bit1 = dynamic kVSMPageDynamicDirty)
+    float4 boundsMax; // xyz = maxWS, w = unused
+};
+
+StructuredBuffer<VSMLocalInvalidationBound> _VSMLocalInvalidationBounds;
+int _VSMLocalInvalidationBoundsCount;
+
+[numthreads(64, 1, 1)]
+void VSMInvalidateLocalPagesCS(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = id.x;
+    uint capacity = (uint)_VSMPrototypePhysicalPageCapacity;
+    if (slot >= capacity || _VSMLocalInvalidationBoundsCount <= 0)
+        return;
+
+    uint owner = _VSMPrototypePhysicalPageOwners[slot];
+    if (owner == 0u)
+        return;
+
+    uint vsmId, mipLevel, ownerFlags;
+    uint2 pageXY;
+    VividVSMDecodePhysicalOwnerDesc(_VSMPhysicalPageDescriptors[slot], vsmId, mipLevel, pageXY, ownerFlags);
+    if ((ownerFlags & VIVID_VSM_OWNER_FLAG_VALID) == 0u || vsmId >= (uint)_VSMProjectionCount)
+        return;
+
+    VividVSMProjection proj = _VSMProjections[vsmId];
+    if (VividVSMProjectionIsDirectional(proj))
+        return;
+
+    bool isSinglePage = VividVSMProjectionIsSinglePage(proj);
+    uint mipAxis = isSinglePage ? 1u : VividVSMMipPagesPerAxis(max(proj.addressing.z, 1u), mipLevel);
+    float3 lightPos = proj.selectionSphere.xyz;
+    float lightRange = proj.selectionSphere.w;
+    float rangeSq = lightRange * lightRange;
+    bool isRect = proj.meta.x == VIVID_VSM_LIGHT_TYPE_RECT;
+    float3 lightForward = proj.lightDirectionAndSpot.xyz;
+
+    uint dirtyFlags = 0u;
+    [loop]
+    for (int i = 0; i < _VSMLocalInvalidationBoundsCount; i++)
+    {
+        VSMLocalInvalidationBound b = _VSMLocalInvalidationBounds[i];
+        uint reqFlags = asuint(b.boundsMin.w);
+        if (reqFlags == 0u)
+            continue;
+
+        float3 bMin = b.boundsMin.xyz;
+        float3 bMax = b.boundsMax.xyz;
+        float3 closest = clamp(lightPos, bMin, bMax);
+        float3 toClosest = closest - lightPos;
+        if (dot(toClosest, toClosest) > rangeSq)
+            continue;
+
+        if (isRect)
+        {
+            float3 farCorner = float3(
+                lightForward.x >= 0.0 ? bMax.x : bMin.x,
+                lightForward.y >= 0.0 ? bMax.y : bMin.y,
+                lightForward.z >= 0.0 ? bMax.z : bMin.z);
+            if (dot(farCorner - lightPos, lightForward) < 0.0)
+                continue;
+        }
+
+        if (isSinglePage)
+        {
+            dirtyFlags |= ((reqFlags & 1u) != 0u ? kVSMPageDirty : 0u)
+                | ((reqFlags & 2u) != 0u ? kVSMPageDynamicDirty : 0u);
+            if ((dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) == (kVSMPageDirty | kVSMPageDynamicDirty))
+                break;
+            continue;
+        }
+
+        float2 minUV = float2(1e9, 1e9);
+        float2 maxUV = float2(-1e9, -1e9);
+        bool crossesNear = false;
+        [unroll]
+        for (uint c = 0u; c < 8u; c++)
+        {
+            float3 corner = float3(
+                (c & 1u) != 0u ? bMax.x : bMin.x,
+                (c & 2u) != 0u ? bMax.y : bMin.y,
+                (c & 4u) != 0u ? bMax.z : bMin.z);
+            float4 shadowPos = mul(proj.worldToShadow, float4(corner, 1.0));
+            if (shadowPos.w <= 1e-4)
+            {
+                crossesNear = true;
+                break;
+            }
+            float2 uv = shadowPos.xy / shadowPos.w;
+            minUV = min(minUV, uv);
+            maxUV = max(maxUV, uv);
+        }
+
+        bool overlapsPage = crossesNear;
+        if (!overlapsPage && all(maxUV >= 0.0) && all(minUV <= 1.0))
+        {
+            uint2 lo = min((uint2)floor(saturate(minUV) * (float)mipAxis), mipAxis - 1u);
+            uint2 hi = min((uint2)floor(saturate(maxUV) * (float)mipAxis), mipAxis - 1u);
+            overlapsPage = all(pageXY >= lo && pageXY <= hi);
+        }
+
+        if (overlapsPage)
+        {
+            dirtyFlags |= ((reqFlags & 1u) != 0u ? kVSMPageDirty : 0u)
+                | ((reqFlags & 2u) != 0u ? kVSMPageDynamicDirty : 0u);
+            if ((dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) == (kVSMPageDirty | kVSMPageDynamicDirty))
+                break;
+        }
+    }
+
+    if (dirtyFlags != 0u)
+    {
+        uint page = owner - 1u;
+        uint4 metadata = _VSMPrototypePageMetadata[page];
+        if ((dirtyFlags & kVSMPageDirty) != 0u)
+            dirtyFlags |= kVSMPageDynamicDirty;
+        metadata.x = (metadata.x | dirtyFlags) & ~kVSMPageCached;
+        _VSMPrototypePageMetadata[page] = metadata;
+    }
+}
+
 #endif

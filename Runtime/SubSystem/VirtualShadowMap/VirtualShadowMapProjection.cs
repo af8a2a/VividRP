@@ -413,6 +413,8 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         internal void InvalidateLayout() => m_HasRecordedLayout = false;
 
+        internal Matrix4x4 GetWorldToClip(int projectionIndex) => m_Upload[projectionIndex].WorldToClip;
+
         internal Matrix4x4 GetRasterMatrix(int projectionIndex, int resolution,
             int tileSize, int originX, int originY, bool uvStartsAtTop)
         {

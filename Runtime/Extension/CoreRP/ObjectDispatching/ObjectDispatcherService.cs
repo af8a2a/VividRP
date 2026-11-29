@@ -28,6 +28,7 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
 
         private readonly List<Object> m_ChangedObjects = new();
         private readonly Dictionary<Type, HashSet<ObjectTracker>> m_ObjectTrackers = new();
+        private readonly Dictionary<Type, HashSet<TransformTracker>> m_TransformTrackers = new();
         private readonly ObjectDispatcher m_Dispatcher;
         private bool m_IsDisposed;
 
@@ -60,7 +61,13 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                 pair.Value.Clear();
             }
 
+            foreach (KeyValuePair<Type, HashSet<TransformTracker>> pair in m_TransformTrackers)
+            {
+                pair.Value.Clear();
+            }
+
             m_ObjectTrackers.Clear();
+            m_TransformTrackers.Clear();
             m_ChangedObjects.Clear();
             m_IsDisposed = true;
 
@@ -89,6 +96,27 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             }
 
             s_Instance.UnregisterTracker(tracker);
+        }
+
+        internal static void RegisterTransformTracker(TransformTracker tracker)
+        {
+            if (tracker == null)
+            {
+                throw new ArgumentNullException(nameof(tracker));
+            }
+
+            EnsureInitialized();
+            s_Instance.RegisterTransformTrackerInternal(tracker);
+        }
+
+        internal static void UnregisterTransformTracker(TransformTracker tracker)
+        {
+            if (tracker == null || s_Instance == null)
+            {
+                return;
+            }
+
+            s_Instance.UnregisterTransformTrackerInternal(tracker);
         }
 
         public static void ProcessUpdates()
@@ -152,6 +180,44 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             }
 
             m_Dispatcher.DisableTypeTracking(SingleTrackedTypeArray(tracker.TrackedType));
+        }
+
+        private void RegisterTransformTrackerInternal(TransformTracker tracker)
+        {
+            if (!m_TransformTrackers.TryGetValue(tracker.TrackedType, out HashSet<TransformTracker> trackers))
+            {
+                trackers = new HashSet<TransformTracker>();
+                m_TransformTrackers.Add(tracker.TrackedType, trackers);
+            }
+
+            if (!trackers.Add(tracker))
+            {
+                return;
+            }
+
+            m_Dispatcher.EnableTransformTracking(
+                ObjectDispatcher.TransformTrackingType.GlobalTRS,
+                SingleTrackedTypeArray(tracker.TrackedType)
+            );
+        }
+
+        private void UnregisterTransformTrackerInternal(TransformTracker tracker)
+        {
+            if (m_IsDisposed || !m_Dispatcher.valid)
+            {
+                return;
+            }
+
+            if (!m_TransformTrackers.TryGetValue(tracker.TrackedType, out HashSet<TransformTracker> trackers) ||
+                !trackers.Remove(tracker) ||
+                trackers.Count > 0)
+            {
+                return;
+            }
+
+            m_Dispatcher.DisableTransformTracking(
+                ObjectDispatcher.TransformTrackingType.GlobalTRS,
+                SingleTrackedTypeArray(tracker.TrackedType));
         }
 
         private static Type[] SingleTrackedTypeArray(Type trackedType)
@@ -270,6 +336,36 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                     changedId.Dispose();
                     destroyedId.Dispose();
                     m_ChangedObjects.Clear();
+                }
+            }
+
+            foreach (KeyValuePair<Type, HashSet<TransformTracker>> pair in m_TransformTrackers)
+            {
+                HashSet<TransformTracker> trackers = pair.Value;
+                if (trackers.Count == 0)
+                {
+                    continue;
+                }
+
+                TransformDispatchData dispatchData = m_Dispatcher.GetTransformChangesAndClear(
+                    pair.Key,
+                    ObjectDispatcher.TransformTrackingType.GlobalTRS,
+                    Allocator.Temp
+                );
+
+                try
+                {
+                    if (dispatchData.transformedID.Length > 0)
+                    {
+                        foreach (TransformTracker tracker in trackers)
+                        {
+                            tracker.ProcessTransformData(dispatchData.transformedID);
+                        }
+                    }
+                }
+                finally
+                {
+                    dispatchData.Dispose();
                 }
             }
         }

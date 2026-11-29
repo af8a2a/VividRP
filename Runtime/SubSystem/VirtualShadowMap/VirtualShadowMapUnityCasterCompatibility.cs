@@ -112,6 +112,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static bool s_IsDirty = true;
         private static bool s_IsCompatible = true;
         private static bool s_HasUnboundedCasters = true;
+        private static bool s_HasActiveTerrainCasters;
         private static bool s_CollectCasterMaterials;
         private static bool s_HasReportedFailure;
         private static uint s_ValidationRevision;
@@ -136,6 +137,7 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         internal static bool IsCompatible => s_IsCompatible;
         internal static bool HasUnboundedCasters => s_HasUnboundedCasters;
+        internal static bool HasActiveTerrainCasters => s_HasActiveTerrainCasters;
         internal static uint ValidationRevision => s_ValidationRevision;
         internal static VirtualShadowMapUnityCasterFailure LastFailure => s_LastFailure;
         internal static int ActiveCompatibleLocalCasterCount => s_ActiveCompatibleLocalCasterCount;
@@ -424,6 +426,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             s_IsDirty = true;
             s_IsCompatible = true;
             s_HasUnboundedCasters = true;
+            s_HasActiveTerrainCasters = false;
             s_CollectCasterMaterials = false;
             s_HasReportedFailure = false;
             s_ValidationRevision = 0u;
@@ -453,6 +456,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             VirtualShadowMapUnityCasterFailure failure = default;
             bool compatible = true;
             s_HasUnboundedCasters = false;
+            s_HasActiveTerrainCasters = false;
             s_TrackedCasterMaterials.Clear();
             Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
             s_ActiveCompatibleLocalCasterCount = 0;
@@ -494,7 +498,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                         // Trees/detail rendering is not covered by the mesh tag.
                         if (IsSceneCaster(terrain) && terrain.enabled && terrain.gameObject.activeInHierarchy
                             && terrain.shadowCastingMode != ShadowCastingMode.Off)
+                        {
                             s_HasUnboundedCasters = true;
+                            s_HasActiveTerrainCasters = true;
+                        }
                         if (TryValidateTerrain(
                                 terrain,
                                 activeOnly: true,

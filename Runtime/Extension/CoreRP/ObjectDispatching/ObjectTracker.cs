@@ -28,4 +28,24 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
         {
         }
     }
+
+    internal abstract class TransformTracker
+    {
+        protected TransformTracker(Type trackedType)
+        {
+            TrackedType = trackedType ?? throw new ArgumentNullException(nameof(trackedType));
+        }
+
+        public Type TrackedType { get; }
+
+        public abstract void ProcessTransformData(NativeArray<EntityId> transformedIds);
+    }
+
+    internal abstract class TransformTracker<T> : TransformTracker where T : Component
+    {
+        protected TransformTracker()
+            : base(typeof(T))
+        {
+        }
+    }
 }

@@ -1464,6 +1464,7 @@ void VSMShadowResolveUE11(uint3 id : SV_DispatchThreadID)
 #pragma kernel VSMCompactUnifiedViews
 #pragma kernel VSMCullLocalInstancesCS
 #pragma kernel VSMBuildLocalMeshletPagesCS
+#pragma kernel VSMInvalidateLocalPagesCS
 
 // Phase 3: One-Pass Local Light Shadow Projection (4-bit x 32 lights/pixel + blue-noise dither + dual-cube-face SMRT).
 #pragma kernel VSMResolveLocalShadows

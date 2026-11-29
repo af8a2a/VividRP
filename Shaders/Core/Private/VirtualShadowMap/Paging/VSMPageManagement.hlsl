@@ -2259,3 +2259,4 @@ void VSMPropagateMappedMips(uint3 id : SV_DispatchThreadID)
 }
 
 #include "../Culling/VSMLocalCasterPipeline.hlsl"
+#include "../Culling/VSMUnityRigidIndirect.hlsl"

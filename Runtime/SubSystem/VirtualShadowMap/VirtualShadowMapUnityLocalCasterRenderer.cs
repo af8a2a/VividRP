@@ -168,7 +168,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             GraphicsBuffer localPageMetadata,
             RTHandle unityRasterDepth,
             int cameraCullingMask,
-            bool drawStaticLayer)
+            bool drawStaticLayer,
+            bool fallbackOnly = false)
         {
             LastStaticDrawCalls = 0;
             LastDynamicDrawCalls = 0;
@@ -180,8 +181,13 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return 0;
             }
 
-            bool runStatic = drawStaticLayer && unityScene.StaticEntryCount > 0;
-            bool runDynamic = unityScene.DynamicEntryCount > 0;
+            var staticEntries = fallbackOnly ? unityScene.StaticFallbackEntries : unityScene.StaticEntries;
+            int staticCount = fallbackOnly ? unityScene.StaticFallbackEntryCount : unityScene.StaticEntryCount;
+            var dynamicEntries = fallbackOnly ? unityScene.DynamicFallbackEntries : unityScene.DynamicEntries;
+            int dynamicCount = fallbackOnly ? unityScene.DynamicFallbackEntryCount : unityScene.DynamicEntryCount;
+
+            bool runStatic = drawStaticLayer && staticCount > 0;
+            bool runDynamic = dynamicCount > 0;
             if (!runStatic && !runDynamic)
                 return 0;
 
@@ -201,7 +207,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     LastStaticDrawCalls = RecordLocalUnityLayer(
                         cmd, registry, startVsmId, projCount,
-                        unityScene.StaticEntries, unityScene.StaticEntryCount,
+                        staticEntries, staticCount,
                         casterLayer: 0, localPhysicalPagePool, localPageTable, localPageMetadata,
                         unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop, cameraCullingMask,
                         ref stateBound);
@@ -211,7 +217,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     LastDynamicDrawCalls = RecordLocalUnityLayer(
                         cmd, registry, startVsmId, projCount,
-                        unityScene.DynamicEntries, unityScene.DynamicEntryCount,
+                        dynamicEntries, dynamicCount,
                         casterLayer: 1, localPhysicalPagePool, localPageTable, localPageMetadata,
                         unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop, cameraCullingMask,
                         ref stateBound);
@@ -331,7 +337,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             RTHandle unityRasterDepth,
             Vector4 shadowBias,
             int cameraCullingMask,
-            bool drawStaticLayer)
+            bool drawStaticLayer,
+            bool fallbackOnly = false)
         {
             LastStaticDrawCalls = 0;
             LastDynamicDrawCalls = 0;
@@ -342,8 +349,13 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return 0;
             }
 
-            bool runStatic = drawStaticLayer && unityScene.StaticEntryCount > 0;
-            bool runDynamic = unityScene.DynamicEntryCount > 0;
+            var staticEntries = fallbackOnly ? unityScene.StaticFallbackEntries : unityScene.StaticEntries;
+            int staticCount = fallbackOnly ? unityScene.StaticFallbackEntryCount : unityScene.StaticEntryCount;
+            var dynamicEntries = fallbackOnly ? unityScene.DynamicFallbackEntries : unityScene.DynamicEntries;
+            int dynamicCount = fallbackOnly ? unityScene.DynamicFallbackEntryCount : unityScene.DynamicEntryCount;
+
+            bool runStatic = drawStaticLayer && staticCount > 0;
+            bool runDynamic = dynamicCount > 0;
             if (!runStatic && !runDynamic)
                 return 0;
 
@@ -358,7 +370,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if (runStatic)
                 {
                     LastStaticDrawCalls = RecordDirectionalUnityLayer(
-                        cmd, projections, unityScene.StaticEntries, unityScene.StaticEntryCount,
+                        cmd, projections, staticEntries, staticCount,
                         casterLayer: 0, physicalPagePool, unityRasterDepth, shadowBias,
                         resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
                 }
@@ -366,7 +378,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if (runDynamic)
                 {
                     LastDynamicDrawCalls = RecordDirectionalUnityLayer(
-                        cmd, projections, unityScene.DynamicEntries, unityScene.DynamicEntryCount,
+                        cmd, projections, dynamicEntries, dynamicCount,
                         casterLayer: 1, physicalPagePool, unityRasterDepth, shadowBias,
                         resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
                 }

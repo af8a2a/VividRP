@@ -54,6 +54,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static readonly VirtualShadowMapLocalCasterPipeline LocalCasterPipeline = new();
         internal static readonly VirtualShadowMapLocalShadowResolver LocalShadowResolver = new();
         internal static readonly VirtualShadowMapUnityCasterScene UnityCasterScene = new();
+        internal static readonly VirtualShadowMapUnityRigidIndirectRenderer UnityRigidIndirectRenderer = new();
         private static GraphicsBuffer s_RemapPageMetadata;
         private static GraphicsBuffer s_PageTable;
         private static GraphicsBuffer s_PageMetadata;
@@ -839,6 +840,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             LocalCasterPipeline.Dispose();
             LocalShadowResolver.Dispose();
             UnityCasterScene.Dispose();
+            UnityRigidIndirectRenderer.Dispose();
             ReleaseAllocatedResources();
             s_VirtualResolution = 0;
             s_CascadeCount = 0;

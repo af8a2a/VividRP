@@ -1474,3 +1474,9 @@ void VSMShadowResolveUE11(uint3 id : SV_DispatchThreadID)
 #pragma kernel VSMProcessLocalPerformance
 #pragma kernel VSMUpdateLocalPerformanceThrottle
 #pragma kernel VSMLocalReceiverDebug VIVID_VSM_LOCAL_RECEIVER_DEBUG
+
+// Phase 3 (MeshRenderer VSM): GPU page-level culling & 4x4 windowed indirect draw emission for opaque rigid MeshRenderers.
+#pragma kernel VSMUnityRigidPrepareCS
+#pragma kernel VSMUnityRigidCullAndCountCS
+#pragma kernel VSMUnityRigidPrefixSumArgsCS
+#pragma kernel VSMUnityRigidEmitWindowsCS

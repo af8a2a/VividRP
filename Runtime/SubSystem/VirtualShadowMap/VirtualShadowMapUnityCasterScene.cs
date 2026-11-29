@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
@@ -10,11 +11,212 @@ using VividRP.Runtime.PrimitiveScene;
 
 namespace VividRP.Runtime.VirtualShadowMap
 {
-    // Phase 2: Zero-GC incremental scene manager for traditional Unity shadow casters
+    // Phase 3: 112-byte GPU ABI matching VSMUnityRigidInstanceData in VSMUnityRigidIndirect.hlsl.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VSMUnityRigidInstanceData
+    {
+        internal const int Stride = 112;
+
+        public Matrix4x4 ObjectToWorld;
+        public Vector4 LocalBoundsCenterAndLayer; // xyz = centerOS, asuint(w) = 1u << gameObjectLayer
+        public Vector4 LocalBoundsExtentAndBatch; // xyz = extentOS, asuint(w) = batchIndex
+        public Vector4 WorldSphere;               // xyz = centerWS, w = radiusWS
+    }
+
+    // Phase 3: 16-byte GPU ABI matching VSMUnityRigidBatchMeshInfo in VSMUnityRigidIndirect.hlsl.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VSMUnityRigidBatchMeshInfo
+    {
+        internal const int Stride = 16;
+
+        public uint IndexCountPerInstance;
+        public uint StartIndexLocation;
+        public int BaseVertexLocation;
+        public uint Reserved;
+    }
+
+    internal struct VSMUnityRigidBatchDesc
+    {
+        public Mesh Mesh;
+        public int SubMeshIndex;
+        public int CullMode; // 0 = Off, 1 = Front, 2 = Back
+        public uint IndexCount;
+        public uint StartIndex;
+        public int BaseVertex;
+    }
+
+    internal sealed class VSMUnityRigidIndirectLayerData : IDisposable
+    {
+        private readonly struct BatchKey : IEquatable<BatchKey>
+        {
+            public readonly ulong MeshId;
+            public readonly int SubMeshIndex;
+            public readonly int CullMode;
+
+            public BatchKey(ulong meshId, int subMeshIndex, int cullMode)
+            {
+                MeshId = meshId;
+                SubMeshIndex = subMeshIndex;
+                CullMode = cullMode;
+            }
+
+            public bool Equals(BatchKey other)
+                => MeshId == other.MeshId && SubMeshIndex == other.SubMeshIndex && CullMode == other.CullMode;
+
+            public override bool Equals(object obj) => obj is BatchKey other && Equals(other);
+
+            public override int GetHashCode() => HashCode.Combine(MeshId, SubMeshIndex, CullMode);
+        }
+
+        private NativeList<VSMUnityRigidInstanceData> m_Instances;
+        private NativeList<VSMUnityRigidBatchMeshInfo> m_BatchMeshInfos;
+        private VSMUnityRigidBatchDesc[] m_Batches = new VSMUnityRigidBatchDesc[16];
+        private int m_BatchCount;
+        private Renderer[] m_InstanceRenderers = new Renderer[64];
+        private readonly Dictionary<BatchKey, int> m_BatchLookup = new(16);
+        private uint m_Revision = 1u;
+
+        internal NativeArray<VSMUnityRigidInstanceData> Instances =>
+            m_Instances.IsCreated ? m_Instances.AsArray() : default;
+        internal int InstanceCount => m_Instances.IsCreated ? m_Instances.Length : 0;
+        internal NativeArray<VSMUnityRigidBatchMeshInfo> BatchMeshInfos =>
+            m_BatchMeshInfos.IsCreated ? m_BatchMeshInfos.AsArray() : default;
+        internal VSMUnityRigidBatchDesc[] Batches => m_Batches;
+        internal int BatchCount => m_BatchCount;
+        internal uint Revision => m_Revision;
+
+        internal void EnsureCreated()
+        {
+            if (!m_Instances.IsCreated)
+                m_Instances = new NativeList<VSMUnityRigidInstanceData>(64, Allocator.Persistent);
+            if (!m_BatchMeshInfos.IsCreated)
+                m_BatchMeshInfos = new NativeList<VSMUnityRigidBatchMeshInfo>(16, Allocator.Persistent);
+        }
+
+        internal void Clear()
+        {
+            EnsureCreated();
+            m_Instances.Clear();
+            m_BatchMeshInfos.Clear();
+            if (m_BatchCount > 0)
+                Array.Clear(m_Batches, 0, m_BatchCount);
+            m_BatchCount = 0;
+            m_BatchLookup.Clear();
+        }
+
+        internal void AddInstance(
+            Renderer renderer,
+            Mesh mesh,
+            int subMeshIndex,
+            int cullMode,
+            int layer)
+        {
+            EnsureCreated();
+            ulong meshId = EntityId.ToULong(mesh.GetEntityId());
+            var key = new BatchKey(meshId, subMeshIndex, cullMode);
+            if (!m_BatchLookup.TryGetValue(key, out int batchIndex))
+            {
+                batchIndex = m_BatchCount++;
+                if (m_Batches.Length < m_BatchCount)
+                    Array.Resize(ref m_Batches, Mathf.NextPowerOfTwo(m_BatchCount));
+                uint indexCount = mesh.GetIndexCount(subMeshIndex);
+                uint startIndex = mesh.GetIndexStart(subMeshIndex);
+                int baseVertex = (int)mesh.GetBaseVertex(subMeshIndex);
+                m_Batches[batchIndex] = new VSMUnityRigidBatchDesc
+                {
+                    Mesh = mesh,
+                    SubMeshIndex = subMeshIndex,
+                    CullMode = cullMode,
+                    IndexCount = indexCount,
+                    StartIndex = startIndex,
+                    BaseVertex = baseVertex,
+                };
+                m_BatchMeshInfos.Add(new VSMUnityRigidBatchMeshInfo
+                {
+                    IndexCountPerInstance = indexCount,
+                    StartIndexLocation = startIndex,
+                    BaseVertexLocation = baseVertex,
+                    Reserved = 0u,
+                });
+                m_BatchLookup.Add(key, batchIndex);
+            }
+
+            int instIdx = m_Instances.Length;
+            if (m_InstanceRenderers.Length <= instIdx)
+                Array.Resize(ref m_InstanceRenderers, Mathf.NextPowerOfTwo(instIdx + 1));
+            m_InstanceRenderers[instIdx] = renderer;
+
+            Bounds localBounds = mesh.bounds;
+            Bounds worldBounds = renderer.bounds;
+            uint layerMaskBit = (uint)layer < 32u ? (1u << layer) : 0u;
+            m_Instances.Add(new VSMUnityRigidInstanceData
+            {
+                ObjectToWorld = renderer.localToWorldMatrix,
+                LocalBoundsCenterAndLayer = new Vector4(
+                    localBounds.center.x,
+                    localBounds.center.y,
+                    localBounds.center.z,
+                    math.asfloat(layerMaskBit)),
+                LocalBoundsExtentAndBatch = new Vector4(
+                    localBounds.extents.x,
+                    localBounds.extents.y,
+                    localBounds.extents.z,
+                    math.asfloat((uint)batchIndex)),
+                WorldSphere = new Vector4(
+                    worldBounds.center.x,
+                    worldBounds.center.y,
+                    worldBounds.center.z,
+                    worldBounds.extents.magnitude),
+            });
+        }
+
+        internal void MarkChanged()
+        {
+            m_Revision++;
+        }
+
+        // Zero-GC in-place transform refresh for moving dynamic rigid instances.
+        internal void RefreshTransformsInPlace()
+        {
+            if (!m_Instances.IsCreated || m_Instances.Length == 0)
+                return;
+
+            for (int i = 0; i < m_Instances.Length; i++)
+            {
+                Renderer r = m_InstanceRenderers[i];
+                if (r == null)
+                    continue;
+                VSMUnityRigidInstanceData data = m_Instances[i];
+                data.ObjectToWorld = r.localToWorldMatrix;
+                Bounds worldBounds = r.bounds;
+                data.WorldSphere = new Vector4(
+                    worldBounds.center.x,
+                    worldBounds.center.y,
+                    worldBounds.center.z,
+                    worldBounds.extents.magnitude);
+                m_Instances[i] = data;
+            }
+            m_Revision++;
+        }
+
+        public void Dispose()
+        {
+            if (m_Instances.IsCreated) m_Instances.Dispose();
+            if (m_BatchMeshInfos.IsCreated) m_BatchMeshInfos.Dispose();
+            if (m_BatchCount > 0)
+                Array.Clear(m_Batches, 0, m_BatchCount);
+            Array.Clear(m_InstanceRenderers, 0, m_InstanceRenderers.Length);
+            m_BatchCount = 0;
+            m_BatchLookup.Clear();
+        }
+    }
+
+    // Phase 2 & 3: Zero-GC incremental scene manager for traditional Unity shadow casters
     // (MeshRenderer / SkinnedMeshRenderer). Separates stationary rigid MeshRenderers
     // into Static layer (Slice 1, 0 draw calls in steady state) and moving / deformable
     // renderers into Dynamic layer (Slice 0), emitting exact per-object invalidation bounds
-    // for both Directional Clipmaps and Local VSM pools.
+    // for both Directional Clipmaps and Local VSM pools, and packing opaque rigid MeshRenderers
+    // into GPU indirect 4x4 page-window batches (Phase 3).
     internal sealed class VirtualShadowMapUnityCasterScene : IDisposable
     {
         internal const uint LocalInvalidationStaticBit = 1u << 0;
@@ -70,12 +272,22 @@ namespace VividRP.Runtime.VirtualShadowMap
         private readonly Dictionary<ulong, int> m_EntityToSlot = new(64);
         private readonly List<ulong> m_PendingMovedIds = new(32);
 
+        private static readonly int CullPropertyId = Shader.PropertyToID("_Cull");
+        private static readonly int DoubleSidedEnablePropertyId = Shader.PropertyToID("_DoubleSidedEnable");
+
         private VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] m_AllEntries = new VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[64];
         private int m_AllEntryCount;
         private VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] m_StaticEntries = new VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[64];
         private int m_StaticEntryCount;
         private VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] m_DynamicEntries = new VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[32];
         private int m_DynamicEntryCount;
+        private VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] m_StaticFallbackEntries = new VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[32];
+        private int m_StaticFallbackEntryCount;
+        private VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] m_DynamicFallbackEntries = new VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[32];
+        private int m_DynamicFallbackEntryCount;
+
+        private readonly VSMUnityRigidIndirectLayerData m_StaticIndirectLayer = new();
+        private readonly VSMUnityRigidIndirectLayerData m_DynamicIndirectLayer = new();
 
         private NativeList<VividStaticShadowInvalidationBounds> m_StaticInvalidationBounds;
         private NativeList<VividStaticShadowInvalidationBounds> m_DynamicInvalidationBounds;
@@ -90,6 +302,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private uint m_LastSyncedValidationRevision = uint.MaxValue;
         private uint m_StaticSceneRevision = 1u;
         private bool m_EntryListsDirty = true;
+        private bool m_DynamicTransformsDirty;
         private bool m_HasTrulyUnboundedCasters;
         private bool m_HasTerrainCasters;
 
@@ -97,6 +310,12 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal int StaticEntryCount => m_StaticEntryCount;
         internal VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] DynamicEntries => m_DynamicEntries;
         internal int DynamicEntryCount => m_DynamicEntryCount;
+        internal VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] StaticFallbackEntries => m_StaticFallbackEntries;
+        internal int StaticFallbackEntryCount => m_StaticFallbackEntryCount;
+        internal VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] DynamicFallbackEntries => m_DynamicFallbackEntries;
+        internal int DynamicFallbackEntryCount => m_DynamicFallbackEntryCount;
+        internal VSMUnityRigidIndirectLayerData StaticIndirectLayer => m_StaticIndirectLayer;
+        internal VSMUnityRigidIndirectLayerData DynamicIndirectLayer => m_DynamicIndirectLayer;
         internal int TrackedCasterCount => m_CasterCount;
         internal uint StaticSceneRevision => m_StaticSceneRevision;
         internal bool HasTrulyUnboundedCasters => m_HasTrulyUnboundedCasters;
@@ -200,6 +419,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                     }
                     else
                     {
+                        m_DynamicTransformsDirty = true;
                         EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
                         if (!newBounds.Equals(caster.PreviousBounds))
                             EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
@@ -264,6 +484,12 @@ namespace VividRP.Runtime.VirtualShadowMap
             {
                 RebuildLayerEntryArrays();
                 m_EntryListsDirty = false;
+                m_DynamicTransformsDirty = false;
+            }
+            else if (m_DynamicTransformsDirty)
+            {
+                m_DynamicIndirectLayer.RefreshTransformsInPlace();
+                m_DynamicTransformsDirty = false;
             }
 
             if (m_StaticInvalidationBounds.Length > 0)
@@ -450,10 +676,84 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_EntryListsDirty = true;
         }
 
+        private static float Matrix3x3Determinant(in Matrix4x4 m)
+        {
+            return m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+                - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+                + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
+        }
+
+        internal static bool TryClassifyRigidOpaqueIndirect(
+            in VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry entry,
+            bool isRigidConservative,
+            out Mesh mesh,
+            out int cullMode)
+        {
+            mesh = null;
+            cullMode = 2; // Cull Back
+
+            if (!isRigidConservative || entry.Renderer is not MeshRenderer mr)
+                return false;
+
+            Material mat = entry.Material;
+            if (mat == null || entry.ShadowCasterPassIndex < 0)
+                return false;
+
+            if (!mr.TryGetComponent(out MeshFilter mf) || mf.sharedMesh == null)
+                return false;
+
+            Mesh candidateMesh = mf.sharedMesh;
+            if (entry.SubmeshIndex < 0 || entry.SubmeshIndex >= candidateMesh.subMeshCount
+                || candidateMesh.GetIndexCount(entry.SubmeshIndex) == 0u)
+            {
+                return false;
+            }
+
+            // Transparent materials (e.g. SheerFabric IGN dithered shadow, Glass) and alpha-clipped
+            // materials remain on the Phase 2 DrawRenderer path so their custom ShadowCaster runs verbatim.
+            if (mat.renderQueue > (int)RenderQueue.GeometryLast)
+                return false;
+            if (!string.Equals(mat.GetTag("RenderType", false), "Opaque", StringComparison.Ordinal))
+                return false;
+            if (mat.IsKeywordEnabled("_ALPHATEST_ON") || mat.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"))
+                return false;
+
+            int resolvedCull = 2;
+            if (mr.shadowCastingMode == ShadowCastingMode.TwoSided)
+            {
+                resolvedCull = 0;
+            }
+            else if (mat.HasProperty(DoubleSidedEnablePropertyId) && mat.GetFloat(DoubleSidedEnablePropertyId) > 0.5f)
+            {
+                resolvedCull = 0;
+            }
+            else if (mat.HasProperty(CullPropertyId))
+            {
+                int propCull = Mathf.RoundToInt(mat.GetFloat(CullPropertyId));
+                resolvedCull = propCull == 0 ? 0 : (propCull == 1 ? 1 : 2);
+            }
+
+            // Flip Front/Back winding if the object transform has negative determinant (mirrored scale).
+            if (resolvedCull != 0)
+            {
+                Matrix4x4 l2w = mr.localToWorldMatrix;
+                if (Matrix3x3Determinant(in l2w) < 0.0f)
+                    resolvedCull = resolvedCull == 2 ? 1 : 2;
+            }
+
+            mesh = candidateMesh;
+            cullMode = resolvedCull;
+            return true;
+        }
+
         private void RebuildLayerEntryArrays()
         {
             m_StaticEntryCount = 0;
             m_DynamicEntryCount = 0;
+            m_StaticFallbackEntryCount = 0;
+            m_DynamicFallbackEntryCount = 0;
+            m_StaticIndirectLayer.Clear();
+            m_DynamicIndirectLayer.Clear();
 
             for (int i = 0; i < m_CasterCount; i++)
             {
@@ -468,6 +768,21 @@ namespace VividRP.Runtime.VirtualShadowMap
                         Array.Resize(ref m_StaticEntries, Mathf.NextPowerOfTwo(needed));
                     Array.Copy(m_AllEntries, c.EntryStart, m_StaticEntries, m_StaticEntryCount, c.EntryCount);
                     m_StaticEntryCount = needed;
+
+                    for (int e = 0; e < c.EntryCount; e++)
+                    {
+                        ref readonly var entry = ref m_AllEntries[c.EntryStart + e];
+                        if (TryClassifyRigidOpaqueIndirect(in entry, c.IsRigidConservative, out Mesh mesh, out int cullMode))
+                        {
+                            m_StaticIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
+                        }
+                        else
+                        {
+                            if (m_StaticFallbackEntryCount >= m_StaticFallbackEntries.Length)
+                                Array.Resize(ref m_StaticFallbackEntries, Mathf.NextPowerOfTwo(m_StaticFallbackEntryCount + 1));
+                            m_StaticFallbackEntries[m_StaticFallbackEntryCount++] = entry;
+                        }
+                    }
                 }
                 else
                 {
@@ -476,8 +791,26 @@ namespace VividRP.Runtime.VirtualShadowMap
                         Array.Resize(ref m_DynamicEntries, Mathf.NextPowerOfTwo(needed));
                     Array.Copy(m_AllEntries, c.EntryStart, m_DynamicEntries, m_DynamicEntryCount, c.EntryCount);
                     m_DynamicEntryCount = needed;
+
+                    for (int e = 0; e < c.EntryCount; e++)
+                    {
+                        ref readonly var entry = ref m_AllEntries[c.EntryStart + e];
+                        if (TryClassifyRigidOpaqueIndirect(in entry, c.IsRigidConservative, out Mesh mesh, out int cullMode))
+                        {
+                            m_DynamicIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
+                        }
+                        else
+                        {
+                            if (m_DynamicFallbackEntryCount >= m_DynamicFallbackEntries.Length)
+                                Array.Resize(ref m_DynamicFallbackEntries, Mathf.NextPowerOfTwo(m_DynamicFallbackEntryCount + 1));
+                            m_DynamicFallbackEntries[m_DynamicFallbackEntryCount++] = entry;
+                        }
+                    }
                 }
             }
+
+            m_StaticIndirectLayer.MarkChanged();
+            m_DynamicIndirectLayer.MarkChanged();
         }
 
         private void EmitInvalidation(Bounds bounds, bool invalidateStatic, bool invalidateDynamic)
@@ -517,12 +850,16 @@ namespace VividRP.Runtime.VirtualShadowMap
             if (m_StaticInvalidationBounds.IsCreated) m_StaticInvalidationBounds.Dispose();
             if (m_DynamicInvalidationBounds.IsCreated) m_DynamicInvalidationBounds.Dispose();
             if (m_LocalInvalidationBounds.IsCreated) m_LocalInvalidationBounds.Dispose();
+            m_StaticIndirectLayer.Dispose();
+            m_DynamicIndirectLayer.Dispose();
             m_EntityToSlot.Clear();
             m_PendingMovedIds.Clear();
             m_CasterCount = 0;
             m_AllEntryCount = 0;
             m_StaticEntryCount = 0;
             m_DynamicEntryCount = 0;
+            m_StaticFallbackEntryCount = 0;
+            m_DynamicFallbackEntryCount = 0;
             m_CameraStateCount = 0;
             m_LastSyncedValidationRevision = uint.MaxValue;
         }

@@ -155,6 +155,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_VSMCullLocalInstancesKernel = -1;
         private int m_VSMBuildLocalMeshletPagesKernel = -1;
         private int m_VSMInvalidateLocalPagesKernel = -1;
+        private VirtualShadowMapUnityRigidIndirectRenderer.Kernels m_UnityRigidKernels;
         private int m_VSMClearPageHierarchyKernel = -1;
         private int m_VSMBuildPageHierarchyKernel = -1;
         private int m_VSMBuildAvailableLevelHintsKernel = -1;
@@ -313,6 +314,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMCullLocalInstancesKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMCullLocalInstancesCS");
             m_VSMBuildLocalMeshletPagesKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMBuildLocalMeshletPagesCS");
             m_VSMInvalidateLocalPagesKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMInvalidateLocalPagesCS");
+            m_UnityRigidKernels = VirtualShadowMapUnityRigidIndirectRenderer.FindKernels(m_VirtualShadowMapPageManagementCompute);
             m_VSMClearPageHierarchyKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMClearPageCullHierarchy");
             m_VSMBuildPageHierarchyKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMBuildPageCullHierarchy");
             m_VSMPropagateMappedClipmapsKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMPropagateMappedClipmaps");
@@ -992,8 +994,11 @@ namespace VividRP.Runtime.RenderPass.Core
                 VirtualShadowMapPrototypeRuntime.RasterDepth,
                 AccessFlags.ReadWrite);
             if (m_HasUnityShadowCasters || m_HasLocalUnityShadowCasters)
+            {
                 PassRecorder.ImportTextureForPass(this,
                     VirtualShadowMapPrototypeRuntime.UnityRasterDepth, AccessFlags.ReadWrite);
+                VirtualShadowMapPrototypeRuntime.UnityRigidIndirectRenderer.PrepareForPass(this, unityScene);
+            }
             PassRecorder.ImportBufferForPass(
                 this,
                 VirtualShadowMapPrototypeRuntime.AllocatorCounters,
@@ -1946,15 +1951,66 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 if (m_UseSplitDirectionalUnityRaster)
                 {
+                    var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
+                    var rigidIndirect = VirtualShadowMapPrototypeRuntime.UnityRigidIndirectRenderer;
+                    rigidIndirect.ResetFrameStats(isLocal: false);
+
+                    bool useRigidIndirect = rigidIndirect.IsReady && m_UnityRigidKernels.IsValid && rasterDepth != null;
+                    if (useRigidIndirect)
+                    {
+                        var dirProjections = VirtualShadowMapPrototypeRuntime.Projections;
+                        int dirProjCount = dirProjections.Count;
+                        int dirPagesPerAxis = VirtualShadowMapPrototypeRuntime.PagesPerAxis;
+                        int dirEntryCount = VirtualShadowMapPrototypeRuntime.PageTableEntryCount;
+                        if (m_NeedsStaticUnityRaster && unityScene.StaticIndirectLayer.InstanceCount > 0)
+                        {
+                            rigidIndirect.RecordLayer(
+                                nativeCmd, m_VirtualShadowMapPageManagementCompute, in m_UnityRigidKernels,
+                                unityScene.StaticIndirectLayer, casterLayer: 0, isLocal: false,
+                                dirProjections.Buffer, dirProjCount, compactStartVsmId: 0,
+                                dirEntryCount, dirPagesPerAxis,
+                                VirtualShadowMapPrototypeRuntime.PageCullHierarchy.count, dirProjCount,
+                                VirtualShadowMapPrototypeRuntime.PageTable,
+                                VirtualShadowMapPrototypeRuntime.PageMetadata,
+                                VirtualShadowMapPrototypeRuntime.PageReceiverMasks,
+                                VirtualShadowMapPrototypeRuntime.UncachedPageRectBounds,
+                                VirtualShadowMapPrototypeRuntime.PageCullHierarchy,
+                                physicalPagePool, rasterDepth,
+                                receiverMaskEnabled: true,
+                                pageCullHierarchyEnabled: true,
+                                m_CameraCullingMask, m_ShadowData.shadowCasterState);
+                        }
+
+                        if (unityScene.DynamicIndirectLayer.InstanceCount > 0)
+                        {
+                            rigidIndirect.RecordLayer(
+                                nativeCmd, m_VirtualShadowMapPageManagementCompute, in m_UnityRigidKernels,
+                                unityScene.DynamicIndirectLayer, casterLayer: 1, isLocal: false,
+                                dirProjections.Buffer, dirProjCount, compactStartVsmId: 0,
+                                dirEntryCount, dirPagesPerAxis,
+                                VirtualShadowMapPrototypeRuntime.PageCullHierarchy.count, dirProjCount,
+                                VirtualShadowMapPrototypeRuntime.PageTable,
+                                VirtualShadowMapPrototypeRuntime.PageMetadata,
+                                VirtualShadowMapPrototypeRuntime.PageReceiverMasks,
+                                VirtualShadowMapPrototypeRuntime.UncachedPageRectBounds,
+                                VirtualShadowMapPrototypeRuntime.PageCullHierarchy,
+                                physicalPagePool, rasterDepth,
+                                receiverMaskEnabled: true,
+                                pageCullHierarchyEnabled: true,
+                                m_CameraCullingMask, m_ShadowData.shadowCasterState);
+                        }
+                    }
+
                     m_DirectionalUnityCasterRenderer.RecordDirectionalUnityRaster(
                         nativeCmd,
                         VirtualShadowMapPrototypeRuntime.Projections,
-                        VirtualShadowMapPrototypeRuntime.UnityCasterScene,
+                        unityScene,
                         physicalPagePool,
                         VirtualShadowMapPrototypeRuntime.UnityRasterDepth,
                         m_ShadowData.shadowCasterState,
                         m_CameraCullingMask,
-                        m_NeedsStaticUnityRaster);
+                        m_NeedsStaticUnityRaster,
+                        fallbackOnly: useRigidIndirect);
                 }
                 else
                 {
@@ -2308,6 +2364,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 ReducePageOccupancy = m_VSMReducePageOccupancyKernel,
                 FinalizeDirtyPages = m_VirtualShadowMapFinalizeDirtyPagesKernel,
                 PropagateMappedMips = m_VSMPropagateMappedMipsKernel,
+                UnityRigid = m_UnityRigidKernels,
             };
         }
 
@@ -2405,10 +2462,13 @@ namespace VividRP.Runtime.RenderPass.Core
                 PassRecorder.ImportBufferForPass(this, VirtualShadowMapPerformanceThrottle.LocalClusterCounts, AccessFlags.ReadWrite);
             }
 
-            if (m_HasMeshletShadowCasters && VirtualShadowMapPrototypeRuntime.RasterDepth != null)
+            if ((m_HasMeshletShadowCasters || m_HasLocalUnityShadowCasters) && VirtualShadowMapPrototypeRuntime.RasterDepth != null)
                 PassRecorder.ImportTextureForPass(this, VirtualShadowMapPrototypeRuntime.RasterDepth, AccessFlags.ReadWrite);
             if (m_HasLocalUnityShadowCasters && VirtualShadowMapPrototypeRuntime.UnityRasterDepth != null)
+            {
                 PassRecorder.ImportTextureForPass(this, VirtualShadowMapPrototypeRuntime.UnityRasterDepth, AccessFlags.ReadWrite);
+                VirtualShadowMapPrototypeRuntime.UnityRigidIndirectRenderer.PrepareForPass(this, VirtualShadowMapPrototypeRuntime.UnityCasterScene);
+            }
 
             m_ReceiverViewProjection = cameraData.GetGPUViewProjectionMatrix(renderIntoTexture: true);
             m_ReceiverWidth = cameraData.actualWidth;

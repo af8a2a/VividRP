@@ -111,6 +111,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             public int ReducePageOccupancy;
             public int FinalizeDirtyPages;
             public int PropagateMappedMips;
+            public VirtualShadowMapUnityRigidIndirectRenderer.Kernels UnityRigid;
 
             public bool IsValid =>
                 UpdatePhysicalAddressesUnified >= 0 && RemapPagesUnified >= 0
@@ -183,14 +184,20 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal int PhysicalPagesPerRow => m_PhysicalPagesPerRow;
         internal int PhysicalPageCapacity => m_PhysicalPageCapacity;
         internal int LastLocalUnityDrawCalls { get; private set; }
-        internal int LastLocalUnityStaticDrawCalls => m_UnityLocalCasterRenderer.LastStaticDrawCalls;
-        internal int LastLocalUnityDynamicDrawCalls => m_UnityLocalCasterRenderer.LastDynamicDrawCalls;
+        internal int LastLocalUnityStaticIndirectDraws { get; private set; }
+        internal int LastLocalUnityDynamicIndirectDraws { get; private set; }
+        internal int LastLocalUnityStaticFallbackDraws => m_UnityLocalCasterRenderer.LastStaticDrawCalls;
+        internal int LastLocalUnityDynamicFallbackDraws => m_UnityLocalCasterRenderer.LastDynamicDrawCalls;
+        internal int LastLocalUnityStaticDrawCalls => LastLocalUnityStaticIndirectDraws + m_UnityLocalCasterRenderer.LastStaticDrawCalls;
+        internal int LastLocalUnityDynamicDrawCalls => LastLocalUnityDynamicIndirectDraws + m_UnityLocalCasterRenderer.LastDynamicDrawCalls;
 
         internal void Disable()
         {
             Active = false;
             m_Registry = null;
             LastLocalUnityDrawCalls = 0;
+            LastLocalUnityStaticIndirectDraws = 0;
+            LastLocalUnityDynamicIndirectDraws = 0;
         }
 
         internal bool PrepareForPass(
@@ -469,11 +476,54 @@ namespace VividRP.Runtime.VirtualShadowMap
                             casterLayer: 1, dirCount, totalHierarchy, totalBoundRects, rasterMaterials, rasterDepth,
                             virtualTextureReady, in virtualTextureBinding, virtualTextureAdaptiveMipBias, frameIndex);
                     }
-                    if (hasLocalUnityCasters && unityRasterDepth != null && unityScene != null)
+                    if (hasLocalUnityCasters && unityScene != null)
                     {
-                        LastLocalUnityDrawCalls = m_UnityLocalCasterRenderer.RecordLocalUnityRaster(
-                            cmd, m_Registry, unityScene, m_PhysicalPagePool, m_PageTable, m_PageMetadata,
-                            unityRasterDepth, cameraCullingMask, drawStaticUnityLayer);
+                        var rigidIndirect = VirtualShadowMapPrototypeRuntime.UnityRigidIndirectRenderer;
+                        rigidIndirect.ResetFrameStats(isLocal: true);
+                        LastLocalUnityStaticIndirectDraws = 0;
+                        LastLocalUnityDynamicIndirectDraws = 0;
+
+                        bool useRigidIndirect = rigidIndirect.IsReady && kernels.UnityRigid.IsValid && rasterDepth != null;
+                        if (useRigidIndirect)
+                        {
+                            if (drawStaticUnityLayer && unityScene.StaticIndirectLayer.InstanceCount > 0)
+                            {
+                                LastLocalUnityStaticIndirectDraws = rigidIndirect.RecordLayer(
+                                    cmd, shader, in kernels.UnityRigid, unityScene.StaticIndirectLayer,
+                                    casterLayer: 0, isLocal: true,
+                                    localGrid.UnifiedProjections, projCount, dirCount, totalEntries,
+                                    pagesPerAxis: 1, totalHierarchy, totalBoundRects,
+                                    m_PageTable, m_PageMetadata, localGrid.LocalPageReceiverMasks,
+                                    m_UncachedPageRectBounds, m_PageCullHierarchy,
+                                    m_PhysicalPagePool, rasterDepth,
+                                    receiverMaskEnabled: true, pageCullHierarchyEnabled: true,
+                                    cameraCullingMask, Vector4.zero);
+                            }
+
+                            if (unityScene.DynamicIndirectLayer.InstanceCount > 0)
+                            {
+                                LastLocalUnityDynamicIndirectDraws = rigidIndirect.RecordLayer(
+                                    cmd, shader, in kernels.UnityRigid, unityScene.DynamicIndirectLayer,
+                                    casterLayer: 1, isLocal: true,
+                                    localGrid.UnifiedProjections, projCount, dirCount, totalEntries,
+                                    pagesPerAxis: 1, totalHierarchy, totalBoundRects,
+                                    m_PageTable, m_PageMetadata, localGrid.LocalPageReceiverMasks,
+                                    m_UncachedPageRectBounds, m_PageCullHierarchy,
+                                    m_PhysicalPagePool, rasterDepth,
+                                    receiverMaskEnabled: true, pageCullHierarchyEnabled: true,
+                                    cameraCullingMask, Vector4.zero);
+                            }
+                        }
+
+                        int fallbackDraws = 0;
+                        if (unityRasterDepth != null)
+                        {
+                            fallbackDraws = m_UnityLocalCasterRenderer.RecordLocalUnityRaster(
+                                cmd, m_Registry, unityScene, m_PhysicalPagePool, m_PageTable, m_PageMetadata,
+                                unityRasterDepth, cameraCullingMask, drawStaticUnityLayer,
+                                fallbackOnly: useRigidIndirect);
+                        }
+                        LastLocalUnityDrawCalls = LastLocalUnityStaticIndirectDraws + LastLocalUnityDynamicIndirectDraws + fallbackDraws;
                     }
                 }
 

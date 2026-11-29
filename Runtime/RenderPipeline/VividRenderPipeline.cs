@@ -256,7 +256,11 @@ namespace VividRP.Runtime
                 // Schedule after beginCameraRendering callbacks so their final camera
                 // and authoring changes are captured, while Unity culling can overlap
                 // the PrimitiveScene Burst jobs below.
-                VividGPUDrivenSystem.ScheduleCullForCamera(camera, frameIndex);
+                if (!VividGPUDrivenSystem.ScheduleCullForCamera(camera, frameIndex)
+                    && camera.cameraType != CameraType.Preview)
+                {
+                    VividMeshletRendererDatabase.instance.SyncDirtyRenderers();
+                }
             }
 
             DecalSystem.ScheduleCullForCamera(camera);

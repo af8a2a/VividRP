@@ -13,8 +13,6 @@ namespace VividRP.Editor.Tests
 {
     public class VividMeshletRendererDatabaseTests
     {
-        private static readonly MethodInfo s_LateUpdateMethod =
-            typeof(MeshletRenderer).GetMethod("LateUpdate", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly MethodInfo s_TerrainLateUpdateMethod =
             typeof(VividTerrain).GetMethod("LateUpdate", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -298,7 +296,16 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void LateUpdate_RefreshesTrackedMatricesAndBounds_WhenTransformChanges()
+        public void MeshletRenderer_DoesNotDeclareLateUpdate()
+        {
+            MethodInfo lateUpdate = typeof(MeshletRenderer).GetMethod(
+                "LateUpdate",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.That(lateUpdate, Is.Null);
+        }
+
+        [Test]
+        public void SyncDirtyRenderers_RefreshesTrackedMatricesAndBounds_WhenTransformChanges()
         {
             Material material = null;
             Mesh mesh = null;
@@ -307,7 +314,7 @@ namespace VividRP.Editor.Tests
 
             try
             {
-                gameObject = CreateMeshRendererObject("MeshletRenderer_LateUpdate", out mesh, out material);
+                gameObject = CreateMeshRendererObject("MeshletRenderer_CentralSync", out mesh, out material);
                 var meshletRenderer = gameObject.AddComponent<MeshletRenderer>();
                 meshletRenderer.CaptureSourceFromRenderer(gameObject.GetComponent<MeshRenderer>());
 
@@ -319,7 +326,7 @@ namespace VividRP.Editor.Tests
                 Assert.That(VividMeshletRendererDatabase.instance.TryGetRendererData(meshletRenderer, out var beforeData), Is.True);
 
                 gameObject.transform.position = new Vector3(4.0f, 2.0f, -1.0f);
-                InvokeLateUpdate(meshletRenderer);
+                VividMeshletRendererDatabase.instance.SyncDirtyRenderers();
 
                 Assert.That(VividMeshletRendererDatabase.instance.TryGetRendererData(meshletRenderer, out var afterData), Is.True);
                 Assert.That(afterData.objectToWorldMatrix.m03, Is.EqualTo(4.0f).Within(0.0001f));
@@ -342,7 +349,57 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void LateUpdate_PreservesTrackedResources_WhenOnlyTransformChanges()
+        public void SyncDirtyRenderers_RefreshesTrackedMatricesAndBounds_WhenParentTransformChanges()
+        {
+            Material material = null;
+            Mesh mesh = null;
+            GameObject parent = null;
+            GameObject gameObject = null;
+            VividMeshletCollectionAsset meshletCollection = null;
+
+            try
+            {
+                parent = new GameObject("MeshletRenderer_Parent");
+                gameObject = CreateMeshRendererObject("MeshletRenderer_Child", out mesh, out material);
+                gameObject.transform.SetParent(parent.transform, false);
+                var meshletRenderer = gameObject.AddComponent<MeshletRenderer>();
+                meshletRenderer.CaptureSourceFromRenderer(gameObject.GetComponent<MeshRenderer>());
+
+                meshletCollection = ScriptableObject.CreateInstance<VividMeshletCollectionAsset>();
+                meshletCollection.SourceSubmeshIndex = 0;
+                meshletRenderer.SetMeshletCollections(new[] { meshletCollection });
+                VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+
+                uint beforeResourceRevision = VividMeshletRendererDatabase.instance.ResourceRevision;
+                parent.transform.position = new Vector3(10.0f, -3.0f, 7.0f);
+                VividMeshletRendererDatabase.instance.SyncDirtyRenderers();
+
+                Assert.That(VividMeshletRendererDatabase.instance.TryGetRendererData(meshletRenderer, out var afterData), Is.True);
+                Assert.That(afterData.objectToWorldMatrix.m03, Is.EqualTo(10.0f).Within(0.0001f));
+                Assert.That(afterData.objectToWorldMatrix.m13, Is.EqualTo(-3.0f).Within(0.0001f));
+                Assert.That(afterData.objectToWorldMatrix.m23, Is.EqualTo(7.0f).Within(0.0001f));
+                Assert.That(afterData.worldBounds.center.x, Is.EqualTo(10.5f).Within(0.0001f));
+                Assert.That(afterData.worldBounds.center.y, Is.EqualTo(-2.5f).Within(0.0001f));
+                Assert.That(afterData.worldBounds.center.z, Is.EqualTo(7.0f).Within(0.0001f));
+                Assert.That(VividMeshletRendererDatabase.instance.ResourceRevision, Is.EqualTo(beforeResourceRevision));
+            }
+            finally
+            {
+                if (meshletCollection != null)
+                {
+                    Object.DestroyImmediate(meshletCollection);
+                }
+
+                DestroyTestObjects(gameObject, material, mesh);
+                if (parent != null)
+                {
+                    Object.DestroyImmediate(parent);
+                }
+            }
+        }
+
+        [Test]
+        public void SyncDirtyRenderers_PreservesTrackedResources_WhenOnlyTransformChanges()
         {
             Material material = null;
             Mesh mesh = null;
@@ -366,7 +423,7 @@ namespace VividRP.Editor.Tests
                 Assert.That(VividMeshletRendererDatabase.instance.TryGetRendererResources(meshletRenderer, out var beforeResources), Is.True);
 
                 gameObject.transform.position = new Vector3(3.0f, -2.0f, 5.0f);
-                InvokeLateUpdate(meshletRenderer);
+                VividMeshletRendererDatabase.instance.SyncDirtyRenderers();
 
                 Assert.That(VividMeshletRendererDatabase.instance.TryGetRendererResources(meshletRenderer, out var afterResources), Is.True);
                 Assert.That(afterResources.SharedMaterials, Is.SameAs(beforeResources.SharedMaterials));
@@ -390,7 +447,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void LateUpdate_RefreshesCameraLayerMaskWithoutResourceChange()
+        public void SyncDirtyRenderers_RefreshesCameraLayerMaskWithoutResourceChange()
         {
             Material material = null;
             Mesh mesh = null;
@@ -402,10 +459,11 @@ namespace VividRP.Editor.Tests
                 gameObject = CreateMeshRendererObject("MeshletRenderer_Layer", out mesh, out material);
                 var meshletRenderer = gameObject.AddComponent<MeshletRenderer>();
                 VividMeshletRendererDatabase database = VividMeshletRendererDatabase.instance;
+                database.SyncDirtyRenderers();
                 database.ConsumePrimitiveChanges(changes, out _);
 
                 gameObject.layer = 12;
-                InvokeLateUpdate(meshletRenderer);
+                database.SyncDirtyRenderers();
 
                 Assert.That(database.TryGetRendererData(meshletRenderer, out var trackedData), Is.True);
                 Assert.That(trackedData.cameraLayerMask, Is.EqualTo(1u << 12));
@@ -421,7 +479,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void LateUpdate_RefreshesTrackedResources_WhenBindingsChangeThroughMeshletRenderer()
+        public void SyncDirtyRenderers_RefreshesTrackedResources_WhenBindingsChangeThroughMeshletRenderer()
         {
             Material material = null;
             Material replacementMaterial = null;
@@ -457,7 +515,7 @@ namespace VividRP.Editor.Tests
                 meshletRenderer.SetMeshletCollections(new[] { secondMeshletCollection });
                 meshletRenderer.SetMaterialProxies(new[] { secondMaterialProxy });
 
-                InvokeLateUpdate(meshletRenderer);
+                VividMeshletRendererDatabase.instance.SyncDirtyRenderers();
 
                 Assert.That(VividMeshletRendererDatabase.instance.TryGetRendererResources(meshletRenderer, out var afterResources), Is.True);
                 Assert.That(afterResources.SharedMaterials, Is.Not.SameAs(beforeResources.SharedMaterials));
@@ -494,6 +552,67 @@ namespace VividRP.Editor.Tests
                     Object.DestroyImmediate(replacementMaterial);
                 }
 
+                DestroyTestObjects(gameObject, material, mesh);
+            }
+        }
+
+        [Test]
+        public void SyncDirtyRenderers_AllocatesZeroManagedBytes_OnSteadyAndDirtyPaths()
+        {
+            Material material = null;
+            Mesh mesh = null;
+            GameObject gameObject = null;
+            var changes = new List<VividMeshletRendererChange>(4);
+
+            try
+            {
+                gameObject = CreateMeshRendererObject("MeshletRenderer_ZeroAllocSync", out mesh, out material);
+                var meshletRenderer = gameObject.AddComponent<MeshletRenderer>();
+                meshletRenderer.CaptureSourceFromRenderer(gameObject.GetComponent<MeshRenderer>());
+                VividMeshletRendererDatabase database = VividMeshletRendererDatabase.instance;
+
+                // Warm up dirty lists, primitive change journal, and ObjectDispatcher buffers.
+                for (int warmup = 0; warmup < 4; warmup++)
+                {
+                    gameObject.transform.position = new Vector3(warmup, 0.0f, 0.0f);
+                    meshletRenderer.SetShaderUserValue((uint)(warmup + 1));
+                    database.SyncDirtyRenderers();
+                    database.ConsumePrimitiveChanges(changes, out _);
+                }
+
+                // 1. Steady idle syncs
+                long beforeIdle = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 64; i++)
+                {
+                    database.SyncDirtyRenderers();
+                }
+                long idleAlloc = System.GC.GetAllocatedBytesForCurrentThread() - beforeIdle;
+                Assert.That(idleAlloc, Is.Zero);
+
+                // 2. Transform-move syncs
+                long beforeTransform = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 32; i++)
+                {
+                    gameObject.transform.position = new Vector3(10.0f + i, 1.0f, 2.0f);
+                    database.SyncDirtyRenderers();
+                    database.ConsumePrimitiveChanges(changes, out _);
+                }
+                long transformAlloc = System.GC.GetAllocatedBytesForCurrentThread() - beforeTransform;
+                Assert.That(transformAlloc, Is.Zero);
+
+                // 3. Managed render-state dirty syncs
+                long beforeRenderData = System.GC.GetAllocatedBytesForCurrentThread();
+                for (uint i = 0; i < 32; i++)
+                {
+                    meshletRenderer.SetShaderUserValue(100u + i);
+                    database.SyncDirtyRenderers();
+                    database.ConsumePrimitiveChanges(changes, out _);
+                }
+                long renderDataAlloc = System.GC.GetAllocatedBytesForCurrentThread() - beforeRenderData;
+                Assert.That(renderDataAlloc, Is.Zero);
+            }
+            finally
+            {
                 DestroyTestObjects(gameObject, material, mesh);
             }
         }
@@ -719,12 +838,6 @@ namespace VividRP.Editor.Tests
             {
                 Object.DestroyImmediate(mesh);
             }
-        }
-
-        private static void InvokeLateUpdate(MeshletRenderer meshletRenderer)
-        {
-            Assert.That(s_LateUpdateMethod, Is.Not.Null);
-            s_LateUpdateMethod.Invoke(meshletRenderer, null);
         }
 
         private static void InvokeTerrainLateUpdate(VividTerrain terrain)

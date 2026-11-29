@@ -39,6 +39,13 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
         public Type TrackedType { get; }
 
         public abstract void ProcessTransformData(NativeArray<EntityId> transformedIds);
+
+        public virtual void ProcessTransformData(
+            NativeArray<EntityId> transformedIds,
+            NativeArray<Matrix4x4> localToWorldMatrices)
+        {
+            ProcessTransformData(transformedIds);
+        }
     }
 
     internal abstract class TransformTracker<T> : TransformTracker where T : Component

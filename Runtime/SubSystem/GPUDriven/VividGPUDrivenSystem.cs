@@ -628,6 +628,8 @@ namespace VividRP.Runtime.GPUDriven
 
             using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenPrepareFrameMarker.Auto())
             {
+                VividMeshletRendererDatabase.instance.SyncDirtyRenderers();
+
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenPrepareFrameResetStatsMarker.Auto())
                 {
                     m_TextureBackend.ResetPerFrameStats();

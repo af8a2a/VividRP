@@ -359,7 +359,9 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                     {
                         foreach (TransformTracker tracker in trackers)
                         {
-                            tracker.ProcessTransformData(dispatchData.transformedID);
+                            tracker.ProcessTransformData(
+                                dispatchData.transformedID,
+                                dispatchData.localToWorldMatrices);
                         }
                     }
                 }

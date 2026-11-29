@@ -1,8 +1,14 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.GPUDriven.ObjectDispatching;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
 namespace VividRP.Runtime.GPUDriven
 {
@@ -132,20 +138,84 @@ namespace VividRP.Runtime.GPUDriven
 
     public sealed class VividMeshletRendererDatabase
     {
+        private static readonly ProfilerMarker s_SyncDirtyRenderersMarker =
+            new("VividRP.GPUDriven.MeshletRendererDatabase.SyncDirtyRenderers");
+
+        private sealed class MeshletRendererTransformTracker : TransformTracker<MeshletRenderer>
+        {
+            private readonly VividMeshletRendererDatabase m_Owner;
+
+            public MeshletRendererTransformTracker(VividMeshletRendererDatabase owner)
+            {
+                m_Owner = owner;
+            }
+
+            public override void ProcessTransformData(NativeArray<EntityId> transformedIds)
+            {
+                m_Owner.ApplyTransformChanges(transformedIds, default);
+            }
+
+            public override void ProcessTransformData(
+                NativeArray<EntityId> transformedIds,
+                NativeArray<Matrix4x4> localToWorldMatrices)
+            {
+                m_Owner.ApplyTransformChanges(transformedIds, localToWorldMatrices);
+            }
+        }
+
+        private sealed class MeshletRendererObjectTracker : ObjectTracker<MeshletRenderer>
+        {
+            private readonly VividMeshletRendererDatabase m_Owner;
+
+            public MeshletRendererObjectTracker(VividMeshletRendererDatabase owner)
+                : base(ObjectDispatcherService.TypeTrackingFlags.SceneObjects)
+            {
+                m_Owner = owner;
+            }
+
+            public override void ProcessData(
+                List<UnityEngine.Object> changed,
+                NativeArray<EntityId> changedId,
+                NativeArray<EntityId> destroyedId)
+            {
+                m_Owner.ApplyObjectChanges(changedId, destroyedId);
+            }
+        }
+
         private readonly List<VividMeshletRendererRenderData> m_RendererData = new();
         private readonly List<VividMeshletRendererResources> m_RendererResources = new();
         private readonly Dictionary<EntityId, int> m_EntityIdToDataIndex = new();
         private readonly List<EntityId> m_SdfRenderers = new();
         private readonly Dictionary<EntityId, int> m_SdfRendererIndices = new();
         private readonly Dictionary<EntityId, VividMeshletRendererChangeFlags> m_PrimitiveChanges = new();
+        private List<MeshletRenderer> m_DirtyRenderers = new();
+        private List<MeshletRenderer> m_DirtyRenderersScratch = new();
+        private readonly bool m_EnableEngineTracking;
+        private MeshletRendererTransformTracker m_TransformTracker;
+        private MeshletRendererObjectTracker m_ObjectTracker;
+        private bool m_EngineTrackingRegistered;
         private uint m_StructureRevision;
         private uint m_ResourceRevision;
         private uint m_InstanceRevision;
         private bool m_PrimitiveChangeJournalRequiresFullResync = true;
 
-        private static readonly VividMeshletRendererDatabase s_Instance = new();
+        private static readonly VividMeshletRendererDatabase s_Instance = new(enableEngineTracking: true);
 
         public static VividMeshletRendererDatabase instance => s_Instance;
+
+        public VividMeshletRendererDatabase()
+            : this(enableEngineTracking: false)
+        {
+        }
+
+        private VividMeshletRendererDatabase(bool enableEngineTracking)
+        {
+            m_EnableEngineTracking = enableEngineTracking;
+            if (m_EnableEngineTracking)
+            {
+                EnsureEngineTrackingRegistered();
+            }
+        }
 
         public int rendererCount => m_RendererData.Count;
 
@@ -168,6 +238,31 @@ namespace VividRP.Runtime.GPUDriven
             renderer = m_RendererResources[rendererIndex].MeshletRenderer;
         }
 
+        public void SyncDirtyRenderers()
+        {
+            using (s_SyncDirtyRenderersMarker.Auto())
+            {
+                if (m_EnableEngineTracking)
+                {
+                    EnsureEngineTrackingRegistered();
+                    ObjectDispatcherService.ProcessUpdates();
+                }
+
+                ProcessDirtyRenderers();
+            }
+        }
+
+        internal void EnqueueDirtyRenderer(MeshletRenderer meshletRenderer)
+        {
+            if (meshletRenderer == null || meshletRenderer.IsQueuedForDatabaseSync)
+            {
+                return;
+            }
+
+            meshletRenderer.NotifyQueuedForDatabaseSync();
+            m_DirtyRenderers.Add(meshletRenderer);
+        }
+
         internal VividMeshletRendererRenderData RegisterRenderer(MeshletRenderer meshletRenderer)
         {
             return UpdateRendererData(meshletRenderer);
@@ -180,7 +275,12 @@ namespace VividRP.Runtime.GPUDriven
                 return default;
             }
 
-            VividMeshletRendererRenderData trackedData = CreateRendererData(meshletRenderer);
+            if (m_EnableEngineTracking)
+            {
+                EnsureEngineTrackingRegistered();
+            }
+
+            VividMeshletRendererRenderData trackedData = CreateRendererData(meshletRenderer, refreshMaterialPadding: true);
             VividMeshletRendererResources trackedResources = CreateRendererResources(meshletRenderer);
             bool added = StoreRendererData(trackedData, trackedResources);
             UpdateSdfRegistration(trackedData.meshletRendererEntityId, meshletRenderer.meshSdf != null);
@@ -194,7 +294,9 @@ namespace VividRP.Runtime.GPUDriven
                 | VividMeshletRendererChangeFlags.Transform
                 | VividMeshletRendererChangeFlags.RenderState
                 | VividMeshletRendererChangeFlags.Resources);
-            meshletRenderer.NotifyRendererDataSynchronized(resourcesUpdated: true);
+            meshletRenderer.NotifyRendererDataSynchronized(
+                resourcesUpdated: true,
+                registeredInSingleton: ReferenceEquals(this, s_Instance));
             return trackedData;
         }
 
@@ -211,13 +313,15 @@ namespace VividRP.Runtime.GPUDriven
                 return UpdateRendererData(meshletRenderer);
             }
 
-            VividMeshletRendererRenderData trackedData = CreateRendererData(meshletRenderer);
+            VividMeshletRendererRenderData trackedData = CreateRendererData(meshletRenderer, refreshMaterialPadding: false);
             StoreRendererData(trackedData, trackedResources);
             MarkInstancesChanged();
             MarkPrimitiveChanged(
                 trackedData.meshletRendererEntityId,
                 VividMeshletRendererChangeFlags.Transform | VividMeshletRendererChangeFlags.RenderState);
-            meshletRenderer.NotifyRendererDataSynchronized(resourcesUpdated: false);
+            meshletRenderer.NotifyRendererDataSynchronized(
+                resourcesUpdated: false,
+                registeredInSingleton: ReferenceEquals(this, s_Instance));
             return trackedData;
         }
 
@@ -242,7 +346,9 @@ namespace VividRP.Runtime.GPUDriven
             MarkPrimitiveChanged(
                 updatedTrackedData.meshletRendererEntityId,
                 VividMeshletRendererChangeFlags.Transform);
-            meshletRenderer.NotifyRendererDataSynchronized(resourcesUpdated: false);
+            meshletRenderer.NotifyRendererDataSynchronized(
+                resourcesUpdated: false,
+                registeredInSingleton: ReferenceEquals(this, s_Instance));
             return updatedTrackedData;
         }
 
@@ -388,6 +494,10 @@ namespace VividRP.Runtime.GPUDriven
             }
 
             meshletRenderer.InvalidatePrimitiveHandle();
+            if (ReferenceEquals(this, s_Instance))
+            {
+                meshletRenderer.NotifyUnregisteredFromDatabase();
+            }
 
             EntityId meshletRendererEntityId = meshletRenderer.GetEntityId();
             if (meshletRendererEntityId.Equals(EntityId.None)
@@ -425,7 +535,25 @@ namespace VividRP.Runtime.GPUDriven
             bool hadRenderers = m_RendererData.Count > 0
                 || m_RendererResources.Count > 0
                 || m_EntityIdToDataIndex.Count > 0;
-            InvalidatePrimitiveHandles();
+            bool isSingleton = ReferenceEquals(this, s_Instance);
+            for (int index = 0; index < m_RendererResources.Count; index++)
+            {
+                VividMeshletRendererResources resources = m_RendererResources[index];
+                if (resources.MeshletRenderer != null)
+                {
+                    resources.MeshletRenderer.InvalidatePrimitiveHandle();
+                    if (isSingleton)
+                    {
+                        resources.MeshletRenderer.NotifyUnregisteredFromDatabase();
+                    }
+                }
+                if (resources.Terrain != null)
+                {
+                    resources.Terrain.InvalidatePrimitiveHandle();
+                }
+            }
+            ClearDirtyRendererList(m_DirtyRenderers);
+            ClearDirtyRendererList(m_DirtyRenderersScratch);
             m_RendererData.Clear();
             m_RendererResources.Clear();
             m_EntityIdToDataIndex.Clear();
@@ -606,17 +734,19 @@ namespace VividRP.Runtime.GPUDriven
             return revision == uint.MaxValue ? 1u : revision + 1u;
         }
 
-        private static VividMeshletRendererRenderData CreateRendererData(MeshletRenderer meshletRenderer)
+        private static VividMeshletRendererRenderData CreateRendererData(
+            MeshletRenderer meshletRenderer,
+            bool refreshMaterialPadding = true)
         {
             Mesh sourceMesh = meshletRenderer.sourceMesh;
             // The database flag tracks component-owned geometry bindings. Material
             // proxy assets have independent revisions and are validated dynamically
             // by the scene-data builder so stale flags cannot lock recovery.
-            bool isValid = meshletRenderer.TryValidateGeometryBindings(out _);
+            bool isValid = meshletRenderer.HasValidGeometryBindings();
             Matrix4x4 objectToWorldMatrix = meshletRenderer.transform.localToWorldMatrix;
             Matrix4x4 worldToObjectMatrix = meshletRenderer.transform.worldToLocalMatrix;
             Bounds localBounds = meshletRenderer.localBounds;
-            float wpoPadding = meshletRenderer.ComputeEffectiveWorldPositionOffsetPadding();
+            float wpoPadding = meshletRenderer.ComputeEffectiveWorldPositionOffsetPadding(refreshMaterialPadding);
             Bounds worldBounds = TransformBounds(localBounds, objectToWorldMatrix);
             if (wpoPadding > 0.0f)
                 worldBounds.Expand(wpoPadding * 2.0f);
@@ -676,6 +806,271 @@ namespace VividRP.Runtime.GPUDriven
             );
         }
 
+        private void EnsureEngineTrackingRegistered()
+        {
+            if (!m_EnableEngineTracking || m_EngineTrackingRegistered)
+            {
+                return;
+            }
+
+            m_TransformTracker ??= new MeshletRendererTransformTracker(this);
+            m_ObjectTracker ??= new MeshletRendererObjectTracker(this);
+            ObjectDispatcherService.RegisterTransformTracker(m_TransformTracker);
+            ObjectDispatcherService.RegisterObjectTracker(m_ObjectTracker);
+            m_EngineTrackingRegistered = true;
+
+#if UNITY_EDITOR
+            AssemblyReloadEvents.beforeAssemblyReload -= UnregisterEngineTracking;
+            AssemblyReloadEvents.beforeAssemblyReload += UnregisterEngineTracking;
+#endif
+        }
+
+        private void UnregisterEngineTracking()
+        {
+#if UNITY_EDITOR
+            AssemblyReloadEvents.beforeAssemblyReload -= UnregisterEngineTracking;
+#endif
+            if (!m_EngineTrackingRegistered)
+            {
+                return;
+            }
+
+            if (m_TransformTracker != null)
+            {
+                ObjectDispatcherService.UnregisterTransformTracker(m_TransformTracker);
+            }
+
+            if (m_ObjectTracker != null)
+            {
+                ObjectDispatcherService.UnregisterObjectTracker(m_ObjectTracker);
+            }
+
+            m_EngineTrackingRegistered = false;
+        }
+
+        private static void ClearDirtyRendererList(List<MeshletRenderer> dirtyRenderers)
+        {
+            for (int index = 0; index < dirtyRenderers.Count; index++)
+            {
+                MeshletRenderer renderer = dirtyRenderers[index];
+                if (renderer != null)
+                {
+                    renderer.NotifyDequeuedFromDatabaseSync();
+                }
+            }
+
+            dirtyRenderers.Clear();
+        }
+
+        private void ProcessDirtyRenderers()
+        {
+            if (m_DirtyRenderers.Count == 0)
+            {
+                return;
+            }
+
+            List<MeshletRenderer> pending = m_DirtyRenderers;
+            m_DirtyRenderers = m_DirtyRenderersScratch;
+            m_DirtyRenderersScratch = pending;
+
+            try
+            {
+                for (int index = 0; index < pending.Count; index++)
+                {
+                    MeshletRenderer renderer = pending[index];
+                    if (renderer == null)
+                    {
+                        continue;
+                    }
+
+                    renderer.NotifyDequeuedFromDatabaseSync();
+                    if (!renderer.isActiveAndEnabled)
+                    {
+                        continue;
+                    }
+
+                    if (renderer.HasPendingResourceDirty)
+                    {
+                        UpdateRendererData(renderer);
+                    }
+                    else if (renderer.HasPendingRenderDataDirty)
+                    {
+                        UpdateRendererRenderData(renderer);
+                    }
+                }
+            }
+            finally
+            {
+                for (int index = 0; index < pending.Count; index++)
+                {
+                    MeshletRenderer renderer = pending[index];
+                    if (renderer != null && renderer.IsQueuedForDatabaseSync)
+                    {
+                        renderer.NotifyDequeuedFromDatabaseSync();
+                    }
+                }
+
+                pending.Clear();
+            }
+        }
+
+        private void ApplyTransformChanges(
+            NativeArray<EntityId> transformedIds,
+            NativeArray<Matrix4x4> localToWorldMatrices)
+        {
+            int count = transformedIds.Length;
+            bool hasMatrices = localToWorldMatrices.IsCreated && localToWorldMatrices.Length == count;
+            bool anyUpdated = false;
+
+            for (int index = 0; index < count; index++)
+            {
+                EntityId entityId = transformedIds[index];
+                if (entityId.Equals(EntityId.None)
+                    || !m_EntityIdToDataIndex.TryGetValue(entityId, out int dataIndex))
+                {
+                    continue;
+                }
+
+                VividMeshletRendererRenderData trackedData = m_RendererData[dataIndex];
+                Matrix4x4 objectToWorldMatrix;
+                Matrix4x4 worldToObjectMatrix;
+                if (hasMatrices)
+                {
+                    objectToWorldMatrix = localToWorldMatrices[index];
+                    if (AreMatricesBitEqual(in trackedData.objectToWorldMatrix, in objectToWorldMatrix))
+                    {
+                        continue;
+                    }
+
+                    worldToObjectMatrix = Matrix4x4.Inverse(objectToWorldMatrix);
+                }
+                else
+                {
+                    MeshletRenderer renderer = m_RendererResources[dataIndex].MeshletRenderer;
+                    if (renderer == null || !renderer.isActiveAndEnabled)
+                    {
+                        continue;
+                    }
+
+                    Transform transform = renderer.transform;
+                    objectToWorldMatrix = transform.localToWorldMatrix;
+                    if (AreMatricesBitEqual(in trackedData.objectToWorldMatrix, in objectToWorldMatrix))
+                    {
+                        continue;
+                    }
+
+                    worldToObjectMatrix = transform.worldToLocalMatrix;
+                }
+
+                m_RendererData[dataIndex] = CreateTransformOnlyRendererData(
+                    in objectToWorldMatrix,
+                    in worldToObjectMatrix,
+                    trackedData);
+                MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Transform);
+                anyUpdated = true;
+            }
+
+            if (anyUpdated)
+            {
+                MarkInstancesChanged();
+            }
+        }
+
+        private void ApplyObjectChanges(
+            NativeArray<EntityId> changedIds,
+            NativeArray<EntityId> destroyedIds)
+        {
+            for (int index = 0; index < destroyedIds.Length; index++)
+            {
+                EntityId entityId = destroyedIds[index];
+                if (entityId.Equals(EntityId.None)
+                    || !m_EntityIdToDataIndex.TryGetValue(entityId, out int removedIndex))
+                {
+                    continue;
+                }
+
+                MeshletRenderer removedRenderer = m_RendererResources[removedIndex].MeshletRenderer;
+                if (removedRenderer != null)
+                {
+                    removedRenderer.InvalidatePrimitiveHandle();
+                    if (ReferenceEquals(this, s_Instance))
+                    {
+                        removedRenderer.NotifyUnregisteredFromDatabase();
+                    }
+                }
+
+                MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Removed);
+                RemoveRendererAt(removedIndex);
+            }
+
+            for (int index = 0; index < changedIds.Length; index++)
+            {
+                EntityId entityId = changedIds[index];
+                if (entityId.Equals(EntityId.None)
+                    || !m_EntityIdToDataIndex.TryGetValue(entityId, out int dataIndex))
+                {
+                    continue;
+                }
+
+                MeshletRenderer renderer = m_RendererResources[dataIndex].MeshletRenderer;
+                if (renderer == null || !renderer.isActiveAndEnabled)
+                {
+                    if (renderer != null)
+                    {
+                        renderer.InvalidatePrimitiveHandle();
+                        if (ReferenceEquals(this, s_Instance))
+                        {
+                            renderer.NotifyUnregisteredFromDatabase();
+                        }
+                    }
+
+                    MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Removed);
+                    RemoveRendererAt(dataIndex);
+                    continue;
+                }
+
+                // If managed setters already queued a dirty update, let ProcessDirtyRenderers
+                // handle the change once without duplicate work or premature revision bumps.
+                if (renderer.HasPendingDirtyFlags)
+                {
+                    continue;
+                }
+
+                VividMeshletRendererRenderData trackedData = m_RendererData[dataIndex];
+                Mesh sourceMesh = renderer.sourceMesh;
+                EntityId currentSourceMeshId = sourceMesh != null ? sourceMesh.GetEntityId() : EntityId.None;
+                if (!currentSourceMeshId.Equals(trackedData.sourceMeshEntityId)
+                    || renderer.sourceMaterials.Count != trackedData.materialCount)
+                {
+                    UpdateRendererData(renderer);
+                    continue;
+                }
+
+                uint currentCameraLayerMask = GetCameraLayerMask(renderer.gameObject);
+                bool isValid = (trackedData.flags & VividMeshletRendererFlags.Valid) != 0;
+                VividMeshletRendererFlags currentFlags = BuildFlags(renderer, isValid);
+                float currentWpoPadding = renderer.ComputeEffectiveWorldPositionOffsetPadding(refreshMaterials: false);
+                if (currentCameraLayerMask != trackedData.cameraLayerMask
+                    || currentFlags != trackedData.flags
+                    || renderer.renderingLayerMask != trackedData.renderingLayerMask
+                    || renderer.shadowCastingMode != trackedData.shadowCastingMode
+                    || renderer.motionVectorGenerationMode != trackedData.motionVectorGenerationMode
+                    || renderer.GetShaderUserValue() != trackedData.shaderUserValue
+                    || currentWpoPadding != trackedData.worldPositionOffsetPadding)
+                {
+                    UpdateRendererRenderData(renderer);
+                }
+            }
+        }
+
+        private static bool AreMatricesBitEqual(in Matrix4x4 lhs, in Matrix4x4 rhs)
+        {
+            return lhs.m00 == rhs.m00 && lhs.m01 == rhs.m01 && lhs.m02 == rhs.m02 && lhs.m03 == rhs.m03
+                && lhs.m10 == rhs.m10 && lhs.m11 == rhs.m11 && lhs.m12 == rhs.m12 && lhs.m13 == rhs.m13
+                && lhs.m20 == rhs.m20 && lhs.m21 == rhs.m21 && lhs.m22 == rhs.m22 && lhs.m23 == rhs.m23
+                && lhs.m30 == rhs.m30 && lhs.m31 == rhs.m31 && lhs.m32 == rhs.m32 && lhs.m33 == rhs.m33;
+        }
+
         private static VividMeshletRendererRenderData CreateTransformOnlyRendererData(
             MeshletRenderer meshletRenderer,
             VividMeshletRendererRenderData trackedData
@@ -683,6 +1078,15 @@ namespace VividRP.Runtime.GPUDriven
         {
             Matrix4x4 objectToWorldMatrix = meshletRenderer.transform.localToWorldMatrix;
             Matrix4x4 worldToObjectMatrix = meshletRenderer.transform.worldToLocalMatrix;
+            return CreateTransformOnlyRendererData(in objectToWorldMatrix, in worldToObjectMatrix, trackedData);
+        }
+
+        private static VividMeshletRendererRenderData CreateTransformOnlyRendererData(
+            in Matrix4x4 objectToWorldMatrix,
+            in Matrix4x4 worldToObjectMatrix,
+            VividMeshletRendererRenderData trackedData
+        )
+        {
             Bounds localBounds = trackedData.localBounds;
 
             trackedData.objectToWorldMatrix = objectToWorldMatrix;

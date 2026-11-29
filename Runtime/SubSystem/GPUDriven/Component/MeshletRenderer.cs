@@ -75,7 +75,13 @@ namespace VividRP.Runtime.GPUDriven
         private VividPrimitiveHandle m_PrimitiveHandle = VividPrimitiveHandle.Invalid;
 
         [NonSerialized]
-        private int m_TrackedGameObjectLayer = -1;
+        private bool m_IsRegisteredInDatabase;
+
+        [NonSerialized]
+        private bool m_IsQueuedForDatabaseSync;
+
+        [NonSerialized]
+        private float m_CachedMaterialWorldPositionOffsetPadding;
 
         // Runtime-owned payload, like MeshRenderer's RSUV. It can contain a
         // PerObjectBuffer address, so never serialize or copy it from a source renderer.
@@ -141,22 +147,30 @@ namespace VividRP.Runtime.GPUDriven
             return true;
         }
 
-        internal float ComputeEffectiveWorldPositionOffsetPadding()
+        internal float ComputeEffectiveWorldPositionOffsetPadding(bool refreshMaterials = true)
         {
-            float padding = worldPositionOffsetPadding;
-            if (m_SourceMaterials != null)
+            if (refreshMaterials)
             {
-                for (int i = 0; i < m_SourceMaterials.Length; i++)
+                float materialPadding = 0.0f;
+                if (m_SourceMaterials != null)
                 {
-                    Material mat = m_SourceMaterials[i];
-                    if (mat == null)
-                        continue;
-                    float matPad = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(mat);
-                    if (matPad > padding)
-                        padding = matPad;
+                    for (int i = 0; i < m_SourceMaterials.Length; i++)
+                    {
+                        Material mat = m_SourceMaterials[i];
+                        if (mat == null)
+                            continue;
+                        float matPad = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(mat);
+                        if (matPad > materialPadding)
+                            materialPadding = matPad;
+                    }
                 }
+                m_CachedMaterialWorldPositionOffsetPadding = materialPadding;
             }
-            return padding;
+
+            float componentPadding = worldPositionOffsetPadding;
+            return m_CachedMaterialWorldPositionOffsetPadding > componentPadding
+                ? m_CachedMaterialWorldPositionOffsetPadding
+                : componentPadding;
         }
 
         public int subMeshCount => m_SourceMesh != null ? Mathf.Max(1, m_SourceMesh.subMeshCount) : 0;
@@ -388,6 +402,32 @@ namespace VividRP.Runtime.GPUDriven
             return true;
         }
 
+        internal bool HasValidGeometryBindings()
+        {
+            if (m_SourceMesh == null)
+            {
+                return false;
+            }
+
+            int expectedCount = Mathf.Max(1, m_SourceMesh.subMeshCount);
+            int actualCount = m_MeshletCollections?.Length ?? 0;
+            if (actualCount != expectedCount)
+            {
+                return false;
+            }
+
+            for (int subMeshIndex = 0; subMeshIndex < m_MeshletCollections.Length; subMeshIndex++)
+            {
+                VividMeshletCollectionAsset meshletCollection = m_MeshletCollections[subMeshIndex];
+                if (meshletCollection == null || meshletCollection.SourceSubmeshIndex != subMeshIndex)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         internal bool TryValidateGeometryBindings(out string validationMessage)
         {
             if (m_SourceMesh == null)
@@ -452,16 +492,6 @@ namespace VividRP.Runtime.GPUDriven
             RefreshSource();
             MarkAllDirty();
             SyncDatabaseRegistration();
-        }
-
-        private void LateUpdate()
-        {
-            if (!isActiveAndEnabled)
-            {
-                return;
-            }
-
-            UpdateDatabaseIfNeeded();
         }
 
         private void OnDisable()
@@ -700,20 +730,46 @@ namespace VividRP.Runtime.GPUDriven
         {
             if (isActiveAndEnabled)
             {
-                UpdateDatabaseIfNeeded();
+                VividMeshletRendererDatabase.instance.UpdateRendererData(this);
                 return;
             }
 
             VividMeshletRendererDatabase.instance.UnregisterRenderer(this);
         }
 
-        internal void NotifyRendererDataSynchronized(bool resourcesUpdated)
+        internal bool HasPendingDirtyFlags => m_TrackingDirtyFlags != RendererTrackingDirtyFlags.None;
+
+        internal bool HasPendingResourceDirty => (m_TrackingDirtyFlags & RendererTrackingDirtyFlags.Resources) != 0;
+
+        internal bool HasPendingRenderDataDirty => (m_TrackingDirtyFlags & RendererTrackingDirtyFlags.RenderData) != 0;
+
+        internal bool IsQueuedForDatabaseSync => m_IsQueuedForDatabaseSync;
+
+        internal void NotifyQueuedForDatabaseSync()
         {
+            m_IsQueuedForDatabaseSync = true;
+        }
+
+        internal void NotifyDequeuedFromDatabaseSync()
+        {
+            m_IsQueuedForDatabaseSync = false;
+        }
+
+        internal void NotifyUnregisteredFromDatabase()
+        {
+            m_IsRegisteredInDatabase = false;
+        }
+
+        internal void NotifyRendererDataSynchronized(bool resourcesUpdated, bool registeredInSingleton = true)
+        {
+            if (registeredInSingleton)
+            {
+                m_IsRegisteredInDatabase = true;
+            }
+
             m_TrackingDirtyFlags &= resourcesUpdated
                 ? RendererTrackingDirtyFlags.None
                 : ~RendererTrackingDirtyFlags.RenderData;
-            m_TrackedGameObjectLayer = gameObject.layer;
-            transform.hasChanged = false;
         }
 
         internal VividPrimitiveHandle primitiveHandle => m_PrimitiveHandle;
@@ -728,43 +784,30 @@ namespace VividRP.Runtime.GPUDriven
             m_PrimitiveHandle = VividPrimitiveHandle.Invalid;
         }
 
-        private void UpdateDatabaseIfNeeded()
-        {
-            if (m_TrackedGameObjectLayer != gameObject.layer)
-                MarkRenderDataDirty();
-
-            if ((m_TrackingDirtyFlags & RendererTrackingDirtyFlags.Resources) != 0)
-            {
-                VividMeshletRendererDatabase.instance.UpdateRendererData(this);
-                return;
-            }
-
-            if ((m_TrackingDirtyFlags & RendererTrackingDirtyFlags.RenderData) != 0)
-            {
-                VividMeshletRendererDatabase.instance.UpdateRendererRenderData(this);
-                return;
-            }
-
-            if (transform.hasChanged)
-            {
-                VividMeshletRendererDatabase.instance.UpdateRendererTransformData(this);
-            }
-        }
-
         private void MarkRenderDataDirty()
         {
             m_TrackingDirtyFlags |= RendererTrackingDirtyFlags.RenderData;
+            EnqueueForDatabaseSyncIfRegistered();
         }
 
         private void MarkResourcesDirty()
         {
             m_TrackingDirtyFlags |= RendererTrackingDirtyFlags.All;
+            EnqueueForDatabaseSyncIfRegistered();
         }
 
         private void MarkAllDirty()
         {
             m_TrackingDirtyFlags = RendererTrackingDirtyFlags.All;
-            transform.hasChanged = true;
+            EnqueueForDatabaseSyncIfRegistered();
+        }
+
+        private void EnqueueForDatabaseSyncIfRegistered()
+        {
+            if (m_IsRegisteredInDatabase && !m_IsQueuedForDatabaseSync)
+            {
+                VividMeshletRendererDatabase.instance.EnqueueDirtyRenderer(this);
+            }
         }
 
         internal static bool TryExtractMesh(MeshFilter meshFilter, out Mesh mesh)

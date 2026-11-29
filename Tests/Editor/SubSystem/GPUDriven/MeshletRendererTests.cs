@@ -37,19 +37,16 @@ namespace VividRP.Editor.Tests
         {
             var gameObject = new GameObject("MeshletRenderer_ShaderUserValue");
             var renderer = gameObject.AddComponent<MeshletRenderer>();
-            var update = (System.Action) typeof(MeshletRenderer)
-                .GetMethod("LateUpdate", BindingFlags.Instance | BindingFlags.NonPublic)
-                .CreateDelegate(typeof(System.Action), renderer);
             var database = VividMeshletRendererDatabase.instance;
             try
             {
                 Assert.That(renderer.GetShaderUserValue(), Is.Zero);
-                update();
+                database.SyncDirtyRenderers();
                 uint structureRevision = database.StructureRevision;
                 uint resourceRevision = database.ResourceRevision;
                 uint instanceRevision = database.InstanceRevision;
                 renderer.SetShaderUserValue(0xA1234567u);
-                update();
+                database.SyncDirtyRenderers();
                 Assert.That(database.TryGetRendererData(renderer, out var data), Is.True);
                 Assert.That(data.shaderUserValue, Is.EqualTo(0xA1234567u));
                 Assert.That(database.InstanceRevision, Is.Not.EqualTo(instanceRevision));
@@ -58,7 +55,7 @@ namespace VividRP.Editor.Tests
 
                 instanceRevision = database.InstanceRevision;
                 renderer.SetShaderUserValue(0xA1234567u);
-                update();
+                database.SyncDirtyRenderers();
                 Assert.That(database.InstanceRevision, Is.EqualTo(instanceRevision));
 
                 for (uint i = 0; i < 32; i++)
@@ -74,7 +71,7 @@ namespace VividRP.Editor.Tests
                 long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
                 Assert.That(allocated, Is.Zero);
                 Assert.That(lastValue, Is.EqualTo(0xA00003FFu));
-                update();
+                database.SyncDirtyRenderers();
                 Assert.That(database.ResourceRevision, Is.EqualTo(resourceRevision));
             }
             finally

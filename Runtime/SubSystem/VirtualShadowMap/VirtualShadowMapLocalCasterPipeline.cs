@@ -149,7 +149,9 @@ namespace VividRP.Runtime.VirtualShadowMap
         private GraphicsBuffer m_LocalAllocatedCount;
         private GraphicsBuffer m_NextMapBuffer;
         private GraphicsBuffer m_DummyDrawSetIndices;
+        private GraphicsBuffer m_DummyPageOffsets;
 
+        private readonly VirtualShadowMapUnityLocalCasterRenderer m_UnityLocalCasterRenderer = new();
         private readonly MaterialPropertyBlock m_DrawProperties = new();
         private readonly float[] m_VirtualTextureSpaceParams = new float[8];
         private readonly float[] m_VirtualTextureMipOffsets = new float[8];
@@ -176,11 +178,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal VirtualShadowMapRegistry Registry => m_Registry;
         internal int PhysicalPagesPerRow => m_PhysicalPagesPerRow;
         internal int PhysicalPageCapacity => m_PhysicalPageCapacity;
+        internal int LastLocalUnityDrawCalls { get; private set; }
 
         internal void Disable()
         {
             Active = false;
             m_Registry = null;
+            LastLocalUnityDrawCalls = 0;
         }
 
         internal bool PrepareForPass(
@@ -282,9 +286,14 @@ namespace VividRP.Runtime.VirtualShadowMap
             int directionalProjectionCount,
             int directionalPageTableEntryCount,
             int directionalPhysicalPagesPerRow,
-            int directionalPhysicalPageCapacity)
+            int directionalPhysicalPageCapacity,
+            bool hasLocalUnityCasters = false,
+            RTHandle unityRasterDepth = null,
+            int cameraCullingMask = ~0)
         {
-            if (!Active || !localGrid.Active || !kernels.IsValid || m_Registry == null || gpuSystem == null)
+            LastLocalUnityDrawCalls = 0;
+            if (!Active || !localGrid.Active || !kernels.IsValid || m_Registry == null
+                || (gpuSystem == null && !hasLocalUnityCasters))
                 return;
 
             int projCount = m_Registry.ProjectionCount;
@@ -423,15 +432,24 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.DispatchCompute(shader, kernels.ClearPhysicalPages, m_PageWorkDispatchArgs, VirtualShadowMapPrototypeRuntime.ClearWorkArgsOffset);
                 }
 
-                // 4. Compacted (VSMId, Mip) perspective culling + 4x4 windowed HW rasterization (Static & Dynamic).
+                // 4. Compacted (VSMId, Mip) perspective culling + 4x4 windowed HW rasterization (Static & Dynamic Meshlets + Unity Renderers).
                 using (new ProfilingScope(cmd, LocalCullRasterSampler))
                 {
-                    RecordLocalLayerCullAndRaster(cmd, shader, kernels, localGrid, gpuSystem, staticDrawSet,
-                        casterLayer: 0, dirCount, totalHierarchy, totalBoundRects, rasterMaterials, rasterDepth,
-                        virtualTextureReady, in virtualTextureBinding, virtualTextureAdaptiveMipBias, frameIndex);
-                    RecordLocalLayerCullAndRaster(cmd, shader, kernels, localGrid, gpuSystem, dynamicDrawSet,
-                        casterLayer: 1, dirCount, totalHierarchy, totalBoundRects, rasterMaterials, rasterDepth,
-                        virtualTextureReady, in virtualTextureBinding, virtualTextureAdaptiveMipBias, frameIndex);
+                    if (gpuSystem != null)
+                    {
+                        RecordLocalLayerCullAndRaster(cmd, shader, kernels, localGrid, gpuSystem, staticDrawSet,
+                            casterLayer: 0, dirCount, totalHierarchy, totalBoundRects, rasterMaterials, rasterDepth,
+                            virtualTextureReady, in virtualTextureBinding, virtualTextureAdaptiveMipBias, frameIndex);
+                        RecordLocalLayerCullAndRaster(cmd, shader, kernels, localGrid, gpuSystem, dynamicDrawSet,
+                            casterLayer: 1, dirCount, totalHierarchy, totalBoundRects, rasterMaterials, rasterDepth,
+                            virtualTextureReady, in virtualTextureBinding, virtualTextureAdaptiveMipBias, frameIndex);
+                    }
+                    if (hasLocalUnityCasters && unityRasterDepth != null)
+                    {
+                        LastLocalUnityDrawCalls = m_UnityLocalCasterRenderer.RecordLocalUnityRaster(
+                            cmd, m_Registry, m_PhysicalPagePool, m_PageTable, m_PageMetadata,
+                            unityRasterDepth, cameraCullingMask);
+                    }
                 }
 
                 // 5. Merge static -> final, occupancy reduction, finalize dirty pages, and mip-chain propagation.
@@ -470,7 +488,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.SetComputeIntParam(shader, VirtualShadowMapProjectionSet.CountId, projCount);
                     cmd.SetComputeBufferParam(shader, kernels.PropagateMappedMips, VirtualShadowMapProjectionSet.BufferId, localGrid.UnifiedProjections);
                     cmd.SetComputeBufferParam(shader, kernels.PropagateMappedMips, WritablePageTableId, m_PageTable);
-                    cmd.SetComputeBufferParam(shader, kernels.PropagateMappedMips, VirtualShadowMapProjectionSet.PageOffsetsId, VirtualShadowMapPrototypeRuntime.Projections.PageOffsetsBuffer);
+                    GraphicsBuffer pageOffsetsBuf = VirtualShadowMapPrototypeRuntime.Projections.PageOffsetsBuffer;
+                    if (pageOffsetsBuf == null || !pageOffsetsBuf.IsValid())
+                        pageOffsetsBuf = m_DummyPageOffsets;
+                    cmd.SetComputeBufferParam(shader, kernels.PropagateMappedMips, VirtualShadowMapProjectionSet.PageOffsetsId, pageOffsetsBuf);
                     cmd.DispatchCompute(shader, kernels.PropagateMappedMips,
                         CoreUtils.DivRoundUp(Mathf.Max(m_Registry.MaxMip0Pages, 1), 64),
                         Mathf.Max(projCount, 1), 1);
@@ -478,10 +499,14 @@ namespace VividRP.Runtime.VirtualShadowMap
 
                 // Restore directional globals & compute params so downstream directional passes see unchanged state.
                 cmd.SetGlobalInt(UnifiedViewModeId, 0);
-                cmd.SetGlobalBuffer(VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
-                cmd.SetGlobalBuffer(PageTableId, VirtualShadowMapPrototypeRuntime.PageTable);
-                cmd.SetGlobalBuffer(PageMetadataId, VirtualShadowMapPrototypeRuntime.PageMetadata);
-                cmd.SetGlobalBuffer(VirtualShadowMapPrototypeRuntime.PageReceiverMasksId, VirtualShadowMapPrototypeRuntime.PageReceiverMasks);
+                if (VirtualShadowMapPrototypeRuntime.Projections.Buffer != null && VirtualShadowMapPrototypeRuntime.Projections.Buffer.IsValid())
+                    cmd.SetGlobalBuffer(VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
+                if (VirtualShadowMapPrototypeRuntime.PageTable != null && VirtualShadowMapPrototypeRuntime.PageTable.IsValid())
+                    cmd.SetGlobalBuffer(PageTableId, VirtualShadowMapPrototypeRuntime.PageTable);
+                if (VirtualShadowMapPrototypeRuntime.PageMetadata != null && VirtualShadowMapPrototypeRuntime.PageMetadata.IsValid())
+                    cmd.SetGlobalBuffer(PageMetadataId, VirtualShadowMapPrototypeRuntime.PageMetadata);
+                if (VirtualShadowMapPrototypeRuntime.PageReceiverMasks != null && VirtualShadowMapPrototypeRuntime.PageReceiverMasks.IsValid())
+                    cmd.SetGlobalBuffer(VirtualShadowMapPrototypeRuntime.PageReceiverMasksId, VirtualShadowMapPrototypeRuntime.PageReceiverMasks);
                 cmd.SetGlobalInt(PhysicalPagesPerRowId, directionalPhysicalPagesPerRow);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapProjectionSet.CountId, directionalProjectionCount);
                 cmd.SetComputeIntParam(shader, PageTableEntryCountId, directionalPageTableEntryCount);
@@ -823,6 +848,13 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_DummyDrawSetIndices = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint))
                 { name = "VSMLocalDummyDrawSetIndices" };
             }
+            if (m_DummyPageOffsets == null || !m_DummyPageOffsets.IsValid())
+            {
+                m_DummyPageOffsets?.Dispose();
+                m_DummyPageOffsets = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(int) * 2)
+                { name = "VSMLocalDummyPageOffsets" };
+                m_DummyPageOffsets.SetData(new[] { int2.zero });
+            }
         }
 
         public void Dispose()
@@ -854,6 +886,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_LocalAllocatedCount?.Dispose(); m_LocalAllocatedCount = null;
             m_NextMapBuffer?.Dispose(); m_NextMapBuffer = null;
             m_DummyDrawSetIndices?.Dispose(); m_DummyDrawSetIndices = null;
+            m_DummyPageOffsets?.Dispose(); m_DummyPageOffsets = null;
             m_PhysicalPagesPerRow = 0;
             m_PhysicalPageCapacity = 0;
             m_PageTableCapacity = 0;

@@ -95,6 +95,15 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly List<Material> s_SharedMaterials = new();
         private static readonly HashSet<Material> s_TrackedCasterMaterials = new();
 
+        internal struct UnityLocalCasterEntry
+        {
+            internal Renderer Renderer;
+            internal Material Material;
+            internal int SubmeshIndex;
+            internal int ShadowCasterPassIndex;
+            internal int Layer;
+        }
+
         private static RendererTracker s_RendererTracker;
         private static TerrainTracker s_TerrainTracker;
         private static MaterialTracker s_MaterialTracker;
@@ -108,14 +117,20 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static uint s_ValidationRevision;
         private static VirtualShadowMapUnityCasterFailure s_LastFailure;
         private static VirtualShadowMapUnityCasterFailure s_ReportedFailure;
+        private static UnityLocalCasterEntry[] s_ActiveCompatibleLocalCasters = new UnityLocalCasterEntry[32];
+        private static int s_ActiveCompatibleLocalCasterCount;
 
-        internal static bool IsReady()
+        internal static void EnsureUpdated()
         {
             EnsureTracking();
             ObjectDispatcherService.ProcessUpdates();
             if (s_IsDirty)
                 ValidateTrackedCasters();
+        }
 
+        internal static bool IsReady()
+        {
+            EnsureUpdated();
             return s_IsCompatible;
         }
 
@@ -123,6 +138,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static bool HasUnboundedCasters => s_HasUnboundedCasters;
         internal static uint ValidationRevision => s_ValidationRevision;
         internal static VirtualShadowMapUnityCasterFailure LastFailure => s_LastFailure;
+        internal static int ActiveCompatibleLocalCasterCount => s_ActiveCompatibleLocalCasterCount;
+        internal static UnityLocalCasterEntry[] ActiveCompatibleLocalCasters => s_ActiveCompatibleLocalCasters;
 
         internal static bool TryValidateRenderer(
             Renderer renderer,
@@ -290,6 +307,67 @@ namespace VividRP.Runtime.VirtualShadowMap
             return true;
         }
 
+        internal static int FindCompatibleShadowCasterPassIndex(Material material)
+        {
+            Shader shader = material != null ? material.shader : null;
+            if (shader == null)
+                return -1;
+
+            int passCount = material.passCount;
+            for (int passIndex = 0; passIndex < passCount; passIndex++)
+            {
+                if (!shader.FindPassTagValue(passIndex, s_LightModeTag).Equals(s_ShadowCasterLightMode))
+                    continue;
+                string passName = material.GetPassName(passIndex);
+                if (!string.IsNullOrEmpty(passName) && !material.GetShaderPassEnabled(passName))
+                    continue;
+                if (shader.FindPassTagValue(passIndex, s_CapabilityTag).Equals(s_CapabilityValue)
+                    && shader.keywordSpace.FindKeyword(CasterKeywordName).isValid)
+                {
+                    return passIndex;
+                }
+            }
+            return -1;
+        }
+
+        private static void AppendCompatibleLocalCasterEntries(Renderer renderer)
+        {
+            if (renderer == null
+                || !IsSceneCaster(renderer)
+                || renderer.shadowCastingMode == ShadowCastingMode.Off
+                || !renderer.enabled
+                || renderer.forceRenderingOff
+                || renderer.gameObject == null
+                || !renderer.gameObject.activeInHierarchy)
+            {
+                return;
+            }
+
+            s_SharedMaterials.Clear();
+            renderer.GetSharedMaterials(s_SharedMaterials);
+            int layer = renderer.gameObject.layer;
+            for (int submeshIndex = 0; submeshIndex < s_SharedMaterials.Count; submeshIndex++)
+            {
+                Material material = s_SharedMaterials[submeshIndex];
+                int passIndex = FindCompatibleShadowCasterPassIndex(material);
+                if (passIndex < 0)
+                    continue;
+
+                if (s_ActiveCompatibleLocalCasterCount >= s_ActiveCompatibleLocalCasters.Length)
+                    Array.Resize(ref s_ActiveCompatibleLocalCasters, Mathf.NextPowerOfTwo(s_ActiveCompatibleLocalCasterCount + 1));
+
+                s_ActiveCompatibleLocalCasters[s_ActiveCompatibleLocalCasterCount++] = new UnityLocalCasterEntry
+                {
+                    Renderer = renderer,
+                    Material = material,
+                    SubmeshIndex = submeshIndex,
+                    ShadowCasterPassIndex = passIndex,
+                    Layer = layer,
+                };
+            }
+            s_SharedMaterials.Clear();
+        }
+
         private static bool IsSceneCaster(Component caster)
         {
             GameObject gameObject = caster != null ? caster.gameObject : null;
@@ -340,6 +418,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             s_ShaderTracker = null;
             s_TrackedCasterMaterials.Clear();
             s_SharedMaterials.Clear();
+            Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
+            s_ActiveCompatibleLocalCasterCount = 0;
             s_TrackingInitialized = false;
             s_IsDirty = true;
             s_IsCompatible = true;
@@ -374,6 +454,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             bool compatible = true;
             s_HasUnboundedCasters = false;
             s_TrackedCasterMaterials.Clear();
+            Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
+            s_ActiveCompatibleLocalCasterCount = 0;
             s_CollectCasterMaterials = true;
             try
             {
@@ -388,16 +470,16 @@ namespace VividRP.Runtime.VirtualShadowMap
                         && renderer.gameObject.activeInHierarchy && renderer.shadowCastingMode != ShadowCastingMode.Off
                         && !HasConservativeBounds(renderer))
                         s_HasUnboundedCasters = true;
-                    if (TryValidateRenderer(
+
+                    AppendCompatibleLocalCasterEntries(renderer);
+
+                    if (compatible && !TryValidateRenderer(
                             renderer,
                             activeOnly: true,
                             out failure))
                     {
-                        continue;
+                        compatible = false;
                     }
-
-                    compatible = false;
-                    break;
                 }
 
                 if (compatible)

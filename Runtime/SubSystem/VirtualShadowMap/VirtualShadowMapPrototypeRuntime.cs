@@ -698,26 +698,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 depthBufferBits: DepthBits.Depth32, colorFormat: GraphicsFormat.None,
                 filterMode: FilterMode.Point, isShadowMap: true,
                 name: "VSMUnityRasterDepth");
-            s_RasterDepth = RTHandles.Alloc(
-                PageSize * RasterWindowScale,
-                PageSize * RasterWindowScale,
-                slices: PageWindowsEnabled ? 1 : physicalPageCapacity,
-                depthBufferBits: DepthBits.Depth32,
-                colorFormat: GraphicsFormat.None,
-                filterMode: FilterMode.Point,
-                wrapMode: TextureWrapMode.Clamp,
-                dimension: TextureDimension.Tex2DArray,
-                enableRandomWrite: false,
-                useMipMap: false,
-                autoGenerateMips: false,
-                isShadowMap: true,
-                anisoLevel: 1,
-                mipMapBias: 0.0f,
-                msaaSamples: MSAASamples.None,
-                bindTextureMS: false,
-                useDynamicScale: false,
-                useDynamicScaleExplicit: false,
-                name: "VSMPrototypeRasterDepth");
+            s_RasterDepth = AllocateMeshletRasterDepth();
 
             s_PageTableUpload = BuildUnmappedPageTable(
                 pagesPerAxis,
@@ -782,6 +763,56 @@ namespace VividRP.Runtime.VirtualShadowMap
                 && s_PhysicalPageOwners.IsValid()
                 && s_AllocatorCounters != null
                 && s_AllocatorCounters.IsValid();
+        }
+
+        internal static bool EnsureLocalRasterTargets(int localResolution)
+        {
+            if (!IsSupportedOnCurrentPlatform())
+                return false;
+
+            int resolvedLocalRes = VirtualShadowMapProjectionSet.ResolveResolution(
+                localResolution > 0 ? localResolution : VirtualShadowMapRegistry.DefaultLocalMaxResolution,
+                VirtualShadowMapRegistry.DefaultLocalMaxResolution);
+            int unityRasterSize = Mathf.Min(resolvedLocalRes, VirtualShadowMapProjectionSet.UnityRasterTileSize);
+
+            if (s_UnityRasterDepth == null || s_UnityRasterDepth.rt == null || s_UnityRasterDepth.rt.width < unityRasterSize)
+            {
+                s_UnityRasterDepth?.Release();
+                s_UnityRasterDepth = RTHandles.Alloc(unityRasterSize, unityRasterSize,
+                    depthBufferBits: DepthBits.Depth32, colorFormat: GraphicsFormat.None,
+                    filterMode: FilterMode.Point, isShadowMap: true,
+                    name: "VSMUnityRasterDepth");
+            }
+            if (s_RasterDepth == null || s_RasterDepth.rt == null)
+            {
+                s_RasterDepth?.Release();
+                s_RasterDepth = AllocateMeshletRasterDepth();
+            }
+            return s_UnityRasterDepth?.rt != null && s_RasterDepth?.rt != null;
+        }
+
+        private static RTHandle AllocateMeshletRasterDepth()
+        {
+            return RTHandles.Alloc(
+                PageSize * RasterWindowScale,
+                PageSize * RasterWindowScale,
+                slices: PageWindowsEnabled ? 1 : Mathf.Max(s_PhysicalPageCapacity, 1),
+                depthBufferBits: DepthBits.Depth32,
+                colorFormat: GraphicsFormat.None,
+                filterMode: FilterMode.Point,
+                wrapMode: TextureWrapMode.Clamp,
+                dimension: TextureDimension.Tex2DArray,
+                enableRandomWrite: false,
+                useMipMap: false,
+                autoGenerateMips: false,
+                isShadowMap: true,
+                anisoLevel: 1,
+                mipMapBias: 0.0f,
+                msaaSamples: MSAASamples.None,
+                bindTextureMS: false,
+                useDynamicScale: false,
+                useDynamicScaleExplicit: false,
+                name: "VSMPrototypeRasterDepth");
         }
 
         internal static bool IsSupported(

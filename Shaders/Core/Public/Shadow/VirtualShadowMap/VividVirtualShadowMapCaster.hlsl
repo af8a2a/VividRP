@@ -15,6 +15,9 @@ int _VSMPrototypePagesPerAxis;
 int _VSMPrototypePhysicalPagesPerRow;
 int _VSMPrototypeCasterLayer;
 int _VSMProjectionIndex;
+int _VSMUnityPageTableBase;
+int _VSMUnityPagesPerAxis;
+int _VSMUnityVirtualResolution;
 float4 _VSMRasterOrigin;
 
 static const uint kVividVSMPageDirty = 1u << 2;
@@ -46,21 +49,23 @@ bool VividTryResolveVSMPhysicalTexel(
 {
     physicalTexel = 0u;
 
+    const bool useExplicitLayout = _VSMUnityPagesPerAxis > 0;
     const uint virtualResolution = (uint)max(
-        _VSMPrototypeVirtualResolution,
+        useExplicitLayout ? _VSMUnityVirtualResolution : _VSMPrototypeVirtualResolution,
         1);
     const uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
-    const uint pagesPerAxis = (uint)max(_VSMPrototypePagesPerAxis, 1);
+    const uint pagesPerAxis = (uint)max(
+        useExplicitLayout ? _VSMUnityPagesPerAxis : _VSMPrototypePagesPerAxis,
+        1);
     const uint2 virtualTexel = VividVSMRasterPositionToVirtualTexel(
         positionCS.xy,
         virtualResolution);
     const uint2 virtualPage = virtualTexel / pageSize;
     const uint2 texelInPage = virtualTexel % pageSize;
     const uint pagesPerCascade = pagesPerAxis * pagesPerAxis;
-    const uint pageTableIndex =
-        cascadeIndex * pagesPerCascade
-        + virtualPage.y * pagesPerAxis
-        + virtualPage.x;
+    const uint pageTableIndex = useExplicitLayout
+        ? (uint)_VSMUnityPageTableBase + virtualPage.y * pagesPerAxis + virtualPage.x
+        : cascadeIndex * pagesPerCascade + virtualPage.y * pagesPerAxis + virtualPage.x;
     const uint encodedPhysicalPage = _VSMPrototypePageTable[pageTableIndex];
     if (!VividVSMPageTableIsRenderable(encodedPhysicalPage))
         return false;
@@ -101,7 +106,10 @@ void VividWriteVSMDepth(float4 positionCS)
 {
     // SV_Position is tile-local on the compatibility path, not virtual-map-local.
     positionCS.xy += _VSMRasterOrigin.xy;
-    if (any(positionCS.xy >= (float)_VSMPrototypeVirtualResolution))
+    const uint boundResolution = (uint)max(
+        _VSMUnityPagesPerAxis > 0 ? _VSMUnityVirtualResolution : _VSMPrototypeVirtualResolution,
+        1);
+    if (any(positionCS.xy >= (float)boundResolution))
         return;
     VividWriteVSMDepth(positionCS, (uint)_VSMProjectionIndex);
 }

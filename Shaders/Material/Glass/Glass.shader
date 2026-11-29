@@ -842,7 +842,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
         Pass
         {
             Name "ShadowCaster"
-            Tags { "LightMode" = "ShadowCaster" }
+            Tags { "LightMode" = "ShadowCaster" "VividVSMCaster" = "2" "VividVSMConservativeBounds" = "1" }
 
             ZWrite On
             ZTest LEqual
@@ -853,12 +853,17 @@ Shader "VividRP/Material/Glass/OpticalGlass"
             #pragma target 5.0
             #pragma use_dxc
             #pragma multi_compile_instancing
+            #pragma multi_compile_fragment _ VIVID_VSM_CASTER
+            #pragma require randomwrite : VIVID_VSM_CASTER
             #pragma vertex VertShadow
             #pragma fragment FragShadow
 
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapCaster.hlsl"
 
             VIVIDRP_GLASS_DECLARE_UNITY_PER_MATERIAL_CBUFFER
+
+            float4 _ShadowBias;
 
             struct Attributes
             {
@@ -877,12 +882,23 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(input);
                 UNITY_TRANSFER_INSTANCE_ID(input, o);
-                o.positionCS = TransformObjectToHClip(input.positionOS);
+                float4 posCS = TransformObjectToHClip(input.positionOS);
+            #if UNITY_REVERSED_Z
+                float clampedZ = min(posCS.z, posCS.w * UNITY_NEAR_CLIP_VALUE);
+            #else
+                float clampedZ = max(posCS.z, posCS.w * UNITY_NEAR_CLIP_VALUE);
+            #endif
+                posCS.z = lerp(posCS.z, clampedZ, round(_ShadowBias.z) == 1.0 ? 1.0 : 0.0);
+                o.positionCS = posCS;
                 return o;
             }
 
             void FragShadow(Varyings input)
             {
+                UNITY_SETUP_INSTANCE_ID(input);
+            #if defined(VIVID_VSM_CASTER)
+                VividWriteVSMDepth(input.positionCS);
+            #endif
             }
             ENDHLSL
         }

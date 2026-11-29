@@ -755,7 +755,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
         Pass
         {
             Name "ShadowCaster"
-            Tags { "LightMode" = "ShadowCaster" }
+            Tags { "LightMode" = "ShadowCaster" "VividVSMCaster" = "2" "VividVSMConservativeBounds" = "1" }
 
             Cull Off
             ZWrite On
@@ -766,8 +766,14 @@ Shader "VividRP/Material/Fabric/SheerFabric"
             #pragma target 5.0
             #pragma use_dxc
             #pragma multi_compile_instancing
+            #pragma multi_compile_fragment _ VIVID_VSM_CASTER
+            #pragma require randomwrite : VIVID_VSM_CASTER
             #pragma vertex VertSheerShadow
             #pragma fragment FragSheerShadow
+
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapCaster.hlsl"
+
+            float4 _ShadowBias;
 
             struct ShadowVaryings
             {
@@ -791,7 +797,14 @@ Shader "VividRP/Material/Fabric/SheerFabric"
                 UNITY_TRANSFER_INSTANCE_ID(input, o);
                 float3 posWS = TransformObjectToWorld(input.positionOS);
                 o.positionWS = posWS;
-                o.positionCS = TransformWorldToHClip(posWS);
+                float4 posCS = TransformWorldToHClip(posWS);
+            #if UNITY_REVERSED_Z
+                float clampedZ = min(posCS.z, posCS.w * UNITY_NEAR_CLIP_VALUE);
+            #else
+                float clampedZ = max(posCS.z, posCS.w * UNITY_NEAR_CLIP_VALUE);
+            #endif
+                posCS.z = lerp(posCS.z, clampedZ, round(_ShadowBias.z) == 1.0 ? 1.0 : 0.0);
+                o.positionCS = posCS;
                 o.normalWS = TransformObjectToWorldNormal(input.normalOS);
                 o.uv0 = input.uv0;
                 return o;
@@ -818,8 +831,14 @@ Shader "VividRP/Material/Fabric/SheerFabric"
                     _MaxOpacity,
                     patternMask);
                 float shadowOpacity = saturate(alpha * _ShadowOpacityScale);
+            #if defined(VIVID_VSM_CASTER)
+                float noise = InterleavedGradientNoiseShadow(input.positionCS.xy + _VSMRasterOrigin.xy);
+                clip(shadowOpacity - noise);
+                VividWriteVSMDepth(input.positionCS);
+            #else
                 float noise = InterleavedGradientNoiseShadow(input.positionCS.xy);
                 clip(shadowOpacity - noise);
+            #endif
             }
             ENDHLSL
         }

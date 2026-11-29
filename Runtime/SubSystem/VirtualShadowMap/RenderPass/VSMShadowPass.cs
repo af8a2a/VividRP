@@ -72,6 +72,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private static readonly int VSMUnityRasterEnabledId = Shader.PropertyToID("_VSMUnityRasterEnabled");
 
+        private static readonly int VSMUnityPagesPerAxisId = Shader.PropertyToID("_VSMUnityPagesPerAxis");
+
         private static readonly int VSMRasterViewProjectionId = Shader.PropertyToID("_VSMRasterViewProjection");
 
         private static readonly int VSMRasterOriginId = Shader.PropertyToID("_VSMRasterOrigin");
@@ -187,6 +189,12 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_VSMRemapPagesUnifiedKernel = -1;
 
         private bool m_VirtualShadowMapPrototypeActive;
+
+        private bool m_LocalOnlyVSMActive;
+
+        private bool m_HasLocalUnityShadowCasters;
+
+        private int m_CameraCullingMask = ~0;
 
         private bool m_VirtualShadowMapStaticPoolNeedsCacheRefresh;
 
@@ -356,6 +364,9 @@ namespace VividRP.Runtime.RenderPass.Core
             ConfigureRasterState();
             m_PageTable.ClearImportedBuffer();
             m_VirtualShadowMapPrototypeActive = false;
+            m_LocalOnlyVSMActive = false;
+            m_HasLocalUnityShadowCasters = false;
+            m_CameraCullingMask = ~0;
             m_VirtualShadowMapStaticPoolNeedsCacheRefresh = false;
             m_VirtualShadowMapStaticPoolNeedsFullRefresh = false;
             m_DynamicPoolNeedsFullRefresh = false;
@@ -372,9 +383,16 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             m_PageUpdateBudget = 0; // UE produces all requested dirty pages; throttle request resolution instead.
             m_RasterVertexBudget = 0; // Vertex quotas are not UE Nanite load/time feedback.
+            VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+            m_HasLocalUnityShadowCasters = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasterCount > 0;
             base.Prepare(frameData);
-            if (!m_IsActive) return;
             var cameraData = frameData.GetOrCreate<VividCameraData>();
+            m_CameraCullingMask = cameraData.camera != null ? cameraData.camera.cullingMask : ~0;
+            if (!m_IsActive)
+            {
+                PrepareLocalOnlyVirtualShadowMap(cameraData, frameData, shadowSettings);
+                return;
+            }
             var shadowData = m_ShadowData;
             m_PageDebugCameraEntityId = cameraData.camera != null
                 ? EntityId.ToULong(cameraData.camera.GetEntityId()) : 0ul;
@@ -412,12 +430,26 @@ namespace VividRP.Runtime.RenderPass.Core
                     shadowData.depthBias, shadowData.slopeScaleDepthBias,
                     0);
             }
+            else
+            {
+                PrepareLocalOnlyVirtualShadowMap(cameraData, frameData, shadowSettings);
+            }
         }
 
         public override void Record(UnsafePassContext context)
         {
             if (m_ShadowData != null) m_ShadowData.virtualShadowMapLevelHintsRendered = false;
-            if (!m_IsActive || !m_VirtualShadowMapPrototypeActive) return;
+            if (!m_VirtualShadowMapPrototypeActive)
+            {
+                if (m_LocalOnlyVSMActive)
+                {
+                    var localCmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    using (new ProfilingScope(localCmd, profilingSampler))
+                        RecordLocalOnlyVirtualShadowMap(localCmd);
+                }
+                return;
+            }
+            if (!m_IsActive) return;
             var nativeCmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
             using (new ProfilingScope(nativeCmd, profilingSampler))
             {
@@ -913,7 +945,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 this,
                 VirtualShadowMapPrototypeRuntime.RasterDepth,
                 AccessFlags.ReadWrite);
-            if (m_HasUnityShadowCasters)
+            if (m_HasUnityShadowCasters || m_HasLocalUnityShadowCasters)
                 PassRecorder.ImportTextureForPass(this,
                     VirtualShadowMapPrototypeRuntime.UnityRasterDepth, AccessFlags.ReadWrite);
             PassRecorder.ImportBufferForPass(
@@ -1857,6 +1889,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 int resolution = VirtualShadowMapPrototypeRuntime.VirtualResolution;
                 int tileSize = VirtualShadowMapPrototypeRuntime.UnityRasterDepth.rt.width;
                 int tilesPerAxis = CoreUtils.DivRoundUp(resolution, tileSize);
+                nativeCmd.SetGlobalInt(VSMUnityPagesPerAxisId, 0);
                 nativeCmd.SetGlobalInt(VSMUnityRasterEnabledId, 1);
                 for (int projectionIndex = 0;
                      projectionIndex < VirtualShadowMapPrototypeRuntime.Projections.Count;
@@ -1997,52 +2030,30 @@ namespace VividRP.Runtime.RenderPass.Core
 
             if (VirtualShadowMapPrototypeRuntime.LocalLightGrid.Active
                 && VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.Active
-                && m_HasMeshletShadowCasters)
+                && (m_HasMeshletShadowCasters || m_HasLocalUnityShadowCasters))
             {
-                var localKernels = new VirtualShadowMapLocalCasterPipeline.Kernels
-                {
-                    UpdatePhysicalAddressesUnified = m_VSMUpdatePhysicalAddressesUnifiedKernel,
-                    RemapPagesUnified = m_VSMRemapPagesUnifiedKernel,
-                    ResetPhysicalPageLists = m_VSMResetPhysicalPageListsKernel,
-                    UpdatePhysicalPagesUnified = m_VSMUpdatePhysicalPagesUnifiedKernel,
-                    PackAvailablePages = m_VSMPackAvailablePagesKernel,
-                    AppendEmptyPhysicalPages = m_VSMAppendEmptyPhysicalPagesKernel,
-                    AllocateNewPageMappingsUnified = m_VSMAllocateNewPageMappingsUnifiedKernel,
-                    UpdateLocalPagePressure = m_VSMUpdateLocalPagePressureKernel,
-                    AppendPhysicalPageLists = m_VSMAppendPhysicalPageListsKernel,
-                    ResetPageWorkLists = m_VSMResetPageWorkListsKernel,
-                    BuildPageWorkLists = m_VSMBuildPageWorkListsKernel,
-                    ClearUnifiedPageBounds = m_VSMClearUnifiedPageBoundsKernel,
-                    BuildUnifiedPageCullHierarchy = m_VSMBuildUnifiedPageCullHierarchyKernel,
-                    CompactUnifiedViews = m_VSMCompactUnifiedViewsKernel,
-                    CullLocalInstances = m_VSMCullLocalInstancesKernel,
-                    BuildLocalMeshletPages = m_VSMBuildLocalMeshletPagesKernel,
-                    ClearPhysicalPages = m_VirtualShadowMapClearPhysicalPagesKernel,
-                    ResetMergePages = m_VSMResetMergePagesKernel,
-                    SelectMergePages = m_VSMSelectMergePagesKernel,
-                    MergeStaticPages = m_VSMMergeStaticPagesKernel,
-                    ReducePageOccupancy = m_VSMReducePageOccupancyKernel,
-                    FinalizeDirtyPages = m_VirtualShadowMapFinalizeDirtyPagesKernel,
-                    PropagateMappedMips = m_VSMPropagateMappedMipsKernel,
-                };
+                VirtualShadowMapLocalCasterPipeline.Kernels localKernels = BuildLocalCasterKernels();
                 VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.RecordLocalRasterPipeline(
                     nativeCmd,
                     m_VirtualShadowMapPageManagementCompute,
                     in localKernels,
                     VirtualShadowMapPrototypeRuntime.LocalLightGrid,
-                    meshletContext.System,
-                    meshletContext.StaticDrawSet,
-                    meshletContext.DynamicDrawSet,
+                    m_HasMeshletShadowCasters ? meshletContext.System : null,
+                    m_HasMeshletShadowCasters ? meshletContext.StaticDrawSet : null,
+                    m_HasMeshletShadowCasters ? meshletContext.DynamicDrawSet : null,
                     m_Materials,
                     rasterDepth,
-                    meshletContext.VirtualTextureReady,
+                    m_HasMeshletShadowCasters && meshletContext.VirtualTextureReady,
                     in meshletContext.VirtualTextureBinding,
                     m_VirtualTextureFrameData != null ? m_VirtualTextureFrameData.AdaptiveMipBias : 0.0f,
                     m_FrameIndex,
                     VirtualShadowMapPrototypeRuntime.Projections.Count,
                     pageTableEntryCount,
                     VirtualShadowMapPrototypeRuntime.PhysicalPagesPerRow,
-                    physicalPageCapacity);
+                    physicalPageCapacity,
+                    m_HasLocalUnityShadowCasters,
+                    VirtualShadowMapPrototypeRuntime.UnityRasterDepth,
+                    m_CameraCullingMask);
             }
 
             if (VirtualShadowMapPrototypeRuntime.AvailableLevelHintsEnabled && m_VSMBuildAvailableLevelHintsKernel >= 0)
@@ -2190,6 +2201,216 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeBufferParam(shader, kernel, VirtualShadowMapPrototypeRuntime.PageReceiverMasksId, VirtualShadowMapPrototypeRuntime.PageReceiverMasks);
                 cmd.DispatchCompute(shader, kernel, CoreUtils.DivRoundUp(VirtualShadowMapPrototypeRuntime.PhysicalPageCapacity, 64), 1, 1);
             }
+        }
+
+        private VirtualShadowMapLocalCasterPipeline.Kernels BuildLocalCasterKernels()
+        {
+            return new VirtualShadowMapLocalCasterPipeline.Kernels
+            {
+                UpdatePhysicalAddressesUnified = m_VSMUpdatePhysicalAddressesUnifiedKernel,
+                RemapPagesUnified = m_VSMRemapPagesUnifiedKernel,
+                ResetPhysicalPageLists = m_VSMResetPhysicalPageListsKernel,
+                UpdatePhysicalPagesUnified = m_VSMUpdatePhysicalPagesUnifiedKernel,
+                PackAvailablePages = m_VSMPackAvailablePagesKernel,
+                AppendEmptyPhysicalPages = m_VSMAppendEmptyPhysicalPagesKernel,
+                AllocateNewPageMappingsUnified = m_VSMAllocateNewPageMappingsUnifiedKernel,
+                UpdateLocalPagePressure = m_VSMUpdateLocalPagePressureKernel,
+                AppendPhysicalPageLists = m_VSMAppendPhysicalPageListsKernel,
+                ResetPageWorkLists = m_VSMResetPageWorkListsKernel,
+                BuildPageWorkLists = m_VSMBuildPageWorkListsKernel,
+                ClearUnifiedPageBounds = m_VSMClearUnifiedPageBoundsKernel,
+                BuildUnifiedPageCullHierarchy = m_VSMBuildUnifiedPageCullHierarchyKernel,
+                CompactUnifiedViews = m_VSMCompactUnifiedViewsKernel,
+                CullLocalInstances = m_VSMCullLocalInstancesKernel,
+                BuildLocalMeshletPages = m_VSMBuildLocalMeshletPagesKernel,
+                ClearPhysicalPages = m_VirtualShadowMapClearPhysicalPagesKernel,
+                ResetMergePages = m_VSMResetMergePagesKernel,
+                SelectMergePages = m_VSMSelectMergePagesKernel,
+                MergeStaticPages = m_VSMMergeStaticPagesKernel,
+                ReducePageOccupancy = m_VSMReducePageOccupancyKernel,
+                FinalizeDirtyPages = m_VirtualShadowMapFinalizeDirtyPagesKernel,
+                PropagateMappedMips = m_VSMPropagateMappedMipsKernel,
+            };
+        }
+
+        private void PrepareLocalOnlyVirtualShadowMap(
+            VividCameraData cameraData,
+            ContextContainer frameData,
+            CascadedShadowSettingsVolume settings)
+        {
+            if (settings == null || !settings.virtualShadowMapLocalLights.value
+                || frameData == null || cameraData?.camera == null
+                || !VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform()
+                || m_VirtualShadowMapPageManagementCompute == null
+                || m_VSMPruneLightGridKernel < 0
+                || m_VSMMarkLocalReceiverPagesKernel < 0
+                || m_VSMClearLocalPageRequestsKernel < 0
+                || !BuildLocalCasterKernels().IsValid
+                || ReferenceEquals(m_DepthTexture, m_DefaultReceiverDepth)
+                || ReferenceEquals(m_GBuffer1, m_DefaultReceiverNormal))
+            {
+                return;
+            }
+
+            var renderingData = frameData.GetOrCreate<VividRenderingData>();
+            var shadowData = frameData.GetOrCreate<VividShadowData>();
+            m_FrameIndex = cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount;
+            m_CullingResults = renderingData.cullingResults;
+            m_RenderContext = renderingData.context;
+            m_ShadowData = shadowData;
+            m_PageDebugCameraEntityId = EntityId.ToULong(cameraData.camera.GetEntityId());
+
+            if (!m_HasMeshletShadowCasters
+                && VividGPUDrivenSystem.HasInstance
+                && VividGPUDrivenSystem.instance.IsAvailable
+                && VividGPUDrivenSystem.instance.SceneData != null
+                && VividGPUDrivenSystem.instance.SceneData.InstanceCount > 0)
+            {
+                m_HasMeshletShadowCasters = true;
+                PrepareMeshletRendering(frameData, cameraData);
+            }
+
+            if (!m_HasMeshletShadowCasters && !m_HasLocalUnityShadowCasters)
+                return;
+
+            var lightData = frameData.GetOrCreate<VividLightData>();
+            var clustered = frameData.Contains<VividClusteredLightingData>()
+                ? frameData.Get<VividClusteredLightingData>() : null;
+            var localGrid = VirtualShadowMapPrototypeRuntime.LocalLightGrid;
+            var registry = VirtualShadowMapPrototypeRuntime.Registry;
+            int localCount = localGrid.CollectLocalLights(
+                lightData, cameraData,
+                settings.virtualShadowMapLocalResolution.value,
+                settings.virtualShadowMapResolutionLodBiasLocal.value,
+                settings.virtualShadowMapDistantLightPixelThreshold.value,
+                useReceiverMask: true);
+            if (localCount <= 0)
+                return;
+
+            registry.PrepareFrame(
+                m_PageDebugCameraEntityId,
+                directionalLayout: null,
+                localGrid.CollectedDescriptors,
+                localCount,
+                settings.virtualShadowMapDistantLightRefreshBudget.value);
+
+            if (!localGrid.PrepareForPass(this, registry, clustered, cameraData,
+                settings.virtualShadowMapResolutionLodBiasLocal.value))
+            {
+                return;
+            }
+
+            if (!VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.PrepareForPass(
+                this,
+                registry,
+                settings.virtualShadowMapPhysicalPageBudget.value,
+                settings.virtualShadowMapLocalFinePageQuotaRatio.value,
+                settings.virtualShadowMapPagePressure.value))
+            {
+                localGrid.Disable();
+                return;
+            }
+
+            if (!VirtualShadowMapPrototypeRuntime.EnsureLocalRasterTargets(settings.virtualShadowMapLocalResolution.value))
+            {
+                localGrid.Disable();
+                VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.Disable();
+                return;
+            }
+
+            if (VirtualShadowMapPerformanceThrottle.Prepare(settings, m_VirtualShadowMapPageManagementCompute)
+                && VirtualShadowMapPerformanceThrottle.Enabled
+                && VirtualShadowMapPerformanceThrottle.PrepareLocal(registry.ProjectionCount))
+            {
+                PassRecorder.ImportBufferForPass(this, VirtualShadowMapPerformanceThrottle.LocalCurrent, AccessFlags.ReadWrite);
+                PassRecorder.ImportBufferForPass(this, VirtualShadowMapPerformanceThrottle.LocalPrevious, AccessFlags.ReadWrite);
+                PassRecorder.ImportBufferForPass(this, VirtualShadowMapPerformanceThrottle.LocalClusterCounts, AccessFlags.ReadWrite);
+            }
+
+            if (m_HasMeshletShadowCasters && VirtualShadowMapPrototypeRuntime.RasterDepth != null)
+                PassRecorder.ImportTextureForPass(this, VirtualShadowMapPrototypeRuntime.RasterDepth, AccessFlags.ReadWrite);
+            if (m_HasLocalUnityShadowCasters && VirtualShadowMapPrototypeRuntime.UnityRasterDepth != null)
+                PassRecorder.ImportTextureForPass(this, VirtualShadowMapPrototypeRuntime.UnityRasterDepth, AccessFlags.ReadWrite);
+
+            m_ReceiverViewProjection = cameraData.GetGPUViewProjectionMatrix(renderIntoTexture: true);
+            m_ReceiverWidth = cameraData.actualWidth;
+            m_ReceiverHeight = cameraData.actualHeight;
+            m_CullBackfacingPixels = settings.virtualShadowMapCullBackfacingPixels.value;
+            m_PagePressureEnabled = settings.virtualShadowMapPagePressure.value;
+            m_LocalOnlyVSMActive = true;
+        }
+
+        private void RecordLocalOnlyVirtualShadowMap(CommandBuffer nativeCmd)
+        {
+            if (!m_LocalOnlyVSMActive
+                || !VirtualShadowMapPrototypeRuntime.LocalLightGrid.Active
+                || !VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.Active
+                || !m_DepthTexture.innerHandle.IsValid()
+                || !m_GBuffer1.innerHandle.IsValid()
+                || m_ReceiverWidth <= 0
+                || m_ReceiverHeight <= 0)
+            {
+                return;
+            }
+
+            nativeCmd.SetGlobalInt(VSMUnityRasterEnabledId, 0);
+            nativeCmd.SetGlobalDepthBias(0.0f, 0.0f);
+
+            MeshletShadowRecordContext meshletContext = default;
+            bool meshletsReady = m_HasMeshletShadowCasters
+                && m_MeshletRenderingActive
+                && TryPrepareMeshletShadowDraws(nativeCmd, out meshletContext)
+                && meshletContext.System != null;
+
+            if (!meshletsReady && !m_HasLocalUnityShadowCasters)
+            {
+                VirtualShadowMapPerformanceThrottle.CompleteLocalFrame(false);
+                return;
+            }
+
+            VirtualShadowMapPrototypeRuntime.LocalLightGrid.RecordPruneAndMark(
+                nativeCmd,
+                m_VirtualShadowMapPageManagementCompute,
+                m_VSMClearLocalPageRequestsKernel,
+                m_VSMMarkCoarsePagesUnifiedKernel,
+                m_VSMPruneLightGridKernel,
+                m_VSMMarkLocalReceiverPagesKernel,
+                m_ReceiverWidth,
+                m_ReceiverHeight,
+                m_ReceiverViewProjection.inverse,
+                m_CullBackfacingPixels,
+                m_DepthTexture.innerHandle,
+                m_GBuffer1.innerHandle,
+                directionalProjectionCount: 0,
+                directionalPageTableEntryCount: 0,
+                VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.PagePressure,
+                m_PagePressureEnabled,
+                m_FrameIndex);
+
+            VirtualShadowMapLocalCasterPipeline.Kernels localKernels = BuildLocalCasterKernels();
+            VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.RecordLocalRasterPipeline(
+                nativeCmd,
+                m_VirtualShadowMapPageManagementCompute,
+                in localKernels,
+                VirtualShadowMapPrototypeRuntime.LocalLightGrid,
+                meshletsReady ? meshletContext.System : null,
+                meshletsReady ? meshletContext.StaticDrawSet : null,
+                meshletsReady ? meshletContext.DynamicDrawSet : null,
+                m_Materials,
+                VirtualShadowMapPrototypeRuntime.RasterDepth,
+                meshletsReady && meshletContext.VirtualTextureReady,
+                in meshletContext.VirtualTextureBinding,
+                m_VirtualTextureFrameData != null ? m_VirtualTextureFrameData.AdaptiveMipBias : 0.0f,
+                m_FrameIndex,
+                directionalProjectionCount: 0,
+                directionalPageTableEntryCount: 0,
+                directionalPhysicalPagesPerRow: 0,
+                directionalPhysicalPageCapacity: 0,
+                m_HasLocalUnityShadowCasters,
+                VirtualShadowMapPrototypeRuntime.UnityRasterDepth,
+                m_CameraCullingMask);
+
+            VirtualShadowMapPerformanceThrottle.CompleteLocalFrame(true);
         }
 
         private bool CanManageVirtualShadowMapPages()

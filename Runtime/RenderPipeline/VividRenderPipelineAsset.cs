@@ -68,7 +68,7 @@ namespace VividRP.Runtime
     [CreateAssetMenu(menuName = "VividRP/Vivid Render Pipeline")]
     public class VividRenderPipelineAsset : RenderPipelineAsset<VividRenderPipeline>, IProbeVolumeEnabledRenderPipeline, ISTPEnabledRenderPipeline
     {
-        private const string DefaultShaderName = "VividRP/Material/StandardLit";
+        private const string DefaultShaderName = "VividRP/Material/StandardLitSlab";
         private const string DefaultMaterialResourcePath = "DefaultMaterial";
 
         public RenderGraphData RenderGraphAsset;

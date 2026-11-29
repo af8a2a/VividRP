@@ -25,8 +25,107 @@ namespace VividRP.Editor
 
         public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
         {
+            if (DrawSlabMigrationBanner(materialEditor))
+            {
+                GUIUtility.ExitGUI();
+                return;
+            }
+
             base.OnGUI(materialEditor, properties);
             DrawRMOConversion(materialEditor);
+        }
+
+        internal static bool DrawSlabMigrationBanner(MaterialEditor materialEditor)
+        {
+            if (materialEditor == null || materialEditor.targets == null || materialEditor.targets.Length == 0)
+            {
+                return false;
+            }
+
+            int legacyCount = 0;
+            foreach (Object target in materialEditor.targets)
+            {
+                if (target is Material material && StandardLitMaterialUtility.CanMigrateToStandardLitSlab(material))
+                {
+                    legacyCount++;
+                }
+            }
+
+            if (legacyCount == 0)
+            {
+                return false;
+            }
+
+            Shader slabShader = StandardLitMaterialUtility.ResolveStandardLitSlabShader();
+            string message = legacyCount == 1 && materialEditor.targets.Length == 1
+                ? "This material uses the archived VividRP/Material/Archived/StandardLit (Archived) shader. Migrate it to VividRP/Material/StandardLitSlab (StandardLitSlab.slab.shader) for Substrate Slab and GPUDriven support while preserving all properties."
+                : $"{legacyCount} of {materialEditor.targets.Length} selected materials use the archived VividRP/Material/Archived/StandardLit (Archived) shader. Migrate them to VividRP/Material/StandardLitSlab (StandardLitSlab.slab.shader) while preserving all properties.";
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            EditorGUILayout.HelpBox(
+                slabShader != null
+                    ? message
+                    : message + "\nTarget shader 'VividRP/Material/StandardLitSlab' could not be found.",
+                slabShader != null ? MessageType.Warning : MessageType.Error);
+
+            string buttonLabel = legacyCount == 1
+                ? "Migrate to StandardLitSlab"
+                : $"Migrate {legacyCount} Materials to StandardLitSlab";
+
+            bool migrated = false;
+            using (new EditorGUI.DisabledScope(slabShader == null))
+            {
+                if (GUILayout.Button(buttonLabel))
+                {
+                    migrated = MigrateSelectedMaterialsToStandardLitSlab(materialEditor, slabShader);
+                }
+            }
+
+            EditorGUILayout.EndVertical();
+            EditorGUILayout.Space(4.0f);
+            return migrated;
+        }
+
+        private static bool MigrateSelectedMaterialsToStandardLitSlab(
+            MaterialEditor materialEditor,
+            Shader slabShader)
+        {
+            if (materialEditor == null || materialEditor.targets == null || slabShader == null)
+            {
+                return false;
+            }
+
+            Undo.IncrementCurrentGroup();
+            int undoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Migrate StandardLit to StandardLitSlab");
+
+            int migratedCount = 0;
+            foreach (Object target in materialEditor.targets)
+            {
+                if (target is not Material material || !StandardLitMaterialUtility.CanMigrateToStandardLitSlab(material))
+                {
+                    continue;
+                }
+
+                if (StandardLitMaterialUtility.TryMigrateToStandardLitSlab(
+                    material,
+                    slabShader,
+                    recordUndo: true,
+                    saveIfPersistent: true,
+                    logWarnings: true))
+                {
+                    migratedCount++;
+                }
+            }
+
+            Undo.CollapseUndoOperations(undoGroup);
+            if (migratedCount == 0)
+            {
+                return false;
+            }
+
+            materialEditor.PropertiesChanged();
+            return true;
         }
 
         internal static void DrawRMOConversion(MaterialEditor materialEditor)
@@ -252,10 +351,70 @@ namespace VividRP.Editor
         private const string SurfaceTypeTransparentKeyword = "_SURFACE_TYPE_TRANSPARENT";
         private const string SpecularSetupKeyword = "_SPECULAR_SETUP";
         private const string VirtualTextureBaseColorKeyword = "_VIRTUAL_TEXTURE_BASE_COLOR";
-        private const string StandardLitShaderName =
-            "VividRP/Material/StandardLit";
-        private const string StandardLitSlabShaderName =
+        internal const string StandardLitShaderName =
+            "VividRP/Material/Archived/StandardLit (Archived)";
+        internal const string StandardLitSlabShaderName =
             "VividRP/Material/StandardLitSlab";
+        internal const string StandardLitSlabRelativeAssetPath =
+            "Shaders/Material/StandardLit/StandardLitSlab.slab.shader";
+
+        internal static bool CanMigrateToStandardLitSlab(Material material)
+        {
+            return material != null
+                && material.shader != null
+                && material.shader.name == StandardLitShaderName;
+        }
+
+        internal static Shader ResolveStandardLitSlabShader()
+        {
+            foreach (string candidatePath in VividPackagePathUtility.GetCandidateAssetPaths(StandardLitSlabRelativeAssetPath))
+            {
+                Shader shader = AssetDatabase.LoadAssetAtPath<Shader>(candidatePath);
+                if (shader != null)
+                {
+                    return shader;
+                }
+            }
+
+            return Shader.Find(StandardLitSlabShaderName);
+        }
+
+        internal static bool TryMigrateToStandardLitSlab(
+            Material material,
+            Shader slabShader = null,
+            bool recordUndo = true,
+            bool saveIfPersistent = true,
+            bool logWarnings = true)
+        {
+            if (!CanMigrateToStandardLitSlab(material))
+            {
+                return false;
+            }
+
+            Shader targetShader = slabShader != null ? slabShader : ResolveStandardLitSlabShader();
+            if (targetShader == null)
+            {
+                Warn(material, logWarnings, $"Could not find target shader '{StandardLitSlabShaderName}'.");
+                return false;
+            }
+
+            if (recordUndo)
+            {
+                Undo.RecordObject(material, "Migrate StandardLit to StandardLitSlab");
+            }
+
+            Shader oldShader = material.shader;
+            material.shader = targetShader;
+            SetupMaterial(material, oldShader, logWarnings);
+            GPUDriven.GPUDrivenMaterialProxyAutoSyncService.QueueMaterial(material);
+            EditorUtility.SetDirty(material);
+            if (saveIfPersistent && EditorUtility.IsPersistent(material))
+            {
+                AssetDatabase.SaveAssetIfDirty(material);
+            }
+
+            return true;
+        }
 
         internal static void SetupMaterial(Material material, Shader oldShader, bool logWarnings)
         {

@@ -97,6 +97,14 @@ Shader "VividRP/Material/FurSlab"
         [HideInInspector] _ShellStep("Shell Height Step", Range(0.001, 1.0)) = 0.0435
     }
 
+    SubShader
+    {
+        // @vivid-use-base-subshader
+
+        HLSLINCLUDE
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabIdeContract.hlsl"
+
+        CBUFFER_START(UnityPerMaterial)
     // @vivid-cbuffer-begin
     float _ReceiveShadows;
     float _ReceiveSSR;
@@ -161,6 +169,7 @@ Shader "VividRP/Material/FurSlab"
     float _PatternHeightContrast;
     float _StrandTangentJitter;
     // @vivid-cbuffer-end
+        CBUFFER_END
 
     // @vivid-instancing-begin
     float _ShellStep;
@@ -762,8 +771,8 @@ Shader "VividRP/Material/FurSlab"
         ambientOcclusion = finalAO;
     }
     // @vivid-surface-end
-
-    VIVID_SLAB_USE_BASE_SUBSHADER
+        ENDHLSL
+    }
 
     CustomEditor "VividRP.Editor.FurShaderGUI"
 

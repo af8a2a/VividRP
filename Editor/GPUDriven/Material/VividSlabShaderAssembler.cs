@@ -100,6 +100,8 @@ namespace VividRP.Editor.GPUDriven
         internal const string ReflectedAccessorsToken = "VIVID_SLAB_REFLECTED_ACCESSORS";
         internal const string VisibilityReflectedAccessorsToken = "VIVID_SLAB_VISIBILITY_REFLECTED_ACCESSORS";
         internal const string UseBaseSubShaderToken = "VIVID_SLAB_USE_BASE_SUBSHADER";
+        internal const string GraphPropertiesDirective = "// @vivid-graph-properties";
+        internal const string UseBaseSubShaderDirective = "// @vivid-use-base-subshader";
 
         private static readonly Regex s_CBufferFieldRegex = new(
             @"^\s*(float|float2|float3|float4|half|half2|half3|half4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
@@ -208,6 +210,14 @@ namespace VividRP.Editor.GPUDriven
 
         private static readonly Regex s_UserTexturesRegex = new(
             @"^[ \t]*//[ \t]*@vivid-textures-begin[ \t]*\n([\s\S]*?)^[ \t]*//[ \t]*@vivid-textures-end[ \t]*$",
+            RegexOptions.Multiline | RegexOptions.Compiled);
+
+        private static readonly Regex s_GraphPropertiesDirectiveRegex = new(
+            @"^[ \t]*//[ \t]*@vivid-graph-properties[ \t]*$",
+            RegexOptions.Multiline | RegexOptions.Compiled);
+
+        private static readonly Regex s_UseBaseSubShaderDirectiveRegex = new(
+            @"^[ \t]*//[ \t]*@vivid-use-base-subshader[ \t]*$",
             RegexOptions.Multiline | RegexOptions.Compiled);
 
         internal static VividSlabShaderDirectives ParseDirectives(string sourceText)
@@ -409,10 +419,15 @@ namespace VividRP.Editor.GPUDriven
                 normalizedSourcePath,
                 out _);
 
+            bool usesBaseSubShader = TryFindBaseSubShaderReplacementSpan(
+                normalizedSource,
+                out _,
+                out _);
+
             string propertiesBlock = graphPayload != null
                 ? graphPayload.PropertiesBlock
                 : "// [VividSlab] No linked MaterialGraph properties.";
-            if (normalizedSource.Contains(UseBaseSubShaderToken)
+            if (usesBaseSubShader
                 && normalizedSource.IndexOf("_Cull", StringComparison.Ordinal) < 0
                 && propertiesBlock.IndexOf("_Cull", StringComparison.Ordinal) < 0)
             {
@@ -454,12 +469,12 @@ namespace VividRP.Editor.GPUDriven
 
             string rasterText = normalizedSource;
 
-            if (rasterText.Contains(UseBaseSubShaderToken))
+            if (TryFindBaseSubShaderReplacementSpan(rasterText, out int baseSubShaderStart, out int baseSubShaderLength))
             {
                 if (string.IsNullOrEmpty(baseTemplateText))
                 {
                     diagnostics.Add(
-                        $"SLAB-E002: '{UseBaseSubShaderToken}' was used, but no readable @vivid-base template was provided.");
+                        $"SLAB-E002: '{UseBaseSubShaderDirective}' / '{UseBaseSubShaderToken}' was used, but no readable @vivid-base template was provided.");
                 }
                 else
                 {
@@ -472,7 +487,12 @@ namespace VividRP.Editor.GPUDriven
                     else
                     {
                         // ShaderLab blocks do not accept HLSL #line directives.
-                        rasterText = rasterText.Replace(UseBaseSubShaderToken, baseSubShader);
+                        // When @vivid-use-base-subshader sits inside an IDE-friendly wrapper SubShader
+                        // (e.g. SubShader { // @vivid-use-base-subshader HLSLINCLUDE ... ENDHLSL }),
+                        // replace the entire wrapper SubShader with the base template SubShader.
+                        rasterText = rasterText
+                            .Remove(baseSubShaderStart, baseSubShaderLength)
+                            .Insert(baseSubShaderStart, baseSubShader);
                     }
                 }
             }
@@ -500,8 +520,12 @@ namespace VividRP.Editor.GPUDriven
                 isCompute: true);
 
             // ShaderLab Properties block does not accept HLSL #line directives.
+            if (s_GraphPropertiesDirectiveRegex.IsMatch(rasterText))
+            {
+                rasterText = s_GraphPropertiesDirectiveRegex.Replace(rasterText, _ => propertiesBlock);
+            }
             rasterText = rasterText.Replace(GraphPropertiesToken, propertiesBlock);
-            if (normalizedSource.Contains(UseBaseSubShaderToken))
+            if (usesBaseSubShader)
             {
                 rasterText = EnsureHiddenSystemProperties(rasterText);
             }
@@ -1228,6 +1252,182 @@ namespace VividRP.Editor.GPUDriven
         {
             Match match = s_SubShaderBlockRegex.Match(templateText);
             return match.Success ? NormalizeLineEndings(match.Value) : string.Empty;
+        }
+
+        private static bool TryFindBaseSubShaderReplacementSpan(
+            string text,
+            out int startIndex,
+            out int length)
+        {
+            startIndex = -1;
+            length = 0;
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            int markerStart = -1;
+            int markerLength = 0;
+            Match directiveMatch = s_UseBaseSubShaderDirectiveRegex.Match(text);
+            if (directiveMatch.Success)
+            {
+                markerStart = directiveMatch.Index;
+                markerLength = directiveMatch.Length;
+            }
+            else
+            {
+                int tokenIndex = text.IndexOf(UseBaseSubShaderToken, StringComparison.Ordinal);
+                if (tokenIndex >= 0)
+                {
+                    markerStart = tokenIndex;
+                    markerLength = UseBaseSubShaderToken.Length;
+                }
+            }
+
+            if (markerStart < 0)
+                return false;
+
+            if (TryFindEnclosingSubShaderBlock(text, markerStart, out int blockStart, out int blockLength))
+            {
+                startIndex = blockStart;
+                length = blockLength;
+                return true;
+            }
+
+            startIndex = markerStart;
+            length = markerLength;
+            return true;
+        }
+
+        private static bool TryFindEnclosingSubShaderBlock(
+            string text,
+            int innerIndex,
+            out int blockStart,
+            out int blockLength)
+        {
+            blockStart = -1;
+            blockLength = 0;
+
+            const string keyword = "SubShader";
+            int len = text.Length;
+            int i = 0;
+            while (i < len)
+            {
+                if (TrySkipCommentOrString(text, ref i))
+                    continue;
+
+                if (i + keyword.Length <= len
+                    && string.CompareOrdinal(text, i, keyword, 0, keyword.Length) == 0
+                    && (i == 0 || !IsIdentifierChar(text[i - 1]))
+                    && (i + keyword.Length == len || !IsIdentifierChar(text[i + keyword.Length])))
+                {
+                    int candidateStart = i;
+                    int j = i + keyword.Length;
+                    while (j < len)
+                    {
+                        if (char.IsWhiteSpace(text[j]))
+                        {
+                            j++;
+                            continue;
+                        }
+
+                        if (TrySkipCommentOrString(text, ref j))
+                            continue;
+
+                        break;
+                    }
+
+                    if (j < len && text[j] == '{')
+                    {
+                        int openBrace = j;
+                        int depth = 1;
+                        j++;
+                        while (j < len && depth > 0)
+                        {
+                            if (TrySkipCommentOrString(text, ref j))
+                                continue;
+
+                            char ch = text[j];
+                            if (ch == '{')
+                                depth++;
+                            else if (ch == '}')
+                                depth--;
+                            j++;
+                        }
+
+                        if (depth == 0)
+                        {
+                            int closeBrace = j - 1;
+                            if (innerIndex > openBrace && innerIndex < closeBrace)
+                            {
+                                blockStart = candidateStart;
+                                blockLength = closeBrace - candidateStart + 1;
+                                return true;
+                            }
+
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+
+                i++;
+            }
+
+            return false;
+        }
+
+        private static bool TrySkipCommentOrString(string text, ref int index)
+        {
+            int len = text.Length;
+            char ch = text[index];
+            if (ch == '/' && index + 1 < len)
+            {
+                char next = text[index + 1];
+                if (next == '/')
+                {
+                    index += 2;
+                    while (index < len && text[index] != '\n')
+                        index++;
+                    return true;
+                }
+
+                if (next == '*')
+                {
+                    index += 2;
+                    while (index + 1 < len && !(text[index] == '*' && text[index + 1] == '/'))
+                        index++;
+                    index = Math.Min(len, index + 2);
+                    return true;
+                }
+            }
+            else if (ch == '"')
+            {
+                index++;
+                while (index < len)
+                {
+                    if (text[index] == '\\' && index + 1 < len)
+                    {
+                        index += 2;
+                        continue;
+                    }
+
+                    if (text[index] == '"')
+                    {
+                        index++;
+                        break;
+                    }
+
+                    index++;
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsIdentifierChar(char ch)
+        {
+            return char.IsLetterOrDigit(ch) || ch == '_';
         }
 
         /// <summary>

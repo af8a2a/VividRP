@@ -37,7 +37,7 @@ namespace VividRP.Samples.HairLookDev.Editor
                 return;
             }
 
-            var standardShader = Shader.Find("VividRP/Material/StandardLit");
+            var standardShader = Shader.Find("VividRP/Material/StandardLitSlab");
             var hairShader = Shader.Find("VividRP/Material/Hair");
             if (standardShader == null || hairShader == null)
             {

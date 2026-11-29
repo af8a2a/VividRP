@@ -147,7 +147,7 @@ namespace VividRP.Editor.Tests
             try
             {
                 Assert.That(asset.defaultShader, Is.Not.Null);
-                Assert.That(asset.defaultShader.name, Is.EqualTo("VividRP/Material/StandardLit"));
+                Assert.That(asset.defaultShader.name, Is.EqualTo("VividRP/Material/StandardLitSlab"));
             }
             finally
             {
@@ -170,7 +170,7 @@ namespace VividRP.Editor.Tests
                 Assert.That(material, Is.SameAs(expectedMaterial));
                 Assert.That(material.name, Is.EqualTo("DefaultMaterial"));
                 Assert.That(material.shader, Is.Not.Null);
-                Assert.That(material.shader.name, Is.EqualTo("VividRP/Material/StandardLit"));
+                Assert.That(material.shader.name, Is.EqualTo("VividRP/Material/StandardLitSlab"));
             }
             finally
             {
@@ -680,8 +680,8 @@ namespace VividRP.Editor.Tests
                 "TerrainLitPass.hlsl");
             string[] supportedUnityCasterSources =
             {
-                ReadRuntimeSource("Shaders", "Material", "StandardLit", "StandardLit.shader"),
-                ReadRuntimeSource("Shaders", "Material", "StandardLayeredLit", "StandardLayeredLit.shader"),
+                ReadRuntimeSource("Shaders", "Material", "Archived", "StandardLit", "StandardLit.shader"),
+                ReadRuntimeSource("Shaders", "Material", "Archived", "StandardLayeredLit", "StandardLayeredLit.shader"),
                 ReadRuntimeSource("Shaders", "Material", "Archived", "Experimental", "StandardLit", "ExperimentalStandardLit.shader"),
                 ReadRuntimeSource("Shaders", "Material", "Unlit", "Unlit.shader"),
                 ReadRuntimeSource("Shaders", "Material", "TerrainLit", "TerrainLit.shader"),
@@ -1083,8 +1083,9 @@ namespace VividRP.Editor.Tests
 
             string[] unityCasterShaderNames =
             {
-                "VividRP/Material/StandardLit",
-                "VividRP/Material/StandardLayeredLit",
+                "VividRP/Material/StandardLitSlab",
+                "VividRP/Material/Archived/StandardLit (Archived)",
+                "VividRP/Material/Archived/StandardLayeredLit (Archived)",
                 "VividRP/Experimental/Material/StandardLit",
                 "VividRP/Material/Unlit",
                 "VividRP/Terrain/TerrainLit",

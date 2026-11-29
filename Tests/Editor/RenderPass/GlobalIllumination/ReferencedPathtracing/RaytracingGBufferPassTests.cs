@@ -148,7 +148,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void StandardLitShader_DeclaresRaytracingGBufferDxrPass()
         {
-            var shader = Shader.Find("VividRP/Material/StandardLit");
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
             Assert.That(shader, Is.Not.Null);
 
             var material = new Material(shader);

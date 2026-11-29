@@ -13,7 +13,7 @@ Shader "VividRP/Material/Samples/ClearCoatDualNormal"
 {
     Properties
     {
-        VIVID_SLAB_GRAPH_PROPERTIES
+        // @vivid-graph-properties
         _BaseColor ("Base Color", Color) = (0.18, 0.20, 0.23, 1.0)
         _BaseMetalness ("Base Metalness", Range(0.0, 1.0)) = 0.55
         _BaseRoughness ("Base Roughness", Range(0.04, 1.0)) = 0.32
@@ -27,6 +27,14 @@ Shader "VividRP/Material/Samples/ClearCoatDualNormal"
         _CoatDarkening ("Clear Coat Darkening", Range(0.0, 1.0)) = 1.0
     }
 
+    SubShader
+    {
+        // @vivid-use-base-subshader
+
+        HLSLINCLUDE
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabIdeContract.hlsl"
+
+        CBUFFER_START(UnityPerMaterial)
     // @vivid-cbuffer-begin
     float4 _BaseColor;
     float _BaseMetalness;
@@ -40,6 +48,7 @@ Shader "VividRP/Material/Samples/ClearCoatDualNormal"
     float4 _CoatColor;
     float _CoatDarkening;
     // @vivid-cbuffer-end
+        CBUFFER_END
 
     // @vivid-surface-begin
     // Custom OpenPBR V2 post-hook runs in both Raster GBuffer and GPUDriven Compute.
@@ -146,6 +155,6 @@ Shader "VividRP/Material/Samples/ClearCoatDualNormal"
         v2.hasIndependentCoatNormal = (coatWeight > 0.0f && weaveStrength > 1e-4f) ? 1u : 0u;
     }
     // @vivid-surface-end
-
-    VIVID_SLAB_USE_BASE_SUBSHADER
+        ENDHLSL
+    }
 }

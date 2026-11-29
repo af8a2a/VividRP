@@ -25,7 +25,7 @@ namespace VividRP.Editor.Tests
         private const string BaseTemplateRelativePath =
             "Shaders/Material/Templates/SubstrateOpaque.slab.template";
         private const string StandardLitRelativePath =
-            "Shaders/Material/StandardLit/StandardLit.shader";
+            "Shaders/Material/Archived/StandardLit/StandardLit.shader";
         private const string StandardLitSlabRelativePath =
             "Shaders/Material/StandardLit/StandardLitSlab.slab.shader";
         private const string StandardLitTemplateRelativePath =
@@ -1396,6 +1396,82 @@ namespace VividRP.Editor.Tests
             {
                 UnityEngine.Object.DestroyImmediate(descriptor);
             }
+        }
+
+        [Test]
+        public void Assemble_IdeValidShaderLabWrapperAndCommentDirectives_StripsWrapperAndMatchesLegacy()
+        {
+            string templatePath = VividPackagePathUtility.GetPreferredAssetPath(BaseTemplateRelativePath);
+            string templateText = File.ReadAllText(templatePath);
+            CompiledMaterialProgram openPbrProgram = BuildOpenPBROpaqueTestProgram();
+
+            const string ideValidSource =
+                "// @vivid-base \"Packages/com.vivid.render-pipelines/Shaders/Material/Templates/SubstrateOpaque.slab.template\"\n"
+                + "// @vivid-graph \"Packages/com.vivid.render-pipelines/Runtime/Resources/MaterialGraphs/OpenPBROpaque.vmatg\"\n"
+                + "Shader \"VividRP/Material/TestIdeValidWrapper\"\n"
+                + "{\n"
+                + "    Properties\n"
+                + "    {\n"
+                + "        // @vivid-graph-properties\n"
+                + "        _TintStrength(\"Tint Strength\", Range(0.0, 1.0)) = 0.5\n"
+                + "    }\n"
+                + "\n"
+                + "    SubShader\n"
+                + "    {\n"
+                + "        // @vivid-use-base-subshader\n"
+                + "\n"
+                + "        HLSLINCLUDE\n"
+                + "        #include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabIdeContract.hlsl\"\n"
+                + "\n"
+                + "        CBUFFER_START(UnityPerMaterial)\n"
+                + "        // @vivid-cbuffer-begin\n"
+                + "        float _TintStrength;\n"
+                + "        // @vivid-cbuffer-end\n"
+                + "        CBUFFER_END\n"
+                + "\n"
+                + "        // @vivid-surface-begin\n"
+                + "        #define VIVID_SLAB_HAS_CUSTOM_POST_SURFACE 1\n"
+                + "        void VividSlabPostEvaluateSurface(\n"
+                + "            const VividSlabEvalContext ctx,\n"
+                + "            inout VividOpenPBRV2Inputs v2,\n"
+                + "            inout float ambientOcclusion)\n"
+                + "        {\n"
+                + "            v2.coatWeight = saturate(VIVID_SLAB_PARAM(ctx, _TintStrength));\n"
+                + "        }\n"
+                + "        // @vivid-surface-end\n"
+                + "        ENDHLSL\n"
+                + "    }\n"
+                + "\n"
+                + "    FallBack Off\n"
+                + "}\n";
+
+            VividSlabShaderAssemblyResult wrapped = VividSlabShaderAssembler.Assemble(
+                "Packages/com.vivid.render-pipelines/Shaders/Material/TestIdeValidWrapper.slab.shader",
+                ideValidSource,
+                templatePath,
+                templateText,
+                resolvedLinkedGraphPath: "OpenPBROpaque.vmatg",
+                compiledGraphProgram: openPbrProgram);
+
+            Assert.That(wrapped.Succeeded, Is.True, string.Join("\n", wrapped.Diagnostics));
+            Assert.That(wrapped.HasLinkedGraphSurface, Is.True);
+            Assert.That(wrapped.HasCustomSurfaceHook, Is.True);
+            Assert.That(FindParamSlot(wrapped.ParameterSlots, "_TintStrength").WordCount, Is.EqualTo(1));
+
+            // Wrapper HLSLINCLUDE and IDE-only contract include are completely stripped from assembled outputs.
+            StringAssert.DoesNotContain("VividSlabIdeContract.hlsl", wrapped.RasterShaderSource);
+            StringAssert.DoesNotContain("VividSlabIdeContract.hlsl", wrapped.ComputeResolveSource);
+            StringAssert.DoesNotContain("HLSLINCLUDE", wrapped.RasterShaderSource);
+            StringAssert.DoesNotContain("@vivid-use-base-subshader", wrapped.RasterShaderSource);
+            StringAssert.DoesNotContain("@vivid-graph-properties", wrapped.RasterShaderSource);
+
+            // Graph properties, hidden system properties, base SubShader, and custom hook are all present.
+            StringAssert.Contains("_SpecularIor", wrapped.RasterShaderSource);
+            StringAssert.Contains("_Cull", wrapped.RasterShaderSource);
+            StringAssert.Contains("_VSMRasterWindowPages", wrapped.RasterShaderSource);
+            StringAssert.Contains("VividSlabPostEvaluateSurface(", wrapped.RasterShaderSource);
+            StringAssert.Contains("VividSlabPostEvaluateSurface(", wrapped.ComputeResolveSource);
+            StringAssert.Contains("VividLoadSlabParam__TintStrength", wrapped.ComputeResolveSource);
         }
 
         private static VividSlabParameterSlot FindParamSlot(VividSlabParameterSlot[] slots, string propName)

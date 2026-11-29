@@ -32,7 +32,7 @@ namespace VividRP.Samples.EyeLookDev.Editor
             EnsureFolder(MeshesRoot);
             EnsureFolder(MaterialsRoot);
 
-            var standardShader = Shader.Find("VividRP/Material/StandardLit");
+            var standardShader = Shader.Find("VividRP/Material/StandardLitSlab");
             var eyeShader = Shader.Find("VividRP/Material/Eye/SubstrateEye");
             if (standardShader == null || eyeShader == null)
             {

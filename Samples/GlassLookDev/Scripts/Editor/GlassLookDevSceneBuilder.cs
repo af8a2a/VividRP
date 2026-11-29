@@ -47,7 +47,7 @@ namespace VividRP.Samples.GlassLookDev.Editor
                 return;
             }
 
-            var standardShader = Shader.Find("VividRP/Material/StandardLit");
+            var standardShader = Shader.Find("VividRP/Material/StandardLitSlab");
             var glassShader = Shader.Find("VividRP/Material/Glass/OpticalGlass");
             if (standardShader == null || glassShader == null)
             {

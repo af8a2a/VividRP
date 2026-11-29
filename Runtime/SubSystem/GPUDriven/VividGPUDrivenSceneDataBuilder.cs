@@ -34,9 +34,9 @@ namespace VividRP.Runtime.GPUDriven
         private static readonly int s_SpecularIORPropertyId = Shader.PropertyToID("_SpecularIOR");
         private static readonly int s_ClearCoatMaskPropertyId = Shader.PropertyToID("_ClearCoatMask");
         private static readonly int s_ClearCoatSmoothnessPropertyId = Shader.PropertyToID("_ClearCoatSmoothness");
-        private const string StandardLitShaderName = "VividRP/Material/StandardLit";
+        private const string StandardLitShaderName = "VividRP/Material/Archived/StandardLit (Archived)";
         private const string StandardLitSlabShaderName = "VividRP/Material/StandardLitSlab";
-        private const string SimpleForwardShaderName = "VividRP/Material/SimpleForward";
+        private const string SimpleForwardShaderName = "VividRP/Material/Archived/SimpleForward (Archived)";
         private static readonly EntityIdComparer s_EntityIdComparer = new();
         private static readonly EntityIdSubMeshIndexComparer s_EntityIdSubMeshIndexComparer = new();
 

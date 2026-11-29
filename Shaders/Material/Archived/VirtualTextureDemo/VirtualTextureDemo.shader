@@ -1,4 +1,4 @@
-Shader "VividRP/Material/VirtualTextureDemo"
+Shader "VividRP/Material/Archived/VirtualTextureDemo (Archived)"
 {
     // Legacy compatibility shader. The supported demo path uses MeshletRenderer and
     // VisibilityBufferGBufferResolve; this shader intentionally emits no VT feedback.

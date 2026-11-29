@@ -16,7 +16,7 @@ namespace VividRP.Editor.Tests
         private const string ExperimentalInputAssetPath =
             "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/Experimental/StandardLit/ExperimentalStandardLitInput.hlsl";
         private const string ExistingShaderAssetPath =
-            "Packages/com.vivid.render-pipelines/Shaders/Material/StandardLit/StandardLit.shader";
+            "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/StandardLit/StandardLit.shader";
 
         [Test]
         public void ExperimentalStandardLitShader_ExposesPackedRMOMap()

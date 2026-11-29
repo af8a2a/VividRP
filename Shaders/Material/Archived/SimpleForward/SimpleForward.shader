@@ -1,4 +1,4 @@
-Shader "VividRP/Material/SimpleForward"
+Shader "VividRP/Material/Archived/SimpleForward (Archived)"
 {
     Properties
     {

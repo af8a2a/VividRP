@@ -34,8 +34,8 @@ namespace VividRP.Editor
 
     internal static class StandardLitMaterialImportUtility
     {
-        internal const string StandardLitShaderAssetPath = "Packages/com.af8a2a.vividrp/Shaders/Material/StandardLit/StandardLit.shader";
-        internal const string StandardLitShaderName = "VividRP/Material/StandardLit";
+        internal const string StandardLitShaderAssetPath = "Packages/com.vivid.render-pipelines/Shaders/Material/StandardLit/StandardLitSlab.slab.shader";
+        internal const string StandardLitShaderName = "VividRP/Material/StandardLitSlab";
 
         private const string PhysicalMaterialTypeName = "PHYSICAL_MTL";
         private const float MaxPhysicalClassIdA = 4.1222316e+08f;

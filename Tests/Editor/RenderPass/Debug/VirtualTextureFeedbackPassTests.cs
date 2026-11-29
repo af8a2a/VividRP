@@ -168,6 +168,7 @@ namespace VividRP.Editor.Tests
                 package.resolvedPath,
                 "Shaders",
                 "Material",
+                "Archived",
                 "StandardLayeredLit",
                 "StandardLayeredLit.shader");
             var source = File.ReadAllText(shaderPath);

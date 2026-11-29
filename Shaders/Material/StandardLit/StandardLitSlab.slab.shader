@@ -76,7 +76,10 @@ Shader "VividRP/Material/StandardLitSlab"
         [HideInInspector] _OcclusionMap("Legacy Occlusion Map", 2D) = "white" {}
     }
 
-    VIVID_SLAB_USE_BASE_SUBSHADER
+    SubShader
+    {
+        // @vivid-use-base-subshader
+    }
 
     CustomEditor "VividRP.Editor.StandardLitShaderGUI"
 

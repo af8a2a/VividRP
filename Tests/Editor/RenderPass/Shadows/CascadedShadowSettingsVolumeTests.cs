@@ -215,8 +215,9 @@ namespace VividRP.Editor.Tests
             Assert.That(allocatedBytes, Is.Zero);
         }
 
-        [TestCase("VividRP/Material/StandardLit")]
-        [TestCase("VividRP/Material/StandardLayeredLit")]
+        [TestCase("VividRP/Material/StandardLitSlab")]
+        [TestCase("VividRP/Material/Archived/StandardLit (Archived)")]
+        [TestCase("VividRP/Material/Archived/StandardLayeredLit (Archived)")]
         [TestCase("VividRP/Experimental/Material/StandardLit")]
         [TestCase("VividRP/Material/Unlit")]
         [TestCase("VividRP/Terrain/TerrainLit")]
@@ -253,8 +254,9 @@ namespace VividRP.Editor.Tests
             }
         }
 
-        [TestCase("VividRP/Material/StandardLit", true)]
-        [TestCase("VividRP/Material/StandardLayeredLit", true)]
+        [TestCase("VividRP/Material/StandardLitSlab", true)]
+        [TestCase("VividRP/Material/Archived/StandardLit (Archived)", true)]
+        [TestCase("VividRP/Material/Archived/StandardLayeredLit (Archived)", true)]
         [TestCase("VividRP/Experimental/Material/StandardLit", true)]
         [TestCase("VividRP/Material/Unlit", true)]
         [TestCase("Hidden/VividRP/Tests/PerObjectBuffer", false)]
@@ -279,7 +281,7 @@ namespace VividRP.Editor.Tests
         public void UnityDynamicCache_BoundsContractCheckAllocatesZeroBytesAfterWarmup()
         {
             var go = new GameObject("Bounded Unity shadow caster");
-            var material = new Material(Shader.Find("VividRP/Material/StandardLit"));
+            var material = new Material(Shader.Find("VividRP/Material/StandardLitSlab"));
             try
             {
                 var renderer = go.AddComponent<MeshRenderer>();

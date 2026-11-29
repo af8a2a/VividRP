@@ -31,7 +31,7 @@ namespace VividRP.Editor.Tests
         private const string StandardLitAdapterHlslPath =
             "Shaders/Material/ShaderPass/StandardLitOpenPBRAdapter.hlsl";
         private const string StandardLitShaderPath =
-            "Shaders/Material/StandardLit/StandardLit.shader";
+            "Shaders/Material/Archived/StandardLit/StandardLit.shader";
         private const string StandardLitGBufferPassPath =
             "Shaders/Material/StandardLit/StandardLitGBufferPass.hlsl";
         private const string VividShaderPassGBufferPath =

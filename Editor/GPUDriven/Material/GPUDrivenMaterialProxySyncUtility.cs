@@ -52,7 +52,7 @@ namespace VividRP.Editor.GPUDriven
 
     internal static class GPUDrivenMaterialProxySyncUtility
     {
-        internal const string StandardLitShaderName = "VividRP/Material/StandardLit";
+        internal const string StandardLitShaderName = "VividRP/Material/Archived/StandardLit (Archived)";
         internal const string StandardLitSlabShaderName = "VividRP/Material/StandardLitSlab";
 
         internal static bool IsStandardLitCompatibleShader(Shader shader)

@@ -32,7 +32,7 @@ namespace VividRP.Editor.Tests
             var rayGen = AssetDatabase.LoadAssetAtPath<UnityEngine.Rendering.RayTracingShader>(
                 package.assetPath + "/Shaders/Core/Private/GlobalIllumination/ReferencedPathtracing/ReferencedPathtracing.raytrace");
             var hitShader = AssetDatabase.LoadAssetAtPath<Shader>(
-                package.assetPath + "/Shaders/Material/StandardLit/StandardLit.shader");
+                package.assetPath + "/Shaders/Material/StandardLit/StandardLitSlab.slab.shader");
             Assert.That(rayGen, Is.Not.Null);
             Assert.That(hitShader, Is.Not.Null);
             var rayGenKeyword = rayGen.keywordSpace.FindKeyword(ReferencedPathTracingPass.FP16KeywordName);
@@ -1196,7 +1196,7 @@ namespace VividRP.Editor.Tests
             var mesh = new Mesh();
             gameObject.AddComponent<MeshFilter>().sharedMesh = mesh;
             var renderer = gameObject.AddComponent<MeshRenderer>();
-            var shader = Shader.Find("VividRP/Material/StandardLit");
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
             Material material = null;
 
             try
@@ -1703,7 +1703,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void StandardLitShader_DeclaresReferencedPathtracingDxrPass()
         {
-            var shader = Shader.Find("VividRP/Material/StandardLit");
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
             Assert.That(shader, Is.Not.Null);
 
             var material = new Material(shader);

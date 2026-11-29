@@ -58,6 +58,14 @@ Shader "VividRP/Material/FabricSlab"
         [HideInInspector] _Color("Base Color", Color) = (0.55, 0.55, 0.55, 1.0)
     }
 
+    SubShader
+    {
+        // @vivid-use-base-subshader
+
+        HLSLINCLUDE
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabIdeContract.hlsl"
+
+        CBUFFER_START(UnityPerMaterial)
     // @vivid-cbuffer-begin
     float _FabricType;
     float _ReceiveShadows;
@@ -88,6 +96,7 @@ Shader "VividRP/Material/FabricSlab"
     float _ProceduralWeaveScale;
     float _ProceduralWeaveStrength;
     // @vivid-cbuffer-end
+        CBUFFER_END
 
     // @vivid-textures-begin
     TEXTURE2D(_BaseMap);
@@ -199,8 +208,8 @@ Shader "VividRP/Material/FabricSlab"
         ambientOcclusion = saturate(fp.ambientOcclusion);
     }
     // @vivid-surface-end
-
-    VIVID_SLAB_USE_BASE_SUBSHADER
+        ENDHLSL
+    }
 
     CustomEditor "VividRP.Editor.FabricShaderGUI"
 

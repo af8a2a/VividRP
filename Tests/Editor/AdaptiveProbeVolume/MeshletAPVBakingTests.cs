@@ -24,7 +24,7 @@ namespace VividRP.Editor.Tests
             m_Scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
             m_Path = AssetDatabase.GenerateUniqueAssetPath("Assets/MeshletAPVBakingTest.unity");
             EditorSceneManager.SaveScene(m_Scene, m_Path);
-            m_Material = new Material(Shader.Find("VividRP/Material/StandardLit"));
+            m_Material = new Material(Shader.Find("VividRP/Material/StandardLitSlab"));
             m_BakingSet = ScriptableObject.CreateInstance<ProbeVolumeBakingSet>();
             m_BakingSet.TryAddScene(AssetDatabase.GUIDFromAssetPath(m_Path));
         }

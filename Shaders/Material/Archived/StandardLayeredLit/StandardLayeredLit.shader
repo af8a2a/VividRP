@@ -1,4 +1,4 @@
-Shader "VividRP/Material/StandardLayeredLit"
+Shader "VividRP/Material/Archived/StandardLayeredLit (Archived)"
 {
     Properties
     {

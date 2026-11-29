@@ -1,4 +1,4 @@
-Shader "VividRP/Material/SimpleLit"
+Shader "VividRP/Material/Archived/SimpleLit (Archived)"
 {
     Properties
     {
@@ -46,7 +46,7 @@ Shader "VividRP/Material/SimpleLit"
                 #pragma vertex Vert
                 #pragma fragment FragPreDepth
 
-                #include "Packages/com.vivid.render-pipelines/Shaders/Material/SimpleLit/SimpleLitGBufferPass.hlsl"
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/SimpleLit/SimpleLitGBufferPass.hlsl"
             ENDHLSL
         }
 
@@ -69,7 +69,7 @@ Shader "VividRP/Material/SimpleLit"
                 #pragma vertex Vert
                 #pragma fragment FragGBuffer
 
-                #include "Packages/com.vivid.render-pipelines/Shaders/Material/SimpleLit/SimpleLitGBufferPass.hlsl"
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/SimpleLit/SimpleLitGBufferPass.hlsl"
             ENDHLSL
         }
 
@@ -94,7 +94,7 @@ Shader "VividRP/Material/SimpleLit"
 
                 #define VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER 1
                 #include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/Bindless.hlsl"
-                #include "Packages/com.vivid.render-pipelines/Shaders/Material/SimpleLit/SimpleLitGBufferPass.hlsl"
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/SimpleLit/SimpleLitGBufferPass.hlsl"
             ENDHLSL
         }
 
@@ -116,7 +116,7 @@ Shader "VividRP/Material/SimpleLit"
                 #pragma vertex Vert
                 #pragma fragment FragDebug
 
-                #include "Packages/com.vivid.render-pipelines/Shaders/Material/SimpleLit/SimpleLitGBufferPass.hlsl"
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/SimpleLit/SimpleLitGBufferPass.hlsl"
             ENDHLSL
         }
     }

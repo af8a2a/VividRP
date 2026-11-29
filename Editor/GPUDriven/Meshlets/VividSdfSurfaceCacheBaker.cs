@@ -253,7 +253,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 var mesh = renderer.sourceMesh;
                 var material = renderer.sourceMaterials[0];
                 if (material == null || material.shader == null
-                    || (material.shader.name != "VividRP/Material/StandardLit"
+                    || (material.shader.name != "VividRP/Material/Archived/StandardLit (Archived)"
                         && material.shader.name != "VividRP/Material/StandardLitSlab")
                     || material.GetFloat("_Surface") != 0f || material.GetFloat("_AlphaClip") != 0f
                     || !seen.Add((mesh, material)))

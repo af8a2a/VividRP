@@ -1927,7 +1927,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void Build_UsesMaterialProxyData_WhenMeshRendererWasRemoved()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -1996,7 +1996,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void PrepareFrame_ExtractsVividMaterialProperties_WhenGpuDrivenSystemBuildsSceneData()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");

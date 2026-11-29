@@ -54,7 +54,7 @@ namespace VividRP.Samples.SubsurfaceScatteringLookDev.Editor
                 return;
             }
 
-            var standardShader = Shader.Find("VividRP/Material/StandardLit");
+            var standardShader = Shader.Find("VividRP/Material/StandardLitSlab");
             var skinShader = Shader.Find("VividRP/Material/Skin/SkinSlab");
             if (standardShader == null || skinShader == null)
             {

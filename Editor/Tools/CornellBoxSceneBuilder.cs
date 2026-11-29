@@ -56,7 +56,7 @@ namespace VividRP.Editor.Tools
             "Packages/com.vivid.render-pipelines/Texture/Default/"
             + "DefaultHDRISky.exr";
         private const string StandardLitShaderName =
-            "VividRP/Material/StandardLit";
+            "VividRP/Material/StandardLitSlab";
 
         [MenuItem("VividRP/Samples/Rebuild Cornell Box Path Tracing Scene")]
         private static void RebuildTier1Scene()

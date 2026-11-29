@@ -11,8 +11,8 @@ namespace VividRP.Editor.Tests
 {
     public sealed class StandardLitShaderTests
     {
-        private const string StandardLitShaderAssetPath = "Packages/com.af8a2a.vividrp/Shaders/Material/StandardLit/StandardLit.shader";
-        private const string StandardLayeredLitShaderAssetPath = "Packages/com.af8a2a.vividrp/Shaders/Material/StandardLayeredLit/StandardLayeredLit.shader";
+        private const string StandardLitShaderAssetPath = "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/StandardLit/StandardLit.shader";
+        private const string StandardLayeredLitShaderAssetPath = "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/StandardLayeredLit/StandardLayeredLit.shader";
 
         [Test]
         public void StandardLitShader_ExposesPackedRMOMap()
@@ -381,6 +381,115 @@ namespace VividRP.Editor.Tests
                 Assert.That(
                     material.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"),
                     Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(material);
+            }
+        }
+
+        [Test]
+        public void TryMigrateToStandardLitSlab_SwitchesShaderAndPreservesPropertiesKeywordsAndQueue()
+        {
+            UnityEngine.Material material = CreateMaterial();
+            Texture2D baseMap = CreateTexture();
+            Texture2D rmoMap = CreateTexture();
+            Texture2D bumpMap = CreateTexture();
+            Texture2D emissionMap = CreateTexture();
+            try
+            {
+                Assert.That(StandardLitMaterialUtility.CanMigrateToStandardLitSlab(material), Is.True);
+
+                Color expectedBaseColor = new Color(0.72f, 0.41f, 0.25f, 1.0f);
+                Color expectedEmissionColor = new Color(1.5f, 0.6f, 0.2f, 1.0f);
+                Vector2 expectedScale = new Vector2(2.5f, 3.0f);
+                Vector2 expectedOffset = new Vector2(0.25f, -0.5f);
+
+                material.SetTexture("_BaseMap", baseMap);
+                material.SetTextureScale("_BaseMap", expectedScale);
+                material.SetTextureOffset("_BaseMap", expectedOffset);
+                material.SetColor("_BaseColor", expectedBaseColor);
+                material.SetTexture("_RMOMap", rmoMap);
+                material.SetTexture("_BumpMap", bumpMap);
+                material.SetFloat("_BumpScale", 0.75f);
+                material.SetTexture("_EmissionMap", emissionMap);
+                material.SetColor("_EmissionColor", expectedEmissionColor);
+                material.SetFloat("_Metallic", 0.85f);
+                material.SetFloat("_Smoothness", 0.65f);
+                material.SetFloat("_ClearCoatMask", 0.4f);
+                material.SetFloat("_ClearCoatSmoothness", 0.9f);
+                material.SetFloat("_AlphaClip", 1.0f);
+                material.SetFloat("_Cutoff", 0.35f);
+                material.SetFloat("_QueueOffset", 3.0f);
+                material.SetFloat("_SpecularIOR", 1.62f);
+                material.SetFloat("_TransmissionWeight", 0.2f);
+                material.SetFloat("_SubsurfaceWeight", 0.3f);
+                StandardLitMaterialUtility.SetupMaterial(material, null, false);
+
+                bool migrated = StandardLitMaterialUtility.TryMigrateToStandardLitSlab(
+                    material,
+                    recordUndo: false,
+                    saveIfPersistent: false,
+                    logWarnings: false);
+
+                Assert.That(migrated, Is.True);
+                Assert.That(material.shader, Is.Not.Null);
+                Assert.That(material.shader.name, Is.EqualTo(StandardLitMaterialUtility.StandardLitSlabShaderName));
+                Assert.That(StandardLitMaterialUtility.CanMigrateToStandardLitSlab(material), Is.False);
+
+                Assert.That(material.GetTexture("_BaseMap"), Is.EqualTo(baseMap));
+                Assert.That(material.GetTextureScale("_BaseMap"), Is.EqualTo(expectedScale));
+                Assert.That(material.GetTextureOffset("_BaseMap"), Is.EqualTo(expectedOffset));
+                Assert.That(material.GetColor("_BaseColor"), Is.EqualTo(expectedBaseColor).Using(ColorEqualityComparer.Instance));
+                Assert.That(material.GetTexture("_RMOMap"), Is.EqualTo(rmoMap));
+                Assert.That(material.GetTexture("_BumpMap"), Is.EqualTo(bumpMap));
+                Assert.That(material.GetFloat("_BumpScale"), Is.EqualTo(0.75f).Within(1e-5f));
+                Assert.That(material.GetTexture("_EmissionMap"), Is.EqualTo(emissionMap));
+                Assert.That(material.GetColor("_EmissionColor"), Is.EqualTo(expectedEmissionColor).Using(ColorEqualityComparer.Instance));
+                Assert.That(material.GetFloat("_Metallic"), Is.EqualTo(0.85f).Within(1e-5f));
+                Assert.That(material.GetFloat("_Smoothness"), Is.EqualTo(0.65f).Within(1e-5f));
+                Assert.That(material.GetFloat("_ClearCoatMask"), Is.EqualTo(0.4f).Within(1e-5f));
+                Assert.That(material.GetFloat("_ClearCoatSmoothness"), Is.EqualTo(0.9f).Within(1e-5f));
+                Assert.That(material.GetFloat("_AlphaClip"), Is.EqualTo(1.0f).Within(1e-5f));
+                Assert.That(material.GetFloat("_Cutoff"), Is.EqualTo(0.35f).Within(1e-5f));
+                Assert.That(material.GetFloat("_SpecularIOR"), Is.EqualTo(1.62f).Within(1e-5f));
+                Assert.That(material.GetFloat("_TransmissionWeight"), Is.EqualTo(0.2f).Within(1e-5f));
+                Assert.That(material.GetFloat("_SubsurfaceWeight"), Is.EqualTo(0.3f).Within(1e-5f));
+
+                Assert.That(material.IsKeywordEnabled("_ALPHATEST_ON"), Is.True);
+                Assert.That(material.IsKeywordEnabled("_RMOMAP"), Is.True);
+                Assert.That(material.IsKeywordEnabled("_NORMALMAP"), Is.True);
+                Assert.That(material.IsKeywordEnabled("_EMISSION"), Is.True);
+                Assert.That(material.IsKeywordEnabled("_CLEARCOAT"), Is.True);
+                Assert.That(material.renderQueue, Is.EqualTo((int)RenderQueue.AlphaTest + 3));
+                Assert.That(material.GetTag("RenderType", false), Is.EqualTo("TransparentCutout"));
+
+                // Calling again on an already-migrated material is a safe no-op.
+                Assert.That(
+                    StandardLitMaterialUtility.TryMigrateToStandardLitSlab(
+                        material,
+                        recordUndo: false,
+                        saveIfPersistent: false,
+                        logWarnings: false),
+                    Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(baseMap);
+                Object.DestroyImmediate(rmoMap);
+                Object.DestroyImmediate(bumpMap);
+                Object.DestroyImmediate(emissionMap);
+            }
+        }
+
+        [Test]
+        public void CanMigrateToStandardLitSlab_ReturnsFalseForLayeredLit()
+        {
+            UnityEngine.Material material = CreateStandardLayeredLitMaterial();
+            try
+            {
+                Assert.That(StandardLitMaterialUtility.CanMigrateToStandardLitSlab(material), Is.False);
             }
             finally
             {

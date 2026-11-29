@@ -328,7 +328,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SyncFromSourceMaterial_MapsStandardLitCoreProperties_WhenMaterialIsSupported()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -417,7 +417,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SyncFromSourceMaterial_PreservesDualSlabTopologyAndUpdatesBasePayload()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -475,7 +475,7 @@ namespace VividRP.Editor.Tests
         [TestCase(true, true, true)]
         public void SyncFromSourceMaterial_ResolvesStandardLitEmission(bool enabled, bool hasWhiteMap, bool emits)
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             Assert.That(shader, Is.Not.Null);
             var material = new Material(shader);
             var proxy = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
@@ -502,7 +502,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void CollectUnsupportedWarnings_ReturnsWarnings_WhenMaterialUsesUnsupportedFeatures()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -581,7 +581,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SyncFromSourceMaterial_SyncsSpecularIorAndClearCoatIntoCompiledMaterialData()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");

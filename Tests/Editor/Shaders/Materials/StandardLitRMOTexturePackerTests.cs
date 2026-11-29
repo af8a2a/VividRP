@@ -8,7 +8,7 @@ namespace VividRP.Editor.Tests
     public sealed class StandardLitRMOTexturePackerTests
     {
         private const string StandardLitShaderAssetPath =
-            "Packages/com.af8a2a.vividrp/Shaders/Material/StandardLit/StandardLit.shader";
+            "Packages/com.vivid.render-pipelines/Shaders/Material/Archived/StandardLit/StandardLit.shader";
         private const string PackingShaderAssetPath =
             "Packages/com.af8a2a.vividrp/Editor/Shader/StandardLitRMOTexturePacker.shader";
         private const string GeneratedOutputFolder =

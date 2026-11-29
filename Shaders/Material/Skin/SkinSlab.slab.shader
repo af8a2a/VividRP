@@ -41,6 +41,14 @@ Shader "VividRP/Material/Skin/SkinSlab"
         _ComplexionVariation ("Procedural Complexion / Freckle Detail", Range(0.0, 0.5)) = 0.08
     }
 
+    SubShader
+    {
+        // @vivid-use-base-subshader
+
+        HLSLINCLUDE
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabIdeContract.hlsl"
+
+        CBUFFER_START(UnityPerMaterial)
     // @vivid-cbuffer-begin
     float4 _BaseMap_ST;
     float4 _SkinColor;
@@ -63,6 +71,7 @@ Shader "VividRP/Material/Skin/SkinSlab"
     float _PoreNormalStrength;
     float _ComplexionVariation;
     // @vivid-cbuffer-end
+        CBUFFER_END
 
     // @vivid-textures-begin
     TEXTURE2D(_BaseMap);
@@ -215,6 +224,6 @@ Shader "VividRP/Material/Skin/SkinSlab"
         v2.subsurfaceTransmissionScale = sssTrans;
     }
     // @vivid-surface-end
-
-    VIVID_SLAB_USE_BASE_SUBSHADER
+        ENDHLSL
+    }
 }

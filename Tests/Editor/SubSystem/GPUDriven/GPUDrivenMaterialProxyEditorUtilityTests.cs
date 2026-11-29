@@ -228,7 +228,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SyncMaterialProxyFromSourceMaterial_UpdatesOnlyRequestedSubMesh()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -283,7 +283,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void AutoSync_PreservesPersistentDualTopologyAcrossForcedReimportAndSkipsUnchangedMaterial()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -403,7 +403,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void AutoSync_RebuildIndexRecoversPendingMaterialLostAcrossReload()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");
@@ -795,7 +795,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void BuildOrRefreshStreamedVirtualTexture_SourceMaterialWithoutTexturesClearsStaleBinding()
         {
-            Shader shader = Shader.Find("VividRP/Material/StandardLit");
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
             {
                 Assert.Ignore("VividRP/Material/StandardLit shader is not available.");

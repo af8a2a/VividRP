@@ -446,7 +446,7 @@ namespace VividRP.Editor.Tests
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 Assert.Ignore("Mesh SDF scene uploads require a graphics device.");
 
-            var shader = useDiffuseSurfaces ? Shader.Find("VividRP/Material/StandardLit") : null;
+            var shader = useDiffuseSurfaces ? Shader.Find("VividRP/Material/StandardLitSlab") : null;
             if (useDiffuseSurfaces)
                 Assert.That(shader, Is.Not.Null);
             var material = useDiffuseSurfaces ? new Material(shader) : null;
@@ -534,7 +534,7 @@ namespace VividRP.Editor.Tests
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 Assert.Ignore("Mesh SDF scene uploads require a graphics device.");
 
-            var standardLitShader = Shader.Find("VividRP/Material/StandardLit");
+            var standardLitShader = Shader.Find("VividRP/Material/Archived/StandardLit (Archived)");
             var standardLitSlabShader = Shader.Find("VividRP/Material/StandardLitSlab");
             Assert.That(standardLitShader, Is.Not.Null);
             Assert.That(standardLitSlabShader, Is.Not.Null);

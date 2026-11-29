@@ -178,7 +178,7 @@ namespace VividRP.Editor.Tools
 
         private static Material Material(string name, Color color)
         {
-            var shader = Shader.Find("VividRP/Material/StandardLit");
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
             if (shader == null)
                 throw new InvalidOperationException("StandardLit shader is unavailable.");
             var material = new Material(shader) { name = "APV " + name };

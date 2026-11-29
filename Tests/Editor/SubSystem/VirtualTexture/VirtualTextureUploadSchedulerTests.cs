@@ -489,7 +489,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void ProducerRetirement_RunsOnlyWhenLiveRequestRevisionChanges()
+        public void ProducerRetirement_RunsOnlyWhenLiveRequestRemovalRevisionChanges()
         {
             VirtualTextureSpaceDesc desc = CreateDesc("RevisionGatedRetirement");
             var producer = new StatusPageProducer(desc, VTPageRequestStatus.Pending);
@@ -506,34 +506,35 @@ namespace VividRP.Editor.Tests
 
             Assert.That(producer.RetirementCount, Is.EqualTo(1));
 
+            // Adding a new pending request cannot retire existing producer tasks.
             IssueFeedback(spaceId, coord);
 
-            Assert.That(producer.RetirementCount, Is.EqualTo(2));
-            Assert.That(producer.LastRetiredRequestCount, Is.EqualTo(1));
+            Assert.That(producer.RetirementCount, Is.EqualTo(1));
 
             UpdateOnce();
 
-            Assert.That(producer.RetirementCount, Is.EqualTo(2));
+            Assert.That(producer.RetirementCount, Is.EqualTo(1));
 
+            // Priority bumps on an existing pending request also cannot retire tasks.
             IssueFeedback(spaceId, coord, coord);
 
-            Assert.That(producer.RetirementCount, Is.EqualTo(3));
-            Assert.That(producer.LastRetiredRequestCount, Is.EqualTo(1));
+            Assert.That(producer.RetirementCount, Is.EqualTo(1));
 
             UpdateOnce();
 
-            Assert.That(producer.RetirementCount, Is.EqualTo(3));
+            Assert.That(producer.RetirementCount, Is.EqualTo(1));
 
             producer.Status = VTPageRequestStatus.Invalid;
             UpdateOnce();
 
             Assert.That(VirtualTextureSystem.GetPendingUploadCountForTesting(spaceId), Is.Zero);
-            Assert.That(producer.RetirementCount, Is.EqualTo(3));
+            Assert.That(producer.RetirementCount, Is.EqualTo(1));
             int sortCountAfterPendingRemoval = VirtualTextureSystem.GetUploadSpaceSortCountForTesting();
 
+            // Pending removal increments the retirement revision so producer tasks are retired once.
             UpdateOnce();
 
-            Assert.That(producer.RetirementCount, Is.EqualTo(4));
+            Assert.That(producer.RetirementCount, Is.EqualTo(2));
             Assert.That(producer.LastRetiredRequestCount, Is.Zero);
             Assert.That(
                 VirtualTextureSystem.GetUploadSpaceSortCountForTesting(),
@@ -541,7 +542,7 @@ namespace VividRP.Editor.Tests
 
             UpdateOnce();
 
-            Assert.That(producer.RetirementCount, Is.EqualTo(4));
+            Assert.That(producer.RetirementCount, Is.EqualTo(2));
             Assert.That(
                 VirtualTextureSystem.GetUploadSpaceSortCountForTesting(),
                 Is.EqualTo(sortCountAfterPendingRemoval));

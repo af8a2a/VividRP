@@ -125,6 +125,17 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             s_Instance.OnUpdate();
         }
 
+        internal static void ProcessTypeUpdates(Type trackedType)
+        {
+            if (trackedType == null)
+            {
+                return;
+            }
+
+            EnsureInitialized();
+            s_Instance.ProcessTypeUpdatesInternal(trackedType);
+        }
+
 #if UNITY_EDITOR
         [InitializeOnLoadMethod]
 #else
@@ -297,6 +308,41 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
         private void OnAssemblyReload()
         {
             Dispose();
+        }
+
+        private void ProcessTypeUpdatesInternal(Type trackedType)
+        {
+            if (m_IsDisposed
+                || !m_Dispatcher.valid
+                || !m_ObjectTrackers.TryGetValue(trackedType, out HashSet<ObjectTracker> trackers)
+                || trackers.Count == 0)
+            {
+                return;
+            }
+
+            m_ChangedObjects.Clear();
+            m_Dispatcher.GetTypeChangesAndClear(
+                trackedType,
+                m_ChangedObjects,
+                out NativeArray<EntityId> changedId,
+                out NativeArray<EntityId> destroyedId,
+                Allocator.Temp,
+                false
+            );
+
+            try
+            {
+                foreach (ObjectTracker tracker in trackers)
+                {
+                    tracker.ProcessData(m_ChangedObjects, changedId, destroyedId);
+                }
+            }
+            finally
+            {
+                changedId.Dispose();
+                destroyedId.Dispose();
+                m_ChangedObjects.Clear();
+            }
         }
 
         private void OnUpdate()

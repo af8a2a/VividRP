@@ -529,6 +529,7 @@ namespace VividRP.Runtime
         private int m_PendingDataRequestCount;
         private int m_PendingUploadRequestCount;
         private uint m_PendingRequestRevision;
+        private uint m_PendingRequestRetirementRevision;
         private bool m_PageTableDirty;
         private bool m_LastRequestPreparationUsedParallelJob;
         private bool m_ColdStartActivated;
@@ -604,6 +605,8 @@ namespace VividRP.Runtime
         internal int PendingUploadRequestCount => m_PendingUploadRequestCount;
 
         internal uint PendingRequestRevision => m_PendingRequestRevision;
+
+        internal uint PendingRequestRetirementRevision => m_PendingRequestRetirementRevision;
 
         internal VTPhysicalPool PhysicalPool => m_PhysicalPool;
 
@@ -2475,6 +2478,7 @@ namespace VividRP.Runtime
             m_PendingUploadRequestCount -= 1;
             m_PendingDataRequestCount += 1;
             IncrementPendingRequestRevision();
+            IncrementPendingRequestRetirementRevision();
             MarkPageTableDirty(pageIndex);
             return true;
         }
@@ -2876,6 +2880,7 @@ namespace VividRP.Runtime
                 m_PendingDataRequestCount -= 1;
             ClearPendingAllocationMetadata(pageIndex);
             IncrementPendingRequestRevision();
+            IncrementPendingRequestRetirementRevision();
         }
 
         private void IncrementPendingRequestRevision()
@@ -2883,6 +2888,14 @@ namespace VividRP.Runtime
             unchecked
             {
                 m_PendingRequestRevision += 1u;
+            }
+        }
+
+        private void IncrementPendingRequestRetirementRevision()
+        {
+            unchecked
+            {
+                m_PendingRequestRetirementRevision += 1u;
             }
         }
 

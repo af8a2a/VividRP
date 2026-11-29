@@ -297,6 +297,87 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void GPUDrivenProducer_RetireRequests_RetiresOnlyStaleTasksAcrossMultipleEntriesWithoutAllocating()
+        {
+            Texture2D sourceTexture = CreateSourceTexture(256, 128, readable: true);
+            VividVirtualTextureAsset activeAsset = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            VividVirtualTextureBuiltData activeBuiltData = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            VividVirtualTextureAsset idleAsset = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            VividVirtualTextureBuiltData idleBuiltData = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            string activeStreamPath = CreateTempStreamDataPath();
+            string idleStreamPath = CreateTempStreamDataPath();
+            GPUDrivenVirtualTextureProducer producer = null;
+            var pendingTasks = new List<TaskCompletionSource<byte[]>>();
+
+            try
+            {
+                VividVirtualTextureAssetBuilder.Generate(activeAsset, activeBuiltData, new VividVirtualTextureAssetBuilder.Parameters
+                {
+                    SourceTexture = sourceTexture,
+                    StreamDataPath = activeStreamPath,
+                    BuildProfile = VividVirtualTextureBuildProfile.GPUDrivenSurface,
+                });
+                VividVirtualTextureAssetBuilder.Generate(idleAsset, idleBuiltData, new VividVirtualTextureAssetBuilder.Parameters
+                {
+                    SourceTexture = sourceTexture,
+                    StreamDataPath = idleStreamPath,
+                    BuildProfile = VividVirtualTextureBuildProfile.GPUDrivenSurface,
+                });
+
+                VividVirtualTextureAssetProducer.SetStreamReadHandlersForTesting(
+                    (path, byteOffset, byteSize, cancellationToken) =>
+                    {
+                        var tcs = new TaskCompletionSource<byte[]>();
+                        cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+                        pendingTasks.Add(tcs);
+                        return tcs.Task;
+                    });
+
+                VirtualTextureSpaceDesc globalDesc = CreateGPUDrivenSpaceDesc();
+                ComputeShader computeShader = PipelineResourceManager.Get<VividRPCoreResources>()
+                    ?.GPUDrivenVirtualTexturePageProducerCompute;
+                Assert.That(computeShader, Is.Not.Null);
+                producer = new GPUDrivenVirtualTextureProducer("StreamedAtlasRetire", globalDesc, computeShader);
+                producer.RegisterStreamedEntry(new RectInt(0, 0, 2, 1), idleAsset);
+                producer.RegisterStreamedEntry(new RectInt(4, 2, 2, 1), activeAsset);
+
+                var liveRequest = new VTRequest(1, new VirtualTexturePageCoord(4, 2, 0), 0, 1, 1, 0);
+                var staleRequest = new VTRequest(1, new VirtualTexturePageCoord(5, 2, 0), 1, 2, 1, 0);
+                Assert.That(producer.RequestPageData(globalDesc, liveRequest), Is.EqualTo(VTPageRequestStatus.Pending));
+                Assert.That(producer.RequestPageData(globalDesc, staleRequest), Is.EqualTo(VTPageRequestStatus.Pending));
+                Assert.That(producer.PendingStreamTaskCount, Is.EqualTo(2));
+
+                var bothLive = new[] { liveRequest, staleRequest };
+                producer.RetireRequests(bothLive);
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int iteration = 0; iteration < 256; iteration++)
+                    producer.RetireRequests(bothLive);
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+                Assert.That(producer.PendingStreamTaskCount, Is.EqualTo(2));
+
+                producer.RetireRequests(new[] { liveRequest });
+                Assert.That(producer.PendingStreamTaskCount, Is.EqualTo(1));
+                Assert.That(pendingTasks[1].Task.IsCanceled, Is.True);
+                Assert.That(pendingTasks[0].Task.IsCanceled, Is.False);
+
+                producer.RetireRequests(null);
+                Assert.That(producer.PendingStreamTaskCount, Is.Zero);
+                Assert.That(pendingTasks[0].Task.IsCanceled, Is.True);
+            }
+            finally
+            {
+                producer?.Dispose();
+                VividVirtualTextureAssetProducer.ResetStreamReadHandlersForTesting();
+                Object.DestroyImmediate(sourceTexture);
+                Object.DestroyImmediate(activeAsset);
+                Object.DestroyImmediate(activeBuiltData);
+                Object.DestroyImmediate(idleAsset);
+                Object.DestroyImmediate(idleBuiltData);
+            }
+        }
+
+        [Test]
         public void Generate_BuildsBaseColorAndNormalLayers()
         {
             Texture2D sourceTexture = CreateSourceTexture(4, 4, readable: true);

@@ -727,6 +727,10 @@ namespace VividRP.Runtime.GPUDriven
             return false;
         }
 
+        private static uint s_GlobalRevision = 1u;
+
+        internal static uint GlobalRevision => s_GlobalRevision;
+
         internal void IncrementRevision()
         {
             unchecked
@@ -736,12 +740,29 @@ namespace VividRP.Runtime.GPUDriven
                 {
                     m_Revision = 1;
                 }
+                s_GlobalRevision++;
+                if (s_GlobalRevision == 0u)
+                {
+                    s_GlobalRevision = 1u;
+                }
             }
         }
 
         private void OnValidate()
         {
             IncrementRevision();
+        }
+
+        private void OnDestroy()
+        {
+            unchecked
+            {
+                s_GlobalRevision++;
+                if (s_GlobalRevision == 0u)
+                {
+                    s_GlobalRevision = 1u;
+                }
+            }
         }
 
         private void SetRawTexture(ref Texture2D field, Texture2D value)

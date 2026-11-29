@@ -178,10 +178,12 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
         private readonly List<AtlasEntry> m_Entries = new(InitialEntryCapacity);
         private readonly VirtualTextureSpaceDesc m_SpaceDesc;
-        private readonly int[,] m_EntryIndicesByBasePage;
+        private readonly int[] m_EntryIndicesByBasePage;
+        private readonly int m_BasePageWidth;
+        private readonly int m_BasePageHeight;
         private readonly ComputeShader m_ComputeShader;
         private readonly int m_Kernel;
-        private readonly List<VTRequest> m_RetirementScratch = new();
+        private readonly List<int> m_ActiveRetireEntryIndices = new(InitialEntryCapacity);
         private bool m_IsDisposed;
 
         internal GPUDrivenVirtualTextureProducer(
@@ -201,7 +203,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             m_Kernel = m_ComputeShader.FindKernel("CS");
             m_SpaceDesc = desc;
             ProducerDesc = VTProducerDesc.FromSpaceDesc(Name, desc);
-            m_EntryIndicesByBasePage = new int[desc.VirtualPageCountX, desc.VirtualPageCountY];
+            m_BasePageWidth = desc.VirtualPageCountX;
+            m_BasePageHeight = desc.VirtualPageCountY;
+            m_EntryIndicesByBasePage = new int[m_BasePageWidth * m_BasePageHeight];
         }
 
         public string Name { get; }
@@ -246,13 +250,13 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             if (pageRegion.width <= 0
                 || pageRegion.xMin < 0
                 || pageRegion.yMin < 0
-                || pageRegion.xMax > m_EntryIndicesByBasePage.GetLength(0)
-                || pageRegion.yMax > m_EntryIndicesByBasePage.GetLength(1))
+                || pageRegion.xMax > m_BasePageWidth
+                || pageRegion.yMax > m_BasePageHeight)
             {
                 return false;
             }
 
-            int encodedEntryIndex = m_EntryIndicesByBasePage[pageRegion.xMin, pageRegion.yMin];
+            int encodedEntryIndex = m_EntryIndicesByBasePage[pageRegion.yMin * m_BasePageWidth + pageRegion.xMin];
             return encodedEntryIndex > 0
                    && m_Entries[encodedEntryIndex - 1].PageRegion.Equals(pageRegion)
                    && m_Entries[encodedEntryIndex - 1].StreamedProducer?.HasPermanentFailure == true;
@@ -323,13 +327,13 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             if (pageRegion.width <= 0
                 || pageRegion.xMin < 0
                 || pageRegion.yMin < 0
-                || pageRegion.xMax > m_EntryIndicesByBasePage.GetLength(0)
-                || pageRegion.yMax > m_EntryIndicesByBasePage.GetLength(1))
+                || pageRegion.xMax > m_BasePageWidth
+                || pageRegion.yMax > m_BasePageHeight)
             {
                 return false;
             }
 
-            int encodedEntryIndex = m_EntryIndicesByBasePage[pageRegion.xMin, pageRegion.yMin];
+            int encodedEntryIndex = m_EntryIndicesByBasePage[pageRegion.yMin * m_BasePageWidth + pageRegion.xMin];
             if (encodedEntryIndex <= 0)
                 return false;
 
@@ -340,10 +344,11 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             for (int pageY = pageRegion.yMin; pageY < pageRegion.yMax; pageY++)
             {
+                int rowOffset = pageY * m_BasePageWidth;
                 for (int pageX = pageRegion.xMin; pageX < pageRegion.xMax; pageX++)
                 {
-                    if (m_EntryIndicesByBasePage[pageX, pageY] == encodedEntryIndex)
-                        m_EntryIndicesByBasePage[pageX, pageY] = 0;
+                    if (m_EntryIndicesByBasePage[rowOffset + pageX] == encodedEntryIndex)
+                        m_EntryIndicesByBasePage[rowOffset + pageX] = 0;
                 }
             }
 
@@ -356,8 +361,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 RectInt movedPageRegion = movedEntry.PageRegion;
                 for (int pageY = movedPageRegion.yMin; pageY < movedPageRegion.yMax; pageY++)
                 {
+                    int rowOffset = pageY * m_BasePageWidth;
                     for (int pageX = movedPageRegion.xMin; pageX < movedPageRegion.xMax; pageX++)
-                        m_EntryIndicesByBasePage[pageX, pageY] = movedEncodedEntryIndex;
+                        m_EntryIndicesByBasePage[rowOffset + pageX] = movedEncodedEntryIndex;
                 }
             }
 
@@ -431,7 +437,11 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         public void GatherTasks(List<IVTPageProducerTask> tasks)
         {
             for (int entryIndex = 0; entryIndex < m_Entries.Count; entryIndex++)
-                m_Entries[entryIndex].StreamedProducer?.GatherTasks(tasks);
+            {
+                VividVirtualTextureAssetProducer streamedProducer = m_Entries[entryIndex].StreamedProducer;
+                if (streamedProducer != null && streamedProducer.HasActiveRequests)
+                    streamedProducer.GatherTasks(tasks);
+            }
         }
 
         public void CancelRequest(
@@ -455,6 +465,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
         public void RetireRequests(IReadOnlyList<VTRequest> liveRequests)
         {
+            m_ActiveRetireEntryIndices.Clear();
             for (int entryIndex = 0; entryIndex < m_Entries.Count; entryIndex++)
             {
                 AtlasEntry entry = m_Entries[entryIndex];
@@ -463,25 +474,35 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                     entry.RuntimeLevel.RetirePageUploadDependencies(liveRequests);
                     continue;
                 }
-                if (!entry.IsStreamed)
-                    continue;
-
-                m_RetirementScratch.Clear();
-                if (liveRequests != null)
+                if (entry.IsStreamed && entry.StreamedProducer.HasActiveRequests)
                 {
-                    for (int requestIndex = 0; requestIndex < liveRequests.Count; requestIndex++)
-                    {
-                        VTRequest request = liveRequests[requestIndex];
-                        if (TryFindEntry(request.PageCoord, out _, out int liveEntryIndex)
-                            && liveEntryIndex == entryIndex)
-                            m_RetirementScratch.Add(TranslateRequest(entry, request));
-                    }
+                    entry.StreamedProducer.BeginRetireRequests();
+                    m_ActiveRetireEntryIndices.Add(entryIndex);
                 }
-
-                entry.StreamedProducer.RetireRequests(m_RetirementScratch);
             }
 
-            m_RetirementScratch.Clear();
+            if (m_ActiveRetireEntryIndices.Count == 0)
+                return;
+
+            if (liveRequests != null)
+            {
+                for (int requestIndex = 0; requestIndex < liveRequests.Count; requestIndex++)
+                {
+                    VirtualTexturePageCoord coord = liveRequests[requestIndex].PageCoord;
+                    if (!TryFindEntry(coord, out AtlasEntry entry, out _))
+                        continue;
+
+                    if (!entry.IsStreamed || !entry.StreamedProducer.HasActiveRequests)
+                        continue;
+
+                    entry.StreamedProducer.MarkRequestLive(TranslateCoord(in entry, coord));
+                }
+            }
+
+            for (int activeIndex = 0; activeIndex < m_ActiveRetireEntryIndices.Count; activeIndex++)
+                m_Entries[m_ActiveRetireEntryIndices[activeIndex]].StreamedProducer.EndRetireRequests();
+
+            m_ActiveRetireEntryIndices.Clear();
         }
 
         public void Dispose()
@@ -494,7 +515,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             m_Entries.Clear();
             Array.Clear(m_EntryIndicesByBasePage, 0, m_EntryIndicesByBasePage.Length);
-            m_RetirementScratch.Clear();
+            m_ActiveRetireEntryIndices.Clear();
             m_IsDisposed = true;
         }
 
@@ -605,17 +626,15 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         {
             int basePageX = coord.X << coord.Mip;
             int basePageY = coord.Y << coord.Mip;
-            if (basePageX < 0
-                || basePageY < 0
-                || basePageX >= m_EntryIndicesByBasePage.GetLength(0)
-                || basePageY >= m_EntryIndicesByBasePage.GetLength(1))
+            if ((uint)basePageX >= (uint)m_BasePageWidth
+                || (uint)basePageY >= (uint)m_BasePageHeight)
             {
                 entry = default;
                 entryIndex = -1;
                 return false;
             }
 
-            int encodedEntryIndex = m_EntryIndicesByBasePage[basePageX, basePageY];
+            int encodedEntryIndex = m_EntryIndicesByBasePage[basePageY * m_BasePageWidth + basePageX];
             if (encodedEntryIndex <= 0)
             {
                 entry = default;
@@ -665,17 +684,18 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         {
             if (pageRegion.xMin < 0
                 || pageRegion.yMin < 0
-                || pageRegion.xMax > m_EntryIndicesByBasePage.GetLength(0)
-                || pageRegion.yMax > m_EntryIndicesByBasePage.GetLength(1))
+                || pageRegion.xMax > m_BasePageWidth
+                || pageRegion.yMax > m_BasePageHeight)
             {
                 throw new ArgumentOutOfRangeException(nameof(pageRegion));
             }
 
             for (int pageY = pageRegion.yMin; pageY < pageRegion.yMax; pageY++)
             {
+                int rowOffset = pageY * m_BasePageWidth;
                 for (int pageX = pageRegion.xMin; pageX < pageRegion.xMax; pageX++)
                 {
-                    if (m_EntryIndicesByBasePage[pageX, pageY] != 0)
+                    if (m_EntryIndicesByBasePage[rowOffset + pageX] != 0)
                         throw new InvalidOperationException("GPUDriven VT atlas entries must not overlap.");
                 }
             }
@@ -687,20 +707,28 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             RectInt pageRegion = entry.PageRegion;
             for (int pageY = pageRegion.yMin; pageY < pageRegion.yMax; pageY++)
             {
+                int rowOffset = pageY * m_BasePageWidth;
                 for (int pageX = pageRegion.xMin; pageX < pageRegion.xMax; pageX++)
-                    m_EntryIndicesByBasePage[pageX, pageY] = encodedEntryIndex;
+                    m_EntryIndicesByBasePage[rowOffset + pageX] = encodedEntryIndex;
             }
 
             m_Entries.Add(entry);
         }
 
+        private static VirtualTexturePageCoord TranslateCoord(
+            in AtlasEntry entry,
+            in VirtualTexturePageCoord coord)
+        {
+            int mip = coord.Mip;
+            return new VirtualTexturePageCoord(
+                coord.X - (entry.PageRegion.x >> mip),
+                coord.Y - (entry.PageRegion.y >> mip),
+                mip);
+        }
+
         private static VTRequest TranslateRequest(AtlasEntry entry, in VTRequest request)
         {
-            int mip = request.PageCoord.Mip;
-            var localCoord = new VirtualTexturePageCoord(
-                request.PageCoord.X - (entry.PageRegion.x >> mip),
-                request.PageCoord.Y - (entry.PageRegion.y >> mip),
-                mip);
+            VirtualTexturePageCoord localCoord = TranslateCoord(in entry, request.PageCoord);
             return new VTRequest(
                 request.SpaceId,
                 localCoord,

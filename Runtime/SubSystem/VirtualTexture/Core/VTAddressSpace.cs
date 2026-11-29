@@ -459,7 +459,6 @@ namespace VividRP.Runtime
                 oldPhysicalPageId,
                 oldGeneration,
                 oldLocked));
-            IncrementResidentRefreshRequestRevision();
             return true;
         }
 
@@ -702,7 +701,7 @@ namespace VividRP.Runtime
             }
 
             m_ResidencyManager.ResetPageTransitionsForRuntimeReset();
-            m_LastRetiredPendingRequestRevision = m_ResidencyManager.PendingRequestRevision;
+            m_LastRetiredPendingRequestRevision = m_ResidencyManager.PendingRequestRetirementRevision;
             m_LastRetiredResidentRefreshRequestRevision = m_ResidentRefreshRequestRevision;
             m_HasRetiredProducerRequests = m_PageProducer is IVTPageRequestRetirement;
 
@@ -802,7 +801,6 @@ namespace VividRP.Runtime
                     if (usedFallback && m_PageProducer is VividVirtualTextureAssetProducer)
                     {
                         m_ResidentRefreshRequests.Add(request);
-                        IncrementResidentRefreshRequestRevision();
                     }
                 }
             }
@@ -1305,9 +1303,9 @@ namespace VividRP.Runtime
             if (m_PageProducer is not IVTPageRequestRetirement retirement)
                 return;
 
-            uint pendingRequestRevision = m_ResidencyManager.PendingRequestRevision;
+            uint pendingRequestRetirementRevision = m_ResidencyManager.PendingRequestRetirementRevision;
             if (m_HasRetiredProducerRequests
-                && m_LastRetiredPendingRequestRevision == pendingRequestRevision
+                && m_LastRetiredPendingRequestRevision == pendingRequestRetirementRevision
                 && m_LastRetiredResidentRefreshRequestRevision == m_ResidentRefreshRequestRevision)
             {
                 return;
@@ -1315,18 +1313,25 @@ namespace VividRP.Runtime
 
             using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsCollectPendingRetireMarker.Auto())
             {
-                m_LiveProducerRequests.Clear();
-                for (int refreshIndex = 0; refreshIndex < m_ResidentRefreshRequests.Count; refreshIndex++)
-                    m_LiveProducerRequests.Add(m_ResidentRefreshRequests[refreshIndex]);
+                if (m_ResidentRefreshRequests.Count == 0)
+                {
+                    retirement.RetireRequests(PendingRequests);
+                }
+                else
+                {
+                    m_LiveProducerRequests.Clear();
+                    for (int refreshIndex = 0; refreshIndex < m_ResidentRefreshRequests.Count; refreshIndex++)
+                        m_LiveProducerRequests.Add(m_ResidentRefreshRequests[refreshIndex]);
 
-                IReadOnlyList<VTRequest> pendingRequests = PendingRequests;
-                for (int requestIndex = 0; requestIndex < pendingRequests.Count; requestIndex++)
-                    m_LiveProducerRequests.Add(pendingRequests[requestIndex]);
+                    IReadOnlyList<VTRequest> pendingRequests = PendingRequests;
+                    for (int requestIndex = 0; requestIndex < pendingRequests.Count; requestIndex++)
+                        m_LiveProducerRequests.Add(pendingRequests[requestIndex]);
 
-                retirement.RetireRequests(m_LiveProducerRequests);
+                    retirement.RetireRequests(m_LiveProducerRequests);
+                }
             }
 
-            m_LastRetiredPendingRequestRevision = pendingRequestRevision;
+            m_LastRetiredPendingRequestRevision = pendingRequestRetirementRevision;
             m_LastRetiredResidentRefreshRequestRevision = m_ResidentRefreshRequestRevision;
             m_HasRetiredProducerRequests = true;
         }

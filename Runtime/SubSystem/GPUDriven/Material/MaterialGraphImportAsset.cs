@@ -251,6 +251,32 @@ namespace VividRP.Runtime.GPUDriven
             RecomputeContentVersion();
         }
 
+        private static uint s_GlobalContentRevision = 1u;
+
+        internal static uint GlobalContentRevision => s_GlobalContentRevision;
+
+        private static void IncrementGlobalContentRevision()
+        {
+            unchecked
+            {
+                s_GlobalContentRevision++;
+                if (s_GlobalContentRevision == 0u)
+                    s_GlobalContentRevision = 1u;
+            }
+        }
+
+#if UNITY_EDITOR
+        private void OnValidate()
+        {
+            IncrementGlobalContentRevision();
+        }
+#endif
+
+        private void OnDestroy()
+        {
+            IncrementGlobalContentRevision();
+        }
+
         private void RecomputeContentVersion()
         {
             ulong contentHash = MaterialProgramHashUtility.OffsetBasis;
@@ -285,6 +311,7 @@ namespace VividRP.Runtime.GPUDriven
             m_ContentVersion = (uint) (contentHash ^ (contentHash >> 32));
             if (m_ContentVersion == 0u)
                 m_ContentVersion = 1u;
+            IncrementGlobalContentRevision();
         }
     }
 }

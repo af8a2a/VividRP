@@ -46,6 +46,20 @@ namespace VividRP.Runtime.GPUDriven
             IncrementRevision();
         }
 
+        private static uint s_GlobalRevision = 1u;
+
+        internal static uint GlobalRevision => s_GlobalRevision;
+
+        private void OnDestroy()
+        {
+            unchecked
+            {
+                s_GlobalRevision++;
+                if (s_GlobalRevision == 0u)
+                    s_GlobalRevision = 1u;
+            }
+        }
+
         private void IncrementRevision()
         {
             unchecked
@@ -53,6 +67,9 @@ namespace VividRP.Runtime.GPUDriven
                 m_Revision++;
                 if (m_Revision == 0u)
                     m_Revision = 1u;
+                s_GlobalRevision++;
+                if (s_GlobalRevision == 0u)
+                    s_GlobalRevision = 1u;
             }
         }
     }

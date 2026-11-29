@@ -2961,6 +2961,110 @@ namespace VividRP.Editor.Tests
             }
         }
 
+        [Test]
+        public void CanSkipBuild_SkipsWithoutAllocatingAndInvalidatesOnProxyOrMeshChanges()
+        {
+            GameObject gameObject = null;
+            Mesh mesh = null;
+            Material material = null;
+            VividMeshletCollectionAsset meshletCollection = null;
+            GPUDrivenMaterialProxy materialProxy = null;
+
+            try
+            {
+                mesh = CreateSingleSubMeshMesh("CanSkipBuild_Mesh");
+                material = CreateTestMaterial();
+                meshletCollection = CreateMeshletCollectionAsset(
+                    "CanSkipBuild_Collection",
+                    0,
+                    1,
+                    new[] { CreateMeshLODNode(0, 1, 0) },
+                    new[] { CreateMeshlet(0, 0, 3, 1) },
+                    new[] { CreateVertex(0.0f, 0.0f, 0.0f), CreateVertex(1.0f, 0.0f, 0.0f), CreateVertex(0.0f, 1.0f, 0.0f) },
+                    new byte[] { 0, 1, 2 }
+                );
+                materialProxy = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+                materialProxy.SourceMaterial = material;
+
+                gameObject = CreateMeshletRendererObject(
+                    "Renderer_CanSkipBuildGate",
+                    mesh,
+                    new[] { material },
+                    out MeshletRenderer meshletRenderer);
+                meshletRenderer.SetMeshletCollections(new[] { meshletCollection });
+                meshletRenderer.SetMaterialProxies(new[] { materialProxy });
+                VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+
+                var builder = new VividGPUDrivenSceneDataBuilder();
+                var sceneData = new VividGPUDrivenSceneData();
+                using var textureBackend = new BindlessGPUDrivenTextureBackend(new FakeBindlessTextureDescriptorAllocator(16));
+
+                bool staticChanged = builder.Build(
+                    sceneData,
+                    VividMeshletRendererDatabase.instance,
+                    textureBackend,
+                    out bool materialChanged,
+                    out bool instanceChanged);
+                Assert.That(staticChanged, Is.True);
+                Assert.That(sceneData.Instances.Count, Is.EqualTo(1));
+
+                // Warm up steady skip path
+                builder.Build(sceneData, VividMeshletRendererDatabase.instance, textureBackend, out materialChanged, out instanceChanged);
+                Assert.That(materialChanged, Is.False);
+                Assert.That(instanceChanged, Is.False);
+
+                long before = global::System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 64; i++)
+                {
+                    bool s = builder.Build(
+                        sceneData,
+                        VividMeshletRendererDatabase.instance,
+                        textureBackend,
+                        out bool m,
+                        out bool inst);
+                    Assert.That(s, Is.False);
+                    Assert.That(m, Is.False);
+                    Assert.That(inst, Is.False);
+                }
+                long allocated = global::System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+
+                // Proxy mutation must immediately break ProxyRevision skip gate
+                materialProxy.BaseColor = new Color(0.25f, 0.5f, 0.75f, 1.0f);
+                staticChanged = builder.Build(
+                    sceneData,
+                    VividMeshletRendererDatabase.instance,
+                    textureBackend,
+                    out materialChanged,
+                    out instanceChanged);
+                Assert.That(staticChanged, Is.False);
+                Assert.That(materialChanged, Is.True);
+
+                // Mesh destruction must immediately break Renderability skip gate synchronously
+                Object.DestroyImmediate(mesh);
+                mesh = null;
+                staticChanged = builder.Build(
+                    sceneData,
+                    VividMeshletRendererDatabase.instance,
+                    textureBackend,
+                    out materialChanged,
+                    out instanceChanged);
+                Assert.That(staticChanged, Is.True);
+                Assert.That(sceneData.Instances.Count, Is.Zero);
+            }
+            finally
+            {
+                DestroyTestObjects(
+                    gameObject,
+                    null,
+                    material,
+                    mesh,
+                    meshletCollection,
+                    null,
+                    materialProxy);
+            }
+        }
+
         [TestCase(0, false)] // Only B's tracked content changes.
         [TestCase(1, true)]  // A stops drawing while B's content changes.
         [TestCase(2, true)]  // B's resource journal does not cover A.

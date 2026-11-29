@@ -675,27 +675,42 @@ namespace VividRP.Runtime
             RemoveChunkRequest(new TileKey(request.PageCoord));
         }
 
+        internal bool HasActiveRequests => m_StreamTasks.Count > 0 || m_ChunkRequests.Count > 0;
+
         public void RetireRequests(IReadOnlyList<VTRequest> liveRequests)
         {
-            if (m_StreamTasks.Count == 0 && m_ChunkRequests.Count == 0)
+            if (!HasActiveRequests)
                 return;
 
+            BeginRetireRequests();
+            if (liveRequests != null)
+            {
+                for (int requestIndex = 0; requestIndex < liveRequests.Count; requestIndex++)
+                    MarkRequestLive(liveRequests[requestIndex].PageCoord);
+            }
+
+            EndRetireRequests();
+        }
+
+        internal void BeginRetireRequests()
+        {
             foreach (var pair in m_StreamTasks)
                 pair.Value.IsLive = false;
             foreach (var pair in m_ChunkRequests)
                 pair.Value.IsLive = false;
-            if (liveRequests != null)
-            {
-                for (int requestIndex = 0; requestIndex < liveRequests.Count; requestIndex++)
-                {
-                    var key = new TileKey(liveRequests[requestIndex].PageCoord);
-                    if (m_StreamTasks.TryGetValue(key, out StreamTileTask task))
-                        task.IsLive = true;
-                    if (m_ChunkRequests.TryGetValue(key, out ChunkTileRequest request))
-                        request.IsLive = true;
-                }
-            }
+        }
 
+        internal void MarkRequestLive(in VirtualTexturePageCoord pageCoord)
+        {
+            var key = new TileKey(pageCoord);
+            if (m_StreamTasks.TryGetValue(key, out StreamTileTask task))
+                task.IsLive = true;
+            if (m_ChunkRequests.TryGetValue(key, out ChunkTileRequest request))
+                request.IsLive = true;
+        }
+
+        internal void EndRetireRequests()
+        {
             m_RetiredStreamTaskKeys.Clear();
             foreach (var pair in m_StreamTasks)
             {

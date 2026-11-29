@@ -193,6 +193,19 @@ namespace VividRP.Runtime
             m_ContainerSchemaVersion = Mathf.Max(0, containerSchemaVersion);
             m_StorageProfile = storageProfile;
             m_MaskStorage = maskStorage;
+            VividVirtualTextureAsset.NotifyGlobalContentChanged();
+        }
+
+#if UNITY_EDITOR
+        private void OnValidate()
+        {
+            VividVirtualTextureAsset.NotifyGlobalContentChanged();
+        }
+#endif
+
+        private void OnDestroy()
+        {
+            VividVirtualTextureAsset.NotifyGlobalContentChanged();
         }
 
         internal VirtualTextureSpaceDesc CreateSpaceDesc(

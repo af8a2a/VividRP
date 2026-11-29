@@ -308,17 +308,24 @@ namespace VividRP.Runtime.GPUDriven
             }
 
             EntityId meshletRendererEntityId = meshletRenderer.GetEntityId();
-            if (!TryGetRendererResources(meshletRendererEntityId, out VividMeshletRendererResources trackedResources))
+            if (!TryGetRendererData(meshletRendererEntityId, out VividMeshletRendererRenderData previousData)
+                || !TryGetRendererResources(meshletRendererEntityId, out VividMeshletRendererResources trackedResources))
             {
                 return UpdateRendererData(meshletRenderer);
             }
 
             VividMeshletRendererRenderData trackedData = CreateRendererData(meshletRenderer, refreshMaterialPadding: false);
             StoreRendererData(trackedData, trackedResources);
-            MarkInstancesChanged();
+            bool validChanged = ((trackedData.flags ^ previousData.flags) & VividMeshletRendererFlags.Valid) != 0;
+            if (validChanged)
+                MarkResourcesChanged();
+            else
+                MarkInstancesChanged();
             MarkPrimitiveChanged(
                 trackedData.meshletRendererEntityId,
-                VividMeshletRendererChangeFlags.Transform | VividMeshletRendererChangeFlags.RenderState);
+                VividMeshletRendererChangeFlags.Transform
+                | VividMeshletRendererChangeFlags.RenderState
+                | (validChanged ? VividMeshletRendererChangeFlags.Resources : VividMeshletRendererChangeFlags.None));
             meshletRenderer.NotifyRendererDataSynchronized(
                 resourcesUpdated: false,
                 registeredInSingleton: ReferenceEquals(this, s_Instance));
@@ -409,17 +416,24 @@ namespace VividRP.Runtime.GPUDriven
             }
 
             EntityId terrainEntityId = terrain.GetEntityId();
-            if (!TryGetRendererResources(terrainEntityId, out VividMeshletRendererResources trackedResources))
+            if (!TryGetRendererData(terrainEntityId, out VividMeshletRendererRenderData previousData)
+                || !TryGetRendererResources(terrainEntityId, out VividMeshletRendererResources trackedResources))
             {
                 return UpdateTerrainData(terrain);
             }
 
             VividMeshletRendererRenderData trackedData = CreateTerrainData(terrain);
             StoreRendererData(trackedData, trackedResources);
-            MarkInstancesChanged();
+            bool validChanged = ((trackedData.flags ^ previousData.flags) & VividMeshletRendererFlags.Valid) != 0;
+            if (validChanged)
+                MarkResourcesChanged();
+            else
+                MarkInstancesChanged();
             MarkPrimitiveChanged(
                 trackedData.meshletRendererEntityId,
-                VividMeshletRendererChangeFlags.Transform | VividMeshletRendererChangeFlags.RenderState);
+                VividMeshletRendererChangeFlags.Transform
+                | VividMeshletRendererChangeFlags.RenderState
+                | (validChanged ? VividMeshletRendererChangeFlags.Resources : VividMeshletRendererChangeFlags.None));
             terrain.NotifyTerrainDataSynchronized();
             return trackedData;
         }

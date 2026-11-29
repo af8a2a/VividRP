@@ -1295,11 +1295,28 @@ namespace VividRP.Runtime.GPUDriven
             IncrementRuntimeRevision();
         }
 
+        private static uint s_GlobalRuntimeRevision = 1u;
+
+        internal static uint GlobalRuntimeRevision => s_GlobalRuntimeRevision;
+
+        private void OnDestroy()
+        {
+            unchecked
+            {
+                s_GlobalRuntimeRevision++;
+                if (s_GlobalRuntimeRevision == 0u)
+                    s_GlobalRuntimeRevision = 1u;
+            }
+        }
+
         private void IncrementRuntimeRevision()
         {
             unchecked
             {
                 m_RuntimeRevision++;
+                s_GlobalRuntimeRevision++;
+                if (s_GlobalRuntimeRevision == 0u)
+                    s_GlobalRuntimeRevision = 1u;
             }
         }
     }

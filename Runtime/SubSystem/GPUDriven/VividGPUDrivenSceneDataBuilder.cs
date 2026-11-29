@@ -1,10 +1,15 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.GPUDriven.ObjectDispatching;
 using VividRP.Runtime.PrimitiveScene;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
 namespace VividRP.Runtime.GPUDriven
 {
@@ -67,9 +72,38 @@ namespace VividRP.Runtime.GPUDriven
         private bool m_ShadowChangesRequireFullRefresh;
         private readonly HashSet<(EntityId entityId, int subMeshIndex)> m_MissingProxyWarningKeys = new(s_EntityIdSubMeshIndexComparer);
         private readonly List<VividMeshletCollectionAsset> m_CurrentReferencedMeshletAssets = new();
+        private sealed class MeshDestructionTracker : ObjectTracker<Mesh>
+        {
+            public MeshDestructionTracker()
+                : base(ObjectDispatcherService.TypeTrackingFlags.All)
+            {
+            }
+
+            public override void ProcessData(
+                List<UnityEngine.Object> changed,
+                NativeArray<EntityId> changedId,
+                NativeArray<EntityId> destroyedId)
+            {
+                if (destroyedId.Length == 0)
+                    return;
+
+                unchecked
+                {
+                    s_GlobalMeshDestructionRevision++;
+                    if (s_GlobalMeshDestructionRevision == 0u)
+                        s_GlobalMeshDestructionRevision = 1u;
+                }
+            }
+        }
+
+        private static MeshDestructionTracker s_MeshDestructionTracker;
+        private static bool s_MeshDestructionTrackerRegistered;
+        private static uint s_GlobalMeshDestructionRevision = 1u;
+
         private readonly List<VividMeshletCollectionAsset> m_TrackedMeshletAssets = new();
         private readonly List<GPUDrivenMaterialProxy> m_CurrentReferencedMaterialProxies = new();
         private readonly List<GPUDrivenMaterialProxy> m_TrackedMaterialProxies = new();
+        private readonly List<GPUDrivenMaterialProxy> m_TrackedProxiesWithMutableExternalDeps = new();
         private readonly List<FallbackMaterialReference> m_CurrentReferencedFallbackMaterials = new();
         private readonly List<FallbackMaterialReference> m_TrackedFallbackMaterials = new();
         private readonly List<VividTerrainData> m_CurrentReferencedTerrainData = new();
@@ -78,6 +112,16 @@ namespace VividRP.Runtime.GPUDriven
         private readonly Dictionary<EntityId, bool> m_MaterialProxyRenderabilityByObjectId = new(s_EntityIdComparer);
         private MaterialProgramCatalogAsset m_RenderabilityFrozenCatalog;
         private bool m_HasRenderabilityFrozenCatalog;
+        private bool m_HasCachedRenderabilitySnapshot;
+        private bool m_RenderabilityHasTerrain;
+        private uint m_RenderabilityDatabaseStructureRevision;
+        private uint m_RenderabilityDatabaseResourceRevision;
+        private uint m_RenderabilityMeshletGlobalContentRevision;
+        private uint m_RenderabilityProxyGlobalRevision;
+        private uint m_RenderabilityDualSlabGlobalRevision;
+        private uint m_RenderabilityGraphGlobalContentRevision;
+        private uint m_RenderabilityFrozenCatalogGlobalRevision;
+        private uint m_RenderabilityMeshDestructionRevision;
         private readonly List<VividInstanceData> m_PreviousInstanceData = new();
         private static readonly Dictionary<Shader, bool> s_SimpleForwardShaderMatchCache = new();
         private static Shader s_SimpleForwardShader;
@@ -89,6 +133,11 @@ namespace VividRP.Runtime.GPUDriven
         private uint m_PreviousDatabaseResourceRevision;
         private uint m_PreviousDatabaseInstanceRevision;
         private uint m_PreviousMeshletAssetGlobalContentRevision;
+        private uint m_PreviousProxyGlobalRevision;
+        private uint m_PreviousDualSlabGlobalRevision;
+        private uint m_PreviousGraphGlobalContentRevision;
+        private uint m_PreviousVirtualTextureGlobalContentRevision;
+        private uint m_PreviousFrozenCatalogGlobalRevision;
 
         public bool Build(
             VividGPUDrivenSceneData sceneData,
@@ -295,6 +344,7 @@ namespace VividRP.Runtime.GPUDriven
                 // attempt while dependency snapshots are committed only below.
                 // Force the next frame through a complete rebuild.
                 m_HasBuiltStaticData = false;
+                m_HasCachedRenderabilitySnapshot = false;
                 throw;
             }
 
@@ -311,7 +361,7 @@ namespace VividRP.Runtime.GPUDriven
                 SwapReferencedMaterialProxyIds();
                 SwapReferencedFallbackMaterialIds();
                 SwapReferencedTerrainDataIds();
-                UpdateTrackedDependencies();
+                UpdateTrackedDependencies(textureBackend);
             }
             m_HasBuiltStaticData = true;
             m_PreviousTextureBackend = textureBackend;
@@ -320,6 +370,7 @@ namespace VividRP.Runtime.GPUDriven
             m_PreviousDatabaseResourceRevision = database.ResourceRevision;
             m_PreviousDatabaseInstanceRevision = database.InstanceRevision;
             m_PreviousMeshletAssetGlobalContentRevision = VividMeshletCollectionAsset.GlobalContentRevision;
+            CaptureTrackedMaterialProxyRevisions();
             return staticDataChanged;
         }
 
@@ -517,15 +568,35 @@ namespace VividRP.Runtime.GPUDriven
                 return true;
             }
 
+            FlushMeshDestructionUpdates();
+            if (m_HasCachedRenderabilitySnapshot
+                && !m_RenderabilityHasTerrain
+                && m_RenderabilityDatabaseStructureRevision == database.StructureRevision
+                && m_RenderabilityDatabaseResourceRevision == database.ResourceRevision
+                && m_RenderabilityMeshletGlobalContentRevision == VividMeshletCollectionAsset.GlobalContentRevision
+                && m_RenderabilityProxyGlobalRevision == GPUDrivenMaterialProxy.GlobalRevision
+                && m_RenderabilityDualSlabGlobalRevision == GPUDrivenDualSlabMaterialDefinition.GlobalRevision
+                && m_RenderabilityGraphGlobalContentRevision == MaterialGraphImportAsset.GlobalContentRevision
+                && m_RenderabilityFrozenCatalogGlobalRevision == MaterialProgramCatalogAsset.GlobalRuntimeRevision
+                && m_RenderabilityMeshDestructionRevision == s_GlobalMeshDestructionRevision)
+            {
+                return false;
+            }
+
+            bool hasTerrain = false;
             for (int rendererIndex = 0; rendererIndex < rendererCount; rendererIndex++)
             {
+                VividMeshletRendererResources resources = rendererResources[rendererIndex];
+                if (resources.IsTerrain)
+                    hasTerrain = true;
                 if (m_RendererRenderability[rendererIndex]
-                    != IsRenderable(rendererData[rendererIndex], rendererResources[rendererIndex]))
+                    != IsRenderable(rendererData[rendererIndex], resources))
                 {
                     return true;
                 }
             }
 
+            CaptureRenderabilitySnapshot(database, hasTerrain);
             return false;
         }
 
@@ -555,9 +626,42 @@ namespace VividRP.Runtime.GPUDriven
         private bool HaveTrackedMaterialProxiesChanged(
             IGPUDrivenTextureBackend textureBackend)
         {
-            for (int proxyIndex = 0; proxyIndex < m_TrackedMaterialProxies.Count; proxyIndex++)
+            uint proxyGlobalRevision = GPUDrivenMaterialProxy.GlobalRevision;
+            uint dualSlabGlobalRevision = GPUDrivenDualSlabMaterialDefinition.GlobalRevision;
+            uint graphGlobalContentRevision = MaterialGraphImportAsset.GlobalContentRevision;
+            uint vtGlobalContentRevision = VividVirtualTextureAsset.GlobalContentRevision;
+            uint catalogGlobalRevision = MaterialProgramCatalogAsset.GlobalRuntimeRevision;
+
+            if (m_PreviousProxyGlobalRevision == proxyGlobalRevision
+                && m_PreviousDualSlabGlobalRevision == dualSlabGlobalRevision
+                && m_PreviousGraphGlobalContentRevision == graphGlobalContentRevision
+                && m_PreviousVirtualTextureGlobalContentRevision == vtGlobalContentRevision
+                && m_PreviousFrozenCatalogGlobalRevision == catalogGlobalRevision)
             {
-                GPUDrivenMaterialProxy materialProxy = m_TrackedMaterialProxies[proxyIndex];
+                if (m_TrackedProxiesWithMutableExternalDeps.Count == 0)
+                    return false;
+
+                return HaveMaterialProxiesChanged(m_TrackedProxiesWithMutableExternalDeps, textureBackend);
+            }
+
+            if (HaveMaterialProxiesChanged(m_TrackedMaterialProxies, textureBackend))
+                return true;
+
+            m_PreviousProxyGlobalRevision = proxyGlobalRevision;
+            m_PreviousDualSlabGlobalRevision = dualSlabGlobalRevision;
+            m_PreviousGraphGlobalContentRevision = graphGlobalContentRevision;
+            m_PreviousVirtualTextureGlobalContentRevision = vtGlobalContentRevision;
+            m_PreviousFrozenCatalogGlobalRevision = catalogGlobalRevision;
+            return false;
+        }
+
+        private bool HaveMaterialProxiesChanged(
+            List<GPUDrivenMaterialProxy> proxies,
+            IGPUDrivenTextureBackend textureBackend)
+        {
+            for (int proxyIndex = 0; proxyIndex < proxies.Count; proxyIndex++)
+            {
+                GPUDrivenMaterialProxy materialProxy = proxies[proxyIndex];
                 if (materialProxy == null
                     || !m_MaterialMetadataByObjectId.TryGetValue(materialProxy.GetEntityId(), out MaterialMetadata metadata)
                     || metadata.Revision != ComputeMaterialProxyRevision(materialProxy, textureBackend))
@@ -813,16 +917,121 @@ namespace VividRP.Runtime.GPUDriven
             }
         }
 
-        private void UpdateTrackedDependencies()
+        private void UpdateTrackedDependencies(IGPUDrivenTextureBackend textureBackend)
         {
             m_TrackedMeshletAssets.Clear();
             m_TrackedMeshletAssets.AddRange(m_CurrentReferencedMeshletAssets);
             m_TrackedMaterialProxies.Clear();
             m_TrackedMaterialProxies.AddRange(m_CurrentReferencedMaterialProxies);
+            m_TrackedProxiesWithMutableExternalDeps.Clear();
+            for (int proxyIndex = 0; proxyIndex < m_TrackedMaterialProxies.Count; proxyIndex++)
+            {
+                GPUDrivenMaterialProxy proxy = m_TrackedMaterialProxies[proxyIndex];
+                if (HasMutableExternalRevisionDeps(proxy, textureBackend, depth: 0))
+                    m_TrackedProxiesWithMutableExternalDeps.Add(proxy);
+            }
             m_TrackedFallbackMaterials.Clear();
             m_TrackedFallbackMaterials.AddRange(m_CurrentReferencedFallbackMaterials);
             m_TrackedTerrainData.Clear();
             m_TrackedTerrainData.AddRange(m_CurrentReferencedTerrainData);
+        }
+
+        private static bool HasMutableExternalRevisionDeps(
+            GPUDrivenMaterialProxy materialProxy,
+            IGPUDrivenTextureBackend textureBackend,
+            int depth)
+        {
+            if (materialProxy == null || depth > 1)
+                return false;
+
+            IReadOnlyList<GPUDrivenMaterialTextureOverride> textureOverrides = materialProxy.TextureOverrides;
+            if (textureOverrides != null)
+            {
+                for (int overrideIndex = 0; overrideIndex < textureOverrides.Count; overrideIndex++)
+                {
+                    if (textureOverrides[overrideIndex].Texture != null)
+                        return true;
+                }
+            }
+
+            if (!UsesVirtualTexturePayload(materialProxy, textureBackend)
+                && materialProxy.TextureMode == GPUDrivenMaterialProxyTextureMode.VirtualTexture)
+            {
+                return true;
+            }
+
+            if (materialProxy.Model == GPUDrivenMaterialProxyModel.DualSlab)
+            {
+                GPUDrivenDualSlabMaterialDefinition definition = materialProxy.DualSlabDefinition;
+                GPUDrivenMaterialProxy topSlab = definition != null ? definition.TopSlab : null;
+                if (topSlab != null
+                    && !ReferenceEquals(topSlab, materialProxy)
+                    && HasMutableExternalRevisionDeps(topSlab, textureBackend, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void CaptureTrackedMaterialProxyRevisions()
+        {
+            m_PreviousProxyGlobalRevision = GPUDrivenMaterialProxy.GlobalRevision;
+            m_PreviousDualSlabGlobalRevision = GPUDrivenDualSlabMaterialDefinition.GlobalRevision;
+            m_PreviousGraphGlobalContentRevision = MaterialGraphImportAsset.GlobalContentRevision;
+            m_PreviousVirtualTextureGlobalContentRevision = VividVirtualTextureAsset.GlobalContentRevision;
+            m_PreviousFrozenCatalogGlobalRevision = MaterialProgramCatalogAsset.GlobalRuntimeRevision;
+        }
+
+        private void CaptureRenderabilitySnapshot(
+            VividMeshletRendererDatabase database,
+            bool hasTerrain)
+        {
+            m_RenderabilityHasTerrain = hasTerrain;
+            m_RenderabilityDatabaseStructureRevision = database.StructureRevision;
+            m_RenderabilityDatabaseResourceRevision = database.ResourceRevision;
+            m_RenderabilityMeshletGlobalContentRevision = VividMeshletCollectionAsset.GlobalContentRevision;
+            m_RenderabilityProxyGlobalRevision = GPUDrivenMaterialProxy.GlobalRevision;
+            m_RenderabilityDualSlabGlobalRevision = GPUDrivenDualSlabMaterialDefinition.GlobalRevision;
+            m_RenderabilityGraphGlobalContentRevision = MaterialGraphImportAsset.GlobalContentRevision;
+            m_RenderabilityFrozenCatalogGlobalRevision = MaterialProgramCatalogAsset.GlobalRuntimeRevision;
+            m_RenderabilityMeshDestructionRevision = s_GlobalMeshDestructionRevision;
+            m_HasCachedRenderabilitySnapshot = true;
+        }
+
+        private static void EnsureMeshDestructionTrackerRegistered()
+        {
+            if (s_MeshDestructionTrackerRegistered)
+                return;
+
+            s_MeshDestructionTracker ??= new MeshDestructionTracker();
+            ObjectDispatcherService.RegisterObjectTracker(s_MeshDestructionTracker);
+            s_MeshDestructionTrackerRegistered = true;
+
+#if UNITY_EDITOR
+            AssemblyReloadEvents.beforeAssemblyReload -= UnregisterMeshDestructionTracker;
+            AssemblyReloadEvents.beforeAssemblyReload += UnregisterMeshDestructionTracker;
+#endif
+        }
+
+        private static void UnregisterMeshDestructionTracker()
+        {
+#if UNITY_EDITOR
+            AssemblyReloadEvents.beforeAssemblyReload -= UnregisterMeshDestructionTracker;
+#endif
+            if (!s_MeshDestructionTrackerRegistered)
+                return;
+
+            if (s_MeshDestructionTracker != null)
+                ObjectDispatcherService.UnregisterObjectTracker(s_MeshDestructionTracker);
+            s_MeshDestructionTrackerRegistered = false;
+        }
+
+        private static void FlushMeshDestructionUpdates()
+        {
+            EnsureMeshDestructionTrackerRegistered();
+            ObjectDispatcherService.ProcessTypeUpdates(typeof(Mesh));
         }
 
         private void TrackFallbackMaterial(Material material)
@@ -1083,15 +1292,22 @@ namespace VividRP.Runtime.GPUDriven
 
         private void UpdateRendererRenderability(VividMeshletRendererDatabase database)
         {
+            FlushMeshDestructionUpdates();
             m_RendererRenderability.Clear();
 
             IReadOnlyList<VividMeshletRendererRenderData> rendererData = database.rendererData;
             IReadOnlyList<VividMeshletRendererResources> rendererResources = database.rendererResources;
             int rendererCount = Mathf.Min(rendererData.Count, rendererResources.Count);
+            bool hasTerrain = false;
             for (int rendererIndex = 0; rendererIndex < rendererCount; rendererIndex++)
             {
-                m_RendererRenderability.Add(IsRenderable(rendererData[rendererIndex], rendererResources[rendererIndex]));
+                VividMeshletRendererResources resources = rendererResources[rendererIndex];
+                if (resources.IsTerrain)
+                    hasTerrain = true;
+                m_RendererRenderability.Add(IsRenderable(rendererData[rendererIndex], resources));
             }
+
+            CaptureRenderabilitySnapshot(database, hasTerrain);
         }
 
         private bool IsRenderable(

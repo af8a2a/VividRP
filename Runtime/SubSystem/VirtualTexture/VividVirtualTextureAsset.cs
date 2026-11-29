@@ -533,9 +533,36 @@ namespace VividRP.Runtime
             ? m_BuiltData.AddressMode
             : VividVirtualTextureAddressMode.Repeat;
 
+        private static uint s_GlobalContentRevision = 1u;
+
+        internal static uint GlobalContentRevision => s_GlobalContentRevision;
+
+        internal static void NotifyGlobalContentChanged()
+        {
+            unchecked
+            {
+                s_GlobalContentRevision++;
+                if (s_GlobalContentRevision == 0u)
+                    s_GlobalContentRevision = 1u;
+            }
+        }
+
         internal void Initialize(VividVirtualTextureBuiltData builtData)
         {
             m_BuiltData = builtData;
+            NotifyGlobalContentChanged();
+        }
+
+#if UNITY_EDITOR
+        private void OnValidate()
+        {
+            NotifyGlobalContentChanged();
+        }
+#endif
+
+        private void OnDestroy()
+        {
+            NotifyGlobalContentChanged();
         }
 
         internal VirtualTextureSpaceDesc CreateSpaceDesc(

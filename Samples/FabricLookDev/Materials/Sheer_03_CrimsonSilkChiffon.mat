@@ -1,0 +1,80 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Sheer_03_CrimsonSilkChiffon
+  m_Shader: {fileID: 4800000, guid: dd14c3961fd4da24f9f1118638d3dce7, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 1
+  m_CustomRenderQueue: 3000
+  stringTagMap:
+    RenderType: Transparent
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MainTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _PatternMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _Anisotropy: 0.68
+    - _AnisotropyRotation: 0
+    - _BackgroundBlur: 0.18
+    - _BaseOpacity: 0.22
+    - _BumpScale: 1
+    - _FuzzRoughness: 0.36
+    - _FuzzWeight: 0.55
+    - _MaxOpacity: 0.92
+    - _PatternMapStrength: 0
+    - _ProceduralPatternMode: 0
+    - _ProceduralPatternOpacity: 0
+    - _ProceduralPatternScale: 14
+    - _ProceduralWeaveScale: 190
+    - _ProceduralWeaveStrength: 0.06
+    - _RimOpacityPower: 1.3
+    - _ShadowOpacityScale: 0.65
+    - _SilkSpecularBoost: 0.78
+    - _Smoothness: 0.72
+    - _SurfaceInputs: 1
+    - _SurfaceOptions: 1
+    - _Translucency: 1
+    - _TranslucencyFocus: 0.52
+    - _TranslucencyStrength: 0.72
+    - _TransmissionTintStrength: 0.45
+    - _UseProceduralWeave: 1
+    - _WeaveAndPattern: 1
+    m_Colors:
+    - _BaseColor: {r: 0.54, g: 0.035, b: 0.065, a: 1}
+    - _Color: {r: 0.54, g: 0.035, b: 0.065, a: 1}
+    - _EmissionColor: {r: 0, g: 0, b: 0, a: 1}
+    - _PatternColor: {r: 1, g: 1, b: 1, a: 1}
+    - _SheenColor: {r: 1, g: 0.36, b: 0.32, a: 1}
+    - _TranslucencyTint: {r: 1, g: 0.24, b: 0.18, a: 1}
+    - _TransmissionTint: {r: 0.94, g: 0.42, b: 0.46, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

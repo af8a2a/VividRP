@@ -4,6 +4,7 @@ using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
+using VividRP.Runtime;
 using VividRP.Runtime.RenderPass.Core;
 
 namespace VividRP.Editor.Tests
@@ -113,6 +114,33 @@ namespace VividRP.Editor.Tests
             Assert.That(src, Does.Contain("OpaqueColorPyramidPass"));
             Assert.That(src, Does.Contain("TransparentBackfacePass"));
             Assert.That(src, Does.Contain("ForwardRefractionPass"));
+        }
+
+        [Test]
+        public void SheerFabricShader_CompilesAndIsSrpBatcherCompatibleWithTwoPassRefractionTags()
+        {
+            var shader = Shader.Find("VividRP/Material/Fabric/SheerFabric");
+            Assert.That(shader, Is.Not.Null, "VividRP/Material/Fabric/SheerFabric shader not found.");
+            Assert.That(ShaderUtil.ShaderHasError(shader), Is.False, "SheerFabric.shader must compile without errors.");
+
+            var getCompatCode = typeof(ShaderUtil).GetMethod(
+                "GetSRPBatcherCompatibilityCode",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.That(getCompatCode, Is.Not.Null);
+            Assert.That((int)getCompatCode.Invoke(null, new object[] { shader, 0 }), Is.EqualTo(0));
+
+            var forwardPass = new ForwardRefractionPass();
+            var renderListField = typeof(ForwardRefractionPass).GetField(
+                "m_RenderList",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.That(renderListField, Is.Not.Null);
+            var renderList = renderListField.GetValue(forwardPass) as RenderGraphRenderList;
+            Assert.That(renderList, Is.Not.Null);
+            Assert.That(renderList.desc.ShaderTagNames, Is.EqualTo(new[]
+            {
+                ForwardRefractionPass.RefractionBackShaderTagName,
+                ForwardRefractionPass.RefractionShaderTagName
+            }));
         }
     }
 }

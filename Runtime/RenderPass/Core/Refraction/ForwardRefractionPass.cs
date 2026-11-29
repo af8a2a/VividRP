@@ -14,6 +14,7 @@ namespace VividRP.Runtime.RenderPass.Core
     /// </summary>
     public sealed class ForwardRefractionPass : UnsafePass, IAllowGlobalStateModificationPass
     {
+        public const string RefractionBackShaderTagName = "VividRefractionBack";
         public const string RefractionShaderTagName = "VividRefraction";
 
         private static readonly int OpaqueColorPyramidId = Shader.PropertyToID("_OpaqueColorPyramid");
@@ -169,7 +170,7 @@ namespace VividRP.Runtime.RenderPass.Core
             profilingSampler = new ProfilingSampler(nameof(ForwardRefractionPass));
             m_RenderList = new RenderGraphRenderList
             {
-                desc = RenderGraphRenderListDesc.CreateTransparent(RefractionShaderTagName)
+                desc = RenderGraphRenderListDesc.CreateTransparent(RefractionBackShaderTagName, RefractionShaderTagName)
             };
 
             m_ColorTexture = RenderGraphTexture.CreateColorTarget("Color", GraphicsFormat.R16G16B16A16_SFloat);

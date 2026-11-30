@@ -539,9 +539,13 @@ namespace VividRP.Editor.Tests
                 Assert.That(VirtualShadowMapPrototypeRuntime.RasterDepth, Is.SameAs(raster));
                 Assert.That(VirtualShadowMapPrototypeRuntime.UnityRasterDepth, Is.SameAs(unityRaster));
                 Assert.That(VirtualShadowMapPrototypeRuntime.Projections.Buffer, Is.SameAs(projectionBuffer));
-                Assert.That(raster.rt.width, Is.EqualTo(128));
-                Assert.That(raster.rt.height, Is.EqualTo(128));
-                Assert.That(raster.rt.volumeDepth, Is.EqualTo(256));
+                int expectedRasterSize = VirtualShadowMapPrototypeRuntime.PageSize * VirtualShadowMapPrototypeRuntime.RasterWindowScale;
+                int expectedRasterDepth = VirtualShadowMapPrototypeRuntime.PageWindowsEnabled
+                    ? 1
+                    : Mathf.Min(VirtualShadowMapPrototypeRuntime.DefaultPhysicalPageCount, SystemInfo.maxTextureArraySlices);
+                Assert.That(raster.rt.width, Is.EqualTo(expectedRasterSize));
+                Assert.That(raster.rt.height, Is.EqualTo(expectedRasterSize));
+                Assert.That(raster.rt.volumeDepth, Is.EqualTo(expectedRasterDepth));
                 Assert.That(unityRaster.rt.width, Is.EqualTo(2048));
                 Assert.That(unityRaster.rt.volumeDepth, Is.EqualTo(1));
                 Assert.That(VirtualShadowMapPrototypeRuntime.PageTableEntryCount, Is.EqualTo(16384 * layout.Count));
@@ -566,6 +570,11 @@ namespace VividRP.Editor.Tests
             Assert.That(
                 VirtualShadowMapPrototypeRuntime.CalculatePhysicalPageCapacity(
                     pagesPerAxis,
+                    4),
+                Is.EqualTo(Mathf.Min(1024, VirtualShadowMapPrototypeRuntime.DefaultPhysicalPageCount)));
+            Assert.That(
+                VirtualShadowMapPrototypeRuntime.CalculatePhysicalPageCapacity(
+                    VirtualShadowMapPrototypeRuntime.CalculatePagesPerAxis(16384),
                     4),
                 Is.EqualTo(VirtualShadowMapPrototypeRuntime.DefaultPhysicalPageCount));
         }

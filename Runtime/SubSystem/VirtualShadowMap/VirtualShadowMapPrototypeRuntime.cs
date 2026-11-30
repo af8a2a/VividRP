@@ -24,7 +24,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         // The single-page mode is retained for controlled A/B validation only.
         internal static bool PageWindowsEnabled { get; set; } = true;
         internal static int RasterWindowScale => PageWindowsEnabled ? RasterWindowPages : 1;
-        internal const int DefaultPhysicalPageCount = 256;
+        internal const int DefaultPhysicalPageCount = 2048;
         internal const int MaxPhysicalPageCount = 8192;
         internal const int ClearWorkArgsOffset = 0;
         internal const int OccupancyWorkArgsOffset = 3 * sizeof(uint);

@@ -1392,10 +1392,10 @@ MonoBehaviour:
     m_Value: 1
   virtualShadowMapResolution:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: 16384
   virtualShadowMapPhysicalPageBudget:
     m_OverrideState: 1
-    m_Value: 256
+    m_Value: 2048
   virtualShadowMapCacheInvalidateUseHZB:
     m_OverrideState: 1
     m_Value: 1
@@ -1440,7 +1440,7 @@ MonoBehaviour:
     m_Value: 1
   virtualShadowMapResolutionLodBias:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: -1.5
   virtualShadowMapThrottleLoadBudget:
     m_OverrideState: 1
     m_Value: 0
@@ -1458,7 +1458,7 @@ MonoBehaviour:
     m_Value: 0
   virtualShadowMapSMRT:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: 1
   virtualShadowMapSMRTJointSampling:
     m_OverrideState: 1
     m_Value: 0

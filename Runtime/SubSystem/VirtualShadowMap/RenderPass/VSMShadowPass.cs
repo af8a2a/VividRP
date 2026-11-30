@@ -2386,7 +2386,9 @@ namespace VividRP.Runtime.RenderPass.Core
             float localLodBias = settings != null ? settings.virtualShadowMapResolutionLodBiasLocal.value : 0f;
             float distantThreshold = settings != null ? settings.virtualShadowMapDistantLightPixelThreshold.value : 128f;
             int distantRefreshBudget = settings != null ? settings.virtualShadowMapDistantLightRefreshBudget.value : 8;
-            int physicalPageBudget = settings != null ? settings.virtualShadowMapPhysicalPageBudget.value : 256;
+            int physicalPageBudget = settings != null
+                ? settings.virtualShadowMapPhysicalPageBudget.value
+                : VirtualShadowMapPrototypeRuntime.DefaultPhysicalPageCount;
             float localFineQuota = settings != null ? settings.virtualShadowMapLocalFinePageQuotaRatio.value : 0.85f;
             bool pagePressure = settings == null || settings.virtualShadowMapPagePressure.value;
             bool cullBackfacing = settings == null || settings.virtualShadowMapCullBackfacingPixels.value;

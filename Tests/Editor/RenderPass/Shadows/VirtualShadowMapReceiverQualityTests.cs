@@ -50,7 +50,7 @@ namespace VividRP.Editor.Tests
             {
                 Assert.That(settings.virtualShadowMapScreenDensity.value, Is.False);
                 Assert.That(settings.virtualShadowMapTargetTexelPixels.value, Is.EqualTo(1));
-                Assert.That(settings.virtualShadowMapResolutionLodBias.value, Is.Zero);
+                Assert.That(settings.virtualShadowMapResolutionLodBias.value, Is.EqualTo(-1.5f));
                 Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(settings), Is.EqualTo(new Vector4(2, 0, 0, 0)));
                 settings.virtualShadowMapTargetTexelPixels.value = 0;
                 settings.virtualShadowMapResolutionLodBias.value = -100;
@@ -274,6 +274,8 @@ namespace VividRP.Editor.Tests
             using var cmd = new CommandBuffer();
             try
             {
+                Assert.That(settings.virtualShadowMapSMRT.value, Is.True);
+                settings.virtualShadowMapSMRT.value = false;
                 Assert.That(VirtualShadowMapReceiverQuality.BuildSMRTParameters(settings, .5f), Is.EqualTo(Vector4.zero));
                 settings.virtualShadowMapSMRT.value = true;
                 Assert.That(VirtualShadowMapReceiverQuality.BuildSMRTParameters(settings, 0), Is.EqualTo(Vector4.zero));
@@ -391,6 +393,7 @@ namespace VividRP.Editor.Tests
             try
             {
                 Assert.That(VirtualShadowMapReceiverQuality.BuildSMRTAdaptiveEnabled(null, Vector4.one), Is.False);
+                settings.virtualShadowMapSMRT.value = false;
                 Assert.That(VirtualShadowMapReceiverQuality.BuildSMRTAdaptiveEnabled(settings,
                     VirtualShadowMapReceiverQuality.BuildSMRTParameters(settings, .5f)), Is.False);
                 settings.virtualShadowMapSMRT.value = true;
@@ -530,7 +533,10 @@ namespace VividRP.Editor.Tests
                 Assert.That(parameters.w, Is.Zero);
                 Assert.That(settings.virtualShadowMapTransition.value, Is.EqualTo(.4f));
                 Assert.That(settings.virtualShadowMapViewCoverage.value, Is.False);
-                Assert.That(settings.virtualShadowMapPhysicalPageBudget.value, Is.EqualTo(256));
+                Assert.That(settings.virtualShadowMapResolution.value, Is.EqualTo(16384));
+                Assert.That(settings.virtualShadowMapSMRT.value, Is.True);
+                Assert.That(settings.virtualShadowMapPhysicalPageBudget.value,
+                    Is.EqualTo(VirtualShadowMapPrototypeRuntime.DefaultPhysicalPageCount));
                 settings.virtualShadowMapPhysicalPageBudget.value = 10000;
                 Assert.That(settings.virtualShadowMapPhysicalPageBudget.value, Is.EqualTo(VirtualShadowMapPrototypeRuntime.MaxPhysicalPageCount));
             }

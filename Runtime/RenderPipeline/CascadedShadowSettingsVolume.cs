@@ -35,10 +35,10 @@ namespace VividRP.Runtime
         public ClampedIntParameter virtualShadowMapDistantLightRefreshBudget = new(8, 0, 64);
         [Tooltip("Maximum share of the local physical page pool usable by fine (Pass 2) local pages, protecting coarse/Single-Page slots and keeping directional clipmaps isolated.")]
         public ClampedFloatParameter virtualShadowMapLocalFinePageQuotaRatio = new(0.85f, 0.1f, 1.0f);
-        [Tooltip("Virtual shadow resolution per projection. 0 follows the light's CSM resolution; otherwise rounded up to a power of two (at least 512). Does not resize the CSM atlas or physical page budget.")]
-        public ClampedIntParameter virtualShadowMapResolution = new(0, 0, 16384);
-        [Tooltip("Maximum resident physical pages shared by the static and dynamic shadow layers. Higher budgets retain more fine detail and use more GPU memory.")]
-        public ClampedIntParameter virtualShadowMapPhysicalPageBudget = new(256, 128, VirtualShadowMap.VirtualShadowMapPrototypeRuntime.MaxPhysicalPageCount);
+        [Tooltip("Virtual shadow resolution per projection (default 16384 = 128x128 pages). 0 follows the light's CSM resolution; otherwise rounded up to a power of two (at least 512). Does not resize the physical page budget.")]
+        public ClampedIntParameter virtualShadowMapResolution = new(16384, 0, 16384);
+        [Tooltip("Maximum resident physical pages shared by the static and dynamic shadow layers (default 2048). Higher budgets retain more fine detail and use more GPU memory.")]
+        public ClampedIntParameter virtualShadowMapPhysicalPageBudget = new(VirtualShadowMap.VirtualShadowMapPrototypeRuntime.DefaultPhysicalPageCount, 128, VirtualShadowMap.VirtualShadowMapPrototypeRuntime.MaxPhysicalPageCount);
         [Tooltip("UE Cache.InvalidateUseHZB: reject invalidation pages hidden by previous static shadow depth. Invalid history always invalidates conservatively.")]
         public BoolParameter virtualShadowMapCacheInvalidateUseHZB = new(true);
         [Tooltip("UE Cache.DeformableMeshesInvalidate: invalidate deformable casters every rendered frame, even without transform changes. Disabling this accepts stale deformation shadows.")]
@@ -67,8 +67,8 @@ namespace VividRP.Runtime
         public BoolParameter virtualShadowMapCullBackfacingPixels = new(true);
         [HideInInspector, Tooltip("Legacy serialized value; UE distance selection and continuous texel dither replace this control.")]
         public ClampedFloatParameter virtualShadowMapTargetTexelPixels = new(1, 0.25f, 8);
-        [Tooltip("UE distance-based clipmap LOD bias. -1 requests finer levels; +1 requests coarser levels. Includes horizontal viewport/projection normalization; total bias is clamped to zero to preserve coverage. Does not change resident projection sizes.")]
-        public ClampedFloatParameter virtualShadowMapResolutionLodBias = new(0, -4, 4);
+        [Tooltip("UE distance-based clipmap LOD bias (default -1.5, matching UE5 Epic). -1 requests finer levels; +1 requests coarser levels. Includes horizontal viewport/projection normalization; total bias is clamped to zero to preserve coverage. Does not change resident projection sizes.")]
+        public ClampedFloatParameter virtualShadowMapResolutionLodBias = new(-1.5f, -4, 4);
         [Tooltip("UE raster-load budget in weighted visible HW/SW cluster counts. Vivid counts one HW meshlet per nonempty raster window, excluding overflow padding; SW is zero. Zero disables performance throttling.")]
         public MinFloatParameter virtualShadowMapThrottleLoadBudget = new(0, 0);
         [Tooltip("UE per-VSM load contribution history weight. Higher values change individual clipmap bias more slowly.")]
@@ -79,8 +79,8 @@ namespace VividRP.Runtime
         public BoolParameter virtualShadowMapPCF = new(false);
         [HideInInspector, Tooltip("Legacy serialized option; UE directional output uses SMRT or point visibility and scene temporal reconstruction.")]
         public BoolParameter virtualShadowMapStochasticFiltering = new(false);
-        [Tooltip("Experimental directional SMRT contact-hardening soft shadows. Uses sin(half Angular Diameter), as UE's directional SourceRadius; zero angle uses the UE point comparison. Uses UE-style fixed-step single-layer tracing and depth-history gap filling. Missing samples try coarser pages, then are skipped; thin or hidden occluders may be missed.")]
-        public BoolParameter virtualShadowMapSMRT = new(false);
+        [Tooltip("Directional SMRT contact-hardening soft shadows (enabled by default). Uses sin(half Angular Diameter), as UE's directional SourceRadius; zero angle uses the UE point comparison. Uses UE-style fixed-step single-layer tracing and depth-history gap filling. Missing samples try coarser pages, then are skipped; thin or hidden occluders may be missed.")]
+        public BoolParameter virtualShadowMapSMRT = new(true);
         [HideInInspector, Tooltip("Legacy value. UE STBN uses the frame index directly.")]
         public BoolParameter virtualShadowMapSMRTJointSampling = new(false);
         [HideInInspector, Tooltip("Legacy serialized option; UE directional output uses SMRT or point visibility and scene temporal reconstruction.")]

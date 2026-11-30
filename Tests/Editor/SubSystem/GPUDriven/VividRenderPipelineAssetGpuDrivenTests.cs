@@ -607,7 +607,7 @@ namespace VividRP.Editor.Tests
             StringAssert.Contains("nativeCmd.SetRandomWriteTarget(0, dynamicPhysicalPage)", passSource);
             StringAssert.DoesNotContain("nativeCmd.SetBufferData(", passSource);
             StringAssert.Contains("BuildUnmappedPageTable(", passSource);
-            StringAssert.Contains("DefaultPhysicalPageCount = 256", passSource);
+            StringAssert.Contains("DefaultPhysicalPageCount = 2048", passSource);
             StringAssert.Contains("MaxPhysicalPageCount = 8192", passSource);
             StringAssert.Contains("VSMPrototypeAllocatePages", passSource);
             StringAssert.Contains("VSMClearPhysicalPagesIndirect", passSource);

@@ -5,6 +5,8 @@ PIX 的显式捕获、M1 管线边界/异步队列同步、M2 外部分析器及
 CPU Profiler 的 `status / frames / frame / allocation` GC 分配查询见 [GCProfiler.md](GCProfiler.md)。
 该接口独立于下面的 Frame Debugger，不读取其事件或 RasterPass 详情。
 
+确定性逐帧渲染序列录制（无损 FFV1 归档、按需预览 MP4 与 A/B 差分对比 `agentic_render_recorder`）见 [RenderRecorder.md](RenderRecorder.md)。
+
 通过 Editor API / Unity CLI 读取 Unity Frame Debugger，不需要操作桌面窗口。
 核心程序集仅在 Editor 加载；`Pipeline/` 是可选的 `com.unity.pipeline` CLI 适配。
 当前项目版本：Unity **7000.0.0a16**（见项目 `ProjectSettings/ProjectVersion.txt`）。私有 API 被隔离在 `FrameDebuggerApi.cs`；

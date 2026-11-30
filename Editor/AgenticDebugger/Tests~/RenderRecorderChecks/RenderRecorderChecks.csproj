@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DefineConstants>UNITY_EDITOR</DefineConstants>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <NewtonsoftPath Condition="'$(NewtonsoftPath)' == ''">../../../../../../Library/PackageCache/com.unity.nuget.newtonsoft-json@4dfd81071c64/Runtime/Newtonsoft.Json.dll</NewtonsoftPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../RenderRecorderSession.cs" />
+    <Reference Include="$(NewtonsoftPath)" />
+  </ItemGroup>
+</Project>

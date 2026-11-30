@@ -12,9 +12,11 @@
 #pragma kernel TraceMeshSdfCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_MESH_SDF_CARD_GRID VIVID_DIFFUSE_MESH_SDF_TRACE
 #pragma kernel TraceMeshSdfReceiverCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_SDF_RECEIVER VIVID_MESH_SDF_CARD_GRID VIVID_DIFFUSE_MESH_SDF_TRACE
 #pragma kernel ResolveMeshSdfCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_SDF_SURFACE_CACHE VIVID_COMPACT_RESOLVE_GLOBAL VIVID_COMPACT_RESOLVE_MESH
+#pragma kernel ResolveMeshSdfNoCacheCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_COMPACT_RESOLVE_GLOBAL VIVID_COMPACT_RESOLVE_MESH
 #pragma kernel TraceGlobalSdfCompactedCS VIVID_COMPACT_PROBE_TRACE
 #pragma kernel ResolveGlobalSdfCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_SDF_SURFACE_CACHE VIVID_COMPACT_RESOLVE_GLOBAL
 #pragma kernel ResolveGlobalSdfReceiverCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_SDF_SURFACE_CACHE VIVID_SDF_RECEIVER VIVID_COMPACT_RESOLVE_GLOBAL
+#pragma kernel ResolveGlobalSdfNoCacheCompactedCS VIVID_COMPACT_PROBE_TRACE VIVID_COMPACT_RESOLVE_GLOBAL
 #pragma kernel FinalizeProbeGatherCS VIVID_COMPACT_PROBE_TRACE
 
 #pragma kernel BuildScreenProbeClosestHZB VIVID_BUILD_CLOSEST_HZB
@@ -398,6 +400,9 @@ bool TraceSdfGatherHit(float3 origin, float3 direction, VividMeshSdfReceiver rec
     advancedReceiver = false;
     #if defined(VIVID_SDF_SURFACE_CACHE)
     if (_SdfUseGlobalClipmap == 2u && _SdfScreenProbeFullSphere != 0u)
+    #else
+    if (_SdfUseGlobalClipmap >= 1u && _SdfScreenProbeFullSphere != 0u)
+    #endif
     {
         float detailEnd = min(nearLimit, _SdfMeshDetailDistance);
         tracedDistance = detailEnd;
@@ -410,7 +415,6 @@ bool TraceSdfGatherHit(float3 origin, float3 direction, VividMeshSdfReceiver rec
         traceState = RayGlobalCandidate;
         return true;
     }
-    #endif
     bool segmented = _SdfMeshDetailDistance > 0.0;
     float overlap = max(0.04, 2.0 * _SdfDiffuseRayBias);
     float middleEnd = segmented ? min(nearLimit, screenDistance + overlap) : nearLimit;
@@ -608,6 +612,21 @@ ProbeRaySample ResolveProbeRay(uint2 tile, uint ray, uint seed, float3 position,
             }
             StoreFirstHitDiagnostic(tile, ray, origin, direction, hit, lighting.total > 0.0f ? 0u : 6u, advancedReceiver);
         }
+        return result;
+    }
+    #else
+    if (traceStage == TraceStageGlobal || (traceStage == TraceStageLegacy
+        && _SdfUseGlobalClipmap >= 1u && (traceState & RayGlobalCandidate) != 0u && hit.instanceIndex == 0xffffffffu))
+    {
+        result.distance = hit.distance;
+        result.hitNormal = hit.normalWS;
+        result.hitInstance = 0xffffffffu;
+        result.radiance = 0.0;
+        result.state = rayState | RaySdfHit;
+        accum.valid++;
+        accum.validWeight += inverseRelativePdf;
+        if (traceStage == TraceStageLegacy && _SdfDiffuseRecordFirstHitDiagnostics != 0u)
+            StoreFirstHitDiagnostic(tile, ray, origin, direction, hit, 6u, advancedReceiver);
         return result;
     }
     #endif
@@ -1528,12 +1547,15 @@ void TraceGlobalSdfCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupInd
     _SdfCompactGlobalResults[index] = traversal;
 }
 
-#if defined(VIVID_SDF_SURFACE_CACHE)
 [numthreads(64, 1, 1)]
-#if defined(VIVID_SURFACE_CACHE_FEEDBACK)
+#if defined(VIVID_SDF_SURFACE_CACHE)
+    #if defined(VIVID_SURFACE_CACHE_FEEDBACK)
 void ResolveMeshSdfCompactedFeedbackCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
-#else
+    #else
 void ResolveMeshSdfCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+    #endif
+#else
+void ResolveMeshSdfNoCacheCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
 #endif
 {
     uint index = CompactDispatchIndex(group, lane);
@@ -1564,18 +1586,22 @@ void ResolveMeshSdfCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupInd
 }
 
 [numthreads(64, 1, 1)]
-#if defined(VIVID_SDF_RECEIVER)
-    #if defined(VIVID_SURFACE_CACHE_FEEDBACK)
+#if defined(VIVID_SDF_SURFACE_CACHE)
+    #if defined(VIVID_SDF_RECEIVER)
+        #if defined(VIVID_SURFACE_CACHE_FEEDBACK)
 void ResolveGlobalSdfReceiverCompactedFeedbackCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
-    #else
+        #else
 void ResolveGlobalSdfReceiverCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+        #endif
+    #else
+        #if defined(VIVID_SURFACE_CACHE_FEEDBACK)
+void ResolveGlobalSdfCompactedFeedbackCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+        #else
+void ResolveGlobalSdfCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+        #endif
     #endif
 #else
-    #if defined(VIVID_SURFACE_CACHE_FEEDBACK)
-void ResolveGlobalSdfCompactedFeedbackCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
-    #else
-void ResolveGlobalSdfCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
-    #endif
+void ResolveGlobalSdfNoCacheCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
 #endif
 {
     uint index = CompactDispatchIndex(group, lane);
@@ -1611,7 +1637,6 @@ void ResolveGlobalSdfCompactedCS(uint2 group : SV_GroupID, uint lane : SV_GroupI
         worldRadiance, worldDistance, TraceStageGlobal, result, accum);
     StoreCompactRay(tile, ray, address, result, accum);
 }
-#endif
 
 [numthreads(8, 8, 1)]
 void FinalizeProbeGatherCS(uint2 tile : SV_DispatchThreadID)

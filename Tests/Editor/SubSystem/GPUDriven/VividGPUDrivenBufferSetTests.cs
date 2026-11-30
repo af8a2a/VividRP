@@ -5,11 +5,13 @@ using NUnit.Framework;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Mathematics;
+using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
+using VividRP.Editor.GPUDriven.Meshlets;
 using VividRP.Runtime;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.Meshlets;
@@ -436,6 +438,167 @@ namespace VividRP.Editor.Tests
                 Object.DestroyImmediate(cache.AlbedoDepth);
                 Object.DestroyImmediate(cache.NormalCoverage);
                 Object.DestroyImmediate(cache);
+            }
+        }
+
+        [Test]
+        public void SurfaceCacheBaker_SelectEntriesWithinLimit_PrioritizesRequiredAndLargestSurfaceArea()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            var mat = new Material(shader);
+            var meshSmall = new Mesh { name = "Small" };
+            var meshMedium = new Mesh { name = "Medium" };
+            var meshLarge = new Mesh { name = "Large" };
+            var meshRequired = new Mesh { name = "RequiredSmall" };
+            try
+            {
+                var entries = new List<VividSdfSurfaceCache.Entry>
+                {
+                    new() { Mesh = meshSmall, Material = mat, Bounds = new Bounds(Vector3.zero, Vector3.one) },
+                    new() { Mesh = meshMedium, Material = mat, Bounds = new Bounds(Vector3.zero, Vector3.one * 2f) },
+                    new() { Mesh = meshLarge, Material = mat, Bounds = new Bounds(Vector3.zero, Vector3.one * 4f) },
+                    new() { Mesh = meshRequired, Material = mat, Bounds = new Bounds(Vector3.zero, Vector3.one * 0.5f) },
+                };
+                var scores = new List<double> { 6.0, 24.0, 96.0, 1.5 };
+                var localCards = new[]
+                {
+                    new VividSdfSurfaceCacheBaker.LocalCardCapture(meshRequired, mat, new Bounds(Vector3.zero, Vector3.one * 0.5f), 0),
+                };
+
+                var selected = VividSdfSurfaceCacheBaker.SelectEntriesWithinLimit(entries, scores, localCards, maxEntries: 2);
+                Assert.That(selected.Count, Is.EqualTo(2));
+                Assert.That(selected[0].Mesh, Is.SameAs(meshRequired));
+                Assert.That(selected[1].Mesh, Is.SameAs(meshLarge));
+            }
+            finally
+            {
+                Object.DestroyImmediate(meshSmall);
+                Object.DestroyImmediate(meshMedium);
+                Object.DestroyImmediate(meshLarge);
+                Object.DestroyImmediate(meshRequired);
+                Object.DestroyImmediate(mat);
+            }
+        }
+
+        [Test]
+        public void SurfaceCacheBaker_BindSceneCache_CreatesAndReusesSceneSurfaceCache()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            var mat = new Material(shader);
+            var mesh = new Mesh();
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+            VividSdfSurfaceCache cacheA = null, cacheB = null;
+            try
+            {
+                VividSdfSurfaceCache MakeCache()
+                {
+                    var entries = new[] { new VividSdfSurfaceCache.Entry { Mesh = mesh, Material = mat, Bounds = new Bounds(Vector3.zero, Vector3.one) } };
+                    var albedo = new Texture2DArray(16, 16, VividSdfSurfaceCache.CardsPerMesh, GraphicsFormat.R16G16B16A16_SFloat, TextureCreationFlags.None);
+                    var normals = new Texture2DArray(16, 16, VividSdfSurfaceCache.CardsPerMesh, GraphicsFormat.R8G8B8A8_UNorm, TextureCreationFlags.None);
+                    albedo.Apply(false, false);
+                    normals.Apply(false, false);
+                    var cache = ScriptableObject.CreateInstance<VividSdfSurfaceCache>();
+                    cache.Initialize(entries, albedo, normals, System.Array.Empty<VividSdfSurfaceCache.LocalCard>());
+                    return cache;
+                }
+
+                cacheA = MakeCache();
+                cacheB = MakeCache();
+
+                var binding1 = VividSdfSurfaceCacheBaker.BindSceneCache(scene, cacheA);
+                Assert.That(binding1, Is.Not.Null);
+                Assert.That(binding1.gameObject.scene, Is.EqualTo(scene));
+                Assert.That(binding1.Cache, Is.SameAs(cacheA));
+
+                var binding2 = VividSdfSurfaceCacheBaker.BindSceneCache(scene, cacheB);
+                Assert.That(binding2, Is.SameAs(binding1));
+                Assert.That(binding2.Cache, Is.SameAs(cacheB));
+
+                var allBindings = scene.GetRootGameObjects()
+                    .SelectMany(root => root.GetComponentsInChildren<VividSdfSceneSurfaceCache>(true)).ToArray();
+                Assert.That(allBindings.Length, Is.EqualTo(1));
+            }
+            finally
+            {
+                EditorSceneManager.CloseScene(scene, true);
+                if (cacheA != null)
+                {
+                    Object.DestroyImmediate(cacheA.AlbedoDepth);
+                    Object.DestroyImmediate(cacheA.NormalCoverage);
+                    Object.DestroyImmediate(cacheA);
+                }
+                if (cacheB != null)
+                {
+                    Object.DestroyImmediate(cacheB.AlbedoDepth);
+                    Object.DestroyImmediate(cacheB.NormalCoverage);
+                    Object.DestroyImmediate(cacheB);
+                }
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(mat);
+            }
+        }
+
+        [Test]
+        public void MeshSdfImporter_BakeScene_AutomaticallyCreatesSceneSurfaceCache()
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                Assert.Ignore("Surface cache card capture requires a graphics device.");
+
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempSdfSceneBakeTest_" + System.Guid.NewGuid().ToString("N");
+            string scenePath = tempFolder + "/TempSdfBakeScene.unity";
+            string meshPath = tempFolder + "/TempCube.asset";
+            string matPath = tempFolder + "/TempMat.mat";
+            Scene scene = default;
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                var primitive = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var cubeMesh = Object.Instantiate(primitive.GetComponent<MeshFilter>().sharedMesh);
+                Object.DestroyImmediate(primitive);
+                cubeMesh.name = "TempSdfCube";
+                AssetDatabase.CreateAsset(cubeMesh, meshPath);
+
+                var material = new Material(shader);
+                material.SetFloat("_Surface", 0f);
+                material.SetFloat("_AlphaClip", 0f);
+                AssetDatabase.CreateAsset(material, matPath);
+                AssetDatabase.SaveAssets();
+
+                scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+                var go = new GameObject("BakeTarget");
+                SceneManager.MoveGameObjectToScene(go, scene);
+                var renderer = go.AddComponent<MeshletRenderer>();
+                var so = new SerializedObject(renderer);
+                so.FindProperty("m_SourceMesh").objectReferenceValue = cubeMesh;
+                var matsProp = so.FindProperty("m_SourceMaterials");
+                matsProp.arraySize = 1;
+                matsProp.GetArrayElementAtIndex(0).objectReferenceValue = material;
+                so.ApplyModifiedPropertiesWithoutUndo();
+
+                Assert.That(EditorSceneManager.SaveScene(scene, scenePath), Is.True);
+
+                var result = VividMeshSdfImporter.BakeScene(scene, bakeSurfaceCache: true, showProgress: false);
+                Assert.That(result.Cancelled, Is.False);
+                Assert.That(result.FailedMeshCount, Is.EqualTo(0));
+                Assert.That(result.AssignedRendererCount, Is.EqualTo(1));
+                Assert.That(renderer.meshSdf, Is.Not.Null);
+                Assert.That(renderer.meshSdf.DistanceField, Is.Not.Null);
+                Assert.That(result.SurfaceCache, Is.Not.Null);
+                Assert.That(result.SurfaceCache.IsUsable, Is.True);
+                Assert.That(result.SceneSurfaceCache, Is.Not.Null);
+                Assert.That(result.SceneSurfaceCache.gameObject.scene, Is.EqualTo(scene));
+                Assert.That(result.SceneSurfaceCache.Cache, Is.SameAs(result.SurfaceCache));
+            }
+            finally
+            {
+                if (scene.IsValid() && scene.isLoaded)
+                    EditorSceneManager.CloseScene(scene, true);
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
             }
         }
 

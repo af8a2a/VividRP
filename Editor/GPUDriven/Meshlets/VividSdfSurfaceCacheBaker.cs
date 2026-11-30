@@ -106,9 +106,46 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         {
             var folder = EnsureSceneCacheFolder(scene.path);
             string path = AssetDatabase.GenerateUniqueAssetPath(folder + "/Surface Cache.asset");
-            var cache = Bake(renderers, path);
+            var cache = Bake(renderers, path, 64, Array.Empty<LocalCardCapture>(), prioritizeWithinSliceLimit: true);
             BindSceneCache(scene, cache);
             return cache;
+        }
+
+        internal static bool TryBakeScene(
+            Scene scene,
+            IReadOnlyList<MeshletRenderer> renderers,
+            out VividSdfSurfaceCache cache,
+            out VividSdfSceneSurfaceCache binding,
+            out string warning)
+        {
+            cache = null;
+            binding = null;
+            warning = null;
+
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                warning = "Active scene is not valid or loaded; skipped automatic VividSdfSceneSurfaceCache creation.";
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(scene.path) || !scene.path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+            {
+                warning = "Save the scene before baking to automatically create a VividSdfSceneSurfaceCache.";
+                return false;
+            }
+
+            var entries = CollectEntries(renderers, out _);
+            if (entries.Count == 0)
+            {
+                warning = "No eligible single-material opaque StandardLit/StandardLitSlab MeshletRenderers with baked Mesh SDFs were found; skipped VividSdfSceneSurfaceCache creation.";
+                return false;
+            }
+
+            var folder = EnsureSceneCacheFolder(scene.path);
+            string path = AssetDatabase.GenerateUniqueAssetPath(folder + "/Surface Cache.asset");
+            cache = Bake(renderers, path, 64, Array.Empty<LocalCardCapture>(), prioritizeWithinSliceLimit: true);
+            binding = BindSceneCache(scene, cache);
+            return true;
         }
 
         public static string EnsureSceneCacheFolder(string scenePath)
@@ -132,8 +169,11 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         {
             if (!scene.IsValid() || !scene.isLoaded || cache == null || !cache.IsUsable)
                 throw new ArgumentException("A loaded scene and a usable baked Surface Cache are required.");
-            var binding = scene.GetRootGameObjects()
-                .SelectMany(root => root.GetComponentsInChildren<VividSdfSceneSurfaceCache>(true)).SingleOrDefault();
+            var bindings = scene.GetRootGameObjects()
+                .SelectMany(root => root.GetComponentsInChildren<VividSdfSceneSurfaceCache>(true)).ToArray();
+            VividSdfSceneSurfaceCache binding = bindings.Length > 0 ? bindings[0] : null;
+            if (bindings.Length > 1)
+                Debug.LogWarning($"[VividRP] Scene '{scene.name}' has {bindings.Length} VividSdfSceneSurfaceCache components; updating '{binding.name}'.", binding);
             if (binding == null)
             {
                 var owner = new GameObject("Vivid Scene Surface Cache");
@@ -169,6 +209,12 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         public static VividSdfSurfaceCache Bake(IReadOnlyList<MeshletRenderer> renderers, string path, int resolution,
             IReadOnlyList<LocalCardCapture> localCards)
         {
+            return Bake(renderers, path, resolution, localCards, prioritizeWithinSliceLimit: false);
+        }
+
+        public static VividSdfSurfaceCache Bake(IReadOnlyList<MeshletRenderer> renderers, string path, int resolution,
+            IReadOnlyList<LocalCardCapture> localCards, bool prioritizeWithinSliceLimit)
+        {
             if (localCards == null)
                 throw new ArgumentNullException(nameof(localCards));
             if (!path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) || AssetDatabase.LoadMainAssetAtPath(path) != null)
@@ -179,7 +225,17 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 || SystemInfo.supportedRenderTargetCount < 2)
                 throw new InvalidOperationException("Surface cards require MRT raster capture and texture array readback.");
 
-            var entries = CollectEntries(renderers);
+            var entries = CollectEntries(renderers, out var scores);
+            int maxEntries = (SystemInfo.maxTextureArraySlices - localCards.Count) / VividSdfSurfaceCache.CardsPerMesh;
+            if (prioritizeWithinSliceLimit && maxEntries > 0 && entries.Count > maxEntries)
+            {
+                int totalEntries = entries.Count;
+                entries = SelectEntriesWithinLimit(entries, scores, localCards, maxEntries);
+                Debug.LogWarning(
+                    $"[VividRP] Scene has {totalEntries} eligible Surface Cache mesh/material pairs ({totalEntries * VividSdfSurfaceCache.CardsPerMesh} slices), " +
+                    $"exceeding the GPU Texture2DArray limit of {SystemInfo.maxTextureArraySlices} slices. " +
+                    $"Prioritized top {entries.Count} entries by world-space surface area; remaining SDFs still provide occlusion.");
+            }
             int baseSlices = entries.Count * VividSdfSurfaceCache.CardsPerMesh;
             int sliceCount = checked(baseSlices + localCards.Count);
             if (baseSlices == 0 || sliceCount > SystemInfo.maxTextureArraySlices)
@@ -241,10 +297,13 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             AssetDatabase.SaveAssetIfDirty(cache);
         }
 
-        private static List<VividSdfSurfaceCache.Entry> CollectEntries(IReadOnlyList<MeshletRenderer> renderers)
+        private static List<VividSdfSurfaceCache.Entry> CollectEntries(
+            IReadOnlyList<MeshletRenderer> renderers,
+            out List<double> scores)
         {
-            var seen = new HashSet<(Mesh, Material)>();
+            var indexByKey = new Dictionary<(Mesh, Material), int>();
             var entries = new List<VividSdfSurfaceCache.Entry>();
+            scores = new List<double>();
             for (int i = 0; i < renderers.Count; i++)
             {
                 var renderer = renderers[i];
@@ -252,18 +311,74 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     continue;
                 var mesh = renderer.sourceMesh;
                 var material = renderer.sourceMaterials[0];
-                if (material == null || material.shader == null
+                if (mesh == null || material == null || material.shader == null
                     || (material.shader.name != "VividRP/Material/Archived/StandardLit (Archived)"
                         && material.shader.name != "VividRP/Material/StandardLitSlab")
-                    || material.GetFloat("_Surface") != 0f || material.GetFloat("_AlphaClip") != 0f
-                    || !seen.Add((mesh, material)))
+                    || material.GetFloat("_Surface") != 0f || material.GetFloat("_AlphaClip") != 0f)
                     continue;
+
+                double area = ComputeWorldBoundsSurfaceArea(mesh.bounds, renderer.transform.lossyScale);
+                var key = (mesh, material);
+                if (indexByKey.TryGetValue(key, out int existingIndex))
+                {
+                    scores[existingIndex] += area;
+                    continue;
+                }
 
                 var bounds = mesh.bounds;
                 bounds.Expand(0.002f);
+                indexByKey.Add(key, entries.Count);
                 entries.Add(new VividSdfSurfaceCache.Entry { Mesh = mesh, Material = material, Bounds = bounds });
+                scores.Add(area);
             }
             return entries;
+        }
+
+        internal static double ComputeWorldBoundsSurfaceArea(Bounds meshBounds, Vector3 lossyScale)
+        {
+            Vector3 size = meshBounds.size;
+            double sx = Math.Abs((double)size.x * lossyScale.x);
+            double sy = Math.Abs((double)size.y * lossyScale.y);
+            double sz = Math.Abs((double)size.z * lossyScale.z);
+            double area = 2.0 * (sx * sy + sy * sz + sz * sx);
+            return double.IsFinite(area) && area > 0.0 ? area : 0.0;
+        }
+
+        internal static List<VividSdfSurfaceCache.Entry> SelectEntriesWithinLimit(
+            IReadOnlyList<VividSdfSurfaceCache.Entry> entries,
+            IReadOnlyList<double> scores,
+            IReadOnlyList<LocalCardCapture> localCards,
+            int maxEntries)
+        {
+            if (entries.Count <= maxEntries)
+                return new List<VividSdfSurfaceCache.Entry>(entries);
+
+            var required = new HashSet<(Mesh, Material)>();
+            if (localCards != null)
+            {
+                for (int i = 0; i < localCards.Count; i++)
+                    required.Add((localCards[i].Mesh, localCards[i].Material));
+            }
+
+            var indices = new int[entries.Count];
+            for (int i = 0; i < indices.Length; i++)
+                indices[i] = i;
+
+            Array.Sort(indices, (left, right) =>
+            {
+                bool leftReq = required.Contains((entries[left].Mesh, entries[left].Material));
+                bool rightReq = required.Contains((entries[right].Mesh, entries[right].Material));
+                if (leftReq != rightReq)
+                    return leftReq ? -1 : 1;
+                int cmp = scores[right].CompareTo(scores[left]);
+                return cmp != 0 ? cmp : left.CompareTo(right);
+            });
+
+            int keepCount = Math.Max(0, Math.Min(maxEntries, indices.Length));
+            var selected = new List<VividSdfSurfaceCache.Entry>(keepCount);
+            for (int i = 0; i < keepCount; i++)
+                selected.Add(entries[indices[i]]);
+            return selected;
         }
 
         private static void Capture(List<VividSdfSurfaceCache.Entry> entries, Shader shader, int resolution,

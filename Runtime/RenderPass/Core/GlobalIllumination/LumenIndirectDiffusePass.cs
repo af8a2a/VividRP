@@ -365,11 +365,12 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly int[] m_FeedbackTraceKernels = new int[2];
         private readonly int[] m_FeedbackCompactResolveKernels = new int[2];
         private int m_CompactResolveMeshKernel = -1, m_FeedbackCompactResolveMeshKernel = -1;
+        private int m_CompactResolveMeshNoCacheKernel = -1, m_CompactResolveGlobalNoCacheKernel = -1;
         private int m_CompactFinalizeKernel = -1;
         private int m_CompactResetKernel = -1, m_CompactArgsKernel = -1;
         private int m_MeshCardGridKernel = -1;
         private int m_CompactGlobalKernel = -1;
-        private bool m_CompactTraceSupported, m_CompactTracePrepared, m_CompactTraceMayRetryMesh;
+        private bool m_CompactTraceSupported, m_CompactNoCacheSupported, m_CompactTracePrepared, m_CompactTraceMayRetryMesh;
 
         private const int WorldAtlasHeight = 2052 + 4 * 48 * 48 * 48 / 2048;
         private int m_WorldReuseKernel, m_WorldAllocateKernel, m_WorldTicketsKernel;
@@ -1342,13 +1343,16 @@ namespace VividRP.Runtime.RenderPass.Core
             m_CompactMeshKernels[0] = FindOptionalKernel("TraceMeshSdfCompactedCS");
             m_CompactMeshKernels[1] = FindOptionalKernel("TraceMeshSdfReceiverCompactedCS");
             m_CompactResolveMeshKernel = FindOptionalKernel("ResolveMeshSdfCompactedCS");
+            m_CompactResolveMeshNoCacheKernel = FindOptionalKernel("ResolveMeshSdfNoCacheCompactedCS");
             m_FeedbackCompactResolveMeshKernel = FindOptionalKernel("ResolveMeshSdfCompactedFeedbackCS");
             m_CompactGlobalKernel = FindOptionalKernel("TraceGlobalSdfCompactedCS");
             m_CompactResolveGlobalKernels[0] = FindOptionalKernel("ResolveGlobalSdfCompactedCS");
             m_CompactResolveGlobalKernels[1] = FindOptionalKernel("ResolveGlobalSdfReceiverCompactedCS");
+            m_CompactResolveGlobalNoCacheKernel = FindOptionalKernel("ResolveGlobalSdfNoCacheCompactedCS");
             m_FeedbackCompactResolveKernels[0] = FindOptionalKernel("ResolveGlobalSdfCompactedFeedbackCS");
             m_FeedbackCompactResolveKernels[1] = FindOptionalKernel("ResolveGlobalSdfReceiverCompactedFeedbackCS");
             m_CompactFinalizeKernel = FindOptionalKernel("FinalizeProbeGatherCS");
+            m_CompactNoCacheSupported = m_CompactResolveMeshNoCacheKernel >= 0 && m_CompactResolveGlobalNoCacheKernel >= 0;
 
             return m_CompactResetKernel >= 0 && m_CompactArgsKernel >= 0 && m_MeshCardGridKernel >= 0
                 && System.Array.IndexOf(m_CompactScreenKernels, -1) < 0
@@ -1869,7 +1873,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_ObjectPageTable = PassRecorder.ImportBufferForPass(this, grid.Table, AccessFlags.Read);
                 m_ObjectPageWork = PassRecorder.ImportBufferForPass(this, grid.PageWork, AccessFlags.Read);
                 m_CompactTracePrepared = m_CompactTraceSupported && m_LumenScreenTrace
-                    && cache != null && m_ObjectGrid.IsValid() && !m_RecordFirstHitDiagnostics;
+                    && (cache != null || m_CompactNoCacheSupported)
+                    && m_ObjectGrid.IsValid() && !m_RecordFirstHitDiagnostics;
                 if (m_CompactTracePrepared)
                     SizeCompactTraceBuffers(m_ProbeWidth * m_AtlasHeight);
             }
@@ -2155,6 +2160,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 traceKernel = receiverKernel;
             bool useGlobalClipmap = m_UseSdf && m_GlobalClipmap?.Recorded == true;
             bool compactTrace = m_CompactTracePrepared && useGlobalClipmap
+                && (cache != null || m_CompactNoCacheSupported)
                 && m_CompactProbes.IsValid() && m_CompactContributions.IsValid() && m_CompactCounts.IsValid()
                 && m_CompactMeshRays.IsValid() && m_CompactMeshResults.IsValid()
                 && m_CompactGlobalRays.IsValid() && m_CompactRetryRays.IsValid()
@@ -3103,11 +3109,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 : m_CompactScreenKernels[receiverVariant];
             if (skipEmptyMesh)
                 cmd.SetComputeBufferParam(shader, classify, CompactGlobalRaysId, m_CompactGlobalRays.innerHandle);
-            int resolveMesh = m_LumenDebugView.HasSurfaceCacheFeedback
-                ? m_FeedbackCompactResolveMeshKernel : m_CompactResolveMeshKernel;
+            int resolveMesh = cache == null
+                ? m_CompactResolveMeshNoCacheKernel
+                : m_LumenDebugView.HasSurfaceCacheFeedback
+                    ? m_FeedbackCompactResolveMeshKernel
+                    : m_CompactResolveMeshKernel;
             int global = m_CompactGlobalKernel;
-            int resolveGlobal = (m_LumenDebugView.HasSurfaceCacheFeedback
-                ? m_FeedbackCompactResolveKernels : m_CompactResolveGlobalKernels)[receiverVariant];
+            int resolveGlobal = cache == null
+                ? m_CompactResolveGlobalNoCacheKernel
+                : (m_LumenDebugView.HasSurfaceCacheFeedback
+                    ? m_FeedbackCompactResolveKernels
+                    : m_CompactResolveGlobalKernels)[receiverVariant];
             int finalize = m_CompactFinalizeKernel;
             var screenRays = useScreenRays ? m_ScreenRays.innerHandle : black;
             var directionNoise = m_ProbeDirectionNoise.IsValid() ? m_ProbeDirectionNoise : black;
@@ -3143,14 +3155,17 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(shader, resolveMesh, PlacementId, placement);
             cmd.SetComputeTextureParam(shader, resolveMesh, ProbeDirectionNoiseId, directionNoise);
             cmd.SetComputeTextureParam(shader, resolveMesh, DirectionalGuideId, guide);
-            cmd.SetComputeTextureParam(shader, resolveMesh, CardAlbedoDepthId, m_CardAlbedoDepth);
-            cmd.SetComputeTextureParam(shader, resolveMesh, CardNormalCoverageId, m_CardNormalCoverage);
-            cmd.SetComputeTextureParam(shader, resolveMesh, RadiosityInputId, m_RadiosityInput.IsValid() ? m_RadiosityInput : black);
-            cmd.SetComputeBufferParam(shader, resolveMesh, RadiosityWorkId, CardLightingWork);
-            BindFinalLighting(cmd, shader, resolveMesh, m_CardFinalAtlas, black);
-            m_LumenDebugView.BindFeedback(cmd, shader, resolveMesh);
+            if (cache != null)
+            {
+                cmd.SetComputeTextureParam(shader, resolveMesh, CardAlbedoDepthId, m_CardAlbedoDepth);
+                cmd.SetComputeTextureParam(shader, resolveMesh, CardNormalCoverageId, m_CardNormalCoverage);
+                cmd.SetComputeTextureParam(shader, resolveMesh, RadiosityInputId, m_RadiosityInput.IsValid() ? m_RadiosityInput : black);
+                cmd.SetComputeBufferParam(shader, resolveMesh, RadiosityWorkId, CardLightingWork);
+                BindFinalLighting(cmd, shader, resolveMesh, m_CardFinalAtlas, black);
+                m_LumenDebugView.BindFeedback(cmd, shader, resolveMesh);
+                cmd.SetComputeBufferParam(shader, resolveMesh, LocalCardTableId, cache.LocalCardTable);
+            }
             cmd.SetComputeBufferParam(shader, resolveMesh, SurfaceId, m_Scene.DiffuseSurfaces);
-            cmd.SetComputeBufferParam(shader, resolveMesh, LocalCardTableId, cache.LocalCardTable);
             cmd.SetComputeBufferParam(shader, resolveMesh, CompactMeshResultsReadId, m_CompactMeshResults.innerHandle);
 
             cmd.SetComputeBufferParam(shader, global, CompactProbesId, m_CompactProbes.innerHandle);
@@ -3174,14 +3189,17 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(shader, resolveGlobal, PlacementId, placement);
             cmd.SetComputeTextureParam(shader, resolveGlobal, ProbeDirectionNoiseId, directionNoise);
             cmd.SetComputeTextureParam(shader, resolveGlobal, DirectionalGuideId, guide);
-            cmd.SetComputeTextureParam(shader, resolveGlobal, CardAlbedoDepthId, m_CardAlbedoDepth);
-            cmd.SetComputeTextureParam(shader, resolveGlobal, CardNormalCoverageId, m_CardNormalCoverage);
-            cmd.SetComputeTextureParam(shader, resolveGlobal, RadiosityInputId, m_RadiosityInput.IsValid() ? m_RadiosityInput : black);
-            cmd.SetComputeBufferParam(shader, resolveGlobal, RadiosityWorkId, CardLightingWork);
-            BindFinalLighting(cmd, shader, resolveGlobal, m_CardFinalAtlas, black);
-            m_LumenDebugView.BindFeedback(cmd, shader, resolveGlobal);
+            if (cache != null)
+            {
+                cmd.SetComputeTextureParam(shader, resolveGlobal, CardAlbedoDepthId, m_CardAlbedoDepth);
+                cmd.SetComputeTextureParam(shader, resolveGlobal, CardNormalCoverageId, m_CardNormalCoverage);
+                cmd.SetComputeTextureParam(shader, resolveGlobal, RadiosityInputId, m_RadiosityInput.IsValid() ? m_RadiosityInput : black);
+                cmd.SetComputeBufferParam(shader, resolveGlobal, RadiosityWorkId, CardLightingWork);
+                BindFinalLighting(cmd, shader, resolveGlobal, m_CardFinalAtlas, black);
+                m_LumenDebugView.BindFeedback(cmd, shader, resolveGlobal);
+                cmd.SetComputeBufferParam(shader, resolveGlobal, LocalCardTableId, cache.LocalCardTable);
+            }
             cmd.SetComputeBufferParam(shader, resolveGlobal, SurfaceId, m_Scene.DiffuseSurfaces);
-            cmd.SetComputeBufferParam(shader, resolveGlobal, LocalCardTableId, cache.LocalCardTable);
             cmd.SetComputeBufferParam(shader, resolveGlobal, CompactInputId, m_CompactGlobalRays.innerHandle);
             cmd.SetComputeBufferParam(shader, resolveGlobal, CompactGlobalResultsReadId, m_CompactGlobalResults.innerHandle);
 
@@ -5021,6 +5039,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         internal void BindMeshSdfSurfaceCacheForReflections(ComputeCommandBuffer cmd, ComputeShader shader, int kernel, TextureHandle black)
         {
+            BufferHandle fallbackBuffer = m_MeshCardGrid.IsValid() ? m_MeshCardGrid.innerHandle : default;
             if (m_UseSdf && m_Scene != null)
             {
                 m_Scene.Bind(cmd, shader, kernel);
@@ -5034,25 +5053,35 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.SetComputeBufferParam(shader, kernel, RadiosityWorkId, CardLightingWork);
                     BindFinalLighting(cmd, shader, kernel, m_CardFinalAtlas, black);
                 }
+                else
+                {
+                    BindSurfaceCacheFallbackForReflections(cmd, shader, kernel, fallbackBuffer, black);
+                }
             }
             else
             {
-                BufferHandle fallbackBuffer = m_MeshCardGrid.IsValid() ? m_MeshCardGrid.innerHandle : default;
                 VividMeshSdfGpuScene.BindFallback(cmd, shader, kernel, m_GlobalFallback.innerHandle, fallbackBuffer);
                 if (fallbackBuffer.IsValid())
-                {
                     cmd.SetComputeBufferParam(shader, kernel, SurfaceId, fallbackBuffer);
-                    cmd.SetComputeBufferParam(shader, kernel, LocalCardTableId, fallbackBuffer);
-                    cmd.SetComputeBufferParam(shader, kernel, RadiosityWorkId, fallbackBuffer);
-                    cmd.SetComputeBufferParam(shader, kernel, FinalLightingOrderId, fallbackBuffer);
-                }
-                cmd.SetComputeIntParam(shader, FinalLightingCardCountId, 0);
-                cmd.SetComputeVectorParam(shader, FinalLightingLayoutId, Vector4.zero);
-                TextureHandle fallbackArray = m_SurfaceCacheArrayFallback.innerHandle;
-                cmd.SetComputeTextureParam(shader, kernel, CardAlbedoDepthId, fallbackArray);
-                cmd.SetComputeTextureParam(shader, kernel, CardNormalCoverageId, fallbackArray);
-                cmd.SetComputeTextureParam(shader, kernel, FinalLightingAtlasId, black);
+                BindSurfaceCacheFallbackForReflections(cmd, shader, kernel, fallbackBuffer, black);
             }
+        }
+
+        private void BindSurfaceCacheFallbackForReflections(ComputeCommandBuffer cmd, ComputeShader shader, int kernel,
+            BufferHandle fallbackBuffer, TextureHandle black)
+        {
+            if (fallbackBuffer.IsValid())
+            {
+                cmd.SetComputeBufferParam(shader, kernel, LocalCardTableId, fallbackBuffer);
+                cmd.SetComputeBufferParam(shader, kernel, RadiosityWorkId, fallbackBuffer);
+                cmd.SetComputeBufferParam(shader, kernel, FinalLightingOrderId, fallbackBuffer);
+            }
+            cmd.SetComputeIntParam(shader, FinalLightingCardCountId, 0);
+            cmd.SetComputeVectorParam(shader, FinalLightingLayoutId, Vector4.zero);
+            TextureHandle fallbackArray = m_SurfaceCacheArrayFallback.innerHandle;
+            cmd.SetComputeTextureParam(shader, kernel, CardAlbedoDepthId, fallbackArray);
+            cmd.SetComputeTextureParam(shader, kernel, CardNormalCoverageId, fallbackArray);
+            cmd.SetComputeTextureParam(shader, kernel, FinalLightingAtlasId, black);
         }
 
         internal void BindGlobalSdfForReflections(ComputeCommandBuffer cmd, ComputeShader shader, int kernel, bool useGlobalClipmap)

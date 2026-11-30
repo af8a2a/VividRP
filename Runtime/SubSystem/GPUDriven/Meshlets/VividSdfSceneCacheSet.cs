@@ -40,6 +40,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private VividSdfSurfaceCache m_Composed;
 
         internal VividSdfSurfaceCache Cache { get; private set; }
+        internal uint Revision { get; private set; }
 
         internal VividSdfSurfaceCache Refresh(IReadOnlyList<VividSdfSceneSurfaceCache> bindings)
         {
@@ -69,6 +70,11 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             {
                 Rebuild();
                 (m_Sources, m_NextSources) = (m_NextSources, m_Sources);
+                unchecked
+                {
+                    if (++Revision == 0u)
+                        Revision = 1u;
+                }
             }
 
             m_NextSources.Clear();

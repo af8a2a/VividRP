@@ -754,6 +754,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private ReceiverSource[] m_ReceiverSources;
         private readonly Dictionary<ulong, uint> m_SdfInstancesByEntity = new();
         private uint m_ReceiverLookupRevision = uint.MaxValue;
+        private VividGPUDrivenSceneData m_ReceiverScene;
+        private uint m_ReceiverInstanceSourcesRevision;
         private bool m_CorrectReceiverSelfHits, m_ScreenCardLightingRequested;
         private int m_ReceiverCount;
         private int m_ReceiverTraceKernel = -1, m_ReceiverCachedKernel = -1;
@@ -2032,6 +2034,14 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             bool lookupChanged = m_ReceiverLookupRevision != m_Scene.Revision;
+            if (!lookupChanged
+                && m_ReceiverEntities != null
+                && m_ReceiverCount == count
+                && ReferenceEquals(m_ReceiverScene, scene)
+                && m_ReceiverInstanceSourcesRevision == scene.InstanceSourcesRevision)
+            {
+                return;
+            }
             if (lookupChanged)
                 m_Scene.CopyInstanceIndices(m_SdfInstancesByEntity);
 
@@ -2068,6 +2078,8 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             m_ReceiverCount = count;
             m_ReceiverLookupRevision = m_Scene.Revision;
+            m_ReceiverScene = scene;
+            m_ReceiverInstanceSourcesRevision = scene.InstanceSourcesRevision;
         }
 
         public void PrepareRenderGraph(ContextContainer frameData)
@@ -2576,6 +2588,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ReceiverSources = null;
             m_SdfInstancesByEntity.Clear();
             m_ReceiverLookupRevision = uint.MaxValue;
+            m_ReceiverScene = null;
+            m_ReceiverInstanceSourcesRevision = 0u;
             m_Scene?.Dispose();
             m_Scene = null;
             m_SkyRadianceBoundBuffer?.Dispose();

@@ -16,6 +16,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private static readonly int ObjectsId = Shader.PropertyToID("_SparseSdfObjects");
         private static readonly int AtlasId = Shader.PropertyToID("_SparseSdfAtlasSize");
         private readonly List<VividSparseMeshDistanceField> m_Assets = new(), m_NextAssets = new();
+        private readonly Dictionary<VividSparseMeshDistanceField, int> m_NextAssetIndices = new();
         private readonly List<uint> m_Revisions = new();
         private readonly List<Vector4> m_Objects = new(), m_NextObjects = new(), m_Mips = new();
         private readonly List<uint> m_Table = new();
@@ -28,6 +29,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         internal void Begin()
         {
             m_NextAssets.Clear();
+            m_NextAssetIndices.Clear();
             m_NextObjects.Clear();
         }
 
@@ -43,10 +45,10 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             }
             if (!math.all(math.isfinite((float3)bakeScale)) || math.any((float3)bakeScale <= 0))
                 throw new ArgumentException("Sparse distance field bake scale must be finite and positive.", nameof(bakeScale));
-            int asset = m_NextAssets.IndexOf(field);
-            if (asset < 0)
+            if (!m_NextAssetIndices.TryGetValue(field, out int asset))
             {
                 asset = m_NextAssets.Count;
+                m_NextAssetIndices.Add(field, asset);
                 m_NextAssets.Add(field);
             }
             var ext = field.FieldBoundsCm.extents;
@@ -189,6 +191,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             m_ObjectBuffer?.Dispose();
             m_AssetBuffer = m_TableBuffer = m_ObjectBuffer = null;
             m_Assets.Clear();
+            m_NextAssets.Clear();
+            m_NextAssetIndices.Clear();
             m_Revisions.Clear();
             m_Objects.Clear();
         }

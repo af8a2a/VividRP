@@ -582,6 +582,105 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void MeshSdfScene_SteadyUpdateSkipsWithoutAllocatingAndInvalidatesOnMutations()
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                Assert.Ignore("Mesh SDF scene uploads require a graphics device.");
+
+            var standardLitShader = Shader.Find("VividRP/Material/Archived/StandardLit (Archived)");
+            var standardLitSlabShader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(standardLitShader, Is.Not.Null);
+            Assert.That(standardLitSlabShader, Is.Not.Null);
+
+            var material = new Material(standardLitSlabShader);
+            material.SetColor("_BaseColor", Color.white);
+            using var globalScene = new VividMeshSdfGpuScene(new VividSparseMeshSdfAtlas());
+            using var lumenScene = new VividMeshSdfGpuScene(standardLitShader, standardLitSlabShader);
+            var database = new VividMeshletRendererDatabase();
+            var mesh = new Mesh { subMeshCount = 1 };
+            var texture = new Texture3D(2, 2, 2, GraphicsFormat.R16_SFloat, TextureCreationFlags.None);
+            var field = ScriptableObject.CreateInstance<VividMeshSdfAsset>();
+            var obj = new GameObject("MeshSdfSteadySkipInstance");
+            try
+            {
+                texture.SetPixelData(new ushort[8], 0);
+                texture.Apply(false, false);
+                field.Initialize(mesh, texture, new Bounds(Vector3.zero, Vector3.one), Vector3.zero, 1f,
+                    VividMeshSdfSignMode.Solid, 0f);
+                obj.AddComponent<MeshFilter>().sharedMesh = mesh;
+                obj.AddComponent<MeshRenderer>().sharedMaterial = material;
+                var renderer = obj.AddComponent<MeshletRenderer>();
+                renderer.CaptureSourceFromGameObject();
+                using (var serialized = new UnityEditor.SerializedObject(renderer))
+                {
+                    serialized.FindProperty("m_MeshSdf").objectReferenceValue = field;
+                    serialized.ApplyModifiedPropertiesWithoutUndo();
+                }
+
+                database.RegisterRenderer(renderer);
+                globalScene.Update(database, 1);
+                lumenScene.Update(database, 1);
+                globalScene.Update(database, 2);
+                lumenScene.Update(database, 2);
+
+                uint globalRev = globalScene.Revision;
+                uint lumenRev = lumenScene.Revision;
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 64; i++)
+                {
+                    globalScene.Update(database, i + 3);
+                    lumenScene.Update(database, i + 3);
+                }
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+                Assert.That(globalScene.Revision, Is.EqualTo(globalRev));
+                Assert.That(lumenScene.Revision, Is.EqualTo(lumenRev));
+
+                // Material edit must immediately invalidate diffuse surface scene without rebuilding geometry-only scene.
+                material.SetColor("_BaseColor", new Color(0.25f, 0.5f, 0.75f, 1f));
+                globalScene.Update(database, 100);
+                lumenScene.Update(database, 100);
+                Assert.That(globalScene.Revision, Is.EqualTo(globalRev));
+                Assert.That(lumenScene.Revision, Is.Not.EqualTo(lumenRev));
+                lumenRev = lumenScene.Revision;
+
+                // Texture3D content update must immediately invalidate both scenes.
+                texture.Apply(false, false);
+                globalScene.Update(database, 101);
+                lumenScene.Update(database, 101);
+                Assert.That(globalScene.Revision, Is.Not.EqualTo(globalRev));
+                Assert.That(lumenScene.Revision, Is.Not.EqualTo(lumenRev));
+                globalRev = globalScene.Revision;
+                lumenRev = lumenScene.Revision;
+
+                // Transform update must immediately invalidate both scenes.
+                obj.transform.position = new Vector3(2f, 0f, 0f);
+                database.UpdateRendererTransformData(renderer);
+                globalScene.Update(database, 102);
+                lumenScene.Update(database, 102);
+                Assert.That(globalScene.Revision, Is.Not.EqualTo(globalRev));
+                Assert.That(lumenScene.Revision, Is.Not.EqualTo(lumenRev));
+
+                // Destroying the SDF asset must synchronously release both scenes on the next update.
+                Object.DestroyImmediate(field);
+                field = null;
+                globalScene.Update(database, 103);
+                lumenScene.Update(database, 103);
+                Assert.That(globalScene.NodeCount, Is.Zero);
+                Assert.That(lumenScene.NodeCount, Is.Zero);
+            }
+            finally
+            {
+                Object.DestroyImmediate(obj);
+                if (field != null)
+                    Object.DestroyImmediate(field);
+                Object.DestroyImmediate(texture);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(material);
+            }
+        }
+
+        [Test]
         public void MeshLODNodeLayout_PreservesVersion6CPUFieldOffsets()
         {
             Assert.That(typeof(VividMeshLODNode).IsLayoutSequential, Is.True);

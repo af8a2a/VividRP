@@ -31,6 +31,20 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         public VividMeshSdfSignMode SignMode => m_SignMode;
         public float ShellThickness => m_ShellThickness;
 
+        private static uint s_GlobalRevision = 1u;
+
+        internal static uint GlobalRevision => s_GlobalRevision;
+
+        private static void IncrementGlobalRevision()
+        {
+            unchecked
+            {
+                s_GlobalRevision++;
+                if (s_GlobalRevision == 0u)
+                    s_GlobalRevision = 1u;
+            }
+        }
+
         internal void Initialize(
             Mesh sourceMesh,
             Texture3D distanceField,
@@ -47,6 +61,13 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             m_VoxelSize = voxelSize;
             m_SignMode = signMode;
             m_ShellThickness = shellThickness;
+            IncrementGlobalRevision();
         }
+
+#if UNITY_EDITOR
+        private void OnValidate() => IncrementGlobalRevision();
+#endif
+
+        private void OnDestroy() => IncrementGlobalRevision();
     }
 }

@@ -78,6 +78,7 @@ namespace VividRP.Runtime.GPUDriven
     {
         private readonly List<VividInstanceData> m_Instances = new();
         private readonly List<VividGPUDrivenInstanceSourceData> m_InstanceSources = new();
+        private uint m_InstanceSourcesRevision;
         private readonly List<VividMaterialData> m_Materials = new();
         private readonly List<int> m_ShadowMaterialResourceCounts = new();
         private readonly List<VividDualSlabMaterialData> m_DualSlabMaterials = new();
@@ -417,6 +418,8 @@ namespace VividRP.Runtime.GPUDriven
 
         internal IReadOnlyList<VividGPUDrivenInstanceSourceData> InstanceSources => m_InstanceSources;
 
+        internal uint InstanceSourcesRevision => m_InstanceSourcesRevision;
+
         internal List<VividMaterialData> MutableMaterials => m_Materials;
 
         internal List<VividDualSlabMaterialData> MutableDualSlabMaterials =>
@@ -465,6 +468,7 @@ namespace VividRP.Runtime.GPUDriven
         {
             m_Instances.Add(instanceData);
             m_InstanceSources.Add(sourceData);
+            unchecked { m_InstanceSourcesRevision++; }
             RegisterRendererBatch(instanceData);
             if ((instanceData.Flags & VividInstanceFlags.Disabled) == 0
                 && instanceData.MaterialIndex >= (uint)m_MaterialRuntimeHeaders.Count)
@@ -489,6 +493,7 @@ namespace VividRP.Runtime.GPUDriven
         {
             m_Instances.Clear();
             m_InstanceSources.Clear();
+            unchecked { m_InstanceSourcesRevision++; }
             m_MaxMeshletListBuildJobCount = 0;
             m_MaxVisibleMeshletRenderRequestCount = 0;
             m_MainViewRendererBatchMask = 0;

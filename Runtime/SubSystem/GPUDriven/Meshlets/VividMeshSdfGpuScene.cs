@@ -8,6 +8,10 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using VividRP.Runtime.GPUDriven.ObjectDispatching;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
 namespace VividRP.Runtime.GPUDriven.Meshlets
 {
@@ -87,6 +91,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private static readonly int SurfaceId = Shader.PropertyToID("_Surface");
         private static readonly int AlphaClipId = Shader.PropertyToID("_AlphaClip");
         private static readonly int CullId = Shader.PropertyToID("_Cull");
+        private static readonly int EmissionMapId = Shader.PropertyToID("_EmissionMap");
 
         private const int MaxLeafInstances = 1;
         private const int SahBinCount = 8;
@@ -201,10 +206,120 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private int m_RadiosityCardLimit;
         private List<DiffuseSurface> m_DiffuseSurfaces;
         private List<DiffuseSurface> m_NextDiffuseSurfaces;
+        private sealed class Texture3DChangeTracker : ObjectTracker<Texture3D>
+        {
+            public Texture3DChangeTracker()
+                : base(ObjectDispatcherService.TypeTrackingFlags.All)
+            {
+            }
+
+            public override void ProcessData(
+                List<UnityEngine.Object> changed,
+                NativeArray<EntityId> changedId,
+                NativeArray<EntityId> destroyedId)
+            {
+                if (changedId.Length == 0 && destroyedId.Length == 0)
+                    return;
+
+                MarkMatchingScenesDirty(changedId, destroyedId, SceneTrackedSetKind.Texture3D);
+            }
+        }
+
+        private sealed class MeshDestructionTracker : ObjectTracker<Mesh>
+        {
+            public MeshDestructionTracker()
+                : base(ObjectDispatcherService.TypeTrackingFlags.All)
+            {
+            }
+
+            public override void ProcessData(
+                List<UnityEngine.Object> changed,
+                NativeArray<EntityId> changedId,
+                NativeArray<EntityId> destroyedId)
+            {
+                if (destroyedId.Length == 0)
+                    return;
+
+                MarkMatchingScenesDirty(default, destroyedId, SceneTrackedSetKind.Mesh);
+            }
+        }
+
+        private sealed class MaterialChangeTracker : ObjectTracker<Material>
+        {
+            public MaterialChangeTracker()
+                : base(ObjectDispatcherService.TypeTrackingFlags.All)
+            {
+            }
+
+            public override void ProcessData(
+                List<UnityEngine.Object> changed,
+                NativeArray<EntityId> changedId,
+                NativeArray<EntityId> destroyedId)
+            {
+                if (changedId.Length == 0 && destroyedId.Length == 0)
+                    return;
+
+                MarkMatchingScenesDirty(changedId, destroyedId, SceneTrackedSetKind.Material);
+            }
+        }
+
+        private sealed class Texture2DChangeTracker : ObjectTracker<Texture2D>
+        {
+            public Texture2DChangeTracker()
+                : base(ObjectDispatcherService.TypeTrackingFlags.All)
+            {
+            }
+
+            public override void ProcessData(
+                List<UnityEngine.Object> changed,
+                NativeArray<EntityId> changedId,
+                NativeArray<EntityId> destroyedId)
+            {
+                if (changedId.Length == 0 && destroyedId.Length == 0)
+                    return;
+
+                MarkMatchingScenesDirty(changedId, destroyedId, SceneTrackedSetKind.Texture2D);
+            }
+        }
+
+        private enum SceneTrackedSetKind : byte
+        {
+            Texture3D,
+            Mesh,
+            Material,
+            Texture2D,
+        }
+
+        private static readonly List<VividMeshSdfGpuScene> s_ActiveScenes = new();
+        private static Texture3DChangeTracker s_Texture3DChangeTracker;
+        private static MeshDestructionTracker s_MeshDestructionTracker;
+        private static MaterialChangeTracker s_MaterialChangeTracker;
+        private static Texture2DChangeTracker s_Texture2DChangeTracker;
+        private static bool s_BaseTrackersRegistered;
+        private static bool s_SurfaceTrackersRegistered;
+
         private readonly Shader m_DiffuseShader;
         private readonly Shader m_SecondaryDiffuseShader;
         private readonly VividSdfSceneCacheSet m_SceneCaches;
+        private readonly HashSet<EntityId> m_TrackedSdfTexture3DIds = new();
+        private readonly HashSet<EntityId> m_TrackedMeshIds = new();
+        private readonly HashSet<EntityId> m_TrackedMaterialIds = new();
+        private readonly HashSet<EntityId> m_TrackedEmissionTextureIds = new();
         private long m_LastRejectedBytes;
+        private bool m_RegisteredInActiveScenes;
+        private bool m_HasSyncedSnapshot;
+        private bool m_ExternalResourcesDirty;
+        private VividMeshletRendererDatabase m_PreviousDatabase;
+        private uint m_PreviousDatabaseStructureRevision;
+        private uint m_PreviousDatabaseResourceRevision;
+        private uint m_PreviousDatabaseInstanceRevision;
+        private uint m_PreviousSdfAssetGlobalRevision;
+        private uint m_PreviousSparseFieldGlobalRevision;
+        private uint m_PreviousProxyGlobalRevision;
+        private uint m_PreviousSurfaceCacheRevision;
+#if UNITY_EDITOR
+        private bool m_PreviousEditorForceTwoSidedEmission;
+#endif
 
         internal GraphicsBuffer Voxels => m_Voxels;
         internal GraphicsBuffer Fields => m_FieldBuffer;
@@ -315,11 +430,18 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 
         internal void Update(VividMeshletRendererDatabase database, int frameIndex)
         {
+            bool trackSurfaces = m_NextDiffuseSurfaces != null;
+            EnsureRegisteredInActiveScenes();
+            FlushExternalChangeTrackers(trackSurfaces);
+            if (CanSkipUpdate(database, trackSurfaces))
+                return;
+
             CollectSources(database);
             if (m_NextInstances.Count == 0)
             {
-                if (m_Voxels != null)
+                if (m_Voxels != null || m_BrickAtlas != null || m_Instances.Count != 0)
                     ReleaseGeometry();
+                CaptureSyncedSnapshot(database, trackSurfaces);
                 return;
             }
 
@@ -406,6 +528,187 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                     NonMotionTransportVersion++;
                 if (!smallTransform || surfacesChanged)
                     RadiosityDiscontinuityVersion++;
+            }
+
+            CaptureSyncedSnapshot(database, trackSurfaces);
+        }
+
+        private bool CanSkipUpdate(VividMeshletRendererDatabase database, bool trackSurfaces)
+        {
+            if (!m_HasSyncedSnapshot
+                || m_ExternalResourcesDirty
+                || !ReferenceEquals(m_PreviousDatabase, database)
+                || m_PreviousDatabaseStructureRevision != database.StructureRevision
+                || m_PreviousDatabaseResourceRevision != database.ResourceRevision
+                || m_PreviousDatabaseInstanceRevision != database.InstanceRevision
+                || m_PreviousSdfAssetGlobalRevision != VividMeshSdfAsset.GlobalRevision)
+            {
+                return false;
+            }
+
+            if (SparseAtlas != null
+                && m_PreviousSparseFieldGlobalRevision != VividSparseMeshDistanceField.GlobalRevision)
+            {
+                return false;
+            }
+
+            if (trackSurfaces)
+            {
+                uint cacheRevision = m_SceneCaches?.Revision ?? 0u;
+                if (m_PreviousProxyGlobalRevision != GPUDrivenMaterialProxy.GlobalRevision
+                    || m_PreviousSurfaceCacheRevision != cacheRevision)
+                {
+                    return false;
+                }
+#if UNITY_EDITOR
+                if (m_PreviousEditorForceTwoSidedEmission != EditorForceTwoSidedEmission)
+                    return false;
+#endif
+            }
+
+            return true;
+        }
+
+        private void CaptureSyncedSnapshot(VividMeshletRendererDatabase database, bool trackSurfaces)
+        {
+            m_PreviousDatabase = database;
+            m_PreviousDatabaseStructureRevision = database.StructureRevision;
+            m_PreviousDatabaseResourceRevision = database.ResourceRevision;
+            m_PreviousDatabaseInstanceRevision = database.InstanceRevision;
+            m_PreviousSdfAssetGlobalRevision = VividMeshSdfAsset.GlobalRevision;
+            m_PreviousSparseFieldGlobalRevision = VividSparseMeshDistanceField.GlobalRevision;
+            if (trackSurfaces)
+            {
+                m_PreviousProxyGlobalRevision = GPUDrivenMaterialProxy.GlobalRevision;
+                m_PreviousSurfaceCacheRevision = m_SceneCaches?.Revision ?? 0u;
+#if UNITY_EDITOR
+                m_PreviousEditorForceTwoSidedEmission = EditorForceTwoSidedEmission;
+#endif
+            }
+            m_ExternalResourcesDirty = false;
+            m_HasSyncedSnapshot = true;
+        }
+
+        private void EnsureRegisteredInActiveScenes()
+        {
+            if (m_RegisteredInActiveScenes)
+                return;
+
+            s_ActiveScenes.Add(this);
+            m_RegisteredInActiveScenes = true;
+        }
+
+        private static void MarkMatchingScenesDirty(
+            NativeArray<EntityId> changedId,
+            NativeArray<EntityId> destroyedId,
+            SceneTrackedSetKind kind)
+        {
+            for (int sceneIndex = 0; sceneIndex < s_ActiveScenes.Count; sceneIndex++)
+            {
+                VividMeshSdfGpuScene scene = s_ActiveScenes[sceneIndex];
+                if (scene.m_ExternalResourcesDirty || !scene.m_HasSyncedSnapshot)
+                    continue;
+
+                HashSet<EntityId> trackedSet = kind switch
+                {
+                    SceneTrackedSetKind.Texture3D => scene.m_TrackedSdfTexture3DIds,
+                    SceneTrackedSetKind.Mesh => scene.m_TrackedMeshIds,
+                    SceneTrackedSetKind.Material => scene.m_NextDiffuseSurfaces != null ? scene.m_TrackedMaterialIds : null,
+                    SceneTrackedSetKind.Texture2D => scene.m_NextDiffuseSurfaces != null ? scene.m_TrackedEmissionTextureIds : null,
+                    _ => null,
+                };
+                if (trackedSet == null || trackedSet.Count == 0)
+                    continue;
+
+                bool hit = false;
+                if (changedId.IsCreated)
+                {
+                    for (int i = 0; i < changedId.Length; i++)
+                    {
+                        if (trackedSet.Contains(changedId[i]))
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!hit && destroyedId.IsCreated)
+                {
+                    for (int i = 0; i < destroyedId.Length; i++)
+                    {
+                        if (trackedSet.Contains(destroyedId[i]))
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (hit)
+                    scene.m_ExternalResourcesDirty = true;
+            }
+        }
+
+        private static void FlushExternalChangeTrackers(bool trackSurfaces)
+        {
+            if (!s_BaseTrackersRegistered)
+            {
+                s_Texture3DChangeTracker ??= new Texture3DChangeTracker();
+                s_MeshDestructionTracker ??= new MeshDestructionTracker();
+                ObjectDispatcherService.RegisterObjectTracker(s_Texture3DChangeTracker);
+                ObjectDispatcherService.RegisterObjectTracker(s_MeshDestructionTracker);
+                s_BaseTrackersRegistered = true;
+#if UNITY_EDITOR
+                AssemblyReloadEvents.beforeAssemblyReload -= UnregisterExternalChangeTrackers;
+                AssemblyReloadEvents.beforeAssemblyReload += UnregisterExternalChangeTrackers;
+#endif
+            }
+
+            ObjectDispatcherService.ProcessTypeUpdates(typeof(Texture3D));
+            ObjectDispatcherService.ProcessTypeUpdates(typeof(Mesh));
+
+            if (trackSurfaces)
+            {
+                if (!s_SurfaceTrackersRegistered)
+                {
+                    s_MaterialChangeTracker ??= new MaterialChangeTracker();
+                    s_Texture2DChangeTracker ??= new Texture2DChangeTracker();
+                    ObjectDispatcherService.RegisterObjectTracker(s_MaterialChangeTracker);
+                    ObjectDispatcherService.RegisterObjectTracker(s_Texture2DChangeTracker);
+                    s_SurfaceTrackersRegistered = true;
+#if UNITY_EDITOR
+                    AssemblyReloadEvents.beforeAssemblyReload -= UnregisterExternalChangeTrackers;
+                    AssemblyReloadEvents.beforeAssemblyReload += UnregisterExternalChangeTrackers;
+#endif
+                }
+
+                ObjectDispatcherService.ProcessTypeUpdates(typeof(Material));
+                ObjectDispatcherService.ProcessTypeUpdates(typeof(Texture2D));
+            }
+        }
+
+        private static void UnregisterExternalChangeTrackers()
+        {
+#if UNITY_EDITOR
+            AssemblyReloadEvents.beforeAssemblyReload -= UnregisterExternalChangeTrackers;
+#endif
+            if (s_BaseTrackersRegistered)
+            {
+                if (s_Texture3DChangeTracker != null)
+                    ObjectDispatcherService.UnregisterObjectTracker(s_Texture3DChangeTracker);
+                if (s_MeshDestructionTracker != null)
+                    ObjectDispatcherService.UnregisterObjectTracker(s_MeshDestructionTracker);
+                s_BaseTrackersRegistered = false;
+            }
+
+            if (s_SurfaceTrackersRegistered)
+            {
+                if (s_MaterialChangeTracker != null)
+                    ObjectDispatcherService.UnregisterObjectTracker(s_MaterialChangeTracker);
+                if (s_Texture2DChangeTracker != null)
+                    ObjectDispatcherService.UnregisterObjectTracker(s_Texture2DChangeTracker);
+                s_SurfaceTrackersRegistered = false;
             }
         }
 
@@ -553,6 +856,10 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         {
             m_FieldIndices.Clear();
             m_NextFields.Clear();
+            m_TrackedSdfTexture3DIds.Clear();
+            m_TrackedMeshIds.Clear();
+            m_TrackedMaterialIds.Clear();
+            m_TrackedEmissionTextureIds.Clear();
             SparseAtlas?.Begin();
             m_NextInstances.Clear();
             m_NextDiffuseSurfaces?.Clear();
@@ -567,6 +874,9 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 if (asset == null)
                     continue;
 
+                if (renderer.sourceMesh != null)
+                    m_TrackedMeshIds.Add(renderer.sourceMesh.GetEntityId());
+
                 float determinant = data.objectToWorldMatrix.determinant;
                 if (!float.IsFinite(determinant) || determinant == 0f)
                     continue;
@@ -574,6 +884,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 if (!m_FieldIndices.TryGetValue(asset, out uint fieldIndex))
                 {
                     var texture = asset.DistanceField;
+                    if (texture != null)
+                        m_TrackedSdfTexture3DIds.Add(texture.GetEntityId());
                     if (!texture.isReadable || texture.graphicsFormat != GraphicsFormat.R16_SFloat
                         || !float.IsFinite(asset.VoxelSize) || asset.VoxelSize <= 0f)
                         continue;
@@ -645,6 +957,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             if ((m_DiffuseShader == null && m_SecondaryDiffuseShader == null) || materials.Count != 1)
                 return default;
             var material = materials[0];
+            if (material != null)
+                m_TrackedMaterialIds.Add(material.GetEntityId());
             if (material == null || !IsSupportedDiffuseShader(material.shader)
                 || material.GetFloat(SurfaceId) != 0f || material.GetFloat(AlphaClipId) != 0f)
                 return default;
@@ -652,7 +966,14 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             var baseColor = GPUDrivenMaterialCompiler.ConvertMaterialColorForGPU(material.GetColor(BaseColorId));
             var proxies = renderer.materialProxies;
             var proxy = proxies.Count > 0 ? proxies[0] : null;
-            var emission = proxy != null && proxy.Model == GPUDrivenMaterialProxyModel.StandardLit && proxy.MaterialGraph == null
+            bool useProxyEmission = proxy != null && proxy.Model == GPUDrivenMaterialProxyModel.StandardLit && proxy.MaterialGraph == null;
+            if (!useProxyEmission && material.HasProperty(EmissionMapId))
+            {
+                var emissionMap = material.GetTexture(EmissionMapId);
+                if (emissionMap is Texture2D emissionTex2D)
+                    m_TrackedEmissionTextureIds.Add(emissionTex2D.GetEntityId());
+            }
+            var emission = useProxyEmission
                 ? GPUDrivenMaterialCompiler.ResolveStandardLitProxyEmission(proxy)
                 : GPUDrivenMaterialCompiler.ConvertMaterialColorForGPU(
                     GPUDrivenMaterialCompiler.ResolveStandardLitEmissionColor(material, out _));
@@ -1132,6 +1453,11 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 
         public void Dispose()
         {
+            if (m_RegisteredInActiveScenes)
+            {
+                s_ActiveScenes.Remove(this);
+                m_RegisteredInActiveScenes = false;
+            }
             ReleaseGeometry();
             m_SceneCaches?.Dispose();
         }
@@ -1178,6 +1504,13 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             m_DiffuseSurfaces?.Clear();
             m_NextDiffuseSurfaces?.Clear();
             m_NextSurfaceLightingInstances?.Clear();
+            m_TrackedSdfTexture3DIds.Clear();
+            m_TrackedMeshIds.Clear();
+            m_TrackedMaterialIds.Clear();
+            m_TrackedEmissionTextureIds.Clear();
+            m_HasSyncedSnapshot = false;
+            m_ExternalResourcesDirty = false;
+            m_PreviousDatabase = null;
         }
     }
 }

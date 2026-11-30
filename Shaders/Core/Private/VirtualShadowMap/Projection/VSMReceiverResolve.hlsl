@@ -347,6 +347,94 @@ float SampleUEVSMDirectional(float3 positionWS, float3 normalWS, int index, out 
     return SampleUEVSMDirectional(positionWS, normalWS, index, 0.0, unavailable);
 }
 
+// Receiver-plane slope-compensated 3x3 area-weighted PCF for non-SMRT directional VSM.
+// Resolves each tap through ResolveVSMSMRTMappedTexel so page borders and coarse parent
+// pages remain hole-free without requiring a native-only halo.
+float SampleUEVSMDirectionalPCF(float3 positionWS, float3 normalWS, int index, float rayStartOffset, out bool unavailable)
+{
+    VividVSMProjection source = _VSMProjections[index];
+    float3 coord = mul(source.worldToShadow, float4(positionWS, 1)).xyz;
+    int centerLevel; int2 centerPhysical; float2 centerMappedUV;
+    unavailable = !ResolveVSMSMRTMappedTexel(coord.xy, index, centerLevel, centerPhysical, centerMappedUV);
+#if defined(VIVID_VSM_RECEIVER_DEBUG)
+    g_VSMDebugWork.xz++;
+    if (unavailable) g_VSMDebugMissing |= 1u;
+#endif
+    if (unavailable) return 1.0;
+
+    float sourceScale = length(source.worldToShadow[2].xyz);
+    float rayBias = max(rayStartOffset, 0.0) * sourceScale;
+    float invRes = rcp((float)_VSMPrototypeVirtualResolution);
+    uint axis = (uint)_VSMPrototypePagesPerAxis;
+    float2 centerOffset = frac(centerMappedUV * (float)_VSMPrototypeVirtualResolution) - 0.5;
+
+    VividVSMProjection centerDest = _VSMProjections[centerLevel];
+    float2 centerSlopeUV = clamp(ComputeUEVSMDepthSlopeUV(centerDest, normalWS), -0.05, 0.05);
+    float centerDestScale = length(centerDest.worldToShadow[2].xyz);
+    float centerDepthScale = centerDestScale / sourceScale;
+
+    float sum = 0.0;
+    float weightSum = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            float2 tapOffset = float2(x, y) - centerOffset;
+            float weight = VSMAreaWeight(tapOffset.x) * VSMAreaWeight(tapOffset.y);
+            if (weight <= 0.0)
+                continue;
+
+            float2 tapUV = centerMappedUV + float2(x, y) * invRes;
+            int tapLevel; int2 tapPhysical; float2 tapMappedUV;
+            if (!ResolveVSMSMRTMappedTexel(tapUV, centerLevel, tapLevel, tapPhysical, tapMappedUV))
+                continue;
+
+            VividVSMProjection tapDest = centerDest;
+            if (tapLevel != centerLevel) tapDest = _VSMProjections[tapLevel];
+            float2 slopeUV = tapLevel == centerLevel
+                ? centerSlopeUV
+                : clamp(ComputeUEVSMDepthSlopeUV(tapDest, normalWS), -0.05, 0.05);
+            float tapDestScale = tapLevel == centerLevel ? centerDestScale : length(tapDest.worldToShadow[2].xyz);
+            float tapDepthScale = tapLevel == centerLevel ? centerDepthScale : (tapDestScale / sourceScale);
+
+            int2 page = (int2)(tapUV * axis);
+            float2 receiverUVInTap = centerMappedUV;
+            if (tapLevel != centerLevel)
+            {
+                int2 delta = _VSMClipmapPageOffsets[centerLevel * _VSMProjectionCount + tapLevel];
+                uint shift = (uint)(tapLevel - centerLevel);
+                page = (page + delta) >> shift;
+                float scale = rcp(float(1u << shift));
+                receiverUVInTap = centerMappedUV * scale + float2(delta) * (scale / axis);
+            }
+            int2 texel = page * _VSMPrototypePageSize + tapPhysical % _VSMPrototypePageSize;
+            float2 offsetUV = (float2(texel) + 0.5) * invRes - receiverUVInTap;
+            float slopeBias = min(2.0 * max(0.0, dot(slopeUV, offsetUV)), tapDestScale) / tapDepthScale;
+
+            VSM_COST_ADD(17, 1u);
+            float depth = asfloat(_VSMPhysicalPagePool.Load(int4(tapPhysical, VIVID_VSM_FINAL_DEPTH_SLICE, 0)));
+            depth = (depth - tapDest.worldToShadow._m23) / tapDepthScale + source.worldToShadow._m23;
+            float lit = depth - slopeBias - rayBias > coord.z ? 0.0 : 1.0;
+            sum += weight * lit;
+            weightSum += weight;
+#if defined(VIVID_VSM_RECEIVER_DEBUG)
+            g_VSMDebugWork.y++;
+#endif
+        }
+    }
+#if defined(VIVID_VSM_RECEIVER_DEBUG)
+    g_VSMDebugLevels.y = centerLevel;
+#endif
+    if (weightSum <= 0.0)
+    {
+        unavailable = true;
+        return 1.0;
+    }
+    return sum / weightSum;
+}
+
 float ResolveVSMReceiverMode(float3 positionWS, float3 normalWS, uint2 pixel, bool smrt, out bool unavailable)
 {
     unavailable = false;
@@ -393,6 +481,8 @@ float ResolveVSMReceiverMode(float3 positionWS, float3 normalWS, uint2 pixel, bo
             GetVSMSMRTProjection(index), samples, shadow);
         return shadow;
     }
+    if (_VSMReceiverParameters.x >= 0.5)
+        return SampleUEVSMDirectionalPCF(positionWS, normal, index, samples.rayStartOffset, unavailable);
     return SampleUEVSMDirectional(positionWS, normal, index, samples.rayStartOffset, unavailable);
 }
 

@@ -75,7 +75,7 @@ namespace VividRP.Runtime
         public ClampedFloatParameter virtualShadowMapThrottleHistoryWeight = new(0.9f, 0, 1);
         [Tooltip("Maximum directional compute LOD bias. UE default is unlimited; the global +2 cap minus current pool-pressure bias still applies.")]
         public MinFloatParameter virtualShadowMapThrottleMaxBias = new(99999, 0);
-        [HideInInspector, Tooltip("Legacy serialized option; UE directional output uses SMRT or point visibility and scene temporal reconstruction.")]
+        [Tooltip("When SMRT is disabled (hard shadow mode), filter directional VSM with 3x3 area-weighted receiver-plane PCF instead of a single point lookup.")]
         public BoolParameter virtualShadowMapPCF = new(false);
         [HideInInspector, Tooltip("Legacy serialized option; UE directional output uses SMRT or point visibility and scene temporal reconstruction.")]
         public BoolParameter virtualShadowMapStochasticFiltering = new(false);
@@ -83,7 +83,7 @@ namespace VividRP.Runtime
         public BoolParameter virtualShadowMapSMRT = new(true);
         [HideInInspector, Tooltip("Legacy value. UE STBN uses the frame index directly.")]
         public BoolParameter virtualShadowMapSMRTJointSampling = new(false);
-        [HideInInspector, Tooltip("Legacy serialized option; UE directional output uses SMRT or point visibility and scene temporal reconstruction.")]
+        [Tooltip("When Screen Space Denoise is active without temporal AA (TAA/TSR/DLSS/FSR3/STP), accumulate a short depth/normal-validated temporal shadow history for SMRT.")]
         public BoolParameter virtualShadowMapSMRTTemporalDenoise = new(false);
         [Tooltip("Use current-frame wave votes to stop after one ray in uniformly lit regions or at least two rays in uniformly shadowed regions. Mixed waves keep the full budget. Invalid ray samples are skipped. Independent of temporal denoising; may change penumbra noise.")]
         public BoolParameter virtualShadowMapSMRTAdaptiveRays = new(true);

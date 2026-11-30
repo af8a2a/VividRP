@@ -512,7 +512,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMReceiverQuality = VirtualShadowMapReceiverQuality.BuildParameters(csmSettings, cameraData, shadowData.clipmaps.Resolution);
             m_VSMSMRTParameters = VirtualShadowMapReceiverQuality.BuildSMRTParameters(csmSettings, m_LightAngularDiameter);
             m_VSMSMRTSettings = VirtualShadowMapReceiverQuality.BuildSMRTSettings(csmSettings);
-            m_VSMReceiverParameters = new Vector4(0,
+            bool enableVSMPcf = csmSettings != null && csmSettings.virtualShadowMapPCF.value;
+            m_VSMReceiverParameters = new Vector4(enableVSMPcf ? 1.0f : 0.0f,
                 shadowData.depthBias, shadowData.slopeScaleDepthBias,
                 0);
             m_EnableBilateralDenoise = csmSettings != null && csmSettings.screenSpaceShadowDenoise.value;
@@ -554,12 +555,43 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_EnableAdaptiveRays = VirtualShadowMapReceiverQuality.BuildSMRTAdaptiveEnabled(
                     csmSettings, m_VSMSMRTParameters) && m_VSMAdaptiveKernel >= 0;
                 m_EnableTiledResolve = false;
-                // UE directional projection writes raw visibility. Scene TAA/TSR
-                // owns temporal reconstruction; no private VSM spatial/history filter.
-                m_EnableBilateralDenoise = false;
+                // Keep UE raw visibility when scene temporal AA (TAA/TSR/DLSS/FSR3/STP) is active.
+                // Without temporal AA, opt-in Screen Space Denoise enables edge-preserving bilateral
+                // filtering (and optional short-history temporal accumulation for SMRT).
+                bool allowVSMDenoise = ShouldEnableVSMDenoise(csmSettings, cameraData.additionalData)
+                    && m_VSMBilateralFilterHKernel >= 0
+                    && m_VSMBilateralFilterVKernel >= 0;
+                m_EnableBilateralDenoise = allowVSMDenoise;
                 m_EnableVSMTemporal = m_HasVSMHistory = false;
+                if (allowVSMDenoise
+                    && m_VSMTemporalKernel >= 0
+                    && cameraData.camera != null
+                    && ShouldEnableVSMTemporalDenoise(csmSettings, cameraData.additionalData, m_VSMSMRTParameters))
+                {
+                    PrepareVSMHistory(cameraData, frameData.GetOrCreate<VividTemporalData>(), csmSettings);
+                }
                 m_EnableBendComposite = false;
             }
+        }
+
+        internal static bool ShouldEnableVSMDenoise(
+            CascadedShadowSettingsVolume settings,
+            VividAdditionalCameraData additionalCameraData)
+        {
+            if (settings == null || !settings.screenSpaceShadowDenoise.value)
+                return false;
+            return additionalCameraData == null || !additionalCameraData.usesTemporalAntialiasing;
+        }
+
+        internal static bool ShouldEnableVSMTemporalDenoise(
+            CascadedShadowSettingsVolume settings,
+            VividAdditionalCameraData additionalCameraData,
+            Vector4 smrtParameters)
+        {
+            return ShouldEnableVSMDenoise(settings, additionalCameraData)
+                && settings.virtualShadowMapSMRTTemporalDenoise.value
+                && smrtParameters.x > 0.0f
+                && smrtParameters.w > 0.0f;
         }
 
         private void PrepareVSMHistory(VividCameraData cameraData, VividTemporalData temporal,

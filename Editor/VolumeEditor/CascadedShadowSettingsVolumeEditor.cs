@@ -30,7 +30,11 @@ namespace VividRP.Editor
         private static readonly GUIContent s_MaxShadowDistanceLabel =
             EditorGUIUtility.TrTextContent("Max Distance", "Maximum distance from the camera that receives cascaded directional shadows.");
         private static readonly GUIContent s_ScreenSpaceShadowDenoiseLabel =
-            EditorGUIUtility.TrTextContent("Screen Space Denoise", "Filters screen-space CSM shadows and VSM SMRT shadows. SMRT can also accumulate a short validated history.");
+            EditorGUIUtility.TrTextContent("Screen Space Denoise (No Temporal AA)", "Applies edge-preserving bilateral shadow filtering when the camera has no temporal AA (None/CMAA2). Ignored when TAA/TSR/DLSS/FSR3/STP is active.");
+        private static readonly GUIContent s_VirtualShadowMapPCFLabel =
+            EditorGUIUtility.TrTextContent("Hard Shadow 3x3 PCF", "When SMRT is disabled, filters directional VSM with 3x3 area-weighted receiver-plane PCF instead of a single point sample.");
+        private static readonly GUIContent s_VirtualShadowMapTemporalDenoiseLabel =
+            EditorGUIUtility.TrTextContent("Temporal Shadow History", "When Screen Space Denoise is active without temporal AA, accumulates up to 4 frames of depth/normal-validated SMRT history.");
         private static readonly GUIContent s_WorkingUnitLabel =
             EditorGUIUtility.TrTextContent("Working Unit", "Controls whether cascade splits are edited in meters or as a percentage of Max Distance.");
         private static readonly GUIContent s_CascadeCountLabel =
@@ -79,6 +83,8 @@ namespace VividRP.Editor
         private SerializedDataParameter m_VirtualShadowMapSMRTTexelDitherScale;
         private SerializedDataParameter m_VirtualShadowMapSMRTAdaptiveRayCount;
         private SerializedDataParameter m_VirtualShadowMapSMRT;
+        private SerializedDataParameter m_VirtualShadowMapPCF;
+        private SerializedDataParameter m_VirtualShadowMapSMRTTemporalDenoise;
         private SerializedDataParameter m_VirtualShadowMapSMRTJointSampling;
         private SerializedDataParameter m_VirtualShadowMapSMRTAdaptiveRays;
         private SerializedDataParameter m_VirtualShadowMapSMRTRayCount;
@@ -128,6 +134,8 @@ namespace VividRP.Editor
             m_VirtualShadowMapSMRTTexelDitherScale = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTTexelDitherScale));
             m_VirtualShadowMapSMRTAdaptiveRayCount = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTAdaptiveRayCount));
             m_VirtualShadowMapSMRT = Unpack(fetcher.Find(x => x.virtualShadowMapSMRT));
+            m_VirtualShadowMapPCF = Unpack(fetcher.Find(x => x.virtualShadowMapPCF));
+            m_VirtualShadowMapSMRTTemporalDenoise = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTTemporalDenoise));
             m_VirtualShadowMapSMRTJointSampling = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTJointSampling));
             m_VirtualShadowMapSMRTAdaptiveRays = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTAdaptiveRays));
             m_VirtualShadowMapSMRTRayCount = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTRayCount));
@@ -164,6 +172,7 @@ namespace VividRP.Editor
             PropertyField(m_VirtualShadowMapThrottleHistoryWeight);
             PropertyField(m_VirtualShadowMapThrottleMaxBias);
             PropertyField(m_VirtualShadowMapSMRT);
+            PropertyField(m_VirtualShadowMapPCF, s_VirtualShadowMapPCFLabel);
             PropertyField(m_VirtualShadowMapSMRTAdaptiveRays);
             PropertyField(m_VirtualShadowMapSMRTRayCount);
             PropertyField(m_VirtualShadowMapSMRTSamplesPerRay);
@@ -173,6 +182,7 @@ namespace VividRP.Editor
             PropertyField(m_VirtualShadowMapSMRTRayLengthScale);
             PropertyField(m_MaxShadowDistance, s_MaxShadowDistanceLabel);
             PropertyField(m_ScreenSpaceShadowDenoise, s_ScreenSpaceShadowDenoiseLabel);
+            PropertyField(m_VirtualShadowMapSMRTTemporalDenoise, s_VirtualShadowMapTemporalDenoiseLabel);
 
             DrawSectionHeader("Per Light");
             EditorGUILayout.HelpBox(

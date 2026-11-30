@@ -1132,11 +1132,25 @@ float ComputeCSMShadowBilateralWeight(float centerDepth, float3 centerNormal, ui
         return 0.0;
 
     float3 sampleNormal = DecodeVividNormalOct(_GBuffer1.Load(int3(sampleCoord, 0)).xy);
-    float centerLinearDepth = LinearEyeDepth(centerDepth, _ZBufferParams);
-    float sampleLinearDepth = LinearEyeDepth(sampleDepth, _ZBufferParams);
-    float depthWeight = exp(-abs(centerLinearDepth - sampleLinearDepth) * 4.0);
-    float normalWeight = pow(saturate(dot(centerNormal, sampleNormal)), 32.0);
-    return depthWeight * normalWeight;
+    float depthDelta;
+    if (abs(_ZBufferParams.z) + abs(_ZBufferParams.w) > 1.0e-8)
+    {
+        float centerLinearDepth = LinearEyeDepth(centerDepth, _ZBufferParams);
+        float sampleLinearDepth = LinearEyeDepth(sampleDepth, _ZBufferParams);
+        depthDelta = abs(centerLinearDepth - sampleLinearDepth) * 4.0;
+    }
+    else
+    {
+        depthDelta = abs(centerDepth - sampleDepth) * 64.0;
+    }
+    float depthWeight = exp(-min(depthDelta, 80.0));
+    float normalDot = saturate(dot(centerNormal, sampleNormal));
+    normalDot *= normalDot;
+    normalDot *= normalDot;
+    normalDot *= normalDot;
+    normalDot *= normalDot;
+    normalDot *= normalDot;
+    return depthWeight * normalDot;
 }
 
 float FilterCSMShadow(uint2 pixelCoord, int2 axis)

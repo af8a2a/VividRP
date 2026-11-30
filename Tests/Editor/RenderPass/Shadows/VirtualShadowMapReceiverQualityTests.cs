@@ -572,6 +572,324 @@ namespace VividRP.Editor.Tests
             finally { UnityEngine.Object.DestroyImmediate(settings); UnityEngine.Object.DestroyImmediate(go); }
         }
 
+        [Test]
+        public void VSMDenoiseGating_SkipsTemporalAAAndActivatesWithoutTemporalAAZeroAlloc()
+        {
+            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var go = new GameObject("VSM denoise gating test", typeof(Camera), typeof(VividAdditionalCameraData));
+            var camera = go.GetComponent<VividAdditionalCameraData>();
+            var activeSmrt = new Vector4(7, 8, 1.5f, 0.00436f);
+            try
+            {
+                camera.antialiasing = VividAntialiasingMode.None;
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.False);
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.False);
+
+                settings.screenSpaceShadowDenoise.value = true;
+                settings.virtualShadowMapSMRTTemporalDenoise.value = true;
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.True);
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.True);
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, Vector4.zero), Is.False);
+
+                camera.antialiasing = VividAntialiasingMode.CMAA2;
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.True);
+                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.True);
+
+                foreach (var temporalMode in new[]
+                {
+                    VividAntialiasingMode.TemporalAntiAliasing,
+                    VividAntialiasingMode.TemporalSuperResolution,
+                    VividAntialiasingMode.SpatialTemporalPostProcessing,
+                    VividAntialiasingMode.FidelityFXSuperResolution3,
+                })
+                {
+                    camera.antialiasing = temporalMode;
+                    Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.False);
+                    Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.False);
+                }
+
+                camera.antialiasing = VividAntialiasingMode.None;
+                for (int i = 0; i < 32; i++)
+                    CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                int enabled = 0;
+                for (int i = 0; i < 256; i++)
+                    if (CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt)) enabled++;
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+                Assert.That(enabled, Is.EqualTo(256));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); UnityEngine.Object.DestroyImmediate(settings); }
+        }
+
+        [Test]
+        public void VSMNonTAAFilterAndHardPCF_ExecuteCleanlyOnGPU()
+        {
+            Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
+            var shader = UnityEngine.Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+            var upload = UnityEngine.Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
+                "Packages/com.vivid.render-pipelines/Tests/Editor/RenderPass/Shadows/VirtualShadowMapSamplingTests.compute"));
+            Assert.That(shader, Is.Not.Null);
+            Assert.That(upload, Is.Not.Null);
+
+            const int width = 32;
+            const int height = 16;
+            const int res = 64;
+            const int pageSize = 16;
+            const int pagesPerAxis = res / pageSize;
+            const uint kValid = 0x80000000u;
+
+            var depthTex = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R32_SFloat) { enableRandomWrite = true };
+            var gb1Tex = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R16G16B16A16_SFloat) { enableRandomWrite = true };
+            var shadowTex = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R16_SFloat) { enableRandomWrite = true };
+            var filterTex = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R16_SFloat) { enableRandomWrite = true };
+            var histPrev = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R16G16B16A16_SFloat) { enableRandomWrite = true };
+            var histCurr = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R16G16B16A16_SFloat) { enableRandomWrite = true };
+            var depthHistPrev = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R32_SFloat) { enableRandomWrite = true };
+            var depthHistCurr = new RenderTexture(width, height, 0, UnityEngine.Experimental.Rendering.GraphicsFormat.R32_SFloat) { enableRandomWrite = true };
+            var pool = new RenderTexture(new RenderTextureDescriptor(pageSize, pageSize)
+            {
+                graphicsFormat = UnityEngine.Experimental.Rendering.GraphicsFormat.R32_UInt,
+                depthStencilFormat = UnityEngine.Experimental.Rendering.GraphicsFormat.None,
+                dimension = TextureDimension.Tex2DArray,
+                volumeDepth = 2,
+                enableRandomWrite = true,
+                msaaSamples = 1,
+            });
+            depthTex.Create(); gb1Tex.Create(); shadowTex.Create(); filterTex.Create();
+            histPrev.Create(); histCurr.Create(); depthHistPrev.Create(); depthHistCurr.Create();
+            pool.Create();
+
+            using var poolUploadBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pageSize * pageSize * 2, sizeof(uint));
+            using var pageTable = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pagesPerAxis * pagesPerAxis, sizeof(uint));
+            using var pageMeta = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pagesPerAxis * pagesPerAxis, sizeof(uint) * 4);
+            using var possibleLevels = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pagesPerAxis * pagesPerAxis, sizeof(uint));
+            using var physMasks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint) * 2);
+            using var pageOffsets = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(int) * 2);
+            using var pressure = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3, sizeof(uint) * 4);
+            using var projSet = new VirtualShadowMapProjectionSet();
+            using var cmd = new CommandBuffer();
+
+            bool ownsBlueNoise = BlueNoise.Instance == null;
+            BlueNoise.Initialize();
+            Vector4 prevZBufferParams = Shader.GetGlobalVector("_ZBufferParams");
+
+            try
+            {
+                // Populate uniform flat receiver plane (deviceDepth = 0.5, normal = +Y encoded in Oct = (0.5, 0.5))
+                var depthSrc = new Texture2D(width, height, UnityEngine.Experimental.Rendering.GraphicsFormat.R32_SFloat, UnityEngine.Experimental.Rendering.TextureCreationFlags.None);
+                var gb1Src = new Texture2D(width, height, UnityEngine.Experimental.Rendering.GraphicsFormat.R16G16B16A16_SFloat, UnityEngine.Experimental.Rendering.TextureCreationFlags.None);
+                var depthPixels = new float[width * height];
+                var gb1Pixels = new Color[width * height];
+                Array.Fill(depthPixels, 0.5f);
+                Array.Fill(gb1Pixels, new Color(0.5f, 0.5f, 0f, 1f));
+                depthSrc.SetPixelData(depthPixels, 0); depthSrc.Apply(false, false);
+                gb1Src.SetPixels(gb1Pixels); gb1Src.Apply(false, false);
+                Graphics.CopyTexture(depthSrc, depthTex);
+                Graphics.CopyTexture(gb1Src, gb1Tex);
+                UnityEngine.Object.DestroyImmediate(depthSrc);
+                UnityEngine.Object.DestroyImmediate(gb1Src);
+
+                // Populate physical page 0 (16x16x2) with a sharp vertical shadow edge at x = 8
+                // In reversed-Z, 0.99 is near the light (occluder -> shadowed) and 0.01 is far (clear -> lit).
+                var poolPixels = new uint[pageSize * pageSize * 2];
+                uint occluderDepth = math.asuint(0.99f);
+                uint clearDepth = math.asuint(0.01f);
+                for (int slice = 0; slice < 2; slice++)
+                    for (int y = 0; y < pageSize; y++)
+                        for (int x = 0; x < pageSize; x++)
+                            poolPixels[slice * pageSize * pageSize + y * pageSize + x] = x < pageSize / 2 ? occluderDepth : clearDepth;
+                poolUploadBuf.SetData(poolPixels);
+                int uploadK = upload.FindKernel("UploadUnifiedPool");
+                upload.SetBuffer(uploadK, "_TestStaticData", poolUploadBuf);
+                upload.SetTexture(uploadK, "_TestPhysicalPool", pool);
+                upload.Dispatch(uploadK, pageSize / 8, pageSize / 8, 2);
+
+                // Map all 16 virtual pages natively to physical page (0,0)
+                var pt = new uint[pagesPerAxis * pagesPerAxis];
+                Array.Fill(pt, kValid);
+                pageTable.SetData(pt);
+                pageMeta.SetData(new uint4[pagesPerAxis * pagesPerAxis]);
+                possibleLevels.SetData(new uint[pagesPerAxis * pagesPerAxis]);
+                physMasks.SetData(new[] { new uint2(uint.MaxValue, uint.MaxValue) });
+                pageOffsets.SetData(new[] { int2.zero });
+                pressure.SetData(new uint4[3]);
+
+                // Build a 1-level directional clipmap looking straight down (-Y) centered at origin
+                var layout = new VirtualShadowMapClipmapLayout();
+                layout.Update(Vector3.zero, Quaternion.Euler(90f, 0f, 0f), new Bounds(Vector3.zero, Vector3.one * 20f),
+                    50f, res, 6, 0f, 1ul, 2ul, 0f, null, 6, 100f);
+                projSet.PrepareClipmaps(layout);
+                projSet.Upload(cmd);
+                Graphics.ExecuteCommandBuffer(cmd);
+                cmd.Clear();
+
+                // Use a real Unity ortho camera looking down (-Y) so worldToCameraMatrix uses Unity's exact -Z handedness.
+                // Camera spans X in [0.14, 1.14] across page 2's midpoint X = 0.64 (texel 8); deviceDepth = 0.5 lands at y = 0.
+                var camGo = new GameObject("VSM GPU test camera", typeof(Camera));
+                Matrix4x4 camView, gpuProj;
+                try
+                {
+                    camGo.transform.SetPositionAndRotation(new Vector3(0.64f, 5.05f, 0f), Quaternion.Euler(90f, 0f, 0f));
+                    var testCam = camGo.GetComponent<Camera>();
+                    testCam.orthographic = true;
+                    testCam.orthographicSize = 0.25f;
+                    testCam.aspect = (float)width / height;
+                    testCam.nearClipPlane = 0.1f;
+                    testCam.farClipPlane = 10f;
+                    camView = testCam.worldToCameraMatrix;
+                    gpuProj = GL.GetGPUProjectionMatrix(testCam.projectionMatrix, true);
+                }
+                finally { UnityEngine.Object.DestroyImmediate(camGo); }
+                Matrix4x4 vp = gpuProj * camView;
+                Matrix4x4 invVP = vp.inverse;
+
+                int resolveK = shader.FindKernel("VSMShadowResolve");
+                int bilatHK = shader.FindKernel("VSMShadowBilateralFilterH");
+                int bilatVK = shader.FindKernel("VSMShadowBilateralFilterV");
+                int tempVK = shader.FindKernel("VSMShadowTemporalV");
+
+                shader.SetInt("_CSMOutputWidth", width);
+                shader.SetInt("_CSMOutputHeight", height);
+                shader.SetInt("_VSMPrototypeEnabled", 1);
+                shader.SetInt("_VSMPrototypeRequestEnabled", 0);
+                shader.SetInt("_VSMPrototypePageSize", pageSize);
+                shader.SetInt("_VSMPrototypeVirtualResolution", res);
+                shader.SetInt("_VSMPrototypePagesPerAxis", pagesPerAxis);
+                shader.SetInt("_VSMPrototypePhysicalPagesPerRow", 1);
+                shader.SetInt("_VSMProjectionCount", 1);
+                shader.SetInt("_VSMReceiverMaskEnabled", 0);
+                shader.SetInt("_VSMAvailableLevelHintsEnabled", 0);
+                shader.SetInt("_CSMFrameIndex", 1);
+                shader.SetMatrix("_CSMInvViewProjMatrix", invVP);
+                shader.SetMatrix("_VSMReceiverViewProjection", vp);
+                shader.SetMatrix("_VSMPreviousViewProjection", vp);
+                shader.SetMatrix("_VSMPreviousView", camView);
+                shader.SetMatrix("_VSMCurrentView", camView);
+                Shader.SetGlobalVector("_ZBufferParams", new Vector4(99f, 1f, 9.9f, 0.1f));
+                shader.SetVector("_VSMReceiverOffsetParameters", Vector4.zero);
+                shader.SetVector("_VSMReceiverViewForward", -camView.GetRow(2));
+                shader.SetVector("_VSMReceiverQuality", new Vector4(1, 0, 0, 0));
+                shader.SetVector("_VSMSMRTParameters", Vector4.zero);
+                shader.SetVector("_VSMSMRTSettings", Vector4.zero);
+                shader.SetVector("_VSMHistoryParameters", new Vector4(0, 0, 4, 0));
+
+                BlueNoise.Instance.Bind(cmd, shader, resolveK);
+                Graphics.ExecuteCommandBuffer(cmd);
+                cmd.Clear();
+
+                shader.SetTexture(resolveK, "_DepthTexture", depthTex);
+                shader.SetTexture(resolveK, "_GBuffer1", gb1Tex);
+                shader.SetTexture(resolveK, "_VSMPhysicalPagePool", pool);
+                shader.SetTexture(resolveK, "_DirectionalShadowTexture", shadowTex);
+                shader.SetBuffer(resolveK, "_VSMProjections", projSet.Buffer);
+                shader.SetBuffer(resolveK, "_VSMClipmapPageOffsets", pageOffsets);
+                shader.SetBuffer(resolveK, "_VSMPrototypePageTable", pageTable);
+                shader.SetBuffer(resolveK, "_VSMPrototypePageMetadata", pageMeta);
+                shader.SetBuffer(resolveK, "_VSMPossibleMappedLevels", possibleLevels);
+                shader.SetBuffer(resolveK, "_VSMPhysicalReceiverMasks", physMasks);
+                shader.SetBuffer(resolveK, "_VSMPagePressure", pressure);
+
+                float[] ReadShadow(RenderTexture rt)
+                {
+                    var req = AsyncGPUReadback.Request(rt, 0, TextureFormat.RFloat);
+                    req.WaitForCompletion();
+                    Assert.That(req.hasError, Is.False);
+                    return req.GetData<float>().ToArray();
+                }
+
+                // 1) Hard 1-tap mode (PCF = 0): strictly binary 0 or 1
+                shader.SetVector("_VSMReceiverParameters", new Vector4(0, 0, 0, 0));
+                shader.Dispatch(resolveK, width / 8, height / 8, 1);
+                float[] hard = ReadShadow(shadowTex);
+                int hardFrac = 0, hardZero = 0, hardOne = 0;
+                foreach (float v in hard)
+                {
+                    Assert.That(float.IsFinite(v), Is.True);
+                    if (v <= 0.001f) hardZero++;
+                    else if (v >= 0.999f) hardOne++;
+                    else hardFrac++;
+                }
+                Assert.That(hardZero, Is.GreaterThan(0));
+                Assert.That(hardOne, Is.GreaterThan(0));
+                Assert.That(hardFrac, Is.Zero, "Hard 1-tap mode must produce binary visibility.");
+
+                // 2) Hard 3x3 receiver-plane PCF mode (PCF = 1): smooth fractional transition at edge
+                shader.SetVector("_VSMReceiverParameters", new Vector4(1, 0, 0, 0));
+                shader.Dispatch(resolveK, width / 8, height / 8, 1);
+                float[] pcf = ReadShadow(shadowTex);
+                int pcfFrac = 0;
+                foreach (float v in pcf)
+                {
+                    Assert.That(v, Is.InRange(0f, 1f));
+                    if (v > 0.05f && v < 0.95f) pcfFrac++;
+                }
+                Assert.That(pcfFrac, Is.GreaterThan(0), "3x3 area-weighted PCF must produce fractional anti-aliased edge values.");
+
+                // 3) Bilateral H + V and Temporal V passes execute cleanly and produce bounded finite outputs
+                shader.SetTexture(bilatHK, "_DepthTexture", depthTex);
+                shader.SetTexture(bilatHK, "_GBuffer1", gb1Tex);
+                shader.SetTexture(bilatHK, "_CSMShadowFilterSource", shadowTex);
+                shader.SetTexture(bilatHK, "_CSMShadowFilterTexture", filterTex);
+                shader.Dispatch(bilatHK, width / 8, height / 8, 1);
+
+                shader.SetTexture(bilatVK, "_DepthTexture", depthTex);
+                shader.SetTexture(bilatVK, "_GBuffer1", gb1Tex);
+                shader.SetTexture(bilatVK, "_CSMShadowFilterSource", filterTex);
+                shader.SetTexture(bilatVK, "_CSMShadowFilterTexture", shadowTex);
+                shader.Dispatch(bilatVK, width / 8, height / 8, 1);
+                float[] bilat = ReadShadow(shadowTex);
+                int bilatFrac = 0;
+                foreach (float v in bilat)
+                {
+                    Assert.That(v, Is.InRange(0f, 1f));
+                    if (v > 0.05f && v < 0.95f) bilatFrac++;
+                }
+                Assert.That(bilatFrac, Is.GreaterThanOrEqualTo(pcfFrac), "Bilateral filter must preserve/smooth shadow edge without corruption.");
+
+                // Temporal V (2 frames: frame 1 seeds history, frame 2 reprojects and accumulates)
+                shader.SetTexture(tempVK, "_DepthTexture", depthTex);
+                shader.SetTexture(tempVK, "_GBuffer1", gb1Tex);
+                shader.SetTexture(tempVK, "_CSMShadowFilterSource", filterTex);
+                shader.SetTexture(tempVK, "_CSMShadowFilterTexture", shadowTex);
+                shader.SetBuffer(tempVK, "_VSMPagePressure", pressure);
+                shader.SetTexture(tempVK, "_VSMHistoryPrevious", histPrev);
+                shader.SetTexture(tempVK, "_VSMDepthPrevious", depthHistPrev);
+                shader.SetTexture(tempVK, "_VSMHistoryCurrent", histCurr);
+                shader.SetTexture(tempVK, "_VSMDepthCurrent", depthHistCurr);
+                shader.SetVector("_VSMHistoryParameters", new Vector4(0, 0, 4, 0));
+                shader.Dispatch(tempVK, width / 8, height / 8, 1);
+
+                shader.SetTexture(tempVK, "_VSMHistoryPrevious", histCurr);
+                shader.SetTexture(tempVK, "_VSMDepthPrevious", depthHistCurr);
+                shader.SetTexture(tempVK, "_VSMHistoryCurrent", histPrev);
+                shader.SetTexture(tempVK, "_VSMDepthCurrent", depthHistPrev);
+                shader.SetVector("_VSMHistoryParameters", new Vector4(1, 0, 4, 0));
+                shader.Dispatch(tempVK, width / 8, height / 8, 1);
+
+                float[] temporal = ReadShadow(shadowTex);
+                foreach (float v in temporal)
+                    Assert.That(v, Is.InRange(0f, 1f));
+            }
+            finally
+            {
+                Shader.SetGlobalVector("_ZBufferParams", prevZBufferParams);
+                if (ownsBlueNoise) BlueNoise.Cleanup();
+                UnityEngine.Object.DestroyImmediate(depthTex);
+                UnityEngine.Object.DestroyImmediate(gb1Tex);
+                UnityEngine.Object.DestroyImmediate(shadowTex);
+                UnityEngine.Object.DestroyImmediate(filterTex);
+                UnityEngine.Object.DestroyImmediate(histPrev);
+                UnityEngine.Object.DestroyImmediate(histCurr);
+                UnityEngine.Object.DestroyImmediate(depthHistPrev);
+                UnityEngine.Object.DestroyImmediate(depthHistCurr);
+                UnityEngine.Object.DestroyImmediate(pool);
+                UnityEngine.Object.DestroyImmediate(upload);
+                UnityEngine.Object.DestroyImmediate(shader);
+            }
+        }
+
         private static void RecordSMRT(CommandBuffer cmd, CascadedShadowSettingsVolume settings, ComputeShader shader)
         {
             cmd.Clear();

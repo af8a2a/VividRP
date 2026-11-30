@@ -127,6 +127,15 @@ Shader "VividRP/Material/Fabric/StockingSlab"
     {
         VividStockingSurfaceParams sp = VividCreateDefaultStockingSurfaceParams();
 
+        // Use fine per-pixel screen-space derivatives on Raster targets to avoid 2x2 quad
+        // filter-width stair-stepping along curved leg silhouettes (GPUDriven Compute already
+        // supplies exact analytical per-pixel barycentric derivatives in ctx.uv0Ddx/uv0Ddy).
+        VividSlabEvalContext evalCtx = ctx;
+        #if defined(VIVID_SLAB_TARGET_RASTER)
+        evalCtx.uv0Ddx = ddx_fine(ctx.uv0);
+        evalCtx.uv0Ddy = ddy_fine(ctx.uv0);
+        #endif
+
         float3 geomNormalWS = SafeNormalize(ctx.geometryNormalWS);
         float3 geomTangentWS = ctx.geometryTangentWS.xyz - geomNormalWS * dot(ctx.geometryTangentWS.xyz, geomNormalWS);
         float tangentLenSq = dot(geomTangentWS, geomTangentWS);
@@ -167,7 +176,7 @@ Shader "VividRP/Material/Fabric/StockingSlab"
         if (VIVID_SLAB_PARAM(ctx, _UseProceduralKnit) > 0.5f)
         {
             VividApplyProceduralStockingKnit(
-                ctx,
+                evalCtx,
                 VIVID_SLAB_PARAM(ctx, _ProceduralKnitScale),
                 VIVID_SLAB_PARAM(ctx, _ProceduralKnitStrength),
                 sp.stretchFactor,
@@ -177,12 +186,15 @@ Shader "VividRP/Material/Fabric/StockingSlab"
         }
 
         uint patternMode = (uint)round(VIVID_SLAB_PARAM(ctx, _ProceduralPatternMode));
+        float patternNormalVariance = 0.0f;
         float patternMask = VividEvaluateProceduralStockingPattern(
-            ctx,
+            evalCtx,
             patternMode,
             VIVID_SLAB_PARAM(ctx, _ProceduralPatternScale),
             VIVID_SLAB_PARAM(ctx, _ProceduralPatternWeight),
-            normalTS);
+            normalTS,
+            patternNormalVariance);
+        sp.patternNormalVariance = patternNormalVariance;
 
         float patternMapStrength = saturate(VIVID_SLAB_PARAM(ctx, _PatternMapStrength));
         if (patternMapStrength > 1e-4f)

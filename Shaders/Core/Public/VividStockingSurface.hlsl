@@ -42,6 +42,7 @@ struct VividStockingSurfaceParams
     // Opaque Lace / Seam / Embroidery Overlay
     float opaquePatternMask;         // [0, 1]: 1 = dense opaque lace/seam, 0 = sheer denier base
     float3 patternColor;             // Color of opaque lace/embroidery (defaults to stockingColor)
+    float patternNormalVariance;     // [0, 1]: filtered-out micro-cord slope variance for Specular AA
 
     // Geometry & Lighting Frame
     float ambientOcclusion;
@@ -79,6 +80,7 @@ VividStockingSurfaceParams VividCreateDefaultStockingSurfaceParams()
 
     p.opaquePatternMask = 0.0f;
     p.patternColor = float3(0.02f, 0.02f, 0.025f);
+    p.patternNormalVariance = 0.0f;
 
     p.ambientOcclusion = 1.0f;
     p.normalWS = float3(0.0f, 1.0f, 0.0f);
@@ -158,15 +160,80 @@ void VividApplyProceduralStockingKnit(
     ambientOcclusion *= lerp(1.0f, lerp(0.88f, 1.0f, fiberCrest), effStrength);
 }
 
-// Derivative-antialiased procedural lace / back-seam / diamond mesh pattern generator.
-// Returns opaque pattern mask in [0, 1] and perturbs normalTS along raised embroidery threads.
+// Zero-mean periodic first antiderivative of a 1D unit-period pulse of duty cycle w on [0, w):
+//   I1_tilde(x) = (1 - w) * x  for 0 <= x < w,  w * (1 - x)  for w <= x < 1.
+// Strictly periodic and bounded in [0, w*(1-w)], preventing FP32 cancellation at large UV tiling.
+float VividPeriodicPulseIntegral1(float t, float w)
+{
+    float x = frac(t);
+    return (x < w) ? ((1.0f - w) * x) : (w * (1.0f - x));
+}
+
+// Zero-mean periodic second antiderivative of the same 1D unit-period pulse:
+//   I2_hat(x) = 0.5*(1 - w)*x*(x - w)   for 0 <= x < w
+//             = -0.5*w*(x - w)*(x - 1)  for w <= x < 1
+// Continuous and C1-smooth everywhere with I2_hat(0) = I2_hat(w) = I2_hat(1) = 0.
+float VividPeriodicPulseIntegral2(float t, float w)
+{
+    float x = frac(t);
+    return (x < w)
+        ? (0.5f * (1.0f - w) * x * (x - w))
+        : (-0.5f * w * (x - w) * (x - 1.0f));
+}
+
+// Exact analytical Tent-filtered 1D periodic pulse centered at frac(coord) == 0.5 with duty cycle w.
+// Frequency response is sinc^2(pi * f) >= 0 (strictly non-negative: zero phase reversal, O(1/f^2) decay),
+// and smoothly clamps to exact area average w beyond f >= 1.0 to eliminate residual far-field ripple.
+float VividFilterPeriodicPulseTent(float coord, float w, float filterWidth)
+{
+    float duty = saturate(w);
+    float f = max(filterWidth, 1e-3f);
+    // Shift phase so the pulse [0, duty) is centered at frac(coord) == 0.5
+    float t = coord - 0.5f + 0.5f * duty;
+    float iPlus = VividPeriodicPulseIntegral2(t + f, duty);
+    float iMid = VividPeriodicPulseIntegral2(t, duty);
+    float iMinus = VividPeriodicPulseIntegral2(t - f, duty);
+    float tentAvg = saturate(duty + (iPlus - 2.0f * iMid + iMinus) * rcp(f * f));
+    // At f == 1.0, tentAvg is already exact duty; fade smoothly above f = 0.92 to kill <4% secondary lobe
+    float farFade = smoothstep(0.92f, 1.55f, f);
+    return lerp(tentAvg, duty, farFade);
+}
+
+// Exact analytical band-limited slope of a rounded cord centered at frac(coord) == 0.5.
+// Uses the continuous second difference of I1_tilde with effective kernel half-width
+// sqrt(f^2 + (0.5*w)^2), so it is C0-continuous across all cell boundaries, scale-invariant
+// at close range (peaks ~ +-1), and strictly band-limited to zero before Nyquist aliasing.
+float VividFilterPeriodicCordSlope(float coord, float w, float filterWidth, out float outAtten)
+{
+    float duty = max(saturate(w), 1e-3f);
+    float f = max(filterWidth, 1e-3f);
+    float halfW = 0.5f * duty;
+    float fNorm = sqrt(f * f + halfW * halfW);
+    float t = coord - 0.5f + halfW;
+    float i1Plus = VividPeriodicPulseIntegral1(t + fNorm, duty);
+    float i1Mid = VividPeriodicPulseIntegral1(t, duty);
+    float i1Minus = VividPeriodicPulseIntegral1(t - fNorm, duty);
+    // Peak magnitude at f -> 0 is 2.0 / duty; scale by -0.5 * duty to normalize near-field peak to +-1.0
+    float rawSlope = -halfW * (i1Plus - 2.0f * i1Mid + i1Minus) * rcp(fNorm * fNorm);
+    float sigma = 0.55f * f;
+    float gaussAtten = exp(-2.0f * (PI * sigma) * (PI * sigma));
+    float cutoff = 1.0f - smoothstep(0.55f, 0.95f, f);
+    outAtten = saturate(gaussAtten * cutoff);
+    return rawSlope * outAtten;
+}
+
+// Analytically antialiased procedural lace / back-seam / diamond mesh pattern generator.
+// Returns opaque pattern mask in [0, 1], perturbs normalTS along raised threads with anisotropic
+// band-limiting, and outputs filtered-out normal slope variance for Specular AA roughness compensation.
 float VividEvaluateProceduralStockingPattern(
     const VividSlabEvalContext ctx,
     uint patternMode,
     float patternScale,
     float patternWeight,
-    inout float3 normalTS)
+    inout float3 normalTS,
+    out float outNormalVariance)
 {
+    outNormalVariance = 0.0f;
     if (patternMode == VIVID_STOCKING_PATTERN_NONE || patternWeight <= 1e-4f)
         return 0.0f;
 
@@ -175,47 +242,75 @@ float VividEvaluateProceduralStockingPattern(
 
     if (patternMode == VIVID_STOCKING_PATTERN_BACK_SEAM)
     {
-        // Classic couture vertical back seam at u = 0.5 (or u = 0.0)
+        // Classic couture vertical back seam at u = 0.5 (isolated non-periodic strip)
         float distFromSeam = abs(ctx.uv0.x - 0.5f);
         float fw = max(length(float2(ctx.uv0Ddx.x, ctx.uv0Ddy.x)), 1e-4f);
         float halfWidth = 0.0085f;
         mask = 1.0f - smoothstep(halfWidth - fw, halfWidth + fw, distFromSeam);
-        float bevel = clamp((ctx.uv0.x - 0.5f) / max(halfWidth, 1e-4f), -1.0f, 1.0f) * mask;
+        float atten = 1.0f - smoothstep(halfWidth * 0.5f, halfWidth * 2.0f, fw);
+        float bevel = clamp((ctx.uv0.x - 0.5f) / max(halfWidth, 1e-4f), -1.0f, 1.0f) * mask * atten;
         gradTS = float2(bevel * 0.35f, 0.0f);
+        outNormalVariance = mask * (1.0f - atten * atten) * (0.5f * 0.35f * 0.35f);
     }
     else if (patternMode == VIVID_STOCKING_PATTERN_DIAMOND_MESH)
     {
+        // Anisotropic closed-form Tent-filtered diamond fishnet lattice along diagonal axes u = px+py, v = px-py
         float2 uvScale = float2(1.0f, 1.6f) * max(patternScale, 4.0f);
         float2 p = ctx.uv0 * uvScale;
-        float fw = max(max(length(ctx.uv0Ddx * uvScale), length(ctx.uv0Ddy * uvScale)), 1e-3f);
-        float aa = max(fw * 1.1f, 0.02f);
+        float2 dpDx = ctx.uv0Ddx * uvScale;
+        float2 dpDy = ctx.uv0Ddy * uvScale;
 
-        float d1 = abs(frac(p.x + p.y) - 0.5f) * 2.0f;
-        float d2 = abs(frac(p.x - p.y) - 0.5f) * 2.0f;
-        float dLine = min(d1, d2);
-        float lineThickness = 0.14f;
-        mask = 1.0f - smoothstep(lineThickness - aa, lineThickness + aa, dLine);
+        float u = p.x + p.y;
+        float v = p.x - p.y;
+        // Rotationally invariant L2 screen-space pixel footprint along each diagonal lattice axis
+        float fu = max(length(float2(dpDx.x + dpDx.y, dpDy.x + dpDy.y)) * 1.05f, 1e-3f);
+        float fv = max(length(float2(dpDx.x - dpDx.y, dpDy.x - dpDy.y)) * 1.05f, 1e-3f);
 
-        // Raised micro-cord bevel along diamond intersections
-        float ridge = smoothstep(lineThickness + aa, 0.0f, dLine);
-        gradTS = float2(
-            (d1 < d2 ? 1.0f : -1.0f) * (frac(p.x + p.y) - 0.5f),
-            (frac(p.x - p.y) - 0.5f)) * (ridge * 0.40f);
+        const float lineDuty = 0.14f;
+        float maskU = VividFilterPeriodicPulseTent(u, lineDuty, fu);
+        float maskV = VividFilterPeriodicPulseTent(v, lineDuty, fv);
+        // Probabilistic union of orthogonal filtered bands:
+        //   near: crisp diamond lattice (0 outside, 1 on cords & knots)
+        //   far:  exact linear area coverage 1 - (1 - 0.14)^2 = 0.2604 matching mipmapped texture reference
+        mask = saturate(maskU + maskV - maskU * maskV);
+
+        // Anisotropically band-limited rounded cord normals along perpendicular diagonal directions
+        float attenU = 0.0f;
+        float attenV = 0.0f;
+        float slopeU = VividFilterPeriodicCordSlope(u, lineDuty, fu, attenU);
+        float slopeV = VividFilterPeriodicCordSlope(v, lineDuty, fv, attenV);
+
+        const float bevelAmp = 0.26f;
+        const float2 nDirU = float2(0.70710678f, 0.70710678f);
+        const float2 nDirV = float2(0.70710678f, -0.70710678f);
+        gradTS = (nDirU * slopeU + nDirV * slopeV) * bevelAmp;
+
+        // Convert filtered-out cord normal variance into Specular AA roughness compensation
+        float lostVarU = maskU * (1.0f - attenU * attenU);
+        float lostVarV = maskV * (1.0f - attenV * attenV);
+        outNormalVariance = saturate((lostVarU + lostVarV) * (0.5f * bevelAmp * bevelAmp));
     }
     else if (patternMode == VIVID_STOCKING_PATTERN_LACE_MOTIF)
     {
-        // Ornamental diamond lattice + floral rosette nodes (classic sheer lace hosiery)
+        // Ornamental diamond lattice (Tent-filtered) + floral rosette medallion (band-limited to mean coverage)
         float2 uvScale = float2(1.0f, 1.5f) * max(patternScale, 4.0f);
         float2 p = ctx.uv0 * uvScale;
-        float fw = max(max(length(ctx.uv0Ddx * uvScale), length(ctx.uv0Ddy * uvScale)), 1e-3f);
+        float2 dpDx = ctx.uv0Ddx * uvScale;
+        float2 dpDy = ctx.uv0Ddy * uvScale;
+
+        float u = p.x + p.y;
+        float v = p.x - p.y;
+        float fu = max(length(float2(dpDx.x + dpDx.y, dpDy.x + dpDy.y)) * 1.05f, 1e-3f);
+        float fv = max(length(float2(dpDx.x - dpDx.y, dpDy.x - dpDy.y)) * 1.05f, 1e-3f);
+
+        const float trellisDuty = 0.085f;
+        float trellisU = VividFilterPeriodicPulseTent(u, trellisDuty, fu);
+        float trellisV = VividFilterPeriodicPulseTent(v, trellisDuty, fv);
+        float trellis = saturate(trellisU + trellisV - trellisU * trellisV);
+
+        // Rosette floral medallion centered in each diamond cell, faded to its analytical cell area (~0.135) past Nyquist
+        float fw = max(max(length(dpDx), length(dpDy)), 1e-3f);
         float aa = max(fw * 1.15f, 0.025f);
-
-        // Primary diagonal trellis
-        float d1 = abs(frac(p.x + p.y) - 0.5f) * 2.0f;
-        float d2 = abs(frac(p.x - p.y) - 0.5f) * 2.0f;
-        float trellis = 1.0f - smoothstep(0.085f - aa, 0.085f + aa, min(d1, d2));
-
-        // Rosette floral medallion centered in each diamond cell
         float2 cellCenter = frac(p) - 0.5f;
         float r = length(cellCenter);
         float angle = atan2(cellCenter.y, cellCenter.x);
@@ -223,19 +318,25 @@ float VividEvaluateProceduralStockingPattern(
         float outerPetal = 1.0f - smoothstep(petalRadius - aa, petalRadius + aa, r);
         float innerCutout = 1.0f - smoothstep(0.075f - aa, 0.075f + aa, r);
         float floralRing = saturate(outerPetal - innerCutout * 0.65f);
-
-        // Fine inner dot at medallion center
         float centerDot = 1.0f - smoothstep(0.042f - aa, 0.042f + aa, r);
-        mask = saturate(max(trellis, max(floralRing, centerDot)));
+        float rawMedallion = saturate(max(floralRing, centerDot));
+        float medallionFade = smoothstep(0.35f, 0.95f, fw);
+        float medallion = lerp(rawMedallion, 0.135f, medallionFade);
 
+        mask = saturate(trellis + medallion - trellis * medallion);
+
+        float normalAtten = 1.0f - smoothstep(0.22f, 0.65f, fw);
         float2 radialDir = r > 1e-4f ? (cellCenter / r) : 0.0f.xx;
-        gradTS = radialDir * (floralRing * 0.11f);
+        gradTS = radialDir * (floralRing * 0.11f * normalAtten);
+        outNormalVariance = medallion * (1.0f - normalAtten * normalAtten) * (0.5f * 0.11f * 0.11f);
     }
 
-    mask *= saturate(patternWeight);
-    if (mask > 1e-3f)
+    float weight = saturate(patternWeight);
+    mask *= weight;
+    outNormalVariance *= weight * weight;
+    if (dot(gradTS, gradTS) > 1e-6f)
     {
-        float3 patternNormalTS = SafeNormalize(float3(gradTS * saturate(patternWeight), 1.0f));
+        float3 patternNormalTS = SafeNormalize(float3(gradTS * weight, 1.0f));
         normalTS = VividBlendNormalRNM(normalTS, patternNormalTS);
     }
     return mask;
@@ -300,6 +401,14 @@ VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfacePa
     // Opaque embroidered lace is matte velvet-like so floral motifs never show harsh glossy glints
     float effectiveNylonRoughness = lerp(nylonRoughness, max(nylonRoughness, 0.72f), patternMask * 0.90f);
     float compositeRoughness = lerp(skinRoughness, effectiveNylonRoughness, fiberSpecBlend);
+    // Specular AA: fold filtered-out procedural cord normal variance into microfacet roughness
+    float normalVar = max(p.patternNormalVariance, 0.0f);
+    if (normalVar > 1e-6f)
+    {
+        float alpha = compositeRoughness * compositeRoughness;
+        float alphaSq = min(alpha * alpha + 2.0f * normalVar, 1.0f);
+        compositeRoughness = sqrt(sqrt(alphaSq));
+    }
     float compositeIor = lerp(clamp(p.skinIor, 1.25f, 1.65f), lerp(nylonIor, 1.38f, patternMask * 0.85f), fiberSpecBlend);
     float3 compositeSpecColor = lerp(1.0f.xxx, normalizedSpecTint, fiberSpecBlend);
 

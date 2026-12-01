@@ -954,18 +954,28 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private DiffuseSurface ReadDiffuseSurface(MeshletRenderer renderer)
         {
             var materials = renderer.sourceMaterials;
-            if ((m_DiffuseShader == null && m_SecondaryDiffuseShader == null) || materials.Count != 1)
+            if ((m_DiffuseShader == null && m_SecondaryDiffuseShader == null) || materials.Count == 0)
                 return default;
-            var material = materials[0];
-            if (material != null)
-                m_TrackedMaterialIds.Add(material.GetEntityId());
-            if (material == null || !IsSupportedDiffuseShader(material.shader)
-                || material.GetFloat(SurfaceId) != 0f || material.GetFloat(AlphaClipId) != 0f)
+            Material material = null;
+            int materialIndex = -1;
+            for (int i = 0; i < materials.Count; i++)
+            {
+                var candidate = materials[i];
+                if (candidate != null)
+                    m_TrackedMaterialIds.Add(candidate.GetEntityId());
+                if (material == null && candidate != null && IsSupportedDiffuseShader(candidate.shader)
+                    && candidate.GetFloat(SurfaceId) == 0f && candidate.GetFloat(AlphaClipId) == 0f)
+                {
+                    material = candidate;
+                    materialIndex = i;
+                }
+            }
+            if (material == null)
                 return default;
 
             var baseColor = GPUDrivenMaterialCompiler.ConvertMaterialColorForGPU(material.GetColor(BaseColorId));
             var proxies = renderer.materialProxies;
-            var proxy = proxies.Count > 0 ? proxies[0] : null;
+            var proxy = materialIndex >= 0 && materialIndex < proxies.Count ? proxies[materialIndex] : null;
             bool useProxyEmission = proxy != null && proxy.Model == GPUDrivenMaterialProxyModel.StandardLit && proxy.MaterialGraph == null;
             if (!useProxyEmission && material.HasProperty(EmissionMapId))
             {

@@ -630,6 +630,7 @@ void RunSdfCardSampledDirectLighting(uint3 id)
     if (packedNormal.a > 0.0f)
     {
         VividMeshSdfInstance instance = _MeshSdfInstances[instanceIndex];
+        VividMeshSdfField field = _MeshSdfFields[instance.fieldIndex];
         float3 r0 = instance.worldToLocal0.xyz;
         float3 r1 = instance.worldToLocal1.xyz;
         float3 r2 = instance.worldToLocal2.xyz;
@@ -637,16 +638,24 @@ void RunSdfCardSampledDirectLighting(uint3 id)
         float2 uv = (float2(id.xy) + 0.5f) / float2(size);
         float depth = albedoDepth.w;
         float3 relative = axis == 0u ? float3(depth, uv) : axis == 1u ? float3(uv.x, depth, uv.y) : float3(uv, depth);
-        float3 delta = lower + relative * extent
+        float3 normalLS = SafeNormalize(packedNormal.xyz * 2.0f - 1.0f);
+        float3 local = lower + relative * extent;
+#if !defined(VIVID_SDF_CARD_RAY_QUERY)
+        // Thin-shell card depths lie on the original mesh center plane (d = -0.5 * shellThickness);
+        // lift to the outer SDF shell surface (plus a quarter-voxel trilinear margin) before tracing
+        // SDF visibility so coarse thin-shell cards do not self-occlude on their own shell.
+        if (field.signMode == 2u)
+            local += normalLS * (0.5f * field.shellThickness + 0.25f * field.originAndVoxelSize.w);
+#endif
+        float3 delta = local
             - float3(instance.worldToLocal0.w, instance.worldToLocal1.w, instance.worldToLocal2.w);
         float3 c0 = cross(r1, r2);
         float3 position = (c0 * delta.x + cross(r2, r0) * delta.y + cross(r0, r1) * delta.z) / dot(r0, c0);
-        float3 normalLS = packedNormal.xyz * 2.0f - 1.0f;
         float3 normal = SafeNormalize(r0 * normalLS.x + r1 * normalLS.y + r2 * normalLS.z);
         VividMeshSdfHit hit = (VividMeshSdfHit)0;
         hit.normalWS = normal;
         hit.instanceIndex = instanceIndex;
-        hit.signMode = _MeshSdfFields[instance.fieldIndex].signMode;
+        hit.signMode = field.signMode;
         float3 albedo = saturate(albedoDepth.rgb);
         surface.albedoAndValid.rgb = albedo;
         if (all(isfinite(position)))

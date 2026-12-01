@@ -17,21 +17,7 @@ namespace VividRP.Runtime.RenderPass.Core
 #endif
         private const int ThreadGroupSizeX = 8;
         private const int ThreadGroupSizeY = 8;
-        private const int ScreenSpaceShadowTileSize = 16;
-        private const int IndirectDispatchArgsElementCount = 3;
-        private const int BendWaveSize = 64;
-        private const int BendMaxDispatchCount = 8;
         private const string KernelName = "CSMShadowResolve";
-        private const string ClearTilesKernelName = "CSMShadowClearTiles";
-        private const string ClassifyTilesKernelName = "CSMShadowClassifyTiles";
-        private const string ResolveTilesKernelName = "CSMShadowResolveTiles";
-        private const string CopyFilterSourceKernelName = "CSMShadowCopyFilterSource";
-        private const string BilateralFilterHKernelName = "CSMShadowBilateralFilterH";
-        private const string BilateralFilterVKernelName = "CSMShadowBilateralFilterV";
-        private const string BendCompositeLowKernelName = "CSMShadowBendCompositeLow";
-        private const string BendCompositeMediumKernelName = "CSMShadowBendCompositeMedium";
-        private const string BendCompositeHighKernelName = "CSMShadowBendCompositeHigh";
-        private const string BendCompositeVeryHighKernelName = "CSMShadowBendCompositeVeryHigh";
 
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int GBuffer1Id = Shader.PropertyToID("_GBuffer1");
@@ -50,8 +36,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int VSMPrototypePhysicalPagesPerRowId = Shader.PropertyToID("_VSMPrototypePhysicalPagesPerRow");
         private static readonly int VSMPrototypePageTableEntryCountId = Shader.PropertyToID("_VSMPrototypePageTableEntryCount");
         private static readonly int DirectionalShadowTextureId = Shader.PropertyToID("_DirectionalShadowTexture");
-        private static readonly int CSMShadowTileListId = Shader.PropertyToID("_CSMShadowTileList");
-        private static readonly int CSMShadowDispatchIndirectArgsId = Shader.PropertyToID("_CSMShadowDispatchIndirectArgs");
         private static readonly int CSMShadowFilterSourceId = Shader.PropertyToID("_CSMShadowFilterSource");
         private static readonly int CSMShadowFilterTextureId = Shader.PropertyToID("_CSMShadowFilterTexture");
         private static readonly int CSMViewProjMatricesId = Shader.PropertyToID("_CSMViewProjMatrices");
@@ -77,82 +61,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int CSMPCSSMinFilterMaxAngularDiameterId = Shader.PropertyToID("_CSMPCSSMinFilterMaxAngularDiameter");
         private static readonly int CSMPCSSBlockerSearchAngularDiameterId = Shader.PropertyToID("_CSMPCSSBlockerSearchAngularDiameter");
         private static readonly int CSMPCSSBlockerSamplingClumpExponentId = Shader.PropertyToID("_CSMPCSSBlockerSamplingClumpExponent");
-        private static readonly int CSMBendLightCoordinateId = Shader.PropertyToID("_CSMBendLightCoordinate");
-        private static readonly int CSMBendWaveOffsetId = Shader.PropertyToID("_CSMBendWaveOffset");
-        private static readonly int CSMBendDepthTextureSizeId = Shader.PropertyToID("_CSMBendDepthTextureSize");
-        private static readonly int CSMBendViewProjMatrixId = Shader.PropertyToID("_CSMBendViewProjMatrix");
-        private static readonly int CSMBendMaxRayDistanceId = Shader.PropertyToID("_CSMBendMaxRayDistance");
-        private static readonly int CSMBendSurfaceThicknessId = Shader.PropertyToID("_CSMBendSurfaceThickness");
-        private static readonly int CSMBendBilinearThresholdId = Shader.PropertyToID("_CSMBendBilinearThreshold");
-        private static readonly int CSMBendShadowContrastId = Shader.PropertyToID("_CSMBendShadowContrast");
-        private static readonly int CSMBendIgnoreEdgePixelsId = Shader.PropertyToID("_CSMBendIgnoreEdgePixels");
-        private static readonly int CSMBendUsePrecisionOffsetId = Shader.PropertyToID("_CSMBendUsePrecisionOffset");
-        private static readonly int CSMBendBilinearSamplingOffsetModeId = Shader.PropertyToID("_CSMBendBilinearSamplingOffsetMode");
-
-        private static readonly string[] s_BendCompositeKernelNames =
-        {
-            BendCompositeLowKernelName,
-            BendCompositeMediumKernelName,
-            BendCompositeHighKernelName,
-            BendCompositeVeryHighKernelName
-        };
-
-        internal struct BendDispatchData
-        {
-            public Vector3Int WaveCount;
-            public Vector2Int WaveOffset;
-        }
-
-        internal readonly struct BendDispatchList
-        {
-            public BendDispatchList(Vector4 lightCoordinate, BendDispatchData[] dispatches, int dispatchCount)
-            {
-                LightCoordinate = lightCoordinate;
-                Dispatches = dispatches;
-                DispatchCount = dispatchCount;
-            }
-
-            public Vector4 LightCoordinate { get; }
-
-            public BendDispatchData[] Dispatches { get; }
-
-            public int DispatchCount { get; }
-        }
-
-        internal readonly struct BendQualitySettings
-        {
-            public BendQualitySettings(
-                float surfaceThickness,
-                float bilinearThreshold,
-                float shadowContrast,
-                float maxRayDistance = VividAdditionalLightData.DefaultDirLightBendSSSMaxRayDistance,
-                bool ignoreEdgePixels = false,
-                bool usePrecisionOffset = false,
-                bool bilinearSamplingOffsetMode = false)
-            {
-                SurfaceThickness = surfaceThickness;
-                BilinearThreshold = bilinearThreshold;
-                ShadowContrast = shadowContrast;
-                MaxRayDistance = maxRayDistance;
-                IgnoreEdgePixels = ignoreEdgePixels;
-                UsePrecisionOffset = usePrecisionOffset;
-                BilinearSamplingOffsetMode = bilinearSamplingOffsetMode;
-            }
-
-            public float SurfaceThickness { get; }
-
-            public float BilinearThreshold { get; }
-
-            public float ShadowContrast { get; }
-
-            public float MaxRayDistance { get; }
-
-            public bool IgnoreEdgePixels { get; }
-
-            public bool UsePrecisionOffset { get; }
-
-            public bool BilinearSamplingOffsetMode { get; }
-        }
 
         [RenderGraphResource(Name = "Depth", Access = AccessFlags.Read)]
         private RenderGraphTexture m_DepthTexture;
@@ -165,14 +73,6 @@ namespace VividRP.Runtime.RenderPass.Core
 
         [RenderGraphResource(Name = "DirectionalShadowTexture", Access = AccessFlags.Write)]
         private RenderGraphTexture m_DirectionalShadowTexture;
-
-        [RenderGraphResource(Name = "CSMShadowTileList", Access = AccessFlags.ReadWrite)]
-        [TransientResource]
-        private RenderGraphBuffer m_TileListBuffer;
-
-        [RenderGraphResource(Name = "CSMShadowDispatchIndirectArgs", Access = AccessFlags.ReadWrite)]
-        [TransientResource]
-        private RenderGraphBuffer m_DispatchIndirectArgsBuffer;
 
         [RenderGraphResource(Name = "CSMShadowFilterTexture", Access = AccessFlags.ReadWrite)]
         [TransientResource]
@@ -224,20 +124,10 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private ComputeShader m_ResolveCompute;
         private int m_Kernel = -1;
-        private int m_ClearTilesKernel = -1;
-        private int m_ClassifyTilesKernel = -1;
-        private int m_ResolveTilesKernel = -1;
-        private int m_CopyFilterSourceKernel = -1;
-        private int m_BilateralFilterHKernel = -1;
-        private int m_BilateralFilterVKernel = -1;
         private int m_VSMBilateralFilterHKernel = -1;
         private int m_VSMBilateralFilterVKernel = -1;
-        private readonly int[] m_BendCompositeKernels = { -1, -1, -1, -1 };
-        private readonly BendDispatchData[] m_BendDispatches = new BendDispatchData[BendMaxDispatchCount];
         private bool m_IsActive;
-        private bool m_EnableTiledResolve;
         private bool m_EnableBilateralDenoise;
-        private bool m_EnableBendComposite;
         private bool m_VirtualShadowMapPrototypeActive;
         private Vector4 m_VSMReceiverParameters;
         private Vector4 m_VSMReceiverQuality;
@@ -248,14 +138,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private BufferHandle m_VirtualShadowMapPrototypePageMetadata;
         private int m_DispatchGroupCountX = 1;
         private int m_DispatchGroupCountY = 1;
-        private int m_TileCountX = 1;
-        private int m_TileCountY = 1;
         private Matrix4x4 m_ViewProjMatrix = Matrix4x4.identity;
         private Matrix4x4 m_InvViewProjMatrix = Matrix4x4.identity;
-        private BendDispatchList m_BendDispatchList;
-        private BendQualitySettings m_BendQualitySettings = ResolveBendQualitySettings(
-            (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Low);
-        private Vector4 m_BendDepthTextureSize = Vector4.zero;
         private Vector4 m_LightDirectionWS;
 
         // Cached shadow data for shader upload
@@ -285,7 +169,6 @@ namespace VividRP.Runtime.RenderPass.Core
         public CSMShadowResolvePass()
         {
             profilingSampler = new ProfilingSampler(nameof(CSMShadowResolvePass));
-            m_BendDispatchList = CreateEmptyBendDispatchList();
             m_DepthTexture = RenderGraphTexture.CreateInput("Depth", GraphicsFormat.None, DepthBits.Depth32);
             m_GBuffer1 = RenderGraphTexture.CreateInput("GBuffer1", GraphicsFormat.A2B10G10R10_UNormPack32);
             m_CSMShadowAtlas = RenderGraphTexture.CreateInput("CSMShadowAtlas", GraphicsFormat.None, DepthBits.Depth16);
@@ -298,17 +181,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DirectionalShadowTexture.desc.FilterMode = FilterMode.Point;
             m_DirectionalShadowTexture.desc.WrapMode = TextureWrapMode.Clamp;
             m_DirectionalShadowTexture.desc.EnableRandomWrite = true;
-            m_TileListBuffer = RenderGraphBuffer.CreateStructured("CSMShadowTileList", 1, sizeof(uint));
-            m_DispatchIndirectArgsBuffer = new RenderGraphBuffer
-            {
-                desc = new RenderGraphBufferDesc
-                {
-                    Count = IndirectDispatchArgsElementCount,
-                    Stride = sizeof(uint),
-                    Target = GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments,
-                    Name = "CSMShadowDispatchIndirectArgs"
-                }
-            };
             m_FilterTexture = RenderGraphTexture.CreateOutput("CSMShadowFilterTexture", GraphicsFormat.R16_SFloat);
             m_FilterTexture.desc.ClearBuffer = true;
             m_FilterTexture.desc.ClearColor = Color.white;
@@ -329,12 +201,6 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             m_Kernel = FindKernelOrInvalid(m_ResolveCompute, KernelName);
-            m_ClearTilesKernel = FindKernelOrInvalid(m_ResolveCompute, ClearTilesKernelName);
-            m_ClassifyTilesKernel = FindKernelOrInvalid(m_ResolveCompute, ClassifyTilesKernelName);
-            m_ResolveTilesKernel = FindKernelOrInvalid(m_ResolveCompute, ResolveTilesKernelName);
-            m_CopyFilterSourceKernel = FindKernelOrInvalid(m_ResolveCompute, CopyFilterSourceKernelName);
-            m_BilateralFilterHKernel = FindKernelOrInvalid(m_ResolveCompute, BilateralFilterHKernelName);
-            m_BilateralFilterVKernel = FindKernelOrInvalid(m_ResolveCompute, BilateralFilterVKernelName);
             m_VSMBilateralFilterHKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowBilateralFilterH");
             m_VSMBilateralFilterVKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowBilateralFilterV");
             m_VSMTemporalKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowTemporalV");
@@ -345,9 +211,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMHintsKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowResolveHints");
             m_VSMAdaptiveHintsKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowResolveAdaptiveHints");
             m_VSMLocalResolveKernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalKernelName);
-
-            for (var i = 0; i < s_BendCompositeKernelNames.Length; i++)
-                m_BendCompositeKernels[i] = FindKernelOrInvalid(m_ResolveCompute, s_BendCompositeKernelNames[i]);
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -356,21 +219,16 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ShadowHistory = m_ShadowDepthHistory = null;
             m_ShadowHistoryState = null;
             m_IsActive = false;
-            m_EnableTiledResolve = false;
             m_EnableBilateralDenoise = false;
-            m_EnableBendComposite = false;
             m_VirtualShadowMapPrototypeActive = false;
             m_VSMPhysicalPagePool = default;
 
             m_VirtualShadowMapPrototypePageTable = default;
             m_VirtualShadowMapPrototypePageMetadata = default;
             m_LightDirectionWS = Vector4.zero;
-            m_BendDispatchList = CreateEmptyBendDispatchList();
-            m_BendDepthTextureSize = Vector4.zero;
             m_ViewProjMatrix = Matrix4x4.identity;
             m_InvViewProjMatrix = Matrix4x4.identity;
             m_ShadowQuality = (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Low;
-            m_BendQualitySettings = ResolveBendQualitySettings(m_ShadowQuality);
             m_LightAngularDiameter = VividAdditionalLightData.DefaultCelestialBodyAngularDiameter;
             m_FrameIndex = 0;
             m_SMRTSampleIndexOffset = 0;
@@ -392,13 +250,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_DirectionalShadowTexture.Resize(width, height);
             m_FilterTexture.Resize(width, height);
-            m_BendDepthTextureSize = CreateBendDepthTextureSize(width, height);
             m_DispatchGroupCountX = CoreUtils.DivRoundUp(width, ThreadGroupSizeX);
             m_DispatchGroupCountY = CoreUtils.DivRoundUp(height, ThreadGroupSizeY);
-            m_TileCountX = CoreUtils.DivRoundUp(width, ScreenSpaceShadowTileSize);
-            m_TileCountY = CoreUtils.DivRoundUp(height, ScreenSpaceShadowTileSize);
-            ResizeStructuredBuffer(m_TileListBuffer, Mathf.Max(1, m_TileCountX * m_TileCountY), sizeof(uint));
-            ResizeIndirectArgsBuffer(m_DispatchIndirectArgsBuffer);
 
             var shadowData = frameData.GetOrCreate<VividShadowData>();
             m_LevelHintShadowData = shadowData;
@@ -476,34 +329,6 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_PCSSMinFilterMaxAngularDiameter = additionalLightData.dirLightPCSSMinFilterMaxAngularDiameter;
                     m_PCSSBlockerSearchAngularDiameter = additionalLightData.dirLightPCSSBlockerSearchAngularDiameter;
                     m_PCSSBlockerSamplingClumpExponent = additionalLightData.dirLightPCSSBlockerSamplingClumpExponent;
-                    if (IsUnrealScreenSpaceShadowQuality(m_ShadowQuality))
-                    {
-                        m_BendQualitySettings = new BendQualitySettings(
-                            additionalLightData.dirLightBendSSSSurfaceThickness,
-                            additionalLightData.dirLightBendSSSBilinearThreshold,
-                            additionalLightData.dirLightBendSSSShadowContrast,
-                            additionalLightData.dirLightBendSSSMaxRayDistance,
-                            additionalLightData.dirLightBendSSSIgnoreEdgePixels,
-                            additionalLightData.dirLightBendSSSUsePrecisionOffset,
-                            additionalLightData.dirLightBendSSSBilinearSamplingOffsetMode);
-                    }
-                }
-
-                if (!IsUnrealScreenSpaceShadowQuality(m_ShadowQuality))
-                    m_BendQualitySettings = ResolveBendQualitySettings(m_ShadowQuality);
-                if (IsUnrealScreenSpaceShadowQuality(m_ShadowQuality))
-                {
-                    m_BendDispatchList = BuildBendDispatchList(
-                        m_BendDispatches,
-                        m_ViewProjMatrix * m_LightDirectionWS,
-                        new Vector2Int(width, height),
-                        Vector2Int.zero,
-                        new Vector2Int(width, height));
-                    m_EnableBendComposite = m_BendDispatchList.DispatchCount > 0
-                        && GetBendCompositeKernel() >= 0
-                        && width > 0
-                        && height > 0
-                        && m_LightDirectionWS.sqrMagnitude > 1.0e-6f;
                 }
             }
 
@@ -517,8 +342,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 shadowData.depthBias, shadowData.slopeScaleDepthBias,
                 0);
             m_EnableBilateralDenoise = csmSettings != null && csmSettings.screenSpaceShadowDenoise.value;
-            m_EnableTiledResolve = IsVividTiledPCSSQuality(m_ShadowQuality)
-                && CanUseTiledResolveKernels();
 
             if (VirtualShadowMapPrototypeRuntime.EnsurePhysicalPageForBinding())
             {
@@ -554,7 +377,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_VirtualShadowMapPrototypeActive = true;
                 m_EnableAdaptiveRays = VirtualShadowMapReceiverQuality.BuildSMRTAdaptiveEnabled(
                     csmSettings, m_VSMSMRTParameters) && m_VSMAdaptiveKernel >= 0;
-                m_EnableTiledResolve = false;
                 // Keep UE raw visibility when scene temporal AA (TAA/TSR/DLSS/FSR3/STP) is active.
                 // Without temporal AA, opt-in Screen Space Denoise enables edge-preserving bilateral
                 // filtering (and optional short-history temporal accumulation for SMRT).
@@ -570,7 +392,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 {
                     PrepareVSMHistory(cameraData, frameData.GetOrCreate<VividTemporalData>(), csmSettings);
                 }
-                m_EnableBendComposite = false;
             }
         }
 
@@ -707,18 +528,7 @@ namespace VividRP.Runtime.RenderPass.Core
             // fallback CSM output to SMRT history or use it for the next ray budget.
             m_EnableVSMTemporal &= VirtualShadowMapPrototypeRuntime.IsFrameActive;
 
-            if (m_EnableTiledResolve
-                && m_TileListBuffer?.innerHandle.IsValid() == true
-                && m_DispatchIndirectArgsBuffer?.innerHandle.IsValid() == true)
-            {
-                RecordTiledScreenSpaceResolve(cmd);
-            }
-            else
-            {
-                RecordFullScreenCSMResolve(context);
-            }
-
-            RecordBendScreenSpaceContactShadow(cmd);
+            RecordFullScreenCSMResolve(context);
             if (m_VirtualShadowMapPrototypeActive && VirtualShadowMapPrototypeRuntime.IsFrameActive)
                 VirtualShadowMapPrototypeRuntime.MarkReceiverResolveProduced(
                     m_CameraEntityId, m_FrameIndex);
@@ -740,23 +550,13 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LevelHintShadowData = null;
             m_ResolveCompute = null;
             m_Kernel = -1;
-            m_ClearTilesKernel = -1;
-            m_ClassifyTilesKernel = -1;
-            m_ResolveTilesKernel = -1;
-            m_CopyFilterSourceKernel = -1;
-            m_BilateralFilterHKernel = -1;
-            m_BilateralFilterVKernel = -1;
             m_VSMBilateralFilterHKernel = -1;
             m_VSMBilateralFilterVKernel = -1;
-            for (var i = 0; i < m_BendCompositeKernels.Length; i++)
-                m_BendCompositeKernels[i] = -1;
             m_EnableVSMTemporal = m_HasVSMHistory = m_EnableAdaptiveRays = false;
             m_ShadowHistory = m_ShadowDepthHistory = null;
             m_ShadowHistoryState = null;
             m_IsActive = false;
-            m_EnableTiledResolve = false;
             m_EnableBilateralDenoise = false;
-            m_EnableBendComposite = false;
             m_VirtualShadowMapPrototypeActive = false;
             m_VSMPhysicalPagePool = default;
 
@@ -764,13 +564,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VirtualShadowMapPrototypePageMetadata = default;
             m_DispatchGroupCountX = 1;
             m_DispatchGroupCountY = 1;
-            m_TileCountX = 1;
-            m_TileCountY = 1;
             m_FrameIndex = 0;
             m_SMRTSampleIndexOffset = 0;
             m_CameraEntityId = 0ul;
-            m_BendDispatchList = CreateEmptyBendDispatchList();
-            m_BendDepthTextureSize = Vector4.zero;
             m_ViewProjMatrix = Matrix4x4.identity;
             m_InvViewProjMatrix = Matrix4x4.identity;
             m_CascadeWorldTexelSizes = Vector4.zero;
@@ -852,86 +648,6 @@ namespace VividRP.Runtime.RenderPass.Core
         }
 #endif
 
-        private void RecordTiledScreenSpaceResolve(ComputeCommandBuffer cmd)
-        {
-            BindShadowParameters(cmd);
-
-            BindTileBuffers(cmd, m_ClearTilesKernel);
-            cmd.DispatchCompute(m_ResolveCompute, m_ClearTilesKernel, 1, 1, 1);
-
-            BindCommonTextures(cmd, m_ClassifyTilesKernel);
-            BindTileBuffers(cmd, m_ClassifyTilesKernel);
-            cmd.DispatchCompute(m_ResolveCompute, m_ClassifyTilesKernel, m_TileCountX, m_TileCountY, 1);
-
-            BindCommonTextures(cmd, m_ResolveTilesKernel);
-            BindTileBuffers(cmd, m_ResolveTilesKernel);
-            cmd.DispatchCompute(m_ResolveCompute, m_ResolveTilesKernel, m_DispatchIndirectArgsBuffer, 0);
-
-            if (!m_EnableBilateralDenoise || m_FilterTexture?.innerHandle.IsValid() != true)
-                return;
-
-            BindFilterTextures(cmd, m_CopyFilterSourceKernel, m_DirectionalShadowTexture, m_FilterTexture);
-            cmd.DispatchCompute(m_ResolveCompute, m_CopyFilterSourceKernel, m_DispatchGroupCountX, m_DispatchGroupCountY, 1);
-
-            BindFilterTextures(cmd, m_BilateralFilterHKernel, m_DirectionalShadowTexture, m_FilterTexture);
-            BindTileBuffers(cmd, m_BilateralFilterHKernel);
-            cmd.DispatchCompute(m_ResolveCompute, m_BilateralFilterHKernel, m_DispatchIndirectArgsBuffer, 0);
-
-            BindFilterTextures(cmd, m_BilateralFilterVKernel, m_FilterTexture, m_DirectionalShadowTexture);
-            BindTileBuffers(cmd, m_BilateralFilterVKernel);
-            cmd.DispatchCompute(m_ResolveCompute, m_BilateralFilterVKernel, m_DispatchIndirectArgsBuffer, 0);
-        }
-
-        private void RecordBendScreenSpaceContactShadow(ComputeCommandBuffer cmd)
-        {
-            if (!m_EnableBendComposite || m_BendDispatchList.DispatchCount <= 0)
-                return;
-
-            var kernel = GetBendCompositeKernel();
-            if (kernel < 0)
-                return;
-
-            BindBendCompositeParameters(cmd, kernel);
-
-            for (var dispatchIndex = 0; dispatchIndex < m_BendDispatchList.DispatchCount; dispatchIndex++)
-            {
-                var dispatch = m_BendDispatchList.Dispatches[dispatchIndex];
-                if (dispatch.WaveCount.x <= 0 || dispatch.WaveCount.y <= 0 || dispatch.WaveCount.z <= 0)
-                    continue;
-
-                cmd.SetComputeVectorParam(
-                    m_ResolveCompute,
-                    CSMBendWaveOffsetId,
-                    new Vector4(dispatch.WaveOffset.x, dispatch.WaveOffset.y, 0.0f, 0.0f));
-                cmd.DispatchCompute(
-                    m_ResolveCompute,
-                    kernel,
-                    dispatch.WaveCount.x,
-                    dispatch.WaveCount.y,
-                    dispatch.WaveCount.z);
-            }
-        }
-
-        private void BindBendCompositeParameters(ComputeCommandBuffer cmd, int kernel)
-        {
-            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, DepthTextureId, m_DepthTexture.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, DirectionalShadowTextureId, m_DirectionalShadowTexture.innerHandle);
-            cmd.SetComputeIntParam(m_ResolveCompute, CSMOutputWidthId, m_DirectionalShadowTexture.desc.Width);
-            cmd.SetComputeIntParam(m_ResolveCompute, CSMOutputHeightId, m_DirectionalShadowTexture.desc.Height);
-            cmd.SetComputeVectorParam(m_ResolveCompute, CSMBendLightCoordinateId, m_BendDispatchList.LightCoordinate);
-            cmd.SetComputeVectorParam(m_ResolveCompute, CSMBendDepthTextureSizeId, m_BendDepthTextureSize);
-            cmd.SetComputeMatrixParam(m_ResolveCompute, CSMBendViewProjMatrixId, m_ViewProjMatrix);
-            cmd.SetComputeMatrixParam(m_ResolveCompute, CSMInvViewProjMatrixId, m_InvViewProjMatrix);
-            cmd.SetComputeVectorParam(m_ResolveCompute, CSMLightDirectionWSId, m_LightDirectionWS);
-            cmd.SetComputeFloatParam(m_ResolveCompute, CSMBendMaxRayDistanceId, m_BendQualitySettings.MaxRayDistance);
-            cmd.SetComputeFloatParam(m_ResolveCompute, CSMBendSurfaceThicknessId, m_BendQualitySettings.SurfaceThickness);
-            cmd.SetComputeFloatParam(m_ResolveCompute, CSMBendBilinearThresholdId, m_BendQualitySettings.BilinearThreshold);
-            cmd.SetComputeFloatParam(m_ResolveCompute, CSMBendShadowContrastId, m_BendQualitySettings.ShadowContrast);
-            cmd.SetComputeIntParam(m_ResolveCompute, CSMBendIgnoreEdgePixelsId, m_BendQualitySettings.IgnoreEdgePixels ? 1 : 0);
-            cmd.SetComputeIntParam(m_ResolveCompute, CSMBendUsePrecisionOffsetId, m_BendQualitySettings.UsePrecisionOffset ? 1 : 0);
-            cmd.SetComputeIntParam(m_ResolveCompute, CSMBendBilinearSamplingOffsetModeId, m_BendQualitySettings.BilinearSamplingOffsetMode ? 1 : 0);
-        }
-
         private bool CanUseAvailableLevelHints => m_LevelHintShadowData != null
             && m_LevelHintShadowData.virtualShadowMapRendered
             && m_LevelHintShadowData.virtualShadowMapLevelHintsRendered
@@ -973,12 +689,6 @@ namespace VividRP.Runtime.RenderPass.Core
                     kernel,
                     VSMPrototypePageTableId,
                     VirtualShadowMapPrototypeRuntime.PageTable);
-            else
-                cmd.SetComputeBufferParam(
-                    m_ResolveCompute,
-                    kernel,
-                    VSMPrototypePageTableId,
-                    m_TileListBuffer.innerHandle);
             if (VirtualShadowMapPrototypeRuntime.PageMetadata != null)
                 cmd.SetComputeBufferParam(
                     m_ResolveCompute,
@@ -998,16 +708,6 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, GBuffer1Id, m_GBuffer1.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, CSMShadowFilterSourceId, source.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, CSMShadowFilterTextureId, destination.innerHandle);
-        }
-
-        private void BindTileBuffers(ComputeCommandBuffer cmd, int kernel)
-        {
-            cmd.SetComputeBufferParam(m_ResolveCompute, kernel, CSMShadowTileListId, m_TileListBuffer.innerHandle);
-            cmd.SetComputeBufferParam(
-                m_ResolveCompute,
-                kernel,
-                CSMShadowDispatchIndirectArgsId,
-                m_DispatchIndirectArgsBuffer.innerHandle);
         }
 
         private void BindShadowParameters(ComputeCommandBuffer cmd)
@@ -1084,38 +784,6 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeFloatParam(m_ResolveCompute, CSMPCSSBlockerSamplingClumpExponentId, m_PCSSBlockerSamplingClumpExponent);
         }
 
-        private int GetBendCompositeKernel()
-        {
-            return IsUnrealScreenSpaceShadowQuality(m_ShadowQuality)
-                ? m_BendCompositeKernels[(int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh]
-                : -1;
-        }
-
-        internal static BendQualitySettings ResolveBendQualitySettings(int quality)
-        {
-            return (VividAdditionalLightData.CSMScreenSpaceShadowQuality)quality switch
-            {
-                VividAdditionalLightData.CSMScreenSpaceShadowQuality.Low =>
-                    new BendQualitySettings(0.0080f, 0.030f, 3.0f),
-                VividAdditionalLightData.CSMScreenSpaceShadowQuality.Medium =>
-                    new BendQualitySettings(0.0060f, 0.025f, 3.5f),
-                VividAdditionalLightData.CSMScreenSpaceShadowQuality.High =>
-                    new BendQualitySettings(0.0050f, 0.020f, 4.0f),
-                VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh =>
-                    new BendQualitySettings(0.0050f, 0.020f, 4.0f),
-                VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal =>
-                    new BendQualitySettings(
-                        VividAdditionalLightData.DefaultDirLightBendSSSSurfaceThickness,
-                        VividAdditionalLightData.DefaultDirLightBendSSSBilinearThreshold,
-                        VividAdditionalLightData.DefaultDirLightBendSSSShadowContrast,
-                        VividAdditionalLightData.DefaultDirLightBendSSSMaxRayDistance,
-                        VividAdditionalLightData.DefaultDirLightBendSSSIgnoreEdgePixels,
-                        VividAdditionalLightData.DefaultDirLightBendSSSUsePrecisionOffset,
-                        VividAdditionalLightData.DefaultDirLightBendSSSBilinearSamplingOffsetMode),
-                _ => new BendQualitySettings(0.0080f, 0.030f, 3.0f)
-            };
-        }
-
         internal static int ResolveCSMFilteringQuality(int quality)
         {
             return (VividAdditionalLightData.CSMScreenSpaceShadowQuality)quality switch
@@ -1134,240 +802,9 @@ namespace VividRP.Runtime.RenderPass.Core
             };
         }
 
-        internal static bool IsVividTiledPCSSQuality(int quality)
-        {
-            return quality == (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh;
-        }
-
-        internal static bool IsUnrealScreenSpaceShadowQuality(int quality)
-        {
-            return quality == (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal;
-        }
-
-        internal static Vector4 CreateBendDepthTextureSize(int width, int height)
-        {
-            var safeWidth = Mathf.Max(1, width);
-            var safeHeight = Mathf.Max(1, height);
-            return new Vector4(
-                1.0f / safeWidth,
-                1.0f / safeHeight,
-                safeWidth,
-                safeHeight);
-        }
-
-        internal static BendDispatchList BuildBendDispatchList(
-            Vector4 lightProjection,
-            Vector2Int viewportSize,
-            Vector2Int minRenderBounds,
-            Vector2Int maxRenderBounds,
-            bool expandedZRange = false,
-            int waveSize = BendWaveSize)
-        {
-            var dispatches = new BendDispatchData[BendMaxDispatchCount];
-            return BuildBendDispatchList(
-                dispatches,
-                lightProjection,
-                viewportSize,
-                minRenderBounds,
-                maxRenderBounds,
-                expandedZRange,
-                waveSize);
-        }
-
-        internal static BendDispatchList BuildBendDispatchList(
-            BendDispatchData[] dispatches,
-            Vector4 lightProjection,
-            Vector2Int viewportSize,
-            Vector2Int minRenderBounds,
-            Vector2Int maxRenderBounds,
-            bool expandedZRange = false,
-            int waveSize = BendWaveSize)
-        {
-            if (dispatches == null || dispatches.Length == 0)
-                return new BendDispatchList(Vector4.zero, dispatches, 0);
-
-            var dispatchCount = 0;
-            var safeWaveSize = Mathf.Max(1, waveSize);
-            var safeViewportWidth = Mathf.Max(1, viewportSize.x);
-            var safeViewportHeight = Mathf.Max(1, viewportSize.y);
-
-            var xyLightW = lightProjection.w;
-            var floatingPointLimit = 0.000002f * safeWaveSize;
-            if (xyLightW >= 0.0f && xyLightW < floatingPointLimit)
-                xyLightW = floatingPointLimit;
-            else if (xyLightW < 0.0f && xyLightW > -floatingPointLimit)
-                xyLightW = -floatingPointLimit;
-
-            var lightCoordinate = new Vector4(
-                ((lightProjection.x / xyLightW) * 0.5f + 0.5f) * safeViewportWidth,
-                ((lightProjection.y / xyLightW) * -0.5f + 0.5f) * safeViewportHeight,
-                lightProjection.w == 0.0f ? 0.0f : lightProjection.z / lightProjection.w,
-                lightProjection.w > 0.0f ? 1.0f : -1.0f);
-
-            if (expandedZRange)
-                lightCoordinate.z = lightCoordinate.z * 0.5f + 0.5f;
-
-            var lightXY = new Vector2Int(
-                (int)(lightCoordinate.x + 0.5f),
-                (int)(lightCoordinate.y + 0.5f));
-
-            var biasedMinX = minRenderBounds.x - lightXY.x;
-            var biasedMinY = -(maxRenderBounds.y - lightXY.y);
-            var biasedMaxX = maxRenderBounds.x - lightXY.x;
-            var biasedMaxY = -(minRenderBounds.y - lightXY.y);
-
-            for (var quadrant = 0; quadrant < 4; quadrant++)
-            {
-                var vertical = quadrant == 0 || quadrant == 3;
-                var minX = BendMax(0, ((quadrant & 1) != 0 ? biasedMinX : -biasedMaxX)) / safeWaveSize;
-                var minY = BendMax(0, ((quadrant & 2) != 0 ? biasedMinY : -biasedMaxY)) / safeWaveSize;
-                var maxX = BendMax(0, (((quadrant & 1) != 0 ? biasedMaxX : -biasedMinX)
-                    + safeWaveSize * (vertical ? 1 : 2) - 1)) / safeWaveSize;
-                var maxY = BendMax(0, (((quadrant & 2) != 0 ? biasedMaxY : -biasedMinY)
-                    + safeWaveSize * (vertical ? 2 : 1) - 1)) / safeWaveSize;
-
-                if ((maxX - minX) <= 0 || (maxY - minY) <= 0)
-                    continue;
-
-                var biasX = quadrant == 2 || quadrant == 3 ? 1 : 0;
-                var biasY = quadrant == 1 || quadrant == 3 ? 1 : 0;
-                var dispatch = new BendDispatchData
-                {
-                    WaveCount = new Vector3Int(safeWaveSize, maxX - minX, maxY - minY),
-                    WaveOffset = new Vector2Int(
-                        ((quadrant & 1) != 0 ? minX : -maxX) + biasX,
-                        ((quadrant & 2) != 0 ? -maxY : minY) + biasY)
-                };
-
-                var axisDelta = biasedMinX - biasedMinY;
-                if (quadrant == 1)
-                    axisDelta = biasedMaxX + biasedMinY;
-                if (quadrant == 2)
-                    axisDelta = -biasedMinX - biasedMaxY;
-                if (quadrant == 3)
-                    axisDelta = -biasedMaxX + biasedMaxY;
-
-                axisDelta = (axisDelta + safeWaveSize - 1) / safeWaveSize;
-
-                if (axisDelta > 0)
-                {
-                    var splitDispatch = dispatch;
-
-                    if (quadrant == 0)
-                    {
-                        splitDispatch.WaveCount.z = BendMin(dispatch.WaveCount.z, axisDelta);
-                        dispatch.WaveCount.z -= splitDispatch.WaveCount.z;
-                        splitDispatch.WaveOffset.y = dispatch.WaveOffset.y + dispatch.WaveCount.z;
-                        splitDispatch.WaveOffset.x--;
-                        splitDispatch.WaveCount.y++;
-                    }
-                    else if (quadrant == 1)
-                    {
-                        splitDispatch.WaveCount.y = BendMin(dispatch.WaveCount.y, axisDelta);
-                        dispatch.WaveCount.y -= splitDispatch.WaveCount.y;
-                        splitDispatch.WaveOffset.x = dispatch.WaveOffset.x + dispatch.WaveCount.y;
-                        splitDispatch.WaveCount.z++;
-                    }
-                    else if (quadrant == 2)
-                    {
-                        splitDispatch.WaveCount.y = BendMin(dispatch.WaveCount.y, axisDelta);
-                        dispatch.WaveCount.y -= splitDispatch.WaveCount.y;
-                        dispatch.WaveOffset.x += splitDispatch.WaveCount.y;
-                        splitDispatch.WaveCount.z++;
-                        splitDispatch.WaveOffset.y--;
-                    }
-                    else if (quadrant == 3)
-                    {
-                        splitDispatch.WaveCount.z = BendMin(dispatch.WaveCount.z, axisDelta);
-                        dispatch.WaveCount.z -= splitDispatch.WaveCount.z;
-                        dispatch.WaveOffset.y += splitDispatch.WaveCount.z;
-                        splitDispatch.WaveCount.y++;
-                    }
-
-                    AddBendDispatch(dispatches, ref dispatchCount, dispatch);
-                    AddBendDispatch(dispatches, ref dispatchCount, splitDispatch);
-                }
-                else
-                {
-                    AddBendDispatch(dispatches, ref dispatchCount, dispatch);
-                }
-            }
-
-            for (var i = 0; i < dispatchCount; i++)
-            {
-                var dispatch = dispatches[i];
-                dispatch.WaveOffset = new Vector2Int(
-                    dispatch.WaveOffset.x * safeWaveSize,
-                    dispatch.WaveOffset.y * safeWaveSize);
-                dispatches[i] = dispatch;
-            }
-
-            return new BendDispatchList(lightCoordinate, dispatches, dispatchCount);
-        }
-
-        private static void AddBendDispatch(BendDispatchData[] dispatches, ref int dispatchCount, BendDispatchData dispatch)
-        {
-            if (dispatches == null)
-                return;
-
-            if (dispatch.WaveCount.x <= 0 || dispatch.WaveCount.y <= 0 || dispatch.WaveCount.z <= 0)
-                return;
-
-            if (dispatchCount >= dispatches.Length)
-                return;
-
-            dispatches[dispatchCount++] = dispatch;
-        }
-
-        private BendDispatchList CreateEmptyBendDispatchList()
-        {
-            return new BendDispatchList(Vector4.zero, m_BendDispatches, 0);
-        }
-
-        private static int BendMin(int a, int b)
-        {
-            return a > b ? b : a;
-        }
-
-        private static int BendMax(int a, int b)
-        {
-            return a > b ? a : b;
-        }
-
-        private bool CanUseTiledResolveKernels()
-        {
-            return m_ClearTilesKernel >= 0
-                && m_ClassifyTilesKernel >= 0
-                && m_ResolveTilesKernel >= 0
-                && (!m_EnableBilateralDenoise
-                    || (m_CopyFilterSourceKernel >= 0
-                        && m_BilateralFilterHKernel >= 0
-                        && m_BilateralFilterVKernel >= 0));
-        }
-
         private static int FindKernelOrInvalid(ComputeShader shader, string kernelName)
         {
             return shader != null && shader.HasKernel(kernelName) ? shader.FindKernel(kernelName) : -1;
-        }
-
-        private static void ResizeStructuredBuffer(RenderGraphBuffer buffer, int count, int stride)
-        {
-            if (buffer?.desc == null)
-                return;
-
-            buffer.desc.Count = Mathf.Max(1, count);
-            buffer.desc.Stride = stride;
-            buffer.desc.Target = GraphicsBuffer.Target.Structured;
-        }
-
-        private static void ResizeIndirectArgsBuffer(RenderGraphBuffer buffer)
-        {
-            if (buffer?.desc == null)
-                return;
-
-            buffer.desc.Count = IndirectDispatchArgsElementCount;
-            buffer.desc.Stride = sizeof(uint);
-            buffer.desc.Target = GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments;
         }
     }
 }

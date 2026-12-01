@@ -94,7 +94,6 @@ namespace VividRP.Editor.Tests
             "VSMAllocatePagesCached",
             "VSMPrototypeFinalizeDirtyPages",
             "VSMPrototypeCullMeshletsToPages",
-            "CSMShadowResolveTiles",
             "VSMReceiverCost",
             "VSMShadowResolveAdaptive",
             "TraceSMRTRays",

@@ -23,13 +23,11 @@ namespace VividRP.Editor
             Shadows = 1 << 4,
             Vivid = 1 << 5,
             CSMShadow = 1 << 6,
-            PCSS = 1 << 7,
             BarnDoor = 1 << 8,
             Volumetric = 1 << 9,
             CelestialBody = 1 << 10,
             RayTracedShadow = 1 << 11,
             TimeOfDay = 1 << 12,
-            BendSSS = 1 << 13,
         }
 
         internal enum SpotLightShape
@@ -56,13 +54,11 @@ namespace VividRP.Editor
             | Expandable.Shadows
             | Expandable.Vivid
             | Expandable.CSMShadow
-            | Expandable.PCSS
             | Expandable.BarnDoor
             | Expandable.Volumetric
             | Expandable.CelestialBody
             | Expandable.RayTracedShadow
-            | Expandable.TimeOfDay
-            | Expandable.BendSSS;
+            | Expandable.TimeOfDay;
 
         private static ExpandedState<Expandable, VividLightEditor> s_ExpandedState;
 
@@ -86,28 +82,9 @@ namespace VividRP.Editor
         private static readonly Color s_BoxSpotGizmoBehindColor = new(1.0f, 0.84f, 0.22f, 0.14f);
         private const float k_MinBoxSpotLightHandleValue = 0.0001f;
         private static readonly GUIContent s_CSMShadowLabel = EditorGUIUtility.TrTextContent("CSM Shadow");
-        private static readonly GUIContent s_ScreenSpaceShadowQualityLabel = EditorGUIUtility.TrTextContent("Screen Space Quality", "Quality tier used by the screen-space CSM resolve for this directional light.");
-        private static readonly GUIContent s_ShadowMapResolutionLabel = EditorGUIUtility.TrTextContent("Cascade Resolution", "Width and height of each cascade slice in the CSM texture array.");
         private static readonly GUIContent s_DepthBiasLabel = EditorGUIUtility.TrTextContent("Depth Bias", "VSM receiver comparison bias in world-units-per-virtual-texel along the light depth axis. Conventional CSM retains its existing raster bias.");
         private static readonly GUIContent s_NormalBiasLabel = EditorGUIUtility.TrTextContent("Normal Bias", "Receiver normal offset in shadow texels. VSM scales it by the receiver's angle to the light depth axis.");
         private static readonly GUIContent s_SlopeBiasLabel = EditorGUIUtility.TrTextContent("Slope-Scale Depth Bias", "CSM raster slope-scale bias. VSM instead scales the receiver-plane depth slope, capped at four virtual texels of light-axis depth.");
-        private static readonly GUIContent s_PCSSSettingsLabel = EditorGUIUtility.TrTextContent("PCSS");
-        private static readonly GUIContent s_DirLightPCSSMaxPenumbraSizeLabel = EditorGUIUtility.TrTextContent("Max Penumbra Size", "Maximum size (in world space) of PCSS shadow penumbra limiting blur filter kernel size, larger kernels may require more samples to avoid quality degradation.");
-        private static readonly GUIContent s_DirLightPCSSMaxSamplingDistanceLabel = EditorGUIUtility.TrTextContent("Max Sampling Distance", "Maximum distance (in world space) from the receiver PCSS shadow sampling occurs, lower to avoid light bleeding but may cause self-shadowing.");
-        private static readonly GUIContent s_DirLightPCSSMinFilterSizeTexelsLabel = EditorGUIUtility.TrTextContent("Min Filter", "Minimum filter size (in shadowmap texels) to avoid aliasing close to the caster.");
-        private static readonly GUIContent s_DirLightPCSSMinFilterMaxAngularDiameterLabel = EditorGUIUtility.TrTextContent("Min Filter Max Angular Diameter", "Maximum angular diameter to reach minimum filter size, lower to avoid self-shadowing but may cause light bleeding.");
-        private static readonly GUIContent s_DirLightPCSSBlockerSearchAngularDiameterLabel = EditorGUIUtility.TrTextContent("Blocker Search Angular Diameter", "Angular diameter to use for blocker search, increase to avoid missing hidden close blockers but it may cause self-shadowing.");
-        private static readonly GUIContent s_DirLightPCSSBlockerSamplingClumpExponentLabel = EditorGUIUtility.TrTextContent("Blocker Sampling Clump Exponent", "Affects how blocker search samples are distributed. Sample distance to center is elevated to this power.");
-        private static readonly GUIContent s_DirLightPCSSBlockerSampleCountLabel = EditorGUIUtility.TrTextContent("Blocker Sample Count", "Controls the number of samples used to determine average blocker distance. Higher values reduce noise at additional cost.");
-        private static readonly GUIContent s_DirLightPCSSFilterSampleCountLabel = EditorGUIUtility.TrTextContent("Filter Sample Count", "Controls the number of samples used to filter the penumbra. Higher values reduce noise at additional cost.");
-        private static readonly GUIContent s_BendSSSSettingsLabel = EditorGUIUtility.TrTextContent("Bend SSS");
-        private static readonly GUIContent s_DirLightBendSSSMaxRayDistanceLabel = EditorGUIUtility.TrTextContent("Max Ray Distance", "Maximum Bend screen-space shadow trace distance in world units. A world-space limit keeps contact-shadow extent stable as camera distance changes.");
-        private static readonly GUIContent s_DirLightBendSSSSurfaceThicknessLabel = EditorGUIUtility.TrTextContent("Surface Thickness", "Assumed screen-space caster thickness as a percentage of non-linear depth remaining to the far plane.");
-        private static readonly GUIContent s_DirLightBendSSSBilinearThresholdLabel = EditorGUIUtility.TrTextContent("Bilinear Threshold", "Depth-difference threshold used to stop interpolation across detected edges.");
-        private static readonly GUIContent s_DirLightBendSSSShadowContrastLabel = EditorGUIUtility.TrTextContent("Shadow Contrast", "Contrast boost applied to Bend screen-space shadow samples. Values greater than one darken contact transitions.");
-        private static readonly GUIContent s_DirLightBendSSSIgnoreEdgePixelsLabel = EditorGUIUtility.TrTextContent("Ignore Edge Pixels", "Prevents detected edge pixels from casting Bend screen-space shadows.");
-        private static readonly GUIContent s_DirLightBendSSSUsePrecisionOffsetLabel = EditorGUIUtility.TrTextContent("Precision Offset", "Applies Bend's small depth precision offset before tracing.");
-        private static readonly GUIContent s_DirLightBendSSSBilinearSamplingOffsetModeLabel = EditorGUIUtility.TrTextContent("Bilinear Offset Mode", "Uses Bend's alternate bilinear sampling mode that offsets samples to the shared wavefront ray.");
         private static readonly GUIContent s_RayTracedShadowLabel = EditorGUIUtility.TrTextContent("Ray Traced Shadow");
         private static readonly GUIContent s_EnableRayTracedShadowLabel = EditorGUIUtility.TrTextContent("Enable");
         private static readonly GUIContent s_RayTracedShadowRayLengthLabel = EditorGUIUtility.TrTextContent("Ray Length");
@@ -141,38 +118,6 @@ namespace VividRP.Editor
         private static readonly GUIContent s_SurfaceColorLabel = EditorGUIUtility.TrTextContent("Surface Color", "Texture of the surface of the celestial body.");
         private static readonly GUIContent s_SurfaceTintLabel = EditorGUIUtility.TrTextContent("Tint");
         private static readonly GUIContent s_DistanceLabel = EditorGUIUtility.TrTextContent("Distance", "Distance from the camera (in meters) to the emissive celestial body represented by the light. This value is only used for sorting.");
-        private static readonly GUIContent[] s_ScreenSpaceShadowQualityOptionLabels =
-        {
-            EditorGUIUtility.TrTextContent("Low (PCF 3x3)"),
-            EditorGUIUtility.TrTextContent("Medium (PCF 5x5)"),
-            EditorGUIUtility.TrTextContent("High (PCF 7x7)"),
-            EditorGUIUtility.TrTextContent("Very High (VividRP PCSS)"),
-            EditorGUIUtility.TrTextContent("Very High (Unreal SSS)")
-        };
-
-        private static readonly int[] s_ScreenSpaceShadowQualityOptionValues =
-        {
-            (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Low,
-            (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Medium,
-            (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.High,
-            (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh,
-            (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal
-        };
-        private static readonly GUIContent[] s_ShadowMapResolutionOptionLabels =
-        {
-            EditorGUIUtility.TrTextContent("512"),
-            EditorGUIUtility.TrTextContent("1024"),
-            EditorGUIUtility.TrTextContent("2048"),
-            EditorGUIUtility.TrTextContent("4096")
-        };
-
-        private static readonly int[] s_ShadowMapResolutionOptionValues =
-        {
-            512,
-            1024,
-            2048,
-            4096
-        };
         private static readonly GUIContent[] s_GeneralLightTypeOptionLabels =
         {
             EditorGUIUtility.TrTextContent("Spot"),
@@ -740,32 +685,10 @@ namespace VividRP.Editor
 
             using (new EditorGUI.IndentLevelScope())
             {
-                DrawDirectionalScreenSpaceShadowQualityField();
-                DrawDirectionalPCSSFields();
-                DrawDirectionalBendSSSFields();
-                DrawDirectionalShadowMapResolutionField();
                 EditorGUILayout.Slider(m_SerializedLight.depthBias, 0.0f, 10.0f, s_DepthBiasLabel);
                 EditorGUILayout.Slider(m_SerializedLight.normalBias, 0.0f, 10.0f, s_NormalBiasLabel);
                 EditorGUILayout.Slider(m_SerializedLight.slopeBias, 0.0f, 5.0f, s_SlopeBiasLabel);
             }
-        }
-
-        private void DrawDirectionalScreenSpaceShadowQualityField()
-        {
-            var property = m_SerializedLight.screenSpaceShadowQuality;
-            var oldMixedValue = EditorGUI.showMixedValue;
-            EditorGUI.showMixedValue = property.hasMultipleDifferentValues;
-
-            EditorGUI.BeginChangeCheck();
-            var quality = EditorGUILayout.IntPopup(
-                s_ScreenSpaceShadowQualityLabel,
-                property.intValue,
-                s_ScreenSpaceShadowQualityOptionLabels,
-                s_ScreenSpaceShadowQualityOptionValues);
-            if (EditorGUI.EndChangeCheck())
-                property.intValue = quality;
-
-            EditorGUI.showMixedValue = oldMixedValue;
         }
 
         private void DrawAreaBarnDoorInspector()
@@ -803,103 +726,6 @@ namespace VividRP.Editor
                         EditorGUILayout.PropertyField(m_SerializedLight.volumetricFadeDistance, s_VolumetricFadeDistanceLabel);
                 }
             }
-        }
-
-        private void DrawDirectionalPCSSFields()
-        {
-            if (!ShouldShowDirectionalPCSSControls(m_SerializedLight))
-                return;
-
-            if (!DrawLightSubFoldout(Expandable.PCSS, s_PCSSSettingsLabel))
-                return;
-
-            using (new EditorGUI.IndentLevelScope())
-            {
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSMaxPenumbraSize, s_DirLightPCSSMaxPenumbraSizeLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSMaxSamplingDistance, s_DirLightPCSSMaxSamplingDistanceLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSMinFilterSizeTexels, s_DirLightPCSSMinFilterSizeTexelsLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSMinFilterMaxAngularDiameter, s_DirLightPCSSMinFilterMaxAngularDiameterLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSBlockerSearchAngularDiameter, s_DirLightPCSSBlockerSearchAngularDiameterLabel);
-                EditorGUILayout.Slider(
-                    m_SerializedLight.dirLightPCSSBlockerSamplingClumpExponent,
-                    1.0f,
-                    6.0f,
-                    s_DirLightPCSSBlockerSamplingClumpExponentLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSBlockerSampleCount, s_DirLightPCSSBlockerSampleCountLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightPCSSFilterSampleCount, s_DirLightPCSSFilterSampleCountLabel);
-            }
-        }
-
-        private void DrawDirectionalBendSSSFields()
-        {
-            if (!ShouldShowDirectionalBendSSSControls(m_SerializedLight))
-                return;
-
-            if (!DrawLightSubFoldout(Expandable.BendSSS, s_BendSSSSettingsLabel))
-                return;
-
-            using (new EditorGUI.IndentLevelScope())
-            {
-                EditorGUILayout.Slider(
-                    m_SerializedLight.dirLightBendSSSMaxRayDistance,
-                    VividAdditionalLightData.MinDirLightBendSSSMaxRayDistance,
-                    VividAdditionalLightData.MaxDirLightBendSSSMaxRayDistance,
-                    s_DirLightBendSSSMaxRayDistanceLabel);
-                EditorGUILayout.Slider(
-                    m_SerializedLight.dirLightBendSSSSurfaceThickness,
-                    VividAdditionalLightData.MinDirLightBendSSSSurfaceThickness,
-                    VividAdditionalLightData.MaxDirLightBendSSSSurfaceThickness,
-                    s_DirLightBendSSSSurfaceThicknessLabel);
-                EditorGUILayout.Slider(
-                    m_SerializedLight.dirLightBendSSSBilinearThreshold,
-                    VividAdditionalLightData.MinDirLightBendSSSBilinearThreshold,
-                    VividAdditionalLightData.MaxDirLightBendSSSBilinearThreshold,
-                    s_DirLightBendSSSBilinearThresholdLabel);
-                EditorGUILayout.Slider(
-                    m_SerializedLight.dirLightBendSSSShadowContrast,
-                    VividAdditionalLightData.MinDirLightBendSSSShadowContrast,
-                    VividAdditionalLightData.MaxDirLightBendSSSShadowContrast,
-                    s_DirLightBendSSSShadowContrastLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightBendSSSIgnoreEdgePixels, s_DirLightBendSSSIgnoreEdgePixelsLabel);
-                EditorGUILayout.PropertyField(m_SerializedLight.dirLightBendSSSUsePrecisionOffset, s_DirLightBendSSSUsePrecisionOffsetLabel);
-                EditorGUILayout.PropertyField(
-                    m_SerializedLight.dirLightBendSSSBilinearSamplingOffsetMode,
-                    s_DirLightBendSSSBilinearSamplingOffsetModeLabel);
-            }
-        }
-
-        private void DrawDirectionalShadowMapResolutionField()
-        {
-            var property = m_SerializedLight.shadowMapResolution;
-            var oldMixedValue = EditorGUI.showMixedValue;
-            EditorGUI.showMixedValue = property.hasMultipleDifferentValues;
-
-            EditorGUI.BeginChangeCheck();
-            var resolution = EditorGUILayout.IntPopup(
-                s_ShadowMapResolutionLabel,
-                property.intValue,
-                s_ShadowMapResolutionOptionLabels,
-                s_ShadowMapResolutionOptionValues);
-            if (EditorGUI.EndChangeCheck())
-                property.intValue = resolution;
-
-            EditorGUI.showMixedValue = oldMixedValue;
-        }
-
-        internal static bool ShouldShowDirectionalPCSSControls(VividSerializedLight serializedLight)
-        {
-            return ShouldShowDirectionalShadowBiasControls(serializedLight)
-                && serializedLight?.screenSpaceShadowQuality != null
-                && (serializedLight.screenSpaceShadowQuality.hasMultipleDifferentValues
-                    || serializedLight.screenSpaceShadowQuality.intValue == (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh);
-        }
-
-        internal static bool ShouldShowDirectionalBendSSSControls(VividSerializedLight serializedLight)
-        {
-            return ShouldShowDirectionalShadowBiasControls(serializedLight)
-                && serializedLight?.screenSpaceShadowQuality != null
-                && (serializedLight.screenSpaceShadowQuality.hasMultipleDifferentValues
-                    || serializedLight.screenSpaceShadowQuality.intValue == (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal);
         }
 
         internal static bool ShouldShowAreaBarnDoorControls(VividSerializedLight serializedLight)

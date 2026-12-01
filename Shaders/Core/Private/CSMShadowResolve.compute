@@ -14,19 +14,9 @@
 #pragma kernel VSMPrototypeReducePageOccupancy
 #pragma kernel VSMPrototypePrepareMeshletPageRequests
 #pragma kernel VSMPrototypeCullMeshletsToPages
-#pragma kernel CSMShadowClearTiles
-#pragma kernel CSMShadowClassifyTiles
-#pragma kernel CSMShadowResolveTiles VIVID_VSM_RESOLVE_RECEIVERS VIVID_VSM_PAGE_PRESSURE
-#pragma kernel CSMShadowCopyFilterSource
-#pragma kernel CSMShadowBilateralFilterH CSM_SHADOW_BILATERAL_FILTER_H
-#pragma kernel CSMShadowBilateralFilterV CSM_SHADOW_BILATERAL_FILTER_V
 #pragma kernel VSMShadowBilateralFilterH
 #pragma kernel VSMShadowBilateralFilterV
 #pragma kernel VSMShadowTemporalV VIVID_VSM_PAGE_PRESSURE
-#pragma kernel CSMShadowBendCompositeLow VIVID_BEND_ENABLED WAVE_SIZE=64 SAMPLE_COUNT=24 HARD_SHADOW_SAMPLES=2 FADE_OUT_SAMPLES=4 TRACK_HIT_UV=0
-#pragma kernel CSMShadowBendCompositeMedium VIVID_BEND_ENABLED WAVE_SIZE=64 SAMPLE_COUNT=40 HARD_SHADOW_SAMPLES=4 FADE_OUT_SAMPLES=6 TRACK_HIT_UV=0
-#pragma kernel CSMShadowBendCompositeHigh VIVID_BEND_ENABLED WAVE_SIZE=64 SAMPLE_COUNT=60 HARD_SHADOW_SAMPLES=4 FADE_OUT_SAMPLES=8 TRACK_HIT_UV=0
-#pragma kernel CSMShadowBendCompositeVeryHigh VIVID_BEND_ENABLED WAVE_SIZE=64 SAMPLE_COUNT=192 HARD_SHADOW_SAMPLES=6 FADE_OUT_SAMPLES=24 TRACK_HIT_UV=0
 // Append entries so shader reimport keeps existing cached kernel indices valid.
 #pragma kernel VSMPrototypeMarkDynamicPagesDirty
 #pragma kernel VSMPrototypeInvalidateDynamicPages
@@ -153,8 +143,6 @@ RWTexture2D<float4> _VSMHistoryCurrent;
 RWTexture2D<float> _VSMDepthCurrent;
 float4 _VSMHistoryParameters; // valid history, current-frame adaptive rays, history cap, reserved
 float4x4 _VSMPreviousViewProjection, _VSMPreviousView, _VSMCurrentView;
-RWStructuredBuffer<uint> _CSMShadowTileList;
-RWStructuredBuffer<uint> _CSMShadowDispatchIndirectArgs;
 SamplerComparisonState sampler_CSMShadowAtlas;
 
 float4x4 _CSMViewProjMatrices[4];
@@ -198,17 +186,6 @@ float    _CSMPCSSMinFilterSizeTexels;
 float    _CSMPCSSMinFilterMaxAngularDiameter;
 float    _CSMPCSSBlockerSearchAngularDiameter;
 float    _CSMPCSSBlockerSamplingClumpExponent;
-float4   _CSMBendLightCoordinate;
-float4   _CSMBendWaveOffset;
-float4   _CSMBendDepthTextureSize;
-float4x4 _CSMBendViewProjMatrix;
-float    _CSMBendMaxRayDistance;
-float    _CSMBendSurfaceThickness;
-float    _CSMBendBilinearThreshold;
-float    _CSMBendShadowContrast;
-int      _CSMBendIgnoreEdgePixels;
-int      _CSMBendUsePrecisionOffset;
-int      _CSMBendBilinearSamplingOffsetMode;
 
 static const int kCSMShadowQualityLow = 0;
 static const int kCSMShadowQualityMedium = 1;
@@ -228,91 +205,6 @@ bool IsSkyPixel(float deviceDepth)
 {
     return deviceDepth == UNITY_RAW_FAR_CLIP_VALUE;
 }
-
-#if defined(VIVID_BEND_ENABLED)
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/Shadows/VividBendScreenSpaceShadow.hlsl"
-
-DispatchParameters SetupCSMBendDispatchParameters()
-{
-    DispatchParameters parameters;
-    parameters.SurfaceThickness = _CSMBendSurfaceThickness;
-    parameters.BilinearThreshold = _CSMBendBilinearThreshold;
-    parameters.ShadowContrast = _CSMBendShadowContrast;
-    parameters.IgnoreEdgePixels = _CSMBendIgnoreEdgePixels != 0;
-    parameters.UsePrecisionOffset = _CSMBendUsePrecisionOffset != 0;
-    parameters.BilinearSamplingOffsetMode = _CSMBendBilinearSamplingOffsetMode != 0;
-    parameters.DebugOutputEdgeMask = false;
-    parameters.DebugOutputThreadIndex = false;
-    parameters.DebugOutputWaveIndex = false;
-    parameters.DepthBounds = float2(0.0, 1.0);
-    parameters.UseEarlyOut = false;
-    parameters.LightCoordinate = _CSMBendLightCoordinate;
-    parameters.WaveOffset = (int2)_CSMBendWaveOffset.xy;
-    parameters.FarDepthValue = UNITY_RAW_FAR_CLIP_VALUE;
-    parameters.NearDepthValue = UNITY_NEAR_CLIP_VALUE;
-    parameters.InvDepthTextureSize = _CSMBendDepthTextureSize.xy;
-    parameters.DepthTextureSize = _CSMBendDepthTextureSize.zw;
-    parameters.ViewProjMatrix = _CSMBendViewProjMatrix;
-    parameters.InvViewProjMatrix = _CSMInvViewProjMatrix;
-    parameters.LightDirectionWS = _CSMLightDirectionWS;
-    parameters.MaxRayDistance = _CSMBendMaxRayDistance;
-    return parameters;
-}
-
-bool IsCSMBendOutputPixelValid(int2 pixelCoord)
-{
-    return all(pixelCoord >= int2(0, 0))
-        && pixelCoord.x < _CSMOutputWidth
-        && pixelCoord.y < _CSMOutputHeight;
-}
-
-void CSMShadowBendCompositeCommon(uint3 groupID, uint3 groupThreadID)
-{
-    DispatchParameters parameters = SetupCSMBendDispatchParameters();
-
-    float bendShadow;
-    int2 pixelCoord;
-    float2 hitUV;
-    WriteScreenSpaceShadow(
-        parameters,
-        (int3)groupID,
-        groupThreadID.x,
-        bendShadow,
-        pixelCoord,
-        hitUV);
-
-    if (!IsCSMBendOutputPixelValid(pixelCoord))
-        return;
-
-    uint2 outputCoord = (uint2)pixelCoord;
-    float csmShadow = _DirectionalShadowTexture[outputCoord];
-    _DirectionalShadowTexture[outputCoord] = saturate(csmShadow) * saturate(bendShadow);
-}
-
-[numthreads(64, 1, 1)]
-void CSMShadowBendCompositeLow(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
-{
-    CSMShadowBendCompositeCommon(groupID, groupThreadID);
-}
-
-[numthreads(64, 1, 1)]
-void CSMShadowBendCompositeMedium(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
-{
-    CSMShadowBendCompositeCommon(groupID, groupThreadID);
-}
-
-[numthreads(64, 1, 1)]
-void CSMShadowBendCompositeHigh(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
-{
-    CSMShadowBendCompositeCommon(groupID, groupThreadID);
-}
-
-[numthreads(64, 1, 1)]
-void CSMShadowBendCompositeVeryHigh(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
-{
-    CSMShadowBendCompositeCommon(groupID, groupThreadID);
-}
-#endif
 
 float3 ReconstructWorldPosition(uint2 pixelCoord, float deviceDepth)
 {
@@ -889,242 +781,6 @@ float ApplyCSMShadowDistanceFade(float3 positionWS, float shadow)
     return lerp(1.0, shadow, distanceFade);
 }
 
-static const uint kCSMShadowTileSize = 16;
-static const uint kCSMShadowTileSubGroupSize = 8;
-static const uint kCSMShadowClassifyThreads = 64;
-static const float kCSMShadowPenumbraSentinel = 0.5;
-static const float kCSMShadowClassifyEpsilon = 1.0e-4;
-
-uint EncodeCSMShadowTileIndex(uint2 tileCoord)
-{
-    return (tileCoord.y << 16) | (tileCoord.x & 0xffffu);
-}
-
-uint2 DecodeCSMShadowTileIndex(uint encodedTileIndex)
-{
-    return uint2(encodedTileIndex & 0xffffu, encodedTileIndex >> 16);
-}
-
-bool TryBuildCSMShadowInputs(
-    uint2 pixelCoord,
-    out float deviceDepth,
-    out float3 positionWS,
-    out float3 normalWS,
-    out int cascadeIndex,
-    out float relDistance)
-{
-    deviceDepth = _DepthTexture.Load(int3(pixelCoord, 0));
-    positionWS = 0.0;
-    normalWS = float3(0.0, 1.0, 0.0);
-    cascadeIndex = -1;
-    relDistance = 1.0;
-
-    if (IsSkyPixel(deviceDepth))
-        return false;
-
-    positionWS = ReconstructWorldPosition(pixelCoord, deviceDepth);
-    cascadeIndex = SelectCascade(positionWS, relDistance);
-    if (cascadeIndex < 0)
-        return false;
-
-    float4 gbuffer1 = _GBuffer1.Load(int3(pixelCoord, 0));
-    normalWS = DecodeVividNormalOct(gbuffer1.xy);
-    return true;
-}
-
-float ResolveCSMShadowForPixel(uint2 pixelCoord)
-{
-    float deviceDepth;
-    float3 positionWS;
-    float3 normalWS;
-    int cascadeIndex;
-    float relDistance;
-    if (!TryBuildCSMShadowInputs(pixelCoord, deviceDepth, positionWS, normalWS, cascadeIndex, relDistance))
-        return 1.0;
-
-    float shadowCurrent;
-    if (!TryEvaluateCascadeShadow(positionWS, normalWS, cascadeIndex, pixelCoord, shadowCurrent))
-        return 1.0;
-
-    float shadow = shadowCurrent;
-    float cascadeBlendAlpha = ComputeCascadeBlendAlpha(positionWS, cascadeIndex, relDistance);
-    if (cascadeBlendAlpha > 0.0)
-    {
-        float shadowNext = 1.0;
-        int nextCascadeIndex = cascadeIndex + 1;
-        if (nextCascadeIndex < _CSMCascadeCount)
-        {
-            shadowNext = shadowCurrent;
-            float nextCascadeShadow;
-            if (TryEvaluateCascadeBlendShadow(positionWS, normalWS, nextCascadeIndex, pixelCoord, nextCascadeShadow))
-                shadowNext = nextCascadeShadow;
-        }
-
-        shadow = lerp(shadowCurrent, shadowNext, cascadeBlendAlpha);
-    }
-
-    return ApplyCSMShadowDistanceFade(positionWS, shadow);
-}
-
-bool IsCSMShadowPenumbraClass(float prefilteredShadow)
-{
-    return prefilteredShadow > kCSMShadowClassifyEpsilon
-        && prefilteredShadow < 1.0 - kCSMShadowClassifyEpsilon;
-}
-
-float QuantizeCSMShadowClass(float prefilteredShadow)
-{
-    return prefilteredShadow <= kCSMShadowClassifyEpsilon ? 0.0 : 1.0;
-}
-
-bool TryClassifyCascadeShadow(
-    float3 positionWS,
-    float3 normalWS,
-    int cascadeIndex,
-    uint2 pixelCoord,
-    bool requireBlendSamplingBounds,
-    out float prefilteredShadow)
-{
-    prefilteredShadow = 1.0;
-    float3 shadowCoord;
-    if (!TryGetBiasedShadowCoord(positionWS, normalWS, cascadeIndex, shadowCoord))
-        return false;
-
-    if (requireBlendSamplingBounds && !IsWithinCascadeBlendSamplingBounds(shadowCoord, cascadeIndex))
-        return false;
-
-    shadowCoord = ClampShadowCoordToShadowMap(shadowCoord);
-    shadowCoord.z = ApplyShadowComparisonDepthBias(shadowCoord.z);
-    float2 shadowUV = shadowCoord.xy + ComputeShadowUVJitter(pixelCoord, cascadeIndex);
-    shadowUV = ClampShadowMapUV(shadowUV, cascadeIndex);
-    // Conventional CSM coordinates must never enter clipmap feedback.
-    prefilteredShadow = SampleShadowPCF3x3(shadowUV, shadowCoord.z, cascadeIndex);
-    return true;
-}
-
-float ClassifyCSMShadowForPixel(uint2 pixelCoord, out bool needsResolve)
-{
-    needsResolve = false;
-
-    float deviceDepth;
-    float3 positionWS;
-    float3 normalWS;
-    int cascadeIndex;
-    float relDistance;
-    if (!TryBuildCSMShadowInputs(pixelCoord, deviceDepth, positionWS, normalWS, cascadeIndex, relDistance))
-        return 1.0;
-
-    float shadowCurrent;
-    if (!TryClassifyCascadeShadow(positionWS, normalWS, cascadeIndex, pixelCoord, false, shadowCurrent))
-        return 1.0;
-
-    needsResolve = IsCSMShadowPenumbraClass(shadowCurrent);
-    float shadow = QuantizeCSMShadowClass(shadowCurrent);
-    float cascadeBlendAlpha = ComputeCascadeBlendAlpha(positionWS, cascadeIndex, relDistance);
-    if (cascadeBlendAlpha > 0.0)
-    {
-        float shadowNext = shadow;
-        int nextCascadeIndex = cascadeIndex + 1;
-        if (nextCascadeIndex < _CSMCascadeCount)
-        {
-            float nextCascadeShadow;
-            if (TryClassifyCascadeShadow(positionWS, normalWS, nextCascadeIndex, pixelCoord, true, nextCascadeShadow))
-            {
-                needsResolve = needsResolve || IsCSMShadowPenumbraClass(nextCascadeShadow);
-                shadowNext = QuantizeCSMShadowClass(nextCascadeShadow);
-            }
-        }
-
-        shadow = lerp(shadow, shadowNext, cascadeBlendAlpha);
-    }
-
-    return needsResolve
-        ? kCSMShadowPenumbraSentinel
-        : ApplyCSMShadowDistanceFade(positionWS, shadow);
-}
-
-groupshared uint g_CSMShadowTileNeedsResolve;
-
-[numthreads(1, 1, 1)]
-void CSMShadowClearTiles(uint3 dispatchThreadID : SV_DispatchThreadID)
-{
-    _CSMShadowDispatchIndirectArgs[0] = 0u;
-    _CSMShadowDispatchIndirectArgs[1] = 1u;
-    _CSMShadowDispatchIndirectArgs[2] = 1u;
-    _CSMShadowTileList[0] = 0u;
-}
-
-[numthreads(64, 1, 1)]
-void CSMShadowClassifyTiles(
-    uint3 dispatchThreadID : SV_DispatchThreadID,
-    uint groupIndex : SV_GroupIndex,
-    uint3 groupID : SV_GroupID)
-{
-    if (groupIndex == 0)
-        g_CSMShadowTileNeedsResolve = 0u;
-
-    GroupMemoryBarrierWithGroupSync();
-
-    uint2 tileCoord = groupID.xy;
-    uint2 tileOrigin = tileCoord * kCSMShadowTileSize;
-
-    [unroll]
-    for (uint i = 0; i < 4u; i++)
-    {
-        uint pixelIndex = i * kCSMShadowClassifyThreads + groupIndex;
-        uint2 localCoord = uint2(pixelIndex & 15u, pixelIndex >> 4);
-        uint2 pixelCoord = tileOrigin + localCoord;
-        if (pixelCoord.x >= (uint)_CSMOutputWidth || pixelCoord.y >= (uint)_CSMOutputHeight)
-            continue;
-
-        bool needsResolve;
-        float classifiedShadow = ClassifyCSMShadowForPixel(pixelCoord, needsResolve);
-        _DirectionalShadowTexture[pixelCoord] = classifiedShadow;
-
-        if (needsResolve)
-            InterlockedOr(g_CSMShadowTileNeedsResolve, 1u);
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
-    if (groupIndex == 0 && g_CSMShadowTileNeedsResolve != 0u)
-    {
-        uint previousGroupCount;
-        InterlockedAdd(_CSMShadowDispatchIndirectArgs[0], 4u, previousGroupCount);
-        _CSMShadowTileList[previousGroupCount / 4u] = EncodeCSMShadowTileIndex(tileCoord);
-    }
-}
-
-void InitializeCSMShadowDispatchThreadIdFromTileList(
-    uint groupIndex,
-    uint2 groupThreadId,
-    out uint2 pixelCoord)
-{
-    uint encodedTileIndex = _CSMShadowTileList[groupIndex / 4u];
-    uint2 tileCoord = DecodeCSMShadowTileIndex(encodedTileIndex);
-    pixelCoord = tileCoord * kCSMShadowTileSize
-        + uint2(groupIndex & 1u, (groupIndex >> 1) & 1u) * kCSMShadowTileSubGroupSize
-        + groupThreadId;
-}
-
-[numthreads(8, 8, 1)]
-void CSMShadowResolveTiles(
-    uint3 dispatchThreadID : SV_DispatchThreadID,
-    uint2 groupThreadId : SV_GroupThreadID,
-    uint3 groupID : SV_GroupID)
-{
-    uint2 pixelCoord;
-    InitializeCSMShadowDispatchThreadIdFromTileList(groupID.x, groupThreadId, pixelCoord);
-    if (pixelCoord.x >= (uint)_CSMOutputWidth || pixelCoord.y >= (uint)_CSMOutputHeight)
-        return;
-
-    float classifiedShadow = _DirectionalShadowTexture[pixelCoord];
-    if (abs(classifiedShadow - kCSMShadowPenumbraSentinel) > kCSMShadowClassifyEpsilon)
-        return;
-
-    _DirectionalShadowTexture[pixelCoord] = ResolveCSMShadowForPixel(pixelCoord);
-}
-
 float ComputeCSMShadowBilateralWeight(float centerDepth, float3 centerNormal, uint2 sampleCoord)
 {
     float sampleDepth = _DepthTexture.Load(int3(sampleCoord, 0));
@@ -1185,44 +841,6 @@ float FilterCSMShadow(uint2 pixelCoord, int2 axis)
     }
 
     return colorSum / max(weightSum, 1.0e-5);
-}
-
-[numthreads(8, 8, 1)]
-void CSMShadowCopyFilterSource(uint3 dispatchThreadID : SV_DispatchThreadID)
-{
-    if (dispatchThreadID.x >= (uint)_CSMOutputWidth || dispatchThreadID.y >= (uint)_CSMOutputHeight)
-        return;
-
-    uint2 pixelCoord = dispatchThreadID.xy;
-    _CSMShadowFilterTexture[pixelCoord] = _CSMShadowFilterSource.Load(int3(pixelCoord, 0));
-}
-
-[numthreads(8, 8, 1)]
-void CSMShadowBilateralFilterH(
-    uint3 dispatchThreadID : SV_DispatchThreadID,
-    uint2 groupThreadId : SV_GroupThreadID,
-    uint3 groupID : SV_GroupID)
-{
-    uint2 pixelCoord;
-    InitializeCSMShadowDispatchThreadIdFromTileList(groupID.x, groupThreadId, pixelCoord);
-    if (pixelCoord.x >= (uint)_CSMOutputWidth || pixelCoord.y >= (uint)_CSMOutputHeight)
-        return;
-
-    _CSMShadowFilterTexture[pixelCoord] = FilterCSMShadow(pixelCoord, int2(1, 0));
-}
-
-[numthreads(8, 8, 1)]
-void CSMShadowBilateralFilterV(
-    uint3 dispatchThreadID : SV_DispatchThreadID,
-    uint2 groupThreadId : SV_GroupThreadID,
-    uint3 groupID : SV_GroupID)
-{
-    uint2 pixelCoord;
-    InitializeCSMShadowDispatchThreadIdFromTileList(groupID.x, groupThreadId, pixelCoord);
-    if (pixelCoord.x >= (uint)_CSMOutputWidth || pixelCoord.y >= (uint)_CSMOutputHeight)
-        return;
-
-    _CSMShadowFilterTexture[pixelCoord] = FilterCSMShadow(pixelCoord, int2(0, 1));
 }
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/VirtualShadowMap/Projection/VSMFiltering.hlsl"

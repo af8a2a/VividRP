@@ -533,9 +533,11 @@ namespace VividRP.Editor.Tests
             Assert.That(
                 additionalData.screenSpaceShadowQuality,
                 Is.EqualTo(VividAdditionalLightData.DefaultScreenSpaceShadowQuality));
+#pragma warning disable CS0618
             Assert.That(
                 additionalData.shadowMapResolution,
                 Is.EqualTo(VividAdditionalLightData.CSMShadowMapResolution.Resolution2048));
+#pragma warning restore CS0618
             Assert.That(
                 additionalData.resolvedShadowMapResolution,
                 Is.EqualTo(VividAdditionalLightData.DefaultShadowMapResolution));
@@ -643,15 +645,19 @@ namespace VividRP.Editor.Tests
             additionalData.dirLightBendSSSUsePrecisionOffset = true;
             additionalData.dirLightBendSSSBilinearSamplingOffsetMode = true;
 
+#pragma warning disable CS0618
             additionalData.shadowMapResolution = (VividAdditionalLightData.CSMShadowMapResolution)12345;
+#pragma warning restore CS0618
             additionalData.screenSpaceShadowQuality = (VividAdditionalLightData.CSMScreenSpaceShadowQuality)12345;
 
             Assert.That(
                 additionalData.screenSpaceShadowQuality,
                 Is.EqualTo(VividAdditionalLightData.DefaultScreenSpaceShadowQuality));
+#pragma warning disable CS0618
             Assert.That(
                 additionalData.shadowMapResolution,
                 Is.EqualTo(VividAdditionalLightData.CSMShadowMapResolution.Resolution2048));
+#pragma warning restore CS0618
             Assert.That(
                 additionalData.resolvedShadowMapResolution,
                 Is.EqualTo(VividAdditionalLightData.DefaultShadowMapResolution));
@@ -1325,100 +1331,6 @@ namespace VividRP.Editor.Tests
             Assert.That(additionalData, Is.Not.Null);
             Assert.That(light.useBoundingSphereOverride, Is.True);
             Assert.That(light.boundingSphereOverride.w, Is.EqualTo(Mathf.Sqrt(105.0f)).Within(0.0001f));
-        }
-
-        [Test]
-        public void VividLightEditor_ShowsDirectionalPCSSControls_OnlyForDirectionalLightsUsingVeryHighQuality()
-        {
-            var directionalLight = m_GameObject.AddComponent<Light>();
-            directionalLight.type = LightType.Directional;
-
-            var serializedDirectionalLight = new VividSerializedLight(new SerializedObject(directionalLight));
-
-            Assert.That(
-                VividLightEditor.ShouldShowDirectionalPCSSControls(serializedDirectionalLight),
-                Is.False);
-
-            serializedDirectionalLight.screenSpaceShadowQuality.intValue =
-                (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh;
-
-            Assert.That(
-                VividLightEditor.ShouldShowDirectionalPCSSControls(serializedDirectionalLight),
-                Is.True);
-
-            serializedDirectionalLight.screenSpaceShadowQuality.intValue =
-                (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal;
-
-            Assert.That(
-                VividLightEditor.ShouldShowDirectionalPCSSControls(serializedDirectionalLight),
-                Is.False);
-
-            var pointLightObject = new GameObject("Vivid Point Light PCSS Test");
-
-            try
-            {
-                var pointLight = pointLightObject.AddComponent<Light>();
-                pointLight.type = LightType.Point;
-
-                var serializedPointLight = new VividSerializedLight(new SerializedObject(pointLight));
-                serializedPointLight.screenSpaceShadowQuality.intValue =
-                    (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh;
-
-                Assert.That(
-                    VividLightEditor.ShouldShowDirectionalPCSSControls(serializedPointLight),
-                    Is.False);
-            }
-            finally
-            {
-                Object.DestroyImmediate(pointLightObject);
-            }
-        }
-
-        [Test]
-        public void VividLightEditor_ShowsDirectionalBendSSSControls_OnlyForDirectionalLightsUsingUnrealQuality()
-        {
-            var directionalLight = m_GameObject.AddComponent<Light>();
-            directionalLight.type = LightType.Directional;
-
-            var serializedDirectionalLight = new VividSerializedLight(new SerializedObject(directionalLight));
-
-            Assert.That(
-                VividLightEditor.ShouldShowDirectionalBendSSSControls(serializedDirectionalLight),
-                Is.False);
-
-            serializedDirectionalLight.screenSpaceShadowQuality.intValue =
-                (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal;
-
-            Assert.That(
-                VividLightEditor.ShouldShowDirectionalBendSSSControls(serializedDirectionalLight),
-                Is.True);
-
-            serializedDirectionalLight.screenSpaceShadowQuality.intValue =
-                (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.VeryHigh;
-
-            Assert.That(
-                VividLightEditor.ShouldShowDirectionalBendSSSControls(serializedDirectionalLight),
-                Is.False);
-
-            var pointLightObject = new GameObject("Vivid Point Light Bend SSS Test");
-
-            try
-            {
-                var pointLight = pointLightObject.AddComponent<Light>();
-                pointLight.type = LightType.Point;
-
-                var serializedPointLight = new VividSerializedLight(new SerializedObject(pointLight));
-                serializedPointLight.screenSpaceShadowQuality.intValue =
-                    (int)VividAdditionalLightData.CSMScreenSpaceShadowQuality.Unreal;
-
-                Assert.That(
-                    VividLightEditor.ShouldShowDirectionalBendSSSControls(serializedPointLight),
-                    Is.False);
-            }
-            finally
-            {
-                Object.DestroyImmediate(pointLightObject);
-            }
         }
 
         [Test]

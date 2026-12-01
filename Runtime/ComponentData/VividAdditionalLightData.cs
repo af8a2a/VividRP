@@ -670,6 +670,7 @@ namespace VividRP.Runtime
             Unreal = 4,
         }
 
+        [Obsolete("Per-light CSM cascade resolution is deprecated; directional shadow resolution is controlled by CascadedShadowSettingsVolume.")]
         public enum CSMShadowMapResolution
         {
             Resolution512 = 512,
@@ -800,8 +801,10 @@ namespace VividRP.Runtime
         [SerializeField]
         private CSMScreenSpaceShadowQuality m_ScreenSpaceShadowQuality = DefaultScreenSpaceShadowQuality;
 
-        [SerializeField]
+#pragma warning disable CS0618
+        [SerializeField, HideInInspector]
         private CSMShadowMapResolution m_ShadowMapResolution = CSMShadowMapResolution.Resolution2048;
+#pragma warning restore CS0618
 
         [SerializeField, HideInInspector, FormerlySerializedAs("m_ShadowAtlasResolution")]
         private int m_LegacyShadowAtlasResolution;
@@ -1074,6 +1077,7 @@ namespace VividRP.Runtime
             }
         }
 
+        [Obsolete("Per-light CSM cascade resolution is deprecated; directional shadow resolution is controlled by CascadedShadowSettingsVolume.")]
         public CSMShadowMapResolution shadowMapResolution
         {
             get
@@ -1093,7 +1097,9 @@ namespace VividRP.Runtime
             }
         }
 
+#pragma warning disable CS0618
         internal int resolvedShadowMapResolution => (int)shadowMapResolution;
+#pragma warning restore CS0618
 
         [Obsolete("Use shadowMapResolution instead.")]
         public CSMShadowAtlasResolution shadowAtlasResolution
@@ -1947,6 +1953,7 @@ namespace VividRP.Runtime
             };
         }
 
+#pragma warning disable CS0618
         private static CSMShadowMapResolution SanitizeShadowMapResolution(CSMShadowMapResolution value)
         {
             return value switch
@@ -1970,6 +1977,7 @@ namespace VividRP.Runtime
                 _ => (CSMShadowMapResolution)DefaultShadowMapResolution
             };
         }
+#pragma warning restore CS0618
 
         private void MigrateLegacyShadowMapResolution()
         {

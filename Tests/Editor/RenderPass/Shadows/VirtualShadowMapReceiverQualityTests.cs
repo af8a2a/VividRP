@@ -573,6 +573,55 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void UEClipmapBias_UsesDisplayWidthUnderTemporalUpscalingAndAllocatesZeroBytes()
+        {
+            var go = new GameObject("VSM upscaling width test", typeof(Camera), typeof(VividAdditionalCameraData));
+            var cam = go.GetComponent<Camera>();
+            cam.fieldOfView = 45f;
+            cam.aspect = 16f / 9f;
+            var acd = go.GetComponent<VividAdditionalCameraData>();
+            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            try
+            {
+                var cameraData = new VividCameraData
+                {
+                    camera = cam,
+                    additionalData = acd,
+                    actualWidth = 1130,
+                    pixelWidth = 1920,
+                };
+
+                acd.antialiasing = VividAntialiasingMode.None;
+                Assert.That(VirtualShadowMapReceiverQuality.ResolveClipmapViewportWidth(cameraData), Is.EqualTo(1130));
+                Vector4 nonTemporalBias = VirtualShadowMapReceiverQuality.BuildParameters(settings, cameraData, 16384);
+
+                acd.antialiasing = VividAntialiasingMode.TemporalSuperResolution;
+                Assert.That(VirtualShadowMapReceiverQuality.ResolveClipmapViewportWidth(cameraData), Is.EqualTo(1920));
+                Vector4 upscaledBias = VirtualShadowMapReceiverQuality.BuildParameters(settings, cameraData, 16384);
+
+                cameraData.actualWidth = 1920;
+                Vector4 nativeBias = VirtualShadowMapReceiverQuality.BuildParameters(settings, cameraData, 16384);
+
+                Assert.That(upscaledBias.y, Is.EqualTo(nativeBias.y).Within(1e-6f),
+                    "TSR upscaling must select the same clipmap LOD bias as native display width.");
+                Assert.That(upscaledBias.y, Is.LessThan(nonTemporalBias.y - 0.7f),
+                    "TSR Balanced (1130px) must not incur the +0.765 coarser render-scale penalty.");
+
+                cameraData.actualWidth = 1130;
+                cameraData.pixelWidth = 0;
+                Assert.That(VirtualShadowMapReceiverQuality.ResolveClipmapViewportWidth(cameraData), Is.EqualTo(1130));
+
+                cameraData.pixelWidth = 1920;
+                for (int i = 0; i < 32; i++) VirtualShadowMapReceiverQuality.BuildParameters(settings, cameraData, 16384);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 256; i++) VirtualShadowMapReceiverQuality.BuildParameters(settings, cameraData, 16384);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(settings); UnityEngine.Object.DestroyImmediate(go); }
+        }
+
+        [Test]
         public void VSMDenoiseGating_SkipsTemporalAAAndActivatesWithoutTemporalAAZeroAlloc()
         {
             var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();

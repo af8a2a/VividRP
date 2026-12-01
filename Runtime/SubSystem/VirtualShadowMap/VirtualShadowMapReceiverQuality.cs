@@ -70,13 +70,26 @@ namespace VividRP.Runtime.VirtualShadowMap
                 settings.virtualShadowMapResolutionLodBias.value,
                 settings.virtualShadowMapPagePressure.value, 2, 1, 1, PerformanceThrottleEnabled(settings));
 
+        internal static int ResolveClipmapViewportWidth(VividCameraData camera)
+        {
+            if (camera == null)
+                return 1;
+            int width = camera.actualWidth;
+            // Temporal upscalers (TSR/DLSS/FSR3/STP) reconstruct display-resolution detail
+            // across jittered frames; anchor VSM clipmap selection to output width so render
+            // scale (e.g. TSR Balanced 59%) does not coarsen directional clipmaps by ~1 level.
+            if (camera.additionalData != null && camera.additionalData.usesTemporalAntialiasing)
+                width = Mathf.Max(width, camera.pixelWidth);
+            return Mathf.Max(width, 1);
+        }
+
         internal static Vector4 BuildParameters(CascadedShadowSettingsVolume settings,
             VividCameraData camera, int virtualResolution)
         {
             if (settings == null) return Vector4.zero;
             var projection = camera.GetProjectionMatrixNoJitter();
             float scaleX = Mathf.Max(Mathf.Abs(projection.m00), 1e-6f);
-            int width = Mathf.Max(camera.actualWidth, 1);
+            int width = ResolveClipmapViewportWidth(camera);
             if (camera.camera != null && camera.camera.orthographic)
             {
                 // UE's orthographic projection and OrthoWidth are centimetre based.

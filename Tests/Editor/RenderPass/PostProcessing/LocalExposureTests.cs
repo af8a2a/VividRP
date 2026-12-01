@@ -215,6 +215,9 @@ namespace VividRP.Editor.Tests
             var setMethod = typeof(LocalExposurePass).GetMethod("SetSourceTexture", BindingFlags.Instance | BindingFlags.NonPublic);
             var outputField = typeof(LocalExposurePass).GetField("m_OutputTexture", BindingFlags.Instance | BindingFlags.NonPublic);
             var gridField = typeof(LocalExposurePass).GetField("m_BilateralGrid", BindingFlags.Instance | BindingFlags.NonPublic);
+            var logLumField = typeof(LocalExposurePass).GetField("m_LogLuminance", BindingFlags.Instance | BindingFlags.NonPublic);
+            var blurTempField = typeof(LocalExposurePass).GetField("m_BlurTemp", BindingFlags.Instance | BindingFlags.NonPublic);
+            var blurredField = typeof(LocalExposurePass).GetField("m_BlurredLogLuminance", BindingFlags.Instance | BindingFlags.NonPublic);
             var source = RenderGraphTexture.CreateInput("Source", GraphicsFormat.B10G11R11_UFloatPack32);
             source.desc.Width = 130;
             source.desc.Height = 65;
@@ -224,6 +227,9 @@ namespace VividRP.Editor.Tests
             Assert.That(setMethod, Is.Not.Null);
             Assert.That(outputField, Is.Not.Null);
             Assert.That(gridField, Is.Not.Null);
+            Assert.That(logLumField, Is.Not.Null);
+            Assert.That(blurTempField, Is.Not.Null);
+            Assert.That(blurredField, Is.Not.Null);
 
             setMethod.Invoke(pass, new object[] { source });
             using var frameData = new ContextContainer();
@@ -233,6 +239,9 @@ namespace VividRP.Editor.Tests
 
             var outputTexture = (RenderGraphTexture)outputField.GetValue(pass);
             var gridTexture = (RenderGraphTexture)gridField.GetValue(pass);
+            var logLumTexture = (RenderGraphTexture)logLumField.GetValue(pass);
+            var blurTempTexture = (RenderGraphTexture)blurTempField.GetValue(pass);
+            var blurredTexture = (RenderGraphTexture)blurredField.GetValue(pass);
 
             Assert.That(outputTexture.desc.Name, Is.EqualTo("LocalExposureOutput"));
             Assert.That(outputTexture.desc.Width, Is.EqualTo(130));
@@ -249,6 +258,13 @@ namespace VividRP.Editor.Tests
             Assert.That(gridTexture.desc.Dimension, Is.EqualTo(TextureDimension.Tex3D));
             Assert.That(gridTexture.desc.ColorFormat, Is.EqualTo(GraphicsFormat.R32G32_SFloat));
             Assert.That(gridTexture.desc.EnableRandomWrite, Is.True);
+            // 130x65 at 1/32 downsample -> 5x3 blurred luminance scratch textures
+            Assert.That(logLumTexture.desc.Width, Is.EqualTo(5));
+            Assert.That(logLumTexture.desc.Height, Is.EqualTo(3));
+            Assert.That(blurTempTexture.desc.Width, Is.EqualTo(5));
+            Assert.That(blurTempTexture.desc.Height, Is.EqualTo(3));
+            Assert.That(blurredTexture.desc.Width, Is.EqualTo(5));
+            Assert.That(blurredTexture.desc.Height, Is.EqualTo(3));
 
             var outputDescriptor = outputTexture.desc;
             long before = GC.GetAllocatedBytesForCurrentThread();
@@ -266,6 +282,29 @@ namespace VividRP.Editor.Tests
             Assert.That(outputDescriptor.UseDynamicScale, Is.False);
             Assert.That(source.desc.Name, Is.EqualTo("Source"));
             Assert.That(source.desc.EnableRandomWrite, Is.False);
+        }
+
+        [Test]
+        public void ResolveBlurKernelRadius_MatchesUnrealHalfScreenKernelAtDownsampledResolution()
+        {
+            var settings = LocalExposureSettingsData.CreateDefault();
+            settings.enabled = true;
+            settings.blurredLuminanceBlend = 0.6f;
+            settings.blurredLuminanceKernelSizePercent = 50f;
+
+            // 1920 / 32 = 60 downsampled width -> 50% diameter = 15 texel radius (= 480 full-res px).
+            var radius1080p = LocalExposurePass.ResolveBlurKernelRadius(settings, 60);
+            Assert.That(radius1080p, Is.EqualTo(15f).Within(1e-5f));
+            Assert.That(LocalExposurePass.ResolveBlurIntegerRadius(radius1080p), Is.EqualTo(15));
+
+            // 3840 / 32 = 120 downsampled width -> 50% diameter = 30 texel radius (= 960 full-res px).
+            var radius4k = LocalExposurePass.ResolveBlurKernelRadius(settings, 120);
+            Assert.That(radius4k, Is.EqualTo(30f).Within(1e-5f));
+            Assert.That(LocalExposurePass.ResolveBlurIntegerRadius(radius4k), Is.EqualTo(30));
+
+            settings.blurredLuminanceBlend = 0f;
+            Assert.That(LocalExposurePass.ResolveBlurKernelRadius(settings, 60), Is.Zero);
+            Assert.That(LocalExposurePass.ResolveBlurIntegerRadius(0f), Is.Zero);
         }
 
         [Test]

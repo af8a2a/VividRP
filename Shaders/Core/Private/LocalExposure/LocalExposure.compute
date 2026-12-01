@@ -13,7 +13,9 @@
 #define LOCAL_EXPOSURE_TILE_SIZE 64
 #define LOCAL_EXPOSURE_GRID_DEPTH 32
 #define LOCAL_EXPOSURE_GROUP_SIZE 8
-#define LOCAL_EXPOSURE_MAX_BLUR_RADIUS 32
+#define LOCAL_EXPOSURE_BLUR_DOWNSAMPLE 32
+#define LOCAL_EXPOSURE_MAX_BLUR_RADIUS 64
+#define LOCAL_EXPOSURE_CURVE_SAMPLE_COUNT 256.0
 #define LOCAL_EXPOSURE_BILATERAL_WEIGHT_SCALE 256.0
 #define LOCAL_EXPOSURE_LOG_LUMINANCE_SCALE 64.0
 
@@ -37,18 +39,22 @@ StructuredBuffer<float4> _LocalExposurePreExposureBuffer;
 float4 _LocalExposureParams0;       // x: highlight contrast, y: shadow contrast, z: detail strength, w: blurred luminance blend
 float4 _LocalExposureParams1;       // x: middle grey comp, y: highlight threshold, z: shadow threshold, w: highlight threshold strength
 float4 _LocalExposureParams2;       // x: shadow threshold strength, y: histogram scale, z: histogram bias, w: luminance min
-float4 _LocalExposureScreenSize;    // xy: size, zw: inv size
+float4 _LocalExposureScreenSize;    // xy: full screen size, zw: inv full screen size
 float4 _LocalExposureGridParams;    // xy: grid size, zw: grid uv scale
-float4 _LocalExposureBlurParams;    // x: radius, y: sigma
+float4 _LocalExposureBlurSize;      // xy: 1/32 blur texture size, zw: valid uv scale (screenSize / (blurSize * 32))
+float4 _LocalExposureBlurParams;    // x: integer radius, y: kernel radius (UE Sigma), z: inv blur width, w: inv blur height
 float4 _LocalExposureHighlightCurveParams; // x: min EV100, y: inv range, z: enabled
 float4 _LocalExposureShadowCurveParams;    // x: min EV100, y: inv range, z: enabled
 
 groupshared uint s_SliceWeights[LOCAL_EXPOSURE_GRID_DEPTH];
 groupshared int s_SliceLogLuminanceSums[LOCAL_EXPOSURE_GRID_DEPTH];
+groupshared float4 s_DownsampleColorWeight[LOCAL_EXPOSURE_GROUP_SIZE * LOCAL_EXPOSURE_GROUP_SIZE];
 
 static const float3 kLuminanceWeights = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
 static const float kMiddleGrey = 0.18;
 static const float kEpsilon = 1e-4;
+// Matches UE PostProcessWeightedSampleSum.cpp NormalDistributionUnscaled().
+static const float kUeGaussianConstant = -16.7;
 
 float GetSafeLuminance(float3 color)
 {
@@ -75,24 +81,59 @@ float SampleContrastCurve(Texture2D<float4> curveTexture, float4 curveParams, fl
     if (curveParams.z < 0.5)
         return 1.0;
 
-    float curveUv = saturate((averageSceneEV100 - curveParams.x) * curveParams.y);
+    float normalized = saturate((averageSceneEV100 - curveParams.x) * curveParams.y);
+    float curveUv = (normalized * (LOCAL_EXPOSURE_CURVE_SAMPLE_COUNT - 1.0) + 0.5) / LOCAL_EXPOSURE_CURVE_SAMPLE_COUNT;
     return max(curveTexture.SampleLevel(sampler_LinearClamp, float2(curveUv, 0.5), 0.0).r, 0.0);
 }
 
-float CalculateThresholdAttenuation(float signedMiddleGreyDistance, float threshold, float strength)
+// Verbatim port of UE 5 PostProcessHistogramCommon.ush CalculateLogLocalExposure().
+float CalculateLogLocalExposure(
+    float logLum,
+    float baseLogLum,
+    float logMiddleGrey,
+    float highlightContrastScale,
+    float shadowContrastScale,
+    float detailStrength)
 {
-    float safeThreshold = max(threshold, 0.0);
-    if (safeThreshold <= kEpsilon)
-        return 1.0;
+    float detailLogLum = logLum - baseLogLum;
 
-    float edge0 = safeThreshold * (1.0 - saturate(strength));
-    float edge1 = safeThreshold;
-    return saturate((abs(signedMiddleGreyDistance) - edge0) / max(edge1 - edge0, kEpsilon));
+    float baseCentered = baseLogLum - logMiddleGrey;
+    float contrastScale = baseCentered > 0.0 ? highlightContrastScale : shadowContrastScale;
+
+    float thresholdOffset = 0.0;
+    {
+        float m;
+        float t;
+        if (baseCentered > 0.0)
+        {
+            float threshold = _LocalExposureParams1.y;
+            float strength = _LocalExposureParams1.w;
+            m = max(0.0, baseCentered - threshold);
+            t = strength >= 0.9999
+                ? 0.0
+                : smoothstep(threshold, threshold + 1.0 / (1.0 - strength), abs(baseCentered));
+        }
+        else
+        {
+            float threshold = _LocalExposureParams1.z;
+            float strength = _LocalExposureParams2.x;
+            m = min(0.0, baseCentered + threshold);
+            t = strength >= 0.9999
+                ? 0.0
+                : smoothstep(threshold, threshold + 1.0 / (1.0 - strength), abs(baseCentered));
+        }
+
+        thresholdOffset = (baseCentered - m) * (1.0 - t);
+        baseCentered -= thresholdOffset;
+    }
+
+    float logLocalLum = logMiddleGrey + thresholdOffset + baseCentered * contrastScale + detailLogLum * detailStrength;
+    return logLocalLum - logLum;
 }
 
 float CalculateLocalExposure(
     float logLuminance,
-    float localAverageLogLuminance,
+    float baseLogLuminance,
     float middleGreyLogLuminance,
     float averageSceneEV100)
 {
@@ -101,21 +142,27 @@ float CalculateLocalExposure(
     float shadowContrast = _LocalExposureParams0.y
         * SampleContrastCurve(_LocalExposureShadowContrastCurve, _LocalExposureShadowCurveParams, averageSceneEV100);
 
-    float targetContrast = logLuminance > middleGreyLogLuminance ? highlightContrast : shadowContrast;
-    float localExposure = (1.0 - targetContrast) * (middleGreyLogLuminance - localAverageLogLuminance);
+    float logLocalExposure = CalculateLogLocalExposure(
+        logLuminance,
+        baseLogLuminance,
+        middleGreyLogLuminance,
+        highlightContrast,
+        shadowContrast,
+        _LocalExposureParams0.z);
 
-    float distanceFromMiddleGrey = logLuminance - middleGreyLogLuminance;
-    float highlightAttenuation = CalculateThresholdAttenuation(
-        max(distanceFromMiddleGrey, 0.0),
-        _LocalExposureParams1.y,
-        _LocalExposureParams1.w);
-    float shadowAttenuation = CalculateThresholdAttenuation(
-        max(-distanceFromMiddleGrey, 0.0),
-        _LocalExposureParams1.z,
-        _LocalExposureParams2.x);
-    float thresholdAttenuation = distanceFromMiddleGrey >= 0.0 ? highlightAttenuation : shadowAttenuation;
+    return exp2(logLocalExposure);
+}
 
-    return exp2(localExposure * _LocalExposureParams0.z * thresholdAttenuation);
+int MirrorCoord(int coord, int size)
+{
+    if (size <= 1)
+        return 0;
+
+    int period = 2 * size;
+    int wrapped = coord % period;
+    if (wrapped < 0)
+        wrapped += period;
+    return wrapped < size ? wrapped : (period - 1 - wrapped);
 }
 
 void AccumulateBilateralSlice(uint slice, float logLuminance, float weight)
@@ -183,38 +230,92 @@ void BuildBilateralGrid(
     }
 }
 
+// Matches UE 5's 1/32-resolution SceneDownsampleChain + SetupLogLuminanceCS:
+// each 8x8 threadgroup box-averages one 32x32 block of linear scene color, then
+// converts the downsampled average linear color to log2 luminance.
 [numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
-void SetupLogLuminance(uint3 dispatchThreadId : SV_DispatchThreadID)
+void SetupLogLuminance(
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint groupIndex : SV_GroupIndex)
 {
-    if (dispatchThreadId.x >= (uint)_LocalExposureScreenSize.x || dispatchThreadId.y >= (uint)_LocalExposureScreenSize.y)
+    uint2 blurSize = (uint2)_LocalExposureBlurSize.xy;
+    if (groupId.x >= blurSize.x || groupId.y >= blurSize.y)
         return;
 
-    const float oneOverPreExposure = rcp(max(_LocalExposurePreExposureBuffer[0].x, kEpsilon));
-    float3 color = _LocalExposureInputTexture.Load(int3(dispatchThreadId.xy, 0)).rgb * oneOverPreExposure;
-    _LocalExposureLogLuminance[dispatchThreadId.xy] = GetLogLuminanceFromColor(color);
+    uint2 screenSize = (uint2)_LocalExposureScreenSize.xy;
+    uint2 blockOrigin = groupId.xy * LOCAL_EXPOSURE_BLUR_DOWNSAMPLE;
+    float3 colorSum = 0.0;
+    float pixelCount = 0.0;
+
+    // Each thread covers a 4x4 sub-block inside the 32x32 tile.
+    uint2 subOrigin = blockOrigin + groupThreadId.xy * 4u;
+    [unroll]
+    for (uint dy = 0u; dy < 4u; ++dy)
+    {
+        uint py = subOrigin.y + dy;
+        if (py >= screenSize.y)
+            continue;
+
+        [unroll]
+        for (uint dx = 0u; dx < 4u; ++dx)
+        {
+            uint px = subOrigin.x + dx;
+            if (px >= screenSize.x)
+                continue;
+
+            colorSum += max(_LocalExposureInputTexture.Load(int3(px, py, 0)).rgb, 0.0);
+            pixelCount += 1.0;
+        }
+    }
+
+    s_DownsampleColorWeight[groupIndex] = float4(colorSum, pixelCount);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint stride = (LOCAL_EXPOSURE_GROUP_SIZE * LOCAL_EXPOSURE_GROUP_SIZE) / 2u; stride > 0u; stride >>= 1u)
+    {
+        if (groupIndex < stride)
+            s_DownsampleColorWeight[groupIndex] += s_DownsampleColorWeight[groupIndex + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (groupIndex == 0u)
+    {
+        float4 reduced = s_DownsampleColorWeight[0];
+        float invWeight = rcp(max(reduced.w, 1.0));
+        const float oneOverPreExposure = rcp(max(_LocalExposurePreExposureBuffer[0].x, kEpsilon));
+        float3 avgLinearColor = reduced.rgb * invWeight * oneOverPreExposure;
+        _LocalExposureLogLuminance[groupId.xy] = GetLogLuminanceFromColor(avgLinearColor);
+    }
 }
 
 [numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
 void BlurLogLuminanceHorizontal(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    if (dispatchThreadId.x >= (uint)_LocalExposureScreenSize.x || dispatchThreadId.y >= (uint)_LocalExposureScreenSize.y)
+    uint2 blurSize = (uint2)_LocalExposureBlurSize.xy;
+    if (dispatchThreadId.x >= blurSize.x || dispatchThreadId.y >= blurSize.y)
         return;
 
     int radius = min((int)_LocalExposureBlurParams.x, LOCAL_EXPOSURE_MAX_BLUR_RADIUS);
-    float sigma = max(_LocalExposureBlurParams.y, 1.0);
+    if (radius <= 0)
+    {
+        _LocalExposureBlurTemp[dispatchThreadId.xy] = _LocalExposureLogLuminanceTexture.Load(int3(dispatchThreadId.xy, 0));
+        return;
+    }
+
+    float kernelRadius = max(_LocalExposureBlurParams.y, kEpsilon);
+    float invKernelRadiusSq = rcp(kernelRadius * kernelRadius);
     float weightedSum = 0.0;
     float weightSum = 0.0;
 
     [loop]
-    for (int tap = -LOCAL_EXPOSURE_MAX_BLUR_RADIUS; tap <= LOCAL_EXPOSURE_MAX_BLUR_RADIUS; ++tap)
+    for (int tap = -radius; tap <= radius; ++tap)
     {
-        if (abs(tap) > radius)
-            continue;
-
-        int2 samplePixel = int2(dispatchThreadId.xy) + int2(tap, 0);
-        samplePixel = clamp(samplePixel, int2(0, 0), int2(_LocalExposureScreenSize.xy) - 1);
-        float weight = exp(-0.5 * (tap * tap) / (sigma * sigma));
-        weightedSum += _LocalExposureLogLuminanceTexture.Load(int3(samplePixel, 0)) * weight;
+        int sampleX = MirrorCoord((int)dispatchThreadId.x + tap, (int)blurSize.x);
+        float dx = (float)tap;
+        float weight = exp(kUeGaussianConstant * (dx * dx) * invKernelRadiusSq);
+        weightedSum += _LocalExposureLogLuminanceTexture.Load(int3(sampleX, (int)dispatchThreadId.y, 0)) * weight;
         weightSum += weight;
     }
 
@@ -224,24 +325,29 @@ void BlurLogLuminanceHorizontal(uint3 dispatchThreadId : SV_DispatchThreadID)
 [numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
 void BlurLogLuminanceVertical(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    if (dispatchThreadId.x >= (uint)_LocalExposureScreenSize.x || dispatchThreadId.y >= (uint)_LocalExposureScreenSize.y)
+    uint2 blurSize = (uint2)_LocalExposureBlurSize.xy;
+    if (dispatchThreadId.x >= blurSize.x || dispatchThreadId.y >= blurSize.y)
         return;
 
     int radius = min((int)_LocalExposureBlurParams.x, LOCAL_EXPOSURE_MAX_BLUR_RADIUS);
-    float sigma = max(_LocalExposureBlurParams.y, 1.0);
+    if (radius <= 0)
+    {
+        _LocalExposureBlurredLogLuminance[dispatchThreadId.xy] = _LocalExposureBlurTempTexture.Load(int3(dispatchThreadId.xy, 0));
+        return;
+    }
+
+    float kernelRadius = max(_LocalExposureBlurParams.y, kEpsilon);
+    float invKernelRadiusSq = rcp(kernelRadius * kernelRadius);
     float weightedSum = 0.0;
     float weightSum = 0.0;
 
     [loop]
-    for (int tap = -LOCAL_EXPOSURE_MAX_BLUR_RADIUS; tap <= LOCAL_EXPOSURE_MAX_BLUR_RADIUS; ++tap)
+    for (int tap = -radius; tap <= radius; ++tap)
     {
-        if (abs(tap) > radius)
-            continue;
-
-        int2 samplePixel = int2(dispatchThreadId.xy) + int2(0, tap);
-        samplePixel = clamp(samplePixel, int2(0, 0), int2(_LocalExposureScreenSize.xy) - 1);
-        float weight = exp(-0.5 * (tap * tap) / (sigma * sigma));
-        weightedSum += _LocalExposureBlurTempTexture.Load(int3(samplePixel, 0)) * weight;
+        int sampleY = MirrorCoord((int)dispatchThreadId.y + tap, (int)blurSize.y);
+        float dy = (float)tap;
+        float weight = exp(kUeGaussianConstant * (dy * dy) * invKernelRadiusSq);
+        weightedSum += _LocalExposureBlurTempTexture.Load(int3((int)dispatchThreadId.x, sampleY, 0)) * weight;
         weightSum += weight;
     }
 
@@ -265,21 +371,27 @@ void ApplyLocalExposure(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 gridUv = float3(uv * _LocalExposureGridParams.zw, sliceUv);
     float2 gridAccum = _LocalExposureBilateralGridTexture.SampleLevel(sampler_LinearClamp, gridUv, 0.0);
     float bilateralLogLuminance = gridAccum.x / max(gridAccum.y, kEpsilon);
-    float blurredLogLuminance = _LocalExposureBlurredLogLuminanceTexture.SampleLevel(sampler_LinearClamp, uv, 0.0).r;
 
-    float localAverageLogLuminance = gridAccum.y > kEpsilon
-        ? lerp(bilateralLogLuminance, blurredLogLuminance, _LocalExposureParams0.w)
-        : blurredLogLuminance;
+    float2 blurredUv = uv * _LocalExposureBlurSize.zw;
+    float blurredLogLuminance = _LocalExposureBlurredLogLuminanceTexture.SampleLevel(sampler_LinearClamp, blurredUv, 0.0).r;
+
+    if (gridAccum.y < 0.001)
+    {
+        bilateralLogLuminance = blurredLogLuminance;
+    }
 
     float exposureScale = max(_LocalExposureExposureBuffer[0].x, kEpsilon);
+    float logExposureScale = log2(exposureScale);
+    float baseLogLuminance = lerp(bilateralLogLuminance, blurredLogLuminance, _LocalExposureParams0.w) + logExposureScale;
+
     float averageSceneLuminance = max(_LocalExposureExposureBuffer[0].z, kEpsilon);
     float middleGreyCompensation = max(_LocalExposureExposureBuffer[0].w * _LocalExposureParams1.x, kEpsilon);
     float middleGreyLogLuminance = log2(kMiddleGrey * middleGreyCompensation);
     float averageSceneEV100 = ResolveAverageSceneEV100(averageSceneLuminance);
 
     float localExposure = CalculateLocalExposure(
-        logLuminance + log2(exposureScale),
-        localAverageLogLuminance + log2(exposureScale),
+        logLuminance + logExposureScale,
+        baseLogLuminance,
         middleGreyLogLuminance,
         averageSceneEV100);
 

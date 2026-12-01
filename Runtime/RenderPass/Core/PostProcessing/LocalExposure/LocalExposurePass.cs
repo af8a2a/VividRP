@@ -11,7 +11,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private const int TileSize = 64;
         private const int GridDepth = 32;
         private const int ThreadGroupSize = 8;
-        private const int MaxBlurRadius = 32;
+        internal const int BlurDownsampleFactor = 32;
+        internal const int MaxBlurRadius = 64;
 
         private const string BuildBilateralGridKernelName = "BuildBilateralGrid";
         private const string SetupLogLuminanceKernelName = "SetupLogLuminance";
@@ -39,6 +40,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int Params2Id = Shader.PropertyToID("_LocalExposureParams2");
         private static readonly int ScreenSizeId = Shader.PropertyToID("_LocalExposureScreenSize");
         private static readonly int GridParamsId = Shader.PropertyToID("_LocalExposureGridParams");
+        private static readonly int BlurSizeId = Shader.PropertyToID("_LocalExposureBlurSize");
         private static readonly int BlurParamsId = Shader.PropertyToID("_LocalExposureBlurParams");
         private static readonly int HighlightCurveParamsId = Shader.PropertyToID("_LocalExposureHighlightCurveParams");
         private static readonly int ShadowCurveParamsId = Shader.PropertyToID("_LocalExposureShadowCurveParams");
@@ -82,8 +84,10 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_Height = 1;
         private int m_GridWidth = 1;
         private int m_GridHeight = 1;
+        private int m_BlurWidth = 1;
+        private int m_BlurHeight = 1;
         private int m_BlurRadius;
-        private float m_BlurSigma = 1f;
+        private float m_BlurKernelRadius = 1f;
         private bool m_IsPassResourceLayoutDirty;
         private RenderGraphTexture m_OriginalSource;
         private bool m_HasSourceTextureOverride;
@@ -184,14 +188,16 @@ namespace VividRP.Runtime.RenderPass.Core
             m_Height = Mathf.Max(1, m_Height);
             m_GridWidth = DivUp(m_Width, TileSize);
             m_GridHeight = DivUp(m_Height, TileSize);
-            m_BlurRadius = ResolveBlurRadius(m_Settings, m_Width, m_Height);
-            m_BlurSigma = Mathf.Max(1f, m_BlurRadius / 3f);
+            m_BlurWidth = DivUp(m_Width, BlurDownsampleFactor);
+            m_BlurHeight = DivUp(m_Height, BlurDownsampleFactor);
+            m_BlurKernelRadius = ResolveBlurKernelRadius(m_Settings, m_BlurWidth);
+            m_BlurRadius = ResolveBlurIntegerRadius(m_BlurKernelRadius);
 
             ConfigureSceneColorTexture(m_OutputTexture, sourceDescriptor, "LocalExposureOutput", m_Width, m_Height);
             ConfigureGridTexture(m_BilateralGrid, m_GridWidth, m_GridHeight);
-            ConfigureScratchTexture(m_LogLuminance, "LocalExposureLogLuminance", m_Width, m_Height);
-            ConfigureScratchTexture(m_BlurTemp, "LocalExposureBlurTemp", m_Width, m_Height);
-            ConfigureScratchTexture(m_BlurredLogLuminance, "LocalExposureBlurredLogLuminance", m_Width, m_Height);
+            ConfigureScratchTexture(m_LogLuminance, "LocalExposureLogLuminance", m_BlurWidth, m_BlurHeight);
+            ConfigureScratchTexture(m_BlurTemp, "LocalExposureBlurTemp", m_BlurWidth, m_BlurHeight);
+            ConfigureScratchTexture(m_BlurredLogLuminance, "LocalExposureBlurredLogLuminance", m_BlurWidth, m_BlurHeight);
         }
 
         public override void Record(UnsafePassContext context)
@@ -281,15 +287,15 @@ namespace VividRP.Runtime.RenderPass.Core
 
             cmd.SetComputeTextureParam(m_Compute, m_SetupLogLuminanceKernel, InputTextureId, source.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_SetupLogLuminanceKernel, LogLuminanceId, m_LogLuminance.innerHandle);
-            cmd.DispatchCompute(m_Compute, m_SetupLogLuminanceKernel, DivUp(m_Width, ThreadGroupSize), DivUp(m_Height, ThreadGroupSize), 1);
+            cmd.DispatchCompute(m_Compute, m_SetupLogLuminanceKernel, m_BlurWidth, m_BlurHeight, 1);
 
             cmd.SetComputeTextureParam(m_Compute, m_BlurLogLuminanceHorizontalKernel, LogLuminanceTextureId, m_LogLuminance.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_BlurLogLuminanceHorizontalKernel, BlurTempId, m_BlurTemp.innerHandle);
-            cmd.DispatchCompute(m_Compute, m_BlurLogLuminanceHorizontalKernel, DivUp(m_Width, ThreadGroupSize), DivUp(m_Height, ThreadGroupSize), 1);
+            cmd.DispatchCompute(m_Compute, m_BlurLogLuminanceHorizontalKernel, DivUp(m_BlurWidth, ThreadGroupSize), DivUp(m_BlurHeight, ThreadGroupSize), 1);
 
             cmd.SetComputeTextureParam(m_Compute, m_BlurLogLuminanceVerticalKernel, BlurTempTextureId, m_BlurTemp.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_BlurLogLuminanceVerticalKernel, BlurredLogLuminanceId, m_BlurredLogLuminance.innerHandle);
-            cmd.DispatchCompute(m_Compute, m_BlurLogLuminanceVerticalKernel, DivUp(m_Width, ThreadGroupSize), DivUp(m_Height, ThreadGroupSize), 1);
+            cmd.DispatchCompute(m_Compute, m_BlurLogLuminanceVerticalKernel, DivUp(m_BlurWidth, ThreadGroupSize), DivUp(m_BlurHeight, ThreadGroupSize), 1);
 
             cmd.SetComputeTextureParam(m_Compute, m_ApplyLocalExposureKernel, InputTextureId, source.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_ApplyLocalExposureKernel, OutputTextureId, m_OutputTexture.innerHandle);
@@ -312,14 +318,24 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_GridHeight,
                 m_Width / (float)Mathf.Max(TileSize, m_GridWidth * TileSize),
                 m_Height / (float)Mathf.Max(TileSize, m_GridHeight * TileSize));
-            var blurParams = new Vector4(m_BlurRadius, m_BlurSigma, 0f, 0f);
+            var blurSize = new Vector4(
+                m_BlurWidth,
+                m_BlurHeight,
+                m_Width / (float)Mathf.Max(BlurDownsampleFactor, m_BlurWidth * BlurDownsampleFactor),
+                m_Height / (float)Mathf.Max(BlurDownsampleFactor, m_BlurHeight * BlurDownsampleFactor));
+            var blurParams = new Vector4(m_BlurRadius, m_BlurKernelRadius, 1f / m_BlurWidth, 1f / m_BlurHeight);
+            // Matches UE 5 PostProcessLocalExposure.cpp: in Manual mode cancel
+            // auto-exposure compensation from local exposure's middle grey.
+            var middleGreyCompensation = m_AutoExposureSettings.mode == AutoExposureMode.Manual
+                ? m_Settings.middleGreyExposureCompensation / Mathf.Max(m_AutoExposureSettings.exposureCompensationAll, 1e-4f)
+                : m_Settings.middleGreyExposureCompensation;
             var params0 = new Vector4(
                 m_Settings.highlightContrastScale,
                 m_Settings.shadowContrastScale,
                 m_Settings.detailStrength,
                 m_Settings.blurredLuminanceBlend);
             var params1 = new Vector4(
-                m_Settings.middleGreyExposureCompensation,
+                middleGreyCompensation,
                 m_Settings.highlightThreshold,
                 m_Settings.shadowThreshold,
                 m_Settings.highlightThresholdStrength);
@@ -331,6 +347,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             cmd.SetComputeVectorParam(m_Compute, ScreenSizeId, screenSize);
             cmd.SetComputeVectorParam(m_Compute, GridParamsId, gridParams);
+            cmd.SetComputeVectorParam(m_Compute, BlurSizeId, blurSize);
             cmd.SetComputeVectorParam(m_Compute, BlurParamsId, blurParams);
             cmd.SetComputeVectorParam(m_Compute, Params0Id, params0);
             cmd.SetComputeVectorParam(m_Compute, Params1Id, params1);
@@ -481,14 +498,24 @@ namespace VividRP.Runtime.RenderPass.Core
             return texture;
         }
 
-        private static int ResolveBlurRadius(in LocalExposureSettingsData settings, int width, int height)
+        // Matches UE 5 PostProcessWeightedSampleSum.cpp GetBlurRadius(ViewSize, KernelSizePercent)
+        // operating on the 1/32-resolution BlurredLogLuminance texture.
+        internal static float ResolveBlurKernelRadius(in LocalExposureSettingsData settings, int blurWidth)
         {
-            if (!settings.enabled || settings.blurredLuminanceBlend <= 0f)
-                return 0;
+            if (!settings.enabled || settings.blurredLuminanceBlend <= 0f || settings.blurredLuminanceKernelSizePercent <= 0f)
+                return 0f;
 
             var percent = Mathf.Clamp(settings.blurredLuminanceKernelSizePercent, 0f, 100f) * 0.01f;
-            var minDimension = Mathf.Max(1, Mathf.Min(width, height));
-            return Mathf.Clamp(Mathf.RoundToInt(minDimension * percent * 0.5f), 0, MaxBlurRadius);
+            var radius = Mathf.Max(1, blurWidth) * percent * 0.5f;
+            return Mathf.Clamp(radius, 0f, MaxBlurRadius);
+        }
+
+        internal static int ResolveBlurIntegerRadius(float kernelRadius)
+        {
+            if (kernelRadius <= 1e-4f)
+                return 0;
+
+            return Mathf.Clamp(Mathf.CeilToInt(kernelRadius), 1, MaxBlurRadius);
         }
 
         private static int FindKernel(ComputeShader shader, string kernelName)

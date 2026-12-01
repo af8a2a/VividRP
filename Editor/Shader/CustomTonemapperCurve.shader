@@ -27,6 +27,7 @@ Shader "Hidden/VividRP/Editor/Custom Tonemapper Curve"
         float4 _LPM_Con2R;
         float4 _LPM_Con2G;
         float4 _LPM_Con2B;
+        float4 _ACES2_Params;
         float4 _Variants; // x: disabled state, y: x-scale, z: preview mode, w: unused
 
         float EvalCustomSegment(float x, float4 segmentA, float2 segmentB)
@@ -296,10 +297,48 @@ Shader "Hidden/VividRP/Editor/Custom Tonemapper Curve"
             return color;
         }
 
+        // Verbatim ACES 2.0 achromatic tonescale (UE ACESTonescale.ush) for Inspector curve preview
+        float ACES2TonemapPreview(float x)
+        {
+            const float n = max(_ACES2_Params.x, 100.0);
+            const float mult = max(_ACES2_Params.y, 0.001);
+            const float n_r = 100.0;
+            const float g = 1.15;
+            const float c = 0.18;
+            const float c_d = 10.013;
+            const float w_g = 0.14;
+            const float t_1 = 0.04;
+            const float r_hit_min = 128.0;
+            const float r_hit_max = 896.0;
+
+            const float r_hit = r_hit_min + (r_hit_max - r_hit_min) * (log(n / n_r) / log(10000.0 / 100.0));
+            const float m_0 = n / n_r;
+            const float m_1 = 0.5 * (m_0 + sqrt(m_0 * (m_0 + 4.0 * t_1)));
+            const float u = pow((r_hit / m_1) / ((r_hit / m_1) + 1.0), g);
+            const float m = m_1 / u;
+            const float w_i = log(n / 100.0) / log(2.0);
+            const float c_t = c_d / n_r * (1.0 + w_i * w_g);
+            const float g_ip = 0.5 * (c_t + sqrt(c_t * (c_t + 4.0 * t_1)));
+            const float g_ipp2 = -(m_1 * pow(g_ip / m, 1.0 / g)) / (pow(g_ip / m, 1.0 / g) - 1.0);
+            const float w_2 = c / g_ipp2;
+            const float s_2 = w_2 * m_1;
+            const float u_2 = pow((r_hit / m_1) / ((r_hit / m_1) + w_2), g);
+            const float m_2 = m_1 / u_2;
+
+            float scaled = max(0.0, x * mult);
+            float f = m_2 * pow(scaled / (scaled + s_2), g);
+            float h = max(0.0, f * f / (f + t_1));
+            return saturate(h);
+        }
+
         float4 DrawCurve(v2f_img i, float3 background, float3 curveColor)
         {
             float y;
-            if (_Variants.z > 6.5)
+            if (_Variants.z > 7.5)
+            {
+                y = ACES2TonemapPreview(i.uv.x);
+            }
+            else if (_Variants.z > 6.5)
             {
                 y = LpmTonemap(i.uv.xxx).x;
             }

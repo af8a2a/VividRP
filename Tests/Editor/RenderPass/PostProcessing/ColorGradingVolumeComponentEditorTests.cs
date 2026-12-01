@@ -229,6 +229,45 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void TonemappingEditor_ConfigureAces2Preview_SetsAces2VariantAndParams()
+        {
+            var component = ScriptableObject.CreateInstance<Tonemapping>();
+            component.mode.value = TonemappingMode.ACES2;
+            component.aces2SceneColorMultiplier.value = 1.5f;
+            UnityEditor.Editor editor = null;
+
+            try
+            {
+                editor = UnityEditor.Editor.CreateEditor(component);
+
+                Assert.That(editor, Is.Not.Null);
+
+                var editorType = editor.GetType();
+                var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                var configureMethod = editorType.GetMethod("ConfigureACES2CurvePreview", flags);
+                var material = editorType.GetField("m_Material", flags)?.GetValue(editor) as Material;
+
+                Assert.That(configureMethod, Is.Not.Null);
+                Assert.That(material, Is.Not.Null);
+
+                configureMethod.Invoke(editor, null);
+
+                var variants = material.GetVector("_Variants");
+                var aces2Params = material.GetVector("_ACES2_Params");
+                Assert.That(variants.z, Is.EqualTo(8f));
+                Assert.That(aces2Params.x, Is.EqualTo(100f));
+                Assert.That(aces2Params.y, Is.EqualTo(1.5f).Within(1e-5f));
+            }
+            finally
+            {
+                if (editor != null)
+                    UnityEngine.Object.DestroyImmediate(editor);
+
+                UnityEngine.Object.DestroyImmediate(component);
+            }
+        }
+
+        [Test]
         public void TonemappingEditor_ConfigureKhronosPbrPreview_SetsKhronosVariant()
         {
             var component = ScriptableObject.CreateInstance<Tonemapping>();

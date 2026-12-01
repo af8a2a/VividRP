@@ -27,6 +27,12 @@ namespace VividRP.Runtime
         ACES = 2,
 
         /// <summary>
+        /// ACES 2.0 output transform ported from Unreal Engine (Hellwig 2022 CAM + gamut compression).
+        /// </summary>
+        [InspectorName("ACES 2.0")]
+        ACES2 = 9,
+
+        /// <summary>
         /// Gran Turismo inspired tonemapping curve.
         /// </summary>
         GranTurismo = 5,
@@ -246,6 +252,14 @@ namespace VividRP.Runtime
         [AdditionalProperty]
         [Tooltip("Whether to use full ACES tonemap instead of an approximation. When outputting to an HDR display, full ACES is always used regardless of this checkbox.")]
         public BoolParameter useFullACES = new BoolParameter(false);
+
+        /// <summary>
+        /// Pre-tonemap scene color multiplier applied before the ACES 2.0 output transform.
+        /// Defaults to 1.0 (Academy ACES 2.0 standard); set to 1.5 to match Unreal Engine's default r.HDR.Aces.ColorMultiplier.
+        /// This parameter is only used when <see cref="TonemappingMode.ACES2"/> is set.
+        /// </summary>
+        [Tooltip("Pre-tonemap scene color multiplier for ACES 2.0. Defaults to 1.0 (Academy ACES 2.0 standard); 1.5 matches Unreal Engine's default r.HDR.Aces.ColorMultiplier.")]
+        public ClampedFloatParameter aces2SceneColorMultiplier = new ClampedFloatParameter(1.0f, 0.1f, 4.0f);
 
         /// <summary>
         /// The maximum brightness the Gran Turismo tonemapper maps towards.

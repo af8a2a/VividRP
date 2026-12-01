@@ -11,6 +11,7 @@ namespace VividRP.Runtime
         Neutral,
         AcesApprox,
         AcesFull,
+        Aces2,
         GranTurismo,
         AgX,
         KhronosPBR,
@@ -89,6 +90,7 @@ namespace VividRP.Runtime
         public ColorGamut hdrDisplayColorGamut;
         public Vector4 hdrOutputParameters;
         public Vector4 hdrOutputParameters2;
+        public Vector4 aces2Params;
 
         public bool RequiresLut => hdrOutputActive || enableColorGrading || tonemappingMode != ColorGradingTonemappingShaderMode.None;
 
@@ -161,6 +163,7 @@ namespace VividRP.Runtime
                 hdrDisplayColorGamut = ColorGamut.sRGB,
                 hdrOutputParameters = new Vector4(0f, 1000f, 300f, 1f / 300f),
                 hdrOutputParameters2 = Vector4.zero,
+                aces2Params = new Vector4(100f, 1f, (float)Aces2ColorSpaceId.SRGB, 0f),
             };
         }
     }
@@ -455,6 +458,36 @@ namespace VividRP.Runtime
             return new Vector4(blackPow, blackMin, 0f, 0f);
         }
 
+        internal static Aces2ColorSpaceId ResolveAces2ColorSpace(bool hdrOutputActive, ColorGamut displayColorGamut)
+        {
+            if (!hdrOutputActive)
+                return Aces2ColorSpaceId.SRGB;
+
+            return ColorGamutUtility.GetColorPrimaries(displayColorGamut) switch
+            {
+                ColorPrimaries.Rec2020 => Aces2ColorSpaceId.Rec2020,
+                ColorPrimaries.P3 => Aces2ColorSpaceId.P3D65,
+                _ => Aces2ColorSpaceId.SRGB,
+            };
+        }
+
+        internal static Vector4 BuildAces2Params(
+            bool hdrOutputActive,
+            float hdrMaxNits,
+            ColorGamut displayColorGamut,
+            float sceneColorMultiplier)
+        {
+            float peakLuminance = hdrOutputActive
+                ? Mathf.Clamp(hdrMaxNits, 100f, 10000f)
+                : 100f;
+            var limitingColorSpace = ResolveAces2ColorSpace(hdrOutputActive, displayColorGamut);
+            return new Vector4(
+                peakLuminance,
+                Mathf.Max(0.001f, sceneColorMultiplier),
+                (float)limitingColorSpace,
+                0f);
+        }
+
         internal static bool IsColorAdjustmentsLutActive(ColorAdjustments colorAdjustments)
         {
             if (colorAdjustments == null)
@@ -496,6 +529,14 @@ namespace VividRP.Runtime
                     settings.tonemappingMode = settings.hdrOutputActive || tonemapping.useFullACES.value
                         ? ColorGradingTonemappingShaderMode.AcesFull
                         : ColorGradingTonemappingShaderMode.AcesApprox;
+                    break;
+                case TonemappingMode.ACES2:
+                    settings.tonemappingMode = ColorGradingTonemappingShaderMode.Aces2;
+                    settings.aces2Params = BuildAces2Params(
+                        settings.hdrOutputActive,
+                        settings.hdrOutputParameters.y,
+                        settings.hdrDisplayColorGamut,
+                        tonemapping.aces2SceneColorMultiplier.value);
                     break;
                 case TonemappingMode.GranTurismo:
                     settings.tonemappingMode = ColorGradingTonemappingShaderMode.GranTurismo;
@@ -656,6 +697,10 @@ namespace VividRP.Runtime
         private static readonly int ShoSegmentBId = Shader.PropertyToID("_ShoSegmentB");
         private static readonly int HDROutputParamsId = Shader.PropertyToID("_HDROutputParams");
         private static readonly int HDROutputParams2Id = Shader.PropertyToID("_HDROutputParams2");
+        private static readonly int Aces2ParamsId = Shader.PropertyToID("_ACES2_Params");
+        private static readonly int Aces2ReachMTableId = Shader.PropertyToID("_ACES2_ReachMTable");
+        private static readonly int Aces2GamutCuspTableId = Shader.PropertyToID("_ACES2_GamutCuspTable");
+        private static readonly int Aces2UpperHullGammaTableId = Shader.PropertyToID("_ACES2_UpperHullGammaTable");
         private static readonly int CurveMasterId = Shader.PropertyToID("_CurveMaster");
         private static readonly int CurveRedId = Shader.PropertyToID("_CurveRed");
         private static readonly int CurveGreenId = Shader.PropertyToID("_CurveGreen");
@@ -671,6 +716,7 @@ namespace VividRP.Runtime
         private readonly LocalKeyword m_TonemappingNeutralKeyword;
         private readonly LocalKeyword m_TonemappingAcesApproxKeyword;
         private readonly LocalKeyword m_TonemappingAcesFullKeyword;
+        private readonly LocalKeyword m_TonemappingAces2Keyword;
         private readonly LocalKeyword m_TonemappingGranTurismoKeyword;
         private readonly LocalKeyword m_TonemappingAgXKeyword;
         private readonly LocalKeyword m_TonemappingKhronosPbrKeyword;
@@ -680,6 +726,7 @@ namespace VividRP.Runtime
         private readonly LocalKeyword m_GradeInSrgbKeyword;
         private readonly LocalKeyword m_GradeInAcesCgKeyword;
         private readonly LocalKeyword m_HdrColorspaceConversionKeyword;
+        private Aces2TransformTables m_Aces2Tables;
 
         internal ColorGradingLutBuilder()
         {
@@ -690,6 +737,7 @@ namespace VividRP.Runtime
             m_TonemappingNeutralKeyword = CreateKeyword("TONEMAPPING_NEUTRAL");
             m_TonemappingAcesApproxKeyword = CreateKeyword("TONEMAPPING_ACES_APPROX");
             m_TonemappingAcesFullKeyword = CreateKeyword("TONEMAPPING_ACES_FULL");
+            m_TonemappingAces2Keyword = CreateKeyword("TONEMAPPING_ACES2");
             m_TonemappingGranTurismoKeyword = CreateKeyword("TONEMAPPING_GRAN_TURISMO");
             m_TonemappingAgXKeyword = CreateKeyword("TONEMAPPING_AGX");
             m_TonemappingKhronosPbrKeyword = CreateKeyword("TONEMAPPING_KHRONOS_PBR");
@@ -705,6 +753,8 @@ namespace VividRP.Runtime
 
         public void Dispose()
         {
+            m_Aces2Tables?.Dispose();
+            m_Aces2Tables = null;
         }
 
         private LocalKeyword CreateKeyword(string keywordName)
@@ -783,6 +833,16 @@ namespace VividRP.Runtime
             if (settings.tonemappingMode == ColorGradingTonemappingShaderMode.External && externalLut != null)
                 cmd.SetComputeTextureParam(m_Shader, m_Kernel, LogLut3DId, externalLut);
 
+            if (settings.tonemappingMode == ColorGradingTonemappingShaderMode.Aces2)
+            {
+                m_Aces2Tables ??= new Aces2TransformTables();
+                m_Aces2Tables.EnsureResources(settings.aces2Params.x, (Aces2ColorSpaceId)Mathf.RoundToInt(settings.aces2Params.z));
+                cmd.SetComputeVectorParam(m_Shader, Aces2ParamsId, settings.aces2Params);
+                cmd.SetComputeTextureParam(m_Shader, m_Kernel, Aces2ReachMTableId, m_Aces2Tables.ReachMTexture);
+                cmd.SetComputeTextureParam(m_Shader, m_Kernel, Aces2GamutCuspTableId, m_Aces2Tables.GamutCuspTexture);
+                cmd.SetComputeTextureParam(m_Shader, m_Kernel, Aces2UpperHullGammaTableId, m_Aces2Tables.UpperHullGammaTexture);
+            }
+
             cmd.SetComputeTextureParam(m_Shader, m_Kernel, OutputTextureId, output);
 
             var dispatchCount = Mathf.CeilToInt(LutSize / (float)ThreadGroupSize);
@@ -799,6 +859,7 @@ namespace VividRP.Runtime
             SetKeyword(cmd, m_TonemappingNeutralKeyword, tonemappingMode == ColorGradingTonemappingShaderMode.Neutral);
             SetKeyword(cmd, m_TonemappingAcesApproxKeyword, tonemappingMode == ColorGradingTonemappingShaderMode.AcesApprox);
             SetKeyword(cmd, m_TonemappingAcesFullKeyword, tonemappingMode == ColorGradingTonemappingShaderMode.AcesFull);
+            SetKeyword(cmd, m_TonemappingAces2Keyword, tonemappingMode == ColorGradingTonemappingShaderMode.Aces2);
             SetKeyword(cmd, m_TonemappingGranTurismoKeyword, tonemappingMode == ColorGradingTonemappingShaderMode.GranTurismo);
             SetKeyword(cmd, m_TonemappingAgXKeyword, tonemappingMode == ColorGradingTonemappingShaderMode.AgX);
             SetKeyword(cmd, m_TonemappingKhronosPbrKeyword, tonemappingMode == ColorGradingTonemappingShaderMode.KhronosPBR);

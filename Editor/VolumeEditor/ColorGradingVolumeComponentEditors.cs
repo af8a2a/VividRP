@@ -1089,10 +1089,12 @@ namespace VividRP.Editor
         static readonly int s_LpmCon2RId = Shader.PropertyToID("_LPM_Con2R");
         static readonly int s_LpmCon2GId = Shader.PropertyToID("_LPM_Con2G");
         static readonly int s_LpmCon2BId = Shader.PropertyToID("_LPM_Con2B");
+        static readonly int s_Aces2ParamsId = Shader.PropertyToID("_ACES2_Params");
         static readonly int s_VariantsId = Shader.PropertyToID("_Variants");
 
         SerializedDataParameter m_Mode;
         SerializedDataParameter m_UseFullACES;
+        SerializedDataParameter m_Aces2SceneColorMultiplier;
         SerializedDataParameter m_MaxBrightness;
         SerializedDataParameter m_Contrast;
         SerializedDataParameter m_LinearSectionStart;
@@ -1142,6 +1144,7 @@ namespace VividRP.Editor
 
             m_Mode = Unpack(o.Find(x => x.mode));
             m_UseFullACES = Unpack(o.Find(x => x.useFullACES));
+            m_Aces2SceneColorMultiplier = Unpack(o.Find(x => x.aces2SceneColorMultiplier));
             m_MaxBrightness = Unpack(o.Find(x => x.maxBrightness));
             m_Contrast = Unpack(o.Find(x => x.contrast));
             m_LinearSectionStart = Unpack(o.Find(x => x.linearSectionStart));
@@ -1321,6 +1324,16 @@ namespace VividRP.Editor
             m_Material.SetVector(s_VariantsId, new Vector4(alpha, 1f, 4f, 0f));
         }
 
+        void ConfigureACES2CurvePreview()
+        {
+            if (m_Material == null)
+                return;
+
+            float alpha = GUI.enabled ? 1f : 0.5f;
+            m_Material.SetVector(s_Aces2ParamsId, new Vector4(100f, Mathf.Max(0.001f, m_Aces2SceneColorMultiplier.value.floatValue), 0f, 0f));
+            m_Material.SetVector(s_VariantsId, new Vector4(alpha, 1f, 8f, 0f));
+        }
+
         void ConfigureNeutralCurvePreview()
         {
             if (m_Material == null)
@@ -1424,6 +1437,13 @@ namespace VividRP.Editor
 
                 PropertyField(m_UseFullACES);
             }
+            else if (m_Mode.value.intValue == (int)TonemappingMode.ACES2)
+            {
+                ConfigureACES2CurvePreview();
+                DrawCurvePreview();
+
+                PropertyField(m_Aces2SceneColorMultiplier);
+            }
 
             if (hdrInPlayerSettings && m_Mode.value.intValue != (int)TonemappingMode.None)
             {
@@ -1468,7 +1488,7 @@ namespace VividRP.Editor
                     }
                     EditorGUI.indentLevel--;
                 }
-                if (hdrTonemapMode == (int)TonemappingMode.LPM)
+                if (hdrTonemapMode == (int)TonemappingMode.LPM || hdrTonemapMode == (int)TonemappingMode.ACES2)
                 {
                     PropertyField(m_HDRDetectPaperWhite);
                     EditorGUI.indentLevel++;

@@ -326,5 +326,94 @@ namespace VividRP.Editor.Tests
             Assert.That(hdrOutputParameters2.x, Is.EqualTo((int)HDRRangeReduction.Reinhard));
             Assert.That(hdrOutputParameters2.y, Is.EqualTo(0.35f));
         }
+
+        [Test]
+        public void GetHDRTonemappingMode_ReturnsAces2_WhenAces2IsSelected()
+        {
+            var tonemapping = new Tonemapping();
+            tonemapping.mode.value = TonemappingMode.ACES2;
+            tonemapping.fallbackMode.value = FallbackHDRTonemap.Neutral;
+
+            Assert.That(tonemapping.GetHDRTonemappingMode(), Is.EqualTo(TonemappingMode.ACES2));
+        }
+
+        [Test]
+        public void BuildAces2Params_ResolvesSdrAndHdrPeakAndColorSpace()
+        {
+            var sdr = ColorGradingSettingsResolver.BuildAces2Params(false, 1000f, ColorGamut.Rec2020, 1.25f);
+            Assert.That(sdr.x, Is.EqualTo(100f));
+            Assert.That(sdr.y, Is.EqualTo(1.25f).Within(1e-5f));
+            Assert.That((Aces2ColorSpaceId)Mathf.RoundToInt(sdr.z), Is.EqualTo(Aces2ColorSpaceId.SRGB));
+
+            var hdrRec2020 = ColorGradingSettingsResolver.BuildAces2Params(true, 1000f, ColorGamut.Rec2020, 1.5f);
+            Assert.That(hdrRec2020.x, Is.EqualTo(1000f));
+            Assert.That(hdrRec2020.y, Is.EqualTo(1.5f).Within(1e-5f));
+            Assert.That((Aces2ColorSpaceId)Mathf.RoundToInt(hdrRec2020.z), Is.EqualTo(Aces2ColorSpaceId.Rec2020));
+
+            var hdrP3 = ColorGradingSettingsResolver.BuildAces2Params(true, 2000f, ColorGamut.DisplayP3, 1.0f);
+            Assert.That(hdrP3.x, Is.EqualTo(2000f));
+            Assert.That((Aces2ColorSpaceId)Mathf.RoundToInt(hdrP3.z), Is.EqualTo(Aces2ColorSpaceId.P3D65));
+        }
+
+        [Test]
+        public void Aces2TransformTables_ColorSpaceMatricesMatchUnrealReference()
+        {
+            var srgb = Aces2TransformTables.GetColorSpace(Aces2ColorSpaceId.SRGB);
+            var ap1 = Aces2TransformTables.GetColorSpace(Aces2ColorSpaceId.AcesAp1);
+            var cam16 = Aces2TransformTables.GetColorSpace(Aces2ColorSpaceId.AcesCam16);
+
+            // Column-vector rows match UE ACESCommon.ush sRGB_2_XYZ_MAT, AP1_2_XYZ_MAT, XYZ_2_CAM16_MAT
+            Assert.That(srgb.RgbToXYZ.c0.x, Is.EqualTo(0.4123907993).Within(1e-5));
+            Assert.That(srgb.RgbToXYZ.c1.y, Is.EqualTo(0.7151686788).Within(1e-5));
+            Assert.That(srgb.RgbToXYZ.c2.z, Is.EqualTo(0.9505321522).Within(1e-5));
+
+            Assert.That(ap1.RgbToXYZ.c0.x, Is.EqualTo(0.6624541811).Within(1e-5));
+            Assert.That(ap1.RgbToXYZ.c1.y, Is.EqualTo(0.6740817658).Within(1e-5));
+            Assert.That(ap1.RgbToXYZ.c2.z, Is.EqualTo(1.0103391003).Within(1e-5));
+
+            Assert.That(cam16.XYZToRgb.c0.x, Is.EqualTo(0.3640744835).Within(1e-4));
+            Assert.That(cam16.XYZToRgb.c1.y, Is.EqualTo(1.0738554823).Within(1e-4));
+            Assert.That(cam16.XYZToRgb.c2.z, Is.EqualTo(0.95038755696).Within(1e-4));
+        }
+
+        [Test]
+        public void Aces2TransformTables_GeneratesValidTablesAndZeroSteadyStateAllocations()
+        {
+            using var tables = new Aces2TransformTables();
+            tables.ComputeTablesForTesting(100f, Aces2ColorSpaceId.SRGB, out var reach, out var gamut, out var gamma);
+
+            Assert.That(reach.Length, Is.EqualTo(Aces2TransformTables.TableSize));
+            Assert.That(gamut.Length, Is.EqualTo(Aces2TransformTables.TableTotalSize));
+            Assert.That(gamma.Length, Is.EqualTo(Aces2TransformTables.TableTotalSize));
+
+            for (int i = 0; i < reach.Length; i++)
+            {
+                Assert.That(float.IsFinite(reach[i]) && reach[i] > 0f && reach[i] <= 1300f, Is.True);
+            }
+
+            // Wrapped gamut cusp hue table must be strictly monotonic from index 0..361
+            for (int i = 1; i < gamut.Length; i++)
+            {
+                Assert.That(gamut[i].z, Is.GreaterThan(gamut[i - 1].z));
+                Assert.That(gamut[i].x, Is.GreaterThan(0f));
+                Assert.That(gamut[i].y, Is.GreaterThan(0f));
+            }
+            Assert.That(gamut[0].z, Is.LessThan(0f));
+            Assert.That(gamut[Aces2TransformTables.TableTotalSize - 1].z, Is.GreaterThan(360f));
+
+            for (int i = 0; i < gamma.Length; i++)
+            {
+                Assert.That(float.IsFinite(gamma[i]) && gamma[i] > 0f && gamma[i] <= 5f, Is.True);
+            }
+
+            // Warm up GPU texture cache, then verify steady-state cached EnsureResources allocates 0 bytes
+            tables.EnsureResources(100f, Aces2ColorSpaceId.SRGB);
+            long allocatedBefore = global::System.GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 64; i++)
+                tables.EnsureResources(100f, Aces2ColorSpaceId.SRGB);
+            long allocatedBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+            Assert.That(allocatedBytes, Is.Zero);
+        }
     }
 }

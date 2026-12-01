@@ -4,12 +4,30 @@ using UnityEngine.Rendering;
 
 namespace VividRP.Runtime
 {
+    public enum LocalExposureMethod
+    {
+        Bilateral = 0,
+        Fusion = 1,
+    }
+
+    [Serializable]
+    public sealed class LocalExposureMethodParameter : VolumeParameter<LocalExposureMethod>
+    {
+        public LocalExposureMethodParameter(LocalExposureMethod value, bool overrideState = false)
+            : base(value, overrideState)
+        {
+        }
+    }
+
     [Serializable]
     [VolumeComponentMenu("Post-processing/Local Exposure")]
     public sealed class LocalExposure : VolumeComponent, IPostProcessComponent
     {
         [Tooltip("Enables local exposure contrast compression.")]
         public BoolParameter enabled = new(false);
+
+        [Tooltip("Selects the local exposure algorithm (Bilateral grid or UE 5 Exposure Fusion).")]
+        public LocalExposureMethodParameter method = new(LocalExposureMethod.Bilateral);
 
         [Tooltip("Reduces local exposure contrast in highlight regions. Values below 1 enable highlight compression.")]
         public ClampedFloatParameter highlightContrastScale = new(1f, 0f, 1f);
@@ -66,6 +84,7 @@ namespace VividRP.Runtime
         private void EnsureParameters()
         {
             enabled ??= new BoolParameter(false);
+            method ??= new LocalExposureMethodParameter(LocalExposureMethod.Bilateral);
             highlightContrastScale ??= new ClampedFloatParameter(1f, 0f, 1f);
             shadowContrastScale ??= new ClampedFloatParameter(1f, 0f, 1f);
             highlightContrastCurve ??= new NoInterpAnimationCurveParameter(null);

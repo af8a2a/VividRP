@@ -22,6 +22,7 @@ namespace VividRP.Editor.Tests
             try
             {
                 Assert.That(localExposure.enabled.value, Is.False);
+                Assert.That(localExposure.method.value, Is.EqualTo(LocalExposureMethod.Bilateral));
                 Assert.That(localExposure.highlightContrastScale.value, Is.EqualTo(1f).Within(1e-5f));
                 Assert.That(localExposure.shadowContrastScale.value, Is.EqualTo(1f).Within(1e-5f));
                 Assert.That(localExposure.detailStrength.value, Is.EqualTo(1f).Within(1e-5f));
@@ -68,6 +69,7 @@ namespace VividRP.Editor.Tests
             var localExposure = profile.Add<LocalExposure>(true);
 
             localExposure.enabled.value = true;
+            localExposure.method.value = LocalExposureMethod.Fusion;
             localExposure.highlightContrastScale.value = -2f;
             localExposure.shadowContrastScale.value = 2f;
             localExposure.detailStrength.value = 8f;
@@ -85,11 +87,12 @@ namespace VividRP.Editor.Tests
                     VolumeManager.instance.Deinitialize();
 
                 VolumeManager.instance.Initialize(profile);
-                VolumeManager.instance.Update(camera.transform, ~0);
+                VolumeManager.instance.Update(camera.transform, 0);
 
                 var settings = LocalExposureSettingsResolver.Resolve();
 
                 Assert.That(settings.enabled, Is.True);
+                Assert.That(settings.method, Is.EqualTo(LocalExposureMethod.Fusion));
                 Assert.That(settings.highlightContrastScale, Is.EqualTo(0f).Within(1e-5f));
                 Assert.That(settings.shadowContrastScale, Is.EqualTo(1f).Within(1e-5f));
                 Assert.That(settings.detailStrength, Is.EqualTo(4f).Within(1e-5f));
@@ -305,6 +308,105 @@ namespace VividRP.Editor.Tests
             settings.blurredLuminanceBlend = 0f;
             Assert.That(LocalExposurePass.ResolveBlurKernelRadius(settings, 60), Is.Zero);
             Assert.That(LocalExposurePass.ResolveBlurIntegerRadius(0f), Is.Zero);
+        }
+
+        [Test]
+        public void ResolveFusionMipCount_AndDimensions_MatchUnrealScreenPassPyramid()
+        {
+            Assert.That(LocalExposurePass.ResolveFusionMipCount(1920, 1080), Is.EqualTo(11));
+            Assert.That(LocalExposurePass.ResolveFusionMipCount(1, 1), Is.EqualTo(1));
+            Assert.That(LocalExposurePass.ResolveFusionMipCount(65536, 65536), Is.EqualTo(LocalExposurePass.MaxFusionLevels));
+
+            var widths = new int[LocalExposurePass.MaxFusionLevels];
+            var heights = new int[LocalExposurePass.MaxFusionLevels];
+            var mipCount = LocalExposurePass.ResolveFusionMipCount(1920, 1080);
+            LocalExposurePass.ResolveFusionMipDimensions(1920, 1080, mipCount, widths, heights);
+
+            // Verifies DivideAndRoundUp(Extent, 2) progression (1080 -> 540 -> 270 -> 135 -> 68 -> 34 -> 17 -> 9 -> 5 -> 3 -> 2).
+            Assert.That(widths[0], Is.EqualTo(1920));
+            Assert.That(heights[0], Is.EqualTo(1080));
+            Assert.That(widths[3], Is.EqualTo(240));
+            Assert.That(heights[3], Is.EqualTo(135));
+            Assert.That(widths[4], Is.EqualTo(120));
+            Assert.That(heights[4], Is.EqualTo(68));
+            Assert.That(widths[mipCount - 1], Is.EqualTo(2));
+            Assert.That(heights[mipCount - 1], Is.EqualTo(2));
+        }
+
+        [Test]
+        public void ResolveFusionContrastScale_MatchesUnrealExposureBracketRemap()
+        {
+            Assert.That(LocalExposurePass.ResolveFusionContrastScale(1f, true), Is.EqualTo(1f).Within(1e-5f));
+            Assert.That(LocalExposurePass.ResolveFusionContrastScale(1f, false), Is.EqualTo(1f).Within(1e-5f));
+            Assert.That(LocalExposurePass.ResolveFusionContrastScale(0f, true), Is.EqualTo(Mathf.Pow(2f, -6f)).Within(1e-6f));
+            Assert.That(LocalExposurePass.ResolveFusionContrastScale(0f, false), Is.EqualTo(Mathf.Pow(2f, 6f)).Within(1e-4f));
+            Assert.That(LocalExposurePass.ResolveFusionContrastScale(0.5f, true), Is.EqualTo(Mathf.Pow(2f, -3f)).Within(1e-5f));
+            Assert.That(LocalExposurePass.ResolveFusionContrastScale(0.5f, false), Is.EqualTo(Mathf.Pow(2f, 3f)).Within(1e-5f));
+        }
+
+        [Test]
+        public void Prepare_AllocatesZeroManagedBytes_InSteadyFusionMode()
+        {
+            var cameraObject = new GameObject("Local Exposure Fusion Camera");
+            var camera = cameraObject.AddComponent<Camera>();
+            var profile = ScriptableObject.CreateInstance<VolumeProfile>();
+            var localExposure = profile.Add<LocalExposure>(true);
+            localExposure.enabled.value = true;
+            localExposure.method.value = LocalExposureMethod.Fusion;
+            localExposure.highlightContrastScale.value = 0.8f;
+            localExposure.shadowContrastScale.value = 0.8f;
+
+            var pass = new LocalExposurePass();
+            var setMethod = typeof(LocalExposurePass).GetMethod("SetSourceTexture", BindingFlags.Instance | BindingFlags.NonPublic);
+            var lumMipsField = typeof(LocalExposurePass).GetField("m_FusionLumMips", BindingFlags.Instance | BindingFlags.NonPublic);
+            var allocatedLevelsField = typeof(LocalExposurePass).GetField("m_FusionAllocatedLevels", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            try
+            {
+                if (VolumeManager.instance.isInitialized)
+                    VolumeManager.instance.Deinitialize();
+
+                VolumeManager.instance.Initialize(profile);
+                VolumeManager.instance.Update(camera.transform, 0);
+
+                var source = RenderGraphTexture.CreateInput("Source", GraphicsFormat.R16G16B16A16_SFloat);
+                source.desc.Width = 128;
+                source.desc.Height = 64;
+                setMethod.Invoke(pass, new object[] { source });
+
+                using var frameData = new ContextContainer();
+                var cameraData = frameData.Create<VividCameraData>();
+                cameraData.camera = camera;
+                cameraData.actualWidth = 128;
+                cameraData.actualHeight = 64;
+                frameData.Create<VividExposureData>();
+
+                // Warm up lazy Fusion pyramid allocation.
+                pass.Prepare(frameData);
+                Assert.That((int)allocatedLevelsField.GetValue(pass), Is.EqualTo(7));
+                var lumMips = (RenderTexture[])lumMipsField.GetValue(pass);
+                Assert.That(lumMips[0], Is.Not.Null);
+                Assert.That(lumMips[0].IsCreated(), Is.True);
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int iteration = 0; iteration < 128; iteration++)
+                    pass.Prepare(frameData);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+
+                pass.Dispose();
+                Assert.That((int)allocatedLevelsField.GetValue(pass), Is.Zero);
+                Assert.That(lumMips[0], Is.Null);
+            }
+            finally
+            {
+                pass.Dispose();
+                if (VolumeManager.instance.isInitialized)
+                    VolumeManager.instance.Deinitialize();
+
+                UnityEngine.Object.DestroyImmediate(profile);
+                UnityEngine.Object.DestroyImmediate(cameraObject);
+            }
         }
 
         [Test]

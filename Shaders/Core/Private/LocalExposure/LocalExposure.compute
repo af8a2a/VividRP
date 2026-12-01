@@ -5,6 +5,11 @@
 #pragma kernel BlurLogLuminanceHorizontal
 #pragma kernel BlurLogLuminanceVertical
 #pragma kernel ApplyLocalExposure
+#pragma kernel FusionSetup
+#pragma kernel FusionDownsample
+#pragma kernel FusionBlendBase
+#pragma kernel FusionBlendLaplacian
+#pragma kernel ApplyFusionLocalExposure
 #pragma kernel Copy
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
@@ -26,12 +31,19 @@ Texture2D<float> _LocalExposureBlurredLogLuminanceTexture;
 Texture3D<float2> _LocalExposureBilateralGridTexture;
 Texture2D<float4> _LocalExposureHighlightContrastCurve;
 Texture2D<float4> _LocalExposureShadowContrastCurve;
+Texture2D<float4> _LocalExposureFusionLumInput;
+Texture2D<float4> _LocalExposureFusionWeightInput;
+Texture2D<float4> _LocalExposureFusionCoarserLumInput;
+Texture2D<float> _LocalExposureFusionPrevResultInput;
 
 RWTexture2D<float4> _LocalExposureOutputTexture;
 RWTexture3D<float2> _LocalExposureBilateralGrid;
 RWTexture2D<float> _LocalExposureLogLuminance;
 RWTexture2D<float> _LocalExposureBlurTemp;
 RWTexture2D<float> _LocalExposureBlurredLogLuminance;
+RWTexture2D<float4> _LocalExposureFusionLumOutput;
+RWTexture2D<float4> _LocalExposureFusionWeightOutput;
+RWTexture2D<float> _LocalExposureFusionResultOutput;
 
 StructuredBuffer<float4> _LocalExposureExposureBuffer;
 StructuredBuffer<float4> _LocalExposurePreExposureBuffer;
@@ -45,6 +57,9 @@ float4 _LocalExposureBlurSize;      // xy: 1/32 blur texture size, zw: valid uv 
 float4 _LocalExposureBlurParams;    // x: integer radius, y: kernel radius (UE Sigma), z: inv blur width, w: inv blur height
 float4 _LocalExposureHighlightCurveParams; // x: min EV100, y: inv range, z: enabled
 float4 _LocalExposureShadowCurveParams;    // x: min EV100, y: inv range, z: enabled
+float4 _LocalExposureFusionParams;         // x: target luminance (UE default 0.5)
+float4 _LocalExposureFusionSrcSize;        // xy: source/coarser mip size, zw: inv size
+float4 _LocalExposureFusionDstSize;        // xy: dest/current mip size, zw: inv size
 
 groupshared uint s_SliceWeights[LOCAL_EXPOSURE_GRID_DEPTH];
 groupshared int s_SliceLogLuminanceSums[LOCAL_EXPOSURE_GRID_DEPTH];
@@ -55,6 +70,12 @@ static const float kMiddleGrey = 0.18;
 static const float kEpsilon = 1e-4;
 // Matches UE PostProcessWeightedSampleSum.cpp NormalDistributionUnscaled().
 static const float kUeGaussianConstant = -16.7;
+// Matches UE 5 Scene.cpp default ACES film curve settings used by Exposure Fusion.
+static const float kUeFilmSlope = 0.88;
+static const float kUeFilmToe = 0.55;
+static const float kUeFilmShoulder = 0.26;
+static const float kUeFilmBlackClip = 0.0;
+static const float kUeFilmWhiteClip = 0.04;
 
 float GetSafeLuminance(float3 color)
 {
@@ -395,6 +416,238 @@ void ApplyLocalExposure(uint3 dispatchThreadId : SV_DispatchThreadID)
         middleGreyLogLuminance,
         averageSceneEV100);
 
+    _LocalExposureOutputTexture[dispatchThreadId.xy] = float4(sourceColor.rgb * localExposure, sourceColor.a);
+}
+
+// Verbatim scalar evaluation of UE 5 TonemapCommon.ush FilmToneMap(Lum.xxx).r.
+// For achromatic grayscale inputs, AP1<->AP0 matrices, zero-saturation glow/red-modifier,
+// and pre/post desaturation are exact identities.
+float FilmToneMapScalar(float linearLum)
+{
+    float workingLum = max(0.0, linearLum);
+
+    const float toeScale = 1.0 + kUeFilmBlackClip - kUeFilmToe;
+    const float shoulderScale = 1.0 + kUeFilmWhiteClip - kUeFilmShoulder;
+
+    const float inMatch = 0.18;
+    const float outMatch = 0.18;
+
+    float toeMatch;
+    if (kUeFilmToe > 0.8)
+    {
+        toeMatch = (1.0 - kUeFilmToe - outMatch) / kUeFilmSlope + log10(inMatch);
+    }
+    else
+    {
+        const float bt = (outMatch + kUeFilmBlackClip) / toeScale - 1.0;
+        toeMatch = log10(inMatch) - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / kUeFilmSlope);
+    }
+
+    float straightMatch = (1.0 - kUeFilmToe) / kUeFilmSlope - toeMatch;
+    float shoulderMatch = kUeFilmShoulder / kUeFilmSlope - straightMatch;
+
+    float logColor = log10(max(workingLum, 1e-10));
+    float straightColor = kUeFilmSlope * (logColor + straightMatch);
+
+    float toeColor = (-kUeFilmBlackClip) + (2.0 * toeScale) / (1.0 + exp((-2.0 * kUeFilmSlope / toeScale) * (logColor - toeMatch)));
+    float shoulderColor = (1.0 + kUeFilmWhiteClip) - (2.0 * shoulderScale) / (1.0 + exp((2.0 * kUeFilmSlope / shoulderScale) * (logColor - shoulderMatch)));
+
+    toeColor = logColor < toeMatch ? toeColor : straightColor;
+    shoulderColor = logColor > shoulderMatch ? shoulderColor : straightColor;
+
+    float t = saturate((logColor - toeMatch) / (shoulderMatch - toeMatch));
+    t = shoulderMatch < toeMatch ? 1.0 - t : t;
+    t = (3.0 - 2.0 * t) * t * t;
+    float toneColor = lerp(toeColor, shoulderColor, t);
+
+    return max(0.0, toneColor);
+}
+
+// Verbatim scalar evaluation of UE 5 TonemapCommon.ush FilmToneMapInverse(ToneLum.xxx).r.
+float FilmToneMapInverseScalar(float toneLum)
+{
+    float workingColor = max(0.0, saturate(toneLum));
+    if (workingColor <= 0.0)
+        return 0.0;
+
+    float toeColor = 0.374816 * pow(0.9 / min(workingColor, 0.8) - 1.0, -0.588729);
+    float shoulderColor = 0.227986 * pow(1.56 / (1.04 - workingColor) - 1.0, 1.02046);
+
+    float t = saturate((workingColor - 0.35) / (0.45 - 0.35));
+    t = (3.0 - 2.0 * t) * t * t;
+    float linearColor = lerp(toeColor, shoulderColor, t);
+
+    return max(0.0, linearColor);
+}
+
+// Verbatim port of UE 5 PostProcessHistogramCommon.ush ExposureFusionTonemap().
+float ExposureFusionTonemap(float lum)
+{
+    float tonemappedLuminance = FilmToneMapScalar(lum);
+    return sqrt(tonemappedLuminance);
+}
+
+// Verbatim port of UE 5 PostProcessHistogramCommon.ush ExposureFusionInverseTonemap().
+float ExposureFusionInverseTonemap(float tonemappedLuminance)
+{
+    float sq = tonemappedLuminance * tonemappedLuminance;
+    return FilmToneMapInverseScalar(sq);
+}
+
+// Verbatim port of UE 5 PostProcessHistogramCommon.ush CalculateFusionLocalExposure().
+float CalculateFusionLocalExposure(float lum, float fusionResult)
+{
+    return ExposureFusionInverseTonemap(min(max(fusionResult, 0.0), 1.0)) / max(lum, kEpsilon);
+}
+
+// Verbatim port of UE 5 PostProcessLocalExposure.usf ExposureWeight().
+float ExposureWeight(float value, float target)
+{
+    float sigma = 0.2;
+    float a = value - target;
+    float b = 2.0 * sigma * sigma;
+    return exp2(-a * a / b);
+}
+
+// Verbatim port of UE 5 PostProcessDownsample.usf DownsampleCommon(DOWNSAMPLE_QUALITY_HIGH).
+float4 DownsampleHigh4Tap(Texture2D<float4> srcTex, float2 uv, float2 srcExtentInverse, float2 uvMin, float2 uvMax)
+{
+    float2 uv0 = clamp(uv + srcExtentInverse * float2(-1.0, -1.0), uvMin, uvMax);
+    float2 uv1 = clamp(uv + srcExtentInverse * float2( 1.0, -1.0), uvMin, uvMax);
+    float2 uv2 = clamp(uv + srcExtentInverse * float2(-1.0,  1.0), uvMin, uvMax);
+    float2 uv3 = clamp(uv + srcExtentInverse * float2( 1.0,  1.0), uvMin, uvMax);
+
+    float4 sample0 = srcTex.SampleLevel(sampler_LinearClamp, uv0, 0.0);
+    float4 sample1 = srcTex.SampleLevel(sampler_LinearClamp, uv1, 0.0);
+    float4 sample2 = srcTex.SampleLevel(sampler_LinearClamp, uv2, 0.0);
+    float4 sample3 = srcTex.SampleLevel(sampler_LinearClamp, uv3, 0.0);
+
+    float4 outColor = (sample0 + sample1 + sample2 + sample3) * 0.25;
+    outColor.rgb = max(float3(0.0, 0.0, 0.0), outColor.rgb);
+    return outColor;
+}
+
+// Verbatim port of UE 5 PostProcessLocalExposure.usf FusionSetupCS().
+[numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
+void FusionSetup(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    if (dispatchThreadId.x >= (uint)_LocalExposureScreenSize.x || dispatchThreadId.y >= (uint)_LocalExposureScreenSize.y)
+        return;
+
+    const float oneOverPreExposure = rcp(max(_LocalExposurePreExposureBuffer[0].x, kEpsilon));
+    const float exposureScale = max(_LocalExposureExposureBuffer[0].x, kEpsilon);
+    const float averageSceneLuminance = max(_LocalExposureExposureBuffer[0].z, kEpsilon);
+    const float averageSceneEV100 = ResolveAverageSceneEV100(averageSceneLuminance);
+
+    float highlightContrast = _LocalExposureParams0.x
+        * SampleContrastCurve(_LocalExposureHighlightContrastCurve, _LocalExposureHighlightCurveParams, averageSceneEV100);
+    float shadowContrast = _LocalExposureParams0.y
+        * SampleContrastCurve(_LocalExposureShadowContrastCurve, _LocalExposureShadowCurveParams, averageSceneEV100);
+
+    // Matches UE 5 PostProcessLocalExposure.cpp GetLocalExposureParameters() Fusion EV remap.
+    const float highlightEV = lerp(6.0, 0.0, highlightContrast);
+    const float highlightContrastScale = exp2(-highlightEV);
+    const float shadowEV = lerp(6.0, 0.0, shadowContrast);
+    const float shadowContrastScale = exp2(shadowEV);
+
+    float3 sceneColor = _LocalExposureInputTexture.Load(int3(dispatchThreadId.xy, 0)).rgb * oneOverPreExposure * exposureScale;
+    float luminanceVal = GetSafeLuminance(sceneColor);
+
+    float highlightLuminanceVal = luminanceVal * highlightContrastScale;
+    float shadowLuminanceVal = luminanceVal * shadowContrastScale;
+
+    float luminanceValTonemapped = ExposureFusionTonemap(luminanceVal);
+    float highlightLuminanceValTonemapped = ExposureFusionTonemap(highlightLuminanceVal);
+    float shadowLuminanceValTonemapped = ExposureFusionTonemap(shadowLuminanceVal);
+
+    float targetLuminance = _LocalExposureFusionParams.x;
+    float3 weights = float3(
+        ExposureWeight(luminanceValTonemapped, targetLuminance),
+        ExposureWeight(highlightLuminanceValTonemapped, targetLuminance),
+        ExposureWeight(shadowLuminanceValTonemapped, targetLuminance));
+    weights /= max(dot(weights, 1.0), 1e-6);
+
+    _LocalExposureFusionLumOutput[dispatchThreadId.xy] = float4(
+        luminanceValTonemapped,
+        highlightLuminanceValTonemapped,
+        shadowLuminanceValTonemapped,
+        0.0);
+    _LocalExposureFusionWeightOutput[dispatchThreadId.xy] = float4(weights, 0.0);
+}
+
+// Jointly downsamples Lum and Weight pyramids using UE 5's EDownsampleQuality::High 4-tap filter.
+[numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
+void FusionDownsample(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 dstSize = (uint2)_LocalExposureFusionDstSize.xy;
+    if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y)
+        return;
+
+    float2 uv = (dispatchThreadId.xy + 0.5) * _LocalExposureFusionDstSize.zw;
+    float2 srcInv = _LocalExposureFusionSrcSize.zw;
+    float2 uvMin = 0.5 * srcInv;
+    float2 uvMax = 1.0 - 0.5 * srcInv;
+
+    _LocalExposureFusionLumOutput[dispatchThreadId.xy] = DownsampleHigh4Tap(
+        _LocalExposureFusionLumInput, uv, srcInv, uvMin, uvMax);
+    _LocalExposureFusionWeightOutput[dispatchThreadId.xy] = DownsampleHigh4Tap(
+        _LocalExposureFusionWeightInput, uv, srcInv, uvMin, uvMax);
+}
+
+// Verbatim port of UE 5 PostProcessLocalExposure.usf FusionBlendCS() with LAPLACIAN = 0.
+[numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
+void FusionBlendBase(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 dstSize = (uint2)_LocalExposureFusionDstSize.xy;
+    if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y)
+        return;
+
+    float3 weights = _LocalExposureFusionWeightInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    weights /= max(dot(weights, 1.0), 1e-6);
+
+    float3 lums = _LocalExposureFusionLumInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    _LocalExposureFusionResultOutput[dispatchThreadId.xy] = dot(lums, weights);
+}
+
+// Verbatim port of UE 5 PostProcessLocalExposure.usf FusionBlendCS() with LAPLACIAN = 1.
+[numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
+void FusionBlendLaplacian(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 dstSize = (uint2)_LocalExposureFusionDstSize.xy;
+    if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y)
+        return;
+
+    float3 weights = _LocalExposureFusionWeightInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    weights /= max(dot(weights, 1.0), 1e-6);
+
+    float3 lums = _LocalExposureFusionLumInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+
+    float2 coarserInv = _LocalExposureFusionSrcSize.zw;
+    float2 coarserUv = clamp(
+        (dispatchThreadId.xy + 0.5) * _LocalExposureFusionDstSize.zw,
+        0.5 * coarserInv,
+        1.0 - 0.5 * coarserInv);
+
+    lums -= _LocalExposureFusionCoarserLumInput.SampleLevel(sampler_LinearClamp, coarserUv, 0.0).rgb;
+    float prevResultVal = _LocalExposureFusionPrevResultInput.SampleLevel(sampler_LinearClamp, coarserUv, 0.0).r;
+
+    _LocalExposureFusionResultOutput[dispatchThreadId.xy] = prevResultVal + dot(lums, weights);
+}
+
+// Verbatim port of UE 5 PostProcessTonemap.usf LOCAL_EXPOSURE_MODE_FUSION application.
+[numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
+void ApplyFusionLocalExposure(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    if (dispatchThreadId.x >= (uint)_LocalExposureScreenSize.x || dispatchThreadId.y >= (uint)_LocalExposureScreenSize.y)
+        return;
+
+    float4 sourceColor = _LocalExposureInputTexture.Load(int3(dispatchThreadId.xy, 0));
+    const float oneOverPreExposure = rcp(max(_LocalExposurePreExposureBuffer[0].x, kEpsilon));
+    const float exposureScale = max(_LocalExposureExposureBuffer[0].x, kEpsilon);
+    const float luminanceVal = GetSafeLuminance(sourceColor.rgb * oneOverPreExposure * exposureScale);
+    const float fusionVal = _LocalExposureFusionPrevResultInput.Load(int3(dispatchThreadId.xy, 0)).r;
+
+    const float localExposure = CalculateFusionLocalExposure(luminanceVal, fusionVal);
     _LocalExposureOutputTexture[dispatchThreadId.xy] = float4(sourceColor.rgb * localExposure, sourceColor.a);
 }
 

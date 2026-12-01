@@ -5,9 +5,13 @@ namespace VividRP.Runtime
 {
     internal struct LocalExposureSettingsData
     {
+        internal const float DefaultFusionTargetLuminance = 0.5f;
+        internal const int DefaultFusionNumLevels = 16;
+
         private static readonly LocalExposureSettingsData s_Default = new()
         {
             enabled = false,
+            method = LocalExposureMethod.Bilateral,
             highlightContrastScale = 1f,
             shadowContrastScale = 1f,
             detailStrength = 1f,
@@ -29,6 +33,7 @@ namespace VividRP.Runtime
         };
 
         public bool enabled;
+        public LocalExposureMethod method;
         public float highlightContrastScale;
         public float shadowContrastScale;
         public float detailStrength;
@@ -68,6 +73,7 @@ namespace VividRP.Runtime
                 return settings;
 
             settings.enabled = true;
+            settings.method = localExposure.method?.value ?? LocalExposureMethod.Bilateral;
             settings.highlightContrastScale = Mathf.Clamp01(localExposure.highlightContrastScale?.value ?? 1f);
             settings.shadowContrastScale = Mathf.Clamp01(localExposure.shadowContrastScale?.value ?? 1f);
             settings.detailStrength = Mathf.Clamp(localExposure.detailStrength?.value ?? 1f, 0f, 4f);

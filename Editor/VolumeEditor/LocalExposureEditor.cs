@@ -9,6 +9,7 @@ namespace VividRP.Editor
     internal sealed class LocalExposureEditor : VolumeComponentEditor
     {
         private SerializedDataParameter m_Enabled;
+        private SerializedDataParameter m_Method;
         private SerializedDataParameter m_HighlightContrastScale;
         private SerializedDataParameter m_ShadowContrastScale;
         private SerializedDataParameter m_HighlightContrastCurve;
@@ -26,6 +27,7 @@ namespace VividRP.Editor
         {
             var o = new PropertyFetcher<LocalExposure>(serializedObject);
             m_Enabled = Unpack(o.Find(x => x.enabled));
+            m_Method = Unpack(o.Find(x => x.method));
             m_HighlightContrastScale = Unpack(o.Find(x => x.highlightContrastScale));
             m_ShadowContrastScale = Unpack(o.Find(x => x.shadowContrastScale));
             m_HighlightContrastCurve = Unpack(o.Find(x => x.highlightContrastCurve));
@@ -46,18 +48,23 @@ namespace VividRP.Editor
 
             using (new EditorGUI.DisabledScope(!m_Enabled.value.boolValue))
             {
+                PropertyField(m_Method);
                 PropertyField(m_HighlightContrastScale);
                 PropertyField(m_ShadowContrastScale);
                 PropertyField(m_HighlightContrastCurve);
                 PropertyField(m_ShadowContrastCurve);
-                PropertyField(m_DetailStrength);
-                PropertyField(m_BlurredLuminanceBlend);
-                PropertyField(m_BlurredLuminanceKernelSizePercent);
-                PropertyField(m_HighlightThreshold);
-                PropertyField(m_ShadowThreshold);
-                PropertyField(m_HighlightThresholdStrength);
-                PropertyField(m_ShadowThresholdStrength);
-                PropertyField(m_MiddleGreyBias);
+
+                if ((LocalExposureMethod)m_Method.value.intValue == LocalExposureMethod.Bilateral)
+                {
+                    PropertyField(m_DetailStrength);
+                    PropertyField(m_BlurredLuminanceBlend);
+                    PropertyField(m_BlurredLuminanceKernelSizePercent);
+                    PropertyField(m_HighlightThreshold);
+                    PropertyField(m_ShadowThreshold);
+                    PropertyField(m_HighlightThresholdStrength);
+                    PropertyField(m_ShadowThresholdStrength);
+                    PropertyField(m_MiddleGreyBias);
+                }
             }
         }
     }

@@ -83,7 +83,6 @@ namespace VividRP.Editor.Tools
                 8,
                 5);
             ConfigureRenderSettings();
-            EnsureHDRPAutoExposureImplementation();
 
             EditorSceneManager.MarkSceneDirty(scene);
             if (!EditorSceneManager.SaveScene(scene, Tier1ScenePath))
@@ -162,7 +161,6 @@ namespace VividRP.Editor.Tools
                 8,
                 6);
             ConfigureRenderSettings();
-            EnsureHDRPAutoExposureImplementation();
 
             EditorSceneManager.MarkSceneDirty(scene);
             if (!EditorSceneManager.SaveScene(scene, Tier2ScenePath))
@@ -227,7 +225,6 @@ namespace VividRP.Editor.Tools
                 8,
                 6);
             ConfigureRenderSettings();
-            EnsureHDRPAutoExposureImplementation();
 
             EditorSceneManager.MarkSceneDirty(scene);
             if (!EditorSceneManager.SaveScene(scene, Tier3ScenePath))
@@ -292,7 +289,6 @@ namespace VividRP.Editor.Tools
                 8,
                 8);
             ConfigureRenderSettings();
-            EnsureHDRPAutoExposureImplementation();
 
             EditorSceneManager.MarkSceneDirty(scene);
             if (!EditorSceneManager.SaveScene(scene, Tier3DragonScenePath))
@@ -784,29 +780,13 @@ namespace VividRP.Editor.Tools
 
             var exposure = GetOrAdd<AutoExposure>(profile);
             Set(exposure.enabled, true);
-            Set(
-                exposure.exposureMode,
-                AutoExposureExposureMode.AutomaticHistogram);
-            Set(
-                exposure.meteringMode,
-                AutoExposureMeteringMode.ProceduralMask);
-            Set(exposure.compensation, 0.35f);
-            Set(exposure.limitMin, -4.0f);
-            Set(exposure.limitMax, 12.0f);
-            Set(
-                exposure.adaptationMode,
-                AutoExposureAdaptationMode.Progressive);
-            Set(exposure.adaptationSpeedDarkToLight, 2.0f);
-            Set(exposure.adaptationSpeedLightToDark, 1.5f);
-            Set(exposure.histogramPercentages, new Vector2(10.0f, 90.0f));
-            Set(exposure.histogramUseCurveRemapping, false);
-            Set(exposure.targetMidGray, TargetMidGray.Grey18);
-            Set(exposure.centerAroundExposureTarget, false);
-            Set(exposure.proceduralCenter, new Vector2(0.5f, 0.5f));
-            Set(exposure.proceduralRadii, new Vector2(0.46f, 0.46f));
-            Set(exposure.proceduralSoftness, 0.75f);
-            Set(exposure.maskMinIntensity, -12.0f);
-            Set(exposure.maskMaxIntensity, 16.0f);
+            Set(exposure.mode, AutoExposureMode.Histogram);
+            Set(exposure.exposureCompensation, 0.35f);
+            Set(exposure.minEV100, -4.0f);
+            Set(exposure.maxEV100, 12.0f);
+            Set(exposure.speedUp, 2.0f);
+            Set(exposure.speedDown, 1.5f);
+            Set(exposure.percent, new Vector2(10.0f, 90.0f));
 
             var tonemapping = GetOrAdd<Tonemapping>(profile);
             Set(tonemapping.mode, TonemappingMode.ACES);
@@ -850,24 +830,6 @@ namespace VividRP.Editor.Tools
             RenderSettings.ambientIntensity = 1.0f;
             RenderSettings.reflectionIntensity = 1.0f;
             RenderSettings.defaultReflectionMode = DefaultReflectionMode.Skybox;
-        }
-
-        private static void EnsureHDRPAutoExposureImplementation()
-        {
-            var pipeline = GraphicsSettings.currentRenderPipeline
-                as VividRenderPipelineAsset;
-            if (pipeline == null
-                || pipeline.AutoExposureImplementation
-                    == AutoExposureImplementationPath.HDRP)
-            {
-                return;
-            }
-
-            Undo.RecordObject(pipeline, "Use HDRP auto exposure");
-            pipeline.AutoExposureImplementation =
-                AutoExposureImplementationPath.HDRP;
-            EditorUtility.SetDirty(pipeline);
-            AssetDatabase.SaveAssetIfDirty(pipeline);
         }
 
         private static bool TryCreateSharedMaterials(

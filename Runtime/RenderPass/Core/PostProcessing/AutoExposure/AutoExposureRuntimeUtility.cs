@@ -9,11 +9,7 @@ namespace VividRP.Runtime
     internal struct AutoExposureSettingsData
     {
         public bool enabled;
-        public AutoExposureImplementationPath implementation;
         public AutoExposureMode mode;
-        public AutoExposureExposureMode hdrpExposureMode;
-        public AutoExposureMeteringMode hdrpMeteringMode;
-        public AutoExposureAdaptationMode hdrpAdaptationMode;
         public float exposureLowPercent;
         public float exposureHighPercent;
         public float minAverageLuminance;
@@ -36,38 +32,25 @@ namespace VividRP.Runtime
         public float startDistance;
         public float forceTarget;
         public Texture exposureCompensationCurveTexture;
-        public float exposureCompensationCurveMinEV100;
-        public float exposureCompensationCurveInvRange;
+        public float exposureCompensationCurveScale;
+        public float exposureCompensationCurveBias;
         public bool exposureCompensationCurveEnabled;
         public float targetMidGray;
-        public Texture unrealExposureMeteringMask;
-        public float unrealBlackHistogramBucketInfluence;
-        public bool unrealCompensationCurveHasHistory;
-        public Texture hdrpCurveMapTexture;
-        public float hdrpCurveMapMinEV100;
-        public float hdrpCurveMapMaxEV100;
-        public Texture hdrpWeightTextureMask;
-        public bool hdrpHistogramUseCurveRemapping;
-        public bool hdrpCenterAroundExposureTarget;
-        public Vector2 hdrpProceduralCenter;
-        public Vector2 hdrpProceduralRadii;
-        public float hdrpProceduralSoftness;
-        public float hdrpMaskMinIntensity;
-        public float hdrpMaskMaxIntensity;
+        public Texture exposureMeteringMask;
+        public float blackHistogramBucketInfluence;
 
         public static AutoExposureSettingsData CreateDefault()
         {
             var histogramScaleBias = AutoExposureSettingsResolver.BuildHistogramScaleBiasFromEV100(-10f, 20f);
             var histogramLogRange = AutoExposureSettingsResolver.ResolveHistogramLogRangeFromEV100(-10f, 20f);
+            var defaultCurveScaleBias = AutoExposureCompensationCurveUtility.ComputeScaleBias(
+                AutoExposureCompensationCurveUtility.DefaultCurveMinEV100,
+                AutoExposureCompensationCurveUtility.DefaultCurveMaxEV100);
 
             return new AutoExposureSettingsData
             {
                 enabled = false,
-                implementation = AutoExposureImplementationPath.Unreal,
                 mode = AutoExposureMode.Histogram,
-                hdrpExposureMode = AutoExposureExposureMode.Automatic,
-                hdrpMeteringMode = AutoExposureMeteringMode.Average,
-                hdrpAdaptationMode = AutoExposureAdaptationMode.Progressive,
                 exposureLowPercent = 0.1f,
                 exposureHighPercent = 0.9f,
                 minAverageLuminance = AutoExposureSettingsResolver.MiddleGrey,
@@ -90,24 +73,12 @@ namespace VividRP.Runtime
                 startDistance = AutoExposureSettingsResolver.DefaultStartDistance,
                 forceTarget = 1f,
                 exposureCompensationCurveTexture = null,
-                exposureCompensationCurveMinEV100 = AutoExposureCompensationCurveUtility.DefaultCurveMinEV100,
-                exposureCompensationCurveInvRange = 1f / AutoExposureCompensationCurveUtility.DefaultCurveRange,
+                exposureCompensationCurveScale = defaultCurveScaleBias.x,
+                exposureCompensationCurveBias = defaultCurveScaleBias.y,
                 exposureCompensationCurveEnabled = false,
                 targetMidGray = AutoExposureSettingsResolver.MiddleGrey,
-                unrealExposureMeteringMask = null,
-                unrealBlackHistogramBucketInfluence = 0f,
-                unrealCompensationCurveHasHistory = false,
-                hdrpCurveMapTexture = null,
-                hdrpCurveMapMinEV100 = AutoExposureCurveMapUtility.DefaultCurveMinEV100,
-                hdrpCurveMapMaxEV100 = AutoExposureCurveMapUtility.DefaultCurveMaxEV100,
-                hdrpWeightTextureMask = null,
-                hdrpHistogramUseCurveRemapping = false,
-                hdrpCenterAroundExposureTarget = false,
-                hdrpProceduralCenter = new Vector2(0.5f, 0.5f),
-                hdrpProceduralRadii = new Vector2(0.5f, 0.5f),
-                hdrpProceduralSoftness = 1f,
-                hdrpMaskMinIntensity = -30f,
-                hdrpMaskMaxIntensity = 30f,
+                exposureMeteringMask = null,
+                blackHistogramBucketInfluence = 0f,
             };
         }
     }
@@ -115,7 +86,6 @@ namespace VividRP.Runtime
     internal sealed class VividExposureData : ContextItem
     {
         public AutoExposureSettingsData settings;
-        public AutoExposureImplementationPath implementation;
         public GraphicsBuffer defaultExposureBuffer;
         public GraphicsBuffer previousExposureBuffer;
         public GraphicsBuffer currentExposureBuffer;
@@ -133,7 +103,6 @@ namespace VividRP.Runtime
         public override void Reset()
         {
             settings = AutoExposureSettingsData.CreateDefault();
-            implementation = AutoExposureImplementationPath.Unreal;
             defaultExposureBuffer = null;
             previousExposureBuffer = null;
             currentExposureBuffer = null;
@@ -157,7 +126,6 @@ namespace VividRP.Runtime
         public bool hasValidHistory;
         public bool wasEnabledLastFrame;
         public AutoExposureMode lastMode;
-        public AutoExposureImplementationPath lastImplementation;
 
         public override void Dispose()
         {
@@ -166,7 +134,6 @@ namespace VividRP.Runtime
             hasValidHistory = false;
             wasEnabledLastFrame = false;
             lastMode = AutoExposureMode.Histogram;
-            lastImplementation = AutoExposureImplementationPath.Unreal;
         }
     }
 
@@ -174,9 +141,26 @@ namespace VividRP.Runtime
     {
     }
 
+    internal static class AutoExposureHistoryUtility
+    {
+        internal static bool HasUsableExposureState(
+            bool stateHasValidHistory,
+            bool hasAllocatedPreviousBuffer)
+        {
+            // The Unreal eye-adaptation buffer is a self-contained physical state
+            // (scale, target, luminance, compensation). It remains usable
+            // when an editor repaint advances the camera sequence without
+            // executing an auto-exposure write.
+            return stateHasValidHistory && hasAllocatedPreviousBuffer;
+        }
+    }
+
     internal sealed class VividAutoExposureSystem : VividSubsystem<VividAutoExposureSystem>
     {
         private const int AutoExposureVectorStride = sizeof(float) * 4;
+        private const string BuildHistogramKernelName = "BuildHistogram";
+        private const string ResolveExposureKernelName = "ResolveExposure";
+        private const string ResolveBasicExposureKernelName = "ResolveBasicExposure";
 
         internal static readonly int PreExposureBufferId = Shader.PropertyToID("_VividAutoExposurePreExposureBuffer");
 
@@ -195,6 +179,14 @@ namespace VividRP.Runtime
         private static void AutoInitialize()
         {
             Initialize();
+        }
+
+        internal static bool SupportsDispatch(ComputeShader computeShader)
+        {
+            return computeShader != null
+                && computeShader.HasKernel(BuildHistogramKernelName)
+                && computeShader.HasKernel(ResolveExposureKernelName)
+                && computeShader.HasKernel(ResolveBasicExposureKernelName);
         }
 
         protected override void OnInitialize()
@@ -247,11 +239,7 @@ namespace VividRP.Runtime
             var camera = cameraData?.camera;
             var postProcessingAllowed = camera != null && CoreUtils.ArePostProcessesEnabled(camera);
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
-            var pipelineAsset = VividRenderPipelineAsset.GetActiveAsset();
-            var implementation = AutoExposureImplementationUtility.ResolveImplementation(pipelineAsset);
-            var autoExposureCompute = AutoExposureImplementationUtility.ResolveComputeShader(
-                resources,
-                implementation);
+            var autoExposureCompute = resources?.AutoExposureCompute;
 
             EnsureDefaultExposureBuffer();
             s_HistorySystem.PurgeDestroyedCameras();
@@ -260,14 +248,10 @@ namespace VividRP.Runtime
                 ? AutoExposureSettingsResolver.Resolve(
                     camera,
                     temporalData != null && temporalData.isFirstFrame,
-                    temporalData != null && temporalData.resetPostProcessingHistory,
-                    implementation)
+                    temporalData != null && temporalData.resetPostProcessingHistory)
                 : AutoExposureSettingsData.CreateDefault();
-            settings.implementation = implementation;
             settings = AutoExposureSettingsResolver.ResolvePhysicalCameraFallback(settings, camera);
-            var hasAutoExposureCompute = AutoExposureImplementationUtility.SupportsDispatch(
-                autoExposureCompute,
-                settings);
+            var hasAutoExposureCompute = SupportsDispatch(autoExposureCompute);
 
             var exposureEnabled = postProcessingAllowed
                 && settings.enabled
@@ -283,7 +267,7 @@ namespace VividRP.Runtime
                 == VividAntialiasingMode.DeepLearningSuperSampling;
 #endif
 
-            // Histogram exposure lives only in GPU history. DLSS requires the
+            // Histogram/Basic exposure lives only in GPU history. DLSS requires the
             // exact scalar that was already applied to its input color, so do
             // not apply that GPU-only pre-exposure while DLSS owns AA. Manual
             // exposure is CPU-known and can be forwarded without ambiguity.
@@ -301,7 +285,6 @@ namespace VividRP.Runtime
 
                 if (!state.wasEnabledLastFrame
                     || state.lastMode != settings.mode
-                    || state.lastImplementation != implementation
                     || (temporalData != null && temporalData.resetPostProcessingHistory))
                 {
                     state.hasValidHistory = false;
@@ -322,7 +305,6 @@ namespace VividRP.Runtime
                 }
 
                 state.lastMode = settings.mode;
-                state.lastImplementation = implementation;
             }
             else if (s_HistorySystem.TryGetBase(camera, out state))
             {
@@ -333,20 +315,15 @@ namespace VividRP.Runtime
             var defaultExposureBuffer = s_DefaultExposureBuffer;
             var bufferHistory = exposureEnabled ? state?.exposureBufferHistory : null;
             var textureHistory = exposureEnabled ? state?.exposureTextureHistory : null;
-            var hasAllocatedPreviousBuffer =
-                bufferHistory?.GetPrevious() != null;
-            var hasValidBufferHistory =
-                implementation == AutoExposureImplementationPath.HDRP
-                    ? bufferHistory?.IsValid() == true
-                    : UnrealAutoExposureHistoryUtility.HasUsableExposureState(
-                        state?.hasValidHistory == true,
-                        hasAllocatedPreviousBuffer);
+            var hasAllocatedPreviousBuffer = bufferHistory?.GetPrevious() != null;
+            var hasValidBufferHistory = AutoExposureHistoryUtility.HasUsableExposureState(
+                state?.hasValidHistory == true,
+                hasAllocatedPreviousBuffer);
             var hasValidTextureHistory = textureHistory?.IsValid() == true;
             var hasValidHistory = exposureEnabled
                 && state != null
                 && state.hasValidHistory
-                && hasValidBufferHistory
-                && (implementation != AutoExposureImplementationPath.HDRP || hasValidTextureHistory);
+                && hasValidBufferHistory;
             var previousExposureBuffer = exposureEnabled && bufferHistory?.GetPrevious() != null
                 ? bufferHistory.GetPrevious()
                 : defaultExposureBuffer;
@@ -383,7 +360,6 @@ namespace VividRP.Runtime
                 : null;
 
             exposureData.settings = settings;
-            exposureData.implementation = implementation;
             exposureData.defaultExposureBuffer = defaultExposureBuffer;
             exposureData.previousExposureBuffer = previousExposureBuffer;
             exposureData.currentExposureBuffer = currentExposureBuffer;
@@ -396,7 +372,6 @@ namespace VividRP.Runtime
             exposureData.autoExposureEnabled = autoExposureEnabled;
             exposureData.hasValidHistory = hasValidHistory;
             exposureData.dlssPreExposure = dlssPreExposure;
-
         }
 
         internal static void CommitFrame(
@@ -420,7 +395,6 @@ namespace VividRP.Runtime
             s_DefaultExposureBuffer?.Dispose();
             s_DefaultExposureBuffer = null;
             AutoExposureCompensationCurveUtility.Dispose();
-            AutoExposureCurveMapUtility.Dispose();
         }
 
         internal static GraphicsBuffer GetOrCreateDefaultExposureBuffer()
@@ -524,7 +498,7 @@ namespace VividRP.Runtime
         }
     }
 
-    internal static partial class AutoExposureSettingsResolver
+    internal static class AutoExposureSettingsResolver
     {
         internal const float MiddleGrey = 0.18f;
         internal const float DefaultStartDistance = 1.5f;
@@ -534,23 +508,23 @@ namespace VividRP.Runtime
         private const float PercentToScale = 0.01f;
         private const float MinSpeed = 0.001f;
         private const float FrameTimeEpsilon = 1f / 60f;
+        private const float EditorExposureDeltaTime = 0.033f;
 
-        internal static AutoExposureSettingsData Resolve(
-            Camera camera,
-            bool isFirstFrame,
-            AutoExposureImplementationPath implementation)
+        internal static float ResolveExposureDeltaTime(bool isPlaying, float deltaTime)
         {
-            return Resolve(camera, isFirstFrame, false, implementation);
+            // Editor repaints are not simulation frames, so irregular Time.deltaTime
+            // must not alter adaptation speed during interactive viewport redraws.
+            return isPlaying
+                ? Mathf.Max(deltaTime, 1e-6f)
+                : EditorExposureDeltaTime;
         }
 
         internal static AutoExposureSettingsData Resolve(
             Camera camera,
             bool isFirstFrame,
-            bool resetHistory,
-            AutoExposureImplementationPath implementation)
+            bool resetHistory = false)
         {
             var settings = AutoExposureSettingsData.CreateDefault();
-            settings.implementation = implementation;
             var stack = VolumeManager.instance.stack;
             if (stack == null)
                 return settings;
@@ -559,9 +533,107 @@ namespace VividRP.Runtime
             if (autoExposure == null)
                 return settings;
 
-            return implementation == AutoExposureImplementationPath.HDRP
-                ? ResolveHDRP(autoExposure, camera, isFirstFrame || resetHistory)
-                : ResolveUnreal(autoExposure, camera, isFirstFrame || resetHistory);
+            return ResolveFromComponent(autoExposure, camera, isFirstFrame || resetHistory);
+        }
+
+        internal static AutoExposureSettingsData ResolveFromComponent(
+            AutoExposure autoExposure,
+            Camera camera,
+            bool forceFirstFrame)
+        {
+            var settings = AutoExposureSettingsData.CreateDefault();
+            if (autoExposure == null)
+                return settings;
+
+            settings.mode = autoExposure.mode.value;
+            settings.applyPhysicalCameraExposure = autoExposure.applyPhysicalCameraExposure.value;
+            settings.exposureMeteringMask = autoExposure.exposureMeteringMask.value;
+            settings.blackHistogramBucketInfluence = 0f;
+            settings.manualEV100 = ResolveManualEV100(
+                camera,
+                autoExposure.manualEV100.value,
+                settings.applyPhysicalCameraExposure);
+            settings.targetMidGray = MiddleGrey;
+            settings.exposureCompensationSettings = ResolveExposureCompensation(
+                autoExposure.exposureCompensation.value);
+            settings.exposureCompensationCurveStops = settings.mode == AutoExposureMode.Manual
+                ? ResolveExposureCompensationCurveStops(
+                    autoExposure.exposureCompensationCurve.value,
+                    settings.manualEV100)
+                : 0f;
+            settings.exposureCompensationAll = ResolveExposureCompensationAll(
+                settings.exposureCompensationSettings,
+                settings.exposureCompensationCurveStops);
+            settings.manualAverageSceneLuminance = ResolveAverageSceneLuminanceFromEV100(
+                settings.manualEV100);
+            settings.fixedExposureScale = ResolveManualExposureScale(
+                settings.manualEV100,
+                settings.exposureCompensationAll);
+
+            var curveTextureData = AutoExposureCompensationCurveUtility.Resolve(
+                autoExposure.exposureCompensationCurve.value);
+            settings.exposureCompensationCurveTexture = curveTextureData.texture;
+            settings.exposureCompensationCurveScale = curveTextureData.scale;
+            settings.exposureCompensationCurveBias = curveTextureData.bias;
+            settings.exposureCompensationCurveEnabled = curveTextureData.enabled;
+
+            if (settings.mode == AutoExposureMode.Manual)
+            {
+                settings.enabled = autoExposure.enabled.value;
+                settings.forceTarget = 1f;
+                return settings;
+            }
+
+            var usesHistogramPercentiles = settings.mode == AutoExposureMode.Histogram;
+            var percentValue = autoExposure.percent.value;
+            var exposureHighPercent = usesHistogramPercentiles
+                ? Mathf.Clamp(percentValue.y, 1f, 99f) * PercentToScale
+                : 1f;
+            var exposureLowPercent = usesHistogramPercentiles
+                ? Mathf.Min(
+                    Mathf.Clamp(percentValue.x, 1f, 99f) * PercentToScale,
+                    exposureHighPercent)
+                : 0f;
+            var maxWhitePointLuminance = ResolveWhitePointLuminanceFromEV100(
+                autoExposure.maxEV100.value);
+            var minWhitePointLuminance = Mathf.Min(
+                ResolveWhitePointLuminanceFromEV100(autoExposure.minEV100.value),
+                maxWhitePointLuminance);
+            var histogramLogRangeValue = autoExposure.histogramLogRange.value;
+            var histogramLogRange = ResolveHistogramLogRangeFromEV100(
+                histogramLogRangeValue.x,
+                histogramLogRangeValue.y);
+            var histogramScaleBias = BuildHistogramScaleBias(
+                histogramLogRange.x,
+                histogramLogRange.y);
+            var validRange = autoExposure.minEV100.value < autoExposure.maxEV100.value;
+            var validSpeeds = autoExposure.speedUp.value > 0f
+                && autoExposure.speedDown.value > 0f;
+
+            settings.enabled = autoExposure.IsActive();
+            settings.exposureLowPercent = exposureLowPercent;
+            settings.exposureHighPercent = exposureHighPercent;
+            settings.minAverageLuminance = minWhitePointLuminance * MiddleGrey;
+            settings.maxAverageLuminance = maxWhitePointLuminance * MiddleGrey;
+            settings.deltaTime = ResolveExposureDeltaTime(
+                Application.isPlaying,
+                Time.deltaTime);
+            settings.exposureSpeedUp = Mathf.Max(autoExposure.speedUp.value, MinSpeed);
+            settings.exposureSpeedDown = Mathf.Max(autoExposure.speedDown.value, MinSpeed);
+            settings.histogramScale = histogramScaleBias.x;
+            settings.histogramBias = histogramScaleBias.y;
+            settings.luminanceMin = settings.mode == AutoExposureMode.Basic
+                ? 1e-4f
+                : Mathf.Pow(2f, histogramLogRange.x);
+            settings.exponentialUpM = ComputeExponentialTransitionMultiplier(
+                settings.exposureSpeedUp,
+                DefaultStartDistance);
+            settings.exponentialDownM = ComputeExponentialTransitionMultiplier(
+                settings.exposureSpeedDown,
+                DefaultStartDistance);
+            settings.startDistance = DefaultStartDistance;
+            settings.forceTarget = forceFirstFrame || !validRange || !validSpeeds ? 1f : 0f;
+            return settings;
         }
 
         internal static float ResolveExposureCompensation(float compensationStops)
@@ -589,12 +661,6 @@ namespace VividRP.Runtime
 
             settings.enabled = true;
             settings.mode = AutoExposureMode.Manual;
-            if (settings.implementation == AutoExposureImplementationPath.HDRP)
-            {
-                settings.hdrpExposureMode = AutoExposureExposureMode.UsePhysicalCamera;
-                settings.hdrpMeteringMode = AutoExposureMeteringMode.Average;
-                settings.hdrpAdaptationMode = AutoExposureAdaptationMode.Fixed;
-            }
             settings.applyPhysicalCameraExposure = true;
             settings.manualEV100 = ResolvePhysicalCameraEV100(camera);
             settings.exposureCompensationSettings = 1f;
@@ -695,30 +761,11 @@ namespace VividRP.Runtime
 
         internal static Vector2 ResolveExposureCompensationCurveDomain(AnimationCurve curve)
         {
-            return ResolveCurveDomain(
-                curve,
-                AutoExposureCompensationCurveUtility.DefaultCurveMinEV100,
-                AutoExposureCompensationCurveUtility.DefaultCurveMaxEV100);
-        }
-
-        internal static Vector2 ResolveCurveMapDomain(AnimationCurve curve)
-        {
-            return ResolveCurveDomain(
-                curve,
-                AutoExposureCurveMapUtility.DefaultCurveMinEV100,
-                AutoExposureCurveMapUtility.DefaultCurveMaxEV100);
-        }
-
-        private static Vector2 ResolveCurveDomain(
-            AnimationCurve curve,
-            float defaultMinEV100,
-            float defaultMaxEV100)
-        {
             if (curve == null || curve.length == 0)
             {
                 return new Vector2(
-                    defaultMinEV100,
-                    defaultMaxEV100);
+                    AutoExposureCompensationCurveUtility.DefaultCurveMinEV100,
+                    AutoExposureCompensationCurveUtility.DefaultCurveMaxEV100);
             }
 
             var firstKey = curve[0];
@@ -915,10 +962,13 @@ namespace VividRP.Runtime
                 settings.maxAverageLuminance);
             var targetExposure = targetAverageLuminance / AutoExposureSettingsResolver.MiddleGrey;
 
-            var curveCompensationStops = SampleExposureCompensationCurveStops(
-                previousState.averageSceneLuminance,
+            // Matches UE EyeAdaptationCommon: evaluate the compensation curve LUT
+            // on the current frame's AverageSceneLuminance.
+            var curveCompensationLinear = SampleExposureCompensationFromCurveLUT(
+                averageSceneLuminance,
                 settings);
-            var middleGreyExposureCompensation = settings.exposureCompensationSettings * Mathf.Pow(2f, curveCompensationStops);
+            var middleGreyExposureCompensation =
+                settings.exposureCompensationSettings * curveCompensationLinear;
             var oldExposure = middleGreyExposureCompensation
                 / Mathf.Max(previousState.currentExposureScale, Epsilon);
             var estimatedExposure = ComputeAdaptedExposure(oldExposure, targetExposure, settings);
@@ -993,58 +1043,56 @@ namespace VividRP.Runtime
                 : Mathf.Max(target, current - offset);
         }
 
-        private static float SampleExposureCompensationCurveStops(float averageSceneLuminance, in AutoExposureSettingsData settings)
+        internal static float SampleCurveTextureBilinearGpuExact(Texture2D curveTexture, float lutU)
         {
-            if (!settings.unrealCompensationCurveHasHistory
-                || averageSceneLuminance <= 0f
+            if (curveTexture == null || curveTexture.width <= 0)
+                return 1f;
+
+            // Match D3D12/Vulkan/Metal SampleLevel(sampler_LinearClamp, float2(lutU, 0.5), 0):
+            // hardware bilinear maps texel i center to (i + 0.5) / width.
+            var sampleX = Mathf.Clamp(lutU * curveTexture.width - 0.5f, 0f, curveTexture.width - 1f);
+            var x0 = Mathf.FloorToInt(sampleX);
+            var x1 = Mathf.Min(x0 + 1, curveTexture.width - 1);
+            var frac = sampleX - x0;
+            return Mathf.Lerp(curveTexture.GetPixel(x0, 0).r, curveTexture.GetPixel(x1, 0).r, frac);
+        }
+
+        private static float SampleExposureCompensationFromCurveLUT(float averageSceneLuminance, in AutoExposureSettingsData settings)
+        {
+            if (averageSceneLuminance <= 0f
                 || !settings.exposureCompensationCurveEnabled
                 || settings.exposureCompensationCurveTexture == null
                 || settings.exposureCompensationCurveTexture is not Texture2D curveTexture)
             {
-                return 0f;
+                return 1f;
             }
 
             var averageSceneEV100 = AutoExposureSettingsResolver.ResolveAverageSceneEV100FromLuminance(averageSceneLuminance);
-            var curveU = Mathf.Clamp01(
-                (averageSceneEV100 - settings.exposureCompensationCurveMinEV100)
-                * settings.exposureCompensationCurveInvRange);
-            return curveTexture.GetPixelBilinear(curveU, 0.5f).r;
+            var lutU = averageSceneEV100 * settings.exposureCompensationCurveScale
+                + settings.exposureCompensationCurveBias;
+            return SampleCurveTextureBilinearGpuExact(curveTexture, lutU);
         }
     }
 
     internal readonly struct AutoExposureCompensationCurveTextureData
     {
         public readonly Texture texture;
-        public readonly float minEV100;
-        public readonly float invRange;
+        public readonly float scale;
+        public readonly float bias;
         public readonly bool enabled;
 
-        public AutoExposureCompensationCurveTextureData(Texture texture, float minEV100, float invRange, bool enabled)
+        public AutoExposureCompensationCurveTextureData(Texture texture, float scale, float bias, bool enabled)
         {
             this.texture = texture;
-            this.minEV100 = minEV100;
-            this.invRange = invRange;
+            this.scale = scale;
+            this.bias = bias;
             this.enabled = enabled;
-        }
-    }
-
-    internal readonly struct AutoExposureCurveMapTextureData
-    {
-        public readonly Texture texture;
-        public readonly float minEV100;
-        public readonly float maxEV100;
-
-        public AutoExposureCurveMapTextureData(Texture texture, float minEV100, float maxEV100)
-        {
-            this.texture = texture;
-            this.minEV100 = minEV100;
-            this.maxEV100 = maxEV100;
         }
     }
 
     internal static class AutoExposureCompensationCurveUtility
     {
-        private const int CurveSampleCount = 256;
+        internal const int CurveSampleCount = 256;
 
         internal const float DefaultCurveMinEV100 = -16f;
         internal const float DefaultCurveMaxEV100 = 16f;
@@ -1057,14 +1105,26 @@ namespace VividRP.Runtime
         private static bool s_HasCachedCurve;
         private static Vector2 s_CachedCurveDomain = new(DefaultCurveMinEV100, DefaultCurveMaxEV100);
 
+        // Matches UE GetExposureCompensationCurveLUTScaleBias() verbatim:
+        // Scale = (NumSamples - 1) / (NumSamples * (MaxX - MinX))
+        // Bias  = (0.5 / NumSamples) - (MinX * Scale)
+        internal static Vector2 ComputeScaleBias(float minEV100, float maxEV100)
+        {
+            var range = Mathf.Max(maxEV100 - minEV100, 1e-4f);
+            var scale = (CurveSampleCount - 1) / (CurveSampleCount * range);
+            var bias = (0.5f / CurveSampleCount) - (minEV100 * scale);
+            return new Vector2(scale, bias);
+        }
+
         internal static AutoExposureCompensationCurveTextureData Resolve(AnimationCurve curve)
         {
             if (!AutoExposureSettingsResolver.HasExposureCompensationCurve(curve))
             {
+                var defaultScaleBias = ComputeScaleBias(DefaultCurveMinEV100, DefaultCurveMaxEV100);
                 return new AutoExposureCompensationCurveTextureData(
-                    Texture2D.blackTexture,
-                    DefaultCurveMinEV100,
-                    1f / DefaultCurveRange,
+                    Texture2D.whiteTexture,
+                    defaultScaleBias.x,
+                    defaultScaleBias.y,
                     false);
             }
 
@@ -1081,10 +1141,11 @@ namespace VividRP.Runtime
                 s_HasCachedCurve = true;
             }
 
+            var scaleBias = ComputeScaleBias(s_CachedCurveDomain.x, s_CachedCurveDomain.y);
             return new AutoExposureCompensationCurveTextureData(
                 s_CurveTexture,
-                s_CachedCurveDomain.x,
-                1f / Mathf.Max(s_CachedCurveDomain.y - s_CachedCurveDomain.x, 1e-4f),
+                scaleBias.x,
+                scaleBias.y,
                 true);
         }
 
@@ -1113,12 +1174,14 @@ namespace VividRP.Runtime
 
         private static void RebuildCurveTexture(AnimationCurve curve, Vector2 curveDomain)
         {
+            // Matches UE CreateCurveLUT(): bake exp2(Bias) at evenly spaced samples across [MinX, MaxX].
+            var delta = (curveDomain.y - curveDomain.x) / (CurveSampleCount - 1);
             for (var sampleIndex = 0; sampleIndex < CurveSampleCount; sampleIndex++)
             {
-                var sampleT = sampleIndex / (float)(CurveSampleCount - 1);
-                var ev100 = Mathf.Lerp(curveDomain.x, curveDomain.y, sampleT);
+                var ev100 = curveDomain.x + delta * sampleIndex;
                 var curveStops = curve.Evaluate(ev100);
-                s_CurveSamples[sampleIndex] = new Color(curveStops, 0f, 0f, 0f);
+                var linearMultiplier = Mathf.Pow(2f, curveStops);
+                s_CurveSamples[sampleIndex] = new Color(linearMultiplier, 0f, 0f, 0f);
             }
 
             s_CurveTexture.SetPixels(s_CurveSamples);
@@ -1132,136 +1195,6 @@ namespace VividRP.Runtime
                 var hash = 17;
                 hash = hash * 31 + curveDomain.x.GetHashCode();
                 hash = hash * 31 + curveDomain.y.GetHashCode();
-                hash = hash * 31 + curve.preWrapMode.GetHashCode();
-                hash = hash * 31 + curve.postWrapMode.GetHashCode();
-
-                hash = hash * 31 + curve.length;
-
-                for (var keyIndex = 0; keyIndex < curve.length; keyIndex++)
-                {
-                    var key = curve[keyIndex];
-                    hash = hash * 31 + key.time.GetHashCode();
-                    hash = hash * 31 + key.value.GetHashCode();
-                    hash = hash * 31 + key.inTangent.GetHashCode();
-                    hash = hash * 31 + key.outTangent.GetHashCode();
-                    hash = hash * 31 + key.inWeight.GetHashCode();
-                    hash = hash * 31 + key.outWeight.GetHashCode();
-                    hash = hash * 31 + key.weightedMode.GetHashCode();
-                }
-
-                return hash;
-            }
-        }
-    }
-
-    internal static class AutoExposureCurveMapUtility
-    {
-        private const int CurveSampleCount = 256;
-
-        internal const float DefaultCurveMinEV100 = -10f;
-        internal const float DefaultCurveMaxEV100 = 10f;
-
-        private static readonly Color[] s_CurveSamples = new Color[CurveSampleCount];
-
-        private static Texture2D s_CurveTexture;
-        private static int s_CachedCurveHash;
-        private static bool s_HasCachedCurve;
-        private static Vector2 s_CachedCurveDomain = new(DefaultCurveMinEV100, DefaultCurveMaxEV100);
-
-        internal static AutoExposureCurveMapTextureData Resolve(
-            AnimationCurve curve,
-            float clampMinEV100,
-            float clampMaxEV100)
-        {
-            EnsureCurveTexture();
-
-            var curveDomain = AutoExposureSettingsResolver.ResolveCurveMapDomain(curve);
-            var resolvedClampMinEV100 = Mathf.Min(clampMinEV100, clampMaxEV100);
-            var resolvedClampMaxEV100 = Mathf.Max(resolvedClampMinEV100, clampMaxEV100);
-            var curveHash = ComputeCurveHash(
-                curve,
-                curveDomain,
-                resolvedClampMinEV100,
-                resolvedClampMaxEV100);
-
-            if (!s_HasCachedCurve || curveHash != s_CachedCurveHash)
-            {
-                RebuildCurveTexture(
-                    curve,
-                    curveDomain,
-                    resolvedClampMinEV100,
-                    resolvedClampMaxEV100);
-                s_CachedCurveHash = curveHash;
-                s_CachedCurveDomain = curveDomain;
-                s_HasCachedCurve = true;
-            }
-
-            return new AutoExposureCurveMapTextureData(
-                s_CurveTexture,
-                s_CachedCurveDomain.x,
-                s_CachedCurveDomain.y);
-        }
-
-        internal static void Dispose()
-        {
-            CoreUtils.Destroy(s_CurveTexture);
-            s_CurveTexture = null;
-            s_CachedCurveHash = 0;
-            s_HasCachedCurve = false;
-            s_CachedCurveDomain = new Vector2(DefaultCurveMinEV100, DefaultCurveMaxEV100);
-        }
-
-        private static void EnsureCurveTexture()
-        {
-            if (s_CurveTexture != null)
-                return;
-
-            s_CurveTexture = new Texture2D(CurveSampleCount, 1, TextureFormat.RGBAFloat, false, true)
-            {
-                name = "VividRP Auto Exposure Curve Map",
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear,
-                hideFlags = HideFlags.HideAndDontSave
-            };
-        }
-
-        private static void RebuildCurveTexture(
-            AnimationCurve curve,
-            Vector2 curveDomain,
-            float resolvedClampMinEV100,
-            float resolvedClampMaxEV100)
-        {
-            for (var sampleIndex = 0; sampleIndex < CurveSampleCount; sampleIndex++)
-            {
-                var sampleT = sampleIndex / (float)(CurveSampleCount - 1);
-                var ev100 = Mathf.Lerp(curveDomain.x, curveDomain.y, sampleT);
-                var remappedEV100 = curve == null || curve.length == 0
-                    ? ev100
-                    : curve.Evaluate(ev100);
-                s_CurveSamples[sampleIndex] = new Color(remappedEV100, resolvedClampMinEV100, resolvedClampMaxEV100, 0f);
-            }
-
-            s_CurveTexture.SetPixels(s_CurveSamples);
-            s_CurveTexture.Apply(false, false);
-        }
-
-        private static int ComputeCurveHash(
-            AnimationCurve curve,
-            Vector2 curveDomain,
-            float clampMinEV100,
-            float clampMaxEV100)
-        {
-            unchecked
-            {
-                var hash = 17;
-                hash = hash * 31 + curveDomain.x.GetHashCode();
-                hash = hash * 31 + curveDomain.y.GetHashCode();
-                hash = hash * 31 + clampMinEV100.GetHashCode();
-                hash = hash * 31 + clampMaxEV100.GetHashCode();
-
-                if (curve == null || curve.length == 0)
-                    return hash;
-
                 hash = hash * 31 + curve.preWrapMode.GetHashCode();
                 hash = hash * 31 + curve.postWrapMode.GetHashCode();
 

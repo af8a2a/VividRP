@@ -43,6 +43,9 @@ MonoBehaviour:
   enableShaderExecutionReordering:
     m_OverrideState: 1
     m_Value: 0
+  enableFP16:
+    m_OverrideState: 0
+    m_Value: 0
   enableRTXTF:
     m_OverrideState: 1
     m_Value: 1
@@ -142,6 +145,9 @@ MonoBehaviour:
     m_Value: 2
   useFullACES:
     m_OverrideState: 1
+    m_Value: 1
+  aces2SceneColorMultiplier:
+    m_OverrideState: 0
     m_Value: 1
   maxBrightness:
     m_OverrideState: 1
@@ -407,16 +413,16 @@ MonoBehaviour:
     m_Value: 8
   minEV100:
     m_OverrideState: 1
-    m_Value: -10
+    m_Value: -4
   maxEV100:
     m_OverrideState: 1
-    m_Value: 20
+    m_Value: 12
   speedUp:
     m_OverrideState: 1
-    m_Value: 3
+    m_Value: 2
   speedDown:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 1.5
   manualEV100:
     m_OverrideState: 1
     m_Value: 0
@@ -425,7 +431,7 @@ MonoBehaviour:
     m_Value: 1
   exposureCompensation:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 0.35
   exposureMeteringMask:
     m_OverrideState: 1
     m_Value: {fileID: 0}

@@ -602,12 +602,10 @@ namespace VividRP.Samples.FabricLookDev.Editor
             exposure.active = true;
             exposure.enabled.overrideState = true;
             exposure.enabled.value = true;
-            exposure.exposureMode.overrideState = true;
-            exposure.exposureMode.value = AutoExposureExposureMode.Fixed;
-            exposure.fixedExposure.overrideState = true;
-            exposure.fixedExposure.value = 0.0f;
             exposure.mode.overrideState = true;
             exposure.mode.value = AutoExposureMode.Manual;
+            exposure.applyPhysicalCameraExposure.overrideState = true;
+            exposure.applyPhysicalCameraExposure.value = false;
             exposure.manualEV100.overrideState = true;
             exposure.manualEV100.value = 0.0f;
             exposure.exposureCompensation.overrideState = true;

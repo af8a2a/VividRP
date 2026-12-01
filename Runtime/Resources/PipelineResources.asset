@@ -25,9 +25,7 @@ MonoBehaviour:
     ResourceObject: {fileID: 4807578003741378534, guid: 434ac92cfb51a8146be7c318b46e1605, type: 3}
   - ResourceName: Shaders/Core/Private/AtmosphericScattering/OpaqueAtmosphericScattering
     ResourceObject: {fileID: 4800000, guid: fd39a162e87340c2a2030ebea00552f6, type: 3}
-  - ResourceName: Shaders/Core/Private/AutoExposure/HDRP/Exposure.compute
-    ResourceObject: {fileID: 7200000, guid: 875a6ff948014d828853206e930b6d95, type: 3}
-  - ResourceName: Shaders/Core/Private/AutoExposure/Unreal/AutoExposure.compute
+  - ResourceName: Shaders/Core/Private/AutoExposure/AutoExposure.compute
     ResourceObject: {fileID: 7200000, guid: 42f3d055f6e68f94784c895cccbe859c, type: 3}
   - ResourceName: Shaders/Core/Private/Blit
     ResourceObject: {fileID: 4800000, guid: 88588a6fde9a5844db576cbc17606db2, type: 3}

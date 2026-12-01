@@ -54,7 +54,6 @@ namespace VividRP.Editor.Tools
             pipeline.SupportProbeVolume = true;
             pipeline.ProbeVolumeSHBands = ProbeVolumeSHBands.SphericalHarmonicsL2;
             pipeline.EnableGPUDriven = true;
-            pipeline.AutoExposureImplementation = AutoExposureImplementationPath.HDRP;
             AssetDatabase.CreateAsset(pipeline, PipelinePath);
 
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
@@ -115,8 +114,10 @@ namespace VividRP.Editor.Tools
             sky.skyType.Override(SkyType.None);
             var exposure = profile.Add<AutoExposure>(true);
             exposure.enabled.Override(true);
-            exposure.exposureMode.Override(AutoExposureExposureMode.Fixed);
-            exposure.fixedExposure.Override(7);
+            exposure.mode.Override(AutoExposureMode.Manual);
+            exposure.applyPhysicalCameraExposure.Override(false);
+            exposure.manualEV100.Override(7f);
+            exposure.exposureCompensation.Override(0f);
             var tonemapping = profile.Add<Tonemapping>(true);
             tonemapping.mode.Override(TonemappingMode.ACES);
             profile.Add<ProbeVolumesOptions>(true);

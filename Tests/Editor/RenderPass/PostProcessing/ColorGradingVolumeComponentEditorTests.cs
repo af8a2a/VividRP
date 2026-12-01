@@ -328,15 +328,6 @@ namespace VividRP.Editor.Tests
                 Assert.That(editorType.GetField("m_ExposureCompensationCurve", flags)?.GetValue(editor), Is.Not.Null);
                 Assert.That(editorType.GetField("m_ExposureMeteringMask", flags)?.GetValue(editor), Is.Not.Null);
                 Assert.That(editorType.GetField("m_HistogramLogRange", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPMode", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPMeteringMode", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPAdaptationMode", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPTargetMidGray", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPCurveMap", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPWeightTextureMask", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPProceduralCenter", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPProceduralRadii", flags)?.GetValue(editor), Is.Not.Null);
-                Assert.That(editorType.GetField("m_HDRPProceduralSoftness", flags)?.GetValue(editor), Is.Not.Null);
                 Assert.That(editorType.GetField("m_SelectedPreset", flags)?.GetValue(editor), Is.Not.Null);
                 Assert.That(editorType.GetField("m_StatsPreviewMaterial", flags)?.GetValue(editor), Is.Not.Null);
                 Assert.That(editorType.GetField("m_HistogramPreviewSamples", flags)?.GetValue(editor), Is.Not.Null);

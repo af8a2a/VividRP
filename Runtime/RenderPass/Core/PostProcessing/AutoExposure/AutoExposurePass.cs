@@ -1,38 +1,24 @@
 using System;
 using UnityEngine;
-using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.RenderPass
 {
-    public sealed partial class AutoExposurePass :
+    public sealed class AutoExposurePass :
         UnsafePass,
         IPostProcessSourceOverridePass,
         IRenderGraphSideEffectPass
     {
-        private const int UnrealAutoExposureHistogramBucketCount = 64;
-        private const int HdrpAutoExposureHistogramBucketCount = 128;
-        private const int HdrpAutoExposurePrePassSize = 1024;
-        private const int HdrpAutoExposureReductionSize = 32;
-        private const int HdrpPrePassThreadGroupSize = 8;
-        private const int HdrpHistogramThreadGroupSizeX = 16;
-        private const int HdrpHistogramThreadGroupSizeY = 8;
+        private const int HistogramBucketCount = 64;
         private const string BuildHistogramKernelName = "BuildHistogram";
         private const string ResolveExposureKernelName = "ResolveExposure";
         private const string ResolveBasicExposureKernelName = "ResolveBasicExposure";
         private const string ExportExposureTextureKernelName = "ExportExposureTexture";
-        private const string HdrpFixedExposureKernelName = "KFixedExposure";
-        private const string HdrpManualCameraExposureKernelName = "KManualCameraExposure";
-        private const string HdrpHistogramClearKernelName = "KHistogramClear";
-        private const string HdrpHistogramGenKernelName = "KHistogramGen";
-        private const string HdrpHistogramReduceKernelName = "KHistogramReduce";
-        private const string HdrpPrePassKernelName = "KPrePass";
-        private const string HdrpReductionKernelName = "KReduction";
-        private const string HdrpResetKernelName = "KReset";
 
         private static readonly int AutoExposureInputTextureId = Shader.PropertyToID("_InputColor");
         private static readonly int AutoExposureHistogramBufferId = Shader.PropertyToID("_HistogramBuffer");
+        private static readonly int AutoExposurePartialHistogramBufferId = Shader.PropertyToID("_PartialHistogramBuffer");
         private static readonly int AutoExposurePreviousBufferId = Shader.PropertyToID("_PreviousExposureBuffer");
         private static readonly int AutoExposureCurrentBufferId = Shader.PropertyToID("_CurrentExposureBuffer");
         private static readonly int DlssExposureTextureId = Shader.PropertyToID("_DLSSExposureTexture");
@@ -44,27 +30,19 @@ namespace VividRP.Runtime.RenderPass
         private static readonly int AutoExposureParams3Id = Shader.PropertyToID("_AutoExposureParams3");
         private static readonly int AutoExposureCurveParamsId = Shader.PropertyToID("_AutoExposureCurveParams");
         private static readonly int AutoExposureScreenSizeId = Shader.PropertyToID("_AutoExposureScreenSize");
-        private static readonly int UnrealAutoExposureMethodParamsId =
-            Shader.PropertyToID("_UnrealAutoExposureMethodParams");
-        private static readonly int HdrpSourceTextureId = Shader.PropertyToID("_SourceTexture");
-        private static readonly int HdrpReductionInputTextureId = Shader.PropertyToID("_InputTexture");
-        private static readonly int HdrpPreviousExposureTextureId = Shader.PropertyToID("_PreviousExposureTexture");
-        private static readonly int HdrpOutputTextureId = Shader.PropertyToID("_OutputTexture");
-        private static readonly int HdrpExposureWeightMaskId = Shader.PropertyToID("_ExposureWeightMask");
-        private static readonly int HdrpExposureCurveTextureId = Shader.PropertyToID("_ExposureCurveTexture");
-        private static readonly int HdrpExposureParamsId = Shader.PropertyToID("_ExposureParams");
-        private static readonly int HdrpExposureParams2Id = Shader.PropertyToID("_ExposureParams2");
-        private static readonly int HdrpHistogramRangeParamsId = Shader.PropertyToID("_HistogramRangeParams");
-        private static readonly int HdrpProceduralMaskParamsId = Shader.PropertyToID("_ProceduralMaskParams");
-        private static readonly int HdrpProceduralMaskParams2Id = Shader.PropertyToID("_ProceduralMaskParams2");
-        private static readonly int HdrpHistogramExposureParamsId = Shader.PropertyToID("_HistogramExposureParams");
-        private static readonly int HdrpAdaptationParamsId = Shader.PropertyToID("_AdaptationParams");
-        private static readonly int HdrpVariantsId = Shader.PropertyToID("_Variants");
+        private static readonly int AutoExposureMethodParamsId = Shader.PropertyToID("_AutoExposureMethodParams");
 
         [RenderGraphResource(Access = AccessFlags.Read)]
         private RenderGraphTexture source = new();
 
-        private AutoExposureImplementationPath m_AutoExposureImplementation;
+        private ComputeShader m_AutoExposureCompute;
+        private GraphicsBuffer m_AutoExposureHistogramBuffer;
+        private GraphicsBuffer m_PartialHistogramBuffer;
+        private int m_BuildHistogramKernel = -1;
+        private int m_ResolveExposureKernel = -1;
+        private int m_ResolveBasicExposureKernel = -1;
+        private int m_ExportExposureTextureKernel = -1;
+
         private AutoExposureSettingsData m_AutoExposureSettings;
         private VividExposureData m_ExposureData;
         private Camera m_Camera;
@@ -133,8 +111,8 @@ namespace VividRP.Runtime.RenderPass
 
         public override void Create()
         {
-            RefreshAutoExposureImplementation();
-            EnsureAutoExposureHistogramBuffer();
+            RefreshComputeShader();
+            EnsureHistogramBuffer();
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -159,14 +137,14 @@ namespace VividRP.Runtime.RenderPass
                 cameraData != null ? cameraData.pixelHeight : 0,
                 Screen.height);
 
-            RefreshAutoExposureImplementation();
-            EnsureAutoExposureHistogramBuffer();
-            EnsureUnrealPartialHistogramBuffer();
+            RefreshComputeShader();
+            EnsureHistogramBuffer();
+            EnsurePartialHistogramBuffer();
 
             m_EnableAutoExposure = m_PostProcessingAllowed
                 && m_ExposureData != null
                 && m_ExposureData.autoExposureEnabled
-                && SupportsActiveAutoExposureExecutionPath();
+                && SupportsAutoExposurePath();
             m_EnableExposure = m_PostProcessingAllowed
                 && m_ExposureData != null
                 && m_ExposureData.exposureEnabled;
@@ -174,10 +152,9 @@ namespace VividRP.Runtime.RenderPass
             RegisterExposureBufferAccess();
         }
 
-
         public override void Record(UnsafePassContext context)
         {
-            var cmd =CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+            var cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
             var exposureBuffer = m_ExposureData?.frameExposureBuffer;
             var exposureUpdated = false;
 
@@ -192,26 +169,23 @@ namespace VividRP.Runtime.RenderPass
             else if (m_EnableExposure
                      && m_AutoExposureSettings.mode == AutoExposureMode.Manual)
             {
-                var manualExposureUpdated =
-                    m_AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                        ? ExecuteHDRPManualExposure(cmd)
-                        : m_ExposureData?.currentExposureBuffer != null;
-                if (manualExposureUpdated)
+                if (m_ExposureData?.currentExposureBuffer != null)
                 {
-                    exposureBuffer = m_ExposureData?.currentExposureBuffer ?? exposureBuffer;
-                    exposureUpdated = exposureBuffer != null;
+                    exposureBuffer = m_ExposureData.currentExposureBuffer;
+                    exposureUpdated = true;
                 }
             }
 
             var exposureTextureUpdated = exposureUpdated
-                && (m_AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                    ? m_ExposureData?.currentExposureTexture != null
-                    : ExportDLSSExposureTexture(cmd, exposureBuffer));
+                && ExportDLSSExposureTexture(cmd, exposureBuffer);
+
+            var usesHistogramBuffer = m_EnableAutoExposure
+                && m_AutoExposureSettings.mode == AutoExposureMode.Histogram;
 
             if (m_ExposureData != null)
             {
                 m_ExposureData.frameExposureBuffer = exposureBuffer;
-                m_ExposureData.histogramBuffer = m_EnableAutoExposure && UsesHistogramBufferAutoExposureExecution()
+                m_ExposureData.histogramBuffer = usesHistogramBuffer
                     ? m_AutoExposureHistogramBuffer
                     : null;
             }
@@ -229,9 +203,7 @@ namespace VividRP.Runtime.RenderPass
                 m_ExposureData != null && m_ExposureData.hasValidHistory,
                 m_EnableExposure ? exposureBuffer : null,
                 preExposureBuffer,
-                m_EnableAutoExposure && UsesHistogramBufferAutoExposureExecution()
-                    ? m_AutoExposureHistogramBuffer
-                    : null);
+                usesHistogramBuffer ? m_AutoExposureHistogramBuffer : null);
 #endif
 
             if (exposureUpdated)
@@ -242,47 +214,113 @@ namespace VividRP.Runtime.RenderPass
         {
             m_AutoExposureHistogramBuffer?.Dispose();
             m_AutoExposureHistogramBuffer = null;
-            DisposeUnrealAutoExposureResources();
-            ReleaseHDRPScratchTexture(ref m_HDRPPrePassTexture);
-            ReleaseHDRPScratchTexture(ref m_HDRPReductionTexture);
+            m_PartialHistogramBuffer?.Dispose();
+            m_PartialHistogramBuffer = null;
             m_AutoExposureCompute = null;
-            m_HistogramAutoExposureCompute = null;
-            m_AutoExposureImplementation = AutoExposureImplementationPath.Unreal;
             m_BuildHistogramKernel = -1;
             m_ResolveExposureKernel = -1;
             m_ResolveBasicExposureKernel = -1;
             m_ExportExposureTextureKernel = -1;
-            m_HdrpFixedExposureKernel = -1;
-            m_HdrpManualCameraExposureKernel = -1;
-            m_HdrpHistogramClearKernel = -1;
-            m_HdrpHistogramGenKernel = -1;
-            m_HdrpHistogramReduceKernel = -1;
-            m_HdrpPrePassKernel = -1;
-            m_HdrpReductionKernel = -1;
-            m_HdrpResetKernel = -1;
+        }
+
+        internal static int ResolvePartialHistogramBufferCount(int height)
+        {
+            return HistogramBucketCount * Mathf.Max(1, height);
         }
 
         private bool ExecuteAutoExposure(CommandBuffer cmd)
         {
-            if (UsesHDRPHistogramAutoExposureExecution())
-                return ExecuteHDRPHistogramAutoExposure(cmd);
+            var computeShader = m_AutoExposureCompute;
+            if (cmd == null
+                || computeShader == null
+                || m_AutoExposureHistogramBuffer == null
+                || m_PartialHistogramBuffer == null
+                || m_ExposureData?.defaultExposureBuffer == null
+                || m_ExposureData.currentExposureBuffer == null)
+            {
+                return false;
+            }
 
-            if (UsesUnrealAutoExposureExecution())
-                return ExecuteUnrealAutoExposure(cmd);
+            var meterMask = m_AutoExposureSettings.exposureMeteringMask != null
+                ? m_AutoExposureSettings.exposureMeteringMask
+                : Texture2D.whiteTexture;
+            var resolveKernel = m_AutoExposureSettings.mode == AutoExposureMode.Basic
+                ? m_ResolveBasicExposureKernel
+                : m_ResolveExposureKernel;
+            var previousExposureBuffer = m_ExposureData.hasValidHistory
+                ? m_ExposureData.previousExposureBuffer
+                : m_ExposureData.defaultExposureBuffer;
 
-            return ExecuteHDRPAutoExposure(cmd);
+            if (previousExposureBuffer == null || source?.innerHandle.IsValid() != true)
+                return false;
+
+            BindAutoExposureParameters(cmd, computeShader, m_BuildHistogramKernel);
+            cmd.SetComputeTextureParam(computeShader, m_BuildHistogramKernel, AutoExposureInputTextureId, source.innerHandle);
+            cmd.SetComputeTextureParam(computeShader, m_BuildHistogramKernel, AutoExposureMeterMaskId, meterMask);
+            cmd.SetComputeBufferParam(computeShader, m_BuildHistogramKernel, AutoExposureHistogramBufferId, m_AutoExposureHistogramBuffer);
+            cmd.SetComputeBufferParam(computeShader, m_BuildHistogramKernel, AutoExposurePartialHistogramBufferId, m_PartialHistogramBuffer);
+            cmd.SetComputeBufferParam(computeShader, m_BuildHistogramKernel, AutoExposurePreviousBufferId, previousExposureBuffer);
+            cmd.DispatchCompute(
+                computeShader,
+                m_BuildHistogramKernel,
+                Mathf.Max(1, m_AutoExposureHeight),
+                1,
+                1);
+            InsertHistogramBuildToResolveFence(cmd);
+
+            BindAutoExposureParameters(cmd, computeShader, resolveKernel);
+            cmd.SetComputeBufferParam(computeShader, resolveKernel, AutoExposureHistogramBufferId, m_AutoExposureHistogramBuffer);
+            cmd.SetComputeBufferParam(computeShader, resolveKernel, AutoExposurePartialHistogramBufferId, m_PartialHistogramBuffer);
+            cmd.SetComputeBufferParam(computeShader, resolveKernel, AutoExposurePreviousBufferId, previousExposureBuffer);
+            cmd.SetComputeBufferParam(computeShader, resolveKernel, AutoExposureCurrentBufferId, m_ExposureData.currentExposureBuffer);
+            cmd.DispatchCompute(computeShader, resolveKernel, 1, 1, 1);
+            return true;
+        }
+
+        private static void InsertHistogramBuildToResolveFence(CommandBuffer cmd)
+        {
+            var fence = cmd.CreateGraphicsFence(
+                GraphicsFenceType.AsyncQueueSynchronisation,
+                SynchronisationStageFlags.ComputeProcessing);
+            cmd.WaitOnAsyncGraphicsFence(
+                fence,
+                SynchronisationStageFlags.ComputeProcessing);
+        }
+
+        private bool ExportDLSSExposureTexture(
+            CommandBuffer cmd,
+            GraphicsBuffer exposureBuffer)
+        {
+            var computeShader = m_AutoExposureCompute;
+            var exposureTexture = m_ExposureData?.currentExposureTexture;
+            if (cmd == null
+                || exposureBuffer == null
+                || exposureTexture == null
+                || computeShader == null
+                || m_ExportExposureTextureKernel < 0)
+            {
+                return false;
+            }
+
+            cmd.SetComputeBufferParam(
+                computeShader,
+                m_ExportExposureTextureKernel,
+                AutoExposureCurrentBufferId,
+                exposureBuffer);
+            cmd.SetComputeTextureParam(
+                computeShader,
+                m_ExportExposureTextureKernel,
+                DlssExposureTextureId,
+                exposureTexture);
+            cmd.DispatchCompute(computeShader, m_ExportExposureTextureKernel, 1, 1, 1);
+            return true;
         }
 
         private void RegisterExposureBufferAccess()
         {
-            if (!m_EnableExposure || m_ExposureData == null)
-                return;
-
-            var writesCurrentExposure = m_EnableAutoExposure
-                || (m_AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                    && m_AutoExposureSettings.mode == AutoExposureMode.Manual);
-            if (!writesCurrentExposure
-                || m_ExposureData.currentExposureBuffer == null)
+            if (!m_EnableExposure
+                || !m_EnableAutoExposure
+                || m_ExposureData?.currentExposureBuffer == null)
             {
                 return;
             }
@@ -291,15 +329,12 @@ namespace VividRP.Runtime.RenderPass
             // The exposure buffer is camera history owned outside RenderGraph,
             // so it must be imported explicitly to establish the UAV-write to
             // fragment-read dependency and resource transition.
-            m_ExposureData.frameExposureBuffer =
-                m_ExposureData.currentExposureBuffer;
+            m_ExposureData.frameExposureBuffer = m_ExposureData.currentExposureBuffer;
             PassRecorder.ImportBufferForPass(
                 this,
                 m_ExposureData.currentExposureBuffer,
                 AccessFlags.Write);
         }
-
-
 
         private void BindAutoExposureParameters(CommandBuffer cmd, ComputeShader computeShader, int kernel)
         {
@@ -342,8 +377,8 @@ namespace VividRP.Runtime.RenderPass
                 computeShader,
                 AutoExposureCurveParamsId,
                 new Vector4(
-                    m_AutoExposureSettings.exposureCompensationCurveMinEV100,
-                    m_AutoExposureSettings.exposureCompensationCurveInvRange,
+                    m_AutoExposureSettings.exposureCompensationCurveScale,
+                    m_AutoExposureSettings.exposureCompensationCurveBias,
                     m_AutoExposureSettings.exposureCompensationCurveEnabled ? 1f : 0f,
                     0f));
             cmd.SetComputeVectorParam(
@@ -356,11 +391,11 @@ namespace VividRP.Runtime.RenderPass
                     1f / Mathf.Max(1, m_AutoExposureHeight)));
             cmd.SetComputeVectorParam(
                 computeShader,
-                UnrealAutoExposureMethodParamsId,
+                AutoExposureMethodParamsId,
                 new Vector4(
                     m_AutoExposureSettings.mode == AutoExposureMode.Basic ? 1f : 0f,
-                    m_AutoExposureSettings.unrealBlackHistogramBucketInfluence,
-                    m_AutoExposureSettings.unrealCompensationCurveHasHistory ? 1f : 0f,
+                    m_AutoExposureSettings.blackHistogramBucketInfluence,
+                    0f,
                     0f));
             cmd.SetComputeTextureParam(
                 computeShader,
@@ -368,82 +403,25 @@ namespace VividRP.Runtime.RenderPass
                 AutoExposureCompensationCurveId,
                 m_AutoExposureSettings.exposureCompensationCurveTexture != null
                     ? m_AutoExposureSettings.exposureCompensationCurveTexture
-                    : Texture2D.blackTexture);
+                    : Texture2D.whiteTexture);
         }
 
-
-        private bool UsesUnrealAutoExposureExecution()
+        private bool SupportsAutoExposurePath()
         {
-            return m_AutoExposureImplementation != AutoExposureImplementationPath.HDRP;
-        }
-
-        private bool UsesHDRPHistogramAutoExposureExecution()
-        {
-            return m_AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                && AutoExposureExposureModeUtility.UsesHistogramSettings(
-                    m_AutoExposureSettings.hdrpExposureMode);
-        }
-
-        private bool UsesHistogramBufferAutoExposureExecution()
-        {
-            return (UsesUnrealAutoExposureExecution()
-                    && m_AutoExposureSettings.mode == AutoExposureMode.Histogram)
-                || UsesHDRPHistogramAutoExposureExecution();
-        }
-
-        private bool SupportsUnrealAutoExposurePath()
-        {
-            return m_HistogramAutoExposureCompute != null
+            return m_AutoExposureCompute != null
                 && m_BuildHistogramKernel >= 0
                 && m_ResolveExposureKernel >= 0
                 && m_ResolveBasicExposureKernel >= 0;
         }
 
-        private bool SupportsHdrpHistogramAutoExposurePath()
-        {
-            return m_AutoExposureCompute != null
-                && m_HdrpHistogramGenKernel >= 0
-                && m_HdrpHistogramReduceKernel >= 0
-                && m_HdrpResetKernel >= 0;
-        }
-
-        private bool SupportsActiveAutoExposureExecutionPath()
-        {
-            if (UsesHDRPHistogramAutoExposureExecution())
-                return SupportsHdrpHistogramAutoExposurePath();
-
-            return SupportsSelectedAutoExposureImplementation();
-        }
-
-        private bool SupportsSelectedAutoExposureImplementation()
-        {
-            return m_AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                ? AutoExposureExposureModeUtility.UsesHistogramSettings(
-                    m_AutoExposureSettings.hdrpExposureMode)
-                    ? SupportsHdrpHistogramAutoExposurePath()
-                    : m_HdrpPrePassKernel >= 0 && m_HdrpReductionKernel >= 0 && m_HdrpResetKernel >= 0
-                : SupportsUnrealAutoExposurePath();
-        }
-
-        private void RefreshAutoExposureImplementation()
+        private void RefreshComputeShader()
         {
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
-            var implementation = m_ExposureData != null
-                ? m_ExposureData.implementation
-                : AutoExposureImplementationUtility.ResolveImplementation(VividRenderPipelineAsset.GetActiveAsset());
-            var computeShader = AutoExposureImplementationUtility.ResolveComputeShader(resources, implementation);
-            var histogramComputeShader = resources?.AutoExposureCompute;
-
-            if (m_AutoExposureImplementation == implementation
-                && m_AutoExposureCompute == computeShader
-                && m_HistogramAutoExposureCompute == histogramComputeShader)
-            {
+            var computeShader = resources?.AutoExposureCompute;
+            if (m_AutoExposureCompute == computeShader)
                 return;
-            }
 
-            m_AutoExposureImplementation = implementation;
             m_AutoExposureCompute = computeShader;
-            m_HistogramAutoExposureCompute = histogramComputeShader;
             ResolveAutoExposureKernels();
         }
 
@@ -453,74 +431,25 @@ namespace VividRP.Runtime.RenderPass
             m_ResolveExposureKernel = -1;
             m_ResolveBasicExposureKernel = -1;
             m_ExportExposureTextureKernel = -1;
-            m_HdrpFixedExposureKernel = -1;
-            m_HdrpManualCameraExposureKernel = -1;
-            m_HdrpHistogramClearKernel = -1;
-            m_HdrpHistogramGenKernel = -1;
-            m_HdrpHistogramReduceKernel = -1;
-            m_HdrpPrePassKernel = -1;
-            m_HdrpReductionKernel = -1;
-            m_HdrpResetKernel = -1;
 
-            if (AutoExposureImplementationUtility.SupportsUnrealDispatch(m_HistogramAutoExposureCompute))
+            if (VividAutoExposureSystem.SupportsDispatch(m_AutoExposureCompute))
             {
-                m_BuildHistogramKernel = m_HistogramAutoExposureCompute.FindKernel(BuildHistogramKernelName);
-                m_ResolveExposureKernel = m_HistogramAutoExposureCompute.FindKernel(ResolveExposureKernelName);
-                m_ResolveBasicExposureKernel =
-                    m_HistogramAutoExposureCompute.FindKernel(ResolveBasicExposureKernelName);
-                if (m_HistogramAutoExposureCompute.HasKernel(ExportExposureTextureKernelName))
-                {
-                    m_ExportExposureTextureKernel =
-                        m_HistogramAutoExposureCompute.FindKernel(ExportExposureTextureKernelName);
-                }
+                m_BuildHistogramKernel = m_AutoExposureCompute.FindKernel(BuildHistogramKernelName);
+                m_ResolveExposureKernel = m_AutoExposureCompute.FindKernel(ResolveExposureKernelName);
+                m_ResolveBasicExposureKernel = m_AutoExposureCompute.FindKernel(ResolveBasicExposureKernelName);
+                if (m_AutoExposureCompute.HasKernel(ExportExposureTextureKernelName))
+                    m_ExportExposureTextureKernel = m_AutoExposureCompute.FindKernel(ExportExposureTextureKernelName);
             }
-            else if (m_AutoExposureImplementation != AutoExposureImplementationPath.HDRP)
+            else
             {
-                Debug.LogWarning("[VividRP] Unreal auto exposure is selected, but the compute shader is missing the required histogram kernels.");
-            }
-
-            if (m_AutoExposureImplementation != AutoExposureImplementationPath.HDRP)
-                return;
-
-            if (m_AutoExposureCompute == null)
-            {
-                Debug.LogWarning("[VividRP] HDRP auto exposure is selected, but the HDRP compute shader is missing.");
-                return;
-            }
-
-            if (m_AutoExposureCompute.HasKernel(HdrpFixedExposureKernelName))
-                m_HdrpFixedExposureKernel = m_AutoExposureCompute.FindKernel(HdrpFixedExposureKernelName);
-
-            if (m_AutoExposureCompute.HasKernel(HdrpManualCameraExposureKernelName))
-                m_HdrpManualCameraExposureKernel = m_AutoExposureCompute.FindKernel(HdrpManualCameraExposureKernelName);
-
-            if (!m_AutoExposureCompute.HasKernel(HdrpResetKernelName))
-            {
-                Debug.LogWarning("[VividRP] HDRP auto exposure is selected, but the HDRP compute shader is missing the required kernels.");
-                return;
-            }
-
-            m_HdrpResetKernel = m_AutoExposureCompute.FindKernel(HdrpResetKernelName);
-
-            if (AutoExposureImplementationUtility.SupportsHdrpPrePassDispatch(m_AutoExposureCompute))
-            {
-                m_HdrpPrePassKernel = m_AutoExposureCompute.FindKernel(HdrpPrePassKernelName);
-                m_HdrpReductionKernel = m_AutoExposureCompute.FindKernel(HdrpReductionKernelName);
-            }
-
-            if (AutoExposureImplementationUtility.SupportsHdrpHistogramDispatch(m_AutoExposureCompute))
-            {
-                m_HdrpHistogramClearKernel = m_AutoExposureCompute.FindKernel(HdrpHistogramClearKernelName);
-                m_HdrpHistogramGenKernel = m_AutoExposureCompute.FindKernel(HdrpHistogramGenKernelName);
-                m_HdrpHistogramReduceKernel = m_AutoExposureCompute.FindKernel(HdrpHistogramReduceKernelName);
+                Debug.LogWarning("[VividRP] Auto exposure compute shader is missing required Unreal Eye Adaptation kernels.");
             }
         }
 
-        private void EnsureAutoExposureHistogramBuffer()
+        private void EnsureHistogramBuffer()
         {
-            var histogramBucketCount = ResolveActiveAutoExposureHistogramBucketCount();
             if (m_AutoExposureHistogramBuffer != null
-                && m_AutoExposureHistogramBuffer.count == histogramBucketCount
+                && m_AutoExposureHistogramBuffer.count == HistogramBucketCount
                 && m_AutoExposureHistogramBuffer.stride == sizeof(uint))
             {
                 return;
@@ -529,30 +458,27 @@ namespace VividRP.Runtime.RenderPass
             m_AutoExposureHistogramBuffer?.Dispose();
             m_AutoExposureHistogramBuffer = new GraphicsBuffer(
                 GraphicsBuffer.Target.Structured,
-                histogramBucketCount,
+                HistogramBucketCount,
                 sizeof(uint));
             m_AutoExposureHistogramBuffer.name = "VividRP Auto Exposure Histogram";
         }
 
-        private int ResolveActiveAutoExposureHistogramBucketCount()
+        private void EnsurePartialHistogramBuffer()
         {
-            return m_AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                ? HdrpAutoExposureHistogramBucketCount
-                : UnrealAutoExposureHistogramBucketCount;
-        }
+            var requiredCount = ResolvePartialHistogramBufferCount(m_AutoExposureHeight);
+            if (m_PartialHistogramBuffer != null
+                && m_PartialHistogramBuffer.count >= requiredCount
+                && m_PartialHistogramBuffer.stride == sizeof(uint))
+            {
+                return;
+            }
 
-        private void EnsureHdrpScratchTextures()
-        {
-            EnsureHDRPScratchTexture(
-                ref m_HDRPPrePassTexture,
-                HdrpAutoExposurePrePassSize,
-                HdrpAutoExposurePrePassSize,
-                "VividRP HDRP Auto Exposure PrePass");
-            EnsureHDRPScratchTexture(
-                ref m_HDRPReductionTexture,
-                HdrpAutoExposureReductionSize,
-                HdrpAutoExposureReductionSize,
-                "VividRP HDRP Auto Exposure Reduction");
+            m_PartialHistogramBuffer?.Dispose();
+            m_PartialHistogramBuffer = new GraphicsBuffer(
+                GraphicsBuffer.Target.Structured,
+                requiredCount,
+                sizeof(uint));
+            m_PartialHistogramBuffer.name = "VividRP Auto Exposure Partial Histogram";
         }
 
         private static int ResolveAutoExposureDimension(float viewportDimension, int preferredDimension, int fallbackDimension, int screenDimension)

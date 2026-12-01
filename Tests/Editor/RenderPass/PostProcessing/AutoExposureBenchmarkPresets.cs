@@ -33,7 +33,6 @@ namespace VividRP.Editor.Tests
                 preset.ExposureCompensation);
 
             settings.enabled = true;
-            settings.implementation = AutoExposureImplementationPath.Unreal;
             settings.mode = preset.Mode;
             settings.applyPhysicalCameraExposure = preset.ApplyPhysicalCameraExposure;
             settings.targetMidGray = AutoExposureSettingsResolver.MiddleGrey;
@@ -51,10 +50,9 @@ namespace VividRP.Editor.Tests
                 resolvedManualEV100,
                 settings.exposureCompensationAll);
             settings.exposureCompensationCurveTexture = curveTextureData.texture;
-            settings.exposureCompensationCurveMinEV100 = curveTextureData.minEV100;
-            settings.exposureCompensationCurveInvRange = curveTextureData.invRange;
+            settings.exposureCompensationCurveScale = curveTextureData.scale;
+            settings.exposureCompensationCurveBias = curveTextureData.bias;
             settings.exposureCompensationCurveEnabled = curveTextureData.enabled;
-            settings.unrealCompensationCurveHasHistory = !isFirstFrame;
 
             if (preset.Mode == AutoExposureMode.Manual)
             {

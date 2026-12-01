@@ -101,7 +101,7 @@ MonoBehaviour:
   m_UnrealDefaultProfileVersion: 0
   mode:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: 1
   percent:
     m_OverrideState: 1
     m_Value: {x: 10, y: 90}
@@ -125,13 +125,13 @@ MonoBehaviour:
     m_Value: 1
   manualEV100:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: 8
   applyPhysicalCameraExposure:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 0
   exposureCompensation:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 0
   exposureMeteringMask:
     m_OverrideState: 1
     m_Value: {fileID: 0}
@@ -192,6 +192,24 @@ MonoBehaviour:
   enableVirtualShadowMapPrototype:
     m_OverrideState: 1
     m_Value: 1
+  virtualShadowMapLocalLights:
+    m_OverrideState: 0
+    m_Value: 1
+  virtualShadowMapLocalResolution:
+    m_OverrideState: 0
+    m_Value: 4096
+  virtualShadowMapResolutionLodBiasLocal:
+    m_OverrideState: 0
+    m_Value: 0
+  virtualShadowMapDistantLightPixelThreshold:
+    m_OverrideState: 0
+    m_Value: 128
+  virtualShadowMapDistantLightRefreshBudget:
+    m_OverrideState: 0
+    m_Value: 8
+  virtualShadowMapLocalFinePageQuotaRatio:
+    m_OverrideState: 0
+    m_Value: 0.85
   virtualShadowMapResolution:
     m_OverrideState: 1
     m_Value: 0
@@ -382,6 +400,9 @@ MonoBehaviour:
   surfaceCacheBounceOrders:
     m_OverrideState: 1
     m_Value: 8
+  surfaceCacheRadiosityFeedback:
+    m_OverrideState: 0
+    m_Value: 1
   surfaceCacheRadiositySamples:
     m_OverrideState: 0
     m_Value: 16
@@ -409,6 +430,18 @@ MonoBehaviour:
   surfaceCacheFullUpdateCardLimit:
     m_OverrideState: 1
     m_Value: 128
+  surfaceCacheSampledLighting:
+    m_OverrideState: 0
+    m_Value: 1
+  surfaceCacheSampledLightingHardwareRayTracing:
+    m_OverrideState: 0
+    m_Value: 1
+  surfaceCacheSampledLightingIterations:
+    m_OverrideState: 0
+    m_Value: 4
+  surfaceCacheSampledLightingCandidates:
+    m_OverrideState: 0
+    m_Value: 4
   screenHitCardLighting:
     m_OverrideState: 0
     m_Value: 1
@@ -478,6 +511,18 @@ MonoBehaviour:
   screenProbeHierarchicalGuide:
     m_OverrideState: 0
     m_Value: 0
+  screenProbeAdaptiveRayBudget:
+    m_OverrideState: 0
+    m_Value: 1
+  screenProbeImportanceSubdivisionLevels:
+    m_OverrideState: 0
+    m_Value: 2
+  screenProbeImportanceVarianceWeight:
+    m_OverrideState: 0
+    m_Value: 1
+  screenProbeMinAdaptiveRayFraction:
+    m_OverrideState: 0
+    m_Value: 0.5
   adaptiveScreenProbes:
     m_OverrideState: 1
     m_Value: 1
@@ -517,6 +562,87 @@ MonoBehaviour:
   screenProbeFastUpdateNeighborhoodClamp:
     m_OverrideState: 0
     m_Value: 1
+  screenProbeTemporalRejectBasedOnNormal:
+    m_OverrideState: 0
+    m_Value: 1
+  screenProbeTemporalPlaneDisocclusion:
+    m_OverrideState: 0
+    m_Value: 1
+  screenProbeCoherentRadianceFastUpdate:
+    m_OverrideState: 0
+    m_Value: 1
+  screenProbeDisocclusionSpatialFilter:
+    m_OverrideState: 0
+    m_Value: 1
+  screenProbeRoughSpecular:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflections:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionDownsampleFactor:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionMaxRoughnessToTrace:
+    m_OverrideState: 0
+    m_Value: 0.4
+  lumenReflectionMaxRoughnessToTraceForFoliage:
+    m_OverrideState: 0
+    m_Value: 0.2
+  lumenReflectionRoughnessFadeLength:
+    m_OverrideState: 0
+    m_Value: 0.1
+  lumenReflectionSmoothBias:
+    m_OverrideState: 0
+    m_Value: 0
+  lumenReflectionGGXSamplingBias:
+    m_OverrideState: 0
+    m_Value: 0.1
+  lumenReflectionMaxRayIntensity:
+    m_OverrideState: 0
+    m_Value: 40
+  lumenReflectionScreenTraces:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionMeshSdfTraces:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionScreenSpaceReconstruction:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionReconstructionSamples:
+    m_OverrideState: 0
+    m_Value: 5
+  lumenReflectionReconstructionKernelRadius:
+    m_OverrideState: 0
+    m_Value: 8
+  lumenReflectionTemporalFilter:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionTemporalMaxFramesAccumulated:
+    m_OverrideState: 0
+    m_Value: 12
+  lumenReflectionTemporalNeighborhoodClampScale:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionTemporalDistanceThreshold:
+    m_OverrideState: 0
+    m_Value: 0.03
+  lumenReflectionDenoiserTonemapRange:
+    m_OverrideState: 0
+    m_Value: 10
+  lumenReflectionBilateralFilter:
+    m_OverrideState: 0
+    m_Value: 1
+  lumenReflectionBilateralFilterKernelRadius:
+    m_OverrideState: 0
+    m_Value: 8
+  lumenReflectionBilateralFilterNumSamples:
+    m_OverrideState: 0
+    m_Value: 4
+  lumenReflectionBilateralFilterDepthWeightScale:
+    m_OverrideState: 0
+    m_Value: 10000
   spatialDenoise:
     m_OverrideState: 1
     m_Value: 2
@@ -591,6 +717,9 @@ MonoBehaviour:
   useFullACES:
     m_OverrideState: 1
     m_Value: 0
+  aces2SceneColorMultiplier:
+    m_OverrideState: 0
+    m_Value: 1
   maxBrightness:
     m_OverrideState: 1
     m_Value: 1

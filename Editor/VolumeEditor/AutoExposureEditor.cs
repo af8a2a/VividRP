@@ -10,7 +10,7 @@ namespace VividRP.Editor
 {
     [CanEditMultipleObjects]
     [CustomEditor(typeof(AutoExposure))]
-    internal sealed partial class AutoExposureEditor : VolumeComponentEditor
+    internal sealed class AutoExposureEditor : VolumeComponentEditor
     {
         private const int HistogramBucketCount = 64;
         private const string StatsPreviewShaderName = "Hidden/VividRP/Editor/Auto Exposure Stats";
@@ -34,18 +34,11 @@ namespace VividRP.Editor
         private static readonly GUIContent s_LimitMaxLabel = EditorGUIUtility.TrTextContent("Limit Max");
         private static readonly GUIContent s_CompensationLabel = EditorGUIUtility.TrTextContent("Compensation");
         private static readonly GUIContent s_CompensationCurveLabel = EditorGUIUtility.TrTextContent("Compensation Curve");
-        private static readonly GUIContent s_CurveMapLabel = EditorGUIUtility.TrTextContent("Curve Map");
-        private static readonly GUIContent s_MeteringModeLabel = EditorGUIUtility.TrTextContent("Metering Mode");
-        private static readonly GUIContent s_AdaptationModeLabel = EditorGUIUtility.TrTextContent("Adaptation Mode");
-        private static readonly GUIContent s_TargetMidGrayLabel = EditorGUIUtility.TrTextContent("Target Mid Grey");
-        private static readonly GUIContent s_WeightTextureMaskLabel = EditorGUIUtility.TrTextContent("Weight Texture Mask");
         private static readonly GUIContent s_ExposureMeteringMaskLabel =
             EditorGUIUtility.TrTextContent("Exposure Metering Mask");
         private static readonly GUIContent s_SpeedDarkToLightLabel = EditorGUIUtility.TrTextContent("Speed Dark to Light");
         private static readonly GUIContent s_SpeedLightToDarkLabel = EditorGUIUtility.TrTextContent("Speed Light to Dark");
         private static readonly GUIContent s_HistogramPercentagesLabel = EditorGUIUtility.TrTextContent("Histogram Percentages");
-        private static readonly GUIContent s_HistogramPercentagesMinLabel = EditorGUIUtility.TrTextContent("Low Percent");
-        private static readonly GUIContent s_HistogramPercentagesMaxLabel = EditorGUIUtility.TrTextContent("High Percent");
         private static readonly GUIContent s_HistogramEv100RangeLabel = EditorGUIUtility.TrTextContent("Histogram EV100 Range");
 
         private static GUIStyle s_StatsValueStyle;
@@ -53,6 +46,18 @@ namespace VividRP.Editor
         private static readonly GUIContent[] s_PresetOptions = BuildPresetOptions();
 
         private SerializedDataParameter m_Enabled;
+        private SerializedDataParameter m_Mode;
+        private SerializedDataParameter m_Percent;
+        private SerializedDataParameter m_MinEV100;
+        private SerializedDataParameter m_MaxEV100;
+        private SerializedDataParameter m_SpeedUp;
+        private SerializedDataParameter m_SpeedDown;
+        private SerializedDataParameter m_ManualEV100;
+        private SerializedDataParameter m_ApplyPhysicalCameraExposure;
+        private SerializedDataParameter m_ExposureCompensation;
+        private SerializedDataParameter m_ExposureCompensationCurve;
+        private SerializedDataParameter m_ExposureMeteringMask;
+        private SerializedDataParameter m_HistogramLogRange;
 
         private Rect m_StatsPreviewRect;
         private Material m_StatsPreviewMaterial;
@@ -190,8 +195,18 @@ namespace VividRP.Editor
             var o = new PropertyFetcher<AutoExposure>(serializedObject);
 
             m_Enabled = Unpack(o.Find(x => x.enabled));
-            InitializeUnrealProperties(o);
-            InitializeHDRPProperties(o);
+            m_Mode = Unpack(o.Find(x => x.mode));
+            m_Percent = Unpack(o.Find(x => x.percent));
+            m_MinEV100 = Unpack(o.Find(x => x.minEV100));
+            m_MaxEV100 = Unpack(o.Find(x => x.maxEV100));
+            m_SpeedUp = Unpack(o.Find(x => x.speedUp));
+            m_SpeedDown = Unpack(o.Find(x => x.speedDown));
+            m_ManualEV100 = Unpack(o.Find(x => x.manualEV100));
+            m_ApplyPhysicalCameraExposure = Unpack(o.Find(x => x.applyPhysicalCameraExposure));
+            m_ExposureCompensation = Unpack(o.Find(x => x.exposureCompensation));
+            m_ExposureCompensationCurve = Unpack(o.Find(x => x.exposureCompensationCurve));
+            m_ExposureMeteringMask = Unpack(o.Find(x => x.exposureMeteringMask));
+            m_HistogramLogRange = Unpack(o.Find(x => x.histogramLogRange));
 
             k_LightUnitSlider = new LightUnitSliderUIDrawer();
 
@@ -211,23 +226,51 @@ namespace VividRP.Editor
 
         public override void OnInspectorGUI()
         {
-            var implementation = ResolveEditorImplementation();
             PropertyField(m_Enabled, s_EnableLabel);
-
-            if (implementation == AutoExposureImplementationPath.Unreal)
-                DrawPresetControls();
+            DrawPresetControls();
 
             using (new EditorGUI.DisabledScope(!m_Enabled.value.boolValue))
             {
-                if (implementation == AutoExposureImplementationPath.HDRP)
-                    DrawHDRPInspector();
-                else
-                    DrawUnrealInspector();
+                DrawExposureInspector();
 
                 EditorGUILayout.Space();
                 DrawSectionHeader("Monitor");
                 DrawStatsPreview();
             }
+        }
+
+        private void DrawExposureInspector()
+        {
+            PropertyField(m_Mode, s_ModeLabel);
+            var mode = (AutoExposureMode)m_Mode.value.intValue;
+
+            if (mode == AutoExposureMode.Manual)
+            {
+                EditorGUILayout.Space();
+                DrawSectionHeader("Manual");
+                DoExposurePropertyField(m_ManualEV100, s_FixedExposureLabel);
+                PropertyField(m_ApplyPhysicalCameraExposure);
+                PropertyField(m_ExposureCompensation, s_CompensationLabel);
+                PropertyField(m_ExposureCompensationCurve, s_CompensationCurveLabel);
+                return;
+            }
+
+            PropertyField(m_ExposureMeteringMask, s_ExposureMeteringMaskLabel);
+
+            EditorGUILayout.Space();
+            DrawSectionHeader(mode == AutoExposureMode.Basic ? "Basic" : "Histogram");
+            if (mode == AutoExposureMode.Histogram)
+                PropertyField(m_Percent, s_HistogramPercentagesLabel);
+            PropertyField(m_MinEV100, s_LimitMinLabel);
+            PropertyField(m_MaxEV100, s_LimitMaxLabel);
+            PropertyField(m_HistogramLogRange, s_HistogramEv100RangeLabel);
+            PropertyField(m_ExposureCompensation, s_CompensationLabel);
+            PropertyField(m_ExposureCompensationCurve, s_CompensationCurveLabel);
+
+            EditorGUILayout.Space();
+            DrawSectionHeader("Adaptation");
+            PropertyField(m_SpeedUp, s_SpeedDarkToLightLabel);
+            PropertyField(m_SpeedDown, s_SpeedLightToDarkLabel);
         }
 
         private void DrawPresetControls()
@@ -398,34 +441,22 @@ namespace VividRP.Editor
         private AutoExposureStatsPreviewData BuildFallbackStatsPreviewData()
         {
             var autoExposure = (AutoExposure)target;
-            var implementation = ResolveEditorImplementation();
-            var usesHDRP = implementation == AutoExposureImplementationPath.HDRP;
-            var hdrpExposureMode = usesHDRP
-                ? autoExposure.ResolveExposureMode()
-                : default;
-            var usesManualSettings = usesHDRP
-                ? AutoExposureExposureModeUtility.UsesManualSettings(hdrpExposureMode)
-                : autoExposure.mode.value == AutoExposureMode.Manual;
+            var usesManualSettings = autoExposure.mode.value == AutoExposureMode.Manual;
             var enabled = autoExposure.enabled.value;
-            var active = autoExposure.IsActive(implementation);
-            var applyPhysicalCameraExposure = usesHDRP
-                ? AutoExposureExposureModeUtility.UsesPhysicalCamera(hdrpExposureMode)
-                : usesManualSettings
-                    && autoExposure.applyPhysicalCameraExposure.value;
+            var active = autoExposure.IsActive();
+            var applyPhysicalCameraExposure = usesManualSettings
+                && autoExposure.applyPhysicalCameraExposure.value;
             var previewCamera = ResolvePreviewCamera();
             var hasPhysicalCameraPreview = applyPhysicalCameraExposure
                 && previewCamera != null
                 && previewCamera.usePhysicalProperties;
 
-            var usesPercentiles = usesHDRP
-                || autoExposure.mode.value == AutoExposureMode.Histogram;
-            var histogramPercentages = usesHDRP
-                ? autoExposure.histogramPercentages.value
-                : usesPercentiles
-                    ? autoExposure.percent.value
-                    : new Vector2(0f, 100f);
-            var percentileMinimum = usesHDRP || !usesPercentiles ? 0f : 1f;
-            var percentileMaximum = usesHDRP || !usesPercentiles ? 100f : 99f;
+            var usesPercentiles = autoExposure.mode.value == AutoExposureMode.Histogram;
+            var histogramPercentages = usesPercentiles
+                ? autoExposure.percent.value
+                : new Vector2(0f, 100f);
+            var percentileMinimum = usesPercentiles ? 1f : 0f;
+            var percentileMaximum = usesPercentiles ? 99f : 100f;
             var lowPercent = Mathf.Clamp(
                     histogramPercentages.x,
                     percentileMinimum,
@@ -438,27 +469,19 @@ namespace VividRP.Editor
                 * 0.01f;
             highPercent = Mathf.Max(lowPercent, highPercent);
 
-            var histogramEV100Range = usesHDRP
-                ? new Vector2(autoExposure.limitMin.value, autoExposure.limitMax.value)
-                : autoExposure.histogramLogRange.value;
+            var histogramEV100Range = autoExposure.histogramLogRange.value;
             var histogramLogRange = AutoExposureSettingsResolver.ResolveHistogramLogRangeFromEV100(
                 histogramEV100Range.x,
                 histogramEV100Range.y);
             var histogramScaleBias = AutoExposureSettingsResolver.BuildHistogramScaleBias(
                 histogramLogRange.x,
                 histogramLogRange.y);
-            var luminanceMin = !usesHDRP && autoExposure.mode.value == AutoExposureMode.Basic
+            var luminanceMin = autoExposure.mode.value == AutoExposureMode.Basic
                 ? 1e-4f
                 : Mathf.Pow(2f, histogramLogRange.x);
 
-            var minEV100 = usesHDRP
-                ? autoExposure.limitMin.value
-                : autoExposure.minEV100.value;
-            var maxEV100 = Mathf.Max(
-                minEV100,
-                usesHDRP
-                    ? autoExposure.limitMax.value
-                    : autoExposure.maxEV100.value);
+            var minEV100 = autoExposure.minEV100.value;
+            var maxEV100 = Mathf.Max(minEV100, autoExposure.maxEV100.value);
             var minAverageLuminance = AutoExposureSettingsResolver.ResolveWhitePointLuminanceFromEV100(minEV100)
                 * AutoExposureSettingsResolver.MiddleGrey;
             var maxAverageLuminance = AutoExposureSettingsResolver.ResolveWhitePointLuminanceFromEV100(maxEV100)
@@ -466,21 +489,17 @@ namespace VividRP.Editor
 
             var resolvedEV100 = usesManualSettings
                 ? ResolveManualPreviewEV100(
-                    usesHDRP ? autoExposure.fixedExposure.value : autoExposure.manualEV100.value,
+                    autoExposure.manualEV100.value,
                     usesManualSettings,
                     applyPhysicalCameraExposure,
                     previewCamera,
                     hasPhysicalCameraPreview)
                 : 0.5f * (minEV100 + maxEV100);
             var resolvedAverageLuminance = AutoExposureSettingsResolver.ResolveAverageSceneLuminanceFromEV100(resolvedEV100);
-            var compensationSettingsStops = usesHDRP
-                ? autoExposure.compensation.value
-                : autoExposure.exposureCompensation.value;
-            var compensationCurveStops = usesHDRP
-                ? 0f
-                : AutoExposureSettingsResolver.ResolveExposureCompensationCurveStops(
-                    autoExposure.exposureCompensationCurve.value,
-                    resolvedEV100);
+            var compensationSettingsStops = autoExposure.exposureCompensation.value;
+            var compensationCurveStops = AutoExposureSettingsResolver.ResolveExposureCompensationCurveStops(
+                autoExposure.exposureCompensationCurve.value,
+                resolvedEV100);
             var compensationSettingsLinear = AutoExposureSettingsResolver.ResolveExposureCompensation(compensationSettingsStops);
             var compensationAllStops = compensationSettingsStops + compensationCurveStops;
             var compensationAllLinear = AutoExposureSettingsResolver.ResolveExposureCompensationAll(
@@ -517,9 +536,7 @@ namespace VividRP.Editor
                 usesManualSettings,
                 applyPhysicalCameraExposure,
                 hasPhysicalCameraPreview,
-                usesHDRP
-                    ? autoExposure.weightTextureMask.value != null
-                    : autoExposure.exposureMeteringMask.value != null,
+                autoExposure.exposureMeteringMask.value != null,
                 false,
                 lowPercent,
                 highPercent,
@@ -553,9 +570,7 @@ namespace VividRP.Editor
         private static Texture ResolvePreviewMeterMask(
             in AutoExposureSettingsData settings)
         {
-            return settings.implementation == AutoExposureImplementationPath.HDRP
-                ? settings.hdrpWeightTextureMask
-                : settings.unrealExposureMeteringMask;
+            return settings.exposureMeteringMask;
         }
 
         private void PopulateHistogramSamplesFromSnapshot(

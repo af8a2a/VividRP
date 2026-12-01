@@ -244,6 +244,9 @@ MonoBehaviour:
   useFullACES:
     m_OverrideState: 1
     m_Value: 1
+  aces2SceneColorMultiplier:
+    m_OverrideState: 0
+    m_Value: 1
   maxBrightness:
     m_OverrideState: 1
     m_Value: 1
@@ -1160,16 +1163,16 @@ MonoBehaviour:
     m_Value: 8
   minEV100:
     m_OverrideState: 1
-    m_Value: -10
+    m_Value: 4
   maxEV100:
     m_OverrideState: 1
-    m_Value: 20
+    m_Value: 16.5
   speedUp:
     m_OverrideState: 1
-    m_Value: 3
+    m_Value: 4
   speedDown:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 4
   manualEV100:
     m_OverrideState: 1
     m_Value: 0
@@ -1390,6 +1393,24 @@ MonoBehaviour:
   enableVirtualShadowMapPrototype:
     m_OverrideState: 1
     m_Value: 1
+  virtualShadowMapLocalLights:
+    m_OverrideState: 0
+    m_Value: 1
+  virtualShadowMapLocalResolution:
+    m_OverrideState: 0
+    m_Value: 4096
+  virtualShadowMapResolutionLodBiasLocal:
+    m_OverrideState: 0
+    m_Value: 0
+  virtualShadowMapDistantLightPixelThreshold:
+    m_OverrideState: 0
+    m_Value: 128
+  virtualShadowMapDistantLightRefreshBudget:
+    m_OverrideState: 0
+    m_Value: 8
+  virtualShadowMapLocalFinePageQuotaRatio:
+    m_OverrideState: 0
+    m_Value: 0.85
   virtualShadowMapResolution:
     m_OverrideState: 1
     m_Value: 16384

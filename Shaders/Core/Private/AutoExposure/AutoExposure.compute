@@ -27,7 +27,7 @@ float4 _AutoExposureParams2;
 float4 _AutoExposureParams3;
 float4 _AutoExposureCurveParams;
 float4 _AutoExposureScreenSize;
-float4 _UnrealAutoExposureMethodParams;
+float4 _AutoExposureMethodParams;
 
 // Matches UE's default r.AutoExposure.LuminanceMethod=0 (uniform luminance).
 static const float3 kLuminanceWeights = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
@@ -61,16 +61,17 @@ float ResolveAverageSceneEV100FromLuminance(float averageSceneLuminance)
     return log2(max(normalizedLuminance, kCurveLuminanceEpsilon));
 }
 
-float SampleExposureCompensationCurveStops(float previousAverageSceneLuminance)
+// Matches UE EyeAdaptationCommon: evaluate the pre-baked linear curve LUT
+// (exp2(Bias)) on the current frame's AverageSceneLuminance using UE's
+// texel-center scale/bias mapping.
+float SampleExposureCompensationFromCurveLUT(float averageSceneLuminance)
 {
-    if (_AutoExposureCurveParams.z < 0.5f
-        || _UnrealAutoExposureMethodParams.z < 0.5f
-        || previousAverageSceneLuminance <= 0.0f)
-        return 0.0f;
+    if (_AutoExposureCurveParams.z < 0.5f || averageSceneLuminance <= 0.0f)
+        return 1.0f;
 
-    const float averageSceneEV100 = ResolveAverageSceneEV100FromLuminance(previousAverageSceneLuminance);
-    const float curveUv = saturate((averageSceneEV100 - _AutoExposureCurveParams.x) * _AutoExposureCurveParams.y);
-    return _AutoExposureCompensationCurve.SampleLevel(sampler_LinearClamp, float2(curveUv, 0.5f), 0.0f).r;
+    const float eyeAdaptationEV100 = ResolveAverageSceneEV100FromLuminance(averageSceneLuminance);
+    const float lutU = eyeAdaptationEV100 * _AutoExposureCurveParams.x + _AutoExposureCurveParams.y;
+    return _AutoExposureCompensationCurve.SampleLevel(sampler_LinearClamp, float2(lutU, 0.5f), 0.0f).r;
 }
 
 float ExponentialAdaption(float current, float target, float frameTime, float adaptationSpeed, float slopeModifier)
@@ -109,7 +110,7 @@ void BuildHistogram(
     uint3 groupThreadId : SV_GroupThreadID)
 {
     const uint laneIndex = groupThreadId.x;
-    const bool useBasicMethod = _UnrealAutoExposureMethodParams.x > 0.5f;
+    const bool useBasicMethod = _AutoExposureMethodParams.x > 0.5f;
     const uint width = (uint)_AutoExposureScreenSize.x;
     const uint height = (uint)_AutoExposureScreenSize.y;
     const uint rowIndex = groupId.x;
@@ -151,7 +152,7 @@ void BuildHistogram(
                 if (lowerBucket == 0u)
                 {
                     meterMask *= saturate(
-                        _UnrealAutoExposureMethodParams.y);
+                        _AutoExposureMethodParams.y);
                 }
 
                 basicLuminance += float2(
@@ -183,7 +184,7 @@ void BuildHistogram(
             {
                 lowerWeight = (uint)round(
                     (float)lowerWeight
-                    * saturate(_UnrealAutoExposureMethodParams.y));
+                    * saturate(_AutoExposureMethodParams.y));
             }
 
             if (lowerWeight > 0u)
@@ -299,12 +300,9 @@ void WriteResolvedExposure(float averageSceneLuminance)
         _AutoExposureParams0.w);
 
     const float targetExposure = targetAverageLuminance / kMiddleGrey;
-    const float previousAverageSceneLuminance =
-        _PreviousExposureBuffer[0].z;
-    const float curveCompensationStops =
-        SampleExposureCompensationCurveStops(
-            previousAverageSceneLuminance);
-    const float middleGreyExposureCompensation = _AutoExposureParams1.z * exp2(curveCompensationStops);
+    const float curveCompensationLinear =
+        SampleExposureCompensationFromCurveLUT(averageSceneLuminance);
+    const float middleGreyExposureCompensation = _AutoExposureParams1.z * curveCompensationLinear;
     const float oldExposureScale = _PreviousExposureBuffer[0].x;
     const float oldExposure =
         middleGreyExposureCompensation

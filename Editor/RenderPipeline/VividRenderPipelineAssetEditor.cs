@@ -15,7 +15,6 @@ namespace VividRP.Editor.RenderPipeline
         private static readonly GUIContent s_ColorGradingSpaceLabel = EditorGUIUtility.TrTextContent(
             "Color Grading Space",
             "Set the color space used for color grading. ACES tonemapping always grades in ACEScg; use this to select the grading space for the other tonemappers.");
-        private static readonly GUIContent s_AutoExposureImplementationLabel = EditorGUIUtility.TrTextContent("Auto Exposure Implementation");
         private static readonly GUIContent s_AsyncComputeLabel = EditorGUIUtility.TrTextContent("Async Compute");
         private static readonly GUIContent s_GpuDrivenLabel = EditorGUIUtility.TrTextContent("GPU Driven");
         private static readonly GUIContent s_GpuDrivenDecalLabel = EditorGUIUtility.TrTextContent(
@@ -75,14 +74,6 @@ namespace VividRP.Editor.RenderPipeline
                 tooltip = s_ColorGradingSpaceLabel.tooltip,
             };
             root.Add(colorGradingSpaceField);
-
-            var autoExposureImplementationField = new PropertyField(
-                serializedObject.FindProperty("m_AutoExposureImplementation"),
-                s_AutoExposureImplementationLabel.text)
-            {
-                name = "vivid-rp-asset-auto-exposure-implementation-field",
-            };
-            root.Add(autoExposureImplementationField);
 
             var asyncComputeField = new PropertyField(serializedObject.FindProperty("m_EnableAsyncCompute"), s_AsyncComputeLabel.text)
             {

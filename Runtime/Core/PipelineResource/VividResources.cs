@@ -119,11 +119,8 @@ namespace VividRP.Runtime
             "Shaders/Core/Private/GlobalIllumination/ReferencedPathtracing/ReferencedPathTracingDLSSRayReconstructionResolve.compute")]
         public ComputeShader ReferencedPathTracingDLSSRayReconstructionResolveCompute;
 
-        [VividResourcePath("Shaders/Core/Private/AutoExposure/Unreal/AutoExposure.compute")]
+        [VividResourcePath("Shaders/Core/Private/AutoExposure/AutoExposure.compute")]
         public ComputeShader AutoExposureCompute;
-
-        [VividResourcePath("Shaders/Core/Private/AutoExposure/HDRP/Exposure.compute")]
-        public ComputeShader AutoExposureHDRPCompute;
 
         [VividResourcePath("Shaders/Core/Private/LocalExposure/LocalExposure.compute")]
         public ComputeShader LocalExposureCompute;
@@ -489,12 +486,5 @@ namespace VividRP.Runtime
 
         [VividResourcePath("Texture/FilmGrain/Large02.png")]
         public Texture2D FilmGrainLarge02;
-
-        public ComputeShader ResolveAutoExposureCompute(VividRenderPipelineAsset pipelineAsset)
-        {
-            return pipelineAsset != null && pipelineAsset.AutoExposureImplementation == AutoExposureImplementationPath.HDRP
-                ? AutoExposureHDRPCompute
-                : AutoExposureCompute;
-        }
     }
 }

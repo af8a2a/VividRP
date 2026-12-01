@@ -24,7 +24,6 @@ namespace VividRP.Editor.Tests
             try
             {
                 Assert.That(asset.ColorGradingSpace, Is.EqualTo(ColorGradingSpace.sRGB));
-                Assert.That(asset.AutoExposureImplementation, Is.EqualTo(AutoExposureImplementationPath.Unreal));
                 Assert.That(asset.EnableGPUDriven, Is.False);
                 Assert.That(asset.EnableGPUDrivenOcclusionCulling, Is.True);
                 Assert.That(asset.EnableTerrainRuntimeVirtualTexture, Is.False);
@@ -53,7 +52,6 @@ namespace VividRP.Editor.Tests
             {
                 var serializedObject = new SerializedObject(asset);
                 var colorGradingSpaceProperty = serializedObject.FindProperty("m_ColorGradingSpace");
-                var implementationProperty = serializedObject.FindProperty("m_AutoExposureImplementation");
                 var property = serializedObject.FindProperty("m_EnableGPUDriven");
                 var occlusionProperty = serializedObject.FindProperty("m_EnableGPUDrivenOcclusionCulling");
                 var terrainRVTProperty = serializedObject.FindProperty("m_EnableTerrainRuntimeVirtualTexture");
@@ -71,7 +69,7 @@ namespace VividRP.Editor.Tests
                     "m_VirtualTextureMaxUploadBytesPerFrameMiB");
 
                 Assert.That(colorGradingSpaceProperty, Is.Not.Null);
-                Assert.That(implementationProperty, Is.Not.Null);
+                Assert.That(serializedObject.FindProperty("m_AutoExposureImplementation"), Is.Null);
                 Assert.That(property, Is.Not.Null);
                 Assert.That(occlusionProperty, Is.Not.Null);
                 Assert.That(terrainRVTProperty, Is.Not.Null);
@@ -84,7 +82,6 @@ namespace VividRP.Editor.Tests
                 Assert.That(maxUploadMiBProperty, Is.Not.Null);
 
                 colorGradingSpaceProperty.enumValueIndex = (int)ColorGradingSpace.AcesCg;
-                implementationProperty.enumValueIndex = (int)AutoExposureImplementationPath.HDRP;
                 property.boolValue = true;
                 occlusionProperty.boolValue = false;
                 terrainRVTProperty.boolValue = true;
@@ -99,7 +96,6 @@ namespace VividRP.Editor.Tests
                 serializedObject.ApplyModifiedPropertiesWithoutUndo();
 
                 Assert.That(asset.ColorGradingSpace, Is.EqualTo(ColorGradingSpace.AcesCg));
-                Assert.That(asset.AutoExposureImplementation, Is.EqualTo(AutoExposureImplementationPath.HDRP));
                 Assert.That(asset.EnableGPUDriven, Is.True);
                 Assert.That(asset.EnableGPUDrivenOcclusionCulling, Is.False);
                 Assert.That(asset.EnableTerrainRuntimeVirtualTexture, Is.True);

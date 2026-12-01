@@ -20,6 +20,8 @@ namespace VividRP.Runtime.RenderPass.Core
     {
         internal const string ExposureDebugShaderName = "Hidden/VividRP/Debug/Exposure";
         private const int HistogramBucketCount = 64;
+        private const float MeteringModeAverage = 0f;
+        private const float MeteringModeMaskWeighted = 3f;
 
         private static readonly int SourceTextureId = Shader.PropertyToID("_SourceTexture");
         private static readonly int AutoExposureMeterMaskId = Shader.PropertyToID("_AutoExposureMeterMask");
@@ -192,7 +194,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ExposureDebugHistogramTransform = ResolveAutoExposureDebugHistogramTransform(exposureSettings);
             m_ExposureDebugMeteringParams = new Vector4(
                 m_ResolvedSettings.displayMaskOnly ? 1f : 0f,
-                (float)ResolveExposureDebugMeteringMode(exposureSettings),
+                ResolveExposureDebugMeteringMode(exposureSettings),
                 0f,
                 0f);
             m_MousePixelCoord = ResolveMousePixelCoordinate(width, height);
@@ -267,20 +269,15 @@ namespace VividRP.Runtime.RenderPass.Core
         private static Texture ResolveExposureMeterMask(
             in AutoExposureSettingsData settings)
         {
-            return settings.implementation == AutoExposureImplementationPath.HDRP
-                ? settings.hdrpWeightTextureMask
-                : settings.unrealExposureMeteringMask;
+            return settings.exposureMeteringMask;
         }
 
-        private static AutoExposureMeteringMode ResolveExposureDebugMeteringMode(
+        private static float ResolveExposureDebugMeteringMode(
             in AutoExposureSettingsData settings)
         {
-            if (settings.implementation == AutoExposureImplementationPath.HDRP)
-                return settings.hdrpMeteringMode;
-
-            return settings.unrealExposureMeteringMask != null
-                ? AutoExposureMeteringMode.MaskWeighted
-                : AutoExposureMeteringMode.Average;
+            return settings.exposureMeteringMask != null
+                ? MeteringModeMaskWeighted
+                : MeteringModeAverage;
         }
 
         public override void Dispose()

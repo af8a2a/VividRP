@@ -173,8 +173,10 @@ namespace VividRP.Editor.Tools
                 if (profile.TryGet<PhysicallyBasedSkyVolume>(out var physicalSky)) physicalSky.active = false;
                 var exposure = Get<AutoExposure>();
                 exposure.enabled.Override(true);
-                exposure.exposureMode.Override(AutoExposureExposureMode.Fixed);
-                exposure.fixedExposure.Override(ExposureEV100);
+                exposure.mode.Override(AutoExposureMode.Manual);
+                exposure.applyPhysicalCameraExposure.Override(false);
+                exposure.manualEV100.Override(ExposureEV100);
+                exposure.exposureCompensation.Override(0f);
                 if (profile.TryGet<LocalExposure>(out var localExposure)) localExposure.active = false;
                 var gi = Get<LumenIndirectDiffuse>();
                 gi.enabled.Override(true);

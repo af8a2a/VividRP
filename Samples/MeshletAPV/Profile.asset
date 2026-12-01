@@ -101,7 +101,7 @@ MonoBehaviour:
   m_UnrealDefaultProfileVersion: 0
   mode:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: 1
   percent:
     m_OverrideState: 1
     m_Value: {x: 10, y: 90}
@@ -125,13 +125,13 @@ MonoBehaviour:
     m_Value: 1
   manualEV100:
     m_OverrideState: 1
-    m_Value: 0
+    m_Value: 7
   applyPhysicalCameraExposure:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 0
   exposureCompensation:
     m_OverrideState: 1
-    m_Value: 1
+    m_Value: 0
   exposureMeteringMask:
     m_OverrideState: 1
     m_Value: {fileID: 0}
@@ -255,6 +255,9 @@ MonoBehaviour:
   useFullACES:
     m_OverrideState: 1
     m_Value: 0
+  aces2SceneColorMultiplier:
+    m_OverrideState: 0
+    m_Value: 1
   maxBrightness:
     m_OverrideState: 1
     m_Value: 1

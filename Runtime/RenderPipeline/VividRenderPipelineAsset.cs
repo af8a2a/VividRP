@@ -45,12 +45,6 @@ namespace VividRP.Runtime
         sRGB
     }
 
-    public enum AutoExposureImplementationPath
-    {
-        Unreal,
-        HDRP,
-    }
-
     public enum VividGlobalIlluminationMode
     {
         [InspectorName("Realtime GI")]
@@ -150,9 +144,6 @@ namespace VividRP.Runtime
 
         [SerializeField]
         private ColorGradingSpace m_ColorGradingSpace = ColorGradingSpace.sRGB;
-
-        [SerializeField]
-        private AutoExposureImplementationPath m_AutoExposureImplementation = AutoExposureImplementationPath.Unreal;
 
         public bool EnableAsyncCompute
         {
@@ -342,12 +333,6 @@ namespace VividRP.Runtime
 
             reason = string.Empty;
             return true;
-        }
-
-        public AutoExposureImplementationPath AutoExposureImplementation
-        {
-            get => m_AutoExposureImplementation;
-            set => m_AutoExposureImplementation = value;
         }
 
         public override Shader defaultShader => Shader.Find(DefaultShaderName);

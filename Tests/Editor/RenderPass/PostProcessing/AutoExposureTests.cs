@@ -131,7 +131,7 @@ namespace VividRP.Editor.Tests
                 Assert.That(prepareHistory, Is.Not.Null);
                 var prepare = (global::System.Action<
                     AutoExposureHistoryState,
-                    Camera>) global::System.Delegate.CreateDelegate(
+                    Camera>)global::System.Delegate.CreateDelegate(
                         typeof(global::System.Action<
                             AutoExposureHistoryState,
                             Camera>),
@@ -177,7 +177,7 @@ namespace VividRP.Editor.Tests
             autoExposure.speedUp.value = 3f;
             autoExposure.speedDown.value = 1f;
 
-            Assert.That(autoExposure.IsUnrealActive(), Is.True);
+            Assert.That(autoExposure.IsActive(), Is.True);
         }
 
         [Test]
@@ -190,7 +190,7 @@ namespace VividRP.Editor.Tests
             autoExposure.speedUp.value = 3f;
             autoExposure.speedDown.value = 1f;
 
-            Assert.That(autoExposure.IsUnrealActive(), Is.True);
+            Assert.That(autoExposure.IsActive(), Is.True);
         }
 
         [Test]
@@ -204,141 +204,11 @@ namespace VividRP.Editor.Tests
             autoExposure.speedUp.value = 0f;
             autoExposure.speedDown.value = 0f;
 
-            Assert.That(autoExposure.IsUnrealActive(), Is.True);
+            Assert.That(autoExposure.IsActive(), Is.True);
         }
 
         [Test]
-        public void AutoExposure_ImplementationPaths_DoNotSynchronizeModes()
-        {
-            var autoExposure = new AutoExposure();
-            autoExposure.mode.value = AutoExposureMode.Manual;
-            autoExposure.applyPhysicalCameraExposure.value = true;
-            autoExposure.exposureMode.overrideState = false;
-            autoExposure.exposureMode.value = AutoExposureExposureMode.AutomaticHistogram;
-
-            Assert.That(
-                autoExposure.ResolveExposureMode(),
-                Is.EqualTo(AutoExposureExposureMode.AutomaticHistogram));
-            Assert.That(autoExposure.mode.value, Is.EqualTo(AutoExposureMode.Manual));
-        }
-
-        [Test]
-        public void AutoExposure_HDRPMigration_CopiesOverriddenSharedSettingsOnlyOnce()
-        {
-            var autoExposure = new AutoExposure();
-            autoExposure.percent.overrideState = true;
-            autoExposure.percent.value = new Vector2(25f, 75f);
-            autoExposure.minEV100.overrideState = true;
-            autoExposure.minEV100.value = -2f;
-
-            var migrate = typeof(AutoExposure).GetMethod(
-                "MigrateSharedHDRPSettingsIfNeeded",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-
-            Assert.That(migrate, Is.Not.Null);
-            migrate.Invoke(autoExposure, null);
-
-            Assert.That(autoExposure.histogramPercentages.overrideState, Is.True);
-            Assert.That(
-                autoExposure.histogramPercentages.value,
-                Is.EqualTo(new Vector2(25f, 75f)));
-            Assert.That(autoExposure.limitMin.overrideState, Is.True);
-            Assert.That(autoExposure.limitMin.value, Is.EqualTo(-2f));
-            Assert.That(autoExposure.limitMax.overrideState, Is.False);
-            Assert.That(autoExposure.limitMax.value, Is.EqualTo(13f));
-
-            autoExposure.percent.value = new Vector2(40f, 60f);
-            migrate.Invoke(autoExposure, null);
-
-            Assert.That(
-                autoExposure.histogramPercentages.value,
-                Is.EqualTo(new Vector2(25f, 75f)));
-        }
-
-        [Test]
-        public void AutoExposure_UnrealMaskMigration_CopiesLegacySharedMaskOnlyOnce()
-        {
-            var autoExposure = new AutoExposure();
-            var legacyMask = new Texture2D(2, 2);
-            var replacementMask = new Texture2D(2, 2);
-
-            try
-            {
-                autoExposure.weightTextureMask.value = legacyMask;
-                autoExposure.weightTextureMask.overrideState = true;
-
-                var migrate = typeof(AutoExposure).GetMethod(
-                    "MigrateLegacyUnrealMeteringMaskIfNeeded",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-
-                Assert.That(migrate, Is.Not.Null);
-                migrate.Invoke(autoExposure, null);
-
-                Assert.That(autoExposure.exposureMeteringMask.value, Is.SameAs(legacyMask));
-                Assert.That(autoExposure.exposureMeteringMask.overrideState, Is.True);
-
-                autoExposure.weightTextureMask.value = replacementMask;
-                migrate.Invoke(autoExposure, null);
-
-                Assert.That(autoExposure.exposureMeteringMask.value, Is.SameAs(legacyMask));
-            }
-            finally
-            {
-                Object.DestroyImmediate(legacyMask);
-                Object.DestroyImmediate(replacementMask);
-            }
-        }
-
-        [Test]
-        public void AutoExposure_IsActive_WhenFixedAdaptationIgnoresSpeedParameters()
-        {
-            var autoExposure = new AutoExposure();
-            autoExposure.enabled.value = true;
-            autoExposure.adaptationMode.value = AutoExposureAdaptationMode.Fixed;
-            autoExposure.adaptationSpeedDarkToLight.value = 0f;
-            autoExposure.adaptationSpeedLightToDark.value = 0f;
-
-            Assert.That(autoExposure.IsHDRPActive(), Is.True);
-        }
-
-        [Test]
-        public void AutoExposure_HDRPDefaults_MatchReferenceProfile()
-        {
-            var autoExposure = new AutoExposure();
-
-            Assert.That(
-                autoExposure.exposureMode.value,
-                Is.EqualTo(AutoExposureExposureMode.AutomaticHistogram));
-            Assert.That(
-                autoExposure.meteringMode.value,
-                Is.EqualTo(AutoExposureMeteringMode.ProceduralMask));
-            Assert.That(autoExposure.centerAroundExposureTarget.value, Is.False);
-            Assert.That(autoExposure.proceduralCenter.value, Is.EqualTo(new Vector2(0.5f, 0.5f)));
-            Assert.That(autoExposure.proceduralRadii.value, Is.EqualTo(new Vector2(0.5f, 0.5f)));
-            Assert.That(autoExposure.proceduralSoftness.value, Is.EqualTo(1f).Within(1e-5f));
-            Assert.That(autoExposure.maskMinIntensity.value, Is.EqualTo(-30f).Within(1e-5f));
-            Assert.That(autoExposure.maskMaxIntensity.value, Is.EqualTo(30f).Within(1e-5f));
-            Assert.That(autoExposure.limitMin.value, Is.EqualTo(5f).Within(1e-5f));
-            Assert.That(autoExposure.limitMax.value, Is.EqualTo(13f).Within(1e-5f));
-            Assert.That(autoExposure.compensation.value, Is.Zero);
-            Assert.That(
-                autoExposure.histogramPercentages.value,
-                Is.EqualTo(new Vector2(10f, 90f)));
-            Assert.That(autoExposure.histogramUseCurveRemapping.value, Is.False);
-            Assert.That(
-                autoExposure.adaptationMode.value,
-                Is.EqualTo(AutoExposureAdaptationMode.Progressive));
-            Assert.That(
-                autoExposure.adaptationSpeedDarkToLight.value,
-                Is.EqualTo(4f).Within(1e-5f));
-            Assert.That(
-                autoExposure.adaptationSpeedLightToDark.value,
-                Is.EqualTo(4f).Within(1e-5f));
-            Assert.That(autoExposure.targetMidGray.value, Is.EqualTo(TargetMidGray.Grey125));
-        }
-
-        [Test]
-        public void AutoExposure_UnrealDefaults_MatchUE56ReferenceProfile()
+        public void AutoExposure_Defaults_MatchUE56ReferenceProfile()
         {
             var autoExposure = new AutoExposure();
 
@@ -365,7 +235,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void ResolveUnreal_BasicUsesIndependentMaskAndFullHistogramRange()
+        public void ResolveFromComponent_BasicUsesIndependentMaskAndFullHistogramRange()
         {
             var autoExposure = ScriptableObject.CreateInstance<AutoExposure>();
             var meterMask = new Texture2D(2, 2);
@@ -376,28 +246,18 @@ namespace VividRP.Editor.Tests
                 autoExposure.mode.value = AutoExposureMode.Basic;
                 autoExposure.exposureMeteringMask.value = meterMask;
 
-                var settings = AutoExposureSettingsResolver.ResolveUnreal(
+                var settings = AutoExposureSettingsResolver.ResolveFromComponent(
                     autoExposure,
                     null,
                     true);
 
-                Assert.That(settings.implementation, Is.EqualTo(AutoExposureImplementationPath.Unreal));
                 Assert.That(settings.mode, Is.EqualTo(AutoExposureMode.Basic));
                 Assert.That(settings.exposureLowPercent, Is.Zero);
                 Assert.That(settings.exposureHighPercent, Is.EqualTo(1f));
                 Assert.That(settings.luminanceMin, Is.EqualTo(1e-4f).Within(1e-7f));
-                Assert.That(settings.unrealExposureMeteringMask, Is.SameAs(meterMask));
-                Assert.That(settings.unrealBlackHistogramBucketInfluence, Is.Zero);
-                Assert.That(settings.unrealCompensationCurveHasHistory, Is.False);
-                Assert.That(settings.hdrpWeightTextureMask, Is.Null);
+                Assert.That(settings.exposureMeteringMask, Is.SameAs(meterMask));
+                Assert.That(settings.blackHistogramBucketInfluence, Is.Zero);
                 Assert.That(settings.forceTarget, Is.EqualTo(1f));
-
-                settings = AutoExposureSettingsResolver.ResolveUnreal(
-                    autoExposure,
-                    null,
-                    false);
-
-                Assert.That(settings.unrealCompensationCurveHasHistory, Is.True);
             }
             finally
             {
@@ -407,7 +267,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void ResolveUnreal_HistogramUsesSelectedPercentWindow()
+        public void ResolveFromComponent_HistogramUsesSelectedPercentWindow()
         {
             var autoExposure = ScriptableObject.CreateInstance<AutoExposure>();
 
@@ -417,7 +277,7 @@ namespace VividRP.Editor.Tests
                 autoExposure.mode.value = AutoExposureMode.Histogram;
                 autoExposure.percent.value = new Vector2(25f, 75f);
 
-                var settings = AutoExposureSettingsResolver.ResolveUnreal(
+                var settings = AutoExposureSettingsResolver.ResolveFromComponent(
                     autoExposure,
                     null,
                     false);
@@ -432,7 +292,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void ResolveUnreal_InvalidRangeLocksToMaximumEV100LikeUnreal()
+        public void ResolveFromComponent_InvalidRangeLocksToMaximumEV100LikeUnreal()
         {
             var autoExposure = ScriptableObject.CreateInstance<AutoExposure>();
 
@@ -442,14 +302,14 @@ namespace VividRP.Editor.Tests
                 autoExposure.minEV100.value = 8f;
                 autoExposure.maxEV100.value = 2f;
 
-                var settings = AutoExposureSettingsResolver.ResolveUnreal(
+                var settings = AutoExposureSettingsResolver.ResolveFromComponent(
                     autoExposure,
                     null,
                     false);
                 var expectedAverageLuminance =
                     AutoExposureSettingsResolver.ResolveAverageSceneLuminanceFromEV100(2f);
 
-                Assert.That(autoExposure.IsUnrealActive(), Is.True);
+                Assert.That(autoExposure.IsActive(), Is.True);
                 Assert.That(settings.enabled, Is.True);
                 Assert.That(settings.forceTarget, Is.EqualTo(1f));
                 Assert.That(
@@ -466,31 +326,32 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void ResolveHDRPProceduralMeteringParameters_PacksReferenceDefaults()
+        public void ResolveFromComponent_DoesNotAllocate_OnStableCalls()
         {
-            var settings = AutoExposureSettingsData.CreateDefault();
-            settings.hdrpProceduralCenter = new Vector2(0.5f, 0.5f);
-            settings.hdrpProceduralRadii = new Vector2(0.5f, 0.5f);
-            settings.hdrpProceduralSoftness = 1f;
-            settings.hdrpMaskMinIntensity = -30f;
-            settings.hdrpMaskMaxIntensity = 30f;
+            var autoExposure = ScriptableObject.CreateInstance<AutoExposure>();
+            var curve = AnimationCurve.Linear(-8f, -1f, 8f, 1f);
 
-            AutoExposureSettingsResolver.ResolveHDRPProceduralMeteringParameters(
-                settings,
-                null,
-                1920,
-                1080,
-                out var maskParams,
-                out var maskParams2);
+            try
+            {
+                autoExposure.enabled.value = true;
+                autoExposure.mode.value = AutoExposureMode.Histogram;
+                autoExposure.exposureCompensationCurve.value = curve;
 
-            Assert.That(maskParams, Is.EqualTo(new Vector4(960f, 540f, 960f, 540f)));
-            Assert.That(maskParams2.x, Is.EqualTo(1f).Within(1e-5f));
-            Assert.That(
-                maskParams2.y,
-                Is.EqualTo(LightUnitUtils.Ev100ToNits(-30f)).Within(1e-8f));
-            Assert.That(
-                maskParams2.z,
-                Is.EqualTo(LightUnitUtils.Ev100ToNits(30f)).Within(1e-3f));
+                AutoExposureSettingsResolver.ResolveFromComponent(autoExposure, null, false);
+                AutoExposureSettingsResolver.ResolveFromComponent(autoExposure, null, false);
+
+                var allocatedBefore = global::System.GC.GetAllocatedBytesForCurrentThread();
+                for (var index = 0; index < 64; index++)
+                    AutoExposureSettingsResolver.ResolveFromComponent(autoExposure, null, false);
+                var allocatedBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+                Assert.That(allocatedBytes, Is.Zero);
+            }
+            finally
+            {
+                AutoExposureCompensationCurveUtility.Dispose();
+                Object.DestroyImmediate(autoExposure);
+            }
         }
 
         [Test]
@@ -541,20 +402,17 @@ namespace VividRP.Editor.Tests
         public void AutoExposureCurveQueries_DoNotAllocate_ForRepeatedCurves()
         {
             var compensationCurve = AnimationCurve.Linear(-2f, -1f, 2f, 1f);
-            var curveMap = AnimationCurve.Linear(-4f, -1f, 4f, 2f);
 
             try
             {
                 AutoExposureSettingsResolver.ResolveExposureCompensationCurveStops(compensationCurve, 1f);
                 AutoExposureCompensationCurveUtility.Resolve(compensationCurve);
-                AutoExposureCurveMapUtility.Resolve(curveMap, -2f, 3f);
 
                 var allocatedBefore = global::System.GC.GetAllocatedBytesForCurrentThread();
                 for (var index = 0; index < 32; index++)
                 {
                     AutoExposureSettingsResolver.ResolveExposureCompensationCurveStops(compensationCurve, 1f);
                     AutoExposureCompensationCurveUtility.Resolve(compensationCurve);
-                    AutoExposureCurveMapUtility.Resolve(curveMap, -2f, 3f);
                 }
 
                 var allocatedBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
@@ -563,7 +421,6 @@ namespace VividRP.Editor.Tests
             finally
             {
                 AutoExposureCompensationCurveUtility.Dispose();
-                AutoExposureCurveMapUtility.Dispose();
             }
         }
 
@@ -865,12 +722,12 @@ namespace VividRP.Editor.Tests
         [TestCase(1, 64)]
         [TestCase(1080, 69120)]
         [TestCase(2160, 138240)]
-        public void ResolveUnrealPartialHistogramBufferCount_AllocatesOneSlicePerRow(
+        public void ResolvePartialHistogramBufferCount_AllocatesOneSlicePerRow(
             int height,
             int expectedCount)
         {
             Assert.That(
-                AutoExposurePass.ResolveUnrealPartialHistogramBufferCount(height),
+                AutoExposurePass.ResolvePartialHistogramBufferCount(height),
                 Is.EqualTo(expectedCount));
         }
 
@@ -887,13 +744,13 @@ namespace VividRP.Editor.Tests
         [TestCase(true, 0f, 0.000001f)]
         [TestCase(false, 0f, 0.033f)]
         [TestCase(false, 0.5f, 0.033f)]
-        public void ResolveUnrealExposureDeltaTime_UsesStableEditorStep(
+        public void ResolveExposureDeltaTime_UsesStableEditorStep(
             bool isPlaying,
             float deltaTime,
             float expected)
         {
             Assert.That(
-                AutoExposureSettingsResolver.ResolveUnrealExposureDeltaTime(
+                AutoExposureSettingsResolver.ResolveExposureDeltaTime(
                     isPlaying,
                     deltaTime),
                 Is.EqualTo(expected).Within(1e-7f));
@@ -903,13 +760,13 @@ namespace VividRP.Editor.Tests
         [TestCase(false, true, false)]
         [TestCase(true, false, false)]
         [TestCase(true, true, true)]
-        public void UnrealHistory_ReuseRequiresCommittedStateAndAllocatedBuffer(
+        public void AutoExposureHistory_ReuseRequiresCommittedStateAndAllocatedBuffer(
             bool stateHasValidHistory,
             bool hasAllocatedPreviousBuffer,
             bool expected)
         {
             Assert.That(
-                UnrealAutoExposureHistoryUtility.HasUsableExposureState(
+                AutoExposureHistoryUtility.HasUsableExposureState(
                     stateHasValidHistory,
                     hasAllocatedPreviousBuffer),
                 Is.EqualTo(expected));
@@ -998,10 +855,9 @@ namespace VividRP.Editor.Tests
             {
                 var curveTextureData = AutoExposureCompensationCurveUtility.Resolve(curve);
                 settings.exposureCompensationCurveTexture = curveTextureData.texture;
-                settings.exposureCompensationCurveMinEV100 = curveTextureData.minEV100;
-                settings.exposureCompensationCurveInvRange = curveTextureData.invRange;
+                settings.exposureCompensationCurveScale = curveTextureData.scale;
+                settings.exposureCompensationCurveBias = curveTextureData.bias;
                 settings.exposureCompensationCurveEnabled = curveTextureData.enabled;
-                settings.unrealCompensationCurveHasHistory = true;
 
                 var result = AutoExposureReferenceSolver.ResolveExposureState(
                     CreateGoldenHistogram(),
@@ -1020,7 +876,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void AutoExposureReferenceSolver_SamplesCurveFromPreviousAverageSceneLuminance()
+        public void AutoExposureReferenceSolver_SamplesCurveFromCurrentAverageSceneLuminanceLikeUnreal()
         {
             var settings = CreateGoldenHistogramSettings();
             settings.forceTarget = 1f;
@@ -1030,11 +886,12 @@ namespace VividRP.Editor.Tests
             {
                 var curveTextureData = AutoExposureCompensationCurveUtility.Resolve(curve);
                 settings.exposureCompensationCurveTexture = curveTextureData.texture;
-                settings.exposureCompensationCurveMinEV100 = curveTextureData.minEV100;
-                settings.exposureCompensationCurveInvRange = curveTextureData.invRange;
+                settings.exposureCompensationCurveScale = curveTextureData.scale;
+                settings.exposureCompensationCurveBias = curveTextureData.bias;
                 settings.exposureCompensationCurveEnabled = curveTextureData.enabled;
-                settings.unrealCompensationCurveHasHistory = true;
 
+                // Deliberately pass a distant previousAverageSceneLuminance (EV100 = 8)
+                // to verify UE 5's current-frame AverageSceneLuminance curve evaluation.
                 var previousAverageSceneLuminance =
                     AutoExposureSettingsResolver.ResolveAverageSceneLuminanceFromEV100(8f);
                 var result = AutoExposureReferenceSolver.ResolveExposureState(
@@ -1045,9 +902,53 @@ namespace VividRP.Editor.Tests
                         0.25f,
                         previousAverageSceneLuminance));
 
+                var currentEV100 = AutoExposureSettingsResolver.ResolveAverageSceneEV100FromLuminance(
+                    result.averageSceneLuminance);
+                var expectedLinearCompensation = Mathf.Pow(2f, curve.Evaluate(currentEV100));
+
                 Assert.That(
                     result.middleGreyCompensation,
-                    Is.EqualTo(8f).Within(0.05f));
+                    Is.EqualTo(expectedLinearCompensation).Within(1e-3f));
+            }
+            finally
+            {
+                AutoExposureCompensationCurveUtility.Dispose();
+            }
+        }
+
+        [Test]
+        public void AutoExposureCompensationCurveUtility_UsesUnrealTexelCenterScaleBiasAndPow2Baking()
+        {
+            var curve = AnimationCurve.Linear(-8f, -1f, 8f, 3f);
+
+            try
+            {
+                var data = AutoExposureCompensationCurveUtility.Resolve(curve);
+                var texture = data.texture as Texture2D;
+
+                Assert.That(texture, Is.Not.Null);
+                Assert.That(data.enabled, Is.True);
+
+                var expectedScale = (AutoExposureCompensationCurveUtility.CurveSampleCount - 1)
+                    / (AutoExposureCompensationCurveUtility.CurveSampleCount * 16f);
+                var expectedBias = (0.5f / AutoExposureCompensationCurveUtility.CurveSampleCount)
+                    - (-8f * expectedScale);
+                Assert.That(data.scale, Is.EqualTo(expectedScale).Within(1e-7f));
+                Assert.That(data.bias, Is.EqualTo(expectedBias).Within(1e-7f));
+
+                var minSample = AutoExposureReferenceSolver.SampleCurveTextureBilinearGpuExact(
+                    texture,
+                    -8f * data.scale + data.bias);
+                var midSample = AutoExposureReferenceSolver.SampleCurveTextureBilinearGpuExact(
+                    texture,
+                    0f * data.scale + data.bias);
+                var maxSample = AutoExposureReferenceSolver.SampleCurveTextureBilinearGpuExact(
+                    texture,
+                    8f * data.scale + data.bias);
+
+                Assert.That(minSample, Is.EqualTo(Mathf.Pow(2f, -1f)).Within(1e-5f));
+                Assert.That(midSample, Is.EqualTo(Mathf.Pow(2f, 1f)).Within(1e-3f));
+                Assert.That(maxSample, Is.EqualTo(Mathf.Pow(2f, 3f)).Within(1e-5f));
             }
             finally
             {
@@ -1070,54 +971,6 @@ namespace VividRP.Editor.Tests
             Assert.That(result.currentExposureScale, Is.GreaterThan(1f));
             Assert.That(result.currentExposureScale, Is.LessThan(1.1f));
             Assert.That(result.middleGreyCompensation, Is.EqualTo(2f).Within(1e-6f));
-        }
-
-        [Test]
-        public void AutoExposureCurveMapUtility_BakesCurveRemapTextureAndClampRange()
-        {
-            var curve = AnimationCurve.Linear(-4f, -1f, 4f, 2f);
-
-            try
-            {
-                var textureData = AutoExposureCurveMapUtility.Resolve(curve, -2f, 3f);
-                var texture = textureData.texture as Texture2D;
-
-                Assert.That(texture, Is.Not.Null);
-                Assert.That(textureData.minEV100, Is.EqualTo(-4f).Within(1e-5f));
-                Assert.That(textureData.maxEV100, Is.EqualTo(4f).Within(1e-5f));
-
-                var sample = texture.GetPixelBilinear(0.5f, 0.5f);
-                Assert.That(sample.r, Is.EqualTo(0.5f).Within(0.05f));
-                Assert.That(sample.g, Is.EqualTo(-2f).Within(1e-5f));
-                Assert.That(sample.b, Is.EqualTo(3f).Within(1e-5f));
-            }
-            finally
-            {
-                AutoExposureCurveMapUtility.Dispose();
-            }
-        }
-
-        [Test]
-        public void AutoExposureCurveMapUtility_UsesIdentityFallback_WhenCurveIsMissing()
-        {
-            try
-            {
-                var textureData = AutoExposureCurveMapUtility.Resolve(null, -5f, 1f);
-                var texture = textureData.texture as Texture2D;
-
-                Assert.That(texture, Is.Not.Null);
-                Assert.That(textureData.minEV100, Is.EqualTo(AutoExposureCurveMapUtility.DefaultCurveMinEV100).Within(1e-5f));
-                Assert.That(textureData.maxEV100, Is.EqualTo(AutoExposureCurveMapUtility.DefaultCurveMaxEV100).Within(1e-5f));
-
-                var sample = texture.GetPixelBilinear(0.5f, 0.5f);
-                Assert.That(sample.r, Is.EqualTo(0f).Within(0.05f));
-                Assert.That(sample.g, Is.EqualTo(-5f).Within(1e-5f));
-                Assert.That(sample.b, Is.EqualTo(1f).Within(1e-5f));
-            }
-            finally
-            {
-                AutoExposureCurveMapUtility.Dispose();
-            }
         }
 
         [Test]
@@ -1168,6 +1021,9 @@ namespace VividRP.Editor.Tests
             var settings = AutoExposureSettingsData.CreateDefault();
             var histogramScaleBias = AutoExposureSettingsResolver.BuildHistogramScaleBiasFromEV100(-10f, 6f);
             var histogramLogRange = AutoExposureSettingsResolver.ResolveHistogramLogRangeFromEV100(-10f, 6f);
+            var defaultCurveScaleBias = AutoExposureCompensationCurveUtility.ComputeScaleBias(
+                AutoExposureCompensationCurveUtility.DefaultCurveMinEV100,
+                AutoExposureCompensationCurveUtility.DefaultCurveMaxEV100);
 
             settings.enabled = true;
             settings.mode = AutoExposureMode.Histogram;
@@ -1192,9 +1048,9 @@ namespace VividRP.Editor.Tests
                 AutoExposureSettingsResolver.DefaultStartDistance);
             settings.startDistance = AutoExposureSettingsResolver.DefaultStartDistance;
             settings.forceTarget = 0f;
-            settings.exposureCompensationCurveTexture = Texture2D.blackTexture;
-            settings.exposureCompensationCurveMinEV100 = AutoExposureCompensationCurveUtility.DefaultCurveMinEV100;
-            settings.exposureCompensationCurveInvRange = 1f / AutoExposureCompensationCurveUtility.DefaultCurveRange;
+            settings.exposureCompensationCurveTexture = Texture2D.whiteTexture;
+            settings.exposureCompensationCurveScale = defaultCurveScaleBias.x;
+            settings.exposureCompensationCurveBias = defaultCurveScaleBias.y;
             settings.exposureCompensationCurveEnabled = false;
             return settings;
         }

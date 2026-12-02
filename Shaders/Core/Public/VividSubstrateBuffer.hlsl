@@ -1425,8 +1425,11 @@ bool VividTryLoadSubstrateSubsurfaceData(
         return false;
 
     VividSubstratePixelHeader header = VividUnpackSubstratePixelHeader(headerWord);
+    // Thin-walled subsurface slabs (e.g. TwoSidedFoliage) evaluate analytical backlit transmission
+    // directly in DeferredLighting and must NOT be smeared by screen-space Burley skin SSS.
     if (!VividIsSubstrateHeaderValid(header)
-        || (header.featureMask & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) == 0u)
+        || (header.featureMask & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) == 0u
+        || (header.flags & VIVID_SUBSTRATE_FLAG_THIN_WALLED) != 0u)
     {
         return false;
     }

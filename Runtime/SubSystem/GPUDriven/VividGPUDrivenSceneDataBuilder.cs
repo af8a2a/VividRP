@@ -1956,6 +1956,8 @@ namespace VividRP.Runtime.GPUDriven
             in VividSurfaceBindingData fallbackSurfaceBinding,
             IGPUDrivenTextureBackend textureBackend)
         {
+            bool proxyUsesVirtualTexture = overrideProxy != null
+                && UsesVirtualTexturePayload(overrideProxy, textureBackend);
             IReadOnlyList<VividSlabResourceSlot> resources = descriptor.Resources;
             for (int i = 0; i < resources.Count; i++)
             {
@@ -1993,18 +1995,32 @@ namespace VividRP.Runtime.GPUDriven
                         texOverride.TilingOffset.z,
                         texOverride.TilingOffset.w);
                 }
+                else if (proxyUsesVirtualTexture
+                    && TryResolveDynamicSlabVirtualTextureSlot(slot, in fallbackSurfaceBinding, out VividSurfaceBindingData vtBinding))
+                {
+                    resolvedBinding = vtBinding;
+                    if (sourceMaterial != null && slot.PropertyId != 0 && sourceMaterial.HasProperty(slot.PropertyId))
+                    {
+                        Vector2 scale = sourceMaterial.GetTextureScale(slot.PropertyId);
+                        Vector2 offset = sourceMaterial.GetTextureOffset(slot.PropertyId);
+                        tilingOffset = new float4(scale.x, scale.y, offset.x, offset.y);
+                    }
+                }
                 else if (sourceMaterial != null)
                 {
                     int propId = slot.PropertyId;
                     if (propId != 0 && sourceMaterial.HasProperty(propId))
                     {
-                        Texture tex = sourceMaterial.GetTexture(propId);
-                        if (tex is Texture2D tex2D)
+                        if (!proxyUsesVirtualTexture)
                         {
-                            GPUDrivenSurfaceTextureSet texSet = CreateGenericOverrideTextureSet(
-                                sampleClass,
-                                tex2D);
-                            resolvedBinding = textureBackend.CreateSurfaceBinding(texSet);
+                            Texture tex = sourceMaterial.GetTexture(propId);
+                            if (tex is Texture2D tex2D)
+                            {
+                                GPUDrivenSurfaceTextureSet texSet = CreateGenericOverrideTextureSet(
+                                    sampleClass,
+                                    tex2D);
+                                resolvedBinding = textureBackend.CreateSurfaceBinding(texSet);
+                            }
                         }
                         Vector2 scale = sourceMaterial.GetTextureScale(propId);
                         Vector2 offset = sourceMaterial.GetTextureOffset(propId);
@@ -2018,6 +2034,55 @@ namespace VividRP.Runtime.GPUDriven
                 resourceRecord.TextureTilingOffset = tilingOffset;
                 sceneData.MutableMaterialResources.Add(resourceRecord);
             }
+        }
+
+        private static bool TryResolveDynamicSlabVirtualTextureSlot(
+            VividSlabResourceSlot slot,
+            in VividSurfaceBindingData fallbackSurfaceBinding,
+            out VividSurfaceBindingData resolvedBinding)
+        {
+            string propName = slot.PropertyName;
+            if (slot.SampleKind == VividSlabTextureSampleKind.Normal
+                || string.Equals(propName, "_BumpMap", StringComparison.Ordinal))
+            {
+                if ((fallbackSurfaceBinding.Flags & VividSurfaceBindingFlags.Normal) != 0)
+                {
+                    resolvedBinding = fallbackSurfaceBinding;
+                    return true;
+                }
+                resolvedBinding = default;
+                return false;
+            }
+
+            if (string.Equals(propName, "_BaseMap", StringComparison.Ordinal)
+                || string.Equals(propName, "_MainTex", StringComparison.Ordinal))
+            {
+                if ((fallbackSurfaceBinding.Flags & VividSurfaceBindingFlags.BaseColor) != 0)
+                {
+                    resolvedBinding = fallbackSurfaceBinding;
+                    return true;
+                }
+                resolvedBinding = default;
+                return false;
+            }
+
+            if (slot.SampleKind == VividSlabTextureSampleKind.Mask
+                || string.Equals(propName, "_MaskMap", StringComparison.Ordinal)
+                || string.Equals(propName, "_RMOMap", StringComparison.Ordinal)
+                || string.Equals(propName, "_MetallicGlossMap", StringComparison.Ordinal)
+                || string.Equals(propName, "_RoughnessMap", StringComparison.Ordinal))
+            {
+                if ((fallbackSurfaceBinding.Flags & VividSurfaceBindingFlags.Mask) != 0)
+                {
+                    resolvedBinding = fallbackSurfaceBinding;
+                    return true;
+                }
+                resolvedBinding = default;
+                return false;
+            }
+
+            resolvedBinding = default;
+            return false;
         }
 
         private static void AppendGenericMaterialResources(

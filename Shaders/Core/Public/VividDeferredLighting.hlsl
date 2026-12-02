@@ -484,6 +484,39 @@ float3 EvaluateVividThinWalledTransmission(
     return transRadiance * transColor * tipTransmittance * (backWrap * 0.65f + ttLobe * 0.55f);
 }
 
+// Verbatim port of UE 5 ShadingModels.ush TwoSidedBxDF() / SubstrateEvaluation.ush SSS_TYPE_TWO_SIDED_WRAP.
+// Routed via frozen Substrate ABI v1 combination: VIVID_SUBSTRATE_FLAG_THIN_WALLED + VIVID_SUBSTRATE_FEATURE_SUBSURFACE.
+float3 EvaluateVividTwoSidedFoliageTransmission(
+    VividOpenPBRV2Inputs v2Inputs,
+    float3 baseNormal,
+    float3 viewDirectionWS,
+    float3 lightDir,
+    float3 lightColor,
+    float shadow,
+    float ambientOcclusion)
+{
+    float3 subsurfaceColor = saturate(v2Inputs.subsurfaceColor) * saturate(v2Inputs.subsurfaceWeight);
+    if (!any(subsurfaceColor > 1e-4f))
+        return 0.0f.xxx;
+
+    // http://blog.stevemcauley.com/2011/12/03/energy-conserving-wrapped-diffuse/
+    const float wrap = 0.5f;
+    const float wrapNoL = saturate((-dot(baseNormal, lightDir) + wrap) / ((1.0f + wrap) * (1.0f + wrap)));
+
+    // UE 5 BRDF.ush D_GGX(0.6 * 0.6, saturate(-VoL))
+    const float voL = dot(viewDirectionWS, lightDir);
+    const float negVoL = saturate(-voL);
+    const float a2 = 0.6f * 0.6f;
+    const float d = (negVoL * a2 - negVoL) * negVoL + 1.0f;
+    const float scatter = a2 / (PI * d * d);
+
+    // Unshadowed leaves get full backlit transmission; self-shadowed foliage margins retain
+    // only subtle multiple-scattering penetration so deep shadowed interiors stay grounded.
+    const float shadowFloor = saturate(v2Inputs.subsurfaceTransmissionScale) * 0.035f * saturate(ambientOcclusion);
+    const float shadowTransmission = lerp(shadowFloor, 1.0f, saturate(shadow));
+    return max(lightColor, 0.0f) * (shadowTransmission * wrapNoL * scatter) * subsurfaceColor;
+}
+
 bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
     uint2 pixelCoord, float3 positionWS, out VividSimpleSlabDeferredLighting result,
     out float3 diffuseBounce)
@@ -503,6 +536,8 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
         return false;
 
     bool thinWalledTransmissive = (header.flags & VIVID_SUBSTRATE_FLAG_THIN_WALLED) != 0u;
+    bool twoSidedFoliage = thinWalledTransmissive
+        && ((header.featureMask & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) != 0u);
     float surfaceAO = saturate(summary.ambientOcclusion);
 
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
@@ -540,7 +575,12 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
             VividAccumulateOpenPBROpaqueLight(
                 openpbr_scale_diffuse_specular(openpbr_eval(prepared, lightDir), radiance), result);
         }
-        if (thinWalledTransmissive)
+        if (twoSidedFoliage)
+        {
+            result.diffuseLighting += EvaluateVividTwoSidedFoliageTransmission(
+                v2Inputs, baseNormal, viewDirectionWS, lightDir, light.color, shadow, surfaceAO);
+        }
+        else if (thinWalledTransmissive)
         {
             result.diffuseLighting += EvaluateVividThinWalledTransmission(
                 v2Inputs, baseNormal, viewDirectionWS, lightDir, light.color, shadow, surfaceAO);
@@ -573,7 +613,12 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
                 VividAccumulateOpenPBROpaqueLight(
                     openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
             }
-            if (thinWalledTransmissive)
+            if (twoSidedFoliage)
+            {
+                result.diffuseLighting += EvaluateVividTwoSidedFoliageTransmission(
+                    v2Inputs, baseNormal, viewDirectionWS, direction, light.color * attenuation, localShadow, surfaceAO);
+            }
+            else if (thinWalledTransmissive)
             {
                 result.diffuseLighting += EvaluateVividThinWalledTransmission(
                     v2Inputs, baseNormal, viewDirectionWS, direction, light.color * attenuation, localShadow, surfaceAO);

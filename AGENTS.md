@@ -44,6 +44,27 @@ For hot-path changes, add or update a focused allocation regression check where 
 
 Choose checks that address the changed behavior. Prefer a focused compilation or regression test; add broader coverage only for affected dependencies, failures, or unresolved risks. Documentation-only changes need content and diff checks, not a Unity build. Stop repeating successful checks unless new changes justify another run.
 
+### Unit Test Scope Policy (High-Value Tests Only)
+
+`Tests/Editor/` is strictly reserved for high-value verification of complex systems and invariants. **Do not add low-value unit tests.**
+
+- **Keep / Add in `Tests/Editor/` only for**:
+  - Complex stateful or multi-frame temporal simulations (e.g., Virtual Texture scheduling/eviction/feedback/compression, RenderGraph DAG compilation/culling/transient/camera history, VividECS, Particle Burst simulation, PrimitiveScene).
+  - Culling, geometry, numerical, and physical-transport algorithm correctness (e.g., frustum/GPU culling, Meshlet clustering/simplification, clustered light bounds, radiative transport/MIS/BSDF).
+  - Real GPU compute/raytracing kernel validation (e.g., VSM, TSR, Lumen/SDF GI, BSDF energy conservation, AOT material pipeline).
+  - Compilers/IR/code generators, binary serialization codecs, and CPU/GPU or native interop struct ABI layout verification (`UnsafeUtility.SizeOf`, `Marshal.OffsetOf`, `IsLayoutSequential`).
+- **Do NOT write unit tests for (use Unity CLI instead)**:
+  - Simple component lifecycle, singleton registration/re-initialization, interface implementation (`as IFoo`), default values, clamping/getter-setter passthrough, or trivial utility wrappers.
+  - Per-pass `*PassNodeTests` checking generated ports or `GeneratedRenderPassNodeRegistry` (covered by `SourceGenerators~/VividRP.RenderPassNodeGenerator.Tests`).
+  - Shader/source text-grep "contract" tests (`File.ReadAllText` + `StringAssert.Contains` / `File.Exists`); use DXC compilation and real GPU or runtime checks instead.
+  - Custom Inspectors, `VolumeComponent` editors, `PropertyDrawer`s, `DebugManager` UI paths, or Editor tool panels.
+  - Thin `RenderPass` `Initialize()` / `Prepare()` wiring tests that reflect private fields or check descriptor copies without testing real rendering behavior.
+  - One-off historical migration/convergence checks or tests targeting archived code/shaders.
+- **Unity CLI verification replacements** (preferred when an Editor is connected via `com.unity.pipeline`):
+  - `unity command vivid_smoke -- --request all` (or `rendergraphs`, `editors`, `resources`, `subsystems`) — non-destructive smoke check of RenderPassNode registry coverage, `.vrdg` asset resolution, Volume/Asset custom editors, DebugUI registration, `PipelineResources` shader errors, and core component wiring.
+  - `unity command console get -- --since <cursor> --level error` — verify zero compile/import/runtime errors.
+  - `unity command script eval`, `unity command agentic_frame_debugger`, `unity command agentic_gc`, `unity command vivid_diagnostics` — live Editor/scene behavior, pass execution, and GC verification.
+
 For generator changes, the standalone test command is:
 
 ```powershell

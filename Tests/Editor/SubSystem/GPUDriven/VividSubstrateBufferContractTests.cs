@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using System.Linq;
 using NUnit.Framework;
 using Unity.Mathematics;
@@ -14,34 +13,6 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VividSubstrateBufferContractTests
     {
-        private const string SubstrateBufferHlslPath =
-            "Shaders/Core/Public/VividSubstrateBuffer.hlsl";
-        private const string ComputeResolvePath =
-            "Shaders/Core/Private/GPUDriven/VisibilityBufferGBufferResolve.compute";
-        private const string ClassificationComputePath =
-            "Shaders/Material/MaterialClassification.compute";
-        private const string DeferredLitComputePath =
-            "Shaders/Material/DeferredLit.compute";
-        private const string DeferredLightingHlslPath =
-            "Shaders/Core/Public/VividDeferredLighting.hlsl";
-        private const string OpenPBRV2HlslPath =
-            "Shaders/Core/Public/VividOpenPBRV2.hlsl";
-        private const string StandardLitToOpenPBRHlslPath =
-            "Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl";
-        private const string StandardLitAdapterHlslPath =
-            "Shaders/Material/ShaderPass/StandardLitOpenPBRAdapter.hlsl";
-        private const string StandardLitShaderPath =
-            "Shaders/Material/Archived/StandardLit/StandardLit.shader";
-        private const string StandardLitGBufferPassPath =
-            "Shaders/Material/StandardLit/StandardLitGBufferPass.hlsl";
-        private const string VividShaderPassGBufferPath =
-            "Shaders/Material/ShaderPass/VividShaderPassGBuffer.hlsl";
-        private const string GPUDrivenDecalGBufferPath =
-            "Shaders/Material/ShaderPass/GPUDrivenDecalGBuffer.hlsl";
-        private const string SubstrateOpaqueTemplatePath =
-            "Shaders/Material/Templates/SubstrateOpaque.slab.template";
-        private const string SlabShaderAssemblerPath =
-            "Editor/GPUDriven/Material/VividSlabShaderAssembler.cs";
 
         [Test]
         public void PixelHeader_PackUnpack_RoundTripsAllFieldsBitExactly()
@@ -290,89 +261,6 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void SubstrateBufferHlsl_MatchesCSharpContractAndSinglePassPipeline()
-        {
-            string substrateSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(SubstrateBufferHlslPath));
-            string resolveSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(ComputeResolvePath));
-            string classifySource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(ClassificationComputePath));
-            string deferredLitSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(DeferredLitComputePath));
-            string deferredHlslSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(DeferredLightingHlslPath));
-            string v2HlslSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(OpenPBRV2HlslPath));
-            string stdLitMapSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(StandardLitToOpenPBRHlslPath));
-            string stdLitAdapterSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(StandardLitAdapterHlslPath));
-
-            StringAssert.Contains("#define VIVID_SUBSTRATE_ABI_VERSION 1u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_DEFAULT_SLICE_COUNT 16u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_MAX_SLICE_COUNT 24u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT 5u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_SINGLE_COMPLEX_MAX_SLICES 13u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_MAX_OPERATORS_PER_PIXEL 3u", substrateSource);
-            StringAssert.Contains("VividWriteSubstrateOpenPBROpaqueSingle(", substrateSource);
-            StringAssert.Contains("VividWriteSubstrateOpenPBRV2Single(", substrateSource);
-            StringAssert.Contains("VividWriteSubstrateMultiClosure(", substrateSource);
-            StringAssert.Contains("VividTryLoadSubstrateOpenPBROpaqueSingle(", substrateSource);
-            StringAssert.Contains("VividTryLoadSubstrateOpenPBRV2Single(", substrateSource);
-            StringAssert.Contains("VividTryLoadSubstrateMultiClosure(", substrateSource);
-            StringAssert.Contains("VividPackSubstrateOperatorWord(", substrateSource);
-            StringAssert.Contains("VividUnpackSubstrateOperatorWord(", substrateSource);
-            StringAssert.Contains("VividGetSubstrateTileClassBit(", substrateSource);
-
-            StringAssert.Contains("VividTryResolveOpenPBRV2Inputs(", v2HlslSource);
-            StringAssert.Contains("VividEvaluateOpenPBRV2AlbedoComponents(", v2HlslSource);
-            StringAssert.Contains("VividBuildOpenPBRV2TopLayerSummary(", v2HlslSource);
-            StringAssert.Contains("VividComputeAnisotropicBentNormal(", v2HlslSource);
-            StringAssert.Contains("VividComputeSlabBeerLambertTransmittance(", v2HlslSource);
-            StringAssert.Contains("VividComputeMultiClosureIndirectWeights(", v2HlslSource);
-            StringAssert.Contains("VividComputeMultiClosureDirectWeights(", v2HlslSource);
-
-            StringAssert.Contains("#pragma kernel ResolveVisibilityBuffer", resolveSource);
-            StringAssert.Contains("RWTexture2DArray<uint> _OutSubstrateClosureBuffer;", resolveSource);
-            StringAssert.Contains("VIVID_VT_ENABLE_FEEDBACK_RW_COMPUTE 1", resolveSource);
-            StringAssert.Contains("VividWriteSubstrateOpenPBROpaqueSingle(", resolveSource);
-            StringAssert.Contains("VividWriteSubstrateOpenPBRV2Single(", resolveSource);
-            StringAssert.Contains("VividStandardLitToOpenPBRV2Inputs(", resolveSource);
-            StringAssert.Contains("VividBuildStandardLitSubstrateTopLayerSummary(", resolveSource);
-            StringAssert.Contains("VividWriteSubstrateEmpty(", resolveSource);
-
-            StringAssert.Contains("Texture2DArray<uint> _SubstrateClosureBuffer;", classifySource);
-            StringAssert.Contains("VividGetSubstrateTileClassBit(", classifySource);
-            StringAssert.Contains("#pragma kernel ClearSubstrateClosureHeaders", classifySource);
-            StringAssert.Contains("RWTexture2DArray<uint> _OutSubstrateClosureBuffer;", classifySource);
-
-            StringAssert.Contains("#pragma kernel DeferredLit_Variant0 VIVID_DEFERRED_TIER_0", deferredLitSource);
-            StringAssert.Contains("#pragma kernel DeferredLit_Variant1 VIVID_DEFERRED_TIER_1", deferredLitSource);
-            StringAssert.Contains("#pragma kernel DeferredLit_Variant2 VIVID_DEFERRED_TIER_2", deferredLitSource);
-            StringAssert.Contains("#pragma kernel DeferredLit_Variant3 VIVID_DEFERRED_TIER_3", deferredLitSource);
-            StringAssert.Contains("Texture2DArray<uint> _SubstrateClosureBuffer;", deferredHlslSource);
-            StringAssert.Contains("VividTryLoadSubstrateOpenPBROpaqueSingle(", deferredHlslSource);
-            StringAssert.Contains("TryEvaluateDeferredOpenPBRV2Lighting(", deferredHlslSource);
-            StringAssert.Contains("TryEvaluateDeferredSubstrateMultiClosureLighting(", deferredHlslSource);
-            StringAssert.Contains("VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE", deferredHlslSource);
-
-            // Phase 2.3 unified StandardLit -> OpenPBR mapping single source of truth
-            StringAssert.Contains("#define VIVID_STANDARD_LIT_TO_OPENPBR_VERSION 1u", stdLitMapSource);
-            StringAssert.Contains("VividStandardLitApplyCoreToOpenPBRResolved(", stdLitMapSource);
-            StringAssert.Contains("VividStandardLitToOpenPBRV2Inputs(", stdLitMapSource);
-            StringAssert.Contains("VividBuildStandardLitSubstrateTopLayerSummary(", stdLitMapSource);
-            StringAssert.Contains("VividStandardLitToOpenPBR.hlsl", stdLitAdapterSource);
-            StringAssert.Contains("VividStandardLitApplyCoreToOpenPBRResolved(", stdLitAdapterSource);
-
-            // Stage M2 raster StandardLit -> Substrate GBuffer + Decal contract
-            string stdLitShaderSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(StandardLitShaderPath));
-            string stdLitGBufferSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(StandardLitGBufferPassPath));
-            string vividPassGBufferSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(VividShaderPassGBufferPath));
-            string decalGBufferSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(GPUDrivenDecalGBufferPath));
-
-            StringAssert.Contains("#pragma require randomwrite", stdLitShaderSource);
-            StringAssert.Contains("#define VIVIDRP_SUBSTRATE_GBUFFER_OUTPUT 1", stdLitGBufferSource);
-            StringAssert.Contains("RWTexture2DArray<uint> _OutSubstrateClosureBuffer : register(u5);", vividPassGBufferSource);
-            StringAssert.Contains("VividWriteSubstrateOpenPBRV2Single(", vividPassGBufferSource);
-            StringAssert.Contains("VividBuildStandardLitSubstrateTopLayerSummary(", vividPassGBufferSource);
-            StringAssert.Contains("ApplyVividGPUDrivenDecalsToStandardLitParams(", vividPassGBufferSource);
-            StringAssert.Contains("void ApplyVividGPUDrivenDecalsToStandardLitParams(", decalGBufferSource);
-        }
-
-        [Test]
         public void Prepare_ResolveClassificationDeferred_ZeroManagedAllocation_WithSubstrateFrameData()
         {
             var resolvePass = new VisibilityBufferGBufferResolvePass();
@@ -511,33 +399,6 @@ namespace VividRP.Editor.Tests
             Assert.That(Mathf.Abs(medullaWeight - expectedMedullaWeight), Is.LessThanOrEqualTo(tol8));
             Assert.That(Mathf.Abs(medullaRough - expectedMedullaRough), Is.LessThanOrEqualTo(tol8));
             Assert.That(Mathf.Abs(shellDepth - expectedShellDepth), Is.LessThanOrEqualTo(tol8));
-
-            // Verify HLSL & Slab assembler/template Stage 3.2 contracts
-            string substrateSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(SubstrateBufferHlslPath));
-            string deferredHlslSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(DeferredLightingHlslPath));
-            string templateSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(SubstrateOpaqueTemplatePath));
-            string assemblerSource = File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(SlabShaderAssemblerPath));
-
-            StringAssert.Contains("#define VIVID_SUBSTRATE_MODE_HAIR 4u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_HAIR_CORE_UINT_COUNT 5u", substrateSource);
-            StringAssert.Contains("#define VIVID_SUBSTRATE_HAIR_SINGLE_TOTAL_SLICES 6u", substrateSource);
-            StringAssert.Contains("VividWriteSubstrateHair(", substrateSource);
-            StringAssert.Contains("VividTryLoadSubstrateHair(", substrateSource);
-            StringAssert.Contains("VividBuildHairSubstrateTopLayerSummary(", substrateSource);
-
-            StringAssert.Contains("#include \"VividHairFurBSDF.hlsl\"", deferredHlslSource);
-            StringAssert.Contains("TryEvaluateDeferredHairLighting(", deferredHlslSource);
-            StringAssert.Contains("#define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0", deferredHlslSource);
-            StringAssert.Contains("#define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 1", deferredHlslSource);
-            StringAssert.Contains("subHeader.mode == VIVID_SUBSTRATE_MODE_HAIR", deferredHlslSource);
-
-            StringAssert.Contains("VIVID_SLAB_SUPPORTS_HAIR_CLOSURE", templateSource);
-            StringAssert.Contains("VividSlabTryEvaluateHairClosure(", templateSource);
-            StringAssert.Contains("VividWriteSubstrateHair(", templateSource);
-
-            StringAssert.Contains("VIVID_SLAB_SUPPORTS_HAIR_CLOSURE", assemblerSource);
-            StringAssert.Contains("VividSlabTryEvaluateHairClosure(", assemblerSource);
-            StringAssert.Contains("VividWriteSubstrateHair(", assemblerSource);
         }
     }
 }

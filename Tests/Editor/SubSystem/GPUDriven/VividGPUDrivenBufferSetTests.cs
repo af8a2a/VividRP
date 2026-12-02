@@ -12,9 +12,11 @@ using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 using VividRP.Editor.GPUDriven.Meshlets;
+using VividRP.Editor.MeshShader;
 using VividRP.Runtime;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.MeshShader;
 using VividRP.Runtime.RenderPass.Core;
 
 namespace VividRP.Editor.Tests
@@ -112,6 +114,49 @@ namespace VividRP.Editor.Tests
             AssertFieldOffset<VividReGIRLightData>(nameof(VividReGIRLightData.rangeAttenuationScale), 108);
             AssertFieldOffset<VividReGIRLightData>(nameof(VividReGIRLightData.rangeAttenuationBias), 112);
             AssertFieldOffset<VividReGIRLightData>(nameof(VividReGIRLightData.indirectMultiplier), 116);
+        }
+
+        [Test]
+        public void NativeAndCBufferLayouts_MatchExpectedAbi()
+        {
+            var runtimeAssembly = typeof(LightGridPass).Assembly;
+            var dimensionsType = runtimeAssembly.GetType("VividRP.Runtime.ShaderVariablesLightListInt2");
+            var lightListType = runtimeAssembly.GetType("VividRP.Runtime.ShaderVariablesLightList");
+            Assert.That(dimensionsType, Is.Not.Null);
+            Assert.That(lightListType, Is.Not.Null);
+            Assert.That(Marshal.SizeOf(dimensionsType), Is.EqualTo(8));
+            Assert.That(Marshal.SizeOf(lightListType), Is.EqualTo(564));
+
+            Assert.That(Marshal.SizeOf<ReblurSharedConstants>(), Is.EqualTo(848));
+
+            if (System.IntPtr.Size == 8)
+            {
+                Assert.That(VividMeshShaderCompiler.HasExpectedAbiLayout(), Is.True);
+                Assert.That(Marshal.SizeOf<VividMeshShaderPlugin.NativeBytecode>(), Is.EqualTo(16));
+                Assert.That(
+                    Marshal.OffsetOf<VividMeshShaderPlugin.NativeBytecode>(
+                        nameof(VividMeshShaderPlugin.NativeBytecode.Size)).ToInt64(),
+                    Is.EqualTo(8));
+                Assert.That(
+                    Marshal.SizeOf<VividMeshShaderPlugin.NativeShaderObjectDxilDesc>(),
+                    Is.EqualTo(112));
+                Assert.That(
+                    Marshal.OffsetOf<VividMeshShaderPlugin.NativeShaderObjectDxilDesc>(
+                        nameof(VividMeshShaderPlugin.NativeShaderObjectDxilDesc.AmplificationShader)).ToInt64(),
+                    Is.EqualTo(8));
+                Assert.That(
+                    Marshal.OffsetOf<VividMeshShaderPlugin.NativeShaderObjectDxilDesc>(
+                        nameof(VividMeshShaderPlugin.NativeShaderObjectDxilDesc.MeshShader)).ToInt64(),
+                    Is.EqualTo(24));
+                Assert.That(
+                    Marshal.OffsetOf<VividMeshShaderPlugin.NativeShaderObjectDxilDesc>(
+                        nameof(VividMeshShaderPlugin.NativeShaderObjectDxilDesc.PixelShader)).ToInt64(),
+                    Is.EqualTo(40));
+                Assert.That(
+                    Marshal.OffsetOf<VividMeshShaderPlugin.NativeShaderObjectDxilDesc>(
+                        nameof(VividMeshShaderPlugin.NativeShaderObjectDxilDesc.RenderState)).ToInt64(),
+                    Is.EqualTo(56));
+            }
         }
 
         [Test]

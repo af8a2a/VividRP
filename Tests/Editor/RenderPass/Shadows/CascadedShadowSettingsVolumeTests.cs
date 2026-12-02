@@ -82,65 +82,6 @@ namespace VividRP.Editor.Tests
             return 1.0f - (1.0f - rangeBorder) * (1.0f - rangeBorder);
         }
 
-        [Test]
-        public void CascadedShadowSettingsVolume_ExposesScreenSpaceShadowDenoiseToggle()
-        {
-            var volume = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
-
-            try
-            {
-                Assert.That(volume.screenSpaceShadowDenoise, Is.Not.Null);
-                Assert.That(volume.screenSpaceShadowDenoise.value, Is.False);
-
-                volume.screenSpaceShadowDenoise.value = true;
-
-                Assert.That(volume.screenSpaceShadowDenoise.value, Is.True);
-            }
-            finally
-            {
-                Object.DestroyImmediate(volume);
-            }
-        }
-
-        [Test]
-        public void CascadedShadowSettingsVolume_VirtualShadowMapIsSoleDefault()
-        {
-            var volume = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
-
-            try
-            {
-                Assert.That(volume.enableVirtualShadowMapPrototype, Is.Not.Null);
-                Assert.That(volume.enableVirtualShadowMapPrototype.value, Is.True);
-                Assert.That(volume.UseVirtualShadowMaps, Is.True);
-
-                volume.enableVirtualShadowMapPrototype.value = false;
-
-                Assert.That(volume.UseVirtualShadowMaps, Is.True,
-                    "VSM remains the sole shadow path even when legacy assets deserialize enableVirtualShadowMapPrototype=false.");
-            }
-            finally
-            {
-                Object.DestroyImmediate(volume);
-            }
-        }
-
-        [Test]
-        public void VSMQuality_DefaultsToHardReferenceAndClampsTransitionWidth()
-        {
-            var volume = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
-            try
-            {
-                Assert.That(volume.virtualShadowMapPCF.value, Is.False);
-                Assert.That(volume.virtualShadowMapStochasticFiltering.value, Is.False);
-                Assert.That(volume.virtualShadowMapTransition.value, Is.EqualTo(0.2f));
-                volume.virtualShadowMapTransition.value = 1;
-                Assert.That(volume.virtualShadowMapTransition.value, Is.EqualTo(0.5f));
-                volume.virtualShadowMapTransition.value = -1;
-                Assert.That(volume.virtualShadowMapTransition.value, Is.Zero);
-            }
-            finally { Object.DestroyImmediate(volume); }
-        }
-
         [TestCase(GraphicsDeviceType.Direct3D12, true, true, true, true)]
         [TestCase(GraphicsDeviceType.Vulkan, true, true, true, true)]
         [TestCase(GraphicsDeviceType.Direct3D11, true, true, true, false)]

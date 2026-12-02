@@ -499,6 +499,11 @@ namespace VividRP.Editor.GPUDriven
                     MessageType.Warning
                 );
             }
+
+            if (MeshletRendererConversionAuditUtility.HasSlotHealthWarning(sourceMaterial, materialProxy, out string healthWarning))
+            {
+                EditorGUILayout.HelpBox(healthWarning, MessageType.Warning);
+            }
         }
 
         private void ApplyMaterialChanges(MeshletRenderer meshletRenderer)
@@ -587,6 +592,37 @@ namespace VividRP.Editor.GPUDriven
 
             if (meshletRenderer.TryValidate(out string validationMessage))
             {
+                int slotCount = meshletRenderer.subMeshCount;
+                int healthWarningCount = 0;
+                string firstHealthWarning = string.Empty;
+                for (int i = 0; i < slotCount; i++)
+                {
+                    if (MeshletRendererConversionAuditUtility.HasSlotHealthWarning(
+                            meshletRenderer.GetSourceMaterial(i),
+                            meshletRenderer.GetMaterialProxy(i),
+                            out string slotWarning))
+                    {
+                        if (healthWarningCount == 0)
+                        {
+                            firstHealthWarning = $"Submesh {i}: {slotWarning}";
+                        }
+
+                        healthWarningCount++;
+                    }
+                }
+
+                if (healthWarningCount > 0)
+                {
+                    string extra = healthWarningCount > 1
+                        ? $" (+{healthWarningCount - 1} more slot warning(s))"
+                        : string.Empty;
+                    EditorGUILayout.HelpBox(
+                        $"Bindings valid, but {healthWarningCount} material health warning(s) detected: {firstHealthWarning}{extra}",
+                        MessageType.Warning
+                    );
+                    return;
+                }
+
                 EditorGUILayout.HelpBox(
                     $"Ready: '{meshletRenderer.sourceMesh.name}' with {meshletRenderer.subMeshCount} submesh binding(s).",
                     MessageType.Info
@@ -830,7 +866,8 @@ namespace VividRP.Editor.GPUDriven
             GPUDrivenMaterialProxyBindingResult bindingResult =
                 GPUDrivenMaterialProxyEditorUtility.CreateOrBindMaterialProxies(
                     meshletRenderer,
-                    skipStreamedVirtualTextureRebuildIfUpToDate);
+                    skipStreamedVirtualTextureRebuildIfUpToDate,
+                    forceSyncExistingProxies: true);
             warnings.AddRange(bindingResult.Warnings);
 
             if (!bindingResult.Success)
@@ -850,25 +887,6 @@ namespace VividRP.Editor.GPUDriven
                 changed = true;
             }
 
-            GPUDrivenMaterialProxySyncResult syncResult =
-                GPUDrivenMaterialProxyEditorUtility.SyncMaterialProxiesFromSourceMaterials(
-                    meshletRenderer,
-                    skipStreamedVirtualTextureRebuildIfUpToDate);
-            warnings.AddRange(syncResult.Warnings);
-
-            if (!syncResult.Success)
-            {
-                return new MeshletRendererTakeOverRepairResult(
-                    false,
-                    changed || syncResult.Changed,
-                    syncResult.ErrorMessage,
-                    createdMeshletAssetPaths.ToArray(),
-                    bindingResult.CreatedAssetPaths,
-                    warnings.ToArray()
-                );
-            }
-
-            changed |= syncResult.Changed;
             VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
 
             if (!meshletRenderer.TryValidate(out string validationMessage))
@@ -975,12 +993,25 @@ namespace VividRP.Editor.GPUDriven
         {
             return TakeOverAndRemoveSourceMeshRenderersRecursively(
                 root,
-                new Dictionary<Mesh, VividMeshletCollectionAsset[]>());
+                new Dictionary<Mesh, VividMeshletCollectionAsset[]>(),
+                MeshletRendererConversionOptions.Default);
         }
 
         internal static MeshletRendererRecursiveConversionResult TakeOverAndRemoveSourceMeshRenderersRecursively(
             GameObject root,
             Dictionary<Mesh, VividMeshletCollectionAsset[]> meshletCollectionCache
+        )
+        {
+            return TakeOverAndRemoveSourceMeshRenderersRecursively(
+                root,
+                meshletCollectionCache,
+                MeshletRendererConversionOptions.Default);
+        }
+
+        internal static MeshletRendererRecursiveConversionResult TakeOverAndRemoveSourceMeshRenderersRecursively(
+            GameObject root,
+            Dictionary<Mesh, VividMeshletCollectionAsset[]> meshletCollectionCache,
+            MeshletRendererConversionOptions options
         )
         {
             if (root == null)
@@ -1017,6 +1048,17 @@ namespace VividRP.Editor.GPUDriven
                     skippedRendererCount++;
                     hierarchyPath = GetHierarchyPath(rendererTransform);
                     warnings.Add($"Skipped '{hierarchyPath}' because it has no valid MeshFilter mesh.");
+                    continue;
+                }
+
+                if (MeshletRendererConversionAuditUtility.ShouldSkipMeshRendererConversion(
+                        meshRenderer,
+                        options,
+                        out string skipReason))
+                {
+                    skippedRendererCount++;
+                    hierarchyPath = GetHierarchyPath(rendererTransform);
+                    warnings.Add($"Skipped '{hierarchyPath}' ({skipReason})");
                     continue;
                 }
 

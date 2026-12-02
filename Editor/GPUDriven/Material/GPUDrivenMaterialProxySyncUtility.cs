@@ -62,6 +62,17 @@ namespace VividRP.Editor.GPUDriven
                     || shader.name == StandardLitSlabShaderName);
         }
 
+        internal static bool IsRegisteredSlabShader(Shader shader)
+        {
+            return shader != null
+                && VividSlabProgramRegistry.TryGetDescriptor(shader, out _);
+        }
+
+        internal static bool IsSupportedGPUDrivenShader(Shader shader)
+        {
+            return IsStandardLitCompatibleShader(shader) || IsRegisteredSlabShader(shader);
+        }
+
         private const float EnabledThreshold = 0.001f;
 
         private static readonly int s_BaseMapId = Shader.PropertyToID("_BaseMap");
@@ -72,6 +83,7 @@ namespace VividRP.Editor.GPUDriven
         private static readonly int s_BumpScaleId = Shader.PropertyToID("_BumpScale");
         private static readonly int s_MetallicId = Shader.PropertyToID("_Metallic");
         private static readonly int s_SmoothnessId = Shader.PropertyToID("_Smoothness");
+        private static readonly int s_RoughnessId = Shader.PropertyToID("_Roughness");
         private static readonly int s_MetallicRemapMinId = Shader.PropertyToID("_MetallicRemapMin");
         private static readonly int s_MetallicRemapMaxId = Shader.PropertyToID("_MetallicRemapMax");
         private static readonly int s_SmoothnessRemapMinId = Shader.PropertyToID("_SmoothnessRemapMin");
@@ -86,9 +98,12 @@ namespace VividRP.Editor.GPUDriven
         private static readonly int s_RMOMapId = Shader.PropertyToID("_RMOMap");
         private static readonly int s_MetallicGlossMapId = Shader.PropertyToID("_MetallicGlossMap");
         private static readonly int s_RoughnessMapId = Shader.PropertyToID("_RoughnessMap");
+        private static readonly int s_SpecMapId = Shader.PropertyToID("_SpecMap");
+        private static readonly int s_UseSpecMapId = Shader.PropertyToID("_UseSpecMap");
         private static readonly int s_EmissionMapId = Shader.PropertyToID("_EmissionMap");
         private static readonly int s_OcclusionMapId = Shader.PropertyToID("_OcclusionMap");
         private static readonly int s_SpecularIORId = Shader.PropertyToID("_SpecularIOR");
+        private static readonly int s_SpecularIorLowerId = Shader.PropertyToID("_SpecularIor");
         private static readonly int s_ClearCoatMaskId = Shader.PropertyToID("_ClearCoatMask");
         private static readonly int s_ClearCoatSmoothnessId = Shader.PropertyToID("_ClearCoatSmoothness");
         private static readonly int s_SmoothnessTextureChannelId = Shader.PropertyToID("_SmoothnessTextureChannel");
@@ -165,8 +180,8 @@ namespace VividRP.Editor.GPUDriven
             materialProxy.BumpScale = GetFloat(sourceMaterial, s_BumpScaleId, 1.0f);
             materialProxy.MaskMode = sourceTextures.MaskMode;
             materialProxy.Metallic = GetFloat(sourceMaterial, s_MetallicId, 0.0f);
-            materialProxy.Roughness = 1.0f - Mathf.Clamp01(GetFloat(sourceMaterial, s_SmoothnessId, 0.5f));
-            materialProxy.SpecularIOR = Mathf.Clamp(GetFloat(sourceMaterial, s_SpecularIORId, 1.5f), 1.0f, 3.0f);
+            materialProxy.Roughness = ResolveRoughness(sourceMaterial);
+            materialProxy.SpecularIOR = ResolveSpecularIOR(sourceMaterial);
             float clearCoatMask = GetFloat(sourceMaterial, s_ClearCoatMaskId, 0.0f);
             materialProxy.ClearCoatMask = clearCoatMask > EnabledThreshold ? Mathf.Clamp01(clearCoatMask) : 0.0f;
             materialProxy.ClearCoatSmoothness = Mathf.Clamp01(GetFloat(sourceMaterial, s_ClearCoatSmoothnessId, 1.0f));
@@ -235,18 +250,25 @@ namespace VividRP.Editor.GPUDriven
                 s_RoughnessMapId,
                 "_RoughnessMap",
                 warnings);
+            Texture2D specMap = (!sourceMaterial.HasProperty(s_UseSpecMapId) || sourceMaterial.GetFloat(s_UseSpecMapId) > 0.5f)
+                ? GetTexture2D(sourceMaterial, s_SpecMapId, "_SpecMap", warnings)
+                : null;
             Texture2D maskMap = rmoMap != null
                 ? rmoMap
                 : metallicMap != null
                     ? metallicMap
-                    : roughnessMap;
+                    : roughnessMap != null
+                        ? roughnessMap
+                        : specMap;
             GPUDrivenMaterialMaskMode maskMode = rmoMap != null
                 ? GPUDrivenMaterialMaskMode.RoughnessMetallicOcclusion
                 : metallicMap != null
                     ? GPUDrivenMaterialMaskMode.MetallicSmoothness
                     : roughnessMap != null
                         ? GPUDrivenMaterialMaskMode.Roughness
-                        : GPUDrivenMaterialMaskMode.None;
+                        : specMap != null
+                            ? GPUDrivenMaterialMaskMode.RoughnessMetallicOcclusion
+                            : GPUDrivenMaterialMaskMode.None;
             return new GPUDrivenMaterialProxySourceTextures(baseMap, bumpMap, maskMap, maskMode);
         }
 
@@ -265,10 +287,11 @@ namespace VividRP.Editor.GPUDriven
             }
 
             bool isStandardLit = IsStandardLitCompatibleShader(sourceMaterial.shader);
-            if (!isStandardLit)
+            bool isRegisteredSlab = !isStandardLit && IsRegisteredSlabShader(sourceMaterial.shader);
+            if (!isStandardLit && !isRegisteredSlab)
             {
                 warnings.Add(
-                    $"Source shader '{sourceMaterial.shader?.name ?? "<null>"}' is outside the V1 GPUDriven StandardLit sync target; values are synchronized best-effort."
+                    $"Source shader '{sourceMaterial.shader?.name ?? "<null>"}' is neither StandardLit nor a registered VividSlab shader; values are synchronized best-effort."
                 );
             }
 
@@ -364,7 +387,43 @@ namespace VividRP.Editor.GPUDriven
             return new Vector4(scale.x, scale.y, offset.x, offset.y);
         }
 
-        private static bool IsAlphaClipEnabled(Material sourceMaterial)
+        private static float ResolveRoughness(Material sourceMaterial)
+        {
+            if (sourceMaterial != null)
+            {
+                if (sourceMaterial.HasProperty(s_SmoothnessId))
+                {
+                    return 1.0f - Mathf.Clamp01(sourceMaterial.GetFloat(s_SmoothnessId));
+                }
+
+                if (sourceMaterial.HasProperty(s_RoughnessId))
+                {
+                    return Mathf.Clamp01(sourceMaterial.GetFloat(s_RoughnessId));
+                }
+            }
+
+            return 0.5f;
+        }
+
+        private static float ResolveSpecularIOR(Material sourceMaterial)
+        {
+            if (sourceMaterial != null)
+            {
+                if (sourceMaterial.HasProperty(s_SpecularIORId))
+                {
+                    return Mathf.Clamp(sourceMaterial.GetFloat(s_SpecularIORId), 1.0f, 3.0f);
+                }
+
+                if (sourceMaterial.HasProperty(s_SpecularIorLowerId))
+                {
+                    return Mathf.Clamp(sourceMaterial.GetFloat(s_SpecularIorLowerId), 1.0f, 3.0f);
+                }
+            }
+
+            return 1.5f;
+        }
+
+        internal static bool IsAlphaClipEnabled(Material sourceMaterial)
         {
             return sourceMaterial != null
                    && ((sourceMaterial.HasProperty(s_AlphaClipId) && sourceMaterial.GetFloat(s_AlphaClipId) > 0.5f)

@@ -178,7 +178,8 @@ namespace VividRP.Editor.GPUDriven
 
         public static GPUDrivenMaterialProxyBindingResult CreateOrBindMaterialProxies(
             MeshletRenderer meshletRenderer,
-            bool skipStreamedVirtualTextureRebuildIfUpToDate = false
+            bool skipStreamedVirtualTextureRebuildIfUpToDate = false,
+            bool forceSyncExistingProxies = false
         )
         {
             if (meshletRenderer == null)
@@ -253,6 +254,7 @@ namespace VividRP.Editor.GPUDriven
                 materialProxies[subMeshIndex] = materialProxy;
 
                 if (wasCreated
+                    || forceSyncExistingProxies
                     || materialProxy.SourceMaterial != sourceMaterial
                     || materialProxy.TextureMode != textureMode)
                 {
@@ -762,33 +764,53 @@ namespace VividRP.Editor.GPUDriven
         internal static string ResolveProxyAssetPath(Material sourceMaterial, Mesh sourceMesh, int subMeshIndex)
         {
             string materialPath = sourceMaterial != null ? AssetDatabase.GetAssetPath(sourceMaterial) : string.Empty;
-            bool hasPersistentMaterial = sourceMaterial != null
-                                         && !string.IsNullOrEmpty(materialPath)
-                                         && string.Equals(
-                                             Path.GetExtension(materialPath),
-                                             ".mat",
-                                             StringComparison.OrdinalIgnoreCase);
+            bool hasPersistentMaterialAsset = sourceMaterial != null && !string.IsNullOrEmpty(materialPath);
+            bool hasStandaloneMaterialFile = hasPersistentMaterialAsset
+                                             && string.Equals(
+                                                 Path.GetExtension(materialPath),
+                                                 ".mat",
+                                                 StringComparison.OrdinalIgnoreCase);
             string meshPath = sourceMesh != null ? AssetDatabase.GetAssetPath(sourceMesh) : string.Empty;
             if (!string.IsNullOrEmpty(meshPath))
             {
                 string directory = Path.GetDirectoryName(meshPath)?.Replace('\\', '/') ?? "Assets";
                 string generatedFolder = GPUDrivenGeneratedAssetPathUtility
                     .EnsureMaterialProxyFolder(directory);
-                string assetName = hasPersistentMaterial
-                    ? $"{sourceMaterial.name}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}"
-                    : $"{sourceMesh.name}_{GetStableAssetIdentifier(sourceMesh, meshPath)}_SubMesh{subMeshIndex}";
+                string assetName = hasPersistentMaterialAsset
+                    ? $"{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}"
+                    : $"{SanitizeAssetFileName(sourceMesh.name)}_{GetStableAssetIdentifier(sourceMesh, meshPath)}_SubMesh{subMeshIndex}";
                 return $"{generatedFolder}/{assetName}_GPUDriven.asset";
             }
 
-            if (hasPersistentMaterial)
+            if (hasStandaloneMaterialFile)
             {
                 string directory = Path.GetDirectoryName(materialPath)?.Replace('\\', '/') ?? "Assets";
                 string generatedFolder = GPUDrivenGeneratedAssetPathUtility
                     .EnsureMaterialProxyFolder(directory);
-                return $"{generatedFolder}/{sourceMaterial.name}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}_GPUDriven.asset";
+                return $"{generatedFolder}/{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}_GPUDriven.asset";
             }
 
             return string.Empty;
+        }
+
+        private static string SanitizeAssetFileName(string rawName)
+        {
+            if (string.IsNullOrWhiteSpace(rawName))
+            {
+                return "Unnamed";
+            }
+
+            char[] invalidChars = Path.GetInvalidFileNameChars();
+            string sanitized = rawName;
+            for (int i = 0; i < invalidChars.Length; i++)
+            {
+                if (sanitized.IndexOf(invalidChars[i]) >= 0)
+                {
+                    sanitized = sanitized.Replace(invalidChars[i], '_');
+                }
+            }
+
+            return sanitized;
         }
 
         private static string GetStableAssetIdentifier(UnityEngine.Object asset, string assetPath)

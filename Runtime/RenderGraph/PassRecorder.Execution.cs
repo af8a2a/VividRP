@@ -306,7 +306,27 @@ namespace VividRP.Runtime
             gpuDrivenFrameData.recoveredMeshletRenderRequestsBuffer = buffers.RecoveredMeshletRenderRequestsBuffer;
             gpuDrivenFrameData.recoveredRendererListMeshletCountsBuffer = buffers.RecoveredRendererListMeshletCountsBuffer;
             gpuDrivenFrameData.recoveredMeshletIndirectDrawArgsBuffer = buffers.RecoveredMeshletIndirectDrawArgsBuffer;
+            gpuDrivenFrameData.occludedInstanceTasksBuffer = buffers.OccludedInstanceTasksBuffer;
+            gpuDrivenFrameData.occludedInstanceArgsBuffer = buffers.OccludedInstanceArgsBuffer;
+            gpuDrivenFrameData.occludedHierarchyNodeTasksBuffer = buffers.OccludedHierarchyNodeTasksBuffer;
+            gpuDrivenFrameData.occludedHierarchyNodeArgsBuffer = buffers.OccludedHierarchyNodeArgsBuffer;
             gpuDrivenFrameData.observationRetestParameters = observationRetestParameters;
+        }
+
+        internal static void SetGPUDrivenSoftwareRasterFrameData(
+            bool enabled,
+            float maxClusterPixels,
+            GPUDriven.VividGPUDrivenCullingBuffers buffers)
+        {
+            var gpuDrivenFrameData = s_FrameData.GetOrCreate<VividGPUDrivenFrameData>();
+            gpuDrivenFrameData.softwareRasterizationEnabled = enabled && buffers != null;
+            gpuDrivenFrameData.softwareRasterMaxClusterPixels = enabled ? maxClusterPixels : 0f;
+            gpuDrivenFrameData.swVisibleMeshletRenderRequestsBuffer = enabled ? buffers?.SwVisibleMeshletRenderRequestsBuffer : null;
+            gpuDrivenFrameData.swVisibleMeshletCounterBuffer = enabled ? buffers?.SwVisibleMeshletCounterBuffer : null;
+            gpuDrivenFrameData.swVisibleMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwVisibleMeshletIndirectDispatchArgsBuffer : null;
+            gpuDrivenFrameData.swRecoveredMeshletRenderRequestsBuffer = enabled ? buffers?.SwRecoveredMeshletRenderRequestsBuffer : null;
+            gpuDrivenFrameData.swRecoveredMeshletCounterBuffer = enabled ? buffers?.SwRecoveredMeshletCounterBuffer : null;
+            gpuDrivenFrameData.swRecoveredMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwRecoveredMeshletIndirectDispatchArgsBuffer : null;
         }
 
         internal static ContextContainer GetFrameData()

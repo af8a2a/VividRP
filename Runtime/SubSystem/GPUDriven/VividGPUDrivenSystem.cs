@@ -141,6 +141,8 @@ namespace VividRP.Runtime.GPUDriven
             m_DynamicShadowPrimitiveDrawSetSystem = new VividPrimitiveDrawSetSystem();
             ForcedMeshLODNodeDepth = VividGPUDrivenCullingContextUtility.DefaultForcedMeshLODNodeDepth;
             MeshLODErrorThreshold = VividGPUDrivenCullingContextUtility.DefaultMeshLODErrorThreshold;
+            EnableSoftwareRasterization = VividGPUDrivenDefaults.EnableSoftwareRasterization;
+            SoftwareRasterMaxClusterPixels = VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels;
         }
 
         private static BackendConfiguration CreateDefaultBackendConfiguration()
@@ -438,6 +440,10 @@ namespace VividRP.Runtime.GPUDriven
 
         /// <summary>Maximum projected error in pixels; shadow clipmap mode uses texels.</summary>
         public float MeshLODErrorThreshold { get; set; }
+
+        public bool EnableSoftwareRasterization { get; set; }
+
+        public float SoftwareRasterMaxClusterPixels { get; set; }
 
         public GraphicsBuffer VisibleMeshletRenderRequestsBuffer => m_CullingDispatcher.BufferSet.VisibleMeshletRenderRequestsBuffer;
 
@@ -737,7 +743,8 @@ namespace VividRP.Runtime.GPUDriven
             string cameraName = null,
             int frameIndex = -1,
             VividPrimitiveDrawSet scheduledDrawSet = null,
-            bool allowPrimitiveDrawSet = true)
+            bool allowPrimitiveDrawSet = true,
+            in VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default)
         {
             m_CurrentMainViewDrawSet = BuildMainViewDrawSet(
                 camera,
@@ -754,7 +761,8 @@ namespace VividRP.Runtime.GPUDriven
                 VividInstancePassMask.Main,
                 occlusionParameters,
                 cameraName,
-                m_CurrentMainViewDrawSet);
+                m_CurrentMainViewDrawSet,
+                softwareRasterParameters);
         }
 
         private VividPrimitiveDrawSet BuildMainViewDrawSet(
@@ -903,7 +911,8 @@ namespace VividRP.Runtime.GPUDriven
             VividInstancePassMask passMask,
             in VividGPUDrivenOcclusionCullingParameters occlusionParameters,
             string cameraName,
-            VividPrimitiveDrawSet drawSet)
+            VividPrimitiveDrawSet drawSet,
+            in VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default)
         {
             ThrowIfDisposed();
 
@@ -927,7 +936,8 @@ namespace VividRP.Runtime.GPUDriven
                     drawSet?.DrawCount ?? -1,
                     PrimitiveScene,
                     m_PrimitiveSceneBufferSet,
-                    UsePrimitiveSceneDirect
+                    UsePrimitiveSceneDirect,
+                    softwareRasterParameters
                 );
             }
 
@@ -943,7 +953,8 @@ namespace VividRP.Runtime.GPUDriven
             int height,
             int textureWidth,
             int textureHeight,
-            int mipCount)
+            int mipCount,
+            in VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default)
         {
             ThrowIfDisposed();
             m_PrimitiveSceneBufferSet.UploadIfNeeded(PrimitiveScene, cmd);
@@ -960,7 +971,15 @@ namespace VividRP.Runtime.GPUDriven
                 mipCount,
                 PrimitiveScene,
                 m_PrimitiveSceneBufferSet,
-                UsePrimitiveSceneDirect);
+                UsePrimitiveSceneDirect,
+                softwareRasterParameters);
+        }
+
+        internal void BindPrimitiveSceneToCompute(CommandBuffer cmd, ComputeShader compute, int kernel)
+        {
+            ThrowIfDisposed();
+            m_PrimitiveSceneBufferSet.UploadIfNeeded(PrimitiveScene, cmd);
+            m_PrimitiveSceneBufferSet.BindToCompute(cmd, compute, kernel, PrimitiveScene, UsePrimitiveSceneDirect);
         }
 
         public void CullShadowCascades(
@@ -1223,8 +1242,7 @@ namespace VividRP.Runtime.GPUDriven
                 resources = PipelineResourceManager.Get<VividRPCoreResources>();
             }
             bool occlusionObservationMode = !ReferenceEquals(cullingCamera, camera);
-            bool occlusionFeatureSupported = !PassRecorder.UsesExperimentalMeshShaderRasterization
-                && asset.EnableGPUDrivenOcclusionCulling
+            bool occlusionFeatureSupported = asset.EnableGPUDrivenOcclusionCulling
                 && !camera.stereoEnabled
                 && !cullingCamera.stereoEnabled
                 && resources?.GPUMeshletCullingCompute != null;
@@ -1264,6 +1282,25 @@ namespace VividRP.Runtime.GPUDriven
                     VividGPUDrivenOcclusionHistorySystem.InvalidateSnapshots(camera);
             }
 
+            bool softwareRasterEnabled = gpuDrivenSystem.EnableSoftwareRasterization
+                && gpuDrivenSystem.SoftwareRasterMaxClusterPixels > 0.0f
+                && SystemInfo.usesReversedZBuffer
+                && !camera.orthographic
+                && !cullingCamera.orthographic
+                && !camera.stereoEnabled
+                && !cullingCamera.stereoEnabled
+                && !PassRecorder.UsesExperimentalMeshShaderRasterization
+                && !occlusionObservationMode;
+            var softwareRasterParameters = softwareRasterEnabled
+                ? new VividGPUDrivenSoftwareRasterParameters(
+                    true,
+                    gpuDrivenSystem.SoftwareRasterMaxClusterPixels,
+                    cameraData.mainViewConstants.viewProjMatrix,
+                    occlusionWidth,
+                    occlusionHeight,
+                    cameraData.mainViewConstants.projectionFlipSign)
+                : default;
+
             gpuDrivenSystem.CullMainView(
                 cullingCamera,
                 cmd,
@@ -1275,7 +1312,8 @@ namespace VividRP.Runtime.GPUDriven
                 cameraName: cameraData.cameraName,
                 frameIndex: cameraData.frameIndex,
                 scheduledDrawSet: scheduledDrawSet,
-                allowPrimitiveDrawSet: !camera.stereoEnabled && !cullingCamera.stereoEnabled);
+                allowPrimitiveDrawSet: !camera.stereoEnabled && !cullingCamera.stereoEnabled,
+                softwareRasterParameters: softwareRasterParameters);
             using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenBindGlobalsMarker.Auto())
             {
                 gpuDrivenSystem.BindGlobals(cmd);
@@ -1300,6 +1338,10 @@ namespace VividRP.Runtime.GPUDriven
                     gpuDrivenSystem.CullingBufferSet,
                     occlusionObservationMode,
                     observationRetestParameters);
+                PassRecorder.SetGPUDrivenSoftwareRasterFrameData(
+                    softwareRasterParameters.Enabled,
+                    softwareRasterParameters.MaxClusterPixels,
+                    gpuDrivenSystem.CullingBufferSet);
             }
         }
 
@@ -1340,6 +1382,8 @@ namespace VividRP.Runtime.GPUDriven
                 GPUDrivenSettingsVolume.ResolveSettings(VividVolumeManagerUtility.GetGPUDrivenSettingsVolume());
             gpuDrivenSystem.ForcedMeshLODNodeDepth = settings.forcedMeshLODNodeDepth;
             gpuDrivenSystem.MeshLODErrorThreshold = settings.meshLODPixelError;
+            gpuDrivenSystem.EnableSoftwareRasterization = settings.enableSoftwareRasterization;
+            gpuDrivenSystem.SoftwareRasterMaxClusterPixels = settings.softwareRasterMaxClusterPixels;
         }
 
         internal static Camera ResolveCullingCameraForDebug(Camera renderingCamera)

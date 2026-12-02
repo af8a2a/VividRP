@@ -354,6 +354,16 @@ namespace VividRP.Editor.Tests
             Assert.That(bufferSet.RecoveredMeshletRenderRequestsBuffer, Is.Not.Null);
             Assert.That(bufferSet.RecoveredRendererListMeshletCountsBuffer, Is.Not.Null);
             Assert.That(bufferSet.RecoveredMeshletIndirectDrawArgsBuffer, Is.Not.Null);
+            Assert.That(bufferSet.OccludedInstanceTasksBuffer, Is.Not.Null);
+            Assert.That(bufferSet.OccludedInstanceArgsBuffer, Is.Not.Null);
+            Assert.That(bufferSet.OccludedHierarchyNodeTasksBuffer, Is.Not.Null);
+            Assert.That(bufferSet.OccludedHierarchyNodeArgsBuffer, Is.Not.Null);
+            Assert.That(bufferSet.SwVisibleMeshletRenderRequestsBuffer, Is.Not.Null);
+            Assert.That(bufferSet.SwVisibleMeshletCounterBuffer, Is.Not.Null);
+            Assert.That(bufferSet.SwVisibleMeshletIndirectDispatchArgsBuffer, Is.Not.Null);
+            Assert.That(bufferSet.SwRecoveredMeshletRenderRequestsBuffer, Is.Not.Null);
+            Assert.That(bufferSet.SwRecoveredMeshletCounterBuffer, Is.Not.Null);
+            Assert.That(bufferSet.SwRecoveredMeshletIndirectDispatchArgsBuffer, Is.Not.Null);
             Assert.That(bufferSet.CandidateMeshletRenderRequestsBuffer.count, Is.EqualTo(4));
             Assert.That(bufferSet.GPUMeshletCullingIndirectDispatchArgsBuffer.count, Is.EqualTo(3));
             Assert.That(bufferSet.VisibleMeshletIndirectDrawArgsBuffer.count, Is.EqualTo((int) VividRendererListID.Count * 4));
@@ -381,6 +391,61 @@ namespace VividRP.Editor.Tests
             Assert.That(bufferSet.RecoveredMeshletRenderRequestsBuffer, Is.Null);
             Assert.That(bufferSet.RecoveredRendererListMeshletCountsBuffer, Is.Null);
             Assert.That(bufferSet.RecoveredMeshletIndirectDrawArgsBuffer, Is.Null);
+            Assert.That(bufferSet.OccludedInstanceTasksBuffer, Is.Null);
+            Assert.That(bufferSet.OccludedInstanceArgsBuffer, Is.Null);
+            Assert.That(bufferSet.OccludedHierarchyNodeTasksBuffer, Is.Null);
+            Assert.That(bufferSet.OccludedHierarchyNodeArgsBuffer, Is.Null);
+            Assert.That(bufferSet.SwVisibleMeshletRenderRequestsBuffer, Is.Null);
+            Assert.That(bufferSet.SwVisibleMeshletCounterBuffer, Is.Null);
+            Assert.That(bufferSet.SwVisibleMeshletIndirectDispatchArgsBuffer, Is.Null);
+            Assert.That(bufferSet.SwRecoveredMeshletRenderRequestsBuffer, Is.Null);
+            Assert.That(bufferSet.SwRecoveredMeshletCounterBuffer, Is.Null);
+            Assert.That(bufferSet.SwRecoveredMeshletIndirectDispatchArgsBuffer, Is.Null);
+        }
+
+        [Test]
+        public void ResetForOcclusionRecovery_AllocatesZeroBytesAndPreservesDeferredQueues()
+        {
+            var sceneData = new VividGPUDrivenSceneData();
+            VividGPUDrivenBufferSetTests.AddMeshLODNode(sceneData, new VividMeshLODNode { MeshletCount = 2 });
+            sceneData.AddInstance(new VividInstanceData { TotalMeshLODCount = 1 }, maxVisibleMeshletRenderRequestCount: 2);
+
+            using var bufferSet = new VividGPUDrivenCullingBuffers(supportsOcclusion: true);
+            using var cmd = new CommandBuffer();
+            bufferSet.EnsureCapacity(sceneData);
+            bufferSet.EnsureVSMTraversalCapacity(1, 1);
+
+            for (int i = 0; i < 4; i++)
+            {
+                cmd.Clear();
+                bufferSet.ResetForOcclusionRecovery(cmd);
+            }
+
+            long before = System.GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 64; i++)
+            {
+                cmd.Clear();
+                bufferSet.ResetForOcclusionRecovery(cmd);
+            }
+            long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.That(allocated, Is.Zero);
+
+            bufferSet.OccludedInstanceArgsBuffer.SetData(new uint[] { 2, 1, 1, 5 });
+            bufferSet.OccludedHierarchyNodeArgsBuffer.SetData(new uint[] { 3, 1, 1, 3 });
+            bufferSet.SwRecoveredMeshletCounterBuffer.SetData(new uint[] { 9 });
+            cmd.Clear();
+            bufferSet.ResetForOcclusionRecovery(cmd);
+            Graphics.ExecuteCommandBuffer(cmd);
+
+            var instArgs = new uint[4];
+            var nodeArgs = new uint[4];
+            var swRecCount = new uint[1];
+            bufferSet.OccludedInstanceArgsBuffer.GetData(instArgs);
+            bufferSet.OccludedHierarchyNodeArgsBuffer.GetData(nodeArgs);
+            bufferSet.SwRecoveredMeshletCounterBuffer.GetData(swRecCount);
+            Assert.That(instArgs, Is.EqualTo(new uint[] { 2, 1, 1, 5 }));
+            Assert.That(nodeArgs, Is.EqualTo(new uint[] { 3, 1, 1, 3 }));
+            Assert.That(swRecCount[0], Is.Zero);
         }
 
         [Test]

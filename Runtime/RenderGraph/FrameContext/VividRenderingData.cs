@@ -28,6 +28,18 @@ namespace VividRP.Runtime
         public GraphicsBuffer recoveredMeshletRenderRequestsBuffer;
         public GraphicsBuffer recoveredRendererListMeshletCountsBuffer;
         public GraphicsBuffer recoveredMeshletIndirectDrawArgsBuffer;
+        public GraphicsBuffer occludedInstanceTasksBuffer;
+        public GraphicsBuffer occludedInstanceArgsBuffer;
+        public GraphicsBuffer occludedHierarchyNodeTasksBuffer;
+        public GraphicsBuffer occludedHierarchyNodeArgsBuffer;
+        public bool softwareRasterizationEnabled;
+        public float softwareRasterMaxClusterPixels;
+        public GraphicsBuffer swVisibleMeshletRenderRequestsBuffer;
+        public GraphicsBuffer swVisibleMeshletCounterBuffer;
+        public GraphicsBuffer swVisibleMeshletIndirectDispatchArgsBuffer;
+        public GraphicsBuffer swRecoveredMeshletRenderRequestsBuffer;
+        public GraphicsBuffer swRecoveredMeshletCounterBuffer;
+        public GraphicsBuffer swRecoveredMeshletIndirectDispatchArgsBuffer;
         internal PrimitiveScene.VividPrimitiveDrawSet primitiveDrawSet;
         internal PrimitiveScene.VividPrimitiveDrawSet primitiveShadowDrawSet;
         internal PrimitiveScene.VividPrimitiveDrawSet staticPrimitiveShadowDrawSet;
@@ -58,6 +70,18 @@ namespace VividRP.Runtime
             recoveredMeshletRenderRequestsBuffer = null;
             recoveredRendererListMeshletCountsBuffer = null;
             recoveredMeshletIndirectDrawArgsBuffer = null;
+            occludedInstanceTasksBuffer = null;
+            occludedInstanceArgsBuffer = null;
+            occludedHierarchyNodeTasksBuffer = null;
+            occludedHierarchyNodeArgsBuffer = null;
+            softwareRasterizationEnabled = false;
+            softwareRasterMaxClusterPixels = 0f;
+            swVisibleMeshletRenderRequestsBuffer = null;
+            swVisibleMeshletCounterBuffer = null;
+            swVisibleMeshletIndirectDispatchArgsBuffer = null;
+            swRecoveredMeshletRenderRequestsBuffer = null;
+            swRecoveredMeshletCounterBuffer = null;
+            swRecoveredMeshletIndirectDispatchArgsBuffer = null;
             observationRetestParameters = default;
         }
     }

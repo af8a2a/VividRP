@@ -1,6 +1,10 @@
 #pragma kernel CS
 #pragma kernel CSMainHierarchyEnqueue VIVID_MAIN_LOD_HIERARCHY VIVID_VSM_BATCH
 #pragma kernel CSMainHierarchyTraverse VIVID_MAIN_LOD_HIERARCHY VIVID_VSM_BATCH VIVID_VSM_BALANCED_TRAVERSAL
+#pragma kernel CSMainHierarchyEnqueueOcclusion VIVID_MAIN_LOD_HIERARCHY VIVID_MAIN_OCCLUSION_CULL VIVID_VSM_BATCH
+#pragma kernel CSMainHierarchyTraverseOcclusion VIVID_MAIN_LOD_HIERARCHY VIVID_MAIN_OCCLUSION_CULL VIVID_VSM_BATCH VIVID_VSM_BALANCED_TRAVERSAL
+#pragma kernel CSMainHierarchyRetestInstances VIVID_MAIN_LOD_HIERARCHY VIVID_MAIN_OCCLUSION_CULL VIVID_VSM_BATCH
+#pragma kernel CSMainHierarchyRetestNodes VIVID_MAIN_LOD_HIERARCHY VIVID_MAIN_OCCLUSION_CULL VIVID_VSM_BATCH VIVID_VSM_BALANCED_TRAVERSAL
 #pragma kernel CSVSMHierarchyDirect VIVID_VSM_EARLY_CULL VIVID_VSM_AFFINE_BOUNDS VIVID_VSM_LOD_HIERARCHY
 
 #pragma kernel CSVSM VIVID_VSM_EARLY_CULL
@@ -16,6 +20,9 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividInstanceFrustumCull.hlsli"
+#if defined(VIVID_MAIN_OCCLUSION_CULL)
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshletCull.hlsli"
+#endif
 #if defined(VIVID_VSM_EARLY_CULL)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapProjection.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/VirtualShadowMap/Culling/VSMPageCulling.hlsl"
@@ -37,6 +44,94 @@ uint _VividPrimitiveDrawSetEnabled;
 RWStructuredBuffer<VividMeshletListBuildJob> _MeshletListBuildJobs;
 RWStructuredBuffer<uint> _MeshletListBuildJobCounter;
 RWStructuredBuffer<uint> _MeshletListBuildIndirectArgs;
+
+#if defined(VIVID_MAIN_OCCLUSION_CULL)
+Texture2D<float> _OccluderDepthPyramid;
+float4x4 _OccluderViewProjectionMatrix;
+float4 _OccluderDepthPyramidSize;
+float4 _OccluderDepthPyramidTextureSize;
+uint _OccluderDepthPyramidMipCount;
+uint _OcclusionTestMode;
+float _OcclusionDepthBias;
+RWStructuredBuffer<uint2> _OccludedInstanceTasks;
+RWStructuredBuffer<uint> _OccludedInstanceArgs;
+uint _OccludedInstanceCapacity;
+RWStructuredBuffer<uint2> _OccludedHierarchyNodeTasks;
+RWStructuredBuffer<uint> _OccludedHierarchyNodeArgs;
+uint _OccludedHierarchyNodeCapacity;
+
+bool IsMainBoundsVisibleAfterOcclusion(VividInstanceCullBounds bounds)
+{
+    if (_OcclusionTestMode == 0u || _OccluderDepthPyramidMipCount == 0u)
+        return true;
+
+    uint2 minPixel, maxPixel;
+    float queryClosestDepth;
+    if (!VividBuildMeshletOcclusionQuery(bounds, _OccluderViewProjectionMatrix,
+            _OccluderDepthPyramidSize.xy, UNITY_UV_STARTS_AT_TOP != 0,
+            minPixel, maxPixel, queryClosestDepth))
+        return true;
+
+    uint mipLevel;
+    uint2 minCoord, maxCoord;
+    if (!VividMeshletHZBFootprint(minPixel, maxPixel, uint2(_OccluderDepthPyramidTextureSize.xy),
+            _OccluderDepthPyramidMipCount, mipLevel, minCoord, maxCoord))
+        return true;
+
+    const float4 occluderDepths = float4(
+        _OccluderDepthPyramid.Load(int3(minCoord, mipLevel)),
+        _OccluderDepthPyramid.Load(int3(uint2(maxCoord.x, minCoord.y), mipLevel)),
+        _OccluderDepthPyramid.Load(int3(uint2(minCoord.x, maxCoord.y), mipLevel)),
+        _OccluderDepthPyramid.Load(int3(maxCoord, mipLevel)));
+    return VividMeshletVisibleAgainstHZB(occluderDepths, queryClosestDepth, _OcclusionDepthBias);
+}
+
+bool DeferOccludedInstance(uint instanceID, uint contextIndex)
+{
+    if (_OccludedInstanceCapacity == 0u)
+        return false;
+
+    uint count = WaveActiveCountBits(true);
+    uint prefix = WavePrefixCountBits(true);
+    uint baseIndex = 0u;
+    if (WaveIsFirstLane())
+    {
+        InterlockedAdd(_OccludedInstanceArgs[3], count, baseIndex);
+        uint clampedEnd = min(baseIndex + count, _OccludedInstanceCapacity);
+        uint groupCount = (clampedEnd + THREAD_GROUP_SIZE - 1u) / THREAD_GROUP_SIZE;
+        InterlockedMax(_OccludedInstanceArgs[0], groupCount);
+    }
+    uint slot = WaveReadLaneFirst(baseIndex) + prefix;
+    if (slot >= _OccludedInstanceCapacity)
+        return false;
+
+    _OccludedInstanceTasks[slot] = uint2(instanceID, contextIndex);
+    return true;
+}
+
+bool DeferOccludedHierarchyNode(uint instanceID, uint nodeIndex)
+{
+    if (_OccludedHierarchyNodeCapacity == 0u)
+        return false;
+
+    uint count = WaveActiveCountBits(true);
+    uint prefix = WavePrefixCountBits(true);
+    uint baseIndex = 0u;
+    if (WaveIsFirstLane())
+    {
+        InterlockedAdd(_OccludedHierarchyNodeArgs[3], count, baseIndex);
+        uint clampedEnd = min(baseIndex + count, _OccludedHierarchyNodeCapacity);
+        InterlockedMax(_OccludedHierarchyNodeArgs[0], min(clampedEnd, 65535u));
+        InterlockedMax(_OccludedHierarchyNodeArgs[1], (clampedEnd + 65534u) / 65535u);
+    }
+    uint slot = WaveReadLaneFirst(baseIndex) + prefix;
+    if (slot >= _OccludedHierarchyNodeCapacity)
+        return false;
+
+    _OccludedHierarchyNodeTasks[slot] = uint2(instanceID, nodeIndex);
+    return true;
+}
+#endif
 
 #if defined(VIVID_VSM_LOD_HIERARCHY) || defined(VIVID_MAIN_LOD_HIERARCHY)
 struct VSMLodHierarchyNode
@@ -116,8 +211,9 @@ VSMLodTraversalState VSMLodState(VividInstanceLODTraversalData instance, uint co
     state.threshold = threshold; state.automaticErrorBounds = automaticErrorBounds;
     return state;
 }
-bool VSMLodMayVisit(VSMLodHierarchyNode node, VividInstanceLODTraversalData instance, uint contextIndex,
-    float4x4 localToShadow, VSMLodTraversalState state)
+bool VSMLodMayVisit(VSMLodHierarchyNode node, uint instanceID, uint nodeIndex,
+    VividInstanceLODTraversalData instance, uint contextIndex,
+    float4x4 localToShadow, VSMLodTraversalState state, bool allowDeferOcclusion)
 {
     bool overlaps = node.Range.x < state.end && node.Range.x + node.Range.y > state.start;
     if (_ForcedMeshLODNodeDepth != VIVID_INVALID_FORCED_MESH_LOD_NODE_DEPTH)
@@ -143,6 +239,19 @@ bool VSMLodMayVisit(VSMLodHierarchyNode node, VividInstanceLODTraversalData inst
             VividBuildInstanceCullBounds(node.Min.xyz, node.Max.xyz, instance.ObjectToWorldMatrix),
             wpoPadWS);
         overlaps = VividInstanceFrustumVisible(bounds, _CullingContexts[contextIndex].FrustumPlanes);
+#if defined(VIVID_MAIN_OCCLUSION_CULL)
+        if (overlaps && _OcclusionTestMode != 0u && !IsMainBoundsVisibleAfterOcclusion(bounds))
+        {
+            if (_OcclusionTestMode == 1u)
+            {
+                overlaps = allowDeferOcclusion ? !DeferOccludedHierarchyNode(instanceID, nodeIndex) : false;
+            }
+            else
+            {
+                overlaps = false;
+            }
+        }
+#endif
     }
 #else
     if (overlaps)
@@ -175,7 +284,7 @@ void TraverseVSMLodHierarchy(uint instanceID, VividInstanceLODTraversalData inst
     [loop] while (index < stop)
     {
         VSMLodHierarchyNode node = _VSMLodHierarchy[index];
-        bool overlaps = VSMLodMayVisit(node, instance, contextIndex, localToShadow, state);
+        bool overlaps = VSMLodMayVisit(node, instanceID, index, instance, contextIndex, localToShadow, state, true);
         if (!overlaps) { index = node.Range.z; continue; }
         if (node.Range.w == 0u) { index++; continue; }
         uint first = max(node.Range.x, start), last = min(node.Range.x + node.Range.y, end);
@@ -204,17 +313,20 @@ void EnqueueVSMLodTraversal(uint instanceID, uint contextIndex)
     _VSMLodTraversalTasks[WaveReadLaneFirst(baseIndex) + prefix] = uint2(instanceID, contextIndex);
 }
 
-void TraverseVSMLodGroup(uint lane, uint instanceID, uint contextIndex)
+void TraverseVSMLodSubtreeGroup(uint lane, uint instanceID, uint contextIndex, uint startNodeOverride)
 {
     VividInstanceLODTraversalData instance;
     if (!TryPullInstanceLODTraversalData(instanceID, instance)) return;
     uint start = instance.TopMeshLODStartIndex;
     uint count = start < _VSMLodRootCount ? min(instance.TotalMeshLODCount, _VSMLodRootCount - start) : 0u;
     if (count == 0u) return; // Uniform for the entire group.
-    uint end = start + count, root = _VSMLodRoots[start];
+    uint end = start + count;
+    uint root = startNodeOverride != 0xffffffffu ? startNodeOverride : _VSMLodRoots[start];
     uint jobsOffset = _CullingContexts[contextIndex].MeshletListBuildJobsOffset;
     if (root >= _VSMLodHierarchyCount)
     {
+        if (startNodeOverride != 0xffffffffu)
+            return;
         // Disjoint 32-record chunks, including an incomplete final chunk.
         for (uint offset = lane * 32u; offset < count; offset += 1024u)
             EmitVSMLodJob(instanceID, contextIndex, jobsOffset, offset, min(32u, count - offset), 0u);
@@ -238,7 +350,7 @@ void TraverseVSMLodGroup(uint lane, uint instanceID, uint contextIndex)
         {
             uint index = gVSMLodFrontier[lane];
             VSMLodHierarchyNode node = _VSMLodHierarchy[index];
-            if (VSMLodMayVisit(node, instance, contextIndex, localToShadow, state))
+            if (VSMLodMayVisit(node, instanceID, index, instance, contextIndex, localToShadow, state, true))
             {
                 if (node.Range.w != 0u)
                 {
@@ -277,7 +389,7 @@ void TraverseVSMLodGroup(uint lane, uint instanceID, uint contextIndex)
             [loop] for (uint step = 0u; step < 8u && index < stop; ++step)
             {
                 VSMLodHierarchyNode node = _VSMLodHierarchy[index];
-                if (!VSMLodMayVisit(node, instance, contextIndex, localToShadow, state)) { index = node.Range.z; continue; }
+                if (!VSMLodMayVisit(node, instanceID, index, instance, contextIndex, localToShadow, state, true)) { index = node.Range.z; continue; }
                 if (node.Range.w == 0u) { index++; continue; }
                 uint first = max(node.Range.x, start), last = min(node.Range.x + node.Range.y, end);
                 EmitVSMLodJob(instanceID, contextIndex, jobsOffset, first - start, last - first, asuint(node.ErrorMagnitude.w) >> (first - node.Range.x));
@@ -293,7 +405,7 @@ void TraverseVSMLodGroup(uint lane, uint instanceID, uint contextIndex)
                 VSMLodHierarchyNode node = _VSMLodHierarchy[index];
                 split = node.Range.z;
                 if (split >= stop && node.Range.w == 0u
-                    && VSMLodMayVisit(node, instance, contextIndex, localToShadow, state))
+                    && VSMLodMayVisit(node, instanceID, index, instance, contextIndex, localToShadow, state, false))
                 {
                     donorStart = index + 1u;
                     split = _VSMLodHierarchy[donorStart].Range.z;
@@ -329,12 +441,17 @@ void TraverseVSMLodGroup(uint lane, uint instanceID, uint contextIndex)
     [loop] while (index < stop)
     {
         VSMLodHierarchyNode node = _VSMLodHierarchy[index];
-        if (!VSMLodMayVisit(node, instance, contextIndex, localToShadow, state)) { index = node.Range.z; continue; }
+        if (!VSMLodMayVisit(node, instanceID, index, instance, contextIndex, localToShadow, state, true)) { index = node.Range.z; continue; }
         if (node.Range.w == 0u) { index++; continue; }
         uint first = max(node.Range.x, start), last = min(node.Range.x + node.Range.y, end);
         EmitVSMLodJob(instanceID, contextIndex, jobsOffset, first - start, last - first, asuint(node.ErrorMagnitude.w) >> (first - node.Range.x));
         index = node.Range.z;
     }
+}
+
+void TraverseVSMLodGroup(uint lane, uint instanceID, uint contextIndex)
+{
+    TraverseVSMLodSubtreeGroup(lane, instanceID, contextIndex, 0xffffffffu);
 }
 #endif
 
@@ -391,6 +508,14 @@ void RunCulling(const uint3 dispatchThreadID : SV_DispatchThreadID)
             cullHeader.AABBMinOS, cullHeader.AABBMaxOS, cullHeader.ObjectToWorldMatrix),
         wpoPadWS);
     if (!VividInstanceFrustumVisible(bounds, cullingContext.FrustumPlanes)) return;
+
+#if defined(VIVID_MAIN_OCCLUSION_CULL)
+    if (_OcclusionTestMode == 1u && !IsMainBoundsVisibleAfterOcclusion(bounds))
+    {
+        if (DeferOccludedInstance(instanceID, cullingContextIndex))
+            return;
+    }
+#endif
 
 #if defined(VIVID_VSM_AFFINE_BOUNDS)
     float3 centerOS = cullHeader.AABBMinOS * 0.5f + cullHeader.AABBMaxOS * 0.5f;
@@ -523,6 +648,55 @@ void CSVSMHierarchyTraverseBalanced(uint3 group : SV_GroupID, uint lane : SV_Gro
 void CSMainHierarchyEnqueue(uint3 id : SV_DispatchThreadID) { RunCulling(id); }
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void CSMainHierarchyTraverse(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) { RunVSMHierarchyTraverse(group, lane); }
+#if defined(VIVID_MAIN_OCCLUSION_CULL)
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CSMainHierarchyEnqueueOcclusion(uint3 id : SV_DispatchThreadID) { RunCulling(id); }
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CSMainHierarchyTraverseOcclusion(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) { RunVSMHierarchyTraverse(group, lane); }
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CSMainHierarchyRetestInstances(uint3 id : SV_DispatchThreadID)
+{
+    const uint occludedCount = min(_OccludedInstanceArgs[3], _OccludedInstanceCapacity);
+    if (id.x >= occludedCount)
+        return;
+
+    const uint2 task = _OccludedInstanceTasks[id.x];
+    const uint instanceID = task.x;
+    const uint contextIndex = task.y;
+    if (instanceID >= _InstanceDataCount || contextIndex >= max(_CullingContextCount, 1u))
+        return;
+
+    const VividGPUCullingContext cullingContext = _CullingContexts[contextIndex];
+    VividInstanceCullHeader cullHeader;
+    if (!TryPullInstanceCullHeader(instanceID, (uint)cullingContext.PassMask, cullHeader))
+        return;
+
+    VividInstanceCullBounds bounds = VividExpandCullBoundsWS(
+        VividBuildInstanceCullBounds(
+            cullHeader.AABBMinOS, cullHeader.AABBMaxOS, cullHeader.ObjectToWorldMatrix),
+        cullHeader.WpoPaddingWS);
+    if (!IsMainBoundsVisibleAfterOcclusion(bounds))
+        return;
+
+    EnqueueVSMLodTraversal(instanceID, contextIndex);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CSMainHierarchyRetestNodes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint taskIndex = group.x + group.y * 65535u;
+    const uint occludedNodeCount = min(_OccludedHierarchyNodeArgs[3], _OccludedHierarchyNodeCapacity);
+    if (taskIndex >= occludedNodeCount)
+        return;
+
+    const uint2 task = _OccludedHierarchyNodeTasks[taskIndex];
+    if (task.x >= _InstanceDataCount || task.y >= _VSMLodHierarchyCount)
+        return;
+
+    TraverseVSMLodSubtreeGroup(lane, task.x, 0u, task.y);
+}
+#endif
 #endif
 #if defined(VIVID_VSM_LOD_HIERARCHY)
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]

@@ -418,7 +418,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void VisibilityShader_WritesSharedVisibilityAttributeAbi()
+        public void VisibilityShader_WritesSharedVisibilityOutputAbi()
         {
             UnityEditor.PackageManager.PackageInfo package =
                 UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VisibilityBufferPass).Assembly);
@@ -435,11 +435,57 @@ namespace VividRP.Editor.Tests
             string source = File.ReadAllText(path);
 
             StringAssert.Contains("VividVisibilityBufferFragmentOutput Frag", source);
-            StringAssert.Contains("#pragma require barycentrics", source);
-            StringAssert.Contains("SV_Barycentrics", source);
-            StringAssert.Contains("PackVividVisibilityBufferFragmentOutput", source);
+            StringAssert.DoesNotContain("#pragma require barycentrics", source);
+            StringAssert.DoesNotContain("SV_Barycentrics", source);
+            StringAssert.Contains("PackVividVisibilityBufferOutput", source);
             StringAssert.Contains("output.uv0 = vertex.UV.xy", source);
-            StringAssert.Contains("output.geometricNormalWS", source);
+        }
+
+        [Test]
+        public void Phase2_SoftwareRasterMergeAndMeshShaderPrimitiveCulling_PresentInShadersAndPass()
+        {
+            UnityEditor.PackageManager.PackageInfo package =
+                UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VisibilityBufferPass).Assembly);
+            Assert.That(package, Is.Not.Null);
+
+            string passShaderSource = File.ReadAllText(Path.Combine(
+                package.resolvedPath,
+                "Shaders",
+                "Core",
+                "Private",
+                "GPUDriven",
+                "VisibilityBufferPass.shader"));
+            string meshShaderSource = File.ReadAllText(Path.Combine(
+                package.resolvedPath,
+                "Shaders",
+                "Core",
+                "Private",
+                "GPUDriven",
+                "VisibilityBufferMeshShader.hlsl"));
+            string passCsSource = File.ReadAllText(Path.Combine(
+                package.resolvedPath,
+                "Runtime",
+                "RenderPass",
+                "Core",
+                "GPUDriven",
+                "VisibilityBufferPass.cs"));
+
+            StringAssert.Contains("Name \"VisibilityBufferSwMerge\"", passShaderSource);
+            StringAssert.Contains("MergeVaryings VertMerge", passShaderSource);
+            StringAssert.Contains("MergeFragmentOutput FragMerge", passShaderSource);
+            StringAssert.Contains("_SwVisibleMeshletCounter[0] == 0u", passShaderSource);
+            StringAssert.Contains("SV_Depth", passShaderSource);
+
+            StringAssert.Contains("bool cullPrimitive : SV_CullPrimitive;", meshShaderSource);
+            StringAssert.Contains("groupshared float4 g_MeshClipPositions", meshShaderSource);
+            StringAssert.Contains("primitive.cullPrimitive = cullTriangle;", meshShaderSource);
+
+            int prepareOcclusionIndex = passCsSource.IndexOf("private void PrepareOcclusionResources(", StringComparison.Ordinal);
+            Assert.That(prepareOcclusionIndex, Is.GreaterThanOrEqualTo(0));
+            int prepareOcclusionEnd = passCsSource.IndexOf("private void ImportOcclusionBuffers(", prepareOcclusionIndex, StringComparison.Ordinal);
+            Assert.That(prepareOcclusionEnd, Is.GreaterThan(prepareOcclusionIndex));
+            string prepareOcclusionBody = passCsSource.Substring(prepareOcclusionIndex, prepareOcclusionEnd - prepareOcclusionIndex);
+            StringAssert.DoesNotContain("ExperimentalMeshShader", prepareOcclusionBody);
         }
 
         [Test]
@@ -542,7 +588,7 @@ namespace VividRP.Editor.Tests
             int visibilityDdy = visibilitySource.IndexOf("ddy(input.uv0)");
             int visibilityProgram = visibilitySource.IndexOf("VividEvaluateCoverageProgram");
             int visibilityPack = visibilitySource.IndexOf(
-                "PackVividVisibilityBufferFragmentOutput");
+                "PackVividVisibilityBufferOutput");
             int shadowDdx = shadowSource.IndexOf("ddx(input.uv0)");
             int shadowDdy = shadowSource.IndexOf("ddy(input.uv0)");
             int shadowProgram = shadowSource.IndexOf("VividEvaluateCoverageProgram");
@@ -559,23 +605,11 @@ namespace VividRP.Editor.Tests
             Assert.That(shadowProgram, Is.GreaterThan(shadowDdy));
             Assert.That(CountOccurrences(shadowSource, "ddx(input.uv0)"), Is.EqualTo(1));
             Assert.That(CountOccurrences(shadowSource, "ddy(input.uv0)"), Is.EqualTo(1));
-            StringAssert.Contains("float2 uv0Ddx", visibilityBufferSource);
-            StringAssert.Contains("float2 uv0Ddy", visibilityBufferSource);
-            StringAssert.Contains(
-                "output.attributes0 = float4(uv0, uv0Ddx)",
-                visibilityBufferSource);
-            StringAssert.Contains("uv0Ddy,", visibilityBufferSource);
             StringAssert.DoesNotContain("ddx(uv0)", visibilityBufferSource);
             StringAssert.DoesNotContain("ddy(uv0)", visibilityBufferSource);
             StringAssert.Contains("uv0Ddx,", visibilitySource);
             StringAssert.Contains("uv0Ddy,", visibilitySource);
-            StringAssert.Contains(
-                "PackVividVisibilityBufferFragmentOutput(\n"
-                + "                    input.visibilityValue,\n"
-                + "                    input.uv0,\n"
-                + "                    uv0Ddx,\n"
-                + "                    uv0Ddy,",
-                visibilitySource.Replace("\r\n", "\n"));
+            StringAssert.Contains("PackVividVisibilityBufferOutput(input.visibilityValue)", visibilitySource);
             StringAssert.DoesNotContain("float4 SampleAlbedo(", visibilitySource);
             StringAssert.DoesNotContain("float4 SampleAlbedo(", shadowSource);
         }

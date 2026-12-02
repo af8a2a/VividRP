@@ -28,6 +28,7 @@ struct VividMeshVertexOutput
 struct VividMeshPrimitiveOutput
 {
     uint2 visibilityValue : TEXCOORD2;
+    bool cullPrimitive : SV_CullPrimitive;
 };
 
 cbuffer VividMeshDispatchConstants : register(b0)
@@ -47,6 +48,7 @@ StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer : register(t4);
 ByteAddressBuffer _SharedIndexBuffer : register(t5);
 
 groupshared VividMeshDispatchPayload g_MeshDispatchPayload;
+groupshared float4 g_MeshClipPositions[MAX_MESHLET_VERTICES];
 
 uint PullMeshletIndex(const VividDecodedMeshlet meshlet, const uint indexID)
 {
@@ -114,18 +116,56 @@ void MeshMain(
             instanceData.ObjectToWorldMatrix,
             float4(positionOS, 1.0f)).xyz;
 
+        const float4 positionCS = mul(_ViewProjectionMatrix, float4(positionWS, 1.0f));
         VividMeshVertexOutput output;
-        output.positionCS = mul(_ViewProjectionMatrix, float4(positionWS, 1.0f));
+        output.positionCS = positionCS;
         outputVertices[groupThreadID] = output;
+        g_MeshClipPositions[groupThreadID] = positionCS;
     }
+
+    GroupMemoryBarrierWithGroupSync();
 
     if (groupThreadID < triangleCount)
     {
         const uint firstIndex = groupThreadID * 3u;
-        outputTriangles[groupThreadID] = uint3(
+        const uint3 tri = uint3(
             PullMeshletIndex(meshlet, firstIndex),
             PullMeshletIndex(meshlet, firstIndex + 1u),
             PullMeshletIndex(meshlet, firstIndex + 2u));
+        outputTriangles[groupThreadID] = tri;
+
+        const float4 c0 = g_MeshClipPositions[tri.x];
+        const float4 c1 = g_MeshClipPositions[tri.y];
+        const float4 c2 = g_MeshClipPositions[tri.z];
+
+        // Conservative clip-space frustum rejection (all 3 vertices outside one plane).
+        bool cull = (c0.x < -c0.w && c1.x < -c1.w && c2.x < -c2.w)
+            || (c0.x > c0.w && c1.x > c1.w && c2.x > c2.w)
+            || (c0.y < -c0.w && c1.y < -c1.w && c2.y < -c2.w)
+            || (c0.y > c0.w && c1.y > c1.w && c2.y > c2.w)
+            || (c0.z < 0.0f && c1.z < 0.0f && c2.z < 0.0f)
+            || (c0.z > c0.w && c1.z > c1.w && c2.z > c2.w);
+
+        // Clip-space homogeneous backface/degenerate culling matching FrontCounterClockwise = 1.
+        if (!cull && c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f)
+        {
+            const float2 ndc0 = c0.xy / c0.w;
+            const float2 ndc1 = c1.xy / c1.w;
+            const float2 ndc2 = c2.xy / c2.w;
+            const float det = (ndc1.x - ndc0.x) * (ndc2.y - ndc0.y)
+                - (ndc1.y - ndc0.y) * (ndc2.x - ndc0.x);
+            const bool cullOff = (_RendererListIndex & VIVIDRENDERERLISTID_CULL_OFF) != 0u;
+            const bool cullFront = (_RendererListIndex & VIVIDRENDERERLISTID_CULL_FRONT) != 0u;
+            if (det == 0.0f)
+            {
+                cull = true;
+            }
+            else if (!cullOff)
+            {
+                // FrontCounterClockwise = 1 in clip space (+Y up): CCW has det > 0.
+                cull = cullFront ? (det > 0.0f) : (det < 0.0f);
+            }
+        }
 
         VividVisibilityBufferValue visibilityBufferValue;
         visibilityBufferValue.InstanceID = renderRequest.InstanceID_LOD;
@@ -133,6 +173,7 @@ void MeshMain(
         visibilityBufferValue.IndexID = firstIndex;
         outputPrimitives[groupThreadID].visibilityValue =
             PackVisibilityBufferValue(visibilityBufferValue);
+        outputPrimitives[groupThreadID].cullPrimitive = cull;
     }
 }
 

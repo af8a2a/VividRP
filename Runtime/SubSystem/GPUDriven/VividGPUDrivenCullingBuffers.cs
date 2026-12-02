@@ -41,6 +41,16 @@ namespace VividRP.Runtime.GPUDriven
         private GraphicsBuffer m_RecoveredMeshletRenderRequestsBuffer;
         private GraphicsBuffer m_RecoveredRendererListMeshletCountsBuffer;
         private GraphicsBuffer m_RecoveredMeshletIndirectDrawArgsBuffer;
+        private GraphicsBuffer m_OccludedInstanceTasksBuffer;
+        private GraphicsBuffer m_OccludedInstanceArgsBuffer;
+        private GraphicsBuffer m_OccludedHierarchyNodeTasksBuffer;
+        private GraphicsBuffer m_OccludedHierarchyNodeArgsBuffer;
+        private GraphicsBuffer m_SwVisibleMeshletRenderRequestsBuffer;
+        private GraphicsBuffer m_SwVisibleMeshletCounterBuffer;
+        private GraphicsBuffer m_SwVisibleMeshletIndirectDispatchArgsBuffer;
+        private GraphicsBuffer m_SwRecoveredMeshletRenderRequestsBuffer;
+        private GraphicsBuffer m_SwRecoveredMeshletCounterBuffer;
+        private GraphicsBuffer m_SwRecoveredMeshletIndirectDispatchArgsBuffer;
         private bool m_IsDisposed;
 
         public VividGPUDrivenCullingBuffers(bool supportsOcclusion = true)
@@ -100,6 +110,30 @@ namespace VividRP.Runtime.GPUDriven
         public GraphicsBuffer RecoveredRendererListMeshletCountsBuffer => m_RecoveredRendererListMeshletCountsBuffer;
 
         public GraphicsBuffer RecoveredMeshletIndirectDrawArgsBuffer => m_RecoveredMeshletIndirectDrawArgsBuffer;
+
+        public GraphicsBuffer OccludedInstanceTasksBuffer => m_OccludedInstanceTasksBuffer;
+
+        public GraphicsBuffer OccludedInstanceArgsBuffer => m_OccludedInstanceArgsBuffer;
+
+        public GraphicsBuffer OccludedHierarchyNodeTasksBuffer => m_OccludedHierarchyNodeTasksBuffer;
+
+        public GraphicsBuffer OccludedHierarchyNodeArgsBuffer => m_OccludedHierarchyNodeArgsBuffer;
+
+        public GraphicsBuffer SwVisibleMeshletRenderRequestsBuffer => m_SwVisibleMeshletRenderRequestsBuffer;
+
+        public GraphicsBuffer SwVisibleMeshletCounterBuffer => m_SwVisibleMeshletCounterBuffer;
+
+        public GraphicsBuffer SwVisibleMeshletIndirectDispatchArgsBuffer => m_SwVisibleMeshletIndirectDispatchArgsBuffer;
+
+        public GraphicsBuffer SwRecoveredMeshletRenderRequestsBuffer => m_SwRecoveredMeshletRenderRequestsBuffer;
+
+        public GraphicsBuffer SwRecoveredMeshletCounterBuffer => m_SwRecoveredMeshletCounterBuffer;
+
+        public GraphicsBuffer SwRecoveredMeshletIndirectDispatchArgsBuffer => m_SwRecoveredMeshletIndirectDispatchArgsBuffer;
+
+        public int MaxOccludedInstanceCount => m_OccludedInstanceTasksBuffer?.count ?? 0;
+
+        public int MaxOccludedHierarchyNodeCount => m_OccludedHierarchyNodeTasksBuffer?.count ?? 0;
 
         public GraphicsBuffer VSMLodTraversalTasks => m_VSMLodTraversalTasks;
 
@@ -255,6 +289,69 @@ namespace VividRP.Runtime.GPUDriven
                     Mathf.Max(1, RasterBinCount),
                     "VividGPUDriven_RecoveredMeshletIndirectDrawArgs"
                 );
+                EnsureStructuredBuffer(
+                    ref m_OccludedInstanceTasksBuffer,
+                    Mathf.Max(1, sceneData.InstanceCount),
+                    sizeof(uint) * 2,
+                    "VividGPUDriven_OccludedInstanceTasks"
+                );
+                EnsureStructuredBuffer(
+                    ref m_OccludedInstanceArgsBuffer,
+                    4,
+                    sizeof(uint),
+                    GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments,
+                    "VividGPUDriven_OccludedInstanceArgs"
+                );
+                EnsureStructuredBuffer(
+                    ref m_OccludedHierarchyNodeTasksBuffer,
+                    Mathf.Max(1, MultiplyCapacity(MaxMeshletListBuildJobCount, 2)),
+                    sizeof(uint) * 2,
+                    "VividGPUDriven_OccludedHierarchyNodeTasks"
+                );
+                EnsureStructuredBuffer(
+                    ref m_OccludedHierarchyNodeArgsBuffer,
+                    4,
+                    sizeof(uint),
+                    GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments,
+                    "VividGPUDriven_OccludedHierarchyNodeArgs"
+                );
+                EnsureStructuredBuffer(
+                    ref m_SwVisibleMeshletRenderRequestsBuffer,
+                    MaxVisibleMeshletRenderRequestCount,
+                    UnsafeUtility.SizeOf<VividMeshletRenderRequestPacked>(),
+                    "VividGPUDriven_SwVisibleMeshletRenderRequests"
+                );
+                EnsureStructuredBuffer(
+                    ref m_SwVisibleMeshletCounterBuffer,
+                    1,
+                    sizeof(uint),
+                    "VividGPUDriven_SwVisibleMeshletCounter"
+                );
+                EnsureIndirectArgsBuffer(
+                    ref m_SwVisibleMeshletIndirectDispatchArgsBuffer,
+                    "VividGPUDriven_SwVisibleMeshletIndirectDispatchArgs"
+                );
+                EnsureStructuredBuffer(
+                    ref m_SwRecoveredMeshletRenderRequestsBuffer,
+                    MaxVisibleMeshletRenderRequestCount,
+                    UnsafeUtility.SizeOf<VividMeshletRenderRequestPacked>(),
+                    "VividGPUDriven_SwRecoveredMeshletRenderRequests"
+                );
+                EnsureStructuredBuffer(
+                    ref m_SwRecoveredMeshletCounterBuffer,
+                    1,
+                    sizeof(uint),
+                    "VividGPUDriven_SwRecoveredMeshletCounter"
+                );
+                EnsureIndirectArgsBuffer(
+                    ref m_SwRecoveredMeshletIndirectDispatchArgsBuffer,
+                    "VividGPUDriven_SwRecoveredMeshletIndirectDispatchArgs"
+                );
+                if (!m_InitialVSMLodTraversalArgs.IsCreated)
+                {
+                    m_InitialVSMLodTraversalArgs = new NativeArray<uint>(4, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+                    m_InitialVSMLodTraversalArgs[1] = m_InitialVSMLodTraversalArgs[2] = 1u;
+                }
             }
         }
 
@@ -373,6 +470,12 @@ namespace VividRP.Runtime.GPUDriven
             EnsureStructuredBuffer(ref m_VSMLodTraversalArgs, 4, sizeof(uint),
                 GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments,
                 "VividVSM_LODTraversalArgs");
+            if (SupportsOcclusion)
+            {
+                EnsureStructuredBuffer(ref m_OccludedInstanceTasksBuffer,
+                    Mathf.Max(1, MultiplyCapacity(instanceDispatchCount, cullingContextCount)), sizeof(uint) * 2,
+                    "VividGPUDriven_OccludedInstanceTasks");
+            }
             if (!m_InitialVSMLodTraversalArgs.IsCreated)
             {
                 m_InitialVSMLodTraversalArgs = new NativeArray<uint>(4, Allocator.Persistent, NativeArrayOptions.ClearMemory);
@@ -403,6 +506,37 @@ namespace VividRP.Runtime.GPUDriven
                 cmd.SetBufferData(OccludedMeshletIndirectDispatchArgsBuffer, m_InitialIndirectDispatchArgsUpload);
                 cmd.SetBufferData(RecoveredRendererListMeshletCountsBuffer, m_ZeroRendererListCountsUpload);
                 cmd.SetBufferData(RecoveredMeshletIndirectDrawArgsBuffer, m_ZeroIndirectDrawArgsWordsUpload);
+                cmd.SetBufferData(OccludedInstanceArgsBuffer, m_InitialVSMLodTraversalArgs);
+                cmd.SetBufferData(OccludedHierarchyNodeArgsBuffer, m_InitialVSMLodTraversalArgs);
+                cmd.SetBufferData(SwVisibleMeshletCounterBuffer, m_ZeroUintUpload);
+                cmd.SetBufferData(SwVisibleMeshletIndirectDispatchArgsBuffer, m_InitialIndirectDispatchArgsUpload);
+                cmd.SetBufferData(SwRecoveredMeshletCounterBuffer, m_ZeroUintUpload);
+                cmd.SetBufferData(SwRecoveredMeshletIndirectDispatchArgsBuffer, m_InitialIndirectDispatchArgsUpload);
+            }
+        }
+
+        public void ResetForOcclusionRecovery(CommandBuffer cmd)
+        {
+            ThrowIfDisposed();
+
+            if (cmd == null)
+            {
+                throw new ArgumentNullException(nameof(cmd));
+            }
+
+            if (m_VSMLodTraversalArgs != null)
+                cmd.SetBufferData(m_VSMLodTraversalArgs, m_InitialVSMLodTraversalArgs);
+            cmd.SetBufferData(MeshletListBuildJobCounterBuffer, m_ZeroUintUpload);
+            cmd.SetBufferData(MeshletListBuildIndirectArgsBuffer, m_InitialIndirectDispatchArgsUpload);
+            cmd.SetBufferData(GPUMeshletCullingIndirectDispatchArgsBuffer, m_InitialIndirectDispatchArgsUpload);
+            cmd.SetBufferData(VisibleMeshletRenderRequestCounterBuffer, m_ZeroUintUpload);
+            cmd.SetBufferData(VisibleRendererListMeshletCountsBuffer, m_ZeroRendererListCountsUpload);
+            if (SupportsOcclusion)
+            {
+                cmd.SetBufferData(RecoveredRendererListMeshletCountsBuffer, m_ZeroRendererListCountsUpload);
+                cmd.SetBufferData(RecoveredMeshletIndirectDrawArgsBuffer, m_ZeroIndirectDrawArgsWordsUpload);
+                cmd.SetBufferData(SwRecoveredMeshletCounterBuffer, m_ZeroUintUpload);
+                cmd.SetBufferData(SwRecoveredMeshletIndirectDispatchArgsBuffer, m_InitialIndirectDispatchArgsUpload);
             }
         }
 
@@ -464,6 +598,16 @@ namespace VividRP.Runtime.GPUDriven
             m_RecoveredMeshletRenderRequestsBuffer?.Dispose();
             m_RecoveredRendererListMeshletCountsBuffer?.Dispose();
             m_RecoveredMeshletIndirectDrawArgsBuffer?.Dispose();
+            m_OccludedInstanceTasksBuffer?.Dispose();
+            m_OccludedInstanceArgsBuffer?.Dispose();
+            m_OccludedHierarchyNodeTasksBuffer?.Dispose();
+            m_OccludedHierarchyNodeArgsBuffer?.Dispose();
+            m_SwVisibleMeshletRenderRequestsBuffer?.Dispose();
+            m_SwVisibleMeshletCounterBuffer?.Dispose();
+            m_SwVisibleMeshletIndirectDispatchArgsBuffer?.Dispose();
+            m_SwRecoveredMeshletRenderRequestsBuffer?.Dispose();
+            m_SwRecoveredMeshletCounterBuffer?.Dispose();
+            m_SwRecoveredMeshletIndirectDispatchArgsBuffer?.Dispose();
             DisposeNativeArray(ref m_CullingContextUpload);
             DisposeNativeArray(ref m_LodSelectionContextUpload);
             DisposeNativeArray(ref m_InitialIndirectDispatchArgsUpload);
@@ -488,6 +632,16 @@ namespace VividRP.Runtime.GPUDriven
             m_RecoveredMeshletRenderRequestsBuffer = null;
             m_RecoveredRendererListMeshletCountsBuffer = null;
             m_RecoveredMeshletIndirectDrawArgsBuffer = null;
+            m_OccludedInstanceTasksBuffer = null;
+            m_OccludedInstanceArgsBuffer = null;
+            m_OccludedHierarchyNodeTasksBuffer = null;
+            m_OccludedHierarchyNodeArgsBuffer = null;
+            m_SwVisibleMeshletRenderRequestsBuffer = null;
+            m_SwVisibleMeshletCounterBuffer = null;
+            m_SwVisibleMeshletIndirectDispatchArgsBuffer = null;
+            m_SwRecoveredMeshletRenderRequestsBuffer = null;
+            m_SwRecoveredMeshletCounterBuffer = null;
+            m_SwRecoveredMeshletIndirectDispatchArgsBuffer = null;
             MaxMeshletListBuildJobCount = 0;
             MaxVisibleMeshletRenderRequestCount = 0;
             CullingContextCount = 0;

@@ -52,6 +52,39 @@ namespace VividRP.Editor.Tests
             Assert.That(frameData.occlusionCullingEnabled, Is.False);
             Assert.That(frameData.occlusionHistoryValid, Is.False);
             Assert.That(frameData.occlusionObservationMode, Is.False);
+            Assert.That(frameData.occludedInstanceTasksBuffer, Is.Null);
+            Assert.That(frameData.occludedInstanceArgsBuffer, Is.Null);
+            Assert.That(frameData.occludedHierarchyNodeTasksBuffer, Is.Null);
+            Assert.That(frameData.occludedHierarchyNodeArgsBuffer, Is.Null);
+            Assert.That(frameData.softwareRasterizationEnabled, Is.False);
+            Assert.That(frameData.softwareRasterMaxClusterPixels, Is.Zero);
+            Assert.That(frameData.swVisibleMeshletRenderRequestsBuffer, Is.Null);
+            Assert.That(frameData.swRecoveredMeshletRenderRequestsBuffer, Is.Null);
+        }
+
+        [Test]
+        public void GPUDrivenSettingsVolume_ResolvesSoftwareRasterDefaultsAndOverrides()
+        {
+            var defaults = GPUDrivenSettingsVolume.ResolveSettings(null);
+            Assert.That(defaults.enableSoftwareRasterization, Is.EqualTo(VividGPUDrivenDefaults.EnableSoftwareRasterization));
+            Assert.That(defaults.softwareRasterMaxClusterPixels, Is.EqualTo(VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels));
+
+            var volume = ScriptableObject.CreateInstance<GPUDrivenSettingsVolume>();
+            try
+            {
+                volume.active = true;
+                volume.enableSoftwareRasterization.Override(false);
+                volume.softwareRasterMaxClusterPixels.Override(48.0f);
+
+                var resolved = GPUDrivenSettingsVolume.ResolveSettings(volume);
+                Assert.That(resolved.enableSoftwareRasterization, Is.False);
+                Assert.That(resolved.softwareRasterMaxClusterPixels, Is.EqualTo(48.0f));
+                Assert.That(volume.IsActive(), Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(volume);
+            }
         }
     }
 }

@@ -101,6 +101,23 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _OcclusionTestMode = Shader.PropertyToID(nameof(_OcclusionTestMode));
         public static readonly int _OcclusionDepthBias = Shader.PropertyToID(nameof(_OcclusionDepthBias));
         public static readonly int _OccludedMeshletCapacity = Shader.PropertyToID(nameof(_OccludedMeshletCapacity));
+        public static readonly int _OccludedInstanceTasks = Shader.PropertyToID(nameof(_OccludedInstanceTasks));
+        public static readonly int _OccludedInstanceArgs = Shader.PropertyToID(nameof(_OccludedInstanceArgs));
+        public static readonly int _OccludedInstanceCapacity = Shader.PropertyToID(nameof(_OccludedInstanceCapacity));
+        public static readonly int _OccludedHierarchyNodeTasks = Shader.PropertyToID(nameof(_OccludedHierarchyNodeTasks));
+        public static readonly int _OccludedHierarchyNodeArgs = Shader.PropertyToID(nameof(_OccludedHierarchyNodeArgs));
+        public static readonly int _OccludedHierarchyNodeCapacity = Shader.PropertyToID(nameof(_OccludedHierarchyNodeCapacity));
+        public static readonly int _SwRasterEnabled = Shader.PropertyToID(nameof(_SwRasterEnabled));
+        public static readonly int _SwRasterMaxClusterPixels = Shader.PropertyToID(nameof(_SwRasterMaxClusterPixels));
+        public static readonly int _SwRasterViewportSize = Shader.PropertyToID(nameof(_SwRasterViewportSize));
+        public static readonly int _SwRasterViewProjectionMatrix = Shader.PropertyToID(nameof(_SwRasterViewProjectionMatrix));
+        public static readonly int _SwProjectionFlipSign = Shader.PropertyToID(nameof(_SwProjectionFlipSign));
+        public static readonly int _SwVisibleMeshletRenderRequests = Shader.PropertyToID(nameof(_SwVisibleMeshletRenderRequests));
+        public static readonly int _SwVisibleMeshletCounter = Shader.PropertyToID(nameof(_SwVisibleMeshletCounter));
+        public static readonly int _SwVisibleMeshletIndirectDispatchArgs = Shader.PropertyToID(nameof(_SwVisibleMeshletIndirectDispatchArgs));
+        public static readonly int _SwVisibleMeshletCapacity = Shader.PropertyToID(nameof(_SwVisibleMeshletCapacity));
+        public static readonly int _SwDepthBuffer = Shader.PropertyToID(nameof(_SwDepthBuffer));
+        public static readonly int _SwVisPackedBuffer = Shader.PropertyToID(nameof(_SwVisPackedBuffer));
         public static readonly int _ForcedMeshLODNodeDepth = Shader.PropertyToID(nameof(_ForcedMeshLODNodeDepth));
         public static readonly int _MeshLODErrorThreshold = Shader.PropertyToID(nameof(_MeshLODErrorThreshold));
     }

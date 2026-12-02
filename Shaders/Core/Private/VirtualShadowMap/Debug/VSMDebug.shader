@@ -326,7 +326,6 @@ Shader "Hidden/VividRP/VSMDebug"
             StructuredBuffer<uint4> _VSMPrototypePageMetadata;
             StructuredBuffer<uint> _VSMPageRequestFlags;
             StructuredBuffer<uint> _VSMPrototypeAllocatorCounters;
-            StructuredBuffer<VividVSMProjection> _VSMProjections;
             StructuredBuffer<uint4> _VSMPagePressure;
             float4 _VSMDebugPageLayout; // physPagesPerRow, totalEntries, physicalCapacity, 0
             float4 _VSMDebugLocalInfo;  // dirCount, projCount, focusedLocalIndex (-1 = all), physicalCapacity

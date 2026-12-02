@@ -113,6 +113,8 @@ namespace VividRP.Runtime.GPUDriven
 
         public int CullingContextCount { get; private set; }
 
+        public int RasterBinCount { get; private set; } = RendererListCount;
+
         public void EnsureCapacity(VividGPUDrivenSceneData sceneData)
         {
             EnsureCapacity(sceneData, 1);
@@ -142,6 +144,9 @@ namespace VividRP.Runtime.GPUDriven
             MaxMeshletListBuildJobCount = VividGPUDrivenCullingCapacityUtility.GetMaxMeshletListBuildJobCount(sceneData);
             MaxVisibleMeshletRenderRequestCount = VividGPUDrivenCullingCapacityUtility.GetMaxVisibleMeshletRenderRequestCount(sceneData);
             CullingContextCount = cullingContextCount;
+            RasterBinCount = cullingContextCount == 1 && SupportsOcclusion
+                ? Mathf.Max(RendererListCount, sceneData.MainViewRasterBinCount)
+                : RendererListCount;
 
             int totalMeshletListBuildJobCount = MultiplyCapacity(
                 MaxMeshletListBuildJobCount,
@@ -149,7 +154,7 @@ namespace VividRP.Runtime.GPUDriven
             int totalVisibleMeshletRenderRequestCount = MultiplyCapacity(
                 MaxVisibleMeshletRenderRequestCount,
                 cullingContextCount);
-            int totalRendererListCount = MultiplyCapacity(RendererListCount, cullingContextCount);
+            int totalRendererListCount = MultiplyCapacity(RasterBinCount, cullingContextCount);
 
             EnsureUploadCapacity(cullingContextCount, totalRendererListCount);
             UpdateInitialIndirectDispatchArgs(cullingContextCount);
@@ -241,13 +246,13 @@ namespace VividRP.Runtime.GPUDriven
                 );
                 EnsureStructuredBuffer(
                     ref m_RecoveredRendererListMeshletCountsBuffer,
-                    Mathf.Max(1, (int) VividRendererListID.Count),
+                    Mathf.Max(1, RasterBinCount),
                     sizeof(uint),
                     "VividGPUDriven_RecoveredRendererListMeshletCounts"
                 );
                 EnsureIndirectDrawArgsBuffer(
                     ref m_RecoveredMeshletIndirectDrawArgsBuffer,
-                    Mathf.Max(1, (int) VividRendererListID.Count),
+                    Mathf.Max(1, RasterBinCount),
                     "VividGPUDriven_RecoveredMeshletIndirectDrawArgs"
                 );
             }
@@ -486,6 +491,7 @@ namespace VividRP.Runtime.GPUDriven
             MaxMeshletListBuildJobCount = 0;
             MaxVisibleMeshletRenderRequestCount = 0;
             CullingContextCount = 0;
+            RasterBinCount = RendererListCount;
             m_IsDisposed = true;
         }
 

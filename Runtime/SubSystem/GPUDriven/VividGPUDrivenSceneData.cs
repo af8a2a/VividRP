@@ -50,7 +50,8 @@ namespace VividRP.Runtime.GPUDriven
             int parameterStrideInWords,
             int resourceCount,
             bool requiresProgrammableVisibilityRaster,
-            VividSlabProgramDescriptor descriptor)
+            VividSlabProgramDescriptor descriptor,
+            int programmableRasterBinBase = 0)
         {
             ProgramID = programID;
             RasterShader = rasterShader;
@@ -61,6 +62,7 @@ namespace VividRP.Runtime.GPUDriven
             ResourceCount = resourceCount;
             RequiresProgrammableVisibilityRaster = requiresProgrammableVisibilityRaster;
             Descriptor = descriptor;
+            ProgrammableRasterBinBase = programmableRasterBinBase;
         }
 
         internal VividMaterialProgramID ProgramID { get; }
@@ -72,14 +74,22 @@ namespace VividRP.Runtime.GPUDriven
         internal int ResourceCount { get; }
         internal bool RequiresProgrammableVisibilityRaster { get; }
         internal VividSlabProgramDescriptor Descriptor { get; }
+        internal int ProgrammableRasterBinBase { get; }
     }
 
     public sealed class VividGPUDrivenSceneData
     {
+        internal const int MaxProgrammableRasterPrograms = 16;
+        internal const int CullSlotsPerProgrammableRasterProgram = 3;
+        internal const int MaxMainViewRasterBins =
+            (int)VividRendererListID.Count
+            + MaxProgrammableRasterPrograms * CullSlotsPerProgrammableRasterProgram;
+
         private readonly List<VividInstanceData> m_Instances = new();
         private readonly List<VividGPUDrivenInstanceSourceData> m_InstanceSources = new();
         private uint m_InstanceSourcesRevision;
         private readonly List<VividMaterialData> m_Materials = new();
+        private readonly List<uint> m_MaterialRasterBinBases = new();
         private readonly List<int> m_ShadowMaterialResourceCounts = new();
         private readonly List<VividDualSlabMaterialData> m_DualSlabMaterials = new();
         private readonly List<uint4> m_MaterialParameterLanes = new();
@@ -88,6 +98,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<VividMaterialProgramData> m_MaterialPrograms = new(
             GPUDrivenMaterialCompiler.CreateRuntimeProgramTable());
         private readonly List<VividDynamicSlabProgramBinding> m_DynamicSlabPrograms = new();
+        private int m_ProgrammableVisibilityRasterProgramCount;
         private readonly List<VividSurfaceBindingData> m_SurfaceBindings = new();
         private readonly List<VividTerrainMaterialData> m_TerrainMaterials = new();
         private readonly List<VividTerrainLayerGPUData> m_TerrainLayers = new();
@@ -191,6 +202,15 @@ namespace VividRP.Runtime.GPUDriven
                 ? cs.FindKernel(descriptor.ResolveKernelName)
                 : -1;
             LocalKeyword vtKeyword = VividGPUDrivenSystem.ResolveTextureBackendKeyword(cs);
+            int programmableRasterBinBase = 0;
+            if (descriptor.RequiresProgrammableVisibilityRaster
+                && m_ProgrammableVisibilityRasterProgramCount < MaxProgrammableRasterPrograms)
+            {
+                programmableRasterBinBase = (int)VividRendererListID.Count
+                    + m_ProgrammableVisibilityRasterProgramCount * CullSlotsPerProgrammableRasterProgram;
+                m_ProgrammableVisibilityRasterProgramCount++;
+            }
+
             m_DynamicSlabPrograms.Add(new VividDynamicSlabProgramBinding(
                 programID,
                 descriptor.RasterShader,
@@ -200,9 +220,20 @@ namespace VividRP.Runtime.GPUDriven
                 descriptor.ParameterStrideInWords,
                 descriptor.ResourceCount,
                 descriptor.RequiresProgrammableVisibilityRaster,
-                descriptor));
+                descriptor,
+                programmableRasterBinBase));
             return programID;
         }
+
+        internal int ProgrammableVisibilityRasterProgramCount => m_ProgrammableVisibilityRasterProgramCount;
+
+        internal int MainViewRasterBinCount =>
+            (int)VividRendererListID.Count
+            + m_ProgrammableVisibilityRasterProgramCount * CullSlotsPerProgrammableRasterProgram;
+
+        internal int MaterialRasterBinBaseCount => m_MaterialRasterBinBases.Count;
+
+        internal List<uint> MutableMaterialRasterBinBases => m_MaterialRasterBinBases;
 
         public IReadOnlyList<VividSurfaceBindingData> SurfaceBindings => m_SurfaceBindings;
 
@@ -506,6 +537,7 @@ namespace VividRP.Runtime.GPUDriven
             VividMaterialProgramData[] runtimePrograms =
                 GPUDrivenMaterialCompiler.CreateRuntimeProgramTable();
             m_Materials.Clear();
+            m_MaterialRasterBinBases.Clear();
             m_ShadowMaterialResourceCounts.Clear();
             m_DualSlabMaterials.Clear();
             m_MaterialParameterLanes.Clear();
@@ -514,6 +546,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MaterialPrograms.Clear();
             m_MaterialPrograms.AddRange(runtimePrograms);
             m_DynamicSlabPrograms.Clear();
+            m_ProgrammableVisibilityRasterProgramCount = 0;
             m_ActiveDirectProgramBinMask = 0ul;
             m_HasActiveOverflowProgramBin = false;
             m_ActiveMaterialBinsSyncedHeaderCount = 0;
@@ -531,6 +564,7 @@ namespace VividRP.Runtime.GPUDriven
 
             int materialIndex = m_Materials.Count;
             int shadowResourceCount = 0;
+            uint rasterBinBase = 0u;
             bool usesLegacyParameterLayout =
                 runtimeHeader.ProgramID == VividMaterialProgramID.Invalid;
             if (runtimeHeader.ProgramID != VividMaterialProgramID.Invalid)
@@ -565,6 +599,10 @@ namespace VividRP.Runtime.GPUDriven
                     parameterLaneCount = (uint)((dynamicBinding.ParameterStrideInWords + 3) / 4);
                     resourceRecordCount = (uint)dynamicBinding.ResourceCount;
                     shadowResourceCount = dynamicBinding.ResourceCount;
+                    if (dynamicBinding.ProgrammableRasterBinBase >= (int)VividRendererListID.Count)
+                    {
+                        rasterBinBase = (uint)dynamicBinding.ProgrammableRasterBinBase;
+                    }
                 }
                 else
                 {
@@ -604,6 +642,7 @@ namespace VividRP.Runtime.GPUDriven
                     nameof(runtimeHeader));
             }
             m_Materials.Add(materialData);
+            m_MaterialRasterBinBases.Add(rasterBinBase);
             m_MaterialRuntimeHeaders.Add(runtimeHeader);
             m_ShadowMaterialResourceCounts.Add(shadowResourceCount);
             RecordActiveMaterialBin(runtimeHeader.ProgramID);

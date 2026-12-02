@@ -18,6 +18,7 @@ namespace VividRP.Runtime.GPUDriven
         private GraphicsBuffer m_MaterialResourceDataBuffer;
         private GraphicsBuffer m_MaterialRuntimeHeaderBuffer;
         private GraphicsBuffer m_MaterialProgramBuffer;
+        private GraphicsBuffer m_MaterialRasterBinBaseBuffer;
         private GraphicsBuffer m_SurfaceBindingDataBuffer;
         private GraphicsBuffer m_TerrainMaterialDataBuffer;
         private GraphicsBuffer m_TerrainLayerDataBuffer;
@@ -47,6 +48,8 @@ namespace VividRP.Runtime.GPUDriven
         public GraphicsBuffer MaterialRuntimeHeaderBuffer => m_MaterialRuntimeHeaderBuffer;
 
         public GraphicsBuffer MaterialProgramBuffer => m_MaterialProgramBuffer;
+
+        public GraphicsBuffer MaterialRasterBinBaseBuffer => m_MaterialRasterBinBaseBuffer;
 
         public GraphicsBuffer SurfaceBindingDataBuffer => m_SurfaceBindingDataBuffer;
 
@@ -80,6 +83,8 @@ namespace VividRP.Runtime.GPUDriven
         public int MaterialRuntimeHeaderCount { get; private set; }
 
         public int MaterialProgramCount { get; private set; }
+
+        public int MaterialRasterBinBaseCount { get; private set; }
 
         public int SurfaceBindingCount { get; private set; }
 
@@ -117,6 +122,7 @@ namespace VividRP.Runtime.GPUDriven
             MaterialResourceCount = sceneData.MaterialResourceCount;
             MaterialRuntimeHeaderCount = sceneData.MaterialRuntimeHeaderCount;
             MaterialProgramCount = sceneData.MaterialProgramCount;
+            MaterialRasterBinBaseCount = sceneData.MaterialRasterBinBaseCount;
             SurfaceBindingCount = sceneData.SurfaceBindingCount;
             TerrainMaterialCount = sceneData.TerrainMaterialCount;
             TerrainLayerCount = sceneData.TerrainLayerCount;
@@ -185,6 +191,12 @@ namespace VividRP.Runtime.GPUDriven
                     sceneData.MutableMaterialPrograms,
                     UnsafeUtility.SizeOf<VividMaterialProgramData>(),
                     "VividGPUDriven_MaterialPrograms"
+                );
+                UploadStructuredBuffer(
+                    ref m_MaterialRasterBinBaseBuffer,
+                    sceneData.MutableMaterialRasterBinBases,
+                    sizeof(uint),
+                    "VividGPUDriven_MaterialRasterBinBase"
                 );
                 UploadStructuredBuffer(
                     ref m_SurfaceBindingDataBuffer,
@@ -279,6 +291,7 @@ namespace VividRP.Runtime.GPUDriven
                 VividGPUDrivenShaderIDs._MaterialRuntimeHeaders,
                 MaterialRuntimeHeaderBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._MaterialPrograms, MaterialProgramBuffer);
+            cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._MaterialRasterBinBase, MaterialRasterBinBaseBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._SurfaceBindingData, SurfaceBindingDataBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._TerrainMaterialData, TerrainMaterialDataBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._TerrainLayerData, TerrainLayerDataBuffer);
@@ -306,6 +319,9 @@ namespace VividRP.Runtime.GPUDriven
             cmd.SetGlobalInteger(
                 VividGPUDrivenShaderIDs._MaterialProgramCount,
                 MaterialProgramCount);
+            cmd.SetGlobalInteger(
+                VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                MaterialRasterBinBaseCount);
             cmd.SetGlobalInteger(VividGPUDrivenShaderIDs._SurfaceBindingDataCount, SurfaceBindingCount);
             cmd.SetGlobalInteger(VividGPUDrivenShaderIDs._TerrainMaterialDataCount, TerrainMaterialCount);
             cmd.SetGlobalInteger(VividGPUDrivenShaderIDs._TerrainLayerDataCount, TerrainLayerCount);
@@ -331,6 +347,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MaterialResourceDataBuffer?.Dispose();
             m_MaterialRuntimeHeaderBuffer?.Dispose();
             m_MaterialProgramBuffer?.Dispose();
+            m_MaterialRasterBinBaseBuffer?.Dispose();
             m_SurfaceBindingDataBuffer?.Dispose();
             m_TerrainMaterialDataBuffer?.Dispose();
             m_TerrainLayerDataBuffer?.Dispose();
@@ -349,6 +366,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MaterialResourceDataBuffer = null;
             m_MaterialRuntimeHeaderBuffer = null;
             m_MaterialProgramBuffer = null;
+            m_MaterialRasterBinBaseBuffer = null;
             m_SurfaceBindingDataBuffer = null;
             m_TerrainMaterialDataBuffer = null;
             m_TerrainLayerDataBuffer = null;
@@ -485,6 +503,10 @@ namespace VividRP.Runtime.GPUDriven
                        m_MaterialProgramBuffer,
                        sceneData.MaterialProgramCount,
                        UnsafeUtility.SizeOf<VividMaterialProgramData>()) ||
+                   !IsStructuredBufferCompatible(
+                       m_MaterialRasterBinBaseBuffer,
+                       sceneData.MaterialRasterBinBaseCount,
+                       sizeof(uint)) ||
                    !IsStructuredBufferCompatible(
                        m_SurfaceBindingDataBuffer,
                        sceneData.SurfaceBindingCount,

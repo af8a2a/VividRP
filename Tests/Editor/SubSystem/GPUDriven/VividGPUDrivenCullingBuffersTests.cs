@@ -424,6 +424,80 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void EnsureCapacity_ExpandsMainViewRasterBins_ForProgrammableVisibilityRasterPrograms()
+        {
+            var descriptor = ScriptableObject.CreateInstance<VividSlabProgramDescriptor>();
+            try
+            {
+                descriptor.Apply(
+                    rasterShader: null,
+                    resolveComputeShader: null,
+                    resolveKernelName: VividSlabProgramDescriptor.DefaultResolveKernelName,
+                    shaderName: "VividRP/Material/TestProgrammableRasterBin",
+                    baseTemplateAssetPath: string.Empty,
+                    linkedGraphAssetPath: string.Empty,
+                    estimatedSubstrateBytesPerPixel: 32,
+                    parameterStrideInWords: 0,
+                    parameters: System.Array.Empty<VividSlabParameterSlot>(),
+                    resources: System.Array.Empty<VividSlabResourceSlot>(),
+                    hasLinkedGraphSurface: false,
+                    hasCustomSurfaceHook: true,
+                    sourceContentHash: 0x12345678u,
+                    hasImportErrors: false,
+                    diagnostics: System.Array.Empty<string>(),
+                    hasCustomCoverage: true,
+                    hasVertexOffset: true);
+
+                var sceneData = new VividGPUDrivenSceneData();
+                VividMaterialProgramID dynamicProgramId = sceneData.RegisterDynamicSlabProgram(descriptor);
+                int progMaterialIndex = sceneData.AddMaterial(
+                    new VividMaterialData { RendererListID = VividRendererListID.CullOff },
+                    new VividMaterialRuntimeHeader
+                    {
+                        ProgramID = dynamicProgramId,
+                        ParameterAddress = 0u,
+                        ResourceBindingAddress = 0u,
+                    });
+                int standardMaterialIndex = sceneData.AddMaterial(
+                    new VividMaterialData { RendererListID = VividRendererListID.Default },
+                    new VividMaterialRuntimeHeader
+                    {
+                        ProgramID = VividMaterialProgramID.Invalid,
+                        ParameterAddress = 1u,
+                        ResourceBindingAddress = 0u,
+                    });
+
+                int expectedMainBins = (int)VividRendererListID.Count
+                    + VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram;
+                Assert.That(sceneData.ProgrammableVisibilityRasterProgramCount, Is.EqualTo(1));
+                Assert.That(sceneData.MainViewRasterBinCount, Is.EqualTo(expectedMainBins));
+                Assert.That(
+                    sceneData.MutableMaterialRasterBinBases[progMaterialIndex],
+                    Is.EqualTo((uint)VividRendererListID.Count));
+                Assert.That(sceneData.MutableMaterialRasterBinBases[standardMaterialIndex], Is.EqualTo(0u));
+
+                using var mainBuffers = new VividGPUDrivenCullingBuffers(supportsOcclusion: true);
+                mainBuffers.EnsureCapacity(sceneData, 1);
+                Assert.That(mainBuffers.RasterBinCount, Is.EqualTo(expectedMainBins));
+                Assert.That(mainBuffers.VisibleRendererListMeshletCountsBuffer.count, Is.EqualTo(expectedMainBins));
+                Assert.That(mainBuffers.VisibleMeshletIndirectDrawArgsBuffer.count, Is.EqualTo(expectedMainBins * 4));
+                Assert.That(mainBuffers.RecoveredRendererListMeshletCountsBuffer.count, Is.EqualTo(expectedMainBins));
+                Assert.That(mainBuffers.RecoveredMeshletIndirectDrawArgsBuffer.count, Is.EqualTo(expectedMainBins * 4));
+
+                using var vsmBuffers = new VividGPUDrivenCullingBuffers(supportsOcclusion: false);
+                vsmBuffers.EnsureCapacity(sceneData, 4);
+                Assert.That(vsmBuffers.RasterBinCount, Is.EqualTo((int)VividRendererListID.Count));
+                Assert.That(
+                    vsmBuffers.VisibleMeshletIndirectDrawArgsBuffer.count,
+                    Is.EqualTo((int)VividRendererListID.Count * 4 * 4));
+            }
+            finally
+            {
+                Object.DestroyImmediate(descriptor);
+            }
+        }
+
+        [Test]
         public void BatchedOffsets_AreCascadeMajorAndDisjoint()
         {
             int rendererListCount = (int)VividRendererListID.Count;

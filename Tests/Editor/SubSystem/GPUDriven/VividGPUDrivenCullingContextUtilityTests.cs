@@ -292,6 +292,63 @@ namespace VividRP.Editor.Tests
             }
         }
 
+        [Test]
+        public void Build_UsesNonJitteredProjectionForLODSelection_AcrossTemporalJitterPhases()
+        {
+            GameObject cameraObject = null;
+
+            try
+            {
+                cameraObject = new GameObject("GPUDrivenJitteredCamera");
+                Camera camera = cameraObject.AddComponent<Camera>();
+                camera.nearClipPlane = 0.3f;
+                camera.farClipPlane = 500.0f;
+                camera.fieldOfView = 60.0f;
+                camera.aspect = 16.0f / 9.0f;
+                cameraObject.transform.SetPositionAndRotation(
+                    new Vector3(6.0f, 18.0f, -10.0f),
+                    Quaternion.Euler(43.0f, 304.0f, 1.5f));
+
+                Matrix4x4 nonJittered = Matrix4x4.Perspective(60.0f, 16.0f / 9.0f, 0.3f, 500.0f);
+                Matrix4x4 jitteredPhaseA = nonJittered;
+                jitteredPhaseA.m02 += 0.0012f;
+                jitteredPhaseA.m12 -= 0.0009f;
+                Matrix4x4 jitteredPhaseB = nonJittered;
+                jitteredPhaseB.m02 -= 0.0015f;
+                jitteredPhaseB.m12 += 0.0011f;
+
+                camera.SetProjectionMatrices(jitteredPhaseA, nonJittered);
+                camera.Build(
+                    VividInstancePassMask.Main,
+                    out VividGPUCullingContext cullingA,
+                    out VividGPULODSelectionContext lodA);
+
+                camera.SetProjectionMatrices(jitteredPhaseB, nonJittered);
+                camera.Build(
+                    VividInstancePassMask.Main,
+                    out VividGPUCullingContext cullingB,
+                    out VividGPULODSelectionContext lodB);
+                camera.BuildLODSelectionContext(out VividGPULODSelectionContext standaloneLod);
+
+                Matrix4x4 expectedLodVp = GL.GetGPUProjectionMatrix(nonJittered, true) * camera.worldToCameraMatrix;
+                Matrix4x4 expectedCullVpA = GL.GetGPUProjectionMatrix(jitteredPhaseA, true) * camera.worldToCameraMatrix;
+                Matrix4x4 expectedCullVpB = GL.GetGPUProjectionMatrix(jitteredPhaseB, true) * camera.worldToCameraMatrix;
+
+                AssertFloat4x4Approximately(cullingA.ViewProjectionMatrix, expectedCullVpA);
+                AssertFloat4x4Approximately(cullingB.ViewProjectionMatrix, expectedCullVpB);
+                AssertFloat4x4Approximately(lodA.ViewProjectionMatrix, expectedLodVp);
+                Assert.That(lodA.ViewProjectionMatrix, Is.EqualTo(lodB.ViewProjectionMatrix));
+                Assert.That(standaloneLod.ViewProjectionMatrix, Is.EqualTo(lodA.ViewProjectionMatrix));
+            }
+            finally
+            {
+                if (cameraObject != null)
+                {
+                    Object.DestroyImmediate(cameraObject);
+                }
+            }
+        }
+
         private static void AssertFloat4x4Approximately(float4x4 actual, Matrix4x4 expected)
         {
             Assert.That(actual.c0.x, Is.EqualTo(expected.m00).Within(0.0001f));

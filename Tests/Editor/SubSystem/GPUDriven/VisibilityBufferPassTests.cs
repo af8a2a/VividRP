@@ -84,12 +84,12 @@ namespace VividRP.Editor.Tests
 
                 Assert.That(visibilityTexture.desc.Width, Is.EqualTo(1024));
                 Assert.That(visibilityTexture.desc.Height, Is.EqualTo(576));
-                Assert.That(attributes0Texture.desc.Width, Is.EqualTo(1024));
-                Assert.That(attributes0Texture.desc.Height, Is.EqualTo(576));
-                Assert.That(attributes1Texture.desc.Width, Is.EqualTo(1024));
-                Assert.That(attributes1Texture.desc.Height, Is.EqualTo(576));
-                Assert.That(barycentricsTexture.desc.Width, Is.EqualTo(1024));
-                Assert.That(barycentricsTexture.desc.Height, Is.EqualTo(576));
+                Assert.That(attributes0Texture.desc.Width, Is.EqualTo(1));
+                Assert.That(attributes0Texture.desc.Height, Is.EqualTo(1));
+                Assert.That(attributes1Texture.desc.Width, Is.EqualTo(1));
+                Assert.That(attributes1Texture.desc.Height, Is.EqualTo(1));
+                Assert.That(barycentricsTexture.desc.Width, Is.EqualTo(1));
+                Assert.That(barycentricsTexture.desc.Height, Is.EqualTo(1));
                 Assert.That(depthTexture.desc.Width, Is.EqualTo(1024));
                 Assert.That(depthTexture.desc.Height, Is.EqualTo(576));
                 Assert.That(renderRequestsBuffer, Is.Null);
@@ -337,8 +337,59 @@ namespace VividRP.Editor.Tests
                 VividMeshShaderPlugin.CreateNativeRenderState(renderState);
 
             Assert.That(nativeRenderState.FrontCounterClockwise, Is.EqualTo(1u));
-            Assert.That(nativeRenderState.RenderTargetFormat1, Is.EqualTo(2u));
-            Assert.That(nativeRenderState.RenderTargetFormat2, Is.EqualTo(10u));
+            Assert.That(nativeRenderState.RenderTargetCount, Is.EqualTo(1u));
+            Assert.That(nativeRenderState.RenderTargetFormat0, Is.EqualTo(17u));
+            Assert.That(nativeRenderState.RenderTargetFormat1, Is.EqualTo(0u));
+            Assert.That(nativeRenderState.RenderTargetFormat2, Is.EqualTo(0u));
+            Assert.That(nativeRenderState.RenderTargetFormat3, Is.EqualTo(0u));
+        }
+
+        [Test]
+        public void VisibilityBufferShaders_UseSingleTargetOutputWithoutBarycentricsAndEnableEarlyDepth()
+        {
+            UnityEditor.PackageManager.PackageInfo package =
+                UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VisibilityBufferPass).Assembly);
+            Assert.That(package, Is.Not.Null);
+
+            string passShaderPath = Path.Combine(
+                package.resolvedPath,
+                "Shaders",
+                "Core",
+                "Private",
+                "GPUDriven",
+                "VisibilityBufferPass.shader");
+            string meshShaderPath = Path.Combine(
+                package.resolvedPath,
+                "Shaders",
+                "Core",
+                "Private",
+                "GPUDriven",
+                "VisibilityBufferMeshShader.hlsl");
+            string visHeaderPath = Path.Combine(
+                package.resolvedPath,
+                "Shaders",
+                "Core",
+                "Public",
+                "GPUDriven",
+                "VividVisibilityBuffer.hlsl");
+
+            string passSource = File.ReadAllText(passShaderPath);
+            string meshSource = File.ReadAllText(meshShaderPath);
+            string visHeaderSource = File.ReadAllText(visHeaderPath);
+
+            StringAssert.DoesNotContain("#pragma require barycentrics", passSource);
+            StringAssert.DoesNotContain("SV_Barycentrics", passSource);
+            StringAssert.Contains("[earlydepthstencil]", passSource);
+            StringAssert.Contains("PackVividVisibilityBufferOutput(input.visibilityValue)", passSource);
+
+            StringAssert.DoesNotContain("SV_Barycentrics", meshSource);
+            StringAssert.Contains("[earlydepthstencil]", meshSource);
+            StringAssert.Contains("PackVividVisibilityBufferOutput(visibilityValue)", meshSource);
+
+            StringAssert.Contains("uint2 visibility : SV_Target0;", visHeaderSource);
+            StringAssert.DoesNotContain("SV_Target1", visHeaderSource);
+            StringAssert.DoesNotContain("SV_Target2", visHeaderSource);
+            StringAssert.DoesNotContain("SV_Target3", visHeaderSource);
         }
 
         [Test]

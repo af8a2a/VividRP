@@ -25,7 +25,6 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma use_dxc
-            #pragma require barycentrics
             #pragma shader_feature_local_fragment _ALPHATEST_ON
             #pragma multi_compile_local_fragment _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
 
@@ -56,8 +55,9 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             {
                 float4 positionCS : SV_POSITION;
                 nointerpolation uint2 visibilityValue : TEXCOORD0;
+                #ifdef _ALPHATEST_ON
                 float2 uv0 : TEXCOORD1;
-                float3 geometricNormalWS : TEXCOORD2;
+                #endif
             };
 
             uint PullIndex(const VividDecodedMeshlet meshlet, const uint indexID)
@@ -68,11 +68,6 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 return (packedIndices >> shiftAmount) & 0xFFu;
             }
 
-            VividDecodedMeshletVertex PullVertex(const VividDecodedMeshlet meshlet, const uint index)
-            {
-                return DecodeVividMeshletVertex(_SharedVertexBuffer[meshlet.VertexOffset + index]);
-            }
-
             Varyings Vert(Attributes input)
             {
                 InitIndirectDrawArgs(0);
@@ -80,8 +75,9 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 Varyings output;
                 output.positionCS = float4(-2.0, -2.0, 0.0, 1.0);
                 output.visibilityValue = 0u;
+                #ifdef _ALPHATEST_ON
                 output.uv0 = 0.0;
-                output.geometricNormalWS = float3(0.0, 0.0, 1.0);
+                #endif
 
                 const uint instanceID = GetIndirectInstanceID_Base(input.instanceID);
                 const uint vertexID = GetIndirectVertexID_Base(input.vertexID);
@@ -113,29 +109,31 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 }
 
                 const uint vertexIndex = PullIndex(meshlet, vertexID);
-                const VividDecodedMeshletVertex vertex = PullVertex(meshlet, vertexIndex);
+                const VividMeshletVertex packedVertex = _SharedVertexBuffer[meshlet.VertexOffset + vertexIndex];
+                const float3 positionOS = DecodeVividMeshletPosition(packedVertex);
 
-                output.positionCS = TransformWorldToHClip(TransformPosition(objectToWorldMatrix, vertex.Position.xyz));
+                output.positionCS = TransformWorldToHClip(TransformPosition(objectToWorldMatrix, positionOS));
 
                 VividVisibilityBufferValue visibilityBufferValue;
                 visibilityBufferValue.InstanceID = renderRequest.InstanceID_LOD;
                 visibilityBufferValue.MeshletID = renderRequest.MeshletID;
                 visibilityBufferValue.IndexID = vertexID;
                 output.visibilityValue = PackVisibilityBufferValue(visibilityBufferValue);
-                output.uv0 = vertex.UV.xy;
-                output.geometricNormalWS = SafeNormalize(
-                    mul(vertex.Normal.xyz, (float3x3)worldToObjectMatrix));
+                #ifdef _ALPHATEST_ON
+                output.uv0 = DecodeVividMeshletUV(packedVertex);
+                #endif
 
                 return output;
             }
-            // [earlydepthstencil]
-            VividVisibilityBufferFragmentOutput Frag(
-                Varyings input,
-                linear float3 barycentrics : SV_Barycentrics)
+
+            #ifndef _ALPHATEST_ON
+            [earlydepthstencil]
+            #endif
+            VividVisibilityBufferFragmentOutput Frag(Varyings input)
             {
+                #ifdef _ALPHATEST_ON
                 const float2 uv0Ddx = ddx(input.uv0);
                 const float2 uv0Ddy = ddy(input.uv0);
-                #ifdef _ALPHATEST_ON
                 const VividVisibilityBufferValue visibilityBufferValue = UnpackVisibilityBufferValue(input.visibilityValue);
                 const uint materialIndex = PullInstanceMaterialIndex(visibilityBufferValue.InstanceID);
                 VividMaterialCoverageEvaluation coverage;
@@ -163,13 +161,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 clip(coverage.Coverage - coverage.AlphaClipThreshold);
                 #endif
 
-                return PackVividVisibilityBufferFragmentOutput(
-                    input.visibilityValue,
-                    input.uv0,
-                    uv0Ddx,
-                    uv0Ddy,
-                    input.geometricNormalWS,
-                    barycentrics);
+                return PackVividVisibilityBufferOutput(input.visibilityValue);
             }
             ENDHLSL
         }

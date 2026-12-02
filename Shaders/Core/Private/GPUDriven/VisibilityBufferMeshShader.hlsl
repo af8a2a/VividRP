@@ -23,8 +23,6 @@ struct VividMeshDispatchPayload
 struct VividMeshVertexOutput
 {
     float4 positionCS : SV_Position;
-    float2 uv0 : TEXCOORD0;
-    float3 geometricNormalWS : TEXCOORD1;
 };
 
 struct VividMeshPrimitiveOutput
@@ -110,19 +108,14 @@ void MeshMain(
 
     if (groupThreadID < vertexCount)
     {
-        const VividDecodedMeshletVertex vertex =
-            DecodeVividMeshletVertex(_SharedVertexBuffer[meshlet.VertexOffset + groupThreadID]);
+        const float3 positionOS = DecodeVividMeshletPosition(
+            _SharedVertexBuffer[meshlet.VertexOffset + groupThreadID]);
         const float3 positionWS = mul(
             instanceData.ObjectToWorldMatrix,
-            float4(vertex.Position.xyz, 1.0f)).xyz;
+            float4(positionOS, 1.0f)).xyz;
 
         VividMeshVertexOutput output;
         output.positionCS = mul(_ViewProjectionMatrix, float4(positionWS, 1.0f));
-        output.uv0 = vertex.UV.xy;
-        const float3 geometricNormalWS =
-            mul(vertex.Normal.xyz, (float3x3)instanceData.WorldToObjectMatrix);
-        output.geometricNormalWS = geometricNormalWS
-            * rsqrt(max(dot(geometricNormalWS, geometricNormalWS), 1e-20f));
         outputVertices[groupThreadID] = output;
     }
 
@@ -143,18 +136,10 @@ void MeshMain(
     }
 }
 
+[earlydepthstencil]
 VividVisibilityBufferFragmentOutput PixelMain(
     VividMeshVertexOutput input,
-    nointerpolation uint2 visibilityValue : TEXCOORD2,
-    linear float3 barycentrics : SV_Barycentrics)
+    nointerpolation uint2 visibilityValue : TEXCOORD2)
 {
-    const float2 uv0Ddx = ddx(input.uv0);
-    const float2 uv0Ddy = ddy(input.uv0);
-    return PackVividVisibilityBufferFragmentOutput(
-        visibilityValue,
-        input.uv0,
-        uv0Ddx,
-        uv0Ddy,
-        input.geometricNormalWS,
-        barycentrics);
+    return PackVividVisibilityBufferOutput(visibilityValue);
 }

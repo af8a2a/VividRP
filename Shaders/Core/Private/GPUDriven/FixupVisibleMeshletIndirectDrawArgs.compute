@@ -15,6 +15,7 @@ RWStructuredBuffer<uint> _VisibleRendererListMeshletCounts;
 RWStructuredBuffer<uint> _GPUMeshletCullingIndirectDispatchArgs;
 RWByteAddressBuffer _VisibleMeshletIndirectDrawArgs;
 uint _CullingContextCount;
+uint _RasterBinCount;
 
 void RunFixup(const uint3 dispatchThreadID : SV_DispatchThreadID)
 {
@@ -47,11 +48,15 @@ void RunFixup(const uint3 dispatchThreadID : SV_DispatchThreadID)
     InterlockedMax(_GPUMeshletCullingIndirectDispatchArgs[0], threadGroupCount);
 
     const VividGPUCullingContext cullingContext = _CullingContexts[cullingContextIndex];
-    const uint rendererListBaseIndex = cullingContextIndex * VIVIDRENDERERLISTID_COUNT;
+#if defined(VIVID_VSM_COMPACT_VIEWS)
+    const uint rasterBinCount = VIVIDRENDERERLISTID_COUNT;
+#else
+    const uint rasterBinCount = max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT);
+#endif
+    const uint rendererListBaseIndex = cullingContextIndex * rasterBinCount;
     uint startInstance = cullingContext.BaseStartInstance;
 
-    [unroll]
-    for (uint rendererListIndex = 0u; rendererListIndex < VIVIDRENDERERLISTID_COUNT; ++rendererListIndex)
+    for (uint rendererListIndex = 0u; rendererListIndex < rasterBinCount; ++rendererListIndex)
     {
         const uint rendererListCountIndex = rendererListBaseIndex + rendererListIndex;
         const uint maxInstanceCount = _VisibleRendererListMeshletCounts[rendererListCountIndex];

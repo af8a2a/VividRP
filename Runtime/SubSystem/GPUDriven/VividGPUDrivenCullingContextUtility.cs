@@ -24,18 +24,22 @@ namespace VividRP.Runtime.GPUDriven
             }
 
             Transform cameraTransform = camera.transform;
+            Matrix4x4 viewMatrix = camera.worldToCameraMatrix;
+            Matrix4x4 cullingProjectionMatrix = camera.projectionMatrix;
+            Matrix4x4 lodProjectionMatrix = ResolveNonJitteredProjectionMatrix(camera);
+            Vector2 displayPixelSize = ResolveDisplayPixelSize(camera);
             Build(
-                camera.worldToCameraMatrix,
-                camera.projectionMatrix,
+                viewMatrix,
+                cullingProjectionMatrix,
+                lodProjectionMatrix,
                 cameraTransform.position,
                 cameraTransform.right,
                 cameraTransform.up,
-                new Vector2(
-                    Mathf.Max(1.0f, GetCameraPixelWidth(camera)),
-                    Mathf.Max(1.0f, GetCameraPixelHeight(camera))
-                ),
+                displayPixelSize,
                 !camera.orthographic,
                 passMask,
+                Vector4.zero,
+                cullAgainstNearPlane: true,
                 out cullingContext,
                 out lodSelectionContext
             );
@@ -85,9 +89,42 @@ namespace VividRP.Runtime.GPUDriven
             out VividGPULODSelectionContext lodSelectionContext
         )
         {
-            Matrix4x4 gpuProjectionMatrix = GL.GetGPUProjectionMatrix(projectionMatrix, true);
-            Matrix4x4 gpuViewProjectionMatrix = gpuProjectionMatrix * viewMatrix;
-            Matrix4x4 cullingViewProjectionMatrix = projectionMatrix * viewMatrix;
+            Build(
+                viewMatrix,
+                projectionMatrix,
+                projectionMatrix,
+                cameraPositionWS,
+                cameraRightWS,
+                cameraUpWS,
+                pixelSize,
+                isPerspective,
+                passMask,
+                cullingSphereWS,
+                cullAgainstNearPlane,
+                out cullingContext,
+                out lodSelectionContext);
+        }
+
+        public static void Build(
+            Matrix4x4 viewMatrix,
+            Matrix4x4 cullingProjectionMatrix,
+            Matrix4x4 lodProjectionMatrix,
+            Vector3 cameraPositionWS,
+            Vector3 cameraRightWS,
+            Vector3 cameraUpWS,
+            Vector2 pixelSize,
+            bool isPerspective,
+            VividInstancePassMask passMask,
+            Vector4 cullingSphereWS,
+            bool cullAgainstNearPlane,
+            out VividGPUCullingContext cullingContext,
+            out VividGPULODSelectionContext lodSelectionContext
+        )
+        {
+            Matrix4x4 gpuCullingProjectionMatrix = GL.GetGPUProjectionMatrix(cullingProjectionMatrix, true);
+            Matrix4x4 gpuCullingViewProjectionMatrix = gpuCullingProjectionMatrix * viewMatrix;
+            Matrix4x4 cullingViewProjectionMatrix = cullingProjectionMatrix * viewMatrix;
+            Matrix4x4 gpuLodViewProjectionMatrix = GL.GetGPUProjectionMatrix(lodProjectionMatrix, true) * viewMatrix;
             using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullFrustumPlanesMarker.Auto())
             {
                 GeometryUtility.CalculateFrustumPlanes(cullingViewProjectionMatrix, s_FrustumPlanes);
@@ -95,7 +132,7 @@ namespace VividRP.Runtime.GPUDriven
 
             cullingContext = new VividGPUCullingContext
             {
-                ViewProjectionMatrix = ToFloat4x4(gpuViewProjectionMatrix),
+                ViewProjectionMatrix = ToFloat4x4(gpuCullingViewProjectionMatrix),
                 ViewMatrix = ToFloat4x4(viewMatrix),
                 CameraPosition = new float4(cameraPositionWS.x, cameraPositionWS.y, cameraPositionWS.z, 1.0f),
                 CullingSphereLS = BuildCullingSphereLS(viewMatrix, cullingSphereWS),
@@ -109,7 +146,7 @@ namespace VividRP.Runtime.GPUDriven
 
             lodSelectionContext = new VividGPULODSelectionContext
             {
-                ViewProjectionMatrix = ToFloat4x4(gpuViewProjectionMatrix),
+                ViewProjectionMatrix = ToFloat4x4(gpuLodViewProjectionMatrix),
                 CameraPosition = new float4(cameraPositionWS.x, cameraPositionWS.y, cameraPositionWS.z, 1.0f),
                 CameraUp = ToFloat4(cameraUpWS, 0.0f),
                 CameraRight = ToFloat4(cameraRightWS, 0.0f),
@@ -132,7 +169,9 @@ namespace VividRP.Runtime.GPUDriven
 
             Transform cameraTransform = camera.transform;
             Matrix4x4 viewMatrix = camera.worldToCameraMatrix;
-            Matrix4x4 gpuViewProjectionMatrix = GL.GetGPUProjectionMatrix(camera.projectionMatrix, true) * viewMatrix;
+            Matrix4x4 lodProjectionMatrix = ResolveNonJitteredProjectionMatrix(camera);
+            Matrix4x4 gpuViewProjectionMatrix = GL.GetGPUProjectionMatrix(lodProjectionMatrix, true) * viewMatrix;
+            Vector2 displayPixelSize = ResolveDisplayPixelSize(camera);
 
             lodSelectionContext = new VividGPULODSelectionContext
             {
@@ -140,10 +179,7 @@ namespace VividRP.Runtime.GPUDriven
                 CameraPosition = ToFloat4(cameraTransform.position, 1.0f),
                 CameraUp = ToFloat4(cameraTransform.up, 0.0f),
                 CameraRight = ToFloat4(cameraTransform.right, 0.0f),
-                ScreenSizePixels = new float2(
-                    Mathf.Max(1.0f, GetCameraPixelWidth(camera)),
-                    Mathf.Max(1.0f, GetCameraPixelHeight(camera))
-                ),
+                ScreenSizePixels = new float2(displayPixelSize.x, displayPixelSize.y),
             };
         }
 
@@ -196,31 +232,60 @@ namespace VividRP.Runtime.GPUDriven
             }
         }
 
-        private static float GetCameraPixelWidth(Camera camera)
+        private static Matrix4x4 ResolveNonJitteredProjectionMatrix(Camera camera)
         {
-            if (camera.scaledPixelWidth > 0)
+            // Keep LOD decisions decoupled from TSR/TAA sub-pixel jitter so stationary
+            // geometry never oscillates between adjacent LOD cuts across jitter phases.
+            Matrix4x4 rawNonJittered = camera.nonJitteredProjectionMatrix;
+            if (rawNonJittered.IsProjectionMatrixUsable())
             {
-                return camera.scaledPixelWidth;
+                return rawNonJittered;
             }
 
+            Matrix4x4 resolvedNonJittered = camera.GetNonJitteredProjectionMatrix();
+            if (resolvedNonJittered.IsProjectionMatrixUsable())
+            {
+                return resolvedNonJittered;
+            }
+
+            return camera.projectionMatrix;
+        }
+
+        private static Vector2 ResolveDisplayPixelSize(Camera camera)
+        {
+            // Target display resolution (camera.pixelWidth/Height) rather than dynamic
+            // internal render resolution so temporal upscalers (TSR/FSR/DLSS) receive
+            // full display-resolution geometric detail.
+            return new Vector2(
+                Mathf.Max(1.0f, GetCameraDisplayPixelWidth(camera)),
+                Mathf.Max(1.0f, GetCameraDisplayPixelHeight(camera)));
+        }
+
+        private static float GetCameraDisplayPixelWidth(Camera camera)
+        {
             if (camera.pixelWidth > 0)
             {
                 return camera.pixelWidth;
             }
 
+            if (camera.scaledPixelWidth > 0)
+            {
+                return camera.scaledPixelWidth;
+            }
+
             return camera.pixelRect.width;
         }
 
-        private static float GetCameraPixelHeight(Camera camera)
+        private static float GetCameraDisplayPixelHeight(Camera camera)
         {
-            if (camera.scaledPixelHeight > 0)
-            {
-                return camera.scaledPixelHeight;
-            }
-
             if (camera.pixelHeight > 0)
             {
                 return camera.pixelHeight;
+            }
+
+            if (camera.scaledPixelHeight > 0)
+            {
+                return camera.scaledPixelHeight;
             }
 
             return camera.pixelRect.height;

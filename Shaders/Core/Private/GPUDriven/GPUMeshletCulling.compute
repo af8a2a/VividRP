@@ -36,6 +36,7 @@
 
 StructuredBuffer<VividGPUCullingContext> _CullingContexts;
 uint _CullingContextCount;
+uint _RasterBinCount;
 StructuredBuffer<uint> _VisibleMeshletRenderRequestCounter;
 StructuredBuffer<VividMeshletRenderRequestPacked> _CandidateMeshletRenderRequests;
 
@@ -206,8 +207,13 @@ void AppendVisibleMeshlet(
     const uint rendererListIndex,
     const uint cullingContextIndex)
 {
+#if defined(VIVID_VSM_EARLY_CULL)
+    const uint effectiveRasterBinCount = VIVIDRENDERERLISTID_COUNT;
+#else
+    const uint effectiveRasterBinCount = max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT);
+#endif
     const uint rendererListCountIndex =
-        cullingContextIndex * VIVIDRENDERERLISTID_COUNT + rendererListIndex;
+        cullingContextIndex * effectiveRasterBinCount + rendererListIndex;
     const uint drawArgsAddress = GetIndirectDrawArgsByteAddress(rendererListCountIndex);
 
     uint localWriteOffset;
@@ -250,9 +256,18 @@ bool TryResolveCulledMeshlet(
     }
 
     const VividInstanceMeshletCullData instanceData = PullInstanceMeshletCullData(renderRequest.InstanceID_LOD);
-    rendererListIndex = min(
-        ResolveRendererListID(instanceData.BaseRendererListID, instanceData.InstanceFlags, (uint) cullingContext.PassMask),
-        VIVIDRENDERERLISTID_COUNT - 1u);
+    const uint resolvedRendererListID = ResolveRendererListID(
+        instanceData.BaseRendererListID,
+        instanceData.InstanceFlags,
+        (uint) cullingContext.PassMask);
+#if defined(VIVID_VSM_EARLY_CULL)
+    rendererListIndex = min(resolvedRendererListID, VIVIDRENDERERLISTID_COUNT - 1u);
+#else
+    rendererListIndex = ResolveMainRasterBin(
+        instanceData.LegacyMaterialIndex,
+        resolvedRendererListID,
+        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT));
+#endif
     const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
     const float wpoPadWS = instanceData.WpoPaddingWS;
 
@@ -283,7 +298,7 @@ bool TryResolveCulledMeshlet(
     // mirrored winding in raster state; applying that flip to the local cone twice
     // would reject the visible side of reflected instances.
     // Skip rest-pose cone culling when WPO displacement padding is active.
-    if (cullBounds.Valid && wpoPadWS <= 0.0f && (rendererListIndex & VIVIDRENDERERLISTID_CULL_OFF) == 0u)
+    if (cullBounds.Valid && wpoPadWS <= 0.0f && (resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) == 0u)
     {
         const float4x4 worldToObjectMatrix = PullInstanceWorldToObjectMatrix(
             renderRequest.InstanceID_LOD,
@@ -384,11 +399,12 @@ void CSFixupOccludedMeshletIndirectArgs(const uint3 dispatchThreadID : SV_Dispat
     _OccludedMeshletIndirectDispatchArgs[2] = 1u;
 }
 
-[numthreads(VIVIDRENDERERLISTID_COUNT, 1, 1)]
+[numthreads(64, 1, 1)]
 void CSPrepareOcclusionRetest(const uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const uint rendererListIndex = dispatchThreadID.x;
-    if (rendererListIndex >= VIVIDRENDERERLISTID_COUNT)
+    const uint effectiveRasterBinCount = max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT);
+    if (rendererListIndex >= effectiveRasterBinCount)
         return;
 
     const uint drawArgsAddress = GetIndirectDrawArgsByteAddress(rendererListIndex);
@@ -416,9 +432,14 @@ void ExecuteOcclusionTestCulled(const uint3 dispatchThreadID)
         return;
 
     const VividInstanceMeshletCullData instanceData = PullInstanceMeshletCullData(renderRequest.InstanceID_LOD);
-    const uint rendererListIndex = min(
-        ResolveRendererListID(instanceData.BaseRendererListID, instanceData.InstanceFlags, VIVIDINSTANCEPASSMASK_MAIN),
-        VIVIDRENDERERLISTID_COUNT - 1u);
+    const uint resolvedRendererListID = ResolveRendererListID(
+        instanceData.BaseRendererListID,
+        instanceData.InstanceFlags,
+        VIVIDINSTANCEPASSMASK_MAIN);
+    const uint rendererListIndex = ResolveMainRasterBin(
+        instanceData.LegacyMaterialIndex,
+        resolvedRendererListID,
+        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT));
     const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
     VividInstanceCullBounds cullBounds = VividExpandCullBoundsWS(
         VividBuildMeshletCullBounds(meshlet.BoundingSphere, instanceData.ObjectToWorldMatrix),

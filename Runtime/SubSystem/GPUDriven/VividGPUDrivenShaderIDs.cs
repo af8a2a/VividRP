@@ -16,6 +16,7 @@ namespace VividRP.Runtime.GPUDriven
             Shader.PropertyToID(nameof(_MaterialResourceData));
         public static readonly int _MaterialRuntimeHeaders = Shader.PropertyToID(nameof(_MaterialRuntimeHeaders));
         public static readonly int _MaterialPrograms = Shader.PropertyToID(nameof(_MaterialPrograms));
+        public static readonly int _MaterialRasterBinBase = Shader.PropertyToID(nameof(_MaterialRasterBinBase));
         public static readonly int _SurfaceBindingData = Shader.PropertyToID(nameof(_SurfaceBindingData));
         public static readonly int _TerrainMaterialData = Shader.PropertyToID(nameof(_TerrainMaterialData));
         public static readonly int _TerrainLayerData = Shader.PropertyToID(nameof(_TerrainLayerData));
@@ -45,6 +46,8 @@ namespace VividRP.Runtime.GPUDriven
             Shader.PropertyToID(nameof(_MaterialResourceDataCount));
         public static readonly int _MaterialRuntimeHeaderCount = Shader.PropertyToID(nameof(_MaterialRuntimeHeaderCount));
         public static readonly int _MaterialProgramCount = Shader.PropertyToID(nameof(_MaterialProgramCount));
+        public static readonly int _MaterialRasterBinBaseCount = Shader.PropertyToID(nameof(_MaterialRasterBinBaseCount));
+        public static readonly int _RasterBinCount = Shader.PropertyToID(nameof(_RasterBinCount));
         public static readonly int _SurfaceBindingDataCount = Shader.PropertyToID(nameof(_SurfaceBindingDataCount));
         public static readonly int _TerrainMaterialDataCount = Shader.PropertyToID(nameof(_TerrainMaterialDataCount));
         public static readonly int _TerrainLayerDataCount = Shader.PropertyToID(nameof(_TerrainLayerDataCount));

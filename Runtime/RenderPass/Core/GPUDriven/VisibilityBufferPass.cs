@@ -118,7 +118,6 @@ namespace VividRP.Runtime.RenderPass.Core
             public bool PassLookupAttempted;
         }
 
-        private readonly RenderTargetIdentifier[] m_ColorTargets = new RenderTargetIdentifier[4];
         private readonly Material[] m_Materials = new Material[(int)VividRendererListID.Count];
         private readonly Dictionary<VividSlabProgramDescriptor, ProgrammableSlabMaterialCache> m_ProgrammableSlabMaterials = new();
         private readonly VividMeshShaderObject[] m_MeshShaderObjects = new VividMeshShaderObject[3];
@@ -308,9 +307,11 @@ namespace VividRP.Runtime.RenderPass.Core
                 height = Mathf.Max(1, Screen.height);
 
             ResizePassOwnedTexture(m_VisibilityBuffer, m_DefaultVisibilityBuffer, width, height);
-            ResizePassOwnedTexture(m_Attributes0, m_DefaultAttributes0, width, height);
-            ResizePassOwnedTexture(m_Attributes1, m_DefaultAttributes1, width, height);
-            ResizePassOwnedTexture(m_Barycentrics, m_DefaultBarycentrics, width, height);
+            // Preserve the legacy RenderGraph ports for serialized .vrdg compatibility while
+            // keeping the unused auxiliary MRTs at 1x1 so rasterization only writes 8 B/px VisibilityBuffer.
+            ResizePassOwnedTexture(m_Attributes0, m_DefaultAttributes0, 1, 1);
+            ResizePassOwnedTexture(m_Attributes1, m_DefaultAttributes1, 1, 1);
+            ResizePassOwnedTexture(m_Barycentrics, m_DefaultBarycentrics, 1, 1);
             ResizePassOwnedTexture(m_Depth, m_DefaultDepth, width, height);
 
             var receiver = frameData.GetOrCreate<VividSdfReceiverFrameData>();
@@ -365,9 +366,6 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Record(UnsafePassContext context)
         {
             if (m_VisibilityBuffer?.IsValid() != true
-                || m_Attributes0?.IsValid() != true
-                || m_Attributes1?.IsValid() != true
-                || m_Barycentrics?.IsValid() != true
                 || m_Depth?.IsValid() != true)
                 return;
 
@@ -768,7 +766,7 @@ namespace VividRP.Runtime.RenderPass.Core
             if (meshShaderRequested && !compatibleTargets)
             {
                 LogMeshShaderFallback(
-                    "The bound targets must use the default four MRT formats, D32_SFloat depth, Tex2D, and no MSAA.");
+                    "The bound targets must use R32G32_UInt visibility, D32_SFloat depth, Tex2D, and no MSAA.");
             }
 
             bool useMeshShader = meshShaderRequested
@@ -861,6 +859,7 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms =
                 system.SceneData.DynamicSlabPrograms;
+            int indirectCommandCount = indirectArgsBuffer.count / 4;
             for (int i = 0; i < dynamicPrograms.Count; i++)
             {
                 VividDynamicSlabProgramBinding binding = dynamicPrograms[i];
@@ -874,79 +873,158 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (!virtualTextureReady && binding.Descriptor.HasCustomCoverage)
                     continue;
 
+                bool useDedicatedRasterBins =
+                    binding.ProgrammableRasterBinBase >= (int)VividRendererListID.Count
+                    && binding.ProgrammableRasterBinBase + VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram
+                        <= indirectCommandCount;
+
+                if (useDedicatedRasterBins)
+                {
+                    for (int cullSlot = 0; cullSlot < VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram; cullSlot++)
+                    {
+                        if (!IsMainViewCullSlotActive(system, cullSlot))
+                            continue;
+
+                        CullMode cullMode = GetCullModeFromSlot(cullSlot);
+                        int rasterBinIndex = binding.ProgrammableRasterBinBase + cullSlot;
+                        DrawProgrammableSlabBin(
+                            cmd,
+                            visibleMeshletRenderRequestsBuffer,
+                            indirectArgsBuffer,
+                            system,
+                            in binding,
+                            cullMode,
+                            rasterBinIndex,
+                            virtualTextureReady,
+                            in virtualTextureBinding);
+                    }
+                    continue;
+                }
+
                 for (int rendererListIndex = 0; rendererListIndex < m_Materials.Length; rendererListIndex++)
                 {
                     VividRendererListID batchKey = (VividRendererListID)rendererListIndex;
-                    if (m_PrimitiveDrawSet?.IsBuilt == true)
-                    {
-                        if (!m_PrimitiveDrawSet.TryGetBucket(batchKey, out VividPrimitiveDrawBucket bucket)
-                            || bucket.DrawCount == 0u)
-                        {
-                            continue;
-                        }
-                    }
-                    else if (!system.IsMainViewRendererBatchActive(batchKey))
-                    {
+                    if (!IsMainViewBatchActive(system, batchKey))
                         continue;
-                    }
 
-                    Material material = GetOrCreateProgrammableSlabMaterial(
-                        binding.Descriptor,
-                        binding.RasterShader,
+                    DrawProgrammableSlabBin(
+                        cmd,
+                        visibleMeshletRenderRequestsBuffer,
+                        indirectArgsBuffer,
+                        system,
+                        in binding,
                         GetCullMode(batchKey),
-                        out int passIndex);
-                    if (material == null || passIndex < 0)
-                        continue;
-
-                    system.ConfigureTextureBackendKeyword(material);
-
-                    m_DrawProperties.Clear();
-                    m_DrawProperties.SetBuffer(s_VisibleMeshletRenderRequestsId, visibleMeshletRenderRequestsBuffer);
-                    m_DrawProperties.SetBuffer(s_UnityIndirectDrawArgsId, indirectArgsBuffer);
-                    m_DrawProperties.SetInteger(s_UnityBaseCommandIdId, rendererListIndex);
-                    m_DrawProperties.SetInteger(s_TargetSlabProgramId, (int)(uint)binding.ProgramID);
-                    if (system.UsesVirtualTexture && virtualTextureReady)
-                    {
-                        GPUDrivenVirtualTextureBindingUtility.BindSpaceProperties(
-                            m_DrawProperties,
-                            virtualTextureBinding,
-                            m_VirtualTextureSpaceParams,
-                            m_VirtualTextureMipOffsets,
-                            m_VirtualTextureLayerFallbacks,
-                            m_FrameIndex,
-                            m_VirtualTextureFrameData.AdaptiveMipBias);
-                    }
-
-                    int shellLayerCount = Mathf.Clamp(
-                        binding.Descriptor.ShellLayerCount,
-                        1,
-                        VividSlabProgramDescriptor.MaxSupportedShellLayerCount);
-                    float uniformShellStep = shellLayerCount > 1
-                        ? 1.0f / (shellLayerCount - 1)
-                        : 1.0f;
-
-                    // Outer-to-inner shell order lets hardware Early-Z reject inner shells
-                    // occluded by outer strands, matching VividFurShellRenderer.
-                    for (int shellIndex = shellLayerCount - 1; shellIndex >= 0; --shellIndex)
-                    {
-                        float uniformShellHeight = shellLayerCount > 1
-                            ? (float)shellIndex / (shellLayerCount - 1)
-                            : 0.0f;
-                        m_DrawProperties.SetVector(
-                            s_SlabShellParamsId,
-                            new Vector4(uniformShellHeight, uniformShellStep, shellIndex, shellLayerCount));
-
-                        cmd.DrawProceduralIndirect(
-                            Matrix4x4.identity,
-                            material,
-                            passIndex,
-                            MeshTopology.Triangles,
-                            indirectArgsBuffer,
-                            rendererListIndex * IndirectDrawArgsByteStride,
-                            m_DrawProperties);
-                    }
+                        rendererListIndex,
+                        virtualTextureReady,
+                        in virtualTextureBinding);
                 }
             }
+        }
+
+        private void DrawProgrammableSlabBin(
+            CommandBuffer cmd,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer indirectArgsBuffer,
+            VividGPUDrivenSystem system,
+            in VividDynamicSlabProgramBinding binding,
+            CullMode cullMode,
+            int rasterBinIndex,
+            bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding)
+        {
+            Material material = GetOrCreateProgrammableSlabMaterial(
+                binding.Descriptor,
+                binding.RasterShader,
+                cullMode,
+                out int passIndex);
+            if (material == null || passIndex < 0)
+                return;
+
+            system.ConfigureTextureBackendKeyword(material);
+
+            m_DrawProperties.Clear();
+            m_DrawProperties.SetBuffer(s_VisibleMeshletRenderRequestsId, visibleMeshletRenderRequestsBuffer);
+            m_DrawProperties.SetBuffer(s_UnityIndirectDrawArgsId, indirectArgsBuffer);
+            m_DrawProperties.SetInteger(s_UnityBaseCommandIdId, rasterBinIndex);
+            m_DrawProperties.SetInteger(s_TargetSlabProgramId, (int)(uint)binding.ProgramID);
+            if (system.UsesVirtualTexture && virtualTextureReady)
+            {
+                GPUDrivenVirtualTextureBindingUtility.BindSpaceProperties(
+                    m_DrawProperties,
+                    virtualTextureBinding,
+                    m_VirtualTextureSpaceParams,
+                    m_VirtualTextureMipOffsets,
+                    m_VirtualTextureLayerFallbacks,
+                    m_FrameIndex,
+                    m_VirtualTextureFrameData.AdaptiveMipBias);
+            }
+
+            int shellLayerCount = Mathf.Clamp(
+                binding.Descriptor.ShellLayerCount,
+                1,
+                VividSlabProgramDescriptor.MaxSupportedShellLayerCount);
+            float uniformShellStep = shellLayerCount > 1
+                ? 1.0f / (shellLayerCount - 1)
+                : 1.0f;
+
+            // Outer-to-inner shell order lets hardware Early-Z reject inner shells
+            // occluded by outer strands, matching VividFurShellRenderer.
+            for (int shellIndex = shellLayerCount - 1; shellIndex >= 0; --shellIndex)
+            {
+                float uniformShellHeight = shellLayerCount > 1
+                    ? (float)shellIndex / (shellLayerCount - 1)
+                    : 0.0f;
+                m_DrawProperties.SetVector(
+                    s_SlabShellParamsId,
+                    new Vector4(uniformShellHeight, uniformShellStep, shellIndex, shellLayerCount));
+
+                cmd.DrawProceduralIndirect(
+                    Matrix4x4.identity,
+                    material,
+                    passIndex,
+                    MeshTopology.Triangles,
+                    indirectArgsBuffer,
+                    rasterBinIndex * IndirectDrawArgsByteStride,
+                    m_DrawProperties);
+            }
+        }
+
+        private bool IsMainViewBatchActive(VividGPUDrivenSystem system, VividRendererListID batchKey)
+        {
+            if (m_PrimitiveDrawSet?.IsBuilt == true)
+            {
+                return m_PrimitiveDrawSet.TryGetBucket(batchKey, out VividPrimitiveDrawBucket bucket)
+                    && bucket.DrawCount > 0u;
+            }
+
+            return system == null || system.IsMainViewRendererBatchActive(batchKey);
+        }
+
+        private bool IsMainViewCullSlotActive(VividGPUDrivenSystem system, int cullSlot)
+        {
+            return cullSlot switch
+            {
+                0 => IsMainViewBatchActive(system, VividRendererListID.Default)
+                     || IsMainViewBatchActive(system, VividRendererListID.AlphaTest),
+                1 => IsMainViewBatchActive(system, VividRendererListID.CullFront)
+                     || IsMainViewBatchActive(system, VividRendererListID.CullFront | VividRendererListID.AlphaTest),
+                _ => IsMainViewBatchActive(system, VividRendererListID.CullOff)
+                     || IsMainViewBatchActive(system, VividRendererListID.CullOff | VividRendererListID.AlphaTest)
+                     || IsMainViewBatchActive(system, VividRendererListID.CullFront | VividRendererListID.CullOff)
+                     || IsMainViewBatchActive(
+                         system,
+                         VividRendererListID.CullFront | VividRendererListID.CullOff | VividRendererListID.AlphaTest),
+            };
+        }
+
+        private static CullMode GetCullModeFromSlot(int cullSlot)
+        {
+            return cullSlot switch
+            {
+                1 => CullMode.Front,
+                2 => CullMode.Off,
+                _ => CullMode.Back,
+            };
         }
 
         private Material GetOrCreateProgrammableSlabMaterial(
@@ -1238,15 +1316,6 @@ namespace VividRP.Runtime.RenderPass.Core
             return HasMeshShaderCompatibleColorTarget(
                        m_VisibilityBuffer,
                        GraphicsFormat.R32G32_UInt)
-                   && HasMeshShaderCompatibleColorTarget(
-                       m_Attributes0,
-                       GraphicsFormat.R32G32B32A32_SFloat)
-                   && HasMeshShaderCompatibleColorTarget(
-                       m_Attributes1,
-                       GraphicsFormat.R16G16B16A16_SFloat)
-                   && HasMeshShaderCompatibleColorTarget(
-                       m_Barycentrics,
-                       GraphicsFormat.R16G16_SFloat)
                    && m_Depth?.desc != null
                    && m_Depth.desc.DepthBufferBits == DepthBits.Depth32
                    && GraphicsFormatUtility.GetDepthStencilFormat(32, 0)
@@ -1272,11 +1341,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private void BindVisibilityTargets(CommandBuffer cmd, bool clearTargets)
         {
-            m_ColorTargets[0] = m_VisibilityBuffer;
-            m_ColorTargets[1] = m_Attributes0;
-            m_ColorTargets[2] = m_Attributes1;
-            m_ColorTargets[3] = m_Barycentrics;
-            cmd.SetRenderTarget(m_ColorTargets, m_Depth);
+            cmd.SetRenderTarget(m_VisibilityBuffer, m_Depth);
             if (!clearTargets)
                 return;
 

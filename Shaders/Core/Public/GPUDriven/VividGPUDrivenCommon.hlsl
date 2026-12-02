@@ -58,6 +58,8 @@ StructuredBuffer<VividMaterialRuntimeHeader> _MaterialRuntimeHeaders;
 uint _MaterialRuntimeHeaderCount;
 StructuredBuffer<VividMaterialProgramData> _MaterialPrograms;
 uint _MaterialProgramCount;
+StructuredBuffer<uint> _MaterialRasterBinBase;
+uint _MaterialRasterBinBaseCount;
 StructuredBuffer<VividSurfaceBindingData> _SurfaceBindingData;
 uint _SurfaceBindingDataCount;
 StructuredBuffer<VividTerrainMaterialData> _TerrainMaterialData;
@@ -342,11 +344,13 @@ struct VividInstanceLODBuildData
     uint MeshLODLevelCount;
     uint BaseRendererListID;
     uint InstanceFlags;
+    uint LegacyMaterialIndex;
 };
 
 VividInstanceLODBuildData PullInstanceLODBuildData(const uint instanceIndex)
 {
     VividInstanceLODBuildData result = (VividInstanceLODBuildData) 0;
+    result.LegacyMaterialIndex = 0xffffffffu;
     if (_VividPrimitiveSceneDirectEnabled != 0u)
     {
         if (instanceIndex >= _VividPrimitiveDrawSectionCount)
@@ -381,6 +385,7 @@ VividInstanceLODBuildData PullInstanceLODBuildData(const uint instanceIndex)
         result.MeshLODLevelCount = geometry.LegacyMeshLODLevelCount;
         result.BaseRendererListID = (uint) material.RendererListID;
         result.InstanceFlags = ExtractPrimitiveInstanceFlags(primitive.Flags);
+        result.LegacyMaterialIndex = material.LegacyMaterialIndex;
         return result;
     }
 
@@ -393,6 +398,7 @@ VividInstanceLODBuildData PullInstanceLODBuildData(const uint instanceIndex)
     result.MeshLODLevelCount = instanceData.MeshLODLevelCount;
     result.BaseRendererListID = (uint) materialData.RendererListID;
     result.InstanceFlags = (uint) instanceData.Flags;
+    result.LegacyMaterialIndex = instanceData.MaterialIndex;
     return result;
 }
 
@@ -403,11 +409,13 @@ struct VividInstanceMeshletCullData
     uint BaseRendererListID;
     uint InstanceFlags;
     uint TransformIndex;
+    uint LegacyMaterialIndex;
 };
 
 VividInstanceMeshletCullData PullInstanceMeshletCullData(const uint instanceIndex)
 {
     VividInstanceMeshletCullData result = (VividInstanceMeshletCullData) 0;
+    result.LegacyMaterialIndex = 0xffffffffu;
     if (_VividPrimitiveSceneDirectEnabled != 0u)
     {
         if (instanceIndex >= _VividPrimitiveDrawSectionCount)
@@ -436,6 +444,7 @@ VividInstanceMeshletCullData PullInstanceMeshletCullData(const uint instanceInde
         result.BaseRendererListID = (uint) material.RendererListID;
         result.InstanceFlags = ExtractPrimitiveInstanceFlags(primitive.Flags);
         result.TransformIndex = primitive.TransformIndex;
+        result.LegacyMaterialIndex = material.LegacyMaterialIndex;
         return result;
     }
 
@@ -446,6 +455,7 @@ VividInstanceMeshletCullData PullInstanceMeshletCullData(const uint instanceInde
     result.BaseRendererListID = (uint) materialData.RendererListID;
     result.InstanceFlags = (uint) instanceData.Flags;
     result.TransformIndex = instanceIndex;
+    result.LegacyMaterialIndex = instanceData.MaterialIndex;
     return result;
 }
 
@@ -976,6 +986,31 @@ uint GetRendererListID(
 uint GetRendererListID(const VividInstanceData instanceData, const VividMaterialData materialData)
 {
     return GetRendererListID(instanceData, materialData, VIVIDINSTANCEPASSMASK_MAIN);
+}
+
+uint ResolveMainRasterBin(
+    const uint materialIndex,
+    const uint resolvedRendererListID,
+    const uint rasterBinCount)
+{
+    const uint clampedBase = min(resolvedRendererListID, VIVIDRENDERERLISTID_COUNT - 1u);
+    if (rasterBinCount <= VIVIDRENDERERLISTID_COUNT
+        || materialIndex >= _MaterialRasterBinBaseCount)
+    {
+        return clampedBase;
+    }
+
+    const uint binBase = _MaterialRasterBinBase[materialIndex];
+    if (binBase < VIVIDRENDERERLISTID_COUNT)
+    {
+        return clampedBase;
+    }
+
+    const uint cullSlot = (resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u
+        ? 2u
+        : ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_FRONT) != 0u ? 1u : 0u);
+    const uint binIndex = binBase + cullSlot;
+    return binIndex < rasterBinCount ? binIndex : clampedBase;
 }
 
 float3 GetViewForwardDir(const float4x4 viewMatrix)

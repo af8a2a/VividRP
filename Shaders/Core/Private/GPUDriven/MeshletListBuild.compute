@@ -23,6 +23,7 @@
 uint _ForcedMeshLODNodeDepth;
 float _MeshLODErrorThreshold;
 uint _CullingContextCount;
+uint _RasterBinCount;
 
 StructuredBuffer<VividGPUCullingContext> _CullingContexts;
 StructuredBuffer<VividGPULODSelectionContext> _LODSelectionContexts;
@@ -110,9 +111,20 @@ void RunCulling(const uint3 groupThreadID : SV_GroupThreadID, const uint3 groupI
 #endif
 #endif
 
-        const uint rendererListIndex = min(
-            ResolveRendererListID(instanceData.BaseRendererListID, instanceData.InstanceFlags, (uint) cullingContext.PassMask),
-            VIVIDRENDERERLISTID_COUNT - 1u);
+        const uint resolvedRendererListID = ResolveRendererListID(
+            instanceData.BaseRendererListID,
+            instanceData.InstanceFlags,
+            (uint) cullingContext.PassMask);
+#if defined(VIVID_VSM_EARLY_CULL)
+        const uint effectiveRasterBinCount = VIVIDRENDERERLISTID_COUNT;
+        const uint rendererListIndex = min(resolvedRendererListID, VIVIDRENDERERLISTID_COUNT - 1u);
+#else
+        const uint effectiveRasterBinCount = max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT);
+        const uint rendererListIndex = ResolveMainRasterBin(
+            instanceData.LegacyMaterialIndex,
+            resolvedRendererListID,
+            effectiveRasterBinCount);
+#endif
 
 #if defined(VIVID_VSM_BATCH)
         // Every lane in a job shares the instance/material/view, so this wave can
@@ -122,7 +134,7 @@ void RunCulling(const uint3 groupThreadID : SV_GroupThreadID, const uint3 groupI
         if (WaveIsFirstLane() && batchCount != 0u)
         {
             InterlockedAdd(_VisibleMeshletRenderRequestCounter[cullingContextIndex], batchCount, baseIndex);
-            InterlockedAdd(_VisibleRendererListMeshletCounts[cullingContextIndex * VIVIDRENDERERLISTID_COUNT + rendererListIndex], batchCount);
+            InterlockedAdd(_VisibleRendererListMeshletCounts[cullingContextIndex * effectiveRasterBinCount + rendererListIndex], batchCount);
         }
         uint firstRequest = WaveReadLaneFirst(baseIndex) + prefix;
         [loop] for (uint meshletIndex = 0u; meshletIndex < meshLODNode.MeshletCount; ++meshletIndex)
@@ -145,7 +157,7 @@ void RunCulling(const uint3 groupThreadID : SV_GroupThreadID, const uint3 groupI
             _CandidateMeshletRenderRequests[cullingContext.MeshletRenderRequestsOffset + requestIndex] = request;
 
             const uint rendererListCountIndex =
-                cullingContextIndex * VIVIDRENDERERLISTID_COUNT + rendererListIndex;
+                cullingContextIndex * effectiveRasterBinCount + rendererListIndex;
             InterlockedAdd(_VisibleRendererListMeshletCounts[rendererListCountIndex], 1u);
         }
 #endif

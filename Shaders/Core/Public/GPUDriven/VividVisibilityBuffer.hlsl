@@ -19,10 +19,14 @@ struct VividVisibilityBufferValue
 struct VividVisibilityBufferFragmentOutput
 {
     uint2 visibility : SV_Target0;
-    float4 attributes0 : SV_Target1;
-    float4 attributes1 : SV_Target2;
-    float2 barycentrics : SV_Target3;
 };
+
+VividVisibilityBufferFragmentOutput PackVividVisibilityBufferOutput(uint2 visibility)
+{
+    VividVisibilityBufferFragmentOutput output;
+    output.visibility = visibility;
+    return output;
+}
 
 float2 VividEncodeVisibilityBufferNormalOct(float3 normalWS)
 {
@@ -47,14 +51,7 @@ VividVisibilityBufferFragmentOutput PackVividVisibilityBufferFragmentOutput(
     float3 geometricNormalWS,
     float3 barycentrics)
 {
-    VividVisibilityBufferFragmentOutput output;
-    output.visibility = visibility;
-    output.attributes0 = float4(uv0, uv0Ddx);
-    output.attributes1 = float4(
-        uv0Ddy,
-        VividEncodeVisibilityBufferNormalOct(geometricNormalWS));
-    output.barycentrics = barycentrics.xy;
-    return output;
+    return PackVividVisibilityBufferOutput(visibility);
 }
 
 float3 DecodeVividVisibilityBufferBarycentrics(float2 barycentrics)

@@ -761,6 +761,36 @@ namespace VividRP.Runtime.GPUDriven
                 VividGPUDrivenShaderIDs._VisibleRendererListMeshletCounts,
                 BufferSet.VisibleRendererListMeshletCountsBuffer
             );
+            int meshletListRasterBinCount = vsmCulling.IsEnabled
+                ? (int)VividRendererListID.Count
+                : BufferSet.RasterBinCount;
+            cmd.SetComputeIntParam(
+                m_MeshletListBuildCompute,
+                VividGPUDrivenShaderIDs._RasterBinCount,
+                meshletListRasterBinCount
+            );
+            if (!vsmCulling.IsEnabled && sceneBuffers.MaterialRasterBinBaseBuffer != null)
+            {
+                cmd.SetComputeBufferParam(
+                    m_MeshletListBuildCompute,
+                    kernel,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBase,
+                    sceneBuffers.MaterialRasterBinBaseBuffer
+                );
+                cmd.SetComputeIntParam(
+                    m_MeshletListBuildCompute,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    sceneBuffers.MaterialRasterBinBaseCount
+                );
+            }
+            else
+            {
+                cmd.SetComputeIntParam(
+                    m_MeshletListBuildCompute,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    0
+                );
+            }
             cmd.SetComputeIntParam(
                 m_MeshletListBuildCompute,
                 VividGPUDrivenShaderIDs._ForcedMeshLODNodeDepth,
@@ -825,6 +855,11 @@ namespace VividRP.Runtime.GPUDriven
                 kernel,
                 VividGPUDrivenShaderIDs._GPUMeshletCullingIndirectDispatchArgs,
                 BufferSet.GPUMeshletCullingIndirectDispatchArgsBuffer
+            );
+            cmd.SetComputeIntParam(
+                m_FixupVisibleMeshletIndirectDrawArgsCompute,
+                VividGPUDrivenShaderIDs._RasterBinCount,
+                vsmCulling.IsEnabled ? (int)VividRendererListID.Count : BufferSet.RasterBinCount
             );
             cmd.DispatchCompute(
                 m_FixupVisibleMeshletIndirectDrawArgsCompute,
@@ -934,6 +969,36 @@ namespace VividRP.Runtime.GPUDriven
                 VividGPUDrivenShaderIDs._VisibleMeshletIndirectDrawArgs,
                 BufferSet.VisibleMeshletIndirectDrawArgsBuffer
             );
+            int meshletCullRasterBinCount = vsmCulling.IsEnabled
+                ? (int)VividRendererListID.Count
+                : BufferSet.RasterBinCount;
+            cmd.SetComputeIntParam(
+                m_GPUMeshletCullingCompute,
+                VividGPUDrivenShaderIDs._RasterBinCount,
+                meshletCullRasterBinCount
+            );
+            if (!vsmCulling.IsEnabled && sceneBuffers.MaterialRasterBinBaseBuffer != null)
+            {
+                cmd.SetComputeBufferParam(
+                    m_GPUMeshletCullingCompute,
+                    kernel,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBase,
+                    sceneBuffers.MaterialRasterBinBaseBuffer
+                );
+                cmd.SetComputeIntParam(
+                    m_GPUMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    sceneBuffers.MaterialRasterBinBaseCount
+                );
+            }
+            else
+            {
+                cmd.SetComputeIntParam(
+                    m_GPUMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    0
+                );
+            }
 
             if (testOcclusion)
             {
@@ -1020,6 +1085,10 @@ namespace VividRP.Runtime.GPUDriven
             if (m_PrepareOcclusionRetestKernel < 0 || m_OcclusionRetestKernel < 0)
                 return false;
 
+            cmd.SetComputeIntParam(
+                gpuMeshletCullingCompute,
+                VividGPUDrivenShaderIDs._RasterBinCount,
+                BufferSet.RasterBinCount);
             cmd.SetComputeBufferParam(
                 gpuMeshletCullingCompute,
                 m_PrepareOcclusionRetestKernel,
@@ -1035,7 +1104,8 @@ namespace VividRP.Runtime.GPUDriven
                 m_PrepareOcclusionRetestKernel,
                 VividGPUDrivenShaderIDs._RecoveredRendererListMeshletCounts,
                 BufferSet.RecoveredRendererListMeshletCountsBuffer);
-            cmd.DispatchCompute(gpuMeshletCullingCompute, m_PrepareOcclusionRetestKernel, 1, 1, 1);
+            int prepareRetestGroups = CoreUtils.DivRoundUp(Mathf.Max(1, BufferSet.RasterBinCount), 64);
+            cmd.DispatchCompute(gpuMeshletCullingCompute, m_PrepareOcclusionRetestKernel, prepareRetestGroups, 1, 1);
 
             var parameters = new VividGPUDrivenOcclusionCullingParameters(
                 currentOccluderDepthPyramid,
@@ -1069,6 +1139,29 @@ namespace VividRP.Runtime.GPUDriven
                 m_OcclusionRetestKernel,
                 VividGPUDrivenShaderIDs._MaterialData,
                 sceneBuffers.MaterialDataBuffer);
+            if (sceneBuffers.MaterialRasterBinBaseBuffer != null)
+            {
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionRetestKernel,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBase,
+                    sceneBuffers.MaterialRasterBinBaseBuffer);
+                cmd.SetComputeIntParam(
+                    gpuMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    sceneBuffers.MaterialRasterBinBaseCount);
+            }
+            else
+            {
+                cmd.SetComputeIntParam(
+                    gpuMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    0);
+            }
+            cmd.SetComputeIntParam(
+                gpuMeshletCullingCompute,
+                VividGPUDrivenShaderIDs._RasterBinCount,
+                BufferSet.RasterBinCount);
             cmd.SetComputeBufferParam(
                 gpuMeshletCullingCompute,
                 m_OcclusionRetestKernel,

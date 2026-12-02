@@ -390,9 +390,6 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Record(UnsafePassContext context)
         {
             if (!m_VisibilityBuffer.innerHandle.IsValid()
-                || !m_Attributes0.innerHandle.IsValid()
-                || !m_Attributes1.innerHandle.IsValid()
-                || !m_Barycentrics.innerHandle.IsValid()
                 || !m_GBuffer0.innerHandle.IsValid()
                 || !m_GBuffer1.innerHandle.IsValid()
                 || !m_GBuffer2.innerHandle.IsValid()
@@ -405,13 +402,7 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             var visibilityTexture = m_VisibilityBuffer.innerHandle.ResolveTexture();
-            var attributes0Texture = m_Attributes0.innerHandle.ResolveTexture();
-            var attributes1Texture = m_Attributes1.innerHandle.ResolveTexture();
-            var barycentricsTexture = m_Barycentrics.innerHandle.ResolveTexture();
-            if (visibilityTexture == null
-                || attributes0Texture == null
-                || attributes1Texture == null
-                || barycentricsTexture == null)
+            if (visibilityTexture == null)
                 return;
 
             VividGPUDrivenSystem system = VividGPUDrivenSystem.HasInstance
@@ -436,6 +427,16 @@ namespace VividRP.Runtime.RenderPass.Core
                     visibilityTexture);
                 return;
             }
+
+            var attributes0Texture = m_Attributes0.innerHandle.IsValid()
+                ? m_Attributes0.innerHandle.ResolveTexture()
+                : null;
+            var attributes1Texture = m_Attributes1.innerHandle.IsValid()
+                ? m_Attributes1.innerHandle.ResolveTexture()
+                : null;
+            var barycentricsTexture = m_Barycentrics.innerHandle.IsValid()
+                ? m_Barycentrics.innerHandle.ResolveTexture()
+                : null;
 
             if (m_Material == null || m_DualSlabSidecarMaterial == null)
                 return;
@@ -467,18 +468,27 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DrawProperties.Clear();
             m_DrawProperties.SetTexture(VisibilityBufferId, visibilityTexture);
             m_DrawProperties.SetVector(VisibilityBufferScaleBiasId, m_VisibilityBuffer.innerHandle.GetScaleBias());
-            m_DrawProperties.SetTexture(VisibilityBufferAttributes0Id, attributes0Texture);
-            m_DrawProperties.SetVector(
-                VisibilityBufferAttributes0ScaleBiasId,
-                m_Attributes0.innerHandle.GetScaleBias());
-            m_DrawProperties.SetTexture(VisibilityBufferAttributes1Id, attributes1Texture);
-            m_DrawProperties.SetVector(
-                VisibilityBufferAttributes1ScaleBiasId,
-                m_Attributes1.innerHandle.GetScaleBias());
-            m_DrawProperties.SetTexture(VisibilityBufferBarycentricsId, barycentricsTexture);
-            m_DrawProperties.SetVector(
-                VisibilityBufferBarycentricsScaleBiasId,
-                m_Barycentrics.innerHandle.GetScaleBias());
+            if (attributes0Texture != null)
+            {
+                m_DrawProperties.SetTexture(VisibilityBufferAttributes0Id, attributes0Texture);
+                m_DrawProperties.SetVector(
+                    VisibilityBufferAttributes0ScaleBiasId,
+                    m_Attributes0.innerHandle.GetScaleBias());
+            }
+            if (attributes1Texture != null)
+            {
+                m_DrawProperties.SetTexture(VisibilityBufferAttributes1Id, attributes1Texture);
+                m_DrawProperties.SetVector(
+                    VisibilityBufferAttributes1ScaleBiasId,
+                    m_Attributes1.innerHandle.GetScaleBias());
+            }
+            if (barycentricsTexture != null)
+            {
+                m_DrawProperties.SetTexture(VisibilityBufferBarycentricsId, barycentricsTexture);
+                m_DrawProperties.SetVector(
+                    VisibilityBufferBarycentricsScaleBiasId,
+                    m_Barycentrics.innerHandle.GetScaleBias());
+            }
 
             BindGBufferTargets(nativeCmd);
             CoreUtils.DrawFullScreen(nativeCmd, m_Material, m_DrawProperties, 0);

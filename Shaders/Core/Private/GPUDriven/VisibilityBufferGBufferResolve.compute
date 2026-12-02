@@ -46,17 +46,11 @@ groupshared uint s_TileBinMask1;
 groupshared uint s_TileBinMask2;
 
 TYPED_TEXTURE2D(float2, _VisibilityBuffer);
-TEXTURE2D(_VisibilityBufferAttributes0);
-TEXTURE2D(_VisibilityBufferAttributes1);
-TEXTURE2D(_VisibilityBufferBarycentrics);
 
 StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
 ByteAddressBuffer _SharedIndexBuffer;
 
 float4 _VisibilityBufferScaleBias;
-float4 _VisibilityBufferAttributes0ScaleBias;
-float4 _VisibilityBufferAttributes1ScaleBias;
-float4 _VisibilityBufferBarycentricsScaleBias;
 float4 _ResolveOutputSize; // xy = width, height; zw = 1/width, 1/height
 uint _WriteDualSlabSidecar;
 uint _WriteSubstrateClosureBuffer;

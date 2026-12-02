@@ -334,7 +334,6 @@ SubShader
             #pragma vertex VertSlabVis
             #pragma fragment FragSlabVis
             #pragma use_dxc
-            #pragma require barycentrics
             #pragma multi_compile_local_fragment _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
 
             #define VIVID_SLAB_TARGET_VISIBILITY_RASTER 1
@@ -474,15 +473,15 @@ SubShader
                 return output;
             }
 
-            VividVisibilityBufferFragmentOutput FragSlabVis(
-                Varyings input,
-                linear float3 barycentrics : SV_Barycentrics)
+            #if !defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE)
+            [earlydepthstencil]
+            #endif
+            VividVisibilityBufferFragmentOutput FragSlabVis(Varyings input)
             {
-                const float2 uv0Ddx = ddx(input.uv0);
-                const float2 uv0Ddy = ddy(input.uv0);
-
                 #if defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE)
                 {
+                    const float2 uv0Ddx = ddx(input.uv0);
+                    const float2 uv0Ddy = ddy(input.uv0);
                     VividSlabEvalContext ctx;
                     ctx.uv0 = input.uv0;
                     ctx.uv0Ddx = uv0Ddx;
@@ -510,13 +509,7 @@ SubShader
                 }
                 #endif
 
-                return PackVividVisibilityBufferFragmentOutput(
-                    input.visibilityValue,
-                    input.uv0,
-                    uv0Ddx,
-                    uv0Ddy,
-                    input.geometricNormalWS,
-                    barycentrics);
+                return PackVividVisibilityBufferOutput(input.visibilityValue);
             }
         ENDHLSL
     }

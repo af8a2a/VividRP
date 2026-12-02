@@ -17,6 +17,7 @@
 #include "SdfScreenProbeTracingCommon.hlsl"
 #include "SdfShortRangeAOCommon.hlsl"
 #include "SdfDiffuseReSTIR.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl"
 #if defined(VIVID_SDF_ATROUS)
 #include "SdfDiffuseAtrous.hlsl"
 #endif
@@ -32,17 +33,31 @@ uint _SdfWriteRoughSpecular;
 float _SdfRoughSpecMinRoughness;
 #endif
 
+Texture2DArray<uint> _SdfSubstrateClosureBuffer;
+uint _SdfSubstrateClosureBufferEnabled;
+
 // 0: baked fallback is available, 1: same-surface repair, 2: also trace screen radiance.
 uint _SdfProbeResolveRepairMode;
 static const float MinProbeInterpolationWeight = 0.01;
 static const float MinProbeInterpolationFallbackWeight = 0.0001;
+// Verbatim UE 5 LumenScreenProbeGather.cpp / LumenScreenSpaceBentNormal.cpp defaults:
+// ScreenProbeInterpolationDepthWeightForFoliage = -200 * 0.25 = -50;
+// FoliageOcclusionStrength = 0.7.
+static const float kLumenFoliageDepthWeightScale = -50.0f;
+static const float kLumenFoliageOcclusionStrength = 0.7f;
 
+bool IsTwoSidedFoliagePixel(uint2 pixel)
+{
+    return _SdfSubstrateClosureBufferEnabled != 0u
+        && VividIsSubstrateTwoSidedFoliage(_SdfSubstrateClosureBuffer, pixel);
+}
 
 // Placement must predict the same coverage that full-resolution integration can use.
-float ScreenProbeSurfaceWeight(float3 delta, float3 normal, float3 probeNormal, float eyeDepth)
+float ScreenProbeSurfaceWeight(float3 delta, float3 normal, float3 probeNormal, float eyeDepth, bool isFoliage = false)
 {
     float receiverPlane = abs(dot(delta, normal));
-    float depthWeight = exp2(-200.0 * receiverPlane / eyeDepth);
+    float depthWeightScale = isFoliage ? kLumenFoliageDepthWeightScale : -200.0f;
+    float depthWeight = exp2(depthWeightScale * receiverPlane / eyeDepth);
     if (_SdfScreenProbeFullSphere != 0u)
         return depthWeight;
     float plane = max(receiverPlane, abs(dot(delta, probeNormal)));
@@ -60,11 +75,11 @@ float AdaptiveScreenProbeFootprint(uint2 probePixel, uint2 receiverPixel)
         4.0 * (1.0 - max(distanceInTiles.x, distanceInTiles.y))));
 }
 
-float CandidatePlaneWeight(uint2 otherPixel, float3 position, float3 normal, float eyeDepth)
+float CandidatePlaneWeight(uint2 otherPixel, float3 position, float3 normal, float eyeDepth, bool isFoliage = false)
 {
     float3 other, otherNormal;
     if (!LoadReceiver(otherPixel, other, otherNormal)) return 0.0;
-    return ScreenProbeSurfaceWeight(other - position, normal, otherNormal, eyeDepth);
+    return ScreenProbeSurfaceWeight(other - position, normal, otherNormal, eyeDepth, isFoliage);
 }
 
 [numthreads(8,8,1)]
@@ -78,6 +93,7 @@ void MarkAdaptiveCandidates(uint3 id : SV_DispatchThreadID)
         uint2 pixel = AdaptiveCandidatePixel(tile, i);
         float3 p, n;
         if (any(pixel >= size) || !LoadReceiver(pixel, p, n)) continue;
+        bool isFoliage = IsTwoSidedFoliagePixel(pixel);
         float depth = max(dot(float4(p, 1), _SdfProbeCameraForward), 0.1);
         uint2 first = min(tile, max(grid, 2u) - 2u), last = min(first + 1u, grid - 1u);
         float2 f = saturate((float2(pixel) - float2(ProbeReceiverPixel(first, size)) + 1.0)
@@ -87,7 +103,7 @@ void MarkAdaptiveCandidates(uint3 id : SV_DispatchThreadID)
         {
             uint2 offset = uint2(j & 1u, j >> 1u);
             float2 w = lerp(1.0 - f, f, float2(offset));
-            total += w.x * w.y * CandidatePlaneWeight(ProbeReceiverPixel(min(first + offset, last), size), p, n, depth);
+            total += w.x * w.y * CandidatePlaneWeight(ProbeReceiverPixel(min(first + offset, last), size), p, n, depth, isFoliage);
         }
         if (total < MinProbeInterpolationWeight) mask |= 1u << i;
     }
@@ -107,6 +123,7 @@ void PruneAdaptiveCandidates(uint3 id : SV_DispatchThreadID)
         uint2 pixel = AdaptiveCandidatePixel(tile, i);
         float3 p, n;
         LoadReceiver(pixel, p, n);
+        bool isFoliage = IsTwoSidedFoliagePixel(pixel);
         float depth = max(dot(float4(p, 1), _SdfProbeCameraForward), 0.1), total = 0;
         uint2 first = min(tile, max(grid, 2u) - 2u);
         [loop] for (uint j = 0u; j < 4u && total < MinProbeInterpolationWeight; ++j)
@@ -119,7 +136,7 @@ void PruneAdaptiveCandidates(uint3 id : SV_DispatchThreadID)
             {
                 uint2 q = AdaptiveCandidatePixel(neighbor, firstbitlow(earlier));
                 earlier &= earlier - 1u;
-                best = max(best, AdaptiveScreenProbeFootprint(q, pixel) * CandidatePlaneWeight(q, p, n, depth));
+                best = max(best, AdaptiveScreenProbeFootprint(q, pixel) * CandidatePlaneWeight(q, p, n, depth, isFoliage));
             }
             total += best;
         }
@@ -221,9 +238,6 @@ void PlaceSdfAdaptiveProbes(uint3 id : SV_DispatchThreadID)
 }
 
 #if defined(VIVID_SDF_RESTIR_OPENPBR)
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl"
-Texture2DArray<uint> _SdfSubstrateClosureBuffer;
-uint _SdfSubstrateClosureBufferEnabled;
 
 bool TryPrepareRestirOpenPbr(uint2 pixel, float3 position, float3 normal,
     out OpenPBR_PreparedBsdf prepared, out float3 inverseDiffuseColor)
@@ -795,13 +809,13 @@ float2 GetScreenProbeFullTileNoiseOffset(uint2 pixel, uint2 size, float3 positio
     return DepthWeight > .01f ? JitterNoiseOffset : 0.0f;
 }
 
-float ScreenProbeBilateralWeight(uint2 tile, float3 position, float3 normal, float eyeDepth)
+float ScreenProbeBilateralWeight(uint2 tile, float3 position, float3 normal, float eyeDepth, bool isFoliage = false)
 {
     float4 geometry = _SdfDiffuseGeometry[tile];
     if (geometry.w < 0.0)
         return 0.0;
 
-    return ScreenProbeSurfaceWeight(geometry.xyz - position, normal, UnpackProbeNormal(geometry.w), eyeDepth);
+    return ScreenProbeSurfaceWeight(geometry.xyz - position, normal, UnpackProbeNormal(geometry.w), eyeDepth, isFoliage);
 }
 
 void AccumulateScreenProbeIrradiance(uint2 tile, uint2 stride, float weight,
@@ -830,7 +844,8 @@ struct ScreenProbeInterpolation
 };
 
 ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 size, uint2 grid,
-    float2 interpolationPixel, float3 position, float3 normal, float eyeDepth, bool stochasticInterpolation)
+    float2 interpolationPixel, float3 position, float3 normal, float eyeDepth, bool stochasticInterpolation,
+    bool isFoliage = false)
 {
     ScreenProbeInterpolation samples = (ScreenProbeInterpolation)0;
     uint2 first;
@@ -873,7 +888,7 @@ ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 si
             if (first.y == last.y)
                 spatial.y = 1.0;
             float spatialWeight = stochasticInterpolation && all(first != last) ? bilinearWeights[i] : spatial.x * spatial.y;
-            float weight = spatialWeight * ScreenProbeBilateralWeight(tile, position, normal, eyeDepth);
+            float weight = spatialWeight * ScreenProbeBilateralWeight(tile, position, normal, eyeDepth, isFoliage);
             if (_SdfDiffuseAdaptiveProbes != 0u && weight < MinProbeInterpolationWeight)
             {
                 uint2 owner = tile;
@@ -884,7 +899,7 @@ ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 si
                     uint2 samplePixel;
                     if (!LoadProbeReceiverPixel(adaptive, size, samplePixel)) continue;
                     float candidate = AdaptiveScreenProbeFootprint(samplePixel, pixel)
-                        * ScreenProbeBilateralWeight(adaptive, position, normal, eyeDepth);
+                        * ScreenProbeBilateralWeight(adaptive, position, normal, eyeDepth, isFoliage);
                     if (candidate > weight)
                     {
                         tile = adaptive;
@@ -933,6 +948,15 @@ float3 ResolveScreenProbeIrradiance(SdfProbeIrradiance sh, float3 normal, float4
         irradiance = min(irradiance, bent * contact.w);
     }
     return irradiance;
+}
+
+// Verbatim UE 5 LumenScreenProbeGather.usf::EvaluateDiffuse() SUPPORT_BACKFACE_DIFFUSE term.
+// Evaluates SH3 irradiance along -normal with unoccluded AO = 1.0f.
+float3 ResolveScreenProbeBackfaceIrradiance(SdfProbeIrradiance sh, float3 normal)
+{
+    if (_SdfNearOcclusion.w == 2.0)
+        return EvaluateSHIrradiance(-normal, 1.0f, sh);
+    return max(0.0f, EvaluateSdfProbeIrradiance(sh, -normal));
 }
 
 uint2 WrapScreenProbeOctahedralCell(int2 cell)
@@ -990,6 +1014,19 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
 {
     moving = 0.0;
     roughSpecular = 0.0;
+    VividSubstrateSubsurfaceData foliageSss = (VividSubstrateSubsurfaceData)0;
+    bool isFoliage = _SdfSubstrateClosureBufferEnabled != 0u
+        && VividTryLoadSubstrateTwoSidedFoliageData(_SdfSubstrateClosureBuffer, pixel, foliageSss);
+    float3 foliageBackfaceRatio = 0.0f;
+    if (isFoliage)
+    {
+        float3 diffuseAlbedo = VividDecodeSurfaceSummaryDiffuseAlbedo(_SdfDiffuseGBuffer0.Load(int3(pixel, 0)).rgb);
+        float3 backfaceSubsurface = saturate(foliageSss.color) * saturate(foliageSss.weight);
+        // Demodulated backface ratio so DeferredLighting (DiffuseAlbedo * GI) yields:
+        // DiffuseAlbedo * FrontIrradiance + SubsurfaceColor * BackIrradiance (matching UE 5).
+        foliageBackfaceRatio = min(backfaceSubsurface / max(diffuseAlbedo, 0.04f.xxx), 2.0f.xxx);
+    }
+
     uint2 grid = ProbeGridSize(size);
     float eyeDepth = max(0.1, dot(float4(position, 1.0), _SdfProbeCameraForward));
     bool stochasticInterpolation = _SdfScreenProbeStochasticInterpolation != 0u;
@@ -997,13 +1034,13 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         ? float2(pixel)
         : GetScreenProbeInterpolationPixel(pixel, size, position, normal, eyeDepth, 1.0f);
     ScreenProbeInterpolation samples = CalculateScreenProbeInterpolation(pixel, size, grid,
-        interpolationPixel, position, normal, eyeDepth, stochasticInterpolation);
+        interpolationPixel, position, normal, eyeDepth, stochasticInterpolation, isFoliage);
     float totalWeight = dot(samples.weights, 1.0);
     if (totalWeight < MinProbeInterpolationWeight
         && (stochasticInterpolation || any(interpolationPixel != float2(pixel))))
     {
         ScreenProbeInterpolation unjittered = CalculateScreenProbeInterpolation(pixel, size, grid,
-            float2(pixel), position, normal, eyeDepth, false);
+            float2(pixel), position, normal, eyeDepth, false, isFoliage);
         float unjitteredWeight = dot(unjittered.weights, 1.0);
         if (unjitteredWeight > totalWeight)
         {
@@ -1094,6 +1131,8 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         float AO = length(BentNormal);
         float3 UnitBentNormal = AO > 0 ? BentNormal / AO : normal;
         AO = saturate(AO);
+        if (isFoliage)
+            AO = lerp(1.0f, AO, kLumenFoliageOcclusionStrength);
         bentNormalAO = float4(UnitBentNormal, lerp(1.0f, AO, _SdfNearOcclusion.y));
     }
 
@@ -1101,6 +1140,8 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
     if (coveredWeight > 0.0)
     {
         float3 irradiance = ResolveScreenProbeIrradiance(sh, normal, contact, bentNormalAO);
+        if (isFoliage)
+            irradiance += ResolveScreenProbeBackfaceIrradiance(sh, normal) * foliageBackfaceRatio;
         // Covered black still contributes its full share of the coverage.
         // Normalize by actual interpolationWeight whenever full-sphere probes or curvature fallback supply
         // valid covered radiance; validity (totalWeight >= MinProbeInterpolationWeight) is tracked separately
@@ -1122,6 +1163,8 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
             float repairCoverage = 0.0;
             AccumulateScreenProbeIrradiance(tile, stride, 1.0, repair, repairCoverage);
             float3 irradiance = ResolveScreenProbeIrradiance(repair, normal, contact, bentNormalAO);
+            if (isFoliage)
+                irradiance += ResolveScreenProbeBackfaceIrradiance(repair, normal) * foliageBackfaceRatio;
             result = BlendProbeResolveRepair(result,
                 float4(min(irradiance / max(repairCoverage, 1e-5), 65000.0), repairCoverage), confidence);
         }

@@ -2323,7 +2323,10 @@ namespace VividRP.Runtime.RenderPass.Core
                         {
                             int kernel = m_CompactPlacementKernels[i];
                             if (i < 2)
+                            {
                                 BindReceiver(cmd, m_GatherCompute, kernel);
+                                BindSubstrateClosureBuffer(cmd, m_GatherCompute, kernel);
+                            }
                             cmd.SetComputeTextureParam(m_GatherCompute, kernel, PlacementOutputId, placement);
                             int x = i == 2 ? CoreUtils.DivRoundUp(m_ProbeHeight, 64) : i == 3 ? 1 : groupsX;
                             cmd.DispatchCompute(m_GatherCompute, kernel, x, i == 2 || i == 3 ? 1 : tileGroupsY, 1);
@@ -4112,14 +4115,9 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             BindReceiver(cmd, m_GatherCompute, kernel);
             BindScreenTraceHistory(cmd, m_GatherCompute, kernel, repairScreenRays, black);
+            BindSubstrateClosureBuffer(cmd, m_GatherCompute, kernel);
             if (m_RestirOpenPbrDiffuse)
             {
-                bool bindSubstrate = m_HasSubstrateClosureBuffer && m_SubstrateClosureBufferHandle.IsValid();
-                cmd.SetComputeIntParam(m_GatherCompute, SubstrateClosureBufferEnabledId, bindSubstrate ? 1 : 0);
-                if (m_SubstrateClosureBufferHandle.IsValid())
-                {
-                    cmd.SetComputeTextureParam(m_GatherCompute, kernel, SubstrateClosureBufferId, m_SubstrateClosureBufferHandle);
-                }
                 cmd.SetComputeTextureParam(m_GatherCompute, kernel, OpenPbrParametersId,
                     m_OpenPbrParameters?.innerHandle.IsValid() == true ? m_OpenPbrParameters.innerHandle : black);
                 cmd.SetComputeTextureParam(m_GatherCompute, kernel, OpenPbrAux0Id,
@@ -5030,6 +5028,17 @@ namespace VividRP.Runtime.RenderPass.Core
         internal void BindReceiverForReflections(ComputeCommandBuffer cmd, ComputeShader shader, int kernel)
         {
             BindReceiver(cmd, shader, kernel);
+            BindSubstrateClosureBuffer(cmd, shader, kernel);
+        }
+
+        private void BindSubstrateClosureBuffer(ComputeCommandBuffer cmd, ComputeShader shader, int kernel)
+        {
+            bool bindSubstrate = m_HasSubstrateClosureBuffer && m_SubstrateClosureBufferHandle.IsValid();
+            cmd.SetComputeIntParam(shader, SubstrateClosureBufferEnabledId, bindSubstrate ? 1 : 0);
+            if (m_SubstrateClosureBufferHandle.IsValid())
+            {
+                cmd.SetComputeTextureParam(shader, kernel, SubstrateClosureBufferId, m_SubstrateClosureBufferHandle);
+            }
         }
 
         internal void BindScreenHistoryForReflections(ComputeCommandBuffer cmd, ComputeShader shader, int kernel, TextureHandle black)

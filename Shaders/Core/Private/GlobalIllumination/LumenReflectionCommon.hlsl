@@ -6,6 +6,10 @@
 // RandomInterleavedGradientNoise.ush, and FastMathThirdParty.ush.
 
 #include "../../Public/VividLumenReflectionsCombine.hlsl"
+#include "../../Public/VividSubstrateBuffer.hlsl"
+
+Texture2DArray<uint> _SdfSubstrateClosureBuffer;
+uint _SdfSubstrateClosureBufferEnabled;
 
 #define REFLECTION_THREADGROUP_SIZE_2D 8u
 #define REFLECTION_THREADGROUP_SIZE_1D 64u
@@ -469,7 +473,9 @@ FLumenReflectionMaterial ReadLumenReflectionMaterial(uint2 ScreenCoord, bool bAp
     }
 
     Mat.bIsValid = true;
-    Mat.bHasBackfaceDiffuse = (exportClass == VIVID_DEFERRED_EXPORT_CLASS_SUBSURFACE);
+    Mat.bHasBackfaceDiffuse = (exportClass == VIVID_DEFERRED_EXPORT_CLASS_SUBSURFACE)
+        || (_SdfSubstrateClosureBufferEnabled != 0u
+            && VividIsSubstrateTwoSidedFoliage(_SdfSubstrateClosureBuffer, ScreenCoord));
     Mat.SceneDepth = LumenReflectionEyeDepth(deviceZ);
     Mat.WorldNormal = VividDecodeSurfaceSummaryNormal(rt1.xy);
     Mat.Roughness = saturate(rt1.z);

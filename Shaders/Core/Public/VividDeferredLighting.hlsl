@@ -142,7 +142,7 @@ float VividBentSpecularVisibility(uint2 pixelCoord, float3 normal, float3 view, 
     return 1.0;
 }
 
-float4 LoadVividRealtimeDiffuseGI(uint2 pixelCoord, float3 diffuseAlbedo)
+float4 LoadVividRealtimeDiffuseGI(uint2 pixelCoord, float3 diffuseAlbedo, bool isFoliage = false)
 {
     #if defined(VIVID_REALTIME_DIFFUSE_GI)
         if (VividHasRealtimeDiffuseGI())
@@ -152,6 +152,8 @@ float4 LoadVividRealtimeDiffuseGI(uint2 pixelCoord, float3 diffuseAlbedo)
             {
                 float3 BentNormal = UnpackScreenBentNormal(_RealtimePackedBentNormal.Load(int3(pixelCoord, 0)));
                 half AO = saturate(length(BentNormal));
+                if (isFoliage)
+                    AO = lerp(1.0h, AO, 0.7h); // UE 5 LumenScreenSpaceBentNormal.cpp FoliageOcclusionStrength = 0.7
                 // DeferredShadingCommon.ush::AOMultiBounce with the Lumen albedo cap.
                 half3 BaseColor = min(diffuseAlbedo, 0.5f);
                 half3 a = 2.0404 * BaseColor - 0.3324;
@@ -558,7 +560,7 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
     result = VividEvaluateOpenPBRV2Indirect(
         v2Inputs, resolved, comp, lightLoop,
         positionWS, viewDirectionWS, surfaceAO,
-        LoadVividRealtimeDiffuseGI(pixelCoord, summary.diffuseAlbedo), realtimeOpenPbrDiffuse,
+        LoadVividRealtimeDiffuseGI(pixelCoord, summary.diffuseAlbedo, twoSidedFoliage), realtimeOpenPbrDiffuse,
         LoadVividRealtimeRoughSpecular(pixelCoord), VividHasRealtimeRoughSpecular(),
         LoadVividRealtimeLumenReflections(pixelCoord), VividHasRealtimeLumenReflections());
 

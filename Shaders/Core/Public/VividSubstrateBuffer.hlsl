@@ -1528,6 +1528,73 @@ bool VividTryLoadSubstrateSubsurfaceData(
     return false;
 }
 
+// Fast O(1) Two-Sided Foliage detector (1 uint header load for non-foliage pixels).
+// Matches frozen Substrate ABI v1 convention: VIVID_SUBSTRATE_FLAG_THIN_WALLED + VIVID_SUBSTRATE_FEATURE_SUBSURFACE.
+bool VividIsSubstrateTwoSidedFoliage(
+    Texture2DArray<uint> closureBuffer,
+    uint2 pixelCoord)
+{
+    uint headerWord = closureBuffer.Load(int4(pixelCoord, 0, 0));
+    if (headerWord == 0u)
+        return false;
+
+    VividSubstratePixelHeader header = VividUnpackSubstratePixelHeader(headerWord);
+    return VividIsSubstrateHeaderValid(header)
+        && (header.flags & VIVID_SUBSTRATE_FLAG_THIN_WALLED) != 0u
+        && (header.featureMask & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) != 0u;
+}
+
+// Fast O(1) Two-Sided Foliage subsurface payload reader for Lumen backface diffuse GI transmission.
+bool VividTryLoadSubstrateTwoSidedFoliageData(
+    Texture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    out VividSubstrateSubsurfaceData sssData)
+{
+    sssData = (VividSubstrateSubsurfaceData)0;
+    uint headerWord = closureBuffer.Load(int4(pixelCoord, 0, 0));
+    if (headerWord == 0u)
+        return false;
+
+    VividSubstratePixelHeader header = VividUnpackSubstratePixelHeader(headerWord);
+    if (!VividIsSubstrateHeaderValid(header)
+        || (header.flags & VIVID_SUBSTRATE_FLAG_THIN_WALLED) == 0u
+        || (header.featureMask & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) == 0u)
+    {
+        return false;
+    }
+
+    uint maxSlices = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + header.payloadUintCount;
+    if (header.mode == VIVID_SUBSTRATE_MODE_SINGLE_COMPLEX)
+    {
+        uint word0 = closureBuffer.Load(int4(pixelCoord, (int)VIVID_SUBSTRATE_HEADER_SLICE_COUNT, 0));
+        uint cFeatures = (word0 >> VIVID_SUBSTRATE_CLOSURE_FEATURES_SHIFT) & VIVID_SUBSTRATE_CLOSURE_FEATURES_MASK;
+        if ((cFeatures & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) == 0u)
+            return false;
+
+        uint sssSlice = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT;
+        if ((cFeatures & VIVID_SUBSTRATE_FEATURE_COAT) != 0u)
+        {
+            sssSlice += (cFeatures & VIVID_SUBSTRATE_FEATURE_DUAL_NORMAL) != 0u
+                ? VIVID_SUBSTRATE_COAT_DUAL_NORMAL_EXT_UINTS
+                : VIVID_SUBSTRATE_COAT_BASE_EXT_UINTS;
+        }
+        if ((cFeatures & VIVID_SUBSTRATE_FEATURE_FUZZ) != 0u)
+            sssSlice += VIVID_SUBSTRATE_FUZZ_EXT_UINTS;
+        if ((cFeatures & VIVID_SUBSTRATE_FEATURE_ANISOTROPY) != 0u)
+            sssSlice += VIVID_SUBSTRATE_ANISO_EXT_UINTS;
+
+        if (sssSlice + VIVID_SUBSTRATE_SSS_EXT_UINTS > maxSlices)
+            return false;
+
+        uint sss0 = closureBuffer.Load(int4(pixelCoord, (int)(sssSlice + 0u), 0));
+        uint sss1 = closureBuffer.Load(int4(pixelCoord, (int)(sssSlice + 1u), 0));
+        sssData = VividSubstrateUnpackSubsurfaceExtWords(sss0, sss1);
+        return sssData.weight > 1e-4f;
+    }
+
+    return false;
+}
+
 // Maps Slice 0 Substrate header directly to the 4-tier deferred tile mask.
 // Returns 0u when the pixel has no valid Substrate payload (fall back to GBuffer0 class).
 uint VividGetSubstrateTileClassBit(uint headerWord)

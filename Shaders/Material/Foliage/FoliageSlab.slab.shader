@@ -1,10 +1,15 @@
 // @vivid-base "Packages/com.vivid.render-pipelines/Shaders/Material/Templates/SubstrateOpaque.slab.template"
+// @vivid-wpo-padding _WindPrimaryAmplitude + _WindFlutterAmplitude + 0.02
 //
 // VividRP Two-Sided Foliage Material (.slab.shader, Dual-Target: Raster + GPUDriven VisibilityBuffer).
 // Aligns with Unreal Engine 5 Two-Sided Foliage shading model via frozen Substrate ABI v1
 // (VIVID_SUBSTRATE_FLAG_THIN_WALLED + VIVID_SUBSTRATE_FEATURE_SUBSURFACE):
-//   - @vivid-coverage-begin..end: Alpha-test coverage with mip-distance cutoff relaxation to preserve
-//                                 distant canopy area and prevent bald thinning.
+//   - @vivid-vertex-begin..end:   Dual-frequency wind WPO (low-frequency canopy gust sway +
+//                                 high-frequency leaf-tip flutter) with exact previous-frame WPO
+//                                 (_LastTimeParameters.x) for ghost-free MotionVectors & TSR.
+//   - @vivid-coverage-begin..end: Alpha-test coverage with mip-distance cutoff relaxation and
+//                                 centered spatio-temporal IGN fringe dithering (temporally locked
+//                                 in ShadowCaster for VSM/CSM stability).
 //   - @vivid-surface-begin..end:  Albedo + macro world-space color variation, tangent normal +
 //                                 canopy upward normal softening (reduces cross-card hard creases),
 //                                 UV-footprint geometric specular anti-aliasing, ORM/Specular map
@@ -19,6 +24,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [SubToggle(SurfaceOptions, _)] _AlphaClip("Alpha Clipping", Float) = 1.0
         [Sub(SurfaceOptions)] _Cutoff("Alpha Cutoff", Range(0.01, 0.99)) = 0.5
         [Sub(SurfaceOptions)] _MipAlphaCoverageScale("Mip Alpha Coverage Preservation", Range(0.0, 1.0)) = 0.55
+        [Sub(SurfaceOptions)] _EdgeDitherStrength("Alpha Edge Dither (TSR)", Range(0.0, 1.0)) = 0.20
+        [SubToggle(SurfaceOptions, _)] _TemporalDither("Temporal IGN Jitter (TSR)", Float) = 1.0
         [SubToggle(SurfaceOptions, _)] _ReceiveShadows("Receive Shadows", Float) = 1.0
         [SubToggle(SurfaceOptions, _)] _ReceiveSSR("Receive SSR", Float) = 0.0
         [SubToggle(SurfaceOptions, _)] _ReceiveDecals("Receive Decals", Float) = 0.0
@@ -53,6 +60,17 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [Sub(FoliageShaping)] _ColorVariationStrength("World Color Variation", Range(0.0, 0.5)) = 0.12
         [Sub(FoliageShaping)] _ColorVariationScale("World Variation Scale (1/m)", Range(0.05, 5.0)) = 0.65
 
+        [Main(FoliageWind, _, on, off)] _FoliageWind("Dual-Frequency Wind WPO", Float) = 1
+        [Sub(FoliageWind)] _WindDirection("Wind Direction (XZ)", Vector) = (1.0, 0.0, 0.35, 0.0)
+        [Sub(FoliageWind)] _WindStrength("Wind Strength", Range(0.0, 2.0)) = 0.35
+        [Sub(FoliageWind)] _WindPrimaryAmplitude("Primary Sway Amplitude (m)", Range(0.0, 0.25)) = 0.020
+        [Sub(FoliageWind)] _WindPrimaryFrequency("Primary Sway Frequency", Range(0.1, 6.0)) = 1.15
+        [Sub(FoliageWind)] _WindPrimaryWaveScale("Primary Gust Scale (1/m)", Range(0.05, 4.0)) = 0.45
+        [Sub(FoliageWind)] _WindFlutterAmplitude("Leaf Flutter Amplitude (m)", Range(0.0, 0.08)) = 0.007
+        [Sub(FoliageWind)] _WindFlutterFrequency("Leaf Flutter Frequency", Range(0.5, 16.0)) = 4.8
+        [Sub(FoliageWind)] _WindFlutterSpatialScale("Leaf Flutter Scale (1/m)", Range(0.5, 16.0)) = 5.5
+        [Sub(FoliageWind)] _WindHeightAttenuation("Base Anchor Height (m)", Range(0.0, 2.0)) = 0.25
+
         [HideInInspector] _MainTex("MainTex Alias", 2D) = "white" {}
         [HideInInspector] _Color("Color Alias", Color) = (1.0, 1.0, 1.0, 1.0)
     }
@@ -69,6 +87,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float _AlphaClip;
     float _Cutoff;
     float _MipAlphaCoverageScale;
+    float _EdgeDitherStrength;
+    float _TemporalDither;
     float _ReceiveShadows;
     float _ReceiveSSR;
     float _ReceiveDecals;
@@ -92,6 +112,15 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float4 _FuzzColor;
     float _ColorVariationStrength;
     float _ColorVariationScale;
+    float4 _WindDirection;
+    float _WindStrength;
+    float _WindPrimaryAmplitude;
+    float _WindPrimaryFrequency;
+    float _WindPrimaryWaveScale;
+    float _WindFlutterAmplitude;
+    float _WindFlutterFrequency;
+    float _WindFlutterSpatialScale;
+    float _WindHeightAttenuation;
     // @vivid-cbuffer-end
         CBUFFER_END
 
@@ -106,8 +135,78 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     SAMPLER(sampler_ThicknessMap);
     // @vivid-textures-end
 
+    // @vivid-vertex-begin
+    #define VIVID_SLAB_HAS_VERTEX_OFFSET 1
+    #define VIVID_SLAB_HAS_PREV_VERTEX_OFFSET 1
+
+    float3 VividEvaluateFoliageWindOffset(const VividSlabVertexContext ctx, float timeSeconds)
+    {
+        float windStrength = max(VIVID_SLAB_PARAM(ctx, _WindStrength), 0.0f);
+        float primaryAmp = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryAmplitude), 0.0f);
+        float flutterAmp = max(VIVID_SLAB_PARAM(ctx, _WindFlutterAmplitude), 0.0f);
+        if (windStrength <= 1e-4f || (primaryAmp <= 1e-5f && flutterAmp <= 1e-5f))
+            return 0.0f.xxx;
+
+        float3 rawWindDir = VIVID_SLAB_PARAM(ctx, _WindDirection).xyz;
+        float2 windXZ = rawWindDir.xz;
+        float windLenSq = dot(windXZ, windXZ);
+        float3 windDir = windLenSq > 1e-6f
+            ? float3(windXZ.x, 0.0f, windXZ.y) * rsqrt(windLenSq)
+            : float3(1.0f, 0.0f, 0.0f);
+        float3 windRight = float3(-windDir.z, 0.0f, windDir.x);
+
+        // Softly anchor plant roots near local Y == 0 while preserving sway on hanging/centered foliage.
+        float anchorHeight = max(VIVID_SLAB_PARAM(ctx, _WindHeightAttenuation), 0.0f);
+        float heightRatio = anchorHeight > 1e-4f ? saturate(abs(ctx.positionOS.y) / anchorHeight) : 1.0f;
+        float heightWeight = lerp(0.15f, 1.0f, heightRatio * heightRatio);
+
+        // 1. Low-frequency traveling canopy gust sway
+        float primaryFreq = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryFrequency), 0.05f);
+        float primaryWaveScale = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryWaveScale), 0.01f);
+        float gustPhase = timeSeconds * primaryFreq - dot(ctx.positionWS.xz, windDir.xz) * primaryWaveScale;
+        float gustMain = sin(gustPhase) * 0.65f + sin(gustPhase * 1.73f + 1.1f) * 0.35f;
+        float gustCross = sin(gustPhase * 0.87f + 2.3f) * 0.25f;
+        float3 primaryOffset = (windDir * gustMain + windRight * gustCross + float3(0.0f, -abs(gustMain) * 0.15f, 0.0f))
+            * (primaryAmp * heightWeight);
+
+        // 2. High-frequency per-leaf tip flutter
+        float flutterFreq = max(VIVID_SLAB_PARAM(ctx, _WindFlutterFrequency), 0.1f);
+        float flutterSpatialScale = max(VIVID_SLAB_PARAM(ctx, _WindFlutterSpatialScale), 0.1f);
+        float leafPhase = dot(ctx.positionWS, float3(1.13f, 2.37f, 1.71f)) * flutterSpatialScale;
+        float flutterPhase = timeSeconds * flutterFreq + leafPhase;
+        float flutterWave = sin(flutterPhase) * 0.60f + cos(flutterPhase * 2.17f + 0.7f) * 0.40f;
+        float3 flutterDir = SafeNormalize(ctx.normalWS + windRight * 0.35f + float3(0.0f, 0.25f, 0.0f));
+        float3 flutterOffset = flutterDir * (flutterWave * flutterAmp * (0.40f + 0.60f * heightWeight));
+
+        return (primaryOffset + flutterOffset) * windStrength;
+    }
+
+    float3 VividSlabEvaluateVertexOffset(const VividSlabVertexContext ctx)
+    {
+        return VividEvaluateFoliageWindOffset(ctx, _TimeParameters.x);
+    }
+
+    float3 VividSlabEvaluatePreviousVertexOffset(const VividSlabVertexContext ctx)
+    {
+        #if defined(VIVID_SLAB_TARGET_RASTER)
+            return VividEvaluateFoliageWindOffset(ctx, _LastTimeParameters.x);
+        #else
+            return VividSlabEvaluateVertexOffset(ctx);
+        #endif
+    }
+    // @vivid-vertex-end
+
     // @vivid-coverage-begin
     #define VIVID_SLAB_HAS_CUSTOM_COVERAGE 1
+
+    float VividFoliageInterleavedGradientNoise(float2 pixelCoord, float2 jitterXY, bool temporalEnabled)
+    {
+        float2 temporalShift = temporalEnabled
+            ? (jitterXY * float2(173.0f, 251.0f))
+            : 0.0f.xx;
+        float2 coord = floor(pixelCoord) + temporalShift;
+        return frac(52.9829189f * frac(dot(coord, float2(0.06711056f, 0.00583715f))));
+    }
 
     void VividSlabEvaluateCoverage(
         const VividSlabEvalContext ctx,
@@ -135,8 +234,26 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float uvFootprint = sqrt(max(dot(ddxUv, ddxUv), dot(ddyUv, ddyUv)));
         float approxMip = max(0.0f, log2(max(uvFootprint * 1024.0f, 1.0f)));
         float mipRelax = min(mipCoverageScale * approxMip * 0.065f, 0.55f);
+        float effectiveCutoff = max(0.05f, baseCutoff * (1.0f - mipRelax));
 
-        cutoff = max(0.05f, baseCutoff * (1.0f - mipRelax));
+        // Centered spatio-temporal IGN dithering across the semi-transparent alpha fringe for soft TSR edges.
+        // Temporally locked in ShadowCaster so VSM/CSM pages stay camera-independent and flicker-free.
+        float edgeDither = saturate(VIVID_SLAB_PARAM(ctx, _EdgeDitherStrength));
+        if (edgeDither > 1e-4f)
+        {
+            #if defined(VIVIDRP_SHADERPASS_SHADOW_CASTER)
+                bool useTemporalDither = false;
+            #else
+                bool useTemporalDither = VIVID_SLAB_PARAM(ctx, _TemporalDither) > 0.5f;
+            #endif
+            float ign = VividFoliageInterleavedGradientNoise(ctx.positionCS.xy, _JitterParams.xy, useTemporalDither);
+            float halfBand = edgeDither * 0.35f;
+            cutoff = clamp(effectiveCutoff + (ign - 0.5f) * (2.0f * halfBand), 0.02f, 0.98f);
+        }
+        else
+        {
+            cutoff = effectiveCutoff;
+        }
     }
     // @vivid-coverage-end
 

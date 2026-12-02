@@ -388,6 +388,51 @@ namespace VividRP.Editor.Tests
             Assert.That(f.Run("InspectUEPointSample", p)[0], Is.EqualTo(new float2(1, 1)));
         }
 
+        [Test]
+        public void UEPCF_GrazingOverhangDoesNotLeakLight_WhileFlatEdgeRemainsFiltered()
+        {
+            using var f = new Fixture();
+            var depth = new Texture2D(4, 4, GraphicsFormat.R32_SFloat, TextureCreationFlags.None);
+            try
+            {
+                f.ProjectionData[0].WorldToShadow.m00 = f.ProjectionData[0].WorldToShadow.m11 = 0.5f;
+                f.ProjectionData[0].WorldToShadow.m03 = f.ProjectionData[0].WorldToShadow.m13 = 0.5f;
+                f.ProjectionData[0].WorldToShadow.m22 = 0.1f;
+                f.ProjectionData[0].WorldToShadow.m23 = 0.5f;
+                for (int page = 0; page < 4; page++) f.Map(page, page, 0.70f);
+                f.Upload();
+
+                var receiver = new[] { new float4(0, 0, 0, 0) };
+                var grazingNormal = new[] { new float4(math.normalize(new float3(-1f, 0f, 0.16f)), 0f) };
+                f.Shader.SetVector("_VSMSMRTParameters", Vector4.zero);
+                f.Shader.SetVector("_VSMReceiverParameters", new Vector4(0, 0, 0, 0));
+                float hardGrazing = f.Run("ResolveOnlyReceivers", receiver, normals: grazingNormal, depth: depth)[0].x;
+                f.Shader.SetVector("_VSMReceiverParameters", new Vector4(1, 0, 0, 0));
+                float pcfGrazing = f.Run("ResolveOnlyReceivers", receiver, normals: grazingNormal, depth: depth)[0].x;
+                Assert.That(hardGrazing, Is.Zero, "Single-tap UE lookup should stay shadowed under the overhang.");
+                Assert.That(pcfGrazing, Is.Zero, "3x3 PCF must not leak light through a nearby overhang on grazing surfaces.");
+
+                // Half-plane shadow edge on a flat sun-facing receiver should still be smoothly filtered by 3x3 PCF.
+                for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+                {
+                    int slot = (y / 4) * 2 + (x / 4);
+                    int pixel = (slot / 4 * 4 + y % 4) * 16 + slot % 4 * 4 + x % 4;
+                    f.StaticData[pixel] = math.asuint(x < 4 ? 0.70f : 0.30f);
+                }
+                f.Upload();
+
+                var flatNormal = new[] { new float4(0f, 0f, 1f, 0f) };
+                f.Shader.SetVector("_VSMReceiverParameters", new Vector4(0, 0, 0, 0));
+                float hardFlat = f.Run("ResolveOnlyReceivers", receiver, normals: flatNormal, depth: depth)[0].x;
+                f.Shader.SetVector("_VSMReceiverParameters", new Vector4(1, 0, 0, 0));
+                float pcfFlat = f.Run("ResolveOnlyReceivers", receiver, normals: flatNormal, depth: depth)[0].x;
+                Assert.That(hardFlat, Is.EqualTo(0f).Or.EqualTo(1f));
+                Assert.That(pcfFlat, Is.GreaterThan(0.05f).And.LessThan(0.95f),
+                    "Non-grazing shadow edge must remain antialiased when 3x3 PCF is enabled.");
+            }
+            finally { Object.DestroyImmediate(depth); }
+        }
+
         private sealed class Fixture : IDisposable
         {
             internal readonly ComputeShader Shader;

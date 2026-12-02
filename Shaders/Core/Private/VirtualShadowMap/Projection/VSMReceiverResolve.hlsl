@@ -350,9 +350,18 @@ float SampleUEVSMDirectional(float3 positionWS, float3 normalWS, int index, out 
 // Receiver-plane slope-compensated 3x3 area-weighted PCF for non-SMRT directional VSM.
 // Resolves each tap through ResolveVSMSMRTMappedTexel so page borders and coarse parent
 // pages remain hole-free without requiring a native-only halo.
+// On grazing receivers (small |N.L|), shadow-map texels stretch along the surface and a
+// 3x3 receiver-plane footprint extrapolates past nearby step/cornice overhangs; smoothly
+// collapse neighbor tap weights back to the single-tap UE lookup at grazing angles.
 float SampleUEVSMDirectionalPCF(float3 positionWS, float3 normalWS, int index, float rayStartOffset, out bool unavailable)
 {
     VividVSMProjection source = _VSMProjections[index];
+    float sourceScale = length(source.worldToShadow[2].xyz);
+    float3 lightDir = source.worldToShadow[2].xyz / max(sourceScale, 1e-8);
+    float pcfWeight = smoothstep(0.25, 0.55, abs(dot(normalWS, lightDir)));
+    if (pcfWeight <= 0.0)
+        return SampleUEVSMDirectional(positionWS, normalWS, index, rayStartOffset, unavailable);
+
     float3 coord = mul(source.worldToShadow, float4(positionWS, 1)).xyz;
     int centerLevel; int2 centerPhysical; float2 centerMappedUV;
     unavailable = !ResolveVSMSMRTMappedTexel(coord.xy, index, centerLevel, centerPhysical, centerMappedUV);
@@ -362,14 +371,13 @@ float SampleUEVSMDirectionalPCF(float3 positionWS, float3 normalWS, int index, f
 #endif
     if (unavailable) return 1.0;
 
-    float sourceScale = length(source.worldToShadow[2].xyz);
     float rayBias = max(rayStartOffset, 0.0) * sourceScale;
     float invRes = rcp((float)_VSMPrototypeVirtualResolution);
     uint axis = (uint)_VSMPrototypePagesPerAxis;
     float2 centerOffset = frac(centerMappedUV * (float)_VSMPrototypeVirtualResolution) - 0.5;
 
     VividVSMProjection centerDest = _VSMProjections[centerLevel];
-    float2 centerSlopeUV = clamp(ComputeUEVSMDepthSlopeUV(centerDest, normalWS), -0.05, 0.05);
+    float2 centerSlopeUV = ComputeUEVSMDepthSlopeUV(centerDest, normalWS);
     float centerDestScale = length(centerDest.worldToShadow[2].xyz);
     float centerDepthScale = centerDestScale / sourceScale;
 
@@ -381,21 +389,25 @@ float SampleUEVSMDirectionalPCF(float3 positionWS, float3 normalWS, int index, f
         [unroll]
         for (int x = -1; x <= 1; x++)
         {
+            bool isCenter = (x == 0 && y == 0);
             float2 tapOffset = float2(x, y) - centerOffset;
             float weight = VSMAreaWeight(tapOffset.x) * VSMAreaWeight(tapOffset.y);
+            if (!isCenter) weight *= pcfWeight;
             if (weight <= 0.0)
                 continue;
 
             float2 tapUV = centerMappedUV + float2(x, y) * invRes;
-            int tapLevel; int2 tapPhysical; float2 tapMappedUV;
-            if (!ResolveVSMSMRTMappedTexel(tapUV, centerLevel, tapLevel, tapPhysical, tapMappedUV))
+            int tapLevel = centerLevel;
+            int2 tapPhysical = centerPhysical;
+            float2 tapMappedUV = centerMappedUV;
+            if (!isCenter && !ResolveVSMSMRTMappedTexel(tapUV, centerLevel, tapLevel, tapPhysical, tapMappedUV))
                 continue;
 
             VividVSMProjection tapDest = centerDest;
             if (tapLevel != centerLevel) tapDest = _VSMProjections[tapLevel];
             float2 slopeUV = tapLevel == centerLevel
                 ? centerSlopeUV
-                : clamp(ComputeUEVSMDepthSlopeUV(tapDest, normalWS), -0.05, 0.05);
+                : ComputeUEVSMDepthSlopeUV(tapDest, normalWS);
             float tapDestScale = tapLevel == centerLevel ? centerDestScale : length(tapDest.worldToShadow[2].xyz);
             float tapDepthScale = tapLevel == centerLevel ? centerDepthScale : (tapDestScale / sourceScale);
 
@@ -411,7 +423,11 @@ float SampleUEVSMDirectionalPCF(float3 positionWS, float3 normalWS, int index, f
             }
             int2 texel = page * _VSMPrototypePageSize + tapPhysical % _VSMPrototypePageSize;
             float2 offsetUV = (float2(texel) + 0.5) * invRes - receiverUVInTap;
-            float slopeBias = min(2.0 * max(0.0, dot(slopeUV, offsetUV)), tapDestScale) / tapDepthScale;
+            // Center tap matches UE single-tap optimal slope bias verbatim.
+            // Neighbor taps use exact 1x receiver-plane depth (positionWS already carries
+            // VSMReceiverNormalBiasLength), preventing step/overhang light leaking.
+            float rawSlopeBias = (isCenter ? 2.0 : 1.0) * max(0.0, dot(slopeUV, offsetUV));
+            float slopeBias = min(rawSlopeBias, tapDestScale) / tapDepthScale;
 
             VSM_COST_ADD(17, 1u);
             float depth = asfloat(_VSMPhysicalPagePool.Load(int4(tapPhysical, VIVID_VSM_FINAL_DEPTH_SLICE, 0)));

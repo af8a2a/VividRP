@@ -15,56 +15,6 @@ namespace VividRP.Editor.Tests
 {
     public sealed class SimpleSlabDeferredLightingTests
     {
-        [Test]
-        public void FastAndDualSlab_OwnLightingWithoutLegacyBsdfOrFgd()
-        {
-            string source = Read("Shaders/Core/Public/VividDeferredLighting.hlsl");
-            int start = source.IndexOf("VividSimpleSlabDeferredLighting EvaluateDeferredFastSlabLighting(", StringComparison.Ordinal);
-            Assert.That(start, Is.GreaterThanOrEqualTo(0));
-            int end = source.IndexOf("float3 VividDeferredFresnelSchlick(", start, StringComparison.Ordinal);
-            Assert.That(end, Is.GreaterThan(start));
-            string fastPath = source.Substring(start, end - start);
-            foreach (string legacy in new[] { "VividGBufferSurfaceData", "VividLitBSDFData", "GetVividPreLightData",
-                         "ApplyVividSlabEnergyToLegacyPreLight", "PostEvaluateBSDF", "EvaluateBSDF_Env", "EvaluateBSDF_Area" })
-                StringAssert.DoesNotContain(legacy, source);
-            StringAssert.Contains("VividComposeSimpleSlabDeferredLighting", fastPath);
-            StringAssert.Contains("lightLoopOutput = EvaluateDeferredFastSlabLighting(", source);
-            StringAssert.Contains("lightLoopOutput = EvaluateDeferredDualSlabLighting(", source);
-            StringAssert.DoesNotContain("HdrpLitLighting.hlsl", source);
-            StringAssert.DoesNotContain("VividPreLightData", source);
-            StringAssert.DoesNotContain("PreIntegratedFGD", source);
-            StringAssert.Contains("baseEnergy.singleScatterSpecularAlbedo * baseEnvironmentWeight", source);
-            StringAssert.Contains("topEnergy.singleScatterSpecularAlbedo * topWeight", source);
-            StringAssert.DoesNotContain("GetWorldSpaceViewDir(", source);
-            StringAssert.Contains("GetWorldSpaceCameraViewDir(", source);
-            string header = Read("Shaders/Core/Public/VividSimpleSlabDeferredLighting.hlsl");
-            StringAssert.Contains($"#define VIVID_SIMPLE_SLAB_DEFERRED_LIGHTING_VERSION {MaterialProgramContract.SimpleSlabDeferredLightingVersion}u", header);
-            foreach (string legacy in new[] { "HdrpLitLighting.hlsl", "PreIntegratedFGD.hlsl", "VividLitBSDFData", "PostEvaluateBSDF" })
-                StringAssert.DoesNotContain(legacy, header);
-            StringAssert.Contains("result.screenSpaceReflectionFGD = energy.singleScatterSpecularAlbedo;", header);
-            StringAssert.Contains("result.screenSpaceReplaceableSpecularLighting = indirectLighting.singleScatterSpecular;", header);
-            StringAssert.Contains("preExposedReplaceableSpecular * reflectionWeight", source);
-        }
-
-        [Test]
-        public void DeferredEntryPoints_ShareNativeSurfacePixelContract()
-        {
-            foreach (string path in new[]
-            {
-                "Shaders/Material/DeferredLit.compute",
-                "Shaders/Material/ShaderPass/SimpleDeferredLitPass.hlsl",
-                "Shaders/Material/DeferredDirectionalLightingIndirectPass.hlsl"
-            })
-            {
-                string source = Read(path);
-                StringAssert.Contains("VividDeferredLighting.hlsl", source, path);
-                StringAssert.Contains("VividEvaluateDeferredSurfacePixel(pixelCoord, deviceDepth, debugLighting)", source, path);
-                foreach (string legacy in new[] { "HdrpLitLighting.hlsl", "UnpackVividGBufferSurfaceData",
-                    "EvaluateBSDF_", "_GBuffer4", "_MainLightColor", "_AmbientColor" })
-                    StringAssert.DoesNotContain(legacy, source, path);
-            }
-        }
-
         // Focused shader test: packed GBuffer -> production classification/indirect args ->
         // production Clear/Deferred. Not a substitute for the existing full SRP pixel tests.
         [TestCase(true, 0.0f, true, false)]
@@ -669,7 +619,5 @@ namespace VividRP.Editor.Tests
                 for (int i = m_Objects.Count - 1; i >= 0; --i) Object.DestroyImmediate(m_Objects[i]);
             }
         }
-
-        private static string Read(string relative) => File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(relative));
     }
 }

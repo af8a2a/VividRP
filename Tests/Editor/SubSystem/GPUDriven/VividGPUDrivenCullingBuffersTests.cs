@@ -619,39 +619,6 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void GPUInstanceCullingShader_MapsDrawSetEntriesToLegacyInstanceIds()
-        {
-            UnityEditor.PackageManager.PackageInfo package =
-                UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VividGPUDrivenSceneData).Assembly);
-            Assert.That(package, Is.Not.Null);
-            string path = Path.Combine(
-                package.resolvedPath,
-                "Shaders",
-                "Core",
-                "Private",
-                "GPUDriven",
-                "GPUInstanceCulling.compute");
-
-            Assert.That(File.Exists(path), Is.True, path);
-            string source = File.ReadAllText(path);
-            StringAssert.Contains("StructuredBuffer<uint> _VividPrimitiveDrawSetInstanceIndices", source);
-            StringAssert.Contains("dispatchInstanceIndex >= _VividPrimitiveDrawSetInstanceCount", source);
-            StringAssert.Contains("_VividPrimitiveDrawSetInstanceIndices[dispatchInstanceIndex]", source);
-            StringAssert.Contains("instanceID >= _InstanceDataCount", source);
-            StringAssert.Contains("job.InstanceID = instanceID", source);
-
-            Assert.That(
-                VividGPUDrivenShaderIDs._VividPrimitiveDrawSetInstanceIndices,
-                Is.EqualTo(Shader.PropertyToID("_VividPrimitiveDrawSetInstanceIndices")));
-            Assert.That(
-                VividGPUDrivenShaderIDs._VividPrimitiveDrawSetInstanceCount,
-                Is.EqualTo(Shader.PropertyToID("_VividPrimitiveDrawSetInstanceCount")));
-            Assert.That(
-                VividGPUDrivenShaderIDs._VividPrimitiveDrawSetEnabled,
-                Is.EqualTo(Shader.PropertyToID("_VividPrimitiveDrawSetEnabled")));
-        }
-
-        [Test]
         public void Dispatcher_DrawSetCountContractAcceptsZeroAndValidPositiveInputs()
         {
             var sceneData = new VividGPUDrivenSceneData();

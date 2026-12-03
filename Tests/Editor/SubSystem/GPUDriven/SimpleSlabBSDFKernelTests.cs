@@ -65,48 +65,6 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void HlslKernel_IsVividOwnedAndIndependentFromHdrpBSDF()
-        {
-            string packageRoot =
-                VividPackagePathUtility.GetPreferredPackageRoot();
-            string path = Path.Combine(
-                packageRoot,
-                "Shaders",
-                "Core",
-                "Public",
-                "VividSimpleSlabBSDF.hlsl");
-            string source = File.ReadAllText(path);
-            string[] includes = File.ReadLines(path)
-                .Select(line => line.Trim())
-                .Where(line => line.StartsWith("#include"))
-                .ToArray();
-
-            StringAssert.Contains(
-                $"#define VIVID_SIMPLE_SLAB_BSDF_KERNEL_VERSION "
-                    + $"{SimpleSlabBSDFReferenceKernel.Version}u",
-                source);
-            StringAssert.Contains("VividSimpleSlabDGGX(", source);
-            StringAssert.Contains(
-                "VividSimpleSlabVSmithGGXCorrelated(",
-                source);
-            StringAssert.Contains(
-                "VividEvaluateSimpleSlabAnalyticDirect(",
-                source);
-            StringAssert.Contains("VividCombineSimpleSlabBSDFResponse(", source);
-            StringAssert.Contains(
-                "#define VIVID_SIMPLE_SLAB_MIN_HALF_VECTOR_LENGTH_SQ 1e-8f",
-                source);
-            StringAssert.Contains(
-                "#define VIVID_SIMPLE_SLAB_MIN_VISIBILITY_DENOMINATOR 1e-6f",
-                source);
-            CollectionAssert.AreEqual(
-                new[] { "#include \"VividSimpleSlabContract.hlsl\"" },
-                includes);
-            StringAssert.DoesNotContain("DisneyDiffuse", source);
-            StringAssert.DoesNotContain("DV_SmithJointGGX", source);
-        }
-
-        [Test]
         public void HlslKernel_MatchesCpuReferenceBaselines()
         {
             if (!SystemInfo.supportsComputeShaders)

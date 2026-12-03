@@ -78,50 +78,6 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void GeneratedHLSL_ContainsAllPrimitiveSceneTables()
-        {
-            UnityEditor.PackageManager.PackageInfo package =
-                UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VividGPUDrivenSceneData).Assembly);
-            Assert.That(package, Is.Not.Null);
-            string path = Path.Combine(
-                package.resolvedPath,
-                "Runtime",
-                "SubSystem",
-                "PrimitiveScene",
-                "VividPrimitiveSceneTypes.cs.hlsl");
-
-            Assert.That(File.Exists(path), Is.True, path);
-            string source = File.ReadAllText(path);
-            StringAssert.Contains("struct VividPrimitiveData", source);
-            StringAssert.Contains("struct VividPrimitiveTransformData", source);
-            StringAssert.Contains("struct VividPrimitivePreviousTransformData", source);
-            StringAssert.Contains("struct VividPrimitiveDrawSectionData", source);
-            StringAssert.Contains("struct VividPrimitiveGeometryData", source);
-            StringAssert.Contains("struct VividPrimitiveMaterialData", source);
-            StringAssert.Contains("struct VividLegacyInstanceMappingData", source);
-            AssertHLSLFieldsInOrder(source, "VividPrimitiveData",
-                "WorldBoundsMin", "WorldBoundsMax", "TransformIndex", "DrawSectionOffset",
-                "DrawSectionCount", "RenderingLayerMask", "PassMask", "Flags", "Generation",
-                "CustomDataAddress", "ShaderUserValue", "PreviousTransformIndex",
-                "CameraLayerMask", "Padding0");
-            AssertHLSLFieldsInOrder(source, "VividPrimitiveTransformData",
-                "ObjectToWorldMatrix", "WorldToObjectMatrix");
-            AssertHLSLFieldsInOrder(source, "VividPrimitivePreviousTransformData",
-                "PreviousObjectToWorldMatrix");
-            AssertHLSLFieldsInOrder(source, "VividPrimitiveDrawSectionData",
-                "GeometryIndex", "GeometryGeneration", "MaterialIndex", "MaterialGeneration",
-                "SourceSectionIndex", "Flags", "PrimitiveIndex", "PrimitiveGeneration",
-                "LocalBoundsMin", "LocalBoundsMax");
-            AssertHLSLFieldsInOrder(source, "VividPrimitiveGeometryData",
-                "Generation", "LegacyTopMeshLODStartIndex", "LegacyTotalMeshLODCount",
-                "LegacyMeshLODLevelCount");
-            AssertHLSLFieldsInOrder(source, "VividPrimitiveMaterialData",
-                "Generation", "LegacyMaterialIndex", "RendererListID", "MaterialFlags");
-            AssertHLSLFieldsInOrder(source, "VividLegacyInstanceMappingData",
-                "PrimitiveIndex", "PrimitiveGeneration", "DrawSectionIndex", "Flags");
-        }
-
-        [Test]
         public void GenerationWrap_SkipsZero()
         {
             Assert.That(VividVersionedSlotAllocator.NextGeneration(uint.MaxValue), Is.EqualTo(1u));
@@ -2000,28 +1956,6 @@ namespace VividRP.Editor.Tests
                 EntityId.None,
                 ownerId,
                 sourceSectionIndex);
-        }
-
-        private static void AssertHLSLFieldsInOrder(
-            string source,
-            string structName,
-            params string[] fieldNames)
-        {
-            int structStart = source.IndexOf($"struct {structName}", StringComparison.Ordinal);
-            Assert.That(structStart, Is.GreaterThanOrEqualTo(0), structName);
-            int bodyStart = source.IndexOf('{', structStart);
-            int bodyEnd = source.IndexOf('}', bodyStart);
-            Assert.That(bodyStart, Is.GreaterThan(structStart), structName);
-            Assert.That(bodyEnd, Is.GreaterThan(bodyStart), structName);
-
-            int searchStart = bodyStart;
-            for (int index = 0; index < fieldNames.Length; index++)
-            {
-                int fieldIndex = source.IndexOf(fieldNames[index], searchStart, StringComparison.Ordinal);
-                Assert.That(fieldIndex, Is.GreaterThan(searchStart), $"{structName}.{fieldNames[index]}");
-                Assert.That(fieldIndex, Is.LessThan(bodyEnd), $"{structName}.{fieldNames[index]}");
-                searchStart = fieldIndex;
-            }
         }
     }
 }

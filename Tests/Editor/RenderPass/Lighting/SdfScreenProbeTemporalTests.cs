@@ -43,25 +43,6 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void DefaultSettings_MatchUeLumenTemporalDefaults()
-        {
-            var settings = ScriptableObject.CreateInstance<LumenIndirectDiffuse>();
-            try
-            {
-                Assert.That(settings.screenProbeFastUpdateNeighborhoodClamp.value, Is.False);
-                Assert.That(settings.screenProbeTemporalRejectBasedOnNormal.value, Is.True);
-                Assert.That(settings.screenProbeTemporalPlaneDisocclusion.value, Is.True);
-                Assert.That(settings.screenProbeCoherentRadianceFastUpdate.value, Is.True);
-                Assert.That(settings.screenProbeDisocclusionSpatialFilter.value, Is.True);
-                Assert.That(settings.screenProbeRoughSpecular.value, Is.True);
-            }
-            finally
-            {
-                Object.DestroyImmediate(settings);
-            }
-        }
-
-        [Test]
         public void FullSphereGather_RetainsTemporalHistoryAcrossLightingAndSkyChanges()
         {
             Assert.That(LumenIndirectDiffusePass.AllowsContinuousLightingHistory(

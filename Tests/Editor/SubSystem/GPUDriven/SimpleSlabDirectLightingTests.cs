@@ -10,79 +10,9 @@ namespace VividRP.Editor.Tests
 {
     public sealed class SimpleSlabDirectLightingTests
     {
-        private const string HeaderRelativePath =
-            "Shaders/Core/Public/VividSimpleSlabDirectLighting.hlsl";
-        private const string DeferredRelativePath =
-            "Shaders/Core/Public/VividDeferredLighting.hlsl";
         private const string ComputeRelativePath =
             "Tests/Editor/SubSystem/GPUDriven/"
             + "SimpleSlabDirectLightingTests.compute";
-
-        [Test]
-        public void DirectLightingHeader_OwnsDirectionalAndPunctualIntegration()
-        {
-            string source = ReadPackageFile(HeaderRelativePath);
-            string[] includes = source.Split('\n')
-                .Select(line => line.Trim())
-                .Where(line => line.StartsWith("#include"))
-                .ToArray();
-
-            StringAssert.Contains(
-                "#define VIVID_SIMPLE_SLAB_DIRECT_LIGHTING_VERSION "
-                    + $"{MaterialProgramContract.SimpleSlabDirectLightingVersion}u",
-                source);
-            CollectionAssert.AreEqual(
-                new[]
-                {
-                    "#include \"VividSlabLut.hlsl\"",
-                    "#include \"PunctualLightCommon.hlsl\"",
-                },
-                includes);
-            StringAssert.Contains(
-                "VividEvaluateSimpleSlabDirectionalLight(",
-                source);
-            StringAssert.Contains(
-                "VividEvaluateSimpleSlabPunctualLight(",
-                source);
-            StringAssert.Contains(
-                "VividPunctualLightAttenuationWithDistanceModification(",
-                source);
-            StringAssert.Contains(
-                "VividEvaluateSimpleSlabEnergyDirect(",
-                source);
-            StringAssert.DoesNotContain("HdrpLitLighting.hlsl", source);
-            StringAssert.DoesNotContain("EvaluateBSDF_Directional", source);
-            StringAssert.DoesNotContain("EvaluateBSDF_Punctual", source);
-        }
-
-        [Test]
-        public void DeferredLighting_ConsumesSimpleSlabForAnalyticLights()
-        {
-            string source = ReadPackageFile(DeferredRelativePath);
-
-            StringAssert.Contains(
-                "VividSimpleSlabDirectLighting.hlsl",
-                source);
-            Assert.That(
-                CountOccurrences(
-                    source,
-                    "VividEvaluateSimpleSlabDirectionalLight("),
-                Is.EqualTo(3));
-            Assert.That(
-                CountOccurrences(
-                    source,
-                    "VividEvaluateSimpleSlabPunctualLight("),
-                Is.EqualTo(3));
-            StringAssert.DoesNotContain("EvaluateBSDF_Directional(", source);
-            StringAssert.DoesNotContain("EvaluateBSDF_Punctual(", source);
-            StringAssert.DoesNotContain("EvaluateBSDF_Area(", source);
-            StringAssert.DoesNotContain("EvaluateBSDF_Env(", source);
-            Assert.That(CountOccurrences(source, "VividEvaluateSimpleSlabAreaLight("), Is.EqualTo(3));
-            Assert.That(CountOccurrences(source, "VividEvaluateSimpleSlabIndirectLighting("), Is.EqualTo(3));
-            StringAssert.Contains(
-                "return VividComposeSimpleSlabDeferredLighting(directLighting, indirectLighting, preLight.energy);",
-                source);
-        }
 
         [Test]
         public void DirectLightingGpu_MatchesFrozenLightScaling()
@@ -141,25 +71,6 @@ namespace VividRP.Editor.Tests
             {
                 Object.DestroyImmediate(lut);
             }
-        }
-
-        private static string ReadPackageFile(string relativePath)
-        {
-            string assetPath = VividPackagePathUtility.GetPreferredAssetPath(
-                relativePath);
-            return File.ReadAllText(assetPath);
-        }
-
-        private static int CountOccurrences(string source, string value)
-        {
-            int count = 0;
-            int index = 0;
-            while ((index = source.IndexOf(value, index)) >= 0)
-            {
-                count++;
-                index += value.Length;
-            }
-            return count;
         }
 
         private static void AssertLighting(

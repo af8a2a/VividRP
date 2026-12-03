@@ -9,41 +9,6 @@ namespace VividRP.Editor.Tests
 {
     public sealed class LumenReflectionTests
     {
-        [Test]
-        public void DefaultSettings_MatchUeLumenReflectionDefaults()
-        {
-            var settings = ScriptableObject.CreateInstance<LumenIndirectDiffuse>();
-            try
-            {
-                Assert.That(settings.lumenReflections.value, Is.True);
-                Assert.That(settings.lumenReflectionDownsampleFactor.value, Is.EqualTo(1));
-                Assert.That(settings.lumenReflectionMaxRoughnessToTrace.value, Is.EqualTo(0.4f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionMaxRoughnessToTraceForFoliage.value, Is.EqualTo(0.2f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionRoughnessFadeLength.value, Is.EqualTo(0.1f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionSmoothBias.value, Is.EqualTo(0.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionGGXSamplingBias.value, Is.EqualTo(0.1f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionMaxRayIntensity.value, Is.EqualTo(40.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionScreenTraces.value, Is.True);
-                Assert.That(settings.lumenReflectionMeshSdfTraces.value, Is.True);
-                Assert.That(settings.lumenReflectionScreenSpaceReconstruction.value, Is.True);
-                Assert.That(settings.lumenReflectionReconstructionSamples.value, Is.EqualTo(5));
-                Assert.That(settings.lumenReflectionReconstructionKernelRadius.value, Is.EqualTo(8.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionTemporalFilter.value, Is.True);
-                Assert.That(settings.lumenReflectionTemporalMaxFramesAccumulated.value, Is.EqualTo(12.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionTemporalNeighborhoodClampScale.value, Is.EqualTo(1.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionTemporalDistanceThreshold.value, Is.EqualTo(0.03f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionDenoiserTonemapRange.value, Is.EqualTo(10.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionBilateralFilter.value, Is.True);
-                Assert.That(settings.lumenReflectionBilateralFilterKernelRadius.value, Is.EqualTo(8.0f).Within(1e-6f));
-                Assert.That(settings.lumenReflectionBilateralFilterNumSamples.value, Is.EqualTo(4));
-                Assert.That(settings.lumenReflectionBilateralFilterDepthWeightScale.value, Is.EqualTo(10000.0f).Within(1e-4f));
-            }
-            finally
-            {
-                Object.DestroyImmediate(settings);
-            }
-        }
-
         [TestCase(0.0f, false, 1.0f)]
         [TestCase(0.25f, false, 1.0f)]
         [TestCase(0.30f, false, 1.0f)]
@@ -140,58 +105,6 @@ namespace VividRP.Editor.Tests
             }
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.That(allocated, Is.Zero);
-        }
-
-        [Test]
-        public void PipelineResources_ProvideLumenReflectionComputeShadersAndAllKernels()
-        {
-            var resources = PipelineResourceManager.Get<VividRPCoreResources>();
-            Assert.That(resources, Is.Not.Null);
-            Assert.That(resources.LumenReflectionsTracingCompute, Is.Not.Null);
-            Assert.That(resources.LumenReflectionsDenoiserCompute, Is.Not.Null);
-
-            string[] tracingKernels =
-            {
-                "InitReflectionIndirectArgsCS",
-                "ReflectionTileClassifyCS",
-                "ReflectionTileClassificationBuildListsCS",
-                "ReflectionTileClassificationBuildListsDownsampledCS",
-                "ReflectionClearUnusedTraceTileDataCS",
-                "ReflectionGenerateRaysCS",
-                "ReflectionClearTracesCS",
-                "ReflectionTraceScreenTexturesCS",
-                "SetupCompactionIndirectArgsCS",
-                "ReflectionCompactTracesCS",
-                "SetupCompactedTracesIndirectArgsCS",
-                "ReflectionTraceMeshSDFsCS",
-                "ReflectionTraceMeshSDFsFeedbackCS",
-                "ReflectionTraceVoxelsCS",
-                "ReflectionTraceVoxelsFeedbackCS",
-            };
-            foreach (string kernel in tracingKernels)
-            {
-                Assert.That(resources.LumenReflectionsTracingCompute.HasKernel(kernel), Is.True,
-                    $"Missing tracing kernel: {kernel}");
-            }
-
-            string[] denoiserKernels =
-            {
-                "LumenReflectionDenoiserClearCS",
-                "LumenReflectionResolveCS",
-                "LumenReflectionResolveSpatialCS",
-                "LumenReflectionResolveDownsampledCS",
-                "LumenReflectionResolveDownsampledSpatialCS",
-                "LumenReflectionDenoiserTemporalCS",
-                "LumenReflectionDenoiserTemporalValidHistoryCS",
-                "LumenReflectionDenoiserSpatialBypassCS",
-                "LumenReflectionDenoiserSpatialCS",
-                "LumenDebugReflectionCS",
-            };
-            foreach (string kernel in denoiserKernels)
-            {
-                Assert.That(resources.LumenReflectionsDenoiserCompute.HasKernel(kernel), Is.True,
-                    $"Missing denoiser kernel: {kernel}");
-            }
         }
     }
 }

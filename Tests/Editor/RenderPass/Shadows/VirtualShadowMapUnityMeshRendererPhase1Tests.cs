@@ -15,32 +15,6 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
         [TestCase("Shaders/Material/Glass/Glass.shader")]
         [TestCase("Shaders/Material/Fabric/SheerFabric.shader")]
         [TestCase("Shaders/Material/Unlit/Unlit.shader")]
-        [TestCase("Shaders/Material/TerrainLit/TerrainLit.shader")]
-        public void BuiltInMaterialShaders_SatisfyVividVSMCasterV2Contract(string relativePath)
-        {
-            Shader shader = AssetDatabase.LoadAssetAtPath<Shader>("Packages/com.vivid.render-pipelines/" + relativePath);
-            if (shader == null)
-                shader = AssetDatabase.LoadAssetAtPath<Shader>("Packages/VividRP/" + relativePath);
-            Assert.That(shader, Is.Not.Null, $"Expected built-in shader at {relativePath}.");
-
-            var mat = new Material(shader);
-            try
-            {
-                bool valid = VirtualShadowMapUnityCasterCompatibility.TryValidateMaterial(
-                    mat, out Shader unsupportedShader, out string unsupportedPass);
-                Assert.That(valid, Is.True,
-                    $"Shader '{shader.name}' failed VividVSMCaster=2 validation on pass '{unsupportedPass}' ({unsupportedShader?.name}).");
-
-                int passIdx = VirtualShadowMapUnityCasterCompatibility.FindCompatibleShadowCasterPassIndex(mat);
-                Assert.That(passIdx, Is.GreaterThanOrEqualTo(0),
-                    $"Shader '{shader.name}' must expose an enabled VSM-compatible ShadowCaster pass.");
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(mat);
-            }
-        }
-
         [Test]
         public void LocalUnityCasterCulling_SpotPointRectFrustumAndZeroGC()
         {

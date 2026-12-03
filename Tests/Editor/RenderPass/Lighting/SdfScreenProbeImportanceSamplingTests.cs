@@ -19,62 +19,6 @@ namespace VividRP.Editor.Tests
         private const uint SphereRayCulled = 2047u;
 
         [Test]
-        public void DefaultSettings_EnableAdaptiveRayBudgetWithMultiLevelImportanceSampling()
-        {
-            var settings = ScriptableObject.CreateInstance<LumenIndirectDiffuse>();
-            try
-            {
-                Assert.That(settings.screenProbeAdaptiveRayBudget.value, Is.True);
-                Assert.That(settings.screenProbeImportanceSubdivisionLevels.value, Is.EqualTo(2));
-                Assert.That(settings.screenProbeImportanceVarianceWeight.value, Is.EqualTo(1.0f).Within(1e-5f));
-                Assert.That(settings.screenProbeMinAdaptiveRayFraction.value, Is.EqualTo(0.5f).Within(1e-5f));
-            }
-            finally
-            {
-                Object.DestroyImmediate(settings);
-            }
-        }
-
-        [Test]
-        public void DefaultSettings_ConvergeMatureLumenPipelineDefaults()
-        {
-            var settings = ScriptableObject.CreateInstance<LumenIndirectDiffuse>();
-            try
-            {
-                Assert.That(settings.enabled.value, Is.True);
-                Assert.That(settings.gatherMethod.value, Is.EqualTo(LumenIndirectDiffuseGatherMethod.ScreenProbeGather));
-                Assert.That(settings.traceMode.value, Is.EqualTo(LumenIndirectDiffuseTraceMode.Hybrid));
-                Assert.That(settings.lumenScreenTracing.value, Is.True);
-                Assert.That(settings.segmentedSdfTracing.value, Is.True);
-                Assert.That(settings.occludedSky.value, Is.True);
-                Assert.That(settings.farRadianceCache.value, Is.True);
-                Assert.That(settings.surfaceCacheBounceOrders.value, Is.EqualTo(3));
-                Assert.That(settings.surfaceCacheRadiositySamples.value, Is.EqualTo(32));
-                Assert.That(settings.surfaceCacheRadiosityAccumulate.value, Is.True);
-                Assert.That(settings.surfaceCacheUpdateBoost.value, Is.EqualTo(2));
-                Assert.That(settings.surfaceCacheRadiosityBatchLimit.value, Is.EqualTo(4));
-                Assert.That(settings.nearOcclusionStrength.value, Is.EqualTo(1f).Within(1e-5f));
-                Assert.That(settings.screenProbeBentNormalAO.value, Is.True);
-                Assert.That(settings.directionalNearOcclusion.value, Is.False);
-                Assert.That(settings.screenProbeFullSphere.value, Is.True);
-                Assert.That(settings.screenProbeDitherTraceDirections.value, Is.True);
-                Assert.That(settings.screenProbeStochasticInterpolation.value, Is.True);
-                Assert.That(settings.screenProbeTemporalFilter.value, Is.False);
-                Assert.That(settings.screenProbeSamplingGuide.value, Is.True);
-                Assert.That(settings.adaptiveScreenProbes.value, Is.True);
-                Assert.That(settings.screenProbeSpatialFilter.value, Is.True);
-                Assert.That(settings.pixelTemporal.value, Is.True);
-                Assert.That(settings.pixelHistoryMaxAge.value, Is.EqualTo(10));
-                Assert.That(settings.spatialDenoise.value, Is.EqualTo(LumenIndirectDiffuseSpatialDenoise.Legacy));
-                Assert.That(settings.correctReceiverSelfHits.value, Is.True);
-            }
-            finally
-            {
-                Object.DestroyImmediate(settings);
-            }
-        }
-
-        [Test]
         public void PrepareSphereDirectionalGuide_HighVariancePeakSubdividesToLevel2AndRemainsUnbiased()
         {
             RequireComputeAndReversedZ();

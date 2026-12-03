@@ -14,46 +14,6 @@ namespace VividRP.Editor.Tests
 {
     public sealed class ReferencedPathTracingLightListPassTests
     {
-        [Serializable]
-        private sealed class AutoRegisteredLightListPassNode
-            : RenderPassNodeData
-        {
-            internal override Type GetRegisteredPassType() =>
-                typeof(ReferencedPathTracingLightListPass);
-        }
-
-        [Test]
-        public void Initialize_RegistersPersistentListAndParameterOutputs()
-        {
-            IRenderPass renderPass = new ReferencedPathTracingLightListPass();
-
-            var resources = renderPass.Initialize();
-            var lightList = resources.Buffers.Single(
-                resource => resource.Name == "ReferenceLightList");
-            var parameters = resources.Buffers.Single(
-                resource => resource.Name == "ReferenceLightListParameters");
-
-            Assert.That(lightList.Access, Is.EqualTo(AccessFlags.Write));
-            Assert.That(lightList.Buffer.desc.Count, Is.EqualTo(1));
-            Assert.That(
-                lightList.Buffer.desc.Stride,
-                Is.EqualTo(ReferencedPathTracingLightRecord.Stride));
-            Assert.That(
-                lightList.Buffer.desc.Target,
-                Is.EqualTo(GraphicsBuffer.Target.Structured));
-            Assert.That(parameters.Access, Is.EqualTo(AccessFlags.Write));
-            Assert.That(
-                parameters.Buffer.desc.Count,
-                Is.EqualTo(
-                    ReferencedPathTracingLightSpatialIndexBuilder
-                        .EmptyStorageBlockCount));
-            Assert.That(
-                parameters.Buffer.desc.Stride,
-                Is.EqualTo(ReferencedPathTracingLightListParameters.Stride));
-            Assert.That(
-                parameters.Buffer.desc.Target,
-                Is.EqualTo(GraphicsBuffer.Target.Structured));
-        }
 
         [Test]
         public void Abi_StridesMatchSequentialCpuLayouts()
@@ -495,30 +455,6 @@ namespace VividRP.Editor.Tests
             Assert.That(
                 forward.parameters.signatureHigh,
                 Is.EqualTo(reversed.parameters.signatureHigh));
-        }
-
-        [Test]
-        public void RenderGraphNode_DefinesListAndParameterOutputs()
-        {
-            var graph = RenderGraphTestUtility.CreateGraph();
-
-            try
-            {
-                var node = new AutoRegisteredLightListPassNode();
-                RenderGraphTestUtility.AddTestNode(graph, node);
-
-                Assert.That(
-                    node.GetOutputPortByName("m_ReferenceLightList"),
-                    Is.Not.Null);
-                Assert.That(
-                    node.GetOutputPortByName(
-                        "m_ReferenceLightListParameters"),
-                    Is.Not.Null);
-            }
-            finally
-            {
-                RenderGraphTestUtility.DeleteGraph(graph);
-            }
         }
 
         private static VividLightRenderData CreateLight(

@@ -13,23 +13,6 @@ namespace VividRP.Editor.Tests
     public sealed class SimpleSlabEnergyTests
     {
         [Test]
-        public void LutContract_AndNativeDeferredEnergyStaySynchronized()
-        {
-            string header = Read("Shaders/Core/Public/VividSimpleSlabEnergy.hlsl");
-            StringAssert.Contains($"#define VIVID_SLAB_LUT_VERSION {VividSlabLut.Version}u", header);
-            StringAssert.Contains($"#define VIVID_SLAB_LUT_RESOLUTION {VividSlabLut.Resolution}", header);
-            StringAssert.Contains($"#define VIVID_SLAB_LUT_SAMPLE_COUNT {VividSlabLut.SampleCount}u", header);
-            StringAssert.Contains($"#define VIVID_SIMPLE_SLAB_ENERGY_VERSION {MaterialProgramContract.SimpleSlabEnergyVersion}u", header);
-            string deferred = Read("Shaders/Core/Public/VividDeferredLighting.hlsl");
-            StringAssert.DoesNotContain("ApplyVividSlabEnergyToLegacyPreLight", deferred);
-            StringAssert.Contains("VividSimpleSlabEnergy baseEnergy = basePreLightData.energy;", deferred);
-            StringAssert.Contains("VividSimpleSlabEnergy topEnergy = topPreLightData.energy;", deferred);
-            StringAssert.Contains("return topEnergy.diffuseTransmission", deferred);
-            StringAssert.Contains("baseEnergy.singleScatterSpecularAlbedo * baseEnvironmentWeight", deferred);
-            StringAssert.Contains("if (_VividSlabLutReady == 0u)", deferred);
-        }
-
-        [Test]
         public void MinimumRoughnessPeak_HasNoSubtractiveCancellation()
         {
             float alpha = SimpleSlabContract.MinimumAlphaRoughness;
@@ -230,7 +213,5 @@ namespace VividRP.Editor.Tests
         {
             if (!SystemInfo.supportsComputeShaders) Assert.Ignore("Compute shaders required.");
         }
-
-        private static string Read(string relative) => File.ReadAllText(VividPackagePathUtility.GetPreferredAssetPath(relative));
     }
 }

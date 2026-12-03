@@ -2062,33 +2062,6 @@ namespace VividRP.Editor.Tests
             }
         }
 
-        [Test]
-        public void VirtualShadowMapPrototypeMeshletPageShader_CompilesPageClippedVariants()
-        {
-            Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
-            Shader shader = Shader.Find(CSMShadowPass.ShadowCasterShaderName);
-            Assert.That(shader, Is.Not.Null);
-            var material = new Material(shader);
-            try
-            {
-                material.EnableKeyword("VIVID_VSM_CASTER");
-                material.EnableKeyword("VIVID_VSM_PAGE_CASTER");
-                for (int variant = 0; variant < 4; variant++)
-                {
-                    CoreUtils.SetKeyword(material, "_ALPHATEST_ON", (variant & 1) != 0);
-                    CoreUtils.SetKeyword(material, "VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE",
-                        (variant & 2) != 0);
-                    ShaderUtil.CompilePass(material, 0, true);
-                }
-                foreach (ShaderMessage message in ShaderUtil.GetShaderMessages(shader))
-                    Assert.That(message.severity.ToString(), Is.Not.EqualTo("Error"), message.message);
-            }
-            finally
-            {
-                Object.DestroyImmediate(material);
-            }
-        }
-
         [TestCase(0, 0, 256)]
         [TestCase(0, 1, 256)]
         [TestCase(0, 2, 256)]

@@ -192,6 +192,9 @@ namespace VividRP.Runtime.PrimitiveScene
                 float wpoPaddingWS = Mathf.Max(
                     trackedData.worldPositionOffsetPadding,
                     VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(material));
+                float wpoDisableDistance = VividSlabProgramDescriptor.CombineWorldPositionOffsetDisableDistance(
+                    trackedData.worldPositionOffsetDisableDistance,
+                    VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetDisableDistance(material));
                 m_SectionDescriptors.Add(new VividPrimitiveDrawSectionDescriptor(
                     sourceSectionIndex,
                     geometryKey,
@@ -199,7 +202,8 @@ namespace VividRP.Runtime.PrimitiveScene
                     sectionFlags,
                     localBounds,
                     wpoPaddingWS,
-                    1.0f));
+                    1.0f,
+                    wpoDisableDistance));
             }
 
             VividPrimitiveHandle candidateHandle = trackedResources.MeshletRenderer != null

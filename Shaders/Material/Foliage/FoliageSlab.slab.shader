@@ -34,6 +34,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [Tex(FoliageSurface)] _BaseMap("Base Map (RGB: Albedo, A: Opacity)", 2D) = "white" {}
         [Sub(FoliageSurface)] _BaseMap_ST("Base UV Tiling & Offset", Vector) = (1, 1, 0, 0)
         [Sub(FoliageSurface)] _BaseColor("Base Color Tint", Color) = (1.0, 1.0, 1.0, 1.0)
+        [SubToggle(FoliageSurface, _)] _UseVertexColorTint("Multiply VertexColor.RGB Tint", Float) = 0.0
         [Tex(FoliageSurface)] [Normal] _BumpMap("Normal Map", 2D) = "bump" {}
         [Sub(FoliageSurface)] _BumpScale("Normal Scale", Range(0.0, 2.0)) = 1.0
         [SubToggle(FoliageSurface, _)] _UseSpecMap("Use ORM / Specular Map (G: Roughness)", Float) = 0.0
@@ -70,6 +71,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [Sub(FoliageWind)] _WindFlutterFrequency("Leaf Flutter Frequency", Range(0.5, 16.0)) = 4.8
         [Sub(FoliageWind)] _WindFlutterSpatialScale("Leaf Flutter Scale (1/m)", Range(0.5, 16.0)) = 5.5
         [Sub(FoliageWind)] _WindHeightAttenuation("Base Anchor Height (m)", Range(0.0, 2.0)) = 0.25
+        [Sub(FoliageWind)] _WpoDisableDistance("WPO Disable Distance (m, 0=Off)", Float) = 0.0
+        [SubToggle(FoliageWind, _)] _UseVertexColorWindMask("Use VertexColor.R Wind Mask", Float) = 0.0
 
         [HideInInspector] _MainTex("MainTex Alias", 2D) = "white" {}
         [HideInInspector] _Color("Color Alias", Color) = (1.0, 1.0, 1.0, 1.0)
@@ -94,6 +97,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float _ReceiveDecals;
     float4 _BaseMap_ST;
     float4 _BaseColor;
+    float _UseVertexColorTint;
     float _BumpScale;
     float _UseSpecMap;
     float _SpecMapHasAO;
@@ -121,6 +125,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float _WindFlutterFrequency;
     float _WindFlutterSpatialScale;
     float _WindHeightAttenuation;
+    float _WpoDisableDistance;
+    float _UseVertexColorWindMask;
     // @vivid-cbuffer-end
         CBUFFER_END
 
@@ -145,6 +151,12 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float primaryAmp = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryAmplitude), 0.0f);
         float flutterAmp = max(VIVID_SLAB_PARAM(ctx, _WindFlutterAmplitude), 0.0f);
         if (windStrength <= 1e-4f || (primaryAmp <= 1e-5f && flutterAmp <= 1e-5f))
+            return 0.0f.xxx;
+
+        float wpoFade = VividComputeWpoDistanceFade(ctx.instancePositionWS, VIVID_SLAB_PARAM(ctx, _WpoDisableDistance));
+        if (VIVID_SLAB_PARAM(ctx, _UseVertexColorWindMask) > 0.5f)
+            wpoFade *= saturate(ctx.vertexColor.r);
+        if (wpoFade <= 1e-4f)
             return 0.0f.xxx;
 
         float3 rawWindDir = VIVID_SLAB_PARAM(ctx, _WindDirection).xyz;
@@ -178,7 +190,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float3 flutterDir = SafeNormalize(ctx.normalWS + windRight * 0.35f + float3(0.0f, 0.25f, 0.0f));
         float3 flutterOffset = flutterDir * (flutterWave * flutterAmp * (0.40f + 0.60f * heightWeight));
 
-        return (primaryOffset + flutterOffset) * windStrength;
+        return (primaryOffset + flutterOffset) * (windStrength * wpoFade);
     }
 
     float3 VividSlabEvaluateVertexOffset(const VividSlabVertexContext ctx)
@@ -323,6 +335,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float colorVarScale = max(VIVID_SLAB_PARAM(ctx, _ColorVariationScale), 0.05f);
 
         float3 leafAlbedo = saturate(baseSample.rgb * baseTint);
+        if (VIVID_SLAB_PARAM(ctx, _UseVertexColorTint) > 0.5f)
+            leafAlbedo = saturate(leafAlbedo * saturate(ctx.vertexColor.rgb));
 
         // Subtle macro world-space hue/value variation to break up repeated foliage cards.
         float variationSigned = 0.0f;

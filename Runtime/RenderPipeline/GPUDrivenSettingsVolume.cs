@@ -36,6 +36,10 @@ namespace VividRP.Runtime
         public ClampedIntParameter geometryStreamingEvictionFrames =
             new(VividGPUDrivenDefaults.GeometryStreamingEvictionFrames, 10, 600);
 
+        [Tooltip("Global WPO disable distance in meters (0 = no global cap). Beyond this distance, WPO smoothly fades to 0 and unlocks SW rasterization & normal-cone culling.")]
+        public MinFloatParameter defaultWpoDisableDistance =
+            new(VividGPUDrivenDefaults.DefaultWpoDisableDistance, 0f);
+
         [Obsolete("Use meshLODPixelError. The legacy heuristic threshold has been replaced by a pixel budget.")]
         public MinFloatParameter meshLODErrorThreshold
         {
@@ -52,7 +56,8 @@ namespace VividRP.Runtime
                     || (softwareRasterMaxClusterPixels != null && softwareRasterMaxClusterPixels.overrideState)
                     || (enableGeometryStreaming != null && enableGeometryStreaming.overrideState)
                     || (geometryStreamingBudgetMB != null && geometryStreamingBudgetMB.overrideState)
-                    || (geometryStreamingEvictionFrames != null && geometryStreamingEvictionFrames.overrideState));
+                    || (geometryStreamingEvictionFrames != null && geometryStreamingEvictionFrames.overrideState)
+                    || (defaultWpoDisableDistance != null && defaultWpoDisableDistance.overrideState));
         }
 
         internal static GPUDrivenSettingsData ResolveSettings(GPUDrivenSettingsVolume volume)
@@ -64,6 +69,7 @@ namespace VividRP.Runtime
             bool enableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming;
             float geometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB;
             int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames;
+            float defaultWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance;
 
             if (volume == null || !volume.active)
             {
@@ -74,7 +80,8 @@ namespace VividRP.Runtime
                     softwareRasterMaxClusterPixels,
                     enableGeometryStreaming,
                     geometryStreamingBudgetMB,
-                    geometryStreamingEvictionFrames);
+                    geometryStreamingEvictionFrames,
+                    defaultWpoDisableDistance);
             }
 
             if (volume.forcedMeshLODNodeDepth != null && volume.forcedMeshLODNodeDepth.overrideState)
@@ -112,6 +119,11 @@ namespace VividRP.Runtime
                 geometryStreamingEvictionFrames = volume.geometryStreamingEvictionFrames.value;
             }
 
+            if (volume.defaultWpoDisableDistance != null && volume.defaultWpoDisableDistance.overrideState)
+            {
+                defaultWpoDisableDistance = volume.defaultWpoDisableDistance.value;
+            }
+
             return new GPUDrivenSettingsData(
                 forcedMeshLODNodeDepth,
                 Mathf.Max(0f, meshLODPixelError),
@@ -119,7 +131,8 @@ namespace VividRP.Runtime
                 Mathf.Clamp(softwareRasterMaxClusterPixels, 0f, 128f),
                 enableGeometryStreaming,
                 Mathf.Clamp(geometryStreamingBudgetMB, 16f, 4096f),
-                Mathf.Clamp(geometryStreamingEvictionFrames, 10, 600));
+                Mathf.Clamp(geometryStreamingEvictionFrames, 10, 600),
+                float.IsFinite(defaultWpoDisableDistance) ? Mathf.Max(0f, defaultWpoDisableDistance) : 0f);
         }
 
         internal readonly struct GPUDrivenSettingsData
@@ -131,7 +144,8 @@ namespace VividRP.Runtime
                 float softwareRasterMaxClusterPixels = VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels,
                 bool enableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming,
                 float geometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB,
-                int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames)
+                int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames,
+                float defaultWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance)
             {
                 this.forcedMeshLODNodeDepth = forcedMeshLODNodeDepth;
                 this.meshLODPixelError = meshLODPixelError;
@@ -140,6 +154,7 @@ namespace VividRP.Runtime
                 this.enableGeometryStreaming = enableGeometryStreaming;
                 this.geometryStreamingBudgetMB = geometryStreamingBudgetMB;
                 this.geometryStreamingEvictionFrames = geometryStreamingEvictionFrames;
+                this.defaultWpoDisableDistance = defaultWpoDisableDistance;
             }
 
             public readonly int forcedMeshLODNodeDepth;
@@ -149,6 +164,7 @@ namespace VividRP.Runtime
             public readonly bool enableGeometryStreaming;
             public readonly float geometryStreamingBudgetMB;
             public readonly int geometryStreamingEvictionFrames;
+            public readonly float defaultWpoDisableDistance;
         }
     }
 }

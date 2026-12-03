@@ -40,6 +40,12 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         [Range(0, 10)]
         public int MaxMeshLODLevelCount;
 
+        [Tooltip("Preserve foliage/open-card surface area during LOD simplification by expanding surviving open borders in-plane.")]
+        public bool PreserveArea;
+
+        [Tooltip("Lock vertices shared across adjacent submeshes so multi-material LOD transitions stay crack-free.")]
+        public bool PreserveSubmeshSeams = true;
+
         public override void OnImportAsset(AssetImportContext ctx)
         {
             var meshletCollection = ScriptableObject.CreateInstance<VividMeshletCollectionAsset>();
@@ -80,6 +86,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 NormalWeight = NormalWeight,
                 UVWeight = UVWeight,
                 MinTriangleReductionPerStep = MinTriangleReductionPerStep,
+                PreserveArea = PreserveArea,
+                PreserveSubmeshSeams = PreserveSubmeshSeams,
                 LogErrorHandler = message => ctx.LogImportError(message),
             });
 

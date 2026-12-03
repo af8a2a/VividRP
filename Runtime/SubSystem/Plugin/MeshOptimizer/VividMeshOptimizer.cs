@@ -131,17 +131,39 @@ namespace VividRP.Runtime
             );
         }
 
+        public static unsafe meshopt_Bounds ComputeMeshletBounds(
+            in MeshletBuildResults buildResults,
+            int meshletIndex,
+            NativeArray<float3> localVertexPositions)
+        {
+            ref readonly meshopt_Meshlet meshlet = ref buildResults.Meshlets.ElementAtRefReadonly(meshletIndex);
+            uint* identityVertices = stackalloc uint[(int) meshlet.VertexCount];
+            for (uint i = 0; i < meshlet.VertexCount; i++)
+            {
+                identityVertices[i] = i;
+            }
+
+            return meshopt_computeMeshletBounds(
+                identityVertices,
+                buildResults.Indices.ElementPtr((int) meshlet.TriangleOffset),
+                meshlet.TriangleCount,
+                (float*) localVertexPositions.ElementPtr((int) meshlet.VertexOffset),
+                meshlet.VertexCount,
+                (nuint) UnsafeUtility.SizeOf<float3>()
+            );
+        }
+
         public static MeshletBuildResults SimplifyMeshlets(Allocator allocator, NativeArray<MeshletBuildResults> meshletGroups,
             in VertexLayout vertexLayout, in MeshletGenerationParams meshletGenerationParams, SimplifyMode simplifyMode, float targetError,
             out float resultError)
         {
             return SimplifyMeshlets(allocator, meshletGroups, vertexLayout, meshletGenerationParams, simplifyMode, targetError,
-                out resultError, default);
+                out resultError, default, false);
         }
 
         public static unsafe MeshletBuildResults SimplifyMeshlets(Allocator allocator, NativeArray<MeshletBuildResults> meshletGroups,
             in VertexLayout vertexLayout, in MeshletGenerationParams meshletGenerationParams, SimplifyMode simplifyMode, float targetError,
-            out float resultError, NativeArray<byte> vertexLocks)
+            out float resultError, NativeArray<byte> vertexLocks, bool preserveArea = false)
         {
             bool useNormals = vertexLayout.Normals.IsCreated && vertexLayout.NormalWeight > 0f;
             bool useUV = vertexLayout.UV.IsCreated && vertexLayout.UVWeight > 0f;
@@ -204,6 +226,11 @@ namespace VividRP.Runtime
             float uvWeight = useUV ? vertexLayout.UVWeight : 0f;
             float* weights = stackalloc float[5] { normalWeight, normalWeight, normalWeight, uvWeight, uvWeight };
             bool useAttributes = useNormals || useUV;
+            // For PreserveArea foliage/open-card assets, allow open card borders to simplify/prune
+            // with triangle regularization while keeping inter-group & cross-submesh seams locked via localLocks.
+            uint simplifyOptions = preserveArea
+                ? (uint) (meshopt_SimplifyOptions.Regularize | meshopt_SimplifyOptions.Prune)
+                : (uint) meshopt_SimplifyOptions.LockBorder;
             int simplifiedIndexCount = simplifyMode switch
             {
                 SimplifyMode.Normal => (int) meshopt_simplifyWithAttributes(
@@ -217,7 +244,7 @@ namespace VividRP.Runtime
                     useAttributes ? weights : null, useAttributes ? 5u : 0u, localLocks.GetUnsafePtr(),
                     (nuint) targetIndexCount,
                     targetError,
-                    (uint) meshopt_SimplifyOptions.LockBorder,
+                    simplifyOptions,
                     &resultErrorValue
                 ),
                 SimplifyMode.Sloppy => (int) meshopt_simplifySloppy(

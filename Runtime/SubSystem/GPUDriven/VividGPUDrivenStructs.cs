@@ -950,6 +950,93 @@ namespace VividRP.Runtime.GPUDriven
         }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    [Serializable]
+    public struct VividMeshletVertexAux : IEquatable<VividMeshletVertexAux>
+    {
+        public static readonly VividMeshletVertexAux Default = new()
+        {
+            ColorRGBA8 = 0xFFFFFFFFu,
+            PackedUV1 = 0u,
+        };
+
+        public uint ColorRGBA8;
+        public uint PackedUV1;
+
+        public float4 Color
+        {
+            readonly get => VividMeshletVertexAuxPacking.UnpackColor(ColorRGBA8);
+            set => ColorRGBA8 = VividMeshletVertexAuxPacking.PackColor(value);
+        }
+
+        public float2 UV1
+        {
+            readonly get => VividMeshletVertexAuxPacking.UnpackUV1(PackedUV1);
+            set => PackedUV1 = VividMeshletVertexAuxPacking.PackUV1(value);
+        }
+
+        public readonly bool Equals(VividMeshletVertexAux other)
+            => ColorRGBA8 == other.ColorRGBA8 && PackedUV1 == other.PackedUV1;
+
+        public override readonly bool Equals(object obj)
+            => obj is VividMeshletVertexAux other && Equals(other);
+
+        public override readonly int GetHashCode()
+            => unchecked((int)(ColorRGBA8 * 397u ^ PackedUV1));
+    }
+
+    public static class VividMeshletVertexAuxPacking
+    {
+        public static VividMeshletVertexAux Pack(float4 color, float2 uv1)
+        {
+            return new VividMeshletVertexAux
+            {
+                ColorRGBA8 = PackColor(color),
+                PackedUV1 = PackUV1(uv1),
+            };
+        }
+
+        public static uint PackColor(float4 color)
+        {
+            float4 c = math.saturate(math.select(float4.zero, color, math.isfinite(color)));
+            uint r = (uint) math.round(c.x * 255.0f);
+            uint g = (uint) math.round(c.y * 255.0f);
+            uint b = (uint) math.round(c.z * 255.0f);
+            uint a = (uint) math.round(c.w * 255.0f);
+            return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16) | ((a & 0xFFu) << 24);
+        }
+
+        public static uint PackColor(Color32 color)
+        {
+            return color.r | ((uint) color.g << 8) | ((uint) color.b << 16) | ((uint) color.a << 24);
+        }
+
+        public static float4 UnpackColor(uint rgba8)
+        {
+            const float inv255 = 1.0f / 255.0f;
+            return new float4(
+                (rgba8 & 0xFFu) * inv255,
+                ((rgba8 >> 8) & 0xFFu) * inv255,
+                ((rgba8 >> 16) & 0xFFu) * inv255,
+                ((rgba8 >> 24) & 0xFFu) * inv255);
+        }
+
+        public static uint PackUV1(float2 uv1)
+        {
+            float2 safe = math.select(float2.zero, uv1, math.isfinite(uv1));
+            uint x = math.f32tof16(safe.x) & 0xFFFFu;
+            uint y = math.f32tof16(safe.y) & 0xFFFFu;
+            return x | (y << 16);
+        }
+
+        public static float2 UnpackUV1(uint packedUV1)
+        {
+            return new float2(
+                math.f16tof32(packedUV1 & 0xFFFFu),
+                math.f16tof32(packedUV1 >> 16));
+        }
+    }
+
     [GenerateHLSL(PackingRules.Exact, needAccessors = false)]
     [StructLayout(LayoutKind.Sequential)]
     [Serializable]

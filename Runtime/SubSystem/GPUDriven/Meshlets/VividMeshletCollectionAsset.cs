@@ -18,6 +18,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         [NonSerialized] private VividMeshLODGroup[] m_MeshLODGroups = Array.Empty<VividMeshLODGroup>();
         [NonSerialized] private VividMeshlet[] m_Meshlets = Array.Empty<VividMeshlet>();
         [NonSerialized] private VividMeshletVertex[] m_VertexBuffer = Array.Empty<VividMeshletVertex>();
+        [NonSerialized] private VividMeshletVertexAux[] m_VertexAuxBuffer = Array.Empty<VividMeshletVertexAux>();
         [NonSerialized] private byte[] m_IndexBuffer = Array.Empty<byte>();
         [NonSerialized] private bool m_MeshDataLoaded;
 
@@ -83,8 +84,20 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 EnsureMeshDataLoaded();
                 return m_VertexBuffer;
             }
-            set => SetMeshData(MeshLODLevelNodeCounts, MeshLODNodes, MeshLODGroups, Meshlets, value, IndexBuffer);
+            set => SetMeshData(MeshLODLevelNodeCounts, MeshLODNodes, MeshLODGroups, Meshlets, value, IndexBuffer, VertexAuxBuffer);
         }
+
+        public VividMeshletVertexAux[] VertexAuxBuffer
+        {
+            get
+            {
+                EnsureMeshDataLoaded();
+                return m_VertexAuxBuffer;
+            }
+            set => SetMeshData(MeshLODLevelNodeCounts, MeshLODNodes, MeshLODGroups, Meshlets, VertexBuffer, IndexBuffer, value);
+        }
+
+        public bool HasVertexAuxData => VertexAuxBuffer.Length > 0;
 
         public byte[] IndexBuffer
         {
@@ -93,7 +106,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 EnsureMeshDataLoaded();
                 return m_IndexBuffer;
             }
-            set => SetMeshData(MeshLODLevelNodeCounts, MeshLODNodes, MeshLODGroups, Meshlets, VertexBuffer, value);
+            set => SetMeshData(MeshLODLevelNodeCounts, MeshLODNodes, MeshLODGroups, Meshlets, VertexBuffer, value, VertexAuxBuffer);
         }
 
         // Reimport .vmeshletcollection sources (or rebake terrain) to restore automatic LOD.
@@ -109,7 +122,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             VividMeshLODGroup[] meshLODGroups,
             VividMeshlet[] meshlets,
             VividMeshletVertex[] vertexBuffer,
-            byte[] indexBuffer)
+            byte[] indexBuffer,
+            VividMeshletVertexAux[] vertexAuxBuffer = null)
         {
             meshLODNodes ??= Array.Empty<VividMeshLODNodePacked>();
             meshLODGroups ??= Array.Empty<VividMeshLODGroup>();
@@ -119,6 +133,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             m_MeshLODNodes = meshLODNodes;
             m_Meshlets = meshlets ?? Array.Empty<VividMeshlet>();
             m_VertexBuffer = vertexBuffer ?? Array.Empty<VividMeshletVertex>();
+            m_VertexAuxBuffer = vertexAuxBuffer ?? Array.Empty<VividMeshletVertexAux>();
             m_IndexBuffer = indexBuffer ?? Array.Empty<byte>();
             m_MeshDataLoaded = true;
             m_MeshDataSerializationVersion = VividMeshletCollectionBinarySerializer.CurrentVersion;
@@ -160,7 +175,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 m_MeshLODGroups,
                 m_Meshlets,
                 m_VertexBuffer,
-                m_IndexBuffer
+                m_IndexBuffer,
+                m_VertexAuxBuffer
             );
         }
 
@@ -186,7 +202,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                     out m_MeshLODGroups,
                     out m_Meshlets,
                     out m_VertexBuffer,
-                    out m_IndexBuffer
+                    out m_IndexBuffer,
+                    out m_VertexAuxBuffer
                 );
                 if (RequiresLODRebuild)
                 {
@@ -217,6 +234,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             m_MeshLODGroups = Array.Empty<VividMeshLODGroup>();
             m_Meshlets = Array.Empty<VividMeshlet>();
             m_VertexBuffer = Array.Empty<VividMeshletVertex>();
+            m_VertexAuxBuffer = Array.Empty<VividMeshletVertexAux>();
             m_IndexBuffer = Array.Empty<byte>();
         }
 

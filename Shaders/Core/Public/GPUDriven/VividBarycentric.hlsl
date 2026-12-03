@@ -79,6 +79,18 @@ float3 InterpolateWithBarycentric(const VividBarycentricDerivatives barycentric,
     return result;
 }
 
+float2 InterpolateWithBarycentricNoDerivatives(
+    const VividBarycentricDerivatives barycentric,
+    float2 v0,
+    float2 v1,
+    float2 v2)
+{
+    return float2(
+        InterpolateWithBarycentric(barycentric, v0.x, v1.x, v2.x).x,
+        InterpolateWithBarycentric(barycentric, v0.y, v1.y, v2.y).x
+    );
+}
+
 float3 InterpolateWithBarycentricNoDerivatives(
     const VividBarycentricDerivatives barycentric,
     float3 v0,

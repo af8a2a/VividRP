@@ -112,6 +112,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<VividMeshLODGroupOverflow> m_MeshLODGroupOverflow = new();
         private readonly List<VividMeshlet> m_Meshlets = new();
         private readonly List<VividMeshletVertex> m_Vertices = new();
+        private readonly List<VividMeshletVertexAux> m_VertexAux = new();
         private readonly List<byte> m_Indices = new();
         private int m_MaxMeshletListBuildJobCount;
         private int m_MaxVisibleMeshletRenderRequestCount;
@@ -559,6 +560,12 @@ namespace VividRP.Runtime.GPUDriven
 
         internal List<VividMeshletVertex> MutableVertices => m_Vertices;
 
+        internal List<VividMeshletVertexAux> MutableVertexAux => m_VertexAux;
+
+        public IReadOnlyList<VividMeshletVertexAux> VertexAux => m_VertexAux;
+
+        public int VertexAuxCount => m_VertexAux.Count;
+
         internal List<byte> MutableIndices => m_Indices;
 
         internal void AddInstance(
@@ -815,6 +822,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MeshLODGroupOverflow.Clear();
             m_Meshlets.Clear();
             m_Vertices.Clear();
+            m_VertexAux.Clear();
             m_Indices.Clear();
         }
 

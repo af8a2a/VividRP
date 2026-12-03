@@ -194,6 +194,8 @@ namespace VividRP.Runtime.GPUDriven
 
         private static readonly int s_WpoMaxDisplacementPropertyId =
             Shader.PropertyToID("_WPOMaxDisplacement");
+        private static readonly int s_WpoDisableDistancePropertyId =
+            Shader.PropertyToID("_WpoDisableDistance");
 
         public Shader RasterShader => m_RasterShader;
 
@@ -419,6 +421,24 @@ namespace VividRP.Runtime.GPUDriven
                     padding = v;
             }
             return padding;
+        }
+
+        public static float ResolveMaterialWorldPositionOffsetDisableDistance(Material sourceMaterial)
+        {
+            if (sourceMaterial == null || !sourceMaterial.HasProperty(s_WpoDisableDistancePropertyId))
+                return 0.0f;
+
+            float value = sourceMaterial.GetFloat(s_WpoDisableDistancePropertyId);
+            return float.IsFinite(value) ? Mathf.Max(0.0f, value) : 0.0f;
+        }
+
+        public static float CombineWorldPositionOffsetDisableDistance(float componentDistance, float materialDistance)
+        {
+            float a = float.IsFinite(componentDistance) && componentDistance > 0.0f ? componentDistance : 0.0f;
+            float b = float.IsFinite(materialDistance) && materialDistance > 0.0f ? materialDistance : 0.0f;
+            if (a > 0.0f && b > 0.0f)
+                return Mathf.Min(a, b);
+            return a > 0.0f ? a : b;
         }
 
         private float FindDefaultParameterScalar(int propId)

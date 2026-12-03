@@ -148,6 +148,7 @@ namespace VividRP.Runtime.GPUDriven
             EnableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming;
             GeometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB;
             GeometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames;
+            GlobalWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance;
         }
 
         private static BackendConfiguration CreateDefaultBackendConfiguration()
@@ -457,6 +458,11 @@ namespace VividRP.Runtime.GPUDriven
         public float GeometryStreamingBudgetMB { get; set; }
 
         public int GeometryStreamingEvictionFrames { get; set; }
+
+        public float GlobalWpoDisableDistance { get; set; }
+
+        private Vector3 m_LastWpoReferenceCameraPosWS;
+        private bool m_HasWpoReferenceCameraPosWS;
 
         public GraphicsBuffer VisibleMeshletRenderRequestsBuffer => m_CullingDispatcher.BufferSet.VisibleMeshletRenderRequestsBuffer;
 
@@ -980,6 +986,12 @@ namespace VividRP.Runtime.GPUDriven
 
             using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullMarker.Auto())
             {
+                if (passMask == VividInstancePassMask.Main && camera != null)
+                {
+                    m_LastWpoReferenceCameraPosWS = camera.transform.position;
+                    m_HasWpoReferenceCameraPosWS = true;
+                }
+                BindWpoDisableGlobals(cmd);
                 m_PrimitiveSceneBufferSet.UploadIfNeeded(PrimitiveScene, cmd);
                 m_CullingDispatcher.Dispatch(
                     cmd,
@@ -1131,8 +1143,28 @@ namespace VividRP.Runtime.GPUDriven
             if (directEnabled)
                 cmd.SetGlobalInteger(VividGPUDrivenShaderIDs._InstanceDataCount, PrimitiveScene.DrawSectionTable.Count);
             m_CullingDispatcher.BindGlobals(cmd);
+            BindWpoDisableGlobals(cmd);
             if (m_TextureBackend is IGPUDrivenTerrainRuntimeVirtualTextureBackend terrainRVTBackend)
                 terrainRVTBackend.BindTerrainRuntimeVirtualTextureGlobals(cmd);
+        }
+
+        private void BindWpoDisableGlobals(CommandBuffer cmd)
+        {
+            if (cmd == null)
+                return;
+
+            Vector4 camPos = m_HasWpoReferenceCameraPosWS
+                ? new Vector4(
+                    m_LastWpoReferenceCameraPosWS.x,
+                    m_LastWpoReferenceCameraPosWS.y,
+                    m_LastWpoReferenceCameraPosWS.z,
+                    1.0f)
+                : Vector4.zero;
+            cmd.SetGlobalVector(VividGPUDrivenShaderIDs._VividWpoDisableCameraPos, camPos);
+            float globalDisable = float.IsFinite(GlobalWpoDisableDistance)
+                ? Mathf.Max(0.0f, GlobalWpoDisableDistance)
+                : 0.0f;
+            cmd.SetGlobalFloat(VividGPUDrivenShaderIDs._VividGlobalWpoDisableDistance, globalDisable);
         }
 
         internal void UploadPrimitiveSceneBuffers(CommandBuffer cmd)
@@ -1453,6 +1485,7 @@ namespace VividRP.Runtime.GPUDriven
             gpuDrivenSystem.EnableGeometryStreaming = settings.enableGeometryStreaming;
             gpuDrivenSystem.GeometryStreamingBudgetMB = settings.geometryStreamingBudgetMB;
             gpuDrivenSystem.GeometryStreamingEvictionFrames = settings.geometryStreamingEvictionFrames;
+            gpuDrivenSystem.GlobalWpoDisableDistance = settings.defaultWpoDisableDistance;
         }
 
         internal static Camera ResolveCullingCameraForDebug(Camera renderingCamera)

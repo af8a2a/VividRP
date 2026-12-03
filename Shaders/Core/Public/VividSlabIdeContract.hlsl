@@ -30,6 +30,10 @@
 #define VIVID_SLAB_SAMPLE_TEX2D_GRAD(ctx, texName, uv, ddxUv, ddyUv) SAMPLE_TEXTURE2D_GRAD(texName, sampler##texName, (uv), (ddxUv), (ddyUv))
 #endif
 
+#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD
+#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) SAMPLE_TEXTURE2D_LOD(texName, sampler##texName, (uv), (lod))
+#endif
+
 #endif // !VIVID_SLAB_TARGET_*
 
 #endif // VIVIDRP_SLAB_IDE_CONTRACT_INCLUDED

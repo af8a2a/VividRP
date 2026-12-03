@@ -3,6 +3,73 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividMaterialNodeLibrary.hlsl"
 
+#ifndef VIVID_WPO_DISABLE_GLOBALS_DECLARED
+#define VIVID_WPO_DISABLE_GLOBALS_DECLARED
+float4 _VividWpoDisableCameraPos;
+float _VividGlobalWpoDisableDistance;
+#endif
+
+// Smoothly fades World Position Offset from 1 -> 0 over [0.85 * d, d] based on per-instance origin
+// distance to the main camera (matching GPU culling VividResolveEffectiveWpoPaddingWS).
+float VividComputeWpoDistanceFade(const float3 instancePositionWS, const float materialDisableDistance)
+{
+    const float matD = isfinite(materialDisableDistance) && materialDisableDistance > 0.0f
+        ? materialDisableDistance
+        : 0.0f;
+    const float globalD = isfinite(_VividGlobalWpoDisableDistance) && _VividGlobalWpoDisableDistance > 0.0f
+        ? _VividGlobalWpoDisableDistance
+        : 0.0f;
+    float disableDist = 0.0f;
+    if (matD > 0.0f && globalD > 0.0f)
+        disableDist = min(matD, globalD);
+    else
+        disableDist = matD > 0.0f ? matD : globalD;
+
+    if (disableDist <= 0.0f)
+        return 1.0f;
+
+    const float3 refCamPosWS = _VividWpoDisableCameraPos.w > 0.5f
+        ? _VividWpoDisableCameraPos.xyz
+        : _WorldSpaceCameraPos;
+    const float dist = length(instancePositionWS - refCamPosWS);
+    if (dist >= disableDist)
+        return 0.0f;
+
+    const float fadeStart = disableDist * 0.85f;
+    if (dist <= fadeStart)
+        return 1.0f;
+
+    const float t = saturate((disableDist - dist) / max(disableDist - fadeStart, 1e-4f));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Normal-aligned micro-polygon heightfield displacement helper shared across Raster,
+// GPUDriven VisibilityRaster, VSM ShadowCaster, and Standalone Slab Compute Resolve.
+// Smoothly fades to zero at disableDistance so GPU culling unlocks SW rasterization & cone culling.
+float3 VividEvaluateHeightDisplacementOffset(
+    const float3 normalWS,
+    const float3 instancePositionWS,
+    const float4 vertexColor,
+    const float heightSample,
+    const float displacementMagnitude,
+    const float midLevel,
+    const float disableDistance,
+    const bool useVertexColorMask)
+{
+    const float magnitude = max(displacementMagnitude, 0.0f);
+    if (magnitude <= 1e-5f)
+        return 0.0f.xxx;
+
+    float weight = VividComputeWpoDistanceFade(instancePositionWS, disableDistance);
+    if (useVertexColorMask)
+        weight *= saturate(vertexColor.r);
+    if (weight <= 1e-4f)
+        return 0.0f.xxx;
+
+    const float centeredHeight = clamp(heightSample - saturate(midLevel), -1.0f, 1.0f);
+    return SafeNormalize(normalWS) * (centeredHeight * magnitude * weight);
+}
+
 // Unified vertex evaluation context for optional WPO hooks (@vivid-vertex-begin..end),
 // shared across VividPreDepth, ShadowCaster, VividGBuffer, and VividVisibilityRaster.
 struct VividSlabVertexContext
@@ -12,6 +79,8 @@ struct VividSlabVertexContext
     float3 normalOS;
     float3 normalWS;
     float2 uv0;
+    float2 uv1;
+    float4 vertexColor;
     uint parameterAddress;
     uint resourceAddress;
     uint materialIndex;
@@ -29,6 +98,8 @@ struct VividSlabEvalContext
     float2 uv0;
     float2 uv0Ddx;
     float2 uv0Ddy;
+    float2 uv1;
+    float4 vertexColor;
     float3 geometryNormalWS;
     float4 geometryTangentWS;
     float3 positionWS;

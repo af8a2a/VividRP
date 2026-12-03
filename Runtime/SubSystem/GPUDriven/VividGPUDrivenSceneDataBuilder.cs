@@ -1256,12 +1256,16 @@ namespace VividRP.Runtime.GPUDriven
                 float wpoPaddingWS = Mathf.Max(
                     trackedData.worldPositionOffsetPadding,
                     VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(material));
+                float wpoDisableDistance = VividSlabProgramDescriptor.CombineWorldPositionOffsetDisableDistance(
+                    trackedData.worldPositionOffsetDisableDistance,
+                    VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetDisableDistance(material));
                 VividInstanceData instanceData = CreateInstanceData(
                     trackedData,
                     materialIndex,
                     meshMetadata,
                     localBounds,
-                    wpoPaddingWS);
+                    wpoPaddingWS,
+                    wpoDisableDistance);
                 sceneData.AddInstance(
                     instanceData,
                     CreateInstanceSourceData(
@@ -1474,6 +1478,8 @@ namespace VividRP.Runtime.GPUDriven
 
             VividMeshlet[] sourceMeshlets = meshletCollection.Meshlets ?? Array.Empty<VividMeshlet>();
             VividMeshletVertex[] sourceVertices = meshletCollection.VertexBuffer ?? Array.Empty<VividMeshletVertex>();
+            VividMeshletVertexAux[] sourceVertexAux = meshletCollection.VertexAuxBuffer ?? Array.Empty<VividMeshletVertexAux>();
+            bool assetHasVertexAux = sourceVertexAux.Length == sourceVertices.Length && sourceVertexAux.Length > 0;
             byte[] sourceIndices = meshletCollection.IndexBuffer ?? Array.Empty<byte>();
             var sourceMeshLODNodes = meshletCollection.MeshLODNodes;
             var sourceGroups = meshletCollection.MeshLODGroups;
@@ -1538,6 +1544,7 @@ namespace VividRP.Runtime.GPUDriven
                 }
 
                 sceneData.MutableVertices.AddRange(sourceVertices);
+                AppendVertexAuxFull(sceneData, (int) vertexBaseOffset, sourceVertices.Length, sourceVertexAux, assetHasVertexAux);
                 sceneData.MutableIndices.AddRange(sourceIndices);
             }
             else
@@ -1575,6 +1582,13 @@ namespace VividRP.Runtime.GPUDriven
                             : 0u;
                         for (uint vi = 0u; vi < clampedVertexCount; vi++)
                             sceneData.MutableVertices.Add(sourceVertices[srcVertexStart + vi]);
+                        AppendVertexAuxSlice(
+                            sceneData,
+                            (int) newVertexOffset,
+                            srcVertexStart,
+                            clampedVertexCount,
+                            sourceVertexAux,
+                            assetHasVertexAux);
 
                         uint newIndexOffset = (uint)sceneData.IndexCount;
                         uint clampedIndexCount = srcIndexStart < (uint)sourceIndices.Length
@@ -1612,6 +1626,80 @@ namespace VividRP.Runtime.GPUDriven
 
             m_MeshMetadataByObjectId[objectId] = metadata;
             return metadata;
+        }
+
+        private static void AppendVertexAuxFull(
+            VividGPUDrivenSceneData sceneData,
+            int previousVertexCount,
+            int appendedVertexCount,
+            VividMeshletVertexAux[] sourceVertexAux,
+            bool assetHasVertexAux)
+        {
+            List<VividMeshletVertexAux> dst = sceneData.MutableVertexAux;
+            if (!assetHasVertexAux && dst.Count == 0)
+            {
+                return;
+            }
+
+            if (dst.Count < previousVertexCount)
+            {
+                int backfillCount = previousVertexCount - dst.Count;
+                for (int i = 0; i < backfillCount; i++)
+                {
+                    dst.Add(VividMeshletVertexAux.Default);
+                }
+            }
+
+            if (assetHasVertexAux)
+            {
+                dst.AddRange(sourceVertexAux);
+            }
+            else
+            {
+                for (int i = 0; i < appendedVertexCount; i++)
+                {
+                    dst.Add(VividMeshletVertexAux.Default);
+                }
+            }
+        }
+
+        private static void AppendVertexAuxSlice(
+            VividGPUDrivenSceneData sceneData,
+            int previousVertexCount,
+            uint srcVertexStart,
+            uint clampedVertexCount,
+            VividMeshletVertexAux[] sourceVertexAux,
+            bool assetHasVertexAux)
+        {
+            List<VividMeshletVertexAux> dst = sceneData.MutableVertexAux;
+            if (!assetHasVertexAux && dst.Count == 0)
+            {
+                return;
+            }
+
+            if (dst.Count < previousVertexCount)
+            {
+                int backfillCount = previousVertexCount - dst.Count;
+                for (int i = 0; i < backfillCount; i++)
+                {
+                    dst.Add(VividMeshletVertexAux.Default);
+                }
+            }
+
+            if (assetHasVertexAux)
+            {
+                for (uint vi = 0u; vi < clampedVertexCount; vi++)
+                {
+                    dst.Add(sourceVertexAux[srcVertexStart + vi]);
+                }
+            }
+            else
+            {
+                for (uint vi = 0u; vi < clampedVertexCount; vi++)
+                {
+                    dst.Add(VividMeshletVertexAux.Default);
+                }
+            }
         }
 
         private int GetOrAppendTerrainMaterial(
@@ -2899,17 +2987,21 @@ namespace VividRP.Runtime.GPUDriven
             int materialIndex,
             in MeshletAssetMetadata meshMetadata,
             in Bounds localBounds,
-            float worldPositionOffsetPaddingWS = 0.0f
+            float worldPositionOffsetPaddingWS = 0.0f,
+            float worldPositionOffsetDisableDistance = 0.0f
         )
         {
             float wpoPad = float.IsFinite(worldPositionOffsetPaddingWS)
                 ? Mathf.Max(0.0f, worldPositionOffsetPaddingWS)
                 : 0.0f;
+            float wpoDisableDist = float.IsFinite(worldPositionOffsetDisableDistance)
+                ? Mathf.Max(0.0f, worldPositionOffsetDisableDistance)
+                : 0.0f;
             return new VividInstanceData
             {
                 ObjectToWorldMatrix = ToFloat4x4(trackedData.objectToWorldMatrix),
                 WorldToObjectMatrix = ToFloat4x4(trackedData.worldToObjectMatrix),
-                AABBMin = ToFloat4(localBounds.min),
+                AABBMin = new float4(localBounds.min.x, localBounds.min.y, localBounds.min.z, wpoDisableDist),
                 AABBMax = new float4(localBounds.max.x, localBounds.max.y, localBounds.max.z, wpoPad),
                 TopMeshLODStartIndex = meshMetadata.TopMeshLODStartIndex,
                 TotalMeshLODCount = meshMetadata.TotalMeshLODCount,

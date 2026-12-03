@@ -60,6 +60,7 @@ namespace VividRP.Runtime.GPUDriven
         public Bounds localBounds;
         public Bounds worldBounds;
         public float worldPositionOffsetPadding;
+        public float worldPositionOffsetDisableDistance;
         internal uint cameraLayerMask;
         public uint renderingLayerMask;
         public uint shaderUserValue;
@@ -776,6 +777,7 @@ namespace VividRP.Runtime.GPUDriven
                 localBounds = localBounds,
                 worldBounds = worldBounds,
                 worldPositionOffsetPadding = wpoPadding,
+                worldPositionOffsetDisableDistance = meshletRenderer.worldPositionOffsetDisableDistance,
                 cameraLayerMask = GetCameraLayerMask(meshletRenderer.gameObject),
                 renderingLayerMask = meshletRenderer.renderingLayerMask,
                 shaderUserValue = meshletRenderer.GetShaderUserValue(),
@@ -1064,13 +1066,15 @@ namespace VividRP.Runtime.GPUDriven
                 bool isValid = (trackedData.flags & VividMeshletRendererFlags.Valid) != 0;
                 VividMeshletRendererFlags currentFlags = BuildFlags(renderer, isValid);
                 float currentWpoPadding = renderer.ComputeEffectiveWorldPositionOffsetPadding(refreshMaterials: false);
+                float currentWpoDisableDistance = renderer.worldPositionOffsetDisableDistance;
                 if (currentCameraLayerMask != trackedData.cameraLayerMask
                     || currentFlags != trackedData.flags
                     || renderer.renderingLayerMask != trackedData.renderingLayerMask
                     || renderer.shadowCastingMode != trackedData.shadowCastingMode
                     || renderer.motionVectorGenerationMode != trackedData.motionVectorGenerationMode
                     || renderer.GetShaderUserValue() != trackedData.shaderUserValue
-                    || currentWpoPadding != trackedData.worldPositionOffsetPadding)
+                    || currentWpoPadding != trackedData.worldPositionOffsetPadding
+                    || currentWpoDisableDistance != trackedData.worldPositionOffsetDisableDistance)
                 {
                     UpdateRendererRenderData(renderer);
                 }

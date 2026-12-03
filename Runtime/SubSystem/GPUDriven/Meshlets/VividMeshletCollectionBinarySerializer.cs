@@ -10,7 +10,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 {
     internal static class VividMeshletCollectionBinarySerializer
     {
-        public const uint CurrentVersion = 7u;
+        public const uint CurrentVersion = 8u;
 
         private const uint Magic = 0x564D4342u;
         private const uint LegacyGZipVersion = 1u;
@@ -22,6 +22,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 
         private const uint ExpandedGroupVersion = 6u;
 
+        private const uint PackedGroupVersion = 7u;
+
         internal const uint LZ4CompressionCodec = 1u;
 
         public static byte[] Serialize(
@@ -30,7 +32,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             VividMeshLODGroup[] meshLODGroups,
             VividMeshlet[] meshlets,
             VividMeshletVertex[] vertexBuffer,
-            byte[] indexBuffer)
+            byte[] indexBuffer,
+            VividMeshletVertexAux[] vertexAuxBuffer = null)
         {
             meshLODLevelNodeCounts ??= Array.Empty<int>();
             meshLODNodes ??= Array.Empty<VividMeshLODNodePacked>();
@@ -38,6 +41,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             meshlets ??= Array.Empty<VividMeshlet>();
             vertexBuffer ??= Array.Empty<VividMeshletVertex>();
             indexBuffer ??= Array.Empty<byte>();
+            vertexAuxBuffer ??= Array.Empty<VividMeshletVertexAux>();
 
             VividMeshLODGroupTable.Validate(meshLODNodes, meshLODGroups.Length);
             using var payloadStream = new MemoryStream();
@@ -49,6 +53,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 WriteStructArray(writer, meshlets);
                 WriteStructArray(writer, vertexBuffer);
                 WriteByteArray(writer, indexBuffer);
+                WriteStructArray(writer, vertexAuxBuffer);
             }
 
             byte[] payload = payloadStream.ToArray();
@@ -77,6 +82,27 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             out VividMeshletVertex[] vertexBuffer,
             out byte[] indexBuffer)
         {
+            Deserialize(
+                serializedData,
+                out meshLODLevelNodeCounts,
+                out meshLODNodes,
+                out meshLODGroups,
+                out meshlets,
+                out vertexBuffer,
+                out indexBuffer,
+                out _);
+        }
+
+        public static void Deserialize(
+            byte[] serializedData,
+            out int[] meshLODLevelNodeCounts,
+            out VividMeshLODNodePacked[] meshLODNodes,
+            out VividMeshLODGroup[] meshLODGroups,
+            out VividMeshlet[] meshlets,
+            out VividMeshletVertex[] vertexBuffer,
+            out byte[] indexBuffer,
+            out VividMeshletVertexAux[] vertexAuxBuffer)
+        {
             if (serializedData == null || serializedData.Length == 0)
             {
                 meshLODLevelNodeCounts = Array.Empty<int>();
@@ -85,6 +111,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 meshlets = Array.Empty<VividMeshlet>();
                 vertexBuffer = Array.Empty<VividMeshletVertex>();
                 indexBuffer = Array.Empty<byte>();
+                vertexAuxBuffer = Array.Empty<VividMeshletVertexAux>();
                 return;
             }
 
@@ -110,11 +137,12 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                     UnquantizedVertexVersion => ReadLZ4Payload(serializedData, inputStream, headerReader, out payloadLength),
                     RecenteredParentVersion => ReadLZ4Payload(serializedData, inputStream, headerReader, out payloadLength),
                     ExpandedGroupVersion => ReadLZ4Payload(serializedData, inputStream, headerReader, out payloadLength),
+                    PackedGroupVersion => ReadLZ4Payload(serializedData, inputStream, headerReader, out payloadLength),
                     CurrentVersion => ReadLZ4Payload(serializedData, inputStream, headerReader, out payloadLength),
                     _ => throw new InvalidDataException(
                         $"Unsupported meshlet blob version {version}. Expected versions " +
                         $"{LegacyGZipVersion}, {LegacyLZ4Version}, " +
-                        $"{PackedVertexLegacyMetadataVersion}, {UnquantizedVertexVersion}, {RecenteredParentVersion}, {ExpandedGroupVersion}, or {CurrentVersion}."
+                        $"{PackedVertexLegacyMetadataVersion}, {UnquantizedVertexVersion}, {RecenteredParentVersion}, {ExpandedGroupVersion}, {PackedGroupVersion}, or {CurrentVersion}."
                     ),
                 };
                 bool usesLegacyVertexLayout = version <= LegacyLZ4Version;
@@ -126,9 +154,9 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                 using var payloadReader = new BinaryReader(payloadStream, Encoding.UTF8, leaveOpen: true);
                 meshLODLevelNodeCounts = ReadIntArray(payloadReader);
                 VividMeshLODNode[] legacyNodes = null;
-                if (version == CurrentVersion)
+                if (version >= PackedGroupVersion)
                 {
-                    // Keep the v7 arrays and IDs verbatim, including unused records.
+                    // Keep the v7/v8 arrays and IDs verbatim, including unused records.
                     // No expanded node array or hash table is needed on this path.
                     meshLODGroups = ReadStructArray<VividMeshLODGroup>(payloadReader);
                     meshLODNodes = ReadStructArray<VividMeshLODNodePacked>(payloadReader);
@@ -162,6 +190,9 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                     meshLODGroups = table.Groups.ToArray();
                 }
                 indexBuffer = ReadByteArray(payloadReader);
+                vertexAuxBuffer = version >= CurrentVersion
+                    ? ReadStructArray<VividMeshletVertexAux>(payloadReader)
+                    : Array.Empty<VividMeshletVertexAux>();
             }
             finally
             {

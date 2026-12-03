@@ -89,6 +89,29 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             uint uvStride = uvStream >= 0 ? (uint) data.GetVertexBufferStride(uvStream) : 0u;
             uint uvOffset = GetVertexAttributeOffsetOrMax(data, VertexAttribute.TexCoord0);
 
+            int colorStream = data.GetVertexAttributeStream(VertexAttribute.Color);
+            NativeArray<byte> colorData = colorStream >= 0 ? data.GetVertexData<byte>(colorStream) : default;
+            uint colorStride = colorStream >= 0 ? (uint) data.GetVertexBufferStride(colorStream) : 0u;
+            uint colorOffset = GetVertexAttributeOffsetOrMax(data, VertexAttribute.Color);
+            VertexAttributeFormat colorFormat = colorStream >= 0
+                ? data.GetVertexAttributeFormat(VertexAttribute.Color)
+                : VertexAttributeFormat.UNorm8;
+            int colorDimension = colorStream >= 0
+                ? data.GetVertexAttributeDimension(VertexAttribute.Color)
+                : 0;
+
+            int uv1Stream = data.GetVertexAttributeStream(VertexAttribute.TexCoord1);
+            NativeArray<byte> uv1Data = uv1Stream >= 0 ? data.GetVertexData<byte>(uv1Stream) : default;
+            uint uv1Stride = uv1Stream >= 0 ? (uint) data.GetVertexBufferStride(uv1Stream) : 0u;
+            uint uv1Offset = GetVertexAttributeOffsetOrMax(data, VertexAttribute.TexCoord1);
+            VertexAttributeFormat uv1Format = uv1Stream >= 0
+                ? data.GetVertexAttributeFormat(VertexAttribute.TexCoord1)
+                : VertexAttributeFormat.Float32;
+            int uv1Dimension = uv1Stream >= 0
+                ? data.GetVertexAttributeDimension(VertexAttribute.TexCoord1)
+                : 0;
+            bool hasVertexAuxData = (colorStream >= 0 && colorDimension >= 3) || (uv1Stream >= 0 && uv1Dimension >= 2);
+
             NativeArray<uint> allIndexData = CopyIndexDataToUInt32(data, Allocator.TempJob);
             NativeArray<uint> subMeshIndices = allIndexData.GetSubArray(subMeshDescriptor.indexStart, subMeshDescriptor.indexCount);
             if (subMeshDescriptor.baseVertex != 0)
@@ -178,7 +201,16 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             }
             else
             {
-                BuildLodGraph(meshLODLevels, allocator, vertexLayout, generationParams, parameters);
+                BuildLodGraph(
+                    meshLODLevels,
+                    allocator,
+                    vertexLayout,
+                    generationParams,
+                    parameters,
+                    data,
+                    allIndexData,
+                    subMeshIndices,
+                    subMeshIndex);
             }
 
             int totalMeshLODNodes = 0;
@@ -220,18 +252,24 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             lodTable.Nodes.Capacity = totalMeshLODNodes;
             var meshlets = new VividMeshlet[totalMeshlets];
             var vertexBuffer = new VividMeshletVertex[totalVertices];
+            var vertexAuxBuffer = hasVertexAuxData
+                ? new VividMeshletVertexAux[totalVertices]
+                : Array.Empty<VividMeshletVertexAux>();
             var indexBuffer = new byte[totalIndices];
 
             var jobHandles = new NativeList<JobHandle>(Allocator.Temp);
 
             fixed (VividMeshlet* pDestinationMeshlets = meshlets)
             fixed (VividMeshletVertex* pDestinationVertices = vertexBuffer)
+            fixed (VividMeshletVertexAux* pDestinationAux = vertexAuxBuffer)
             fixed (byte* pIndexBuffer = indexBuffer)
             {
                 byte* pPositionData = (byte*) positionData.GetUnsafeReadOnlyPtr();
                 byte* pNormalData = normalData.IsCreated ? (byte*) normalData.GetUnsafeReadOnlyPtr() : null;
                 byte* pTangentData = tangentData.IsCreated ? (byte*) tangentData.GetUnsafeReadOnlyPtr() : null;
                 byte* pUVData = uvData.IsCreated ? (byte*) uvData.GetUnsafeReadOnlyPtr() : null;
+                byte* pColorData = colorData.IsCreated ? (byte*) colorData.GetUnsafeReadOnlyPtr() : null;
+                byte* pUV1Data = uv1Data.IsCreated ? (byte*) uv1Data.GetUnsafeReadOnlyPtr() : null;
 
                 uint meshletWriteOffset = 0;
                 uint vertexWriteOffset = 0;
@@ -279,13 +317,19 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                             MeshLODNodeLevel.MeshletNodeList meshletNodeList = level.MeshletsNodeLists[node.MeshletNodeListIndex];
                             VividMeshOptimizer.MeshletBuildResults meshletBuildResults = meshletNodeList.MeshletBuildResults;
                             ref readonly meshopt_Meshlet meshoptMeshlet = ref meshletBuildResults.Meshlets.ElementAtRefReadonly(node.MeshletIndex);
-                            meshopt_Bounds meshoptBounds = VividMeshOptimizer.ComputeMeshletBounds(
-                                meshletBuildResults,
-                                node.MeshletIndex,
-                                positionData,
-                                positionOffset,
-                                positionStride
-                            );
+                            bool hasPositionOverrides = meshletNodeList.PositionOverrides.IsCreated;
+                            meshopt_Bounds meshoptBounds = hasPositionOverrides
+                                ? VividMeshOptimizer.ComputeMeshletBounds(
+                                    meshletBuildResults,
+                                    node.MeshletIndex,
+                                    meshletNodeList.PositionOverrides)
+                                : VividMeshOptimizer.ComputeMeshletBounds(
+                                    meshletBuildResults,
+                                    node.MeshletIndex,
+                                    positionData,
+                                    positionOffset,
+                                    positionStride
+                                );
 
                             pDestinationMeshlets[meshletWriteOffset++] = VividMeshletMetadataPacking.PackMeshlet(
                                 vertexWriteOffset,
@@ -310,6 +354,9 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                                 PositionPtr = pPositionData,
                                 PositionStride = positionStride,
                                 PositionOffset = positionOffset,
+                                PositionOverridePtr = hasPositionOverrides
+                                    ? (float3*) meshletNodeList.PositionOverrides.GetUnsafeReadOnlyPtr()
+                                    : null,
                                 NormalPtr = pNormalData,
                                 NormalStride = normalStride,
                                 NormalOffset = normalOffset,
@@ -319,9 +366,20 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                                 UVPtr = pUVData,
                                 UVStride = uvStride,
                                 UVOffset = uvOffset,
+                                ColorPtr = pColorData,
+                                ColorStride = colorStride,
+                                ColorOffset = colorOffset,
+                                ColorFormat = colorFormat,
+                                ColorDimension = colorDimension,
+                                UV1Ptr = pUV1Data,
+                                UV1Stride = uv1Stride,
+                                UV1Offset = uv1Offset,
+                                UV1Format = uv1Format,
+                                UV1Dimension = uv1Dimension,
                                 MeshletBuildResults = meshletBuildResults,
                                 MeshletIndex = node.MeshletIndex,
                                 DestinationPtr = pDestinationVertices + vertexWriteOffset,
+                                DestinationAuxPtr = hasVertexAuxData ? pDestinationAux + vertexWriteOffset : null,
                             }.Schedule((int) meshoptMeshlet.VertexCount, WriteVerticesJob.BatchSize));
 
                             vertexWriteOffset += meshoptMeshlet.VertexCount;
@@ -349,7 +407,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 lodTable.Groups.ToArray(),
                 meshlets,
                 vertexBuffer,
-                indexBuffer
+                indexBuffer,
+                vertexAuxBuffer
             );
             meshletCollection.MarkChanged();
 
@@ -408,10 +467,22 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             level.Groups[0] = group;
         }
 
-        private static void BuildLodGraph(NativeList<MeshLODNodeLevel> levels, Allocator allocator, in VividMeshOptimizer.VertexLayout vertexLayout,
-            VividMeshOptimizer.MeshletGenerationParams meshletGenerationParams, in Parameters parameters)
+        private static void BuildLodGraph(
+            NativeList<MeshLODNodeLevel> levels,
+            Allocator allocator,
+            in VividMeshOptimizer.VertexLayout vertexLayout,
+            VividMeshOptimizer.MeshletGenerationParams meshletGenerationParams,
+            in Parameters parameters,
+            Mesh.MeshData meshData,
+            NativeArray<uint> allIndexData,
+            NativeArray<uint> subMeshIndices,
+            int subMeshIndex)
         {
             using NativeArray<uint> positionRemap = CreatePositionRemap(vertexLayout);
+            bool lockCrossSubmesh = parameters.PreserveSubmeshSeams && meshData.subMeshCount > 1;
+            using NativeArray<byte> crossSubmeshLocks = lockCrossSubmesh
+                ? ComputeCrossSubmeshLocks(meshData, allIndexData, subMeshIndices, subMeshIndex, positionRemap, Allocator.Temp)
+                : default;
             VividMeshOptimizer.SimplifyMode simplifyMode = VividMeshOptimizer.SimplifyMode.Normal;
 
             while (levels[^1].Nodes.Length > 1)
@@ -428,7 +499,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 const int meshletsPerGroup = 4;
 
                 NativeArray<NativeList<int>> childMeshletGroups = GroupMeshlets(previousLevel, meshletsPerGroup, vertexLayout, positionRemap, Allocator.TempJob);
-                using NativeArray<byte> vertexLocks = LockGroupBoundaries(previousLevel, childMeshletGroups, positionRemap);
+                using NativeArray<byte> vertexLocks = LockGroupBoundaries(previousLevel, childMeshletGroups, positionRemap, crossSubmeshLocks);
 
                 for (int childGroupIndex = 0; childGroupIndex < childMeshletGroups.Length; childGroupIndex++)
                 {
@@ -453,6 +524,9 @@ namespace VividRP.Editor.GPUDriven.Meshlets
 
                     float4 bounds = ComputeGroupBounds(sourceBounds);
                     float targetError = simplifyMode == VividMeshOptimizer.SimplifyMode.Sloppy ? parameters.TargetErrorSloppy : parameters.TargetError;
+                    float areaBefore = parameters.PreserveArea
+                        ? ComputeGroupSurfaceArea(sourceMeshlets.AsArray(), vertexLayout)
+                        : 0.0f;
 
                     VividMeshOptimizer.MeshletBuildResults simplifiedMeshlets = VividMeshOptimizer.SimplifyMeshlets(
                         allocator,
@@ -462,10 +536,34 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                         simplifyMode,
                         targetError,
                         out float localError,
-                        vertexLocks
+                        vertexLocks,
+                        parameters.PreserveArea
                     );
                     Assert.IsTrue(localError >= 0.0f);
                     sourceMeshlets.Dispose();
+
+                    NativeArray<float3> positionOverrides = default;
+                    if (parameters.PreserveArea && areaBefore > 1e-10f)
+                    {
+                        float areaAfter = ComputeMeshletResultsSurfaceArea(simplifiedMeshlets, vertexLayout);
+                        float areaScale = ComputeAreaPreservationScale(areaBefore, areaAfter);
+                        if (areaScale > 1.005f)
+                        {
+                            positionOverrides = BuildAreaPreservedPositions(
+                                simplifiedMeshlets,
+                                vertexLayout,
+                                positionRemap,
+                                vertexLocks,
+                                areaScale,
+                                allocator,
+                                out float maxDisplacement);
+                            if (maxDisplacement > 0.0f)
+                            {
+                                localError += maxDisplacement;
+                                bounds.w += maxDisplacement;
+                            }
+                        }
+                    }
 
                     float error = AccumulateError(sourceError, localError);
                     Assert.IsTrue(error >= sourceError);
@@ -493,6 +591,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     meshletNodeLists.Add(new MeshLODNodeLevel.MeshletNodeList
                     {
                         MeshletBuildResults = simplifiedMeshlets,
+                        PositionOverrides = positionOverrides,
                     });
                 }
 
@@ -604,6 +703,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             public float MinTriangleReductionPerStep;
             public bool DisableSloppySimplification;
             public bool PreserveFinestLODLevels;
+            public bool PreserveArea;
+            public bool PreserveSubmeshSeams;
         }
 
         private struct MeshLODNode
@@ -632,6 +733,10 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     {
                         MeshletNodeList copy = meshletNodeList;
                         copy.MeshletBuildResults.Dispose();
+                        if (copy.PositionOverrides.IsCreated)
+                        {
+                            copy.PositionOverrides.Dispose();
+                        }
                     }
 
                     MeshletsNodeLists.Dispose();
@@ -659,6 +764,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             public struct MeshletNodeList
             {
                 public VividMeshOptimizer.MeshletBuildResults MeshletBuildResults;
+                public NativeArray<float3> PositionOverrides;
             }
         }
 
@@ -671,6 +777,9 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             public byte* PositionPtr;
             public uint PositionStride;
             public uint PositionOffset;
+
+            [NativeDisableUnsafePtrRestriction]
+            public float3* PositionOverridePtr;
 
             [NativeDisableUnsafePtrRestriction]
             public byte* NormalPtr;
@@ -687,24 +796,51 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             public uint UVStride;
             public uint UVOffset;
 
+            [NativeDisableUnsafePtrRestriction]
+            public byte* ColorPtr;
+            public uint ColorStride;
+            public uint ColorOffset;
+            public VertexAttributeFormat ColorFormat;
+            public int ColorDimension;
+
+            [NativeDisableUnsafePtrRestriction]
+            public byte* UV1Ptr;
+            public uint UV1Stride;
+            public uint UV1Offset;
+            public VertexAttributeFormat UV1Format;
+            public int UV1Dimension;
+
             [NativeDisableContainerSafetyRestriction]
             public VividMeshOptimizer.MeshletBuildResults MeshletBuildResults;
 
             [NativeDisableUnsafePtrRestriction]
             public VividMeshletVertex* DestinationPtr;
+
+            [NativeDisableUnsafePtrRestriction]
+            public VividMeshletVertexAux* DestinationAuxPtr;
             public int MeshletIndex;
 
             public void Execute(int index)
             {
                 meshopt_Meshlet meshlet = MeshletBuildResults.Meshlets[MeshletIndex];
-                uint sourceVertexIndex = MeshletBuildResults.Vertices[(int) (meshlet.VertexOffset + (uint) index)];
+                uint localVertexIndex = meshlet.VertexOffset + (uint) index;
+                uint sourceVertexIndex = MeshletBuildResults.Vertices[(int) localVertexIndex];
 
                 DestinationPtr[index] = VividMeshletVertexPacking.Pack(
-                    ReadPosition(sourceVertexIndex),
+                    PositionOverridePtr != null ? PositionOverridePtr[localVertexIndex] : ReadPosition(sourceVertexIndex),
                     ReadNormal(sourceVertexIndex),
                     ReadTangent(sourceVertexIndex),
                     ReadUV(sourceVertexIndex)
                 );
+
+                if (DestinationAuxPtr != null)
+                {
+                    DestinationAuxPtr[index] = new VividMeshletVertexAux
+                    {
+                        ColorRGBA8 = ReadColorRGBA8(sourceVertexIndex),
+                        PackedUV1 = VividMeshletVertexAuxPacking.PackUV1(ReadUV1(sourceVertexIndex)),
+                    };
+                }
             }
 
             private float3 ReadPosition(uint sourceVertexIndex)
@@ -744,6 +880,67 @@ namespace VividRP.Editor.GPUDriven.Meshlets
 
                 byte* source = UVPtr + sourceVertexIndex * UVStride;
                 return *(float2*) (source + UVOffset);
+            }
+
+            private uint ReadColorRGBA8(uint sourceVertexIndex)
+            {
+                if (ColorPtr == null || ColorOffset == uint.MaxValue || ColorDimension < 3)
+                {
+                    return 0xFFFFFFFFu;
+                }
+
+                byte* source = ColorPtr + sourceVertexIndex * ColorStride + ColorOffset;
+                switch (ColorFormat)
+                {
+                    case VertexAttributeFormat.UNorm8:
+                    {
+                        byte r = source[0];
+                        byte g = source[1];
+                        byte b = source[2];
+                        byte a = ColorDimension >= 4 ? source[3] : (byte) 255;
+                        return r | ((uint) g << 8) | ((uint) b << 16) | ((uint) a << 24);
+                    }
+                    case VertexAttributeFormat.Float32:
+                    {
+                        float* f = (float*) source;
+                        float4 c = new float4(f[0], f[1], f[2], ColorDimension >= 4 ? f[3] : 1.0f);
+                        return VividMeshletVertexAuxPacking.PackColor(c);
+                    }
+                    case VertexAttributeFormat.Float16:
+                    {
+                        ushort* h = (ushort*) source;
+                        float4 c = new float4(
+                            math.f16tof32(h[0]),
+                            math.f16tof32(h[1]),
+                            math.f16tof32(h[2]),
+                            ColorDimension >= 4 ? math.f16tof32(h[3]) : 1.0f);
+                        return VividMeshletVertexAuxPacking.PackColor(c);
+                    }
+                    default:
+                        return 0xFFFFFFFFu;
+                }
+            }
+
+            private float2 ReadUV1(uint sourceVertexIndex)
+            {
+                if (UV1Ptr == null || UV1Offset == uint.MaxValue || UV1Dimension < 2)
+                {
+                    return default;
+                }
+
+                byte* source = UV1Ptr + sourceVertexIndex * UV1Stride + UV1Offset;
+                switch (UV1Format)
+                {
+                    case VertexAttributeFormat.Float32:
+                        return *(float2*) source;
+                    case VertexAttributeFormat.Float16:
+                    {
+                        ushort* h = (ushort*) source;
+                        return new float2(math.f16tof32(h[0]), math.f16tof32(h[1]));
+                    }
+                    default:
+                        return default;
+                }
             }
         }
     }

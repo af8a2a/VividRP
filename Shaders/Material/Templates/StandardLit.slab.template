@@ -374,6 +374,8 @@ SubShader
                 float3 positionWS : TEXCOORD3;
                 float4 geometricTangentWS : TEXCOORD4;
                 nointerpolation uint3 materialIds : TEXCOORD5;
+                float2 uv1 : TEXCOORD6;
+                float4 vertexColor : COLOR0;
             };
 
             uint VividSlabVisPullIndex(const VividDecodedMeshlet meshlet, const uint indexID)
@@ -396,6 +398,8 @@ SubShader
                 output.positionWS = 0.0f;
                 output.geometricTangentWS = float4(1.0f, 0.0f, 0.0f, 1.0f);
                 output.materialIds = 0u;
+                output.uv1 = 0.0f;
+                output.vertexColor = 1.0f;
 
                 const uint instanceID = GetIndirectInstanceID_Base(input.instanceID);
                 const uint vertexID = GetIndirectVertexID_Base(input.vertexID);
@@ -420,8 +424,12 @@ SubShader
                     return output;
 
                 const uint vertexIndex = VividSlabVisPullIndex(meshlet, vertexID);
+                const uint sharedVertexIndex = meshlet.VertexOffset + vertexIndex;
                 const VividDecodedMeshletVertex vertex = DecodeVividMeshletVertex(
-                    _SharedVertexBuffer[meshlet.VertexOffset + vertexIndex]);
+                    _SharedVertexBuffer[sharedVertexIndex]);
+                float4 vertexColor;
+                float2 vertexUV1;
+                PullMeshletVertexAux(sharedVertexIndex, vertexColor, vertexUV1);
 
                 float3 positionWS = TransformPosition(instanceData.ObjectToWorldMatrix, vertex.Position.xyz);
                 float3 normalWS = SafeNormalize(mul(vertex.Normal.xyz, (float3x3)instanceData.WorldToObjectMatrix));
@@ -433,6 +441,8 @@ SubShader
                     vctx.normalOS = vertex.Normal.xyz;
                     vctx.normalWS = normalWS;
                     vctx.uv0 = vertex.UV.xy;
+                    vctx.uv1 = vertexUV1;
+                    vctx.vertexColor = vertexColor;
                     vctx.parameterAddress = runtimeHeader.ParameterAddress;
                     vctx.resourceAddress = runtimeHeader.ResourceBindingAddress;
                     vctx.materialIndex = instanceData.MaterialIndex;
@@ -466,6 +476,8 @@ SubShader
                 visibilityBufferValue.IndexID = vertexID;
                 output.visibilityValue = PackVisibilityBufferValue(visibilityBufferValue);
                 output.uv0 = vertex.UV.xy;
+                output.uv1 = vertexUV1;
+                output.vertexColor = vertexColor;
                 output.materialIds = uint3(
                     runtimeHeader.ParameterAddress,
                     runtimeHeader.ResourceBindingAddress,
@@ -486,6 +498,8 @@ SubShader
                     ctx.uv0 = input.uv0;
                     ctx.uv0Ddx = uv0Ddx;
                     ctx.uv0Ddy = uv0Ddy;
+                    ctx.uv1 = input.uv1;
+                    ctx.vertexColor = input.vertexColor;
                     ctx.geometryNormalWS = SafeNormalize(input.geometricNormalWS);
                     ctx.geometryTangentWS = float4(
                         SafeNormalize(input.geometricTangentWS.xyz),

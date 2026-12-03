@@ -17,5 +17,7 @@ namespace VividRP.Runtime.GPUDriven
         public const float GeometryStreamingBudgetMB = 256.0f;
         // Idle frames before unused fine MeshLOD levels are eligible for LRU eviction back toward root LOD 0.
         public const int GeometryStreamingEvictionFrames = 120;
+        // Global WPO disable distance cap in meters (0 = no global cap; positive values fade & disable WPO past distance).
+        public const float DefaultWpoDisableDistance = 0.0f;
     }
 }

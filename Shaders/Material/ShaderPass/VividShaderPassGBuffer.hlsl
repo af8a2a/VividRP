@@ -57,6 +57,12 @@ VividSurfaceSummaryGBufferOutput FragGBuffer(VividPackedVaryingsMesh packedInput
         slabCtx.uv0 = input.texCoord0.xy;
         slabCtx.uv0Ddx = ddx(input.texCoord0.xy);
         slabCtx.uv0Ddy = ddy(input.texCoord0.xy);
+        #ifdef FRAG_INPUTS_USE_TEXCOORD1
+        slabCtx.uv1 = input.texCoord1.xy;
+        #else
+        slabCtx.uv1 = 0.0f.xx;
+        #endif
+        slabCtx.vertexColor = input.color;
         slabCtx.geometryNormalWS = SafeNormalize(input.tangentToWorld[2]);
         slabCtx.geometryTangentWS = float4(SafeNormalize(input.tangentToWorld[0]), 1.0f);
         slabCtx.positionWS = input.positionRWS;

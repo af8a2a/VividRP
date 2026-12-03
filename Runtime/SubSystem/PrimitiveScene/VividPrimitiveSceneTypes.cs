@@ -167,6 +167,34 @@ namespace VividRP.Runtime.PrimitiveScene
         Terrain = 1u << 1,
     }
 
+    internal static class VividPrimitiveDrawSectionFlagsPacking
+    {
+        private const uint BaseFlagsMask = 0xFFFFu;
+        private const float MaxHalfDistance = 65504.0f;
+
+        internal static VividPrimitiveDrawSectionFlags Pack(
+            VividPrimitiveDrawSectionFlags baseFlags,
+            float wpoDisableDistance)
+        {
+            uint low = (uint) baseFlags & BaseFlagsMask;
+            float clamped = float.IsFinite(wpoDisableDistance) && wpoDisableDistance > 0.0f
+                ? math.min(wpoDisableDistance, MaxHalfDistance)
+                : 0.0f;
+            uint high = math.f32tof16(clamped) << 16;
+            return (VividPrimitiveDrawSectionFlags) (low | high);
+        }
+
+        internal static VividPrimitiveDrawSectionFlags UnpackBaseFlags(VividPrimitiveDrawSectionFlags packed)
+        {
+            return (VividPrimitiveDrawSectionFlags) ((uint) packed & BaseFlagsMask);
+        }
+
+        internal static float UnpackWpoDisableDistance(VividPrimitiveDrawSectionFlags packed)
+        {
+            return math.f16tof32((uint) packed >> 16);
+        }
+    }
+
     [GenerateHLSL(PackingRules.Exact, needAccessors = false)]
     [StructLayout(LayoutKind.Sequential)]
     internal struct VividPrimitiveData
@@ -360,12 +388,16 @@ namespace VividRP.Runtime.PrimitiveScene
             VividPrimitiveDrawSectionFlags flags,
             Bounds localBounds,
             float worldPositionOffsetPadding = 0.0f,
-            float lodErrorScale = 1.0f)
+            float lodErrorScale = 1.0f,
+            float worldPositionOffsetDisableDistance = 0.0f)
         {
             SourceSectionIndex = sourceSectionIndex;
             GeometryKey = geometryKey;
             MaterialKey = materialKey;
-            Flags = flags;
+            WorldPositionOffsetDisableDistance = float.IsFinite(worldPositionOffsetDisableDistance)
+                ? Mathf.Max(0.0f, worldPositionOffsetDisableDistance)
+                : 0.0f;
+            Flags = VividPrimitiveDrawSectionFlagsPacking.Pack(flags, WorldPositionOffsetDisableDistance);
             LocalBounds = localBounds;
             WorldPositionOffsetPadding = float.IsFinite(worldPositionOffsetPadding)
                 ? Mathf.Max(0.0f, worldPositionOffsetPadding)
@@ -386,6 +418,8 @@ namespace VividRP.Runtime.PrimitiveScene
         internal Bounds LocalBounds { get; }
 
         internal float WorldPositionOffsetPadding { get; }
+
+        internal float WorldPositionOffsetDisableDistance { get; }
 
         internal float LODErrorScale { get; }
     }

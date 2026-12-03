@@ -27,7 +27,11 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _SharedVertexBuffer = Shader.PropertyToID(nameof(_SharedVertexBuffer));
         public static readonly int _SharedVertexPositionBuffer = Shader.PropertyToID(nameof(_SharedVertexPositionBuffer));
         public static readonly int _SharedMeshletPositionQuantBuffer = Shader.PropertyToID(nameof(_SharedMeshletPositionQuantBuffer));
+        public static readonly int _SharedVertexAuxBuffer = Shader.PropertyToID(nameof(_SharedVertexAuxBuffer));
+        public static readonly int _SharedVertexAuxCount = Shader.PropertyToID(nameof(_SharedVertexAuxCount));
         public static readonly int _SharedIndexBuffer = Shader.PropertyToID(nameof(_SharedIndexBuffer));
+        public static readonly int _VividWpoDisableCameraPos = Shader.PropertyToID(nameof(_VividWpoDisableCameraPos));
+        public static readonly int _VividGlobalWpoDisableDistance = Shader.PropertyToID(nameof(_VividGlobalWpoDisableDistance));
         public static readonly int _MeshLODStreamingFeedbackMap = Shader.PropertyToID(nameof(_MeshLODStreamingFeedbackMap));
         public static readonly int _GeometryStreamingFeedback = Shader.PropertyToID(nameof(_GeometryStreamingFeedback));
         public static readonly int _GeometryStreamingAssetCount = Shader.PropertyToID(nameof(_GeometryStreamingAssetCount));

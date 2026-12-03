@@ -1077,6 +1077,9 @@ namespace VividRP.Editor.GPUDriven
                 + "#endif\n"
                 + "#ifndef VIVID_SLAB_SAMPLE_TEX2D_GRAD\n"
                 + "#define VIVID_SLAB_SAMPLE_TEX2D_GRAD(ctx, texName, uv, ddxUv, ddyUv) SAMPLE_TEXTURE2D_GRAD(texName, sampler##texName, (uv), (ddxUv), (ddyUv))\n"
+                + "#endif\n"
+                + "#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD\n"
+                + "#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) SAMPLE_TEXTURE2D_LOD(texName, sampler##texName, (uv), (lod))\n"
                 + "#endif";
         }
 
@@ -1190,6 +1193,26 @@ namespace VividRP.Editor.GPUDriven
                         sb.AppendLine("    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(binding, uv, uvDdx, uvDdy);");
                     sb.Append("    return ").Append(sampleFn).AppendLine("(binding, sampleCtx);");
                     sb.AppendLine("}");
+
+                    sb.Append("float4 VividSampleSlabTexLod_")
+                        .Append(slot.PropertyName)
+                        .AppendLine("(const uint resourceAddress, const float2 uv, const float lod)");
+                    sb.AppendLine("{");
+                    sb.Append("    const VividMaterialResourceData res = PullMaterialResourceData(resourceAddress + ")
+                        .Append(slot.SlotIndex.ToString(CultureInfo.InvariantCulture))
+                        .AppendLine("u);");
+                    sb.AppendLine("    VividSurfaceBindingData binding;");
+                    sb.AppendLine("    binding.BaseColorResource = res.BaseColorResource;");
+                    sb.AppendLine("    binding.NormalResource = res.NormalResource;");
+                    sb.AppendLine("    binding.MaskResource = res.MaskResource;");
+                    sb.AppendLine("    binding.Flags = res.SurfaceBindingFlags;");
+                    sb.AppendLine("    binding.UVScaleBias = res.UVScaleBias;");
+                    sb.Append("    if (!").Append(hasFn).AppendLine("(binding))");
+                    sb.Append("        return ").Append(defaultLiteral).AppendLine(";");
+                    sb.AppendLine("    const float gradScale = lod > 0.0f ? exp2(clamp(lod, 0.0f, 12.0f)) * (1.0f / 2048.0f) : 0.0f;");
+                    sb.AppendLine("    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(binding, uv, float2(gradScale, 0.0f), float2(0.0f, gradScale));");
+                    sb.Append("    return ").Append(sampleFn).AppendLine("(binding, sampleCtx);");
+                    sb.AppendLine("}");
                 }
             }
 
@@ -1201,6 +1224,9 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("#endif");
             sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_GRAD");
             sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_GRAD(ctx, texName, uv, ddxUv, ddyUv) VividSampleSlabTex_##texName((ctx), (uv), (ddxUv), (ddyUv))");
+            sb.AppendLine("#endif");
+            sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD");
+            sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) VividSampleSlabTexLod_##texName((ctx).resourceAddress, (uv), (lod))");
             sb.AppendLine("#endif");
             return sb.ToString().TrimEnd();
         }
@@ -1588,9 +1614,15 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    uint i0 = VividSlabPullIndex(meshlet, vis.IndexID + 0u);");
             sb.AppendLine("    uint i1 = VividSlabPullIndex(meshlet, vis.IndexID + 1u);");
             sb.AppendLine("    uint i2 = VividSlabPullIndex(meshlet, vis.IndexID + 2u);");
-            sb.AppendLine("    VividMeshletVertex v0 = _SharedVertexBuffer[meshlet.VertexOffset + i0];");
-            sb.AppendLine("    VividMeshletVertex v1 = _SharedVertexBuffer[meshlet.VertexOffset + i1];");
-            sb.AppendLine("    VividMeshletVertex v2 = _SharedVertexBuffer[meshlet.VertexOffset + i2];");
+            sb.AppendLine("    uint sv0 = meshlet.VertexOffset + i0;");
+            sb.AppendLine("    uint sv1 = meshlet.VertexOffset + i1;");
+            sb.AppendLine("    uint sv2 = meshlet.VertexOffset + i2;");
+            sb.AppendLine("    VividMeshletVertex v0 = _SharedVertexBuffer[sv0];");
+            sb.AppendLine("    VividMeshletVertex v1 = _SharedVertexBuffer[sv1];");
+            sb.AppendLine("    VividMeshletVertex v2 = _SharedVertexBuffer[sv2];");
+            sb.AppendLine("    float4 vColor0; float2 vUV1_0; PullMeshletVertexAux(sv0, vColor0, vUV1_0);");
+            sb.AppendLine("    float4 vColor1; float2 vUV1_1; PullMeshletVertexAux(sv1, vColor1, vUV1_1);");
+            sb.AppendLine("    float4 vColor2; float2 vUV1_2; PullMeshletVertexAux(sv2, vColor2, vUV1_2);");
             sb.AppendLine();
             sb.AppendLine("    float3 posOS0 = DecodeVividMeshletPosition(v0);");
             sb.AppendLine("    float3 posOS1 = DecodeVividMeshletPosition(v1);");
@@ -1606,9 +1638,9 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    float3 n2 = SafeNormalize(mul(nOS2, (float3x3)instanceData.WorldToObjectMatrix));");
             sb.AppendLine("    #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
             sb.AppendLine("    {");
-            sb.AppendLine("        VividSlabVertexContext vctx0 = { posOS0, posWS0, nOS0, n0, DecodeVividMeshletUV(v0), runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
-            sb.AppendLine("        VividSlabVertexContext vctx1 = { posOS1, posWS1, nOS1, n1, DecodeVividMeshletUV(v1), runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
-            sb.AppendLine("        VividSlabVertexContext vctx2 = { posOS2, posWS2, nOS2, n2, DecodeVividMeshletUV(v2), runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+            sb.AppendLine("        VividSlabVertexContext vctx0 = { posOS0, posWS0, nOS0, n0, DecodeVividMeshletUV(v0), vUV1_0, vColor0, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+            sb.AppendLine("        VividSlabVertexContext vctx1 = { posOS1, posWS1, nOS1, n1, DecodeVividMeshletUV(v1), vUV1_1, vColor1, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+            sb.AppendLine("        VividSlabVertexContext vctx2 = { posOS2, posWS2, nOS2, n2, DecodeVividMeshletUV(v2), vUV1_2, vColor2, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
             sb.AppendLine("        posWS0 += VividSlabEvaluateVertexOffset(vctx0);");
             sb.AppendLine("        posWS1 += VividSlabEvaluateVertexOffset(vctx1);");
             sb.AppendLine("        posWS2 += VividSlabEvaluateVertexOffset(vctx2);");
@@ -1654,6 +1686,8 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    evalCtx.uv0 = float2(uInterp.x, vInterp.x);");
             sb.AppendLine("    evalCtx.uv0Ddx = float2(uInterp.y, vInterp.y);");
             sb.AppendLine("    evalCtx.uv0Ddy = float2(uInterp.z, vInterp.z);");
+            sb.AppendLine("    evalCtx.uv1 = InterpolateWithBarycentricNoDerivatives(bary, vUV1_0, vUV1_1, vUV1_2);");
+            sb.AppendLine("    evalCtx.vertexColor = InterpolateWithBarycentricNoDerivatives(bary, vColor0, vColor1, vColor2);");
             sb.AppendLine("    evalCtx.geometryNormalWS = geometryNormalWS;");
             sb.AppendLine("    evalCtx.geometryTangentWS = geometryTangentWS;");
             sb.AppendLine("    evalCtx.positionWS = posWSInterp.lambda;");

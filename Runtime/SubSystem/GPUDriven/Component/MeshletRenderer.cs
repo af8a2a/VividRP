@@ -69,6 +69,9 @@ namespace VividRP.Runtime.GPUDriven
         [SerializeField, Min(0.0f), Tooltip("Extra world-space bounds padding (meters) for World Position Offset / vertex displacement materials. Combines via max with any @vivid-wpo-padding declared on assigned materials.")]
         private float m_WorldPositionOffsetPadding;
 
+        [SerializeField, Min(0.0f), Tooltip("Distance from the main camera (meters) beyond which World Position Offset is smoothly disabled to unlock SW rasterization and normal-cone culling (0 = inherit material or global setting).")]
+        private float m_WorldPositionOffsetDisableDistance;
+
         private RendererTrackingDirtyFlags m_TrackingDirtyFlags = RendererTrackingDirtyFlags.All;
 
         [NonSerialized]
@@ -136,6 +139,10 @@ namespace VividRP.Runtime.GPUDriven
             ? Mathf.Max(0.0f, m_WorldPositionOffsetPadding)
             : 0.0f;
 
+        public float worldPositionOffsetDisableDistance => float.IsFinite(m_WorldPositionOffsetDisableDistance)
+            ? Mathf.Max(0.0f, m_WorldPositionOffsetDisableDistance)
+            : 0.0f;
+
         public bool SetWorldPositionOffsetPadding(float padding)
         {
             float sanitized = float.IsFinite(padding) ? Mathf.Max(0.0f, padding) : 0.0f;
@@ -143,6 +150,17 @@ namespace VividRP.Runtime.GPUDriven
                 return false;
 
             m_WorldPositionOffsetPadding = sanitized;
+            MarkRenderDataDirty();
+            return true;
+        }
+
+        public bool SetWorldPositionOffsetDisableDistance(float distance)
+        {
+            float sanitized = float.IsFinite(distance) ? Mathf.Max(0.0f, distance) : 0.0f;
+            if (Mathf.Approximately(m_WorldPositionOffsetDisableDistance, sanitized))
+                return false;
+
+            m_WorldPositionOffsetDisableDistance = sanitized;
             MarkRenderDataDirty();
             return true;
         }

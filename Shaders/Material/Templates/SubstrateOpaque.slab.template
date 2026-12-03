@@ -60,6 +60,8 @@ SubShader
             float3 normalOS : NORMAL;
             float4 tangentOS : TANGENT;
             float2 uv0 : TEXCOORD0;
+            float2 uv1 : TEXCOORD1;
+            float4 color : COLOR;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -70,6 +72,8 @@ SubShader
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
             float2 uv0 : TEXCOORD3;
+            float2 uv1 : TEXCOORD4;
+            float4 vertexColor : COLOR0;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -88,6 +92,8 @@ SubShader
                 vctx.normalOS = input.normalOS;
                 vctx.normalWS = normalWS;
                 vctx.uv0 = input.uv0;
+                vctx.uv1 = input.uv1;
+                vctx.vertexColor = input.color;
                 vctx.parameterAddress = 0u;
                 vctx.resourceAddress = 0u;
                 vctx.materialIndex = 0u;
@@ -106,6 +112,8 @@ SubShader
                 TransformObjectToWorldDir(input.tangentOS.xyz),
                 input.tangentOS.w * GetOddNegativeScale());
             o.uv0 = input.uv0;
+            o.uv1 = input.uv1;
+            o.vertexColor = input.color;
             return o;
         }
 
@@ -118,6 +126,8 @@ SubShader
                 ctx.uv0 = input.uv0;
                 ctx.uv0Ddx = ddx(input.uv0);
                 ctx.uv0Ddy = ddy(input.uv0);
+                ctx.uv1 = input.uv1;
+                ctx.vertexColor = input.vertexColor;
                 ctx.geometryNormalWS = SafeNormalize(input.normalWS);
                 ctx.geometryTangentWS = float4(
                     SafeNormalize(input.tangentWS.xyz),
@@ -192,6 +202,8 @@ SubShader
             float3 normalOS : NORMAL;
             float4 tangentOS : TANGENT;
             float2 uv0 : TEXCOORD0;
+            float2 uv1 : TEXCOORD1;
+            float4 color : COLOR;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -202,6 +214,8 @@ SubShader
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
             float2 uv0 : TEXCOORD3;
+            float2 uv1 : TEXCOORD4;
+            float4 vertexColor : COLOR0;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -231,6 +245,8 @@ SubShader
                 vctx.normalOS = input.normalOS;
                 vctx.normalWS = normalWS;
                 vctx.uv0 = input.uv0;
+                vctx.uv1 = input.uv1;
+                vctx.vertexColor = input.color;
                 vctx.parameterAddress = 0u;
                 vctx.resourceAddress = 0u;
                 vctx.materialIndex = 0u;
@@ -249,6 +265,8 @@ SubShader
                 TransformObjectToWorldDir(input.tangentOS.xyz),
                 input.tangentOS.w * GetOddNegativeScale());
             o.uv0 = input.uv0;
+            o.uv1 = input.uv1;
+            o.vertexColor = input.color;
             return o;
         }
 
@@ -261,6 +279,8 @@ SubShader
                 ctx.uv0 = input.uv0;
                 ctx.uv0Ddx = ddx(input.uv0);
                 ctx.uv0Ddy = ddy(input.uv0);
+                ctx.uv1 = input.uv1;
+                ctx.vertexColor = input.vertexColor;
                 ctx.geometryNormalWS = SafeNormalize(input.normalWS);
                 ctx.geometryTangentWS = float4(
                     SafeNormalize(input.tangentWS.xyz),
@@ -336,6 +356,8 @@ SubShader
             float3 normalOS : NORMAL;
             float4 tangentOS : TANGENT;
             float2 uv0 : TEXCOORD0;
+            float2 uv1 : TEXCOORD1;
+            float4 color : COLOR;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -346,6 +368,8 @@ SubShader
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
             float2 uv0 : TEXCOORD3;
+            float2 uv1 : TEXCOORD4;
+            float4 vertexColor : COLOR0;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -364,6 +388,8 @@ SubShader
                 vctx.normalOS = input.normalOS;
                 vctx.normalWS = normalWS;
                 vctx.uv0 = input.uv0;
+                vctx.uv1 = input.uv1;
+                vctx.vertexColor = input.color;
                 vctx.parameterAddress = 0u;
                 vctx.resourceAddress = 0u;
                 vctx.materialIndex = 0u;
@@ -382,6 +408,8 @@ SubShader
                 TransformObjectToWorldDir(input.tangentOS.xyz),
                 input.tangentOS.w * GetOddNegativeScale());
             o.uv0 = input.uv0;
+            o.uv1 = input.uv1;
+            o.vertexColor = input.color;
             return o;
         }
 
@@ -396,6 +424,8 @@ SubShader
             ctx.uv0 = input.uv0;
             ctx.uv0Ddx = ddx(input.uv0);
             ctx.uv0Ddy = ddy(input.uv0);
+            ctx.uv1 = input.uv1;
+            ctx.vertexColor = input.vertexColor;
             ctx.geometryNormalWS = SafeNormalize(input.normalWS * normalFlipSign);
             ctx.geometryTangentWS = float4(
                 SafeNormalize(input.tangentWS.xyz),
@@ -567,6 +597,8 @@ SubShader
             float3 normalOS : NORMAL;
             float4 tangentOS : TANGENT;
             float2 uv0 : TEXCOORD0;
+            float2 uv1 : TEXCOORD1;
+            float4 color : COLOR;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -577,6 +609,8 @@ SubShader
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
             float2 uv0 : TEXCOORD3;
+            float2 uv1 : TEXCOORD4;
+            float4 vertexColor : COLOR0;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -595,6 +629,8 @@ SubShader
                 vctx.normalOS = input.normalOS;
                 vctx.normalWS = normalWS;
                 vctx.uv0 = input.uv0;
+                vctx.uv1 = input.uv1;
+                vctx.vertexColor = input.color;
                 vctx.parameterAddress = 0u;
                 vctx.resourceAddress = 0u;
                 vctx.materialIndex = 0u;
@@ -613,6 +649,8 @@ SubShader
                 TransformObjectToWorldDir(input.tangentOS.xyz),
                 input.tangentOS.w * GetOddNegativeScale());
             o.uv0 = input.uv0;
+            o.uv1 = input.uv1;
+            o.vertexColor = input.color;
             return o;
         }
 
@@ -627,6 +665,8 @@ SubShader
             ctx.uv0 = input.uv0;
             ctx.uv0Ddx = ddx(input.uv0);
             ctx.uv0Ddy = ddy(input.uv0);
+            ctx.uv1 = input.uv1;
+            ctx.vertexColor = input.vertexColor;
             ctx.geometryNormalWS = SafeNormalize(input.normalWS * normalFlipSign);
             ctx.geometryTangentWS = float4(
                 SafeNormalize(input.tangentWS.xyz),
@@ -816,6 +856,8 @@ SubShader
             float3 normalOS : NORMAL;
             float4 tangentOS : TANGENT;
             float2 uv0 : TEXCOORD0;
+            float2 uv1 : TEXCOORD1;
+            float4 color : COLOR;
             float3 previousPositionOS : TEXCOORD4;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
@@ -830,6 +872,8 @@ SubShader
             float4 positionCSNoJitter : TEXCOORD4;
             float4 previousPositionCSNoJitter : TEXCOORD5;
             float objectMotion : TEXCOORD6;
+            float2 uv1 : TEXCOORD7;
+            float4 vertexColor : COLOR0;
             UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
@@ -856,6 +900,8 @@ SubShader
                 vctx.normalOS = input.normalOS;
                 vctx.normalWS = normalWS;
                 vctx.uv0 = input.uv0;
+                vctx.uv1 = input.uv1;
+                vctx.vertexColor = input.color;
                 vctx.parameterAddress = 0u;
                 vctx.resourceAddress = 0u;
                 vctx.materialIndex = 0u;
@@ -872,6 +918,8 @@ SubShader
                 prevVctx.normalOS = input.normalOS;
                 prevVctx.normalWS = prevNormalWS;
                 prevVctx.uv0 = input.uv0;
+                prevVctx.uv1 = input.uv1;
+                prevVctx.vertexColor = input.color;
                 prevVctx.parameterAddress = 0u;
                 prevVctx.resourceAddress = 0u;
                 prevVctx.materialIndex = 0u;
@@ -895,6 +943,8 @@ SubShader
                 TransformObjectToWorldDir(input.tangentOS.xyz),
                 input.tangentOS.w * GetOddNegativeScale());
             o.uv0 = input.uv0;
+            o.uv1 = input.uv1;
+            o.vertexColor = input.color;
             o.positionCSNoJitter = mul(_NonJitteredViewProjMatrix, float4(positionWS, 1.0f));
             o.previousPositionCSNoJitter = mul(_PrevViewProjMatrix, float4(prevPositionWS, 1.0f));
             o.objectMotion = any(abs(positionWS - prevPositionWS) > 1e-5f) ? 1.0f : 0.0f;
@@ -911,6 +961,8 @@ SubShader
                 ctx.uv0 = input.uv0;
                 ctx.uv0Ddx = ddx(input.uv0);
                 ctx.uv0Ddy = ddy(input.uv0);
+                ctx.uv1 = input.uv1;
+                ctx.vertexColor = input.vertexColor;
                 ctx.geometryNormalWS = SafeNormalize(input.normalWS);
                 ctx.geometryTangentWS = float4(
                     SafeNormalize(input.tangentWS.xyz),
@@ -998,6 +1050,8 @@ SubShader
             float4 geometricTangentWS : TEXCOORD4;
             nointerpolation uint3 materialIds : TEXCOORD5;
             nointerpolation float4 shellParams : TEXCOORD6;
+            float2 uv1 : TEXCOORD7;
+            float4 vertexColor : COLOR0;
         };
 
         uint VividSlabVisPullIndex(const VividDecodedMeshlet meshlet, const uint indexID)
@@ -1021,6 +1075,8 @@ SubShader
             output.geometricTangentWS = float4(1.0f, 0.0f, 0.0f, 1.0f);
             output.materialIds = 0u;
             output.shellParams = float4(0.0f, 1.0f, 0.0f, 1.0f);
+            output.uv1 = 0.0f;
+            output.vertexColor = 1.0f;
 
             const uint instanceID = GetIndirectInstanceID_Base(input.instanceID);
             const uint vertexID = GetIndirectVertexID_Base(input.vertexID);
@@ -1045,8 +1101,12 @@ SubShader
                 return output;
 
             const uint vertexIndex = VividSlabVisPullIndex(meshlet, vertexID);
+            const uint sharedVertexIndex = meshlet.VertexOffset + vertexIndex;
             const VividDecodedMeshletVertex vertex = DecodeVividMeshletVertex(
-                _SharedVertexBuffer[meshlet.VertexOffset + vertexIndex]);
+                _SharedVertexBuffer[sharedVertexIndex]);
+            float4 vertexColor;
+            float2 vertexUV1;
+            PullMeshletVertexAux(sharedVertexIndex, vertexColor, vertexUV1);
 
             float3 positionWS = TransformPosition(instanceData.ObjectToWorldMatrix, vertex.Position.xyz);
             float3 normalWS = SafeNormalize(mul(vertex.Normal.xyz, (float3x3)instanceData.WorldToObjectMatrix));
@@ -1064,6 +1124,8 @@ SubShader
             vctx.normalOS = vertex.Normal.xyz;
             vctx.normalWS = normalWS;
             vctx.uv0 = vertex.UV.xy;
+            vctx.uv1 = vertexUV1;
+            vctx.vertexColor = vertexColor;
             vctx.parameterAddress = runtimeHeader.ParameterAddress;
             vctx.resourceAddress = runtimeHeader.ResourceBindingAddress;
             vctx.materialIndex = instanceData.MaterialIndex;
@@ -1109,6 +1171,8 @@ SubShader
             visibilityBufferValue.IndexID = vertexID;
             output.visibilityValue = PackVisibilityBufferValueWithShell(visibilityBufferValue, shellIndex);
             output.uv0 = vertex.UV.xy;
+            output.uv1 = vertexUV1;
+            output.vertexColor = vertexColor;
             output.materialIds = uint3(
                 runtimeHeader.ParameterAddress,
                 runtimeHeader.ResourceBindingAddress,
@@ -1130,6 +1194,8 @@ SubShader
                 ctx.uv0 = input.uv0;
                 ctx.uv0Ddx = uv0Ddx;
                 ctx.uv0Ddy = uv0Ddy;
+                ctx.uv1 = input.uv1;
+                ctx.vertexColor = input.vertexColor;
                 ctx.geometryNormalWS = SafeNormalize(input.geometricNormalWS);
                 ctx.geometryTangentWS = float4(
                     SafeNormalize(input.geometricTangentWS.xyz),
@@ -1227,6 +1293,8 @@ SubShader
             float4 geometricTangentWS : TEXCOORD3;
             nointerpolation uint3 materialIds : TEXCOORD4;
             nointerpolation float4 shellParams : TEXCOORD5;
+            float2 uv1 : TEXCOORD8;
+            float4 vertexColor : COLOR0;
             #if defined(VIVID_VSM_PAGE_CASTER)
                 float4 pageClipDistances : SV_ClipDistance0;
                 nointerpolation uint virtualPageIndex : TEXCOORD6;
@@ -1298,6 +1366,8 @@ SubShader
             output.geometricTangentWS = float4(1.0f, 0.0f, 0.0f, 1.0f);
             output.materialIds = 0u;
             output.shellParams = float4(0.0f, 1.0f, 0.0f, 1.0f);
+            output.uv1 = 0.0f;
+            output.vertexColor = 1.0f;
             #if defined(VIVID_VSM_PAGE_CASTER)
                 output.pageClipDistances = -1.0f;
                 output.virtualPageIndex = 0u;
@@ -1387,8 +1457,12 @@ SubShader
                 return output;
 
             const uint vertexIndex = VividSlabVisShadowPullIndex(meshlet, vertexID);
+            const uint sharedVertexIndex = meshlet.VertexOffset + vertexIndex;
             const VividDecodedMeshletVertex vertex = DecodeVividMeshletVertex(
-                _SharedVertexBuffer[meshlet.VertexOffset + vertexIndex]);
+                _SharedVertexBuffer[sharedVertexIndex]);
+            float4 vertexColor;
+            float2 vertexUV1;
+            PullMeshletVertexAux(sharedVertexIndex, vertexColor, vertexUV1);
 
             float3 positionWS = TransformPosition(instanceData.ObjectToWorldMatrix, vertex.Position.xyz);
             float3 normalWS = SafeNormalize(mul(vertex.Normal.xyz, (float3x3)instanceData.WorldToObjectMatrix));
@@ -1406,6 +1480,8 @@ SubShader
             vctx.normalOS = vertex.Normal.xyz;
             vctx.normalWS = normalWS;
             vctx.uv0 = vertex.UV.xy;
+            vctx.uv1 = vertexUV1;
+            vctx.vertexColor = vertexColor;
             vctx.parameterAddress = runtimeHeader.ParameterAddress;
             vctx.resourceAddress = runtimeHeader.ResourceBindingAddress;
             vctx.materialIndex = instanceData.MaterialIndex;
@@ -1445,6 +1521,8 @@ SubShader
             #endif
             output.positionCS = ApplySlabVisShadowClamping(output.positionCS);
             output.uv0 = vertex.UV.xy;
+            output.uv1 = vertexUV1;
+            output.vertexColor = vertexColor;
             output.positionWS = positionWS;
             output.geometricNormalWS = normalWS;
             output.geometricTangentWS = dot(tangentWS, tangentWS) > 1e-8f
@@ -1517,6 +1595,8 @@ SubShader
                 ctx.uv0 = input.uv0;
                 ctx.uv0Ddx = uv0Ddx;
                 ctx.uv0Ddy = uv0Ddy;
+                ctx.uv1 = input.uv1;
+                ctx.vertexColor = input.vertexColor;
                 ctx.geometryNormalWS = SafeNormalize(input.geometricNormalWS);
                 ctx.geometryTangentWS = float4(
                     SafeNormalize(input.geometricTangentWS.xyz),

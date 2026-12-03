@@ -484,11 +484,6 @@ float ResolveVSMReceiverMode(float3 positionWS, float3 normalWS, uint2 pixel, bo
     {
         VividVSMProjection projection = _VSMProjections[index];
         float3 coord = mul(projection.worldToShadow, float4(positionWS, 1)).xyz;
-        if (dot(normalWS, normalWS) > 1e-6)
-        {
-            float3 lightDir = normalize(projection.worldToShadow[2].xyz);
-            samples.grazingDitherScale = VSMSMRTGrazingDitherMultiplier(abs(dot(normal, lightDir)));
-        }
         // Keep slope unclamped until the starting mapped clipmap is known.
         // No CSM constant bias, residual-slope bias or texel-scaled normal offset.
         float4 bias = float4(ComputeUEVSMDepthSlopeUV(projection, normal)

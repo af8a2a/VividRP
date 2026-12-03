@@ -50,8 +50,8 @@ namespace VividRP.Editor.Tests
             {
                 Assert.That(settings.virtualShadowMapScreenDensity.value, Is.False);
                 Assert.That(settings.virtualShadowMapTargetTexelPixels.value, Is.EqualTo(1));
-                Assert.That(settings.virtualShadowMapResolutionLodBias.value, Is.EqualTo(-1.5f));
-                Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(settings), Is.EqualTo(new Vector4(2, 0, 0, 0)));
+                Assert.That(settings.virtualShadowMapResolutionLodBias.value, Is.EqualTo(-2f));
+                Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(settings), Is.EqualTo(new Vector4(2, -2f, 0, 0)));
                 settings.virtualShadowMapTargetTexelPixels.value = 0;
                 settings.virtualShadowMapResolutionLodBias.value = -100;
                 Assert.That(settings.virtualShadowMapTargetTexelPixels.value, Is.EqualTo(0.25f));
@@ -60,7 +60,8 @@ namespace VividRP.Editor.Tests
                 settings.virtualShadowMapResolutionLodBias.value = 100;
                 Assert.That(settings.virtualShadowMapTargetTexelPixels.value, Is.EqualTo(8));
                 Assert.That(settings.virtualShadowMapResolutionLodBias.value, Is.EqualTo(4));
-                Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(true, 1, -1).y, Is.Zero);
+                Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(true, 1, -1).y, Is.EqualTo(-1f));
+                Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(true, 1, -4).y, Is.EqualTo(-2f));
                 Assert.That(VirtualShadowMapReceiverQuality.BuildParameters(true, 1, 1).y, Is.EqualTo(1));
             }
             finally { UnityEngine.Object.DestroyImmediate(settings); }
@@ -543,11 +544,12 @@ namespace VividRP.Editor.Tests
             finally { UnityEngine.Object.DestroyImmediate(settings); }
         }
 
-        [TestCase(0, 4096, 1024, 1, 1)]
-        [TestCase(-1, 4096, 1024, 1, 0)]
-        [TestCase(-4, 4096, 1024, 1, 0)]
-        [TestCase(0, 4096, 2048, 1, 0)]
-        [TestCase(0, 8192, 1024, 2, 1)]
+        [TestCase(0, 4096, 1024, 1, 0)]
+        [TestCase(-1, 4096, 1024, 1, -1)]
+        [TestCase(-4, 4096, 1024, 1, -2)]
+        [TestCase(0, 4096, 2048, 1, -1)]
+        [TestCase(0, 8192, 1024, 2, 0)]
+        [TestCase(0, 16384, 1024, 2, 1)]
         public void UEClipmapBias_NormalizesViewportAndProjectionBeforeClamp(float bias,
             int resolution, int width, float scale, float expected)
         {

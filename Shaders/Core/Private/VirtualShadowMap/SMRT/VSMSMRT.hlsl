@@ -131,7 +131,6 @@ struct VSMSMRTReceiverSamples
     float stepOffset;
     float viewDistance;
     float rayStartOffset;
-    float grazingDitherScale;
     bool ready;
 };
 
@@ -590,16 +589,6 @@ float VSMSMRTTexelDitherScale(float distance, float texelSize)
         / (_VSMPrototypeVirtualResolution * (texelSize * _VSMPrototypeVirtualResolution / 8.0));
 }
 
-// Preserve exact UE TexelDitherScale (1x) on lit-facing surfaces (|N.L| >= 0.5)
-// and smoothly boost up to 3x on extreme grazing surfaces (|N.L| <= 0.18) where
-// oblique shadow texels stretch 4-9x and 1-texel box dither leaves stair-steps.
-float VSMSMRTGrazingDitherMultiplier(float absNdotL)
-{
-    float t = saturate((0.5 - absNdotL) * (1.0 / 0.32));
-    float smooth = t * t * (3.0 - 2.0 * t);
-    return lerp(1.0, 3.0, smooth);
-}
-
 float3 InitializeUEVSMRayOrigin(float3 coord, float3 directionUVZ, float rayStartOffset,
     float depthScale, float2 depthSlopeUV, float2 texelOffset)
 {
@@ -640,8 +629,7 @@ bool TryFilterVSMSMRT(float3 coord, float4 bias, int index, uint2 pixel, bool ad
     // UE default TexelDitherScaleDirectional=2. Half-width=2^(Level+2),
     // so 2^Level = texelSize * resolution / 8. The world-space dither is
     // continuous across both selected-level and mapped-parent boundaries.
-    float ditherScale = VSMSMRTTexelDitherScale(samples.viewDistance, projection.texelSize)
-        * (samples.grazingDitherScale > 0.0 ? samples.grazingDitherScale : 1.0);
+    float ditherScale = VSMSMRTTexelDitherScale(samples.viewDistance, projection.texelSize);
     VividVSMProjection fullProjection = _VSMProjections[index];
     float3 axisX = normalize(fullProjection.worldToShadow[0].xyz);
     float3 axisY = normalize(fullProjection.worldToShadow[1].xyz);

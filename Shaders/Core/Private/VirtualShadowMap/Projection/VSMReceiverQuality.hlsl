@@ -57,6 +57,23 @@ int SelectVSMClipmapLevel(float3 positionWS, bool marking)
     }
     bias += _VSMReceiverQuality.y;
     int level = VSMClipmapLevelFromDistance(distance, first, bias, _VSMProjectionCount);
+    if (level >= 0 && bias < -0.5)
+    {
+        // Negative total bias requests finer clipmaps than the 1.5x guaranteed sphere.
+        // Promote until the receiver lies inside the clipmap's interior UV margin so
+        // page marking and receiver sampling select the exact same covered level.
+        const float margin = 0.05;
+        [loop]
+        while (level < _VSMProjectionCount)
+        {
+            float3 coord = mul(_VSMProjections[level].worldToShadow, float4(positionWS, 1.0)).xyz;
+            if (all(coord.xy >= margin) && all(coord.xy <= 1.0 - margin) && coord.z >= 0.0 && coord.z <= 1.0)
+                break;
+            level++;
+        }
+        if (level >= _VSMProjectionCount)
+            level = -1;
+    }
 #if defined(VIVID_VSM_RECEIVER_DEBUG)
     g_VSMDebugQuality = float4(log2(max(distance, 1e-20)) + bias - first, first, level, bias);
 #endif

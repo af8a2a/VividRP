@@ -68,7 +68,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static Vector4 BuildParameters(CascadedShadowSettingsVolume settings)
             => settings == null ? Vector4.zero : BuildClipmapParameters(
                 settings.virtualShadowMapResolutionLodBias.value,
-                settings.virtualShadowMapPagePressure.value, 2, 1, 1, PerformanceThrottleEnabled(settings));
+                settings.virtualShadowMapPagePressure.value, 4, 1, 1, PerformanceThrottleEnabled(settings));
 
         internal static int ResolveClipmapViewportWidth(VividCameraData camera)
         {
@@ -104,12 +104,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static bool PerformanceThrottleEnabled(CascadedShadowSettingsVolume settings)
             => settings.virtualShadowMapThrottleLoadBudget.value > 0;
 
-        // UE FVirtualShadowMapClipmap: normalize to horizontal camera resolution,
-        // including its doubled projection extent, then clamp the TOTAL bias.
+        // VividRP clipmap FullLevelDim = 2^(Level+3) cm (rawRadius = 2^(Level+1), radius = 2^(Level+2)).
+        // Matching 1 shadow texel to 1 horizontal screen pixel gives 0.25 * virtualRes / (width * scaleX).
+        // Allow up to two finer levels below zero (coverage-guarded in SelectVSMClipmapLevel).
         internal static Vector4 BuildClipmapParameters(float lodBias, bool pagePressure,
             int virtualResolution, int viewportWidth, float projectionScaleX, bool performanceThrottle = false)
             => new(pagePressure ? 2 : 1,
-                Mathf.Max(0, lodBias + Mathf.Log(0.5f * Mathf.Max(virtualResolution, 1)
+                Mathf.Max(-2.0f, lodBias + Mathf.Log(0.25f * Mathf.Max(virtualResolution, 1)
                     / (Mathf.Max(viewportWidth, 1) * Mathf.Max(Mathf.Abs(projectionScaleX), 1e-6f)), 2)),
                 performanceThrottle ? 1 : 0, 0);
 
@@ -117,6 +118,6 @@ namespace VividRP.Runtime.VirtualShadowMap
             float coverageTransition = -1, bool pagePressure = false)
             // Serialized density/transition controls are retained for old assets;
             // UE selection is unconditional. This overload has unit LodScale.
-            => BuildClipmapParameters(lodBias, pagePressure, 2, 1, 1);
+            => BuildClipmapParameters(lodBias, pagePressure, 4, 1, 1);
     }
 }

@@ -67,8 +67,8 @@ namespace VividRP.Runtime
         public BoolParameter virtualShadowMapCullBackfacingPixels = new(true);
         [HideInInspector, Tooltip("Legacy serialized value; UE distance selection and continuous texel dither replace this control.")]
         public ClampedFloatParameter virtualShadowMapTargetTexelPixels = new(1, 0.25f, 8);
-        [Tooltip("UE distance-based clipmap LOD bias (default -1.5, matching UE5 Epic). -1 requests finer levels; +1 requests coarser levels. Includes horizontal viewport/projection normalization; total bias is clamped to zero to preserve coverage. Does not change resident projection sizes.")]
-        public ClampedFloatParameter virtualShadowMapResolutionLodBias = new(-1.5f, -4, 4);
+        [Tooltip("UE distance-based clipmap LOD bias (default -2.0). -1 requests finer levels; +1 requests coarser levels. Includes 1:1 horizontal viewport/projection normalization; total bias is clamped to -2.0 with interior-UV coverage fallback. Does not change resident projection sizes.")]
+        public ClampedFloatParameter virtualShadowMapResolutionLodBias = new(-2f, -4, 4);
         [Tooltip("UE raster-load budget in weighted visible HW/SW cluster counts. Vivid counts one HW meshlet per nonempty raster window, excluding overflow padding; SW is zero. Zero disables performance throttling.")]
         public MinFloatParameter virtualShadowMapThrottleLoadBudget = new(0, 0);
         [Tooltip("UE per-VSM load contribution history weight. Higher values change individual clipmap bias more slowly.")]

@@ -135,4 +135,82 @@ VividBarycentricDerivatives InterpolateWithBarycentric(
     return result;
 }
 
+// Verbatim UE 5.7.4 Engine/Shaders/Private/Barycentrics.ush (lines 72-154):
+// Displaced triangle normal-prism barycentric reconstruction & screen-space derivatives
+// for Nanite Tessellation VisibilityBuffer Resolve.
+float3 VividRayTriangleIntersectBarycentrics(
+    const float3 o,
+    const float3 rd,
+    const float3 v0,
+    const float3 v1,
+    const float3 v2)
+{
+    // Moller-Trumbore ray triangle intersect
+    const float3 Edge01 = v1 - v0;
+    const float3 Edge02 = v2 - v0;
+    const float3 Origin0 = o - v0;
+
+    const float3 Dirx02 = cross(rd, Edge02);
+    const float Det = dot(Edge01, Dirx02);
+    const float InvDet = abs(Det) > 1e-20f ? rcp(Det) : 0.0f;
+
+    float3 UVW;
+    UVW.y = InvDet * dot(Origin0, Dirx02);
+    UVW.z = InvDet * dot(rd, cross(Origin0, Edge01));
+    UVW.x = 1.0f - UVW.y - UVW.z;
+    return UVW;
+}
+
+float3 VividClosestPointBarycentrics(
+    const float3 p,
+    const float3 v0,
+    const float3 v1,
+    const float3 v2)
+{
+    // Project onto triangle along triangle normal
+    const float3 TriNormal = cross(v2 - v0, v1 - v0);
+    return VividRayTriangleIntersectBarycentrics(p, TriNormal, v0, v1, v2);
+}
+
+VividBarycentricDerivatives VividCalculateDisplacedTriangleBarycentrics(
+    const float3 CameraPos,
+    const float3 PositionPixel,
+    const float3 PositionPixelX,
+    const float3 PositionPixelY,
+    float3 Position0,
+    float3 Position1,
+    float3 Position2,
+    const float3 Normal0,
+    const float3 Normal1,
+    const float3 Normal2)
+{
+    // Solve PositionPixel = sum_i u_i * (Position_i + Normal_i * Height) for Height
+    // via 2 Newton iterations (verbatim UE 5.7.4 Barycentrics.ush).
+    [unroll]
+    for (uint j = 0u; j < 2u; ++j)
+    {
+        float3 UVW = VividClosestPointBarycentrics(PositionPixel, Position0, Position1, Position2);
+        UVW = max(0.0f, UVW);
+        const float sumUvw = dot(UVW, float3(1.0f, 1.0f, 1.0f));
+        UVW = sumUvw > 1e-12f ? (UVW / sumUvw) : float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+
+        float3 ClosestPoint = Position0 * UVW.x + Position1 * UVW.y + Position2 * UVW.z;
+        float3 ClosestNormal = Normal0 * UVW.x + Normal1 * UVW.y + Normal2 * UVW.z;
+        const float normalLenSq = dot(ClosestNormal, ClosestNormal);
+        const float Displace = normalLenSq > 1e-12f
+            ? (dot(PositionPixel - ClosestPoint, ClosestNormal) / normalLenSq)
+            : 0.0f;
+
+        Position0 += Normal0 * Displace;
+        Position1 += Normal1 * Displace;
+        Position2 += Normal2 * Displace;
+    }
+
+    VividBarycentricDerivatives Barycentrics;
+    Barycentrics.lambda = VividClosestPointBarycentrics(PositionPixel, Position0, Position1, Position2);
+    Barycentrics.ddx = VividRayTriangleIntersectBarycentrics(CameraPos, PositionPixelX - CameraPos, Position0, Position1, Position2) - Barycentrics.lambda;
+    Barycentrics.ddy = VividRayTriangleIntersectBarycentrics(CameraPos, PositionPixelY - CameraPos, Position0, Position1, Position2) - Barycentrics.lambda;
+    return Barycentrics;
+}
+
 #endif // VIVIDRP_BARYCENTRIC_INCLUDED

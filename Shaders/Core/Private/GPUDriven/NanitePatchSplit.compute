@@ -1,0 +1,18 @@
+#pragma kernel CSResetTessellationQueues
+#pragma kernel CSPrepareTessSeedArgs
+#pragma kernel CSSeedClusterPatches
+#pragma kernel CSInitPatchSplitArgs
+#pragma kernel CSPatchSplit
+#pragma kernel CSInitVisiblePatchesArgs
+#pragma use_dxc
+#pragma require native16bit
+#pragma require wavebasic waveballot wavemath
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshletCull.hlsl"
+
+StructuredBuffer<uint2> _SharedVertexPositionBuffer;
+StructuredBuffer<VividMeshletPositionQuant> _SharedMeshletPositionQuantBuffer;
+ByteAddressBuffer _SharedIndexBuffer;
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividNaniteSplit.hlsl"

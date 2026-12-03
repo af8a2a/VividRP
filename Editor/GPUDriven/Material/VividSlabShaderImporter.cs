@@ -49,12 +49,13 @@ namespace VividRP.Editor.GPUDriven
     /// </list>
     /// Automatically reimports when linked <c>.vmatg</c> MaterialGraphs or base templates change.
     /// </summary>
-    [ScriptedImporter(15, Extension)]
+    [ScriptedImporter(16, Extension)]
     internal sealed class VividSlabShaderImporter : ScriptedImporter
     {
         internal const string Extension = "slab.shader";
         internal const string MainShaderObjectId = "MainAsset";
         internal const string ResolveComputeObjectId = "GPUDrivenResolveCompute";
+        internal const string TessRasterComputeObjectId = "GPUDrivenTessRasterCompute";
         internal const string DescriptorObjectId = "SlabProgramDescriptor";
 
         private static readonly string[] s_SharedResolveIncludeRelativePaths =
@@ -66,6 +67,8 @@ namespace VividRP.Editor.GPUDriven
             "Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl",
             "Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl",
             "Shaders/Core/Public/GPUDriven/VividBarycentric.hlsl",
+            "Shaders/Core/Public/GPUDriven/VividNaniteTessellation.hlsl",
+            "Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl",
             "Shaders/Core/Public/VividSlabSurfaceContract.hlsl",
             "Shaders/Core/Public/VividSubstrateBuffer.hlsl",
             "Shaders/Core/Public/VividHairFurBSDF.hlsl",
@@ -122,6 +125,24 @@ namespace VividRP.Editor.GPUDriven
                 }
             }
 
+            ComputeShader tessRasterCompute = null;
+            if (assembled.Succeeded && assembled.HasDisplacement && !string.IsNullOrWhiteSpace(assembled.ComputeTessRasterSource))
+            {
+                tessRasterCompute = ShaderUtil.CreateComputeShaderAsset(
+                    ctx,
+                    assembled.ComputeTessRasterSource);
+                if (tessRasterCompute != null)
+                {
+                    tessRasterCompute.name = $"{Path.GetFileNameWithoutExtension(ctx.assetPath)}_TessRaster";
+                    ctx.AddObjectToAsset(TessRasterComputeObjectId, tessRasterCompute);
+                }
+                else
+                {
+                    ctx.LogImportError(
+                        $"SLAB-E012: ShaderUtil.CreateComputeShaderAsset (TessRaster) returned null for '{ctx.assetPath}'.");
+                }
+            }
+
             var descriptor = ScriptableObject.CreateInstance<VividSlabProgramDescriptor>();
             descriptor.name = $"{Path.GetFileNameWithoutExtension(ctx.assetPath)}_Descriptor";
             descriptor.Apply(
@@ -138,7 +159,7 @@ namespace VividRP.Editor.GPUDriven
                 assembled.HasLinkedGraphSurface,
                 assembled.HasCustomSurfaceHook,
                 assembled.SourceContentHash,
-                !assembled.Succeeded || resolveCompute == null,
+                !assembled.Succeeded || resolveCompute == null || (assembled.HasDisplacement && tessRasterCompute == null),
                 assembled.Diagnostics,
                 assembled.IsMultiClosure,
                 assembled.ClosureCount,
@@ -147,7 +168,9 @@ namespace VividRP.Editor.GPUDriven
                 assembled.WorldPositionOffsetPadding,
                 assembled.WorldPositionOffsetPaddingProperties,
                 assembled.ShellLayerCount,
-                assembled.ShadowShellLayerCount);
+                assembled.ShadowShellLayerCount,
+                assembled.HasDisplacement,
+                tessRasterCompute);
 
             ctx.AddObjectToAsset(MainShaderObjectId, rasterShader);
             ctx.AddObjectToAsset(DescriptorObjectId, descriptor);

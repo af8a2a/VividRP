@@ -111,6 +111,8 @@ namespace VividRP.Runtime.GPUDriven
     public sealed class VividSlabProgramDescriptor : ScriptableObject
     {
         public const string DefaultResolveKernelName = "ResolveVisibilityBufferSlab";
+        public const string DefaultTessRasterDepthKernelName = "CSTessRasterDepth";
+        public const string DefaultTessRasterVisKernelName = "CSTessRasterVis";
         public const int MaxSupportedShellLayerCount = 16;
 
         [SerializeField]
@@ -118,6 +120,9 @@ namespace VividRP.Runtime.GPUDriven
 
         [SerializeField]
         private ComputeShader m_ResolveComputeShader;
+
+        [SerializeField]
+        private ComputeShader m_TessellationRasterComputeShader;
 
         [SerializeField]
         private string m_ResolveKernelName = DefaultResolveKernelName;
@@ -163,6 +168,9 @@ namespace VividRP.Runtime.GPUDriven
         private bool m_HasVertexOffset;
 
         [SerializeField]
+        private bool m_HasDisplacement;
+
+        [SerializeField]
         private float m_WorldPositionOffsetPadding;
 
         [SerializeField]
@@ -201,6 +209,8 @@ namespace VividRP.Runtime.GPUDriven
 
         public ComputeShader ResolveComputeShader => m_ResolveComputeShader;
 
+        public ComputeShader TessellationRasterComputeShader => m_TessellationRasterComputeShader;
+
         public string ResolveKernelName => string.IsNullOrEmpty(m_ResolveKernelName)
             ? DefaultResolveKernelName
             : m_ResolveKernelName;
@@ -237,6 +247,11 @@ namespace VividRP.Runtime.GPUDriven
 
         public bool HasVertexOffset => m_HasVertexOffset;
 
+        public bool HasDisplacement => m_HasDisplacement;
+
+        public bool SupportsNaniteTessellation =>
+            m_HasDisplacement && !m_HasImportErrors && m_TessellationRasterComputeShader != null;
+
         public float WorldPositionOffsetPadding => Mathf.Max(0.0f, m_WorldPositionOffsetPadding);
 
         public IReadOnlyList<string> WorldPositionOffsetPaddingProperties =>
@@ -250,7 +265,7 @@ namespace VividRP.Runtime.GPUDriven
             ShellLayerCount);
 
         public bool RequiresProgrammableVisibilityRaster =>
-            m_HasCustomCoverage || m_HasVertexOffset || m_ShellLayerCount > 1;
+            m_HasCustomCoverage || m_HasVertexOffset || m_HasDisplacement || m_ShellLayerCount > 1;
 
         public uint SourceContentHash => m_SourceContentHash;
 
@@ -290,10 +305,13 @@ namespace VividRP.Runtime.GPUDriven
             float worldPositionOffsetPadding = 0.0f,
             string[] worldPositionOffsetPaddingProperties = null,
             int shellLayerCount = 1,
-            int shadowShellLayerCount = 0)
+            int shadowShellLayerCount = 0,
+            bool hasDisplacement = false,
+            ComputeShader tessellationRasterComputeShader = null)
         {
             m_RasterShader = rasterShader;
             m_ResolveComputeShader = resolveComputeShader;
+            m_TessellationRasterComputeShader = tessellationRasterComputeShader;
             m_ResolveKernelName = string.IsNullOrEmpty(resolveKernelName)
                 ? DefaultResolveKernelName
                 : resolveKernelName;
@@ -312,6 +330,7 @@ namespace VividRP.Runtime.GPUDriven
             m_ClosureCount = Mathf.Clamp(closureCount, 1, VividSubstrateContract.MaxClosuresPerPixel);
             m_HasCustomCoverage = hasCustomCoverage;
             m_HasVertexOffset = hasVertexOffset;
+            m_HasDisplacement = hasDisplacement;
             m_WorldPositionOffsetPadding = float.IsFinite(worldPositionOffsetPadding)
                 ? Mathf.Max(0.0f, worldPositionOffsetPadding)
                 : 0.0f;

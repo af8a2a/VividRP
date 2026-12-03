@@ -52,7 +52,25 @@ namespace VividRP.Runtime.GPUDriven
         private int m_GPUInstanceMainTraversalOcclusionKernel = -1;
         private int m_MainHierarchyRetestInstancesKernel = -1;
         private int m_MainHierarchyRetestNodesKernel = -1;
+        private static readonly ProfilingSampler s_MainViewCulling = new("GPUDriven.MainViewCulling");
+        private static readonly ProfilingSampler s_InstanceCullingEnqueue = new("GPUDriven.InstanceCullingEnqueue");
         private static readonly ProfilingSampler s_MainLODTraversal = new("GPUDriven.MainLODTraversal");
+        private static readonly ProfilingSampler s_MeshletListBuild = new("GPUDriven.MeshletListBuild");
+        private static readonly ProfilingSampler s_FixupMeshletIndirectArgs = new("GPUDriven.FixupMeshletIndirectArgs");
+        private static readonly ProfilingSampler s_MeshletCulling = new("GPUDriven.MeshletCulling");
+        private static readonly ProfilingSampler s_FixupSwRasterArgs = new("GPUDriven.FixupSwRasterDispatchArgs");
+        private static readonly ProfilingSampler s_FixupOccludedMeshletArgs = new("GPUDriven.FixupOccludedMeshletArgs");
+        private static readonly ProfilingSampler s_OcclusionRetest = new("GPUDriven.OcclusionRetest");
+        private static readonly ProfilingSampler s_OcclusionRetestPrepare = new("GPUDriven.OcclusionRetest.Prepare");
+        private static readonly ProfilingSampler s_OcclusionRetestInstances = new("GPUDriven.OcclusionRetest.Instances");
+        private static readonly ProfilingSampler s_OcclusionRetestTraverse = new("GPUDriven.OcclusionRetest.TraverseInstances");
+        private static readonly ProfilingSampler s_OcclusionRetestNodes = new("GPUDriven.OcclusionRetest.HierarchyNodes");
+        private static readonly ProfilingSampler s_OcclusionRetestListBuild = new("GPUDriven.OcclusionRetest.MeshletListBuild");
+        private static readonly ProfilingSampler s_OcclusionRetestCountByBin = new("GPUDriven.OcclusionRetest.CountOccludedByBin");
+        private static readonly ProfilingSampler s_OcclusionRetestFixupArgs = new("GPUDriven.OcclusionRetest.FixupRecoveredArgs");
+        private static readonly ProfilingSampler s_OcclusionRetestCandidates = new("GPUDriven.OcclusionRetest.RecoveredCandidates");
+        private static readonly ProfilingSampler s_OcclusionRetestCulled = new("GPUDriven.OcclusionRetest.CulledMeshlets");
+        private static readonly ProfilingSampler s_OcclusionRetestFixupSwArgs = new("GPUDriven.OcclusionRetest.FixupSwRasterArgs");
         private int m_GPUInstanceCullingKernel = -1;
         private int m_MeshletListBuildKernel = -1;
         private int m_MeshletListBuildStreamingKernel = -1;
@@ -352,63 +370,68 @@ namespace VividRP.Runtime.GPUDriven
                 BufferSet.UploadContexts(cmd, cullingContexts, cullingContextCount, lodSelectionContext);
             }
 
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchInstanceCullingMarker.Auto())
+            using (vsmCulling.IsEnabled ? default : new ProfilingScope(cmd, s_MainViewCulling))
             {
-                DispatchGPUInstanceCulling(
-                    cmd,
-                    effectiveInstanceCount,
-                    instanceDispatchCount,
-                    cullingContextCount,
-                    sceneBuffers,
-                    drawSetEnabled,
-                    drawSetInstanceIndices,
-                    forcedMeshLODNodeDepth,
-                    meshLODErrorThreshold,
-                    occlusionParameters,
-                    useHierarchicalOcclusion,
-                    in vsmCulling,
-                    primitiveScene,
-                    primitiveBuffers,
-                    directPrimitiveMode);
-            }
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchInstanceCullingMarker.Auto())
+                {
+                    DispatchGPUInstanceCulling(
+                        cmd,
+                        effectiveInstanceCount,
+                        instanceDispatchCount,
+                        cullingContextCount,
+                        sceneBuffers,
+                        drawSetEnabled,
+                        drawSetInstanceIndices,
+                        forcedMeshLODNodeDepth,
+                        meshLODErrorThreshold,
+                        occlusionParameters,
+                        useHierarchicalOcclusion,
+                        in vsmCulling,
+                        primitiveScene,
+                        primitiveBuffers,
+                        directPrimitiveMode);
+                }
 
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchMeshletListBuildMarker.Auto())
-            {
-                DispatchMeshletListBuild(
-                    cmd,
-                    effectiveInstanceCount,
-                    sceneBuffers,
-                    cullingContextCount,
-                    forcedMeshLODNodeDepth,
-                    meshLODErrorThreshold,
-                    in vsmCulling,
-                    primitiveScene,
-                    primitiveBuffers,
-                    directPrimitiveMode,
-                    geometryStreamingManager);
-            }
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchMeshletListBuildMarker.Auto())
+                using (vsmCulling.IsEnabled ? default : new ProfilingScope(cmd, s_MeshletListBuild))
+                {
+                    DispatchMeshletListBuild(
+                        cmd,
+                        effectiveInstanceCount,
+                        sceneBuffers,
+                        cullingContextCount,
+                        forcedMeshLODNodeDepth,
+                        meshLODErrorThreshold,
+                        in vsmCulling,
+                        primitiveScene,
+                        primitiveBuffers,
+                        directPrimitiveMode,
+                        geometryStreamingManager);
+                }
 
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchFixupDrawArgsMarker.Auto())
-            {
-                DispatchFixupVisibleMeshletIndirectDrawArgs(
-                    cmd,
-                    cullingContextCount,
-                    in vsmCulling,
-                    BufferSet.VisibleMeshletIndirectDrawArgsBuffer);
-            }
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchFixupDrawArgsMarker.Auto())
+                using (vsmCulling.IsEnabled ? default : new ProfilingScope(cmd, s_FixupMeshletIndirectArgs))
+                {
+                    DispatchFixupVisibleMeshletIndirectDrawArgs(
+                        cmd,
+                        cullingContextCount,
+                        in vsmCulling,
+                        BufferSet.VisibleMeshletIndirectDrawArgsBuffer);
+                }
 
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchMeshletCullingMarker.Auto())
-            {
-                DispatchGPUMeshletCulling(
-                    cmd,
-                    sceneBuffers,
-                    cullingContextCount,
-                    occlusionParameters,
-                    softwareRasterParameters,
-                    in vsmCulling,
-                    primitiveScene,
-                    primitiveBuffers,
-                    directPrimitiveMode);
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchMeshletCullingMarker.Auto())
+                {
+                    DispatchGPUMeshletCulling(
+                        cmd,
+                        sceneBuffers,
+                        cullingContextCount,
+                        occlusionParameters,
+                        softwareRasterParameters,
+                        in vsmCulling,
+                        primitiveScene,
+                        primitiveBuffers,
+                        directPrimitiveMode);
+                }
             }
         }
 
@@ -601,12 +624,15 @@ namespace VividRP.Runtime.GPUDriven
             }
             else
             {
-                cmd.DispatchCompute(
-                    m_GPUInstanceCullingCompute,
-                    kernel,
-                    threadGroupCountX,
-                    cullingContextCount,
-                    1);
+                using (vsmCulling.IsEnabled ? default : new ProfilingScope(cmd, s_InstanceCullingEnqueue))
+                {
+                    cmd.DispatchCompute(
+                        m_GPUInstanceCullingCompute,
+                        kernel,
+                        threadGroupCountX,
+                        cullingContextCount,
+                        1);
+                }
                 if (!vsmCulling.IsEnabled)
                     DispatchLODTraversal(cmd, sceneBuffers, forcedMeshLODNodeDepth, occlusionParameters, useHierarchicalOcclusion, in vsmCulling, primitiveScene, primitiveBuffers, directPrimitiveMode);
             }
@@ -1214,46 +1240,55 @@ namespace VividRP.Runtime.GPUDriven
                     BufferSet.MaxVisibleMeshletRenderRequestCount);
             }
 
-            cmd.DispatchCompute(
-                m_GPUMeshletCullingCompute,
-                kernel,
-                BufferSet.GPUMeshletCullingIndirectDispatchArgsBuffer,
-                0
-            );
+            using (vsmCulling.IsEnabled ? default : new ProfilingScope(cmd, s_MeshletCulling))
+            {
+                cmd.DispatchCompute(
+                    m_GPUMeshletCullingCompute,
+                    kernel,
+                    BufferSet.GPUMeshletCullingIndirectDispatchArgsBuffer,
+                    0
+                );
+            }
 
             if (bindSwSplitBuffers && softwareRasterParameters.Enabled && m_FixupSwRasterDispatchArgsKernel >= 0)
             {
-                DispatchFixupSwRasterIndirectArgs(
-                    cmd,
-                    m_GPUMeshletCullingCompute,
-                    BufferSet.SwVisibleMeshletCounterBuffer,
-                    BufferSet.SwVisibleMeshletIndirectDispatchArgsBuffer,
-                    BufferSet.MaxVisibleMeshletRenderRequestCount);
+                using (new ProfilingScope(cmd, s_FixupSwRasterArgs))
+                {
+                    DispatchFixupSwRasterIndirectArgs(
+                        cmd,
+                        m_GPUMeshletCullingCompute,
+                        BufferSet.SwVisibleMeshletCounterBuffer,
+                        BufferSet.SwVisibleMeshletIndirectDispatchArgsBuffer,
+                        BufferSet.MaxVisibleMeshletRenderRequestCount);
+                }
             }
 
             if (!testOcclusion)
                 return;
 
-            cmd.SetComputeBufferParam(
-                m_GPUMeshletCullingCompute,
-                m_FixupOccludedMeshletIndirectArgsKernel,
-                VividGPUDrivenShaderIDs._OccludedMeshletRenderRequestCounter,
-                BufferSet.OccludedMeshletRenderRequestCounterBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUMeshletCullingCompute,
-                m_FixupOccludedMeshletIndirectArgsKernel,
-                VividGPUDrivenShaderIDs._OccludedMeshletIndirectDispatchArgs,
-                BufferSet.OccludedMeshletIndirectDispatchArgsBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._OccludedMeshletCapacity,
-                BufferSet.MaxVisibleMeshletRenderRequestCount);
-            cmd.DispatchCompute(
-                m_GPUMeshletCullingCompute,
-                m_FixupOccludedMeshletIndirectArgsKernel,
-                1,
-                1,
-                1);
+            using (new ProfilingScope(cmd, s_FixupOccludedMeshletArgs))
+            {
+                cmd.SetComputeBufferParam(
+                    m_GPUMeshletCullingCompute,
+                    m_FixupOccludedMeshletIndirectArgsKernel,
+                    VividGPUDrivenShaderIDs._OccludedMeshletRenderRequestCounter,
+                    BufferSet.OccludedMeshletRenderRequestCounterBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUMeshletCullingCompute,
+                    m_FixupOccludedMeshletIndirectArgsKernel,
+                    VividGPUDrivenShaderIDs._OccludedMeshletIndirectDispatchArgs,
+                    BufferSet.OccludedMeshletIndirectDispatchArgsBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._OccludedMeshletCapacity,
+                    BufferSet.MaxVisibleMeshletRenderRequestCount);
+                cmd.DispatchCompute(
+                    m_GPUMeshletCullingCompute,
+                    m_FixupOccludedMeshletIndirectArgsKernel,
+                    1,
+                    1,
+                    1);
+            }
         }
 
         internal bool DispatchOcclusionRetest(
@@ -1312,61 +1347,70 @@ namespace VividRP.Runtime.GPUDriven
                 && sceneBuffers.MeshLODGroupsBuffer != null
                 && sceneBuffers.MeshLODGroupOverflowBuffer != null;
 
-            if (canRunHierarchicalRecovery)
+            using (new ProfilingScope(cmd, s_OcclusionRetest))
             {
-                DispatchHierarchicalOcclusionRecovery(
-                    cmd,
-                    sceneBuffers,
-                    gpuMeshletCullingCompute,
-                    parameters,
-                    softwareRasterParameters,
-                    primitiveScene,
-                    primitiveBuffers,
-                    usePrimitiveSceneDirect);
-            }
-            else
-            {
-                cmd.SetComputeIntParam(
-                    gpuMeshletCullingCompute,
-                    VividGPUDrivenShaderIDs._RasterBinCount,
-                    BufferSet.RasterBinCount);
-                cmd.SetComputeBufferParam(
-                    gpuMeshletCullingCompute,
-                    m_PrepareOcclusionRetestKernel,
-                    VividGPUDrivenShaderIDs._VisibleMeshletIndirectDrawArgs,
-                    BufferSet.VisibleMeshletIndirectDrawArgsBuffer);
-                cmd.SetComputeBufferParam(
-                    gpuMeshletCullingCompute,
-                    m_PrepareOcclusionRetestKernel,
-                    VividGPUDrivenShaderIDs._RecoveredMeshletIndirectDrawArgs,
-                    BufferSet.RecoveredMeshletIndirectDrawArgsBuffer);
-                cmd.SetComputeBufferParam(
-                    gpuMeshletCullingCompute,
-                    m_PrepareOcclusionRetestKernel,
-                    VividGPUDrivenShaderIDs._RecoveredRendererListMeshletCounts,
-                    BufferSet.RecoveredRendererListMeshletCountsBuffer);
-                int prepareRetestGroups = CoreUtils.DivRoundUp(Mathf.Max(1, BufferSet.RasterBinCount), 64);
-                cmd.DispatchCompute(gpuMeshletCullingCompute, m_PrepareOcclusionRetestKernel, prepareRetestGroups, 1, 1);
+                if (canRunHierarchicalRecovery)
+                {
+                    DispatchHierarchicalOcclusionRecovery(
+                        cmd,
+                        sceneBuffers,
+                        gpuMeshletCullingCompute,
+                        parameters,
+                        softwareRasterParameters,
+                        primitiveScene,
+                        primitiveBuffers,
+                        usePrimitiveSceneDirect);
+                }
+                else
+                {
+                    using (new ProfilingScope(cmd, s_OcclusionRetestPrepare))
+                    {
+                        cmd.SetComputeIntParam(
+                            gpuMeshletCullingCompute,
+                            VividGPUDrivenShaderIDs._RasterBinCount,
+                            BufferSet.RasterBinCount);
+                        cmd.SetComputeBufferParam(
+                            gpuMeshletCullingCompute,
+                            m_PrepareOcclusionRetestKernel,
+                            VividGPUDrivenShaderIDs._VisibleMeshletIndirectDrawArgs,
+                            BufferSet.VisibleMeshletIndirectDrawArgsBuffer);
+                        cmd.SetComputeBufferParam(
+                            gpuMeshletCullingCompute,
+                            m_PrepareOcclusionRetestKernel,
+                            VividGPUDrivenShaderIDs._RecoveredMeshletIndirectDrawArgs,
+                            BufferSet.RecoveredMeshletIndirectDrawArgsBuffer);
+                        cmd.SetComputeBufferParam(
+                            gpuMeshletCullingCompute,
+                            m_PrepareOcclusionRetestKernel,
+                            VividGPUDrivenShaderIDs._RecoveredRendererListMeshletCounts,
+                            BufferSet.RecoveredRendererListMeshletCountsBuffer);
+                        int prepareRetestGroups = CoreUtils.DivRoundUp(Mathf.Max(1, BufferSet.RasterBinCount), 64);
+                        cmd.DispatchCompute(gpuMeshletCullingCompute, m_PrepareOcclusionRetestKernel, prepareRetestGroups, 1, 1);
+                    }
 
-                DispatchOcclusionTestCulledKernel(
-                    cmd,
-                    sceneBuffers,
-                    gpuMeshletCullingCompute,
-                    parameters,
-                    softwareRasterParameters,
-                    primitiveScene,
-                    primitiveBuffers,
-                    usePrimitiveSceneDirect);
-            }
+                    DispatchOcclusionTestCulledKernel(
+                        cmd,
+                        sceneBuffers,
+                        gpuMeshletCullingCompute,
+                        parameters,
+                        softwareRasterParameters,
+                        primitiveScene,
+                        primitiveBuffers,
+                        usePrimitiveSceneDirect);
+                }
 
-            if (softwareRasterParameters.Enabled && m_FixupSwRasterDispatchArgsKernel >= 0)
-            {
-                DispatchFixupSwRasterIndirectArgs(
-                    cmd,
-                    gpuMeshletCullingCompute,
-                    BufferSet.SwRecoveredMeshletCounterBuffer,
-                    BufferSet.SwRecoveredMeshletIndirectDispatchArgsBuffer,
-                    BufferSet.MaxVisibleMeshletRenderRequestCount);
+                if (softwareRasterParameters.Enabled && m_FixupSwRasterDispatchArgsKernel >= 0)
+                {
+                    using (new ProfilingScope(cmd, s_OcclusionRetestFixupSwArgs))
+                    {
+                        DispatchFixupSwRasterIndirectArgs(
+                            cmd,
+                            gpuMeshletCullingCompute,
+                            BufferSet.SwRecoveredMeshletCounterBuffer,
+                            BufferSet.SwRecoveredMeshletIndirectDispatchArgsBuffer,
+                            BufferSet.MaxVisibleMeshletRenderRequestCount);
+                    }
+                }
             }
 
             return true;
@@ -1385,400 +1429,421 @@ namespace VividRP.Runtime.GPUDriven
             BufferSet.ResetForOcclusionRecovery(cmd);
 
             // 1. Retest Pass-1 occluded instances against Current-Frame HZB -> VSMLodTraversal queue.
-            BindOcclusionTestParameters(cmd, m_GPUInstanceCullingCompute, m_MainHierarchyRetestInstancesKernel, parameters, testMode: 2);
-            BindLODTraversalQueue(cmd, m_MainHierarchyRetestInstancesKernel);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestInstancesKernel,
-                VividGPUDrivenShaderIDs._OccludedInstanceTasks,
-                BufferSet.OccludedInstanceTasksBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestInstancesKernel,
-                VividGPUDrivenShaderIDs._OccludedInstanceArgs,
-                BufferSet.OccludedInstanceArgsBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._OccludedInstanceCapacity,
-                BufferSet.MaxOccludedInstanceCount);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestInstancesKernel,
-                VividGPUDrivenShaderIDs._CullingContexts,
-                BufferSet.CullingContextBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._CullingContextCount,
-                1);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestInstancesKernel,
-                VividGPUDrivenShaderIDs._InstanceData,
-                sceneBuffers.InstanceDataBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._InstanceDataCount,
-                m_LastEffectiveInstanceCount);
-            BindPrimitiveSceneToCompute(
-                cmd,
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestInstancesKernel,
-                primitiveScene,
-                primitiveBuffers,
-                usePrimitiveSceneDirect);
-            cmd.DispatchCompute(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestInstancesKernel,
-                BufferSet.OccludedInstanceArgsBuffer,
-                0);
+            using (new ProfilingScope(cmd, s_OcclusionRetestInstances))
+            {
+                BindOcclusionTestParameters(cmd, m_GPUInstanceCullingCompute, m_MainHierarchyRetestInstancesKernel, parameters, testMode: 2);
+                BindLODTraversalQueue(cmd, m_MainHierarchyRetestInstancesKernel);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestInstancesKernel,
+                    VividGPUDrivenShaderIDs._OccludedInstanceTasks,
+                    BufferSet.OccludedInstanceTasksBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestInstancesKernel,
+                    VividGPUDrivenShaderIDs._OccludedInstanceArgs,
+                    BufferSet.OccludedInstanceArgsBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._OccludedInstanceCapacity,
+                    BufferSet.MaxOccludedInstanceCount);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestInstancesKernel,
+                    VividGPUDrivenShaderIDs._CullingContexts,
+                    BufferSet.CullingContextBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._CullingContextCount,
+                    1);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestInstancesKernel,
+                    VividGPUDrivenShaderIDs._InstanceData,
+                    sceneBuffers.InstanceDataBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._InstanceDataCount,
+                    m_LastEffectiveInstanceCount);
+                BindPrimitiveSceneToCompute(
+                    cmd,
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestInstancesKernel,
+                    primitiveScene,
+                    primitiveBuffers,
+                    usePrimitiveSceneDirect);
+                cmd.DispatchCompute(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestInstancesKernel,
+                    BufferSet.OccludedInstanceArgsBuffer,
+                    0);
+            }
 
             // 2. Traverse BVH of recovered instances against Current-Frame HZB (mode 2: discard occluded nodes, no re-deferral).
-            BindLODTraversalQueue(cmd, m_GPUInstanceMainTraversalOcclusionKernel);
-            sceneBuffers.VSMLODHierarchy.Bind(
-                cmd,
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                m_LastForcedMeshLODNodeDepth);
-            BindOcclusionTestParameters(cmd, m_GPUInstanceCullingCompute, m_GPUInstanceMainTraversalOcclusionKernel, parameters, testMode: 2);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._OccludedHierarchyNodeTasks,
-                BufferSet.OccludedHierarchyNodeTasksBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._OccludedHierarchyNodeArgs,
-                BufferSet.OccludedHierarchyNodeArgsBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._OccludedHierarchyNodeCapacity,
-                0);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._LODSelectionContexts,
-                BufferSet.LodSelectionContextBuffer);
-            cmd.SetComputeFloatParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._MeshLODErrorThreshold,
-                Mathf.Max(0.0f, m_LastMeshLODErrorThreshold));
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._CullingContexts,
-                BufferSet.CullingContextBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._CullingContextCount,
-                1);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._InstanceData,
-                sceneBuffers.InstanceDataBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._InstanceDataCount,
-                m_LastEffectiveInstanceCount);
-            BindPrimitiveSceneToCompute(
-                cmd,
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                primitiveScene,
-                primitiveBuffers,
-                usePrimitiveSceneDirect);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._MeshletListBuildJobs,
-                BufferSet.MeshletListBuildJobsBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._MeshletListBuildJobCounter,
-                BufferSet.MeshletListBuildJobCounterBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                VividGPUDrivenShaderIDs._MeshletListBuildIndirectArgs,
-                BufferSet.MeshletListBuildIndirectArgsBuffer);
-            cmd.DispatchCompute(
-                m_GPUInstanceCullingCompute,
-                m_GPUInstanceMainTraversalOcclusionKernel,
-                BufferSet.VSMLodTraversalArgs,
-                0);
+            using (new ProfilingScope(cmd, s_OcclusionRetestTraverse))
+            {
+                BindLODTraversalQueue(cmd, m_GPUInstanceMainTraversalOcclusionKernel);
+                sceneBuffers.VSMLODHierarchy.Bind(
+                    cmd,
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    m_LastForcedMeshLODNodeDepth);
+                BindOcclusionTestParameters(cmd, m_GPUInstanceCullingCompute, m_GPUInstanceMainTraversalOcclusionKernel, parameters, testMode: 2);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._OccludedHierarchyNodeTasks,
+                    BufferSet.OccludedHierarchyNodeTasksBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._OccludedHierarchyNodeArgs,
+                    BufferSet.OccludedHierarchyNodeArgsBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._OccludedHierarchyNodeCapacity,
+                    0);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._LODSelectionContexts,
+                    BufferSet.LodSelectionContextBuffer);
+                cmd.SetComputeFloatParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._MeshLODErrorThreshold,
+                    Mathf.Max(0.0f, m_LastMeshLODErrorThreshold));
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._CullingContexts,
+                    BufferSet.CullingContextBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._CullingContextCount,
+                    1);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._InstanceData,
+                    sceneBuffers.InstanceDataBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._InstanceDataCount,
+                    m_LastEffectiveInstanceCount);
+                BindPrimitiveSceneToCompute(
+                    cmd,
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    primitiveScene,
+                    primitiveBuffers,
+                    usePrimitiveSceneDirect);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._MeshletListBuildJobs,
+                    BufferSet.MeshletListBuildJobsBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._MeshletListBuildJobCounter,
+                    BufferSet.MeshletListBuildJobCounterBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    VividGPUDrivenShaderIDs._MeshletListBuildIndirectArgs,
+                    BufferSet.MeshletListBuildIndirectArgsBuffer);
+                cmd.DispatchCompute(
+                    m_GPUInstanceCullingCompute,
+                    m_GPUInstanceMainTraversalOcclusionKernel,
+                    BufferSet.VSMLodTraversalArgs,
+                    0);
+            }
 
             // 3. Retest Pass-1 occluded BVH subtrees against Current-Frame HZB -> append MeshletListBuildJobs.
-            sceneBuffers.VSMLODHierarchy.Bind(
-                cmd,
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                m_LastForcedMeshLODNodeDepth);
-            BindOcclusionTestParameters(cmd, m_GPUInstanceCullingCompute, m_MainHierarchyRetestNodesKernel, parameters, testMode: 2);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._OccludedHierarchyNodeTasks,
-                BufferSet.OccludedHierarchyNodeTasksBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._OccludedHierarchyNodeArgs,
-                BufferSet.OccludedHierarchyNodeArgsBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._OccludedHierarchyNodeCapacity,
-                BufferSet.MaxOccludedHierarchyNodeCount);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._LODSelectionContexts,
-                BufferSet.LodSelectionContextBuffer);
-            cmd.SetComputeFloatParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._MeshLODErrorThreshold,
-                Mathf.Max(0.0f, m_LastMeshLODErrorThreshold));
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._CullingContexts,
-                BufferSet.CullingContextBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._CullingContextCount,
-                1);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._InstanceData,
-                sceneBuffers.InstanceDataBuffer);
-            cmd.SetComputeIntParam(
-                m_GPUInstanceCullingCompute,
-                VividGPUDrivenShaderIDs._InstanceDataCount,
-                m_LastEffectiveInstanceCount);
-            BindPrimitiveSceneToCompute(
-                cmd,
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                primitiveScene,
-                primitiveBuffers,
-                usePrimitiveSceneDirect);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._MeshletListBuildJobs,
-                BufferSet.MeshletListBuildJobsBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._MeshletListBuildJobCounter,
-                BufferSet.MeshletListBuildJobCounterBuffer);
-            cmd.SetComputeBufferParam(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                VividGPUDrivenShaderIDs._MeshletListBuildIndirectArgs,
-                BufferSet.MeshletListBuildIndirectArgsBuffer);
-            cmd.DispatchCompute(
-                m_GPUInstanceCullingCompute,
-                m_MainHierarchyRetestNodesKernel,
-                BufferSet.OccludedHierarchyNodeArgsBuffer,
-                0);
+            using (new ProfilingScope(cmd, s_OcclusionRetestNodes))
+            {
+                sceneBuffers.VSMLODHierarchy.Bind(
+                    cmd,
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    m_LastForcedMeshLODNodeDepth);
+                BindOcclusionTestParameters(cmd, m_GPUInstanceCullingCompute, m_MainHierarchyRetestNodesKernel, parameters, testMode: 2);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._OccludedHierarchyNodeTasks,
+                    BufferSet.OccludedHierarchyNodeTasksBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._OccludedHierarchyNodeArgs,
+                    BufferSet.OccludedHierarchyNodeArgsBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._OccludedHierarchyNodeCapacity,
+                    BufferSet.MaxOccludedHierarchyNodeCount);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._LODSelectionContexts,
+                    BufferSet.LodSelectionContextBuffer);
+                cmd.SetComputeFloatParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._MeshLODErrorThreshold,
+                    Mathf.Max(0.0f, m_LastMeshLODErrorThreshold));
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._CullingContexts,
+                    BufferSet.CullingContextBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._CullingContextCount,
+                    1);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._InstanceData,
+                    sceneBuffers.InstanceDataBuffer);
+                cmd.SetComputeIntParam(
+                    m_GPUInstanceCullingCompute,
+                    VividGPUDrivenShaderIDs._InstanceDataCount,
+                    m_LastEffectiveInstanceCount);
+                BindPrimitiveSceneToCompute(
+                    cmd,
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    primitiveScene,
+                    primitiveBuffers,
+                    usePrimitiveSceneDirect);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._MeshletListBuildJobs,
+                    BufferSet.MeshletListBuildJobsBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._MeshletListBuildJobCounter,
+                    BufferSet.MeshletListBuildJobCounterBuffer);
+                cmd.SetComputeBufferParam(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    VividGPUDrivenShaderIDs._MeshletListBuildIndirectArgs,
+                    BufferSet.MeshletListBuildIndirectArgsBuffer);
+                cmd.DispatchCompute(
+                    m_GPUInstanceCullingCompute,
+                    m_MainHierarchyRetestNodesKernel,
+                    BufferSet.OccludedHierarchyNodeArgsBuffer,
+                    0);
+            }
 
             // 4. Expand recovered hierarchy jobs into CandidateMeshletRenderRequests & per-bin counts.
-            DispatchMeshletListBuild(
-                cmd,
-                m_LastEffectiveInstanceCount,
-                sceneBuffers,
-                1,
-                m_LastForcedMeshLODNodeDepth,
-                m_LastMeshLODErrorThreshold,
-                default,
-                primitiveScene,
-                primitiveBuffers,
-                usePrimitiveSceneDirect);
+            using (new ProfilingScope(cmd, s_OcclusionRetestListBuild))
+            {
+                DispatchMeshletListBuild(
+                    cmd,
+                    m_LastEffectiveInstanceCount,
+                    sceneBuffers,
+                    1,
+                    m_LastForcedMeshLODNodeDepth,
+                    m_LastMeshLODErrorThreshold,
+                    default,
+                    primitiveScene,
+                    primitiveBuffers,
+                    usePrimitiveSceneDirect);
+            }
 
             // 5. Add Pass-1 occluded meshlets into the same per-bin counts before prefix-sum fixup.
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                VividGPUDrivenShaderIDs._InstanceData,
-                sceneBuffers.InstanceDataBuffer);
-            BindPrimitiveSceneToCompute(
-                cmd,
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                primitiveScene,
-                primitiveBuffers,
-                usePrimitiveSceneDirect);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                VividGPUDrivenShaderIDs._MaterialData,
-                sceneBuffers.MaterialDataBuffer);
-            if (sceneBuffers.MaterialRasterBinBaseBuffer != null)
+            using (new ProfilingScope(cmd, s_OcclusionRetestCountByBin))
             {
                 cmd.SetComputeBufferParam(
                     gpuMeshletCullingCompute,
                     m_CountOccludedMeshletsByBinKernel,
-                    VividGPUDrivenShaderIDs._MaterialRasterBinBase,
-                    sceneBuffers.MaterialRasterBinBaseBuffer);
+                    VividGPUDrivenShaderIDs._InstanceData,
+                    sceneBuffers.InstanceDataBuffer);
+                BindPrimitiveSceneToCompute(
+                    cmd,
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    primitiveScene,
+                    primitiveBuffers,
+                    usePrimitiveSceneDirect);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    VividGPUDrivenShaderIDs._MaterialData,
+                    sceneBuffers.MaterialDataBuffer);
+                if (sceneBuffers.MaterialRasterBinBaseBuffer != null)
+                {
+                    cmd.SetComputeBufferParam(
+                        gpuMeshletCullingCompute,
+                        m_CountOccludedMeshletsByBinKernel,
+                        VividGPUDrivenShaderIDs._MaterialRasterBinBase,
+                        sceneBuffers.MaterialRasterBinBaseBuffer);
+                    cmd.SetComputeIntParam(
+                        gpuMeshletCullingCompute,
+                        VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                        sceneBuffers.MaterialRasterBinBaseCount);
+                }
+                else
+                {
+                    cmd.SetComputeIntParam(
+                        gpuMeshletCullingCompute,
+                        VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                        0);
+                }
                 cmd.SetComputeIntParam(
                     gpuMeshletCullingCompute,
-                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
-                    sceneBuffers.MaterialRasterBinBaseCount);
-            }
-            else
-            {
+                    VividGPUDrivenShaderIDs._RasterBinCount,
+                    BufferSet.RasterBinCount);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    VividGPUDrivenShaderIDs._Meshlets,
+                    sceneBuffers.MeshletsBuffer);
                 cmd.SetComputeIntParam(
                     gpuMeshletCullingCompute,
-                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    VividGPUDrivenShaderIDs._MeshletCount,
+                    sceneBuffers.MeshletCount);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    VividGPUDrivenShaderIDs._OccludedMeshletRenderRequests,
+                    BufferSet.OccludedMeshletRenderRequestsBuffer);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    VividGPUDrivenShaderIDs._OccludedMeshletRenderRequestCounter,
+                    BufferSet.OccludedMeshletRenderRequestCounterBuffer);
+                cmd.SetComputeIntParam(
+                    gpuMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._OccludedMeshletCapacity,
+                    BufferSet.MaxVisibleMeshletRenderRequestCount);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    VividGPUDrivenShaderIDs._VisibleRendererListMeshletCounts,
+                    BufferSet.VisibleRendererListMeshletCountsBuffer);
+                cmd.DispatchCompute(
+                    gpuMeshletCullingCompute,
+                    m_CountOccludedMeshletsByBinKernel,
+                    BufferSet.OccludedMeshletIndirectDispatchArgsBuffer,
                     0);
             }
-            cmd.SetComputeIntParam(
-                gpuMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._RasterBinCount,
-                BufferSet.RasterBinCount);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                VividGPUDrivenShaderIDs._Meshlets,
-                sceneBuffers.MeshletsBuffer);
-            cmd.SetComputeIntParam(
-                gpuMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._MeshletCount,
-                sceneBuffers.MeshletCount);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                VividGPUDrivenShaderIDs._OccludedMeshletRenderRequests,
-                BufferSet.OccludedMeshletRenderRequestsBuffer);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                VividGPUDrivenShaderIDs._OccludedMeshletRenderRequestCounter,
-                BufferSet.OccludedMeshletRenderRequestCounterBuffer);
-            cmd.SetComputeIntParam(
-                gpuMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._OccludedMeshletCapacity,
-                BufferSet.MaxVisibleMeshletRenderRequestCount);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                VividGPUDrivenShaderIDs._VisibleRendererListMeshletCounts,
-                BufferSet.VisibleRendererListMeshletCountsBuffer);
-            cmd.DispatchCompute(
-                gpuMeshletCullingCompute,
-                m_CountOccludedMeshletsByBinKernel,
-                BufferSet.OccludedMeshletIndirectDispatchArgsBuffer,
-                0);
 
             // 6. Prefix-sum combined bin counts directly into RecoveredMeshletIndirectDrawArgs
             //    and build GPUMeshletCullingIndirectDispatchArgs for recovered hierarchy candidates.
-            DispatchFixupVisibleMeshletIndirectDrawArgs(
-                cmd,
-                1,
-                default,
-                BufferSet.RecoveredMeshletIndirectDrawArgsBuffer);
+            using (new ProfilingScope(cmd, s_OcclusionRetestFixupArgs))
+            {
+                DispatchFixupVisibleMeshletIndirectDrawArgs(
+                    cmd,
+                    1,
+                    default,
+                    BufferSet.RecoveredMeshletIndirectDrawArgsBuffer);
+            }
 
             // 7. Cull & occlusion-test recovered hierarchy candidates -> RecoveredMeshletRenderRequests / SwRecovered.
-            BindOcclusionTestParameters(cmd, gpuMeshletCullingCompute, m_OcclusionTestRecoveredCandidatesKernel, parameters, testMode: 2);
-            BindSoftwareRasterSplitParameters(
-                cmd,
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                softwareRasterParameters,
-                BufferSet.SwRecoveredMeshletRenderRequestsBuffer,
-                BufferSet.SwRecoveredMeshletCounterBuffer,
-                BufferSet.MaxVisibleMeshletRenderRequestCount);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._CullingContexts,
-                BufferSet.CullingContextBuffer);
-            cmd.SetComputeIntParam(
-                gpuMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._CullingContextCount,
-                1);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._InstanceData,
-                sceneBuffers.InstanceDataBuffer);
-            BindPrimitiveSceneToCompute(
-                cmd,
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                primitiveScene,
-                primitiveBuffers,
-                usePrimitiveSceneDirect);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._MaterialData,
-                sceneBuffers.MaterialDataBuffer);
-            if (sceneBuffers.MaterialRasterBinBaseBuffer != null)
+            using (new ProfilingScope(cmd, s_OcclusionRetestCandidates))
             {
+                BindOcclusionTestParameters(cmd, gpuMeshletCullingCompute, m_OcclusionTestRecoveredCandidatesKernel, parameters, testMode: 2);
+                BindSoftwareRasterSplitParameters(
+                    cmd,
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    softwareRasterParameters,
+                    BufferSet.SwRecoveredMeshletRenderRequestsBuffer,
+                    BufferSet.SwRecoveredMeshletCounterBuffer,
+                    BufferSet.MaxVisibleMeshletRenderRequestCount);
                 cmd.SetComputeBufferParam(
                     gpuMeshletCullingCompute,
                     m_OcclusionTestRecoveredCandidatesKernel,
-                    VividGPUDrivenShaderIDs._MaterialRasterBinBase,
-                    sceneBuffers.MaterialRasterBinBaseBuffer);
+                    VividGPUDrivenShaderIDs._CullingContexts,
+                    BufferSet.CullingContextBuffer);
                 cmd.SetComputeIntParam(
                     gpuMeshletCullingCompute,
-                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
-                    sceneBuffers.MaterialRasterBinBaseCount);
-            }
-            else
-            {
+                    VividGPUDrivenShaderIDs._CullingContextCount,
+                    1);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._InstanceData,
+                    sceneBuffers.InstanceDataBuffer);
+                BindPrimitiveSceneToCompute(
+                    cmd,
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    primitiveScene,
+                    primitiveBuffers,
+                    usePrimitiveSceneDirect);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._MaterialData,
+                    sceneBuffers.MaterialDataBuffer);
+                if (sceneBuffers.MaterialRasterBinBaseBuffer != null)
+                {
+                    cmd.SetComputeBufferParam(
+                        gpuMeshletCullingCompute,
+                        m_OcclusionTestRecoveredCandidatesKernel,
+                        VividGPUDrivenShaderIDs._MaterialRasterBinBase,
+                        sceneBuffers.MaterialRasterBinBaseBuffer);
+                    cmd.SetComputeIntParam(
+                        gpuMeshletCullingCompute,
+                        VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                        sceneBuffers.MaterialRasterBinBaseCount);
+                }
+                else
+                {
+                    cmd.SetComputeIntParam(
+                        gpuMeshletCullingCompute,
+                        VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                        0);
+                }
                 cmd.SetComputeIntParam(
                     gpuMeshletCullingCompute,
-                    VividGPUDrivenShaderIDs._MaterialRasterBinBaseCount,
+                    VividGPUDrivenShaderIDs._RasterBinCount,
+                    BufferSet.RasterBinCount);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._Meshlets,
+                    sceneBuffers.MeshletsBuffer);
+                cmd.SetComputeIntParam(
+                    gpuMeshletCullingCompute,
+                    VividGPUDrivenShaderIDs._MeshletCount,
+                    sceneBuffers.MeshletCount);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._VisibleMeshletRenderRequestCounter,
+                    BufferSet.VisibleMeshletRenderRequestCounterBuffer);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._CandidateMeshletRenderRequests,
+                    BufferSet.CandidateMeshletRenderRequestsBuffer);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._RecoveredMeshletRenderRequests,
+                    BufferSet.RecoveredMeshletRenderRequestsBuffer);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._RecoveredRendererListMeshletCounts,
+                    BufferSet.RecoveredRendererListMeshletCountsBuffer);
+                cmd.SetComputeBufferParam(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    VividGPUDrivenShaderIDs._RecoveredMeshletIndirectDrawArgs,
+                    BufferSet.RecoveredMeshletIndirectDrawArgsBuffer);
+                cmd.DispatchCompute(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionTestRecoveredCandidatesKernel,
+                    BufferSet.GPUMeshletCullingIndirectDispatchArgsBuffer,
                     0);
             }
-            cmd.SetComputeIntParam(
-                gpuMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._RasterBinCount,
-                BufferSet.RasterBinCount);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._Meshlets,
-                sceneBuffers.MeshletsBuffer);
-            cmd.SetComputeIntParam(
-                gpuMeshletCullingCompute,
-                VividGPUDrivenShaderIDs._MeshletCount,
-                sceneBuffers.MeshletCount);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._VisibleMeshletRenderRequestCounter,
-                BufferSet.VisibleMeshletRenderRequestCounterBuffer);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._CandidateMeshletRenderRequests,
-                BufferSet.CandidateMeshletRenderRequestsBuffer);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._RecoveredMeshletRenderRequests,
-                BufferSet.RecoveredMeshletRenderRequestsBuffer);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._RecoveredRendererListMeshletCounts,
-                BufferSet.RecoveredRendererListMeshletCountsBuffer);
-            cmd.SetComputeBufferParam(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                VividGPUDrivenShaderIDs._RecoveredMeshletIndirectDrawArgs,
-                BufferSet.RecoveredMeshletIndirectDrawArgsBuffer);
-            cmd.DispatchCompute(
-                gpuMeshletCullingCompute,
-                m_OcclusionTestRecoveredCandidatesKernel,
-                BufferSet.GPUMeshletCullingIndirectDispatchArgsBuffer,
-                0);
 
             // 8. Retest Pass-1 occluded meshlets -> append into the same RecoveredMeshletRenderRequests / SwRecovered.
             DispatchOcclusionTestCulledKernel(
@@ -1894,11 +1959,14 @@ namespace VividRP.Runtime.GPUDriven
                 gpuMeshletCullingCompute,
                 VividGPUDrivenShaderIDs._OccludedMeshletCapacity,
                 BufferSet.MaxVisibleMeshletRenderRequestCount);
-            cmd.DispatchCompute(
-                gpuMeshletCullingCompute,
-                m_OcclusionRetestKernel,
-                BufferSet.OccludedMeshletIndirectDispatchArgsBuffer,
-                0);
+            using (new ProfilingScope(cmd, s_OcclusionRetestCulled))
+            {
+                cmd.DispatchCompute(
+                    gpuMeshletCullingCompute,
+                    m_OcclusionRetestKernel,
+                    BufferSet.OccludedMeshletIndirectDispatchArgsBuffer,
+                    0);
+            }
         }
 
         private static void BindSoftwareRasterSplitParameters(

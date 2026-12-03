@@ -40,6 +40,9 @@ namespace VividRP.Runtime
         public GraphicsBuffer swRecoveredMeshletRenderRequestsBuffer;
         public GraphicsBuffer swRecoveredMeshletCounterBuffer;
         public GraphicsBuffer swRecoveredMeshletIndirectDispatchArgsBuffer;
+        public bool naniteTessellationEnabled;
+        public float tessellationPixelsPerEdge;
+        public int maxPatchSplitLevels;
         internal PrimitiveScene.VividPrimitiveDrawSet primitiveDrawSet;
         internal PrimitiveScene.VividPrimitiveDrawSet primitiveShadowDrawSet;
         internal PrimitiveScene.VividPrimitiveDrawSet staticPrimitiveShadowDrawSet;
@@ -82,6 +85,9 @@ namespace VividRP.Runtime
             swRecoveredMeshletRenderRequestsBuffer = null;
             swRecoveredMeshletCounterBuffer = null;
             swRecoveredMeshletIndirectDispatchArgsBuffer = null;
+            naniteTessellationEnabled = false;
+            tessellationPixelsPerEdge = GPUDriven.VividGPUDrivenDefaults.TessellationPixelsPerEdge;
+            maxPatchSplitLevels = GPUDriven.VividGPUDrivenDefaults.MaxPatchSplitLevels;
             observationRetestParameters = default;
         }
     }

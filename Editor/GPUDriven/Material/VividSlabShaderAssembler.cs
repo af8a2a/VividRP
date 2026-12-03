@@ -41,6 +41,8 @@ namespace VividRP.Editor.GPUDriven
 
         internal string ComputeResolveSource { get; set; } = string.Empty;
 
+        internal string ComputeTessRasterSource { get; set; } = string.Empty;
+
         internal string ResolveKernelName { get; set; } =
             VividSlabProgramDescriptor.DefaultResolveKernelName;
 
@@ -64,6 +66,8 @@ namespace VividRP.Editor.GPUDriven
         internal bool HasCustomCoverage { get; set; }
 
         internal bool HasVertexOffset { get; set; }
+
+        internal bool HasDisplacement { get; set; }
 
         internal float WorldPositionOffsetPadding { get; set; }
 
@@ -194,6 +198,10 @@ namespace VividRP.Editor.GPUDriven
 
         private static readonly Regex s_VertexHookRegex = new(
             @"^[ \t]*//[ \t]*@vivid-vertex-begin[ \t]*\n([\s\S]*?)^[ \t]*//[ \t]*@vivid-vertex-end[ \t]*$",
+            RegexOptions.Multiline | RegexOptions.Compiled);
+
+        private static readonly Regex s_DisplacementHookRegex = new(
+            @"^[ \t]*//[ \t]*@vivid-displacement-begin[ \t]*\n([\s\S]*?)^[ \t]*//[ \t]*@vivid-displacement-end[ \t]*$",
             RegexOptions.Multiline | RegexOptions.Compiled);
 
         private static readonly Regex s_CoverageHookRegex = new(
@@ -398,6 +406,13 @@ namespace VividRP.Editor.GPUDriven
                 s_VertexHookRegex,
                 normalizedSourcePath,
                 out bool hasVertexOffset);
+            string userDisplacementHook = ExtractAndStripBlock(
+                ref normalizedSource,
+                s_DisplacementHookRegex,
+                normalizedSourcePath,
+                out bool hasDisplacementBlock);
+            bool hasDisplacement = hasDisplacementBlock
+                && userDisplacementHook.IndexOf("VIVID_SLAB_HAS_DISPLACEMENT", StringComparison.Ordinal) >= 0;
             string userCoverageHook = ExtractAndStripBlock(
                 ref normalizedSource,
                 s_CoverageHookRegex,
@@ -536,9 +551,12 @@ namespace VividRP.Editor.GPUDriven
             rasterText = ReplaceTokenWithLineAnchor(rasterText, UserTexturesToken, userTextures, normalizedSourcePath);
             rasterText = rasterText.Replace(ReflectedAccessorsToken, rasterReflectedAccessors);
             rasterText = rasterText.Replace(VisibilityReflectedAccessorsToken, visibilityReflectedAccessors);
+            string rasterVertexAndDisplacementHook = hasDisplacementBlock
+                ? (userDisplacementHook + "\n" + userVertexHook)
+                : userVertexHook;
             rasterText = ReplaceTokenWithLineAnchor(rasterText, GraphEvaluateToken, rasterEvaluateBlock, normalizedSourcePath);
             rasterText = ReplaceTokenWithLineAnchor(rasterText, UserSurfaceHookToken, userSurfaceHook, normalizedSourcePath);
-            rasterText = ReplaceTokenWithLineAnchor(rasterText, UserVertexHookToken, userVertexHook, normalizedSourcePath);
+            rasterText = ReplaceTokenWithLineAnchor(rasterText, UserVertexHookToken, rasterVertexAndDisplacementHook, normalizedSourcePath);
             rasterText = ReplaceTokenWithLineAnchor(rasterText, UserCoverageHookToken, userCoverageHook, normalizedSourcePath);
             rasterText = rasterText.Replace(EarlyDepthAttrToken, earlyDepthAttr);
             rasterText = rasterText.Replace(MotionZWriteToken, motionZWrite);
@@ -564,11 +582,22 @@ namespace VividRP.Editor.GPUDriven
                 computeReflectedAccessors,
                 computeEvaluateBlock,
                 userSurfaceHook,
+                userDisplacementHook,
                 userVertexHook,
                 VividSlabProgramDescriptor.DefaultResolveKernelName,
-                shellLayerCount);
+                shellLayerCount,
+                hasDisplacement);
 
-            uint contentHash = ComputeFnv1a32(rasterText, computeSource);
+            string computeTessRasterSource = hasDisplacement
+                ? BuildStandaloneGPUDrivenTessRasterComputeSource(
+                    normalizedSourcePath,
+                    shaderName,
+                    visibilityReflectedAccessors,
+                    userDisplacementHook,
+                    userVertexHook)
+                : string.Empty;
+
+            uint contentHash = ComputeFnv1a32(rasterText, computeSource, computeTessRasterSource);
 
             int estimatedBytes = graphPayload != null
                 ? graphPayload.EstimatedSubstrateBytesPerPixel
@@ -619,6 +648,7 @@ namespace VividRP.Editor.GPUDriven
                 LinkedGraphPath = resolvedLinkedGraphPath ?? string.Empty,
                 RasterShaderSource = rasterText,
                 ComputeResolveSource = computeSource,
+                ComputeTessRasterSource = computeTessRasterSource,
                 ResolveKernelName = VividSlabProgramDescriptor.DefaultResolveKernelName,
                 EstimatedSubstrateBytesPerPixel = estimatedBytes,
                 ParameterStrideInWords = mergedParameterStrideInWords,
@@ -630,6 +660,7 @@ namespace VividRP.Editor.GPUDriven
                 ClosureCount = closureCount,
                 HasCustomCoverage = hasCustomCoverage,
                 HasVertexOffset = hasVertexOffset,
+                HasDisplacement = hasDisplacement,
                 WorldPositionOffsetPadding = directives.WorldPositionOffsetPadding,
                 WorldPositionOffsetPaddingProperties = directives.WorldPositionOffsetPaddingProperties,
                 ShellLayerCount = shellLayerCount,
@@ -1477,9 +1508,11 @@ namespace VividRP.Editor.GPUDriven
             string reflectedAccessorsBlock,
             string computeEvaluateFunction,
             string userSurfaceHook,
+            string userDisplacementHook,
             string userVertexHook,
             string kernelName,
-            int shellLayerCount = 1)
+            int shellLayerCount = 1,
+            bool hasDisplacement = false)
         {
             string graphSummary = compiledProgram != null
                 ? $"// Linked Graph: {linkedGraphPath} (Hash: {compiledProgram.CompiledHash})"
@@ -1496,6 +1529,8 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("#pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE");
             sb.AppendLine();
             sb.AppendLine("#define VIVID_SLAB_TARGET_GPUDRIVEN_COMPUTE 1");
+            if (hasDisplacement)
+                sb.AppendLine("#define VIVID_SLAB_USES_DISPLACED_BARYCENTRICS 1");
             sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl\"");
             sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl\"");
             sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividOpenPBROpaqueGBuffer.hlsl\"");
@@ -1529,6 +1564,12 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("StructuredBuffer<uint> _MaterialBinTileListSRV;");
             sb.AppendLine();
             sb.AppendLine("TYPED_TEXTURE2D(float2, _VisibilityBuffer);");
+            if (hasDisplacement)
+            {
+                sb.AppendLine("TEXTURE2D(_VisibilityDepthTexture);");
+                sb.AppendLine("float4x4 _VividResolveInvViewProjMatrix;");
+                sb.AppendLine("uint _VividResolveUseDisplacedBarycentrics;");
+            }
             sb.AppendLine("StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;");
             sb.AppendLine("ByteAddressBuffer _SharedIndexBuffer;");
             sb.AppendLine();
@@ -1547,6 +1588,11 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine();
             sb.AppendLine(reflectedAccessorsBlock);
             sb.AppendLine();
+            if (!string.IsNullOrEmpty(userDisplacementHook))
+            {
+                sb.AppendLine(userDisplacementHook);
+                sb.AppendLine();
+            }
             sb.AppendLine(userVertexHook);
             sb.AppendLine();
             sb.AppendLine(computeEvaluateFunction);
@@ -1637,6 +1683,8 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    float3 n1 = SafeNormalize(mul(nOS1, (float3x3)instanceData.WorldToObjectMatrix));");
             sb.AppendLine("    float3 n2 = SafeNormalize(mul(nOS2, (float3x3)instanceData.WorldToObjectMatrix));");
             sb.AppendLine("    #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
+            if (hasDisplacement)
+                sb.AppendLine("    if (_VividResolveUseDisplacedBarycentrics == 0u)");
             sb.AppendLine("    {");
             sb.AppendLine("        VividSlabVertexContext vctx0 = { posOS0, posWS0, nOS0, n0, DecodeVividMeshletUV(v0), vUV1_0, vColor0, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
             sb.AppendLine("        VividSlabVertexContext vctx1 = { posOS1, posWS1, nOS1, n1, DecodeVividMeshletUV(v1), vUV1_1, vColor1, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
@@ -1666,12 +1714,63 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    #ifdef UNITY_UV_STARTS_AT_TOP");
             sb.AppendLine("    pixelNdc.y *= -1.0f;");
             sb.AppendLine("    #endif");
-            sb.AppendLine("    VividBarycentricDerivatives bary = CalculateFullBarycentric(");
-            sb.AppendLine("        TransformWorldToHClip(posWS0),");
-            sb.AppendLine("        TransformWorldToHClip(posWS1),");
-            sb.AppendLine("        TransformWorldToHClip(posWS2),");
-            sb.AppendLine("        pixelNdc,");
-            sb.AppendLine("        _ResolveOutputSize.zw);");
+            if (hasDisplacement)
+            {
+                sb.AppendLine("    VividBarycentricDerivatives bary;");
+                sb.AppendLine("    float3 displacedPixelWS = 0.0f.xxx;");
+                sb.AppendLine("    float3 displacedPixelWSDdx = 0.0f.xxx;");
+                sb.AppendLine("    float3 displacedPixelWSDdy = 0.0f.xxx;");
+                sb.AppendLine("    bool usedDisplacedBary = false;");
+                sb.AppendLine("    const float pixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;");
+                sb.AppendLine("    if (_VividResolveUseDisplacedBarycentrics != 0u && pixelDepth > 0.0f && pixelDepth < 1.0f)");
+                sb.AppendLine("    {");
+                sb.AppendLine("        const float2 ndcDx = float2(_ResolveOutputSize.z * 2.0f, 0.0f);");
+                sb.AppendLine("        #ifdef UNITY_UV_STARTS_AT_TOP");
+                sb.AppendLine("        const float2 ndcDy = float2(0.0f, -_ResolveOutputSize.w * 2.0f);");
+                sb.AppendLine("        #else");
+                sb.AppendLine("        const float2 ndcDy = float2(0.0f, _ResolveOutputSize.w * 2.0f);");
+                sb.AppendLine("        #endif");
+                sb.AppendLine("        const float4 h0 = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc, pixelDepth, 1.0f));");
+                sb.AppendLine("        const float4 hx = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc + ndcDx, pixelDepth, 1.0f));");
+                sb.AppendLine("        const float4 hy = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc + ndcDy, pixelDepth, 1.0f));");
+                sb.AppendLine("        const float3 pixelWS = h0.xyz * (rcp(max(abs(h0.w), 1e-6f)) * (h0.w < 0.0f ? -1.0f : 1.0f));");
+                sb.AppendLine("        const float3 pixelWS_dx = hx.xyz * (rcp(max(abs(hx.w), 1e-6f)) * (hx.w < 0.0f ? -1.0f : 1.0f));");
+                sb.AppendLine("        const float3 pixelWS_dy = hy.xyz * (rcp(max(abs(hy.w), 1e-6f)) * (hy.w < 0.0f ? -1.0f : 1.0f));");
+                sb.AppendLine("        bary = VividCalculateDisplacedTriangleBarycentrics(");
+                sb.AppendLine("            _WorldSpaceCameraPos,");
+                sb.AppendLine("            pixelWS,");
+                sb.AppendLine("            pixelWS_dx,");
+                sb.AppendLine("            pixelWS_dy,");
+                sb.AppendLine("            posWS0,");
+                sb.AppendLine("            posWS1,");
+                sb.AppendLine("            posWS2,");
+                sb.AppendLine("            n0,");
+                sb.AppendLine("            n1,");
+                sb.AppendLine("            n2);");
+                sb.AppendLine("        displacedPixelWS = pixelWS;");
+                sb.AppendLine("        displacedPixelWSDdx = pixelWS_dx - pixelWS;");
+                sb.AppendLine("        displacedPixelWSDdy = pixelWS_dy - pixelWS;");
+                sb.AppendLine("        usedDisplacedBary = true;");
+                sb.AppendLine("    }");
+                sb.AppendLine("    else");
+                sb.AppendLine("    {");
+                sb.AppendLine("        bary = CalculateFullBarycentric(");
+                sb.AppendLine("            TransformWorldToHClip(posWS0),");
+                sb.AppendLine("            TransformWorldToHClip(posWS1),");
+                sb.AppendLine("            TransformWorldToHClip(posWS2),");
+                sb.AppendLine("            pixelNdc,");
+                sb.AppendLine("            _ResolveOutputSize.zw);");
+                sb.AppendLine("    }");
+            }
+            else
+            {
+                sb.AppendLine("    VividBarycentricDerivatives bary = CalculateFullBarycentric(");
+                sb.AppendLine("        TransformWorldToHClip(posWS0),");
+                sb.AppendLine("        TransformWorldToHClip(posWS1),");
+                sb.AppendLine("        TransformWorldToHClip(posWS2),");
+                sb.AppendLine("        pixelNdc,");
+                sb.AppendLine("        _ResolveOutputSize.zw);");
+            }
             sb.AppendLine();
             sb.AppendLine("    float3 uInterp = InterpolateWithBarycentric(bary, DecodeVividMeshletUV(v0).x, DecodeVividMeshletUV(v1).x, DecodeVividMeshletUV(v2).x);");
             sb.AppendLine("    float3 vInterp = InterpolateWithBarycentric(bary, DecodeVividMeshletUV(v0).y, DecodeVividMeshletUV(v1).y, DecodeVividMeshletUV(v2).y);");
@@ -1690,9 +1789,18 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    evalCtx.vertexColor = InterpolateWithBarycentricNoDerivatives(bary, vColor0, vColor1, vColor2);");
             sb.AppendLine("    evalCtx.geometryNormalWS = geometryNormalWS;");
             sb.AppendLine("    evalCtx.geometryTangentWS = geometryTangentWS;");
-            sb.AppendLine("    evalCtx.positionWS = posWSInterp.lambda;");
-            sb.AppendLine("    evalCtx.positionWSDdx = posWSInterp.ddx;");
-            sb.AppendLine("    evalCtx.positionWSDdy = posWSInterp.ddy;");
+            if (hasDisplacement)
+            {
+                sb.AppendLine("    evalCtx.positionWS = usedDisplacedBary ? displacedPixelWS : posWSInterp.lambda;");
+                sb.AppendLine("    evalCtx.positionWSDdx = usedDisplacedBary ? displacedPixelWSDdx : posWSInterp.ddx;");
+                sb.AppendLine("    evalCtx.positionWSDdy = usedDisplacedBary ? displacedPixelWSDdy : posWSInterp.ddy;");
+            }
+            else
+            {
+                sb.AppendLine("    evalCtx.positionWS = posWSInterp.lambda;");
+                sb.AppendLine("    evalCtx.positionWSDdx = posWSInterp.ddx;");
+                sb.AppendLine("    evalCtx.positionWSDdy = posWSInterp.ddy;");
+            }
             sb.AppendLine("    evalCtx.positionCS = posCS;");
             sb.AppendLine("    evalCtx.parameterAddress = runtimeHeader.ParameterAddress;");
             sb.AppendLine("    evalCtx.resourceAddress = runtimeHeader.ResourceBindingAddress;");
@@ -1794,6 +1902,287 @@ namespace VividRP.Editor.GPUDriven
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Generates a standalone, per-material Nanite Tessellation Patch Software Rasterizer
+        /// ComputeShader (verbatim UE 5.7.4 <c>NaniteRasterizer.usf</c> PATCHES mode adapted to
+        /// VividRP's 32-bit lockless two-pass SW rasterizer: <c>CSTessRasterDepth</c> + <c>CSTessRasterVis</c>).
+        /// </summary>
+        private static string BuildStandaloneGPUDrivenTessRasterComputeSource(
+            string sourceAssetPath,
+            string shaderName,
+            string reflectedAccessorsBlock,
+            string userDisplacementHook,
+            string userVertexHook)
+        {
+            var sb = new StringBuilder(8192);
+            sb.AppendLine("// <auto-generated by VividSlabShaderImporter (Nanite Tessellation Patch Rasterizer)>");
+            sb.Append("// Source: ").AppendLine(sourceAssetPath);
+            sb.Append("// Shader: ").AppendLine(shaderName);
+            sb.AppendLine("// Verbatim UE 5.7.4 NaniteRasterizer.usf PATCHES mode adapted to VividRP 32-bit SW raster.");
+            sb.AppendLine("#pragma use_dxc");
+            sb.Append("#pragma kernel ").AppendLine(VividSlabProgramDescriptor.DefaultTessRasterDepthKernelName);
+            sb.Append("#pragma kernel ").AppendLine(VividSlabProgramDescriptor.DefaultTessRasterVisKernelName);
+            sb.AppendLine("#pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE");
+            sb.AppendLine();
+            sb.AppendLine("#define VIVID_SLAB_TARGET_VISIBILITY_RASTER 1");
+            sb.AppendLine("#define VIVID_SLAB_TARGET_TESS_RASTER 1");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividOpenPBROpaqueGBuffer.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl\"");
+            sb.AppendLine("#define VIVIDRP_STANDARD_LIT_TO_OPENPBR_SUBSTRATE_ONLY 1");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl\"");
+            sb.AppendLine("#if !defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)");
+            sb.AppendLine("    #define VIVID_GPU_DRIVEN_TEXTURE_BACKEND_BINDLESS 1");
+            sb.AppendLine("#endif");
+            sb.AppendLine("#include_with_pragmas \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl\"");
+            sb.AppendLine("#define VIVID_SLAB_NO_AOT_SURFACE_DISPATCH 1");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabSurfaceContract.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividNaniteTessellation.hlsl\"");
+            sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl\"");
+            sb.AppendLine();
+            sb.AppendLine("#define VIVID_TESS_RASTER_GROUP_SIZE 64u");
+            sb.AppendLine("#define VIVID_TESS_RASTER_MAX_PATCH_VERTS 192u");
+            sb.AppendLine();
+            sb.AppendLine("StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;");
+            sb.AppendLine("ByteAddressBuffer _SharedIndexBuffer;");
+            sb.AppendLine("StructuredBuffer<VividMeshletRenderRequestPacked> _TessSourceMeshletRequests;");
+            sb.AppendLine("StructuredBuffer<VividVisiblePatch> _VisiblePatches;");
+            sb.AppendLine("StructuredBuffer<uint> _VisiblePatchesArgs;");
+            sb.AppendLine();
+            sb.AppendLine("RWStructuredBuffer<uint> _SwDepthBuffer;");
+            sb.AppendLine("RWStructuredBuffer<uint> _SwVisPackedBuffer;");
+            sb.AppendLine();
+            sb.AppendLine("float4 _SwRasterViewportSize;");
+            sb.AppendLine("float4x4 _SwRasterViewProjectionMatrix;");
+            sb.AppendLine("float _SwProjectionFlipSign;");
+            sb.AppendLine("uint _TessMaxVisiblePatches;");
+            sb.AppendLine();
+            sb.AppendLine(reflectedAccessorsBlock);
+            sb.AppendLine();
+            sb.AppendLine(userDisplacementHook);
+            sb.AppendLine();
+            if (!string.IsNullOrEmpty(userVertexHook))
+            {
+                sb.AppendLine(userVertexHook);
+                sb.AppendLine();
+            }
+            sb.AppendLine("groupshared float3 gs_TessVertScreen[VIVID_TESS_RASTER_MAX_PATCH_VERTS];");
+            sb.AppendLine("groupshared uint gs_TessVertValid[VIVID_TESS_RASTER_MAX_PATCH_VERTS];");
+            sb.AppendLine();
+            sb.AppendLine("uint VividTessPullIndex(const VividDecodedMeshlet meshlet, const uint indexID)");
+            sb.AppendLine("{");
+            sb.AppendLine("    const uint absoluteIndexID = meshlet.TriangleOffset + indexID;");
+            sb.AppendLine("    const uint packedIndices = _SharedIndexBuffer.Load((absoluteIndexID / 4u) * 4u);");
+            sb.AppendLine("    const uint shiftAmount = (absoluteIndexID % 4u) * 8u;");
+            sb.AppendLine("    return (packedIndices >> shiftAmount) & 0xFFu;");
+            sb.AppendLine("}");
+            sb.AppendLine();
+            sb.AppendLine("void RunNaniteTessPatchRaster(const uint patchIndex, const uint groupThreadId, const bool writeVisibility)");
+            sb.AppendLine("{");
+            sb.AppendLine("    const uint visiblePatchCount = min(_VisiblePatchesArgs[0], _TessMaxVisiblePatches);");
+            sb.AppendLine("    if (patchIndex >= visiblePatchCount)");
+            sb.AppendLine("        return;");
+            sb.AppendLine();
+            sb.AppendLine("    const VividVisiblePatch visiblePatch = _VisiblePatches[patchIndex];");
+            sb.AppendLine("    VividSplitPatch splitPatch;");
+            sb.AppendLine("    splitPatch.Decode(visiblePatch.Encoded);");
+            sb.AppendLine();
+            sb.AppendLine("    VividTessellatedPatch tessPatch;");
+            sb.AppendLine("    tessPatch.Init(visiblePatch.Pattern, false);");
+            sb.AppendLine("    const uint numVerts = min(tessPatch.GetNumVerts(), VIVID_TESS_RASTER_MAX_PATCH_VERTS);");
+            sb.AppendLine("    const uint numTris = tessPatch.GetNumTris();");
+            sb.AppendLine("    if (numVerts < 3u || numTris == 0u)");
+            sb.AppendLine("        return;");
+            sb.AppendLine();
+            sb.AppendLine("    const VividMeshletRenderRequestPacked renderRequest = _TessSourceMeshletRequests[splitPatch.VisibleRequestIndex];");
+            sb.AppendLine("    VividInstanceResolveData instanceData;");
+            sb.AppendLine("    if (!TryPullInstanceResolveData(renderRequest.InstanceID_LOD, instanceData))");
+            sb.AppendLine("        return;");
+            sb.AppendLine();
+            sb.AppendLine("    const uint materialIndex = PullInstanceMaterialIndex(renderRequest.InstanceID_LOD);");
+            sb.AppendLine("    VividMaterialRuntimeHeader runtimeHeader;");
+            sb.AppendLine("    VividMaterialProgramData programData;");
+            sb.AppendLine("    if (VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData) != VIVID_MATERIAL_PROGRAM_KNOWN)");
+            sb.AppendLine("        return;");
+            sb.AppendLine();
+            sb.AppendLine("    const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);");
+            sb.AppendLine("    if (splitPatch.TriIndex >= meshlet.TriangleCount)");
+            sb.AppendLine("        return;");
+            sb.AppendLine();
+            sb.AppendLine("    const uint baseIndex = splitPatch.TriIndex * 3u;");
+            sb.AppendLine("    const uint sv0 = meshlet.VertexOffset + VividTessPullIndex(meshlet, baseIndex + 0u);");
+            sb.AppendLine("    const uint sv1 = meshlet.VertexOffset + VividTessPullIndex(meshlet, baseIndex + 1u);");
+            sb.AppendLine("    const uint sv2 = meshlet.VertexOffset + VividTessPullIndex(meshlet, baseIndex + 2u);");
+            sb.AppendLine("    const VividMeshletVertex v0 = _SharedVertexBuffer[sv0];");
+            sb.AppendLine("    const VividMeshletVertex v1 = _SharedVertexBuffer[sv1];");
+            sb.AppendLine("    const VividMeshletVertex v2 = _SharedVertexBuffer[sv2];");
+            sb.AppendLine("    float4 vColor0; float2 vUV1_0; PullMeshletVertexAux(sv0, vColor0, vUV1_0);");
+            sb.AppendLine("    float4 vColor1; float2 vUV1_1; PullMeshletVertexAux(sv1, vColor1, vUV1_1);");
+            sb.AppendLine("    float4 vColor2; float2 vUV1_2; PullMeshletVertexAux(sv2, vColor2, vUV1_2);");
+            sb.AppendLine();
+            sb.AppendLine("    const float3 instancePosWS = float3(instanceData.ObjectToWorldMatrix[0][3], instanceData.ObjectToWorldMatrix[1][3], instanceData.ObjectToWorldMatrix[2][3]);");
+            sb.AppendLine("    const float3 posOS0 = DecodeVividMeshletPosition(v0);");
+            sb.AppendLine("    const float3 posOS1 = DecodeVividMeshletPosition(v1);");
+            sb.AppendLine("    const float3 posOS2 = DecodeVividMeshletPosition(v2);");
+            sb.AppendLine("    float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS0);");
+            sb.AppendLine("    float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS1);");
+            sb.AppendLine("    float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS2);");
+            sb.AppendLine("    const float3 nOS0 = SafeNormalize(DecodeVividMeshletNormal(v0));");
+            sb.AppendLine("    const float3 nOS1 = SafeNormalize(DecodeVividMeshletNormal(v1));");
+            sb.AppendLine("    const float3 nOS2 = SafeNormalize(DecodeVividMeshletNormal(v2));");
+            sb.AppendLine("    const float3 nWS0 = SafeNormalize(mul(nOS0, (float3x3)instanceData.WorldToObjectMatrix));");
+            sb.AppendLine("    const float3 nWS1 = SafeNormalize(mul(nOS1, (float3x3)instanceData.WorldToObjectMatrix));");
+            sb.AppendLine("    const float3 nWS2 = SafeNormalize(mul(nOS2, (float3x3)instanceData.WorldToObjectMatrix));");
+            sb.AppendLine("    const float2 uv0_0 = DecodeVividMeshletUV(v0);");
+            sb.AppendLine("    const float2 uv0_1 = DecodeVividMeshletUV(v1);");
+            sb.AppendLine("    const float2 uv0_2 = DecodeVividMeshletUV(v2);");
+            sb.AppendLine();
+            sb.AppendLine("    #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
+            sb.AppendLine("    {");
+            sb.AppendLine("        VividSlabVertexContext bctx0 = { posOS0, posWS0, nOS0, nWS0, uv0_0, vUV1_0, vColor0, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, 0.0f, 1.0f, 0u, 1u };");
+            sb.AppendLine("        VividSlabVertexContext bctx1 = { posOS1, posWS1, nOS1, nWS1, uv0_1, vUV1_1, vColor1, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, 0.0f, 1.0f, 0u, 1u };");
+            sb.AppendLine("        VividSlabVertexContext bctx2 = { posOS2, posWS2, nOS2, nWS2, uv0_2, vUV1_2, vColor2, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, 0.0f, 1.0f, 0u, 1u };");
+            sb.AppendLine("        posWS0 += VividSlabEvaluateVertexOffset(bctx0);");
+            sb.AppendLine("        posWS1 += VividSlabEvaluateVertexOffset(bctx1);");
+            sb.AppendLine("        posWS2 += VividSlabEvaluateVertexOffset(bctx2);");
+            sb.AppendLine("    }");
+            sb.AppendLine("    #endif");
+            sb.AppendLine();
+            sb.AppendLine("    // Parallel micro-vertex evaluation (UE 5.7.4 NaniteRasterizer.usf:953-975)");
+            sb.AppendLine("    for (uint vertIndex = groupThreadId; vertIndex < numVerts; vertIndex += VIVID_TESS_RASTER_GROUP_SIZE)");
+            sb.AppendLine("    {");
+            sb.AppendLine("        const float3 localBary = tessPatch.GetVert(vertIndex);");
+            sb.AppendLine("        const float3 bary = splitPatch.TransformBarycentrics(localBary);");
+            sb.AppendLine();
+            sb.AppendLine("        const float3 posOS = posOS0 * bary.x + posOS1 * bary.y + posOS2 * bary.z;");
+            sb.AppendLine("        float3 posWS = posWS0 * bary.x + posWS1 * bary.y + posWS2 * bary.z;");
+            sb.AppendLine("        const float3 nOS = SafeNormalize(nOS0 * bary.x + nOS1 * bary.y + nOS2 * bary.z);");
+            sb.AppendLine("        const float3 nWS = SafeNormalize(nWS0 * bary.x + nWS1 * bary.y + nWS2 * bary.z);");
+            sb.AppendLine("        const float2 uv0 = uv0_0 * bary.x + uv0_1 * bary.y + uv0_2 * bary.z;");
+            sb.AppendLine("        const float2 uv1 = vUV1_0 * bary.x + vUV1_1 * bary.y + vUV1_2 * bary.z;");
+            sb.AppendLine("        const float4 vColor = vColor0 * bary.x + vColor1 * bary.y + vColor2 * bary.z;");
+            sb.AppendLine();
+            sb.AppendLine("        VividSlabVertexContext vctx = { posOS, posWS, nOS, nWS, uv0, uv1, vColor, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, 0.0f, 1.0f, 0u, 1u };");
+            sb.AppendLine("        const float disp = VividSlabEvaluateDisplacement(vctx);");
+            sb.AppendLine("        posWS += nWS * disp;");
+            sb.AppendLine();
+            sb.AppendLine("        const float4 clip = mul(_SwRasterViewProjectionMatrix, float4(posWS, 1.0f));");
+            sb.AppendLine("        const bool valid = clip.w > 1e-5f && clip.z > 0.0f && clip.z < clip.w;");
+            sb.AppendLine("        const float invW = valid ? rcp(clip.w) : 0.0f;");
+            sb.AppendLine("        float3 ndc = clip.xyz * invW;");
+            sb.AppendLine("        #if UNITY_UV_STARTS_AT_TOP");
+            sb.AppendLine("        ndc.y = -ndc.y;");
+            sb.AppendLine("        #endif");
+            sb.AppendLine("        const float2 screenPos = (ndc.xy * 0.5f + 0.5f) * _SwRasterViewportSize.xy;");
+            sb.AppendLine("        gs_TessVertScreen[vertIndex] = float3(screenPos, saturate(ndc.z));");
+            sb.AppendLine("        gs_TessVertValid[vertIndex] = valid ? 1u : 0u;");
+            sb.AppendLine("    }");
+            sb.AppendLine();
+            sb.AppendLine("    GroupMemoryBarrierWithGroupSync();");
+            sb.AppendLine();
+            sb.AppendLine("    const uint resolvedRendererListID = ResolveRendererListID(");
+            sb.AppendLine("        instanceData.BaseRendererListID,");
+            sb.AppendLine("        instanceData.InstanceFlags,");
+            sb.AppendLine("        VIVIDINSTANCEPASSMASK_MAIN);");
+            sb.AppendLine("    const uint cullMode = (resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u");
+            sb.AppendLine("        ? 2u");
+            sb.AppendLine("        : ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_FRONT) != 0u ? 1u : 0u);");
+            sb.AppendLine("    const int2 viewportSize = int2(_SwRasterViewportSize.xy);");
+            sb.AppendLine("    const uint viewportWidth = (uint)viewportSize.x;");
+            sb.AppendLine("    const uint packedVis = writeVisibility");
+            sb.AppendLine("        ? VividPackSwVisibility32(splitPatch.VisibleRequestIndex, splitPatch.TriIndex)");
+            sb.AppendLine("        : 0u;");
+            sb.AppendLine();
+            sb.AppendLine("    // Parallel micro-triangle rasterization (UE 5.7.4 NaniteRasterizer.usf:978-990)");
+            sb.AppendLine("    for (uint triIndex = groupThreadId; triIndex < numTris; triIndex += VIVID_TESS_RASTER_GROUP_SIZE)");
+            sb.AppendLine("    {");
+            sb.AppendLine("        const uint3 idx = tessPatch.GetIndexes(triIndex);");
+            sb.AppendLine("        if (idx.x >= numVerts || idx.y >= numVerts || idx.z >= numVerts)");
+            sb.AppendLine("            continue;");
+            sb.AppendLine("        if (gs_TessVertValid[idx.x] == 0u || gs_TessVertValid[idx.y] == 0u || gs_TessVertValid[idx.z] == 0u)");
+            sb.AppendLine("            continue;");
+            sb.AppendLine();
+            sb.AppendLine("        float3 tv0, tv1, tv2;");
+            sb.AppendLine("        float invDet;");
+            sb.AppendLine("        int2 minPx, maxPx;");
+            sb.AppendLine("        if (!VividSwSetupTriangle(");
+            sb.AppendLine("                gs_TessVertScreen[idx.x],");
+            sb.AppendLine("                gs_TessVertScreen[idx.y],");
+            sb.AppendLine("                gs_TessVertScreen[idx.z],");
+            sb.AppendLine("                cullMode,");
+            sb.AppendLine("                _SwProjectionFlipSign,");
+            sb.AppendLine("                viewportSize,");
+            sb.AppendLine("                tv0,");
+            sb.AppendLine("                tv1,");
+            sb.AppendLine("                tv2,");
+            sb.AppendLine("                invDet,");
+            sb.AppendLine("                minPx,");
+            sb.AppendLine("                maxPx))");
+            sb.AppendLine("        {");
+            sb.AppendLine("            continue;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        const bool topLeft12 = VividSwIsTopLeftEdge(tv1.xy, tv2.xy);");
+            sb.AppendLine("        const bool topLeft20 = VividSwIsTopLeftEdge(tv2.xy, tv0.xy);");
+            sb.AppendLine("        const bool topLeft01 = VividSwIsTopLeftEdge(tv0.xy, tv1.xy);");
+            sb.AppendLine("        const float2 e12 = tv2.xy - tv1.xy;");
+            sb.AppendLine("        const float2 e20 = tv0.xy - tv2.xy;");
+            sb.AppendLine("        const float2 e01 = tv1.xy - tv0.xy;");
+            sb.AppendLine();
+            sb.AppendLine("        [loop]");
+            sb.AppendLine("        for (int py = minPx.y; py <= maxPx.y; ++py)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            const float cy = (float)py + 0.5f;");
+            sb.AppendLine("            [loop]");
+            sb.AppendLine("            for (int px = minPx.x; px <= maxPx.x; ++px)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                const float2 p = float2((float)px + 0.5f, cy);");
+            sb.AppendLine("                const float w0 = e12.x * (p.y - tv1.y) - e12.y * (p.x - tv1.x);");
+            sb.AppendLine("                const float w1 = e20.x * (p.y - tv2.y) - e20.y * (p.x - tv2.x);");
+            sb.AppendLine("                const float w2 = e01.x * (p.y - tv0.y) - e01.y * (p.x - tv0.x);");
+            sb.AppendLine("                const bool inside =");
+            sb.AppendLine("                    (w0 > 0.0f || (w0 == 0.0f && topLeft12))");
+            sb.AppendLine("                    && (w1 > 0.0f || (w1 == 0.0f && topLeft20))");
+            sb.AppendLine("                    && (w2 > 0.0f || (w2 == 0.0f && topLeft01));");
+            sb.AppendLine("                if (!inside)");
+            sb.AppendLine("                    continue;");
+            sb.AppendLine();
+            sb.AppendLine("                const float z = saturate((w0 * tv0.z + w1 * tv1.z + w2 * tv2.z) * invDet);");
+            sb.AppendLine("                const uint depthBits = asuint(z);");
+            sb.AppendLine("                const uint pixelIndex = (uint)py * viewportWidth + (uint)px;");
+            sb.AppendLine("                if (!writeVisibility)");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    if (depthBits > _SwDepthBuffer[pixelIndex])");
+            sb.AppendLine("                        InterlockedMax(_SwDepthBuffer[pixelIndex], depthBits);");
+            sb.AppendLine("                }");
+            sb.AppendLine("                else if (depthBits == _SwDepthBuffer[pixelIndex])");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    InterlockedMax(_SwVisPackedBuffer[pixelIndex], packedVis);");
+            sb.AppendLine("                }");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            sb.AppendLine();
+            sb.AppendLine("[numthreads(VIVID_TESS_RASTER_GROUP_SIZE, 1, 1)]");
+            sb.Append("void ").Append(VividSlabProgramDescriptor.DefaultTessRasterDepthKernelName)
+                .AppendLine("(uint3 groupId : SV_GroupID, uint groupThreadId : SV_GroupIndex)");
+            sb.AppendLine("{");
+            sb.AppendLine("    RunNaniteTessPatchRaster(groupId.x, groupThreadId, false);");
+            sb.AppendLine("}");
+            sb.AppendLine();
+            sb.AppendLine("[numthreads(VIVID_TESS_RASTER_GROUP_SIZE, 1, 1)]");
+            sb.Append("void ").Append(VividSlabProgramDescriptor.DefaultTessRasterVisKernelName)
+                .AppendLine("(uint3 groupId : SV_GroupID, uint groupThreadId : SV_GroupIndex)");
+            sb.AppendLine("{");
+            sb.AppendLine("    RunNaniteTessPatchRaster(groupId.x, groupThreadId, true);");
+            sb.AppendLine("}");
+            return sb.ToString();
+        }
+
         private static string ReplaceTokenWithLineAnchor(
             string text,
             string token,
@@ -1856,7 +2245,7 @@ namespace VividRP.Editor.GPUDriven
                 : value.Replace("\r\n", "\n").Replace("\r", "\n");
         }
 
-        private static uint ComputeFnv1a32(string a, string b)
+        private static uint ComputeFnv1a32(string a, string b, string c = null)
         {
             unchecked
             {
@@ -1865,6 +2254,12 @@ namespace VividRP.Editor.GPUDriven
                 hash ^= 0xFFu;
                 hash *= 16777619u;
                 HashString(ref hash, b);
+                if (!string.IsNullOrEmpty(c))
+                {
+                    hash ^= 0xFEu;
+                    hash *= 16777619u;
+                    HashString(ref hash, c);
+                }
                 return hash == 0u ? 1u : hash;
             }
         }

@@ -43,6 +43,31 @@ float VividComputeWpoDistanceFade(const float3 instancePositionWS, const float m
     return t * t * (3.0f - 2.0f * t);
 }
 
+// Signed scalar heightfield displacement (in meters along vertex normal) shared across
+// Nanite Tessellation micro-vertex evaluation, Raster WPO fallback, and VSM ShadowCaster.
+float VividEvaluateHeightDisplacementScalar(
+    const float3 instancePositionWS,
+    const float4 vertexColor,
+    const float heightSample,
+    const float displacementMagnitude,
+    const float midLevel,
+    const float disableDistance,
+    const bool useVertexColorMask)
+{
+    const float magnitude = max(displacementMagnitude, 0.0f);
+    if (magnitude <= 1e-5f)
+        return 0.0f;
+
+    float weight = VividComputeWpoDistanceFade(instancePositionWS, disableDistance);
+    if (useVertexColorMask)
+        weight *= saturate(vertexColor.r);
+    if (weight <= 1e-4f)
+        return 0.0f;
+
+    const float centeredHeight = clamp(heightSample - saturate(midLevel), -1.0f, 1.0f);
+    return centeredHeight * magnitude * weight;
+}
+
 // Normal-aligned micro-polygon heightfield displacement helper shared across Raster,
 // GPUDriven VisibilityRaster, VSM ShadowCaster, and Standalone Slab Compute Resolve.
 // Smoothly fades to zero at disableDistance so GPU culling unlocks SW rasterization & cone culling.
@@ -56,18 +81,15 @@ float3 VividEvaluateHeightDisplacementOffset(
     const float disableDistance,
     const bool useVertexColorMask)
 {
-    const float magnitude = max(displacementMagnitude, 0.0f);
-    if (magnitude <= 1e-5f)
-        return 0.0f.xxx;
-
-    float weight = VividComputeWpoDistanceFade(instancePositionWS, disableDistance);
-    if (useVertexColorMask)
-        weight *= saturate(vertexColor.r);
-    if (weight <= 1e-4f)
-        return 0.0f.xxx;
-
-    const float centeredHeight = clamp(heightSample - saturate(midLevel), -1.0f, 1.0f);
-    return SafeNormalize(normalWS) * (centeredHeight * magnitude * weight);
+    const float disp = VividEvaluateHeightDisplacementScalar(
+        instancePositionWS,
+        vertexColor,
+        heightSample,
+        displacementMagnitude,
+        midLevel,
+        disableDistance,
+        useVertexColorMask);
+    return disp != 0.0f ? (SafeNormalize(normalWS) * disp) : 0.0f.xxx;
 }
 
 // Unified vertex evaluation context for optional WPO hooks (@vivid-vertex-begin..end),

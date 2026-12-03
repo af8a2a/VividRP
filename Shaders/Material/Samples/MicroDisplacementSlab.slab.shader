@@ -77,15 +77,14 @@ Shader "VividRP/Material/Samples/MicroDisplacementSlab"
     SAMPLER(sampler_HeightMap);
     // @vivid-textures-end
 
-    // @vivid-vertex-begin
-    #define VIVID_SLAB_HAS_VERTEX_OFFSET 1
-    #define VIVID_SLAB_HAS_PREV_VERTEX_OFFSET 1
+    // @vivid-displacement-begin
+    #define VIVID_SLAB_HAS_DISPLACEMENT 1
 
-    float3 VividEvaluateMicroDisplacement(const VividSlabVertexContext ctx)
+    float VividSlabEvaluateDisplacement(const VividSlabVertexContext ctx)
     {
         float magnitude = max(VIVID_SLAB_PARAM(ctx, _DisplacementMagnitude), 0.0f);
         if (magnitude <= 1e-5f)
-            return 0.0f.xxx;
+            return 0.0f;
 
         float4 heightST = VIVID_SLAB_PARAM(ctx, _HeightMap_ST);
         float2 srcUv = VIVID_SLAB_PARAM(ctx, _UseUV1ForHeight) > 0.5f ? ctx.uv1 : ctx.uv0;
@@ -93,8 +92,7 @@ Shader "VividRP/Material/Samples/MicroDisplacementSlab"
         float mipLod = clamp(VIVID_SLAB_PARAM(ctx, _DisplacementMipLevel), 0.0f, 6.0f);
         float heightSample = VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, _HeightMap, heightUv, mipLod).r;
 
-        return VividEvaluateHeightDisplacementOffset(
-            ctx.normalWS,
+        return VividEvaluateHeightDisplacementScalar(
             ctx.instancePositionWS,
             ctx.vertexColor,
             heightSample,
@@ -102,6 +100,18 @@ Shader "VividRP/Material/Samples/MicroDisplacementSlab"
             VIVID_SLAB_PARAM(ctx, _DisplacementMidLevel),
             VIVID_SLAB_PARAM(ctx, _WpoDisableDistance),
             VIVID_SLAB_PARAM(ctx, _UseVertexColorMask) > 0.5f);
+    }
+    // @vivid-displacement-end
+
+    // @vivid-vertex-begin
+    #if !defined(VIVID_SLAB_TARGET_TESS_RASTER)
+    #define VIVID_SLAB_HAS_VERTEX_OFFSET 1
+    #define VIVID_SLAB_HAS_PREV_VERTEX_OFFSET 1
+
+    float3 VividEvaluateMicroDisplacement(const VividSlabVertexContext ctx)
+    {
+        const float disp = VividSlabEvaluateDisplacement(ctx);
+        return disp != 0.0f ? (SafeNormalize(ctx.normalWS) * disp) : 0.0f.xxx;
     }
 
     float3 VividSlabEvaluateVertexOffset(const VividSlabVertexContext ctx)
@@ -113,6 +123,7 @@ Shader "VividRP/Material/Samples/MicroDisplacementSlab"
     {
         return VividEvaluateMicroDisplacement(ctx);
     }
+    #endif
     // @vivid-vertex-end
 
     // @vivid-surface-begin

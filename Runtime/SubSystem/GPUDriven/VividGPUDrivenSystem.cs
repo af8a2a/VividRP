@@ -55,6 +55,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly GPUDrivenTextureBackendMode m_TextureBackendMode;
         private readonly bool m_TerrainRuntimeVirtualTextureRequested;
         private VividGPUDrivenCullingDispatcher m_ShadowCullingDispatcher;
+        private VividTessellationBuffers m_TessellationBuffers;
         private VividPrimitiveDrawSet m_CurrentMainViewDrawSet;
         private EntityId m_ScheduledMainViewRenderingCameraId = EntityId.None;
         private EntityId m_ScheduledMainViewCullingCameraId = EntityId.None;
@@ -149,6 +150,9 @@ namespace VividRP.Runtime.GPUDriven
             GeometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB;
             GeometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames;
             GlobalWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance;
+            EnableNaniteTessellation = VividGPUDrivenDefaults.EnableNaniteTessellation;
+            TessellationPixelsPerEdge = VividGPUDrivenDefaults.TessellationPixelsPerEdge;
+            MaxPatchSplitLevels = VividGPUDrivenDefaults.MaxPatchSplitLevels;
         }
 
         private static BackendConfiguration CreateDefaultBackendConfiguration()
@@ -460,6 +464,18 @@ namespace VividRP.Runtime.GPUDriven
         public int GeometryStreamingEvictionFrames { get; set; }
 
         public float GlobalWpoDisableDistance { get; set; }
+
+        public bool EnableNaniteTessellation { get; set; }
+
+        public float TessellationPixelsPerEdge { get; set; }
+
+        public int MaxPatchSplitLevels { get; set; }
+
+        internal VividTessellationBuffers GetOrCreateTessellationBuffers()
+        {
+            m_TessellationBuffers ??= new VividTessellationBuffers();
+            return m_TessellationBuffers;
+        }
 
         private Vector3 m_LastWpoReferenceCameraPosWS;
         private bool m_HasWpoReferenceCameraPosWS;
@@ -1203,6 +1219,8 @@ namespace VividRP.Runtime.GPUDriven
             m_CullingDispatcher.Dispose();
             m_ShadowCullingDispatcher?.Dispose();
             m_ShadowCullingDispatcher = null;
+            m_TessellationBuffers?.Dispose();
+            m_TessellationBuffers = null;
             m_ShadowCullingContextCount = 0;
             m_TextureBackend.Dispose();
             if (m_LegacyBindlessBackend != null && !ReferenceEquals(m_LegacyBindlessBackend, m_TextureBackend))
@@ -1343,7 +1361,8 @@ namespace VividRP.Runtime.GPUDriven
             bool occlusionFeatureSupported = asset.EnableGPUDrivenOcclusionCulling
                 && !camera.stereoEnabled
                 && !cullingCamera.stereoEnabled
-                && resources?.GPUMeshletCullingCompute != null;
+                && resources?.GPUMeshletCullingCompute != null
+                && resources.OccluderDepthPyramidCompute != null;
             var temporalData = frameData.GetOrCreate<VividTemporalData>();
             int occlusionWidth = cameraData.actualWidth > 0
                 ? cameraData.actualWidth
@@ -1382,6 +1401,7 @@ namespace VividRP.Runtime.GPUDriven
 
             bool softwareRasterEnabled = gpuDrivenSystem.EnableSoftwareRasterization
                 && gpuDrivenSystem.SoftwareRasterMaxClusterPixels > 0.0f
+                && resources?.GPUSoftwareRasterizerCompute != null
                 && SystemInfo.usesReversedZBuffer
                 && !camera.orthographic
                 && !cullingCamera.orthographic
@@ -1440,6 +1460,17 @@ namespace VividRP.Runtime.GPUDriven
                     softwareRasterParameters.Enabled,
                     softwareRasterParameters.MaxClusterPixels,
                     gpuDrivenSystem.CullingBufferSet);
+                bool naniteTessellationEnabled = gpuDrivenSystem.EnableNaniteTessellation
+                    && resources?.NanitePatchSplitCompute != null
+                    && resources.GPUSoftwareRasterizerCompute != null
+                    && SystemInfo.usesReversedZBuffer
+                    && !camera.stereoEnabled
+                    && !cullingCamera.stereoEnabled
+                    && !occlusionObservationMode;
+                PassRecorder.SetGPUDrivenTessellationFrameData(
+                    naniteTessellationEnabled,
+                    gpuDrivenSystem.TessellationPixelsPerEdge,
+                    gpuDrivenSystem.MaxPatchSplitLevels);
             }
         }
 
@@ -1486,6 +1517,9 @@ namespace VividRP.Runtime.GPUDriven
             gpuDrivenSystem.GeometryStreamingBudgetMB = settings.geometryStreamingBudgetMB;
             gpuDrivenSystem.GeometryStreamingEvictionFrames = settings.geometryStreamingEvictionFrames;
             gpuDrivenSystem.GlobalWpoDisableDistance = settings.defaultWpoDisableDistance;
+            gpuDrivenSystem.EnableNaniteTessellation = settings.enableNaniteTessellation;
+            gpuDrivenSystem.TessellationPixelsPerEdge = settings.tessellationPixelsPerEdge;
+            gpuDrivenSystem.MaxPatchSplitLevels = settings.maxPatchSplitLevels;
         }
 
         internal static Camera ResolveCullingCameraForDebug(Camera renderingCamera)

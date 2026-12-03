@@ -438,6 +438,15 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/GPUDriven/GPUMeshletCulling")]
         public ComputeShader GPUMeshletCullingCompute;
 
+        [VividResourcePath("Shaders/Core/Private/GPUDriven/OccluderDepthPyramid")]
+        public ComputeShader OccluderDepthPyramidCompute;
+
+        [VividResourcePath("Shaders/Core/Private/GPUDriven/GPUSoftwareRasterizer")]
+        public ComputeShader GPUSoftwareRasterizerCompute;
+
+        [VividResourcePath("Shaders/Core/Private/GPUDriven/NanitePatchSplit")]
+        public ComputeShader NanitePatchSplitCompute;
+
         [VividResourcePath("Shaders/Core/Private/GPUDriven/FixupVisibleMeshletIndirectDrawArgs")]
         public ComputeShader FixupVisibleMeshletIndirectDrawArgsCompute;
 

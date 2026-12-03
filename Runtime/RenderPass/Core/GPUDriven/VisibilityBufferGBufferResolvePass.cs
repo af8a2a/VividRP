@@ -194,6 +194,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_ClearDualSlabSidecarDrawArgsKernel = -1;
         private int m_ClassifyDualSlabSidecarTilesKernel = -1;
         private VividVirtualTextureFrameData m_VirtualTextureFrameData;
+        private RenderGraphTexture m_VisibilityDepth;
+        private Matrix4x4 m_InvViewProjMatrix = Matrix4x4.identity;
+        private bool m_NaniteTessellationEnabled;
         private int m_FrameIndex;
         private int m_ResolveWidth = 1;
         private int m_ResolveHeight = 1;
@@ -330,6 +333,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Prepare(ContextContainer frameData)
         {
+            m_VisibilityDepth = null;
             bool hasResolver = m_ResolveCompute != null && m_ResolveVisibilityBufferKernel >= 0
                 || m_Material != null;
             if (hasResolver && frameData.Contains<VividSdfReceiverFrameData>())
@@ -339,10 +343,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 {
                     receiver.GBuffer0 = m_GBuffer0;
                     receiver.GBuffer1 = m_GBuffer1;
+                    m_VisibilityDepth = receiver.Depth;
                 }
             }
             var cameraData = frameData.GetOrCreate<VividCameraData>();
             var gpuDrivenFrameData = frameData.GetOrCreate<VividGPUDrivenFrameData>();
+            m_InvViewProjMatrix = cameraData.mainViewConstants.invViewProjMatrix;
+            m_NaniteTessellationEnabled = gpuDrivenFrameData.naniteTessellationEnabled;
+            if (m_NaniteTessellationEnabled && m_VisibilityDepth?.innerHandle.IsValid() == true)
+            {
+                PassRecorder.RegisterImportedTextureForPass(this, m_VisibilityDepth.innerHandle, AccessFlags.Read);
+            }
             m_RequiresDualSlabSidecar = gpuDrivenFrameData.requiresDualSlabSidecar;
             m_RequiresSubstrateBuffer = gpuDrivenFrameData.requiresSubstrateBuffer;
             m_VirtualTextureFrameData = frameData.GetOrCreate<VividVirtualTextureFrameData>();
@@ -583,6 +594,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SubstrateClosureBufferHandle = default;
             m_RequiresSubstrateBuffer = false;
             m_VirtualTextureFrameData = null;
+            m_VisibilityDepth = null;
+            m_InvViewProjMatrix = Matrix4x4.identity;
+            m_NaniteTessellationEnabled = false;
             m_FrameIndex = 0;
             m_ResolveWidth = 1;
             m_ResolveHeight = 1;
@@ -1049,6 +1063,25 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeIntParam(slabCs, TargetMaterialBinId, binIndex);
             cmd.SetComputeIntParam(slabCs, WriteSubstrateClosureBufferId, writeSubstrate ? 1 : 0);
             cmd.SetComputeTextureParam(slabCs, slabKernel, VisibilityBufferId, visibilityTexture);
+            if (dynamicBinding.Descriptor?.HasDisplacement == true)
+            {
+                bool useDisplacedBary = m_NaniteTessellationEnabled
+                    && dynamicBinding.Descriptor.SupportsNaniteTessellation
+                    && m_VisibilityDepth?.innerHandle.IsValid() == true;
+                cmd.SetComputeIntParam(
+                    slabCs,
+                    VividGPUDrivenShaderIDs._VividResolveUseDisplacedBarycentrics,
+                    useDisplacedBary ? 1 : 0);
+                cmd.SetComputeMatrixParam(
+                    slabCs,
+                    VividGPUDrivenShaderIDs._VividResolveInvViewProjMatrix,
+                    m_InvViewProjMatrix);
+                cmd.SetComputeTextureParam(
+                    slabCs,
+                    slabKernel,
+                    VividGPUDrivenShaderIDs._VisibilityDepthTexture,
+                    useDisplacedBary ? (RenderTargetIdentifier)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
+            }
             cmd.SetComputeBufferParam(slabCs, slabKernel, MaterialBinTileListSRVId, m_MaterialBinTileListBuffer);
             cmd.SetComputeTextureParam(slabCs, slabKernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
             cmd.SetComputeTextureParam(slabCs, slabKernel, OutGBuffer1Id, m_GBuffer1.innerHandle);

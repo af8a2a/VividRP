@@ -40,6 +40,18 @@ namespace VividRP.Runtime
         public MinFloatParameter defaultWpoDisableDistance =
             new(VividGPUDrivenDefaults.DefaultWpoDisableDistance, 0f);
 
+        [Tooltip("Enable Nanite Tessellation (adaptive patch splitting + micro-triangle displacement rasterization) for Slab materials with @vivid-displacement hooks.")]
+        public BoolParameter enableNaniteTessellation =
+            new(VividGPUDrivenDefaults.EnableNaniteTessellation);
+
+        [Tooltip("Target screen-space edge length in pixels for Nanite Tessellation micro-triangles. Lower values produce denser displacement.")]
+        public ClampedFloatParameter tessellationPixelsPerEdge =
+            new(VividGPUDrivenDefaults.TessellationPixelsPerEdge, 1f, 32f);
+
+        [Tooltip("Maximum recursive PatchSplit subdivision levels for Nanite Tessellation (1..6).")]
+        public ClampedIntParameter maxPatchSplitLevels =
+            new(VividGPUDrivenDefaults.MaxPatchSplitLevels, 1, VividTessellationTable.MaxPatchSplitLevels);
+
         [Obsolete("Use meshLODPixelError. The legacy heuristic threshold has been replaced by a pixel budget.")]
         public MinFloatParameter meshLODErrorThreshold
         {
@@ -57,7 +69,10 @@ namespace VividRP.Runtime
                     || (enableGeometryStreaming != null && enableGeometryStreaming.overrideState)
                     || (geometryStreamingBudgetMB != null && geometryStreamingBudgetMB.overrideState)
                     || (geometryStreamingEvictionFrames != null && geometryStreamingEvictionFrames.overrideState)
-                    || (defaultWpoDisableDistance != null && defaultWpoDisableDistance.overrideState));
+                    || (defaultWpoDisableDistance != null && defaultWpoDisableDistance.overrideState)
+                    || (enableNaniteTessellation != null && enableNaniteTessellation.overrideState)
+                    || (tessellationPixelsPerEdge != null && tessellationPixelsPerEdge.overrideState)
+                    || (maxPatchSplitLevels != null && maxPatchSplitLevels.overrideState));
         }
 
         internal static GPUDrivenSettingsData ResolveSettings(GPUDrivenSettingsVolume volume)
@@ -70,6 +85,9 @@ namespace VividRP.Runtime
             float geometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB;
             int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames;
             float defaultWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance;
+            bool enableNaniteTessellation = VividGPUDrivenDefaults.EnableNaniteTessellation;
+            float tessellationPixelsPerEdge = VividGPUDrivenDefaults.TessellationPixelsPerEdge;
+            int maxPatchSplitLevels = VividGPUDrivenDefaults.MaxPatchSplitLevels;
 
             if (volume == null || !volume.active)
             {
@@ -81,7 +99,10 @@ namespace VividRP.Runtime
                     enableGeometryStreaming,
                     geometryStreamingBudgetMB,
                     geometryStreamingEvictionFrames,
-                    defaultWpoDisableDistance);
+                    defaultWpoDisableDistance,
+                    enableNaniteTessellation,
+                    tessellationPixelsPerEdge,
+                    maxPatchSplitLevels);
             }
 
             if (volume.forcedMeshLODNodeDepth != null && volume.forcedMeshLODNodeDepth.overrideState)
@@ -124,6 +145,21 @@ namespace VividRP.Runtime
                 defaultWpoDisableDistance = volume.defaultWpoDisableDistance.value;
             }
 
+            if (volume.enableNaniteTessellation != null && volume.enableNaniteTessellation.overrideState)
+            {
+                enableNaniteTessellation = volume.enableNaniteTessellation.value;
+            }
+
+            if (volume.tessellationPixelsPerEdge != null && volume.tessellationPixelsPerEdge.overrideState)
+            {
+                tessellationPixelsPerEdge = volume.tessellationPixelsPerEdge.value;
+            }
+
+            if (volume.maxPatchSplitLevels != null && volume.maxPatchSplitLevels.overrideState)
+            {
+                maxPatchSplitLevels = volume.maxPatchSplitLevels.value;
+            }
+
             return new GPUDrivenSettingsData(
                 forcedMeshLODNodeDepth,
                 Mathf.Max(0f, meshLODPixelError),
@@ -132,7 +168,10 @@ namespace VividRP.Runtime
                 enableGeometryStreaming,
                 Mathf.Clamp(geometryStreamingBudgetMB, 16f, 4096f),
                 Mathf.Clamp(geometryStreamingEvictionFrames, 10, 600),
-                float.IsFinite(defaultWpoDisableDistance) ? Mathf.Max(0f, defaultWpoDisableDistance) : 0f);
+                float.IsFinite(defaultWpoDisableDistance) ? Mathf.Max(0f, defaultWpoDisableDistance) : 0f,
+                enableNaniteTessellation,
+                float.IsFinite(tessellationPixelsPerEdge) ? Mathf.Clamp(tessellationPixelsPerEdge, 1f, 32f) : VividGPUDrivenDefaults.TessellationPixelsPerEdge,
+                Mathf.Clamp(maxPatchSplitLevels, 1, VividTessellationTable.MaxPatchSplitLevels));
         }
 
         internal readonly struct GPUDrivenSettingsData
@@ -145,7 +184,10 @@ namespace VividRP.Runtime
                 bool enableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming,
                 float geometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB,
                 int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames,
-                float defaultWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance)
+                float defaultWpoDisableDistance = VividGPUDrivenDefaults.DefaultWpoDisableDistance,
+                bool enableNaniteTessellation = VividGPUDrivenDefaults.EnableNaniteTessellation,
+                float tessellationPixelsPerEdge = VividGPUDrivenDefaults.TessellationPixelsPerEdge,
+                int maxPatchSplitLevels = VividGPUDrivenDefaults.MaxPatchSplitLevels)
             {
                 this.forcedMeshLODNodeDepth = forcedMeshLODNodeDepth;
                 this.meshLODPixelError = meshLODPixelError;
@@ -155,6 +197,9 @@ namespace VividRP.Runtime
                 this.geometryStreamingBudgetMB = geometryStreamingBudgetMB;
                 this.geometryStreamingEvictionFrames = geometryStreamingEvictionFrames;
                 this.defaultWpoDisableDistance = defaultWpoDisableDistance;
+                this.enableNaniteTessellation = enableNaniteTessellation;
+                this.tessellationPixelsPerEdge = tessellationPixelsPerEdge;
+                this.maxPatchSplitLevels = maxPatchSplitLevels;
             }
 
             public readonly int forcedMeshLODNodeDepth;
@@ -165,6 +210,9 @@ namespace VividRP.Runtime
             public readonly float geometryStreamingBudgetMB;
             public readonly int geometryStreamingEvictionFrames;
             public readonly float defaultWpoDisableDistance;
+            public readonly bool enableNaniteTessellation;
+            public readonly float tessellationPixelsPerEdge;
+            public readonly int maxPatchSplitLevels;
         }
     }
 }

@@ -129,5 +129,32 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _SwVisPackedBuffer = Shader.PropertyToID(nameof(_SwVisPackedBuffer));
         public static readonly int _ForcedMeshLODNodeDepth = Shader.PropertyToID(nameof(_ForcedMeshLODNodeDepth));
         public static readonly int _MeshLODErrorThreshold = Shader.PropertyToID(nameof(_MeshLODErrorThreshold));
+
+        public static readonly int _TessellationTable_Offsets = Shader.PropertyToID(nameof(_TessellationTable_Offsets));
+        public static readonly int _TessellationTable_VertsAndIndexes = Shader.PropertyToID(nameof(_TessellationTable_VertsAndIndexes));
+        public static readonly int _SplitWorkQueueData = Shader.PropertyToID(nameof(_SplitWorkQueueData));
+        public static readonly int _SplitWorkQueueState = Shader.PropertyToID(nameof(_SplitWorkQueueState));
+        public static readonly int _PatchSplitArgs0 = Shader.PropertyToID(nameof(_PatchSplitArgs0));
+        public static readonly int _PatchSplitArgs1 = Shader.PropertyToID(nameof(_PatchSplitArgs1));
+        public static readonly int _CurrentPatchSplitArgs = Shader.PropertyToID(nameof(_CurrentPatchSplitArgs));
+        public static readonly int _NextPatchSplitArgs = Shader.PropertyToID(nameof(_NextPatchSplitArgs));
+        public static readonly int _RWVisiblePatches = Shader.PropertyToID(nameof(_RWVisiblePatches));
+        public static readonly int _RWVisiblePatchesArgs = Shader.PropertyToID(nameof(_RWVisiblePatchesArgs));
+        public static readonly int _VisiblePatches = Shader.PropertyToID(nameof(_VisiblePatches));
+        public static readonly int _VisiblePatchesArgs = Shader.PropertyToID(nameof(_VisiblePatchesArgs));
+        public static readonly int _TessSourceMeshletRequests = Shader.PropertyToID(nameof(_TessSourceMeshletRequests));
+        public static readonly int _TessSourceIndirectDrawArgs = Shader.PropertyToID(nameof(_TessSourceIndirectDrawArgs));
+        public static readonly int _TessViewMatrix = Shader.PropertyToID(nameof(_TessViewMatrix));
+        public static readonly int _TessFrustumPlanes = Shader.PropertyToID(nameof(_TessFrustumPlanes));
+        public static readonly int _TessParams = Shader.PropertyToID(nameof(_TessParams));
+        public static readonly int _TessMaxCandidatePatches = Shader.PropertyToID(nameof(_TessMaxCandidatePatches));
+        public static readonly int _TessMaxVisiblePatches = Shader.PropertyToID(nameof(_TessMaxVisiblePatches));
+        public static readonly int _TessSplitLevel = Shader.PropertyToID(nameof(_TessSplitLevel));
+        public static readonly int _TessMaxSplitLevels = Shader.PropertyToID(nameof(_TessMaxSplitLevels));
+        public static readonly int _TessSourceRasterBinBase = Shader.PropertyToID(nameof(_TessSourceRasterBinBase));
+        public static readonly int _TessSourceRasterBinCount = Shader.PropertyToID(nameof(_TessSourceRasterBinCount));
+        public static readonly int _VisibilityDepthTexture = Shader.PropertyToID(nameof(_VisibilityDepthTexture));
+        public static readonly int _VividResolveInvViewProjMatrix = Shader.PropertyToID(nameof(_VividResolveInvViewProjMatrix));
+        public static readonly int _VividResolveUseDisplacedBarycentrics = Shader.PropertyToID(nameof(_VividResolveUseDisplacedBarycentrics));
     }
 }

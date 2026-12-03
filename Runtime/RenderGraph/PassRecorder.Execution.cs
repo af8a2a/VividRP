@@ -329,6 +329,17 @@ namespace VividRP.Runtime
             gpuDrivenFrameData.swRecoveredMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwRecoveredMeshletIndirectDispatchArgsBuffer : null;
         }
 
+        internal static void SetGPUDrivenTessellationFrameData(
+            bool enabled,
+            float pixelsPerEdge,
+            int maxPatchSplitLevels)
+        {
+            var gpuDrivenFrameData = s_FrameData.GetOrCreate<VividGPUDrivenFrameData>();
+            gpuDrivenFrameData.naniteTessellationEnabled = enabled;
+            gpuDrivenFrameData.tessellationPixelsPerEdge = pixelsPerEdge;
+            gpuDrivenFrameData.maxPatchSplitLevels = maxPatchSplitLevels;
+        }
+
         internal static ContextContainer GetFrameData()
         {
             return s_FrameData;

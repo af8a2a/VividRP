@@ -19,5 +19,11 @@ namespace VividRP.Runtime.GPUDriven
         public const int GeometryStreamingEvictionFrames = 120;
         // Global WPO disable distance cap in meters (0 = no global cap; positive values fade & disable WPO past distance).
         public const float DefaultWpoDisableDistance = 0.0f;
+        // Enable UE5-style Nanite Tessellation (recursive patch splitting + micro-triangle SW rasterization) for displacement Slab materials.
+        public const bool EnableNaniteTessellation = true;
+        // Target screen-space micro-triangle edge length in pixels for Nanite Tessellation.
+        public const float TessellationPixelsPerEdge = 4.0f;
+        // Maximum recursive PatchSplit levels (1..6, matching UE 5.7.4 NANITE_TESSELLATION_MAX_PATCH_SPLIT_LEVELS).
+        public const int MaxPatchSplitLevels = 6;
     }
 }

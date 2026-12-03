@@ -170,6 +170,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private ComputeShader m_ResolveCompute;
         private LocalKeyword m_ResolveComputeVtKeyword;
+        private LocalKeywordSpace m_ResolveComputeVtKeywordSpace;
         private int m_ResolveVisibilityBufferKernel = -1;
         private int m_ClearMaterialBinningArgsKernel = -1;
         private int m_BinVisibilityTilesByProgramKernel = -1;
@@ -270,6 +271,7 @@ namespace VividRP.Runtime.RenderPass.Core
             var coreResources = PipelineResourceManager.Get<VividRPCoreResources>();
             m_ResolveCompute = coreResources?.VisibilityBufferGBufferResolveCompute;
             m_ResolveComputeVtKeyword = VividGPUDrivenSystem.ResolveTextureBackendKeyword(m_ResolveCompute);
+            m_ResolveComputeVtKeywordSpace = m_ResolveCompute != null ? m_ResolveCompute.keywordSpace : default;
             m_ResolveVisibilityBufferKernel = TryFindKernel(
                 m_ResolveCompute,
                 ResolveVisibilityBufferKernelName);
@@ -664,7 +666,10 @@ namespace VividRP.Runtime.RenderPass.Core
             VividGPUDrivenSystem system,
             Texture visibilityTexture)
         {
-            system?.ConfigureTextureBackendKeyword(m_ResolveCompute, m_ResolveComputeVtKeyword);
+            system?.ConfigureTextureBackendKeyword(
+                m_ResolveCompute,
+                ref m_ResolveComputeVtKeyword,
+                ref m_ResolveComputeVtKeywordSpace);
 
             bool hasVtBinding = false;
             VirtualTextureSpaceBinding vtBinding = default;
@@ -825,8 +830,6 @@ namespace VividRP.Runtime.RenderPass.Core
 
             // 3. DispatchIndirect only for active bins, using specialized low-VGPR kernels for Bin 0 and built-in AOT Programs 1..5.
             VividGPUDrivenSceneData sceneData = system?.SceneData;
-            IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms =
-                sceneData?.DynamicSlabPrograms;
             ulong activeDirectMask = sceneData != null
                 ? sceneData.ActiveDirectProgramBinMask
                 : ulong.MaxValue;
@@ -879,14 +882,14 @@ namespace VividRP.Runtime.RenderPass.Core
                 remainingDirectMask &= remainingDirectMask - 1ul;
                 int binIndex = VividMaterialBinningContract.FirstDirectProgramBinIndex + bitIndex;
 
-                if (TryFindDynamicSlabProgramForBin(
-                        dynamicPrograms,
+                if (sceneData != null
+                    && sceneData.TryConfigureDynamicSlabProgramForBin(
+                        system,
                         binIndex,
                         out VividDynamicSlabProgramBinding dynamicBinding))
                 {
                     RecordDynamicSlabBinnedResolveDispatch(
                         cmd,
-                        system,
                         in dynamicBinding,
                         binIndex,
                         visibilityTexture,
@@ -1019,7 +1022,6 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private void RecordDynamicSlabBinnedResolveDispatch(
             CommandBuffer cmd,
-            VividGPUDrivenSystem system,
             in VividDynamicSlabProgramBinding dynamicBinding,
             int binIndex,
             Texture visibilityTexture,
@@ -1032,7 +1034,6 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             ComputeShader slabCs = dynamicBinding.ComputeShader;
             int slabKernel = dynamicBinding.KernelIndex;
-            system?.ConfigureTextureBackendKeyword(slabCs, dynamicBinding.VirtualTextureKeyword);
             if (hasVtBinding)
             {
                 VirtualTextureFeedbackBindingUtility.BindFeedbackComputeTargets(
@@ -1059,32 +1060,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 slabKernel,
                 m_MaterialBinIndirectArgsBuffer,
                 (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(binIndex));
-        }
-
-        private static bool TryFindDynamicSlabProgramForBin(
-            IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms,
-            int binIndex,
-            out VividDynamicSlabProgramBinding binding)
-        {
-            if (dynamicPrograms != null
-                && binIndex >= VividMaterialBinningContract.FirstDirectProgramBinIndex
-                && binIndex <= VividMaterialBinningContract.MaxDirectProgramBins)
-            {
-                for (int i = 0; i < dynamicPrograms.Count; i++)
-                {
-                    VividDynamicSlabProgramBinding candidate = dynamicPrograms[i];
-                    if ((int)(uint)candidate.ProgramID == binIndex
-                        && candidate.ComputeShader != null
-                        && candidate.KernelIndex >= 0)
-                    {
-                        binding = candidate;
-                        return true;
-                    }
-                }
-            }
-
-            binding = default;
-            return false;
         }
 
         private static void ConfigurePassOwnedTarget(

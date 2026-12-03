@@ -554,12 +554,45 @@ namespace VividRP.Runtime.GPUDriven
             ComputeShader computeShader,
             in LocalKeyword cachedKeyword)
         {
-            if (computeShader == null || !cachedKeyword.isValid)
+            if (computeShader == null)
                 return;
+
+            LocalKeyword keyword = cachedKeyword;
+            if (!keyword.isValid)
+                keyword = ResolveTextureBackendKeyword(computeShader);
+            if (!keyword.isValid)
+                return;
+
+            bool expected = UsesVirtualTexture;
+            if (computeShader.IsKeywordEnabled(keyword) != expected)
+                computeShader.SetKeyword(keyword, expected);
+        }
+
+        internal bool ConfigureTextureBackendKeyword(
+            ComputeShader computeShader,
+            ref LocalKeyword cachedKeyword,
+            ref LocalKeywordSpace cachedKeywordSpace)
+        {
+            if (computeShader == null)
+                return false;
+
+            bool refreshed = false;
+            LocalKeywordSpace currentSpace = computeShader.keywordSpace;
+            if (!cachedKeyword.isValid || cachedKeywordSpace != currentSpace)
+            {
+                cachedKeyword = currentSpace.FindKeyword(VirtualTextureBackendKeyword);
+                cachedKeywordSpace = currentSpace;
+                refreshed = true;
+            }
+
+            if (!cachedKeyword.isValid)
+                return refreshed;
 
             bool expected = UsesVirtualTexture;
             if (computeShader.IsKeywordEnabled(cachedKeyword) != expected)
                 computeShader.SetKeyword(cachedKeyword, expected);
+
+            return refreshed;
         }
 
         internal static bool ScheduleCullForCamera(Camera camera, int frameIndex)

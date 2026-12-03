@@ -47,6 +47,7 @@ namespace VividRP.Runtime.GPUDriven
             ComputeShader computeShader,
             int kernelIndex,
             LocalKeyword virtualTextureKeyword,
+            LocalKeywordSpace virtualTextureKeywordSpace,
             int parameterStrideInWords,
             int resourceCount,
             bool requiresProgrammableVisibilityRaster,
@@ -58,6 +59,7 @@ namespace VividRP.Runtime.GPUDriven
             ComputeShader = computeShader;
             KernelIndex = kernelIndex;
             VirtualTextureKeyword = virtualTextureKeyword;
+            VirtualTextureKeywordSpace = virtualTextureKeywordSpace;
             ParameterStrideInWords = parameterStrideInWords;
             ResourceCount = resourceCount;
             RequiresProgrammableVisibilityRaster = requiresProgrammableVisibilityRaster;
@@ -70,6 +72,7 @@ namespace VividRP.Runtime.GPUDriven
         internal ComputeShader ComputeShader { get; }
         internal int KernelIndex { get; }
         internal LocalKeyword VirtualTextureKeyword { get; }
+        internal LocalKeywordSpace VirtualTextureKeywordSpace { get; }
         internal int ParameterStrideInWords { get; }
         internal int ResourceCount { get; }
         internal bool RequiresProgrammableVisibilityRaster { get; }
@@ -203,6 +206,7 @@ namespace VividRP.Runtime.GPUDriven
                 ? cs.FindKernel(descriptor.ResolveKernelName)
                 : -1;
             LocalKeyword vtKeyword = VividGPUDrivenSystem.ResolveTextureBackendKeyword(cs);
+            LocalKeywordSpace vtKeywordSpace = cs != null ? cs.keywordSpace : default;
             int programmableRasterBinBase = 0;
             if (descriptor.RequiresProgrammableVisibilityRaster
                 && m_ProgrammableVisibilityRasterProgramCount < MaxProgrammableRasterPrograms)
@@ -218,12 +222,79 @@ namespace VividRP.Runtime.GPUDriven
                 cs,
                 kernelIndex,
                 vtKeyword,
+                vtKeywordSpace,
                 descriptor.ParameterStrideInWords,
                 descriptor.ResourceCount,
                 descriptor.RequiresProgrammableVisibilityRaster,
                 descriptor,
                 programmableRasterBinBase));
             return programID;
+        }
+
+        internal bool TryConfigureDynamicSlabProgramForBin(
+            VividGPUDrivenSystem system,
+            int binIndex,
+            out VividDynamicSlabProgramBinding binding)
+        {
+            if (binIndex >= VividMaterialBinningContract.FirstDirectProgramBinIndex
+                && binIndex <= VividMaterialBinningContract.MaxDirectProgramBins)
+            {
+                for (int i = 0; i < m_DynamicSlabPrograms.Count; i++)
+                {
+                    VividDynamicSlabProgramBinding candidate = m_DynamicSlabPrograms[i];
+                    if ((int)(uint)candidate.ProgramID != binIndex)
+                        continue;
+
+                    ComputeShader cs = candidate.Descriptor != null && candidate.Descriptor.ResolveComputeShader != null
+                        ? candidate.Descriptor.ResolveComputeShader
+                        : candidate.ComputeShader;
+                    if (cs == null)
+                        break;
+
+                    int kernelIndex = candidate.KernelIndex;
+                    bool shaderChanged = cs != candidate.ComputeShader;
+                    if (shaderChanged || kernelIndex < 0)
+                    {
+                        string kernelName = candidate.Descriptor != null
+                            ? candidate.Descriptor.ResolveKernelName
+                            : VividSlabProgramDescriptor.DefaultResolveKernelName;
+                        kernelIndex = cs.HasKernel(kernelName) ? cs.FindKernel(kernelName) : -1;
+                    }
+
+                    if (kernelIndex < 0)
+                        break;
+
+                    LocalKeyword vtKeyword = candidate.VirtualTextureKeyword;
+                    LocalKeywordSpace vtKeywordSpace = candidate.VirtualTextureKeywordSpace;
+                    bool keywordRefreshed = system != null
+                        && system.ConfigureTextureBackendKeyword(cs, ref vtKeyword, ref vtKeywordSpace);
+
+                    if (shaderChanged || keywordRefreshed || kernelIndex != candidate.KernelIndex)
+                    {
+                        candidate = new VividDynamicSlabProgramBinding(
+                            candidate.ProgramID,
+                            candidate.Descriptor != null && candidate.Descriptor.RasterShader != null
+                                ? candidate.Descriptor.RasterShader
+                                : candidate.RasterShader,
+                            cs,
+                            kernelIndex,
+                            vtKeyword,
+                            vtKeywordSpace,
+                            candidate.ParameterStrideInWords,
+                            candidate.ResourceCount,
+                            candidate.RequiresProgrammableVisibilityRaster,
+                            candidate.Descriptor,
+                            candidate.ProgrammableRasterBinBase);
+                        m_DynamicSlabPrograms[i] = candidate;
+                    }
+
+                    binding = candidate;
+                    return true;
+                }
+            }
+
+            binding = default;
+            return false;
         }
 
         internal int ProgrammableVisibilityRasterProgramCount => m_ProgrammableVisibilityRasterProgramCount;

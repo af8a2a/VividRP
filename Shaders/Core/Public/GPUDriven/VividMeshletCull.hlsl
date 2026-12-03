@@ -1,7 +1,7 @@
 #ifndef VIVID_MESHLET_CULL_INCLUDED
 #define VIVID_MESHLET_CULL_INCLUDED
 
-#include "VividInstanceFrustumCull.hlsli"
+#include "VividInstanceFrustumCull.hlsl"
 
 VividInstanceCullBounds VividBuildMeshletCullBounds(float4 sphereOS, float4x4 objectToWorld)
 {

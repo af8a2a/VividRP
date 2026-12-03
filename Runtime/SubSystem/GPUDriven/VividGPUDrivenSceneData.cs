@@ -103,6 +103,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<VividTerrainMaterialData> m_TerrainMaterials = new();
         private readonly List<VividTerrainLayerGPUData> m_TerrainLayers = new();
         private readonly List<VividMeshLODNodePacked> m_MeshLODNodes = new();
+        private readonly List<uint> m_MeshLODStreamingFeedbackMap = new();
         private readonly List<VividMeshLODGroup> m_MeshLODGroups = new();
         private readonly List<VividMeshLODGroupPacked> m_PackedMeshLODGroups = new();
         private readonly List<VividMeshLODGroupOverflow> m_MeshLODGroupOverflow = new();
@@ -475,6 +476,10 @@ namespace VividRP.Runtime.GPUDriven
 
         internal List<VividMeshLODNodePacked> MutableMeshLODNodes => m_MeshLODNodes;
 
+        internal List<uint> MutableMeshLODStreamingFeedbackMap => m_MeshLODStreamingFeedbackMap;
+
+        public IReadOnlyList<uint> MeshLODStreamingFeedbackMap => m_MeshLODStreamingFeedbackMap;
+
         internal List<VividMeshLODGroup> MutableMeshLODGroups => m_MeshLODGroups;
         internal List<VividMeshLODGroupPacked> MutablePackedMeshLODGroups => m_PackedMeshLODGroups;
         internal List<VividMeshLODGroupOverflow> MutableMeshLODGroupOverflow => m_MeshLODGroupOverflow;
@@ -733,6 +738,7 @@ namespace VividRP.Runtime.GPUDriven
         {
             ClearDynamic();
             m_MeshLODNodes.Clear();
+            m_MeshLODStreamingFeedbackMap.Clear();
             m_MeshLODGroups.Clear();
             m_PackedMeshLODGroups.Clear();
             m_MeshLODGroupOverflow.Clear();

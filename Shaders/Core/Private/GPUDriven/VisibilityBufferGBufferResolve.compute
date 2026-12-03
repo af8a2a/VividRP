@@ -3,6 +3,12 @@
 #pragma kernel ClearMaterialBinningArgs
 #pragma kernel BinVisibilityTilesByProgram
 #pragma kernel ResolveVisibilityBufferBinned
+#pragma kernel ResolveVisibilityBufferBinEmpty VIVID_RESOLVE_BIN_EMPTY
+#pragma kernel ResolveVisibilityBufferBinProgram1 VIVID_RESOLVE_FIXED_PROGRAM_ID=1
+#pragma kernel ResolveVisibilityBufferBinProgram2 VIVID_RESOLVE_FIXED_PROGRAM_ID=2
+#pragma kernel ResolveVisibilityBufferBinProgram3 VIVID_RESOLVE_FIXED_PROGRAM_ID=3
+#pragma kernel ResolveVisibilityBufferBinProgram4 VIVID_RESOLVE_FIXED_PROGRAM_ID=4
+#pragma kernel ResolveVisibilityBufferBinProgram5 VIVID_RESOLVE_FIXED_PROGRAM_ID=5
 #pragma multi_compile _ PROBE_VOLUMES_L1 PROBE_VOLUMES_L2
 #pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
 
@@ -354,11 +360,15 @@ void ResolveSurfaceData(
     VividAOTDeferredExportContract deferredExportContract = (VividAOTDeferredExportContract)0;
     VividAOTSurfaceProgramOutput aotSurfaceOutput = (VividAOTSurfaceProgramOutput)0;
     bool dispatchedAOTSurface = false;
+    VividMaterialRuntimeHeader evalRuntimeHeader = triangleData.materialRuntimeHeader;
+    #if defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+    evalRuntimeHeader.ProgramID = (uint)VIVID_RESOLVE_FIXED_PROGRAM_ID;
+    #endif
     if (triangleData.materialProgramID != VIVIDMATERIALPROGRAMID_INVALID
         && triangleData.materialProgramFailed == 0u)
     {
         dispatchedAOTSurface = VividTryEvaluateAOTSurfaceProgram(
-            triangleData.materialRuntimeHeader,
+            evalRuntimeHeader,
             triangleData.materialProgramData,
             aotContext,
             deferredExportContract,
@@ -844,3 +854,76 @@ void ResolveVisibilityBufferBinned(
 
     ResolvePixelVisibility(pixelCoord, visValue);
 }
+
+#if defined(VIVID_RESOLVE_BIN_EMPTY)
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinEmpty(
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint packedTile = _MaterialBinTileListSRV[VIVID_MATERIAL_BIN_EMPTY * _MaterialBinTileStride + groupId.x];
+    uint2 tileCoord = uint2(packedTile & 0xFFFFu, packedTile >> 16u);
+    uint2 pixelCoord = tileCoord * VIVID_RESOLVE_GROUP_SIZE + groupThreadId.xy;
+    if (pixelCoord.x >= (uint)_ResolveOutputSize.x || pixelCoord.y >= (uint)_ResolveOutputSize.y)
+        return;
+
+    float2 screenUV = (float2(pixelCoord) + 0.5f) * _ResolveOutputSize.zw;
+    VividVisibilityBufferValue visValue;
+    if (!TryLoadVisibilityValue(screenUV, visValue))
+    {
+        WriteEmptyPixel(pixelCoord);
+    }
+}
+#endif
+
+#if defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+void ResolveVisibilityBufferFixedProgram(uint3 groupId, uint3 groupThreadId)
+{
+    const uint fixedBin = (uint)VIVID_RESOLVE_FIXED_PROGRAM_ID;
+    uint packedTile = _MaterialBinTileListSRV[fixedBin * _MaterialBinTileStride + groupId.x];
+    uint2 tileCoord = uint2(packedTile & 0xFFFFu, packedTile >> 16u);
+    uint2 pixelCoord = tileCoord * VIVID_RESOLVE_GROUP_SIZE + groupThreadId.xy;
+    if (pixelCoord.x >= (uint)_ResolveOutputSize.x || pixelCoord.y >= (uint)_ResolveOutputSize.y)
+        return;
+
+    VividVisibilityBufferValue visValue;
+    bool hasVis;
+    uint bin = ClassifyVisibilityPixelMaterialBin(pixelCoord, visValue, hasVis);
+    if (bin != fixedBin)
+        return;
+
+    ResolvePixelVisibility(pixelCoord, visValue);
+}
+
+#if VIVID_RESOLVE_FIXED_PROGRAM_ID == 1
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinProgram1(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveVisibilityBufferFixedProgram(groupId, groupThreadId);
+}
+#elif VIVID_RESOLVE_FIXED_PROGRAM_ID == 2
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinProgram2(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveVisibilityBufferFixedProgram(groupId, groupThreadId);
+}
+#elif VIVID_RESOLVE_FIXED_PROGRAM_ID == 3
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinProgram3(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveVisibilityBufferFixedProgram(groupId, groupThreadId);
+}
+#elif VIVID_RESOLVE_FIXED_PROGRAM_ID == 4
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinProgram4(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveVisibilityBufferFixedProgram(groupId, groupThreadId);
+}
+#elif VIVID_RESOLVE_FIXED_PROGRAM_ID == 5
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinProgram5(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveVisibilityBufferFixedProgram(groupId, groupThreadId);
+}
+#endif
+#endif

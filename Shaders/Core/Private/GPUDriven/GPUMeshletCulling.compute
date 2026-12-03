@@ -24,7 +24,7 @@
 #pragma require native16bit
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshletCull.hlsli"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshletCull.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl"
 #if defined(VIVID_VSM_EARLY_CULL)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapProjection.hlsl"
@@ -59,7 +59,8 @@ RWStructuredBuffer<uint> _RecoveredRendererListMeshletCounts;
 RWByteAddressBuffer _RecoveredMeshletIndirectDrawArgs;
 
 // Micro-polygon compute software rasterization buffers & parameters.
-StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
+StructuredBuffer<uint2> _SharedVertexPositionBuffer;
+StructuredBuffer<VividMeshletPositionQuant> _SharedMeshletPositionQuantBuffer;
 ByteAddressBuffer _SharedIndexBuffer;
 RWStructuredBuffer<VividMeshletRenderRequestPacked> _SwVisibleMeshletRenderRequests;
 RWStructuredBuffer<uint> _SwVisibleMeshletCounter;
@@ -644,12 +645,15 @@ void RunSoftwareRasterMeshlet(const uint requestIndex, const uint groupThreadID,
 
     const VividInstanceMeshletCullData instanceData = PullInstanceMeshletCullData(renderRequest.InstanceID_LOD);
     const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
+    const VividMeshletPositionQuant posQuant = _SharedMeshletPositionQuantBuffer[renderRequest.MeshletID];
     const uint vertexCount = min(meshlet.VertexCount, (uint)MAX_MESHLET_VERTICES);
     const uint triangleCount = min(meshlet.TriangleCount, (uint)MAX_MESHLET_TRIANGLES);
 
     if (groupThreadID < vertexCount)
     {
-        const float3 posOS = DecodeVividMeshletPosition(_SharedVertexBuffer[meshlet.VertexOffset + groupThreadID]);
+        const float3 posOS = DecodeVividMeshletQuantizedPosition(
+            _SharedVertexPositionBuffer[meshlet.VertexOffset + groupThreadID],
+            posQuant);
         const float3 posWS = TransformPosition(instanceData.ObjectToWorldMatrix, posOS);
         const float4 clip = mul(_SwRasterViewProjectionMatrix, float4(posWS, 1.0f));
         const float invW = clip.w > 1e-6f ? rcp(clip.w) : 0.0f;

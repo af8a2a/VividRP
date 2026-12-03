@@ -23,12 +23,17 @@ namespace VividRP.Runtime.GPUDriven
         private GraphicsBuffer m_TerrainMaterialDataBuffer;
         private GraphicsBuffer m_TerrainLayerDataBuffer;
         private GraphicsBuffer m_MeshLODNodesBuffer;
+        private GraphicsBuffer m_MeshLODStreamingFeedbackMapBuffer;
         private GraphicsBuffer m_MeshLODGroupsBuffer;
         private GraphicsBuffer m_MeshLODGroupOverflowBuffer;
         private GraphicsBuffer m_MeshletsBuffer;
         private GraphicsBuffer m_SharedVertexBuffer;
+        private GraphicsBuffer m_SharedVertexPositionBuffer;
+        private GraphicsBuffer m_SharedMeshletPositionQuantBuffer;
         private GraphicsBuffer m_SharedIndexBuffer;
         private byte[] m_PaddedIndexUploadData = Array.Empty<byte>();
+        private readonly List<uint2> m_ScratchPackedPositions = new();
+        private readonly List<VividMeshletPositionQuant> m_ScratchMeshletPositionQuants = new();
         private bool m_IsDisposed;
         internal readonly VirtualShadowMap.VirtualShadowMapLODHierarchy VSMLODHierarchy = new();
         internal readonly VirtualShadowMap.VirtualShadowMapGeometryBounds VSMGeometryBounds = new();
@@ -59,6 +64,8 @@ namespace VividRP.Runtime.GPUDriven
 
         public GraphicsBuffer MeshLODNodesBuffer => m_MeshLODNodesBuffer;
 
+        public GraphicsBuffer MeshLODStreamingFeedbackMapBuffer => m_MeshLODStreamingFeedbackMapBuffer;
+
         public GraphicsBuffer MeshLODGroupsBuffer => m_MeshLODGroupsBuffer;
         public GraphicsBuffer MeshLODGroupOverflowBuffer => m_MeshLODGroupOverflowBuffer;
 
@@ -67,6 +74,10 @@ namespace VividRP.Runtime.GPUDriven
         public GraphicsBuffer MeshletsBuffer => m_MeshletsBuffer;
 
         public GraphicsBuffer SharedVertexBuffer => m_SharedVertexBuffer;
+
+        public GraphicsBuffer SharedVertexPositionBuffer => m_SharedVertexPositionBuffer;
+
+        public GraphicsBuffer SharedMeshletPositionQuantBuffer => m_SharedMeshletPositionQuantBuffer;
 
         public GraphicsBuffer SharedIndexBuffer => m_SharedIndexBuffer;
 
@@ -242,6 +253,12 @@ namespace VividRP.Runtime.GPUDriven
                     "VividGPUDriven_MeshLODNodes"
                 );
                 UploadStructuredBuffer(
+                    ref m_MeshLODStreamingFeedbackMapBuffer,
+                    sceneData.MutableMeshLODStreamingFeedbackMap,
+                    sizeof(uint),
+                    "VividGPUDriven_MeshLODStreamingFeedbackMap"
+                );
+                UploadStructuredBuffer(
                     ref m_MeshletsBuffer,
                     sceneData.MutableMeshlets,
                     UnsafeUtility.SizeOf<VividMeshlet>(),
@@ -252,6 +269,23 @@ namespace VividRP.Runtime.GPUDriven
                     sceneData.MutableVertices,
                     UnsafeUtility.SizeOf<VividMeshletVertex>(),
                     "VividGPUDriven_SharedVertices"
+                );
+                VividMeshletPositionQuantizer.Build(
+                    sceneData.MutableMeshlets,
+                    sceneData.MutableVertices,
+                    m_ScratchPackedPositions,
+                    m_ScratchMeshletPositionQuants);
+                UploadStructuredBuffer(
+                    ref m_SharedVertexPositionBuffer,
+                    m_ScratchPackedPositions,
+                    UnsafeUtility.SizeOf<uint2>(),
+                    "VividGPUDriven_SharedVertexPositions"
+                );
+                UploadStructuredBuffer(
+                    ref m_SharedMeshletPositionQuantBuffer,
+                    m_ScratchMeshletPositionQuants,
+                    UnsafeUtility.SizeOf<VividMeshletPositionQuant>(),
+                    "VividGPUDriven_SharedMeshletPositionQuants"
                 );
                 UploadRawIndexBuffer(sceneData.MutableIndices);
             }
@@ -300,6 +334,8 @@ namespace VividRP.Runtime.GPUDriven
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._MeshLODGroupOverflow, MeshLODGroupOverflowBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._Meshlets, MeshletsBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._SharedVertexBuffer, SharedVertexBuffer);
+            cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._SharedVertexPositionBuffer, SharedVertexPositionBuffer);
+            cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._SharedMeshletPositionQuantBuffer, SharedMeshletPositionQuantBuffer);
             cmd.SetGlobalBuffer(VividGPUDrivenShaderIDs._SharedIndexBuffer, SharedIndexBuffer);
 
             cmd.SetGlobalInteger(VividGPUDrivenShaderIDs._InstanceDataCount, InstanceCount);
@@ -352,11 +388,14 @@ namespace VividRP.Runtime.GPUDriven
             m_TerrainMaterialDataBuffer?.Dispose();
             m_TerrainLayerDataBuffer?.Dispose();
             m_MeshLODNodesBuffer?.Dispose();
+            m_MeshLODStreamingFeedbackMapBuffer?.Dispose();
             m_MeshLODGroupsBuffer?.Dispose();
             m_MeshLODGroupOverflowBuffer?.Dispose();
             MeshLODGroupCount = 0;
             m_MeshletsBuffer?.Dispose();
             m_SharedVertexBuffer?.Dispose();
+            m_SharedVertexPositionBuffer?.Dispose();
+            m_SharedMeshletPositionQuantBuffer?.Dispose();
             m_SharedIndexBuffer?.Dispose();
 
             m_InstanceDataBuffer = null;
@@ -371,11 +410,16 @@ namespace VividRP.Runtime.GPUDriven
             m_TerrainMaterialDataBuffer = null;
             m_TerrainLayerDataBuffer = null;
             m_MeshLODNodesBuffer = null;
+            m_MeshLODStreamingFeedbackMapBuffer = null;
             m_MeshLODGroupsBuffer = null;
             m_MeshLODGroupOverflowBuffer = null;
             m_MeshletsBuffer = null;
             m_SharedVertexBuffer = null;
+            m_SharedVertexPositionBuffer = null;
+            m_SharedMeshletPositionQuantBuffer = null;
             m_SharedIndexBuffer = null;
+            m_ScratchPackedPositions.Clear();
+            m_ScratchMeshletPositionQuants.Clear();
             m_PaddedIndexUploadData = Array.Empty<byte>();
             m_IsDisposed = true;
         }
@@ -472,6 +516,8 @@ namespace VividRP.Runtime.GPUDriven
                    !IsStructuredBufferCompatible(m_MeshLODGroupOverflowBuffer, sceneData.MeshLODGroupOverflow.Count, UnsafeUtility.SizeOf<VividMeshLODGroupOverflow>()) ||
                    !IsStructuredBufferCompatible(m_MeshletsBuffer, sceneData.MeshletCount, UnsafeUtility.SizeOf<VividMeshlet>()) ||
                    !IsStructuredBufferCompatible(m_SharedVertexBuffer, sceneData.VertexCount, UnsafeUtility.SizeOf<VividMeshletVertex>()) ||
+                   !IsStructuredBufferCompatible(m_SharedVertexPositionBuffer, sceneData.VertexCount, UnsafeUtility.SizeOf<uint2>()) ||
+                   !IsStructuredBufferCompatible(m_SharedMeshletPositionQuantBuffer, sceneData.MeshletCount, UnsafeUtility.SizeOf<VividMeshletPositionQuant>()) ||
                    !IsRawBufferCompatible(m_SharedIndexBuffer, sceneData.IndexCount);
         }
 

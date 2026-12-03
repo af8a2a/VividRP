@@ -25,7 +25,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma use_dxc
-            #pragma shader_feature_local_fragment _ALPHATEST_ON
+            #pragma shader_feature_local _ALPHATEST_ON
             #pragma multi_compile_local_fragment _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
 
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
@@ -41,7 +41,11 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             #include "UnityIndirect.cginc"
 
             StructuredBuffer<VividMeshletRenderRequestPacked> _VisibleMeshletRenderRequests;
+            StructuredBuffer<uint2> _SharedVertexPositionBuffer;
+            StructuredBuffer<VividMeshletPositionQuant> _SharedMeshletPositionQuantBuffer;
+            #ifdef _ALPHATEST_ON
             StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
+            #endif
             ByteAddressBuffer _SharedIndexBuffer;
 
 
@@ -109,8 +113,11 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 }
 
                 const uint vertexIndex = PullIndex(meshlet, vertexID);
-                const VividMeshletVertex packedVertex = _SharedVertexBuffer[meshlet.VertexOffset + vertexIndex];
-                const float3 positionOS = DecodeVividMeshletPosition(packedVertex);
+                const uint sharedVertexIndex = meshlet.VertexOffset + vertexIndex;
+                const VividMeshletPositionQuant posQuant = _SharedMeshletPositionQuantBuffer[renderRequest.MeshletID];
+                const float3 positionOS = DecodeVividMeshletQuantizedPosition(
+                    _SharedVertexPositionBuffer[sharedVertexIndex],
+                    posQuant);
 
                 output.positionCS = TransformWorldToHClip(TransformPosition(objectToWorldMatrix, positionOS));
 
@@ -120,7 +127,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 visibilityBufferValue.IndexID = vertexID;
                 output.visibilityValue = PackVisibilityBufferValue(visibilityBufferValue);
                 #ifdef _ALPHATEST_ON
-                output.uv0 = DecodeVividMeshletUV(packedVertex);
+                output.uv0 = DecodeVividMeshletUV(_SharedVertexBuffer[sharedVertexIndex]);
                 #endif
 
                 return output;

@@ -11,5 +11,11 @@ namespace VividRP.Runtime.GPUDriven
         public const bool EnableSoftwareRasterization = true;
         // Maximum projected screen-space bounding-box extent (in pixels) eligible for SW rasterization.
         public const float SoftwareRasterMaxClusterPixels = 32.0f;
+        // Enable GPU-feedback MeshLOD geometry residency streaming (root LOD 0 always resident).
+        public const bool EnableGeometryStreaming = false;
+        // Target GPU VRAM budget (in MiB) for resident MeshLOD geometry pages when streaming is active.
+        public const float GeometryStreamingBudgetMB = 256.0f;
+        // Idle frames before unused fine MeshLOD levels are eligible for LRU eviction back toward root LOD 0.
+        public const int GeometryStreamingEvictionFrames = 120;
     }
 }

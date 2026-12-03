@@ -24,6 +24,18 @@ namespace VividRP.Runtime
         public ClampedFloatParameter softwareRasterMaxClusterPixels =
             new(VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels, 0f, 128f);
 
+        [Tooltip("Enable GPU-feedback driven MeshLOD geometry streaming with root LOD 0 always resident.")]
+        public BoolParameter enableGeometryStreaming =
+            new(VividGPUDrivenDefaults.EnableGeometryStreaming);
+
+        [Tooltip("Resident GPU geometry streaming budget in MiB (fine LOD pages are LRU-evicted above this budget).")]
+        public ClampedFloatParameter geometryStreamingBudgetMB =
+            new(VividGPUDrivenDefaults.GeometryStreamingBudgetMB, 16f, 4096f);
+
+        [Tooltip("Number of idle frames before unused fine MeshLOD levels are eligible for LRU eviction.")]
+        public ClampedIntParameter geometryStreamingEvictionFrames =
+            new(VividGPUDrivenDefaults.GeometryStreamingEvictionFrames, 10, 600);
+
         [Obsolete("Use meshLODPixelError. The legacy heuristic threshold has been replaced by a pixel budget.")]
         public MinFloatParameter meshLODErrorThreshold
         {
@@ -37,7 +49,10 @@ namespace VividRP.Runtime
                 && ((forcedMeshLODNodeDepth != null && forcedMeshLODNodeDepth.overrideState)
                     || (meshLODPixelError != null && meshLODPixelError.overrideState)
                     || (enableSoftwareRasterization != null && enableSoftwareRasterization.overrideState)
-                    || (softwareRasterMaxClusterPixels != null && softwareRasterMaxClusterPixels.overrideState));
+                    || (softwareRasterMaxClusterPixels != null && softwareRasterMaxClusterPixels.overrideState)
+                    || (enableGeometryStreaming != null && enableGeometryStreaming.overrideState)
+                    || (geometryStreamingBudgetMB != null && geometryStreamingBudgetMB.overrideState)
+                    || (geometryStreamingEvictionFrames != null && geometryStreamingEvictionFrames.overrideState));
         }
 
         internal static GPUDrivenSettingsData ResolveSettings(GPUDrivenSettingsVolume volume)
@@ -46,6 +61,9 @@ namespace VividRP.Runtime
             float meshLODPixelError = VividGPUDrivenDefaults.MeshLODErrorThreshold;
             bool enableSoftwareRasterization = VividGPUDrivenDefaults.EnableSoftwareRasterization;
             float softwareRasterMaxClusterPixels = VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels;
+            bool enableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming;
+            float geometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB;
+            int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames;
 
             if (volume == null || !volume.active)
             {
@@ -53,7 +71,10 @@ namespace VividRP.Runtime
                     forcedMeshLODNodeDepth,
                     meshLODPixelError,
                     enableSoftwareRasterization,
-                    softwareRasterMaxClusterPixels);
+                    softwareRasterMaxClusterPixels,
+                    enableGeometryStreaming,
+                    geometryStreamingBudgetMB,
+                    geometryStreamingEvictionFrames);
             }
 
             if (volume.forcedMeshLODNodeDepth != null && volume.forcedMeshLODNodeDepth.overrideState)
@@ -76,11 +97,29 @@ namespace VividRP.Runtime
                 softwareRasterMaxClusterPixels = volume.softwareRasterMaxClusterPixels.value;
             }
 
+            if (volume.enableGeometryStreaming != null && volume.enableGeometryStreaming.overrideState)
+            {
+                enableGeometryStreaming = volume.enableGeometryStreaming.value;
+            }
+
+            if (volume.geometryStreamingBudgetMB != null && volume.geometryStreamingBudgetMB.overrideState)
+            {
+                geometryStreamingBudgetMB = volume.geometryStreamingBudgetMB.value;
+            }
+
+            if (volume.geometryStreamingEvictionFrames != null && volume.geometryStreamingEvictionFrames.overrideState)
+            {
+                geometryStreamingEvictionFrames = volume.geometryStreamingEvictionFrames.value;
+            }
+
             return new GPUDrivenSettingsData(
                 forcedMeshLODNodeDepth,
                 Mathf.Max(0f, meshLODPixelError),
                 enableSoftwareRasterization,
-                Mathf.Clamp(softwareRasterMaxClusterPixels, 0f, 128f));
+                Mathf.Clamp(softwareRasterMaxClusterPixels, 0f, 128f),
+                enableGeometryStreaming,
+                Mathf.Clamp(geometryStreamingBudgetMB, 16f, 4096f),
+                Mathf.Clamp(geometryStreamingEvictionFrames, 10, 600));
         }
 
         internal readonly struct GPUDrivenSettingsData
@@ -89,18 +128,27 @@ namespace VividRP.Runtime
                 int forcedMeshLODNodeDepth,
                 float meshLODPixelError,
                 bool enableSoftwareRasterization = VividGPUDrivenDefaults.EnableSoftwareRasterization,
-                float softwareRasterMaxClusterPixels = VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels)
+                float softwareRasterMaxClusterPixels = VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels,
+                bool enableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming,
+                float geometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB,
+                int geometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames)
             {
                 this.forcedMeshLODNodeDepth = forcedMeshLODNodeDepth;
                 this.meshLODPixelError = meshLODPixelError;
                 this.enableSoftwareRasterization = enableSoftwareRasterization;
                 this.softwareRasterMaxClusterPixels = softwareRasterMaxClusterPixels;
+                this.enableGeometryStreaming = enableGeometryStreaming;
+                this.geometryStreamingBudgetMB = geometryStreamingBudgetMB;
+                this.geometryStreamingEvictionFrames = geometryStreamingEvictionFrames;
             }
 
             public readonly int forcedMeshLODNodeDepth;
             public readonly float meshLODPixelError;
             public readonly bool enableSoftwareRasterization;
             public readonly float softwareRasterMaxClusterPixels;
+            public readonly bool enableGeometryStreaming;
+            public readonly float geometryStreamingBudgetMB;
+            public readonly int geometryStreamingEvictionFrames;
         }
     }
 }

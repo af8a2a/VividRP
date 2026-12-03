@@ -43,6 +43,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly VividGPUDrivenBufferSet m_BufferSet;
         private readonly VividGPUDrivenCullingDispatcher m_CullingDispatcher;
         private readonly VividGPUDrivenSceneDataBuilder m_SceneDataBuilder;
+        private readonly VividGeometryStreamingManager m_GeometryStreamingManager;
         private readonly VividPrimitiveSceneAdapter m_PrimitiveSceneAdapter;
         private readonly VividPrimitiveSceneBufferSet m_PrimitiveSceneBufferSet;
         private readonly VividPrimitiveDrawSetSystem m_PrimitiveDrawSetSystem;
@@ -131,6 +132,7 @@ namespace VividRP.Runtime.GPUDriven
             m_BufferSet = new VividGPUDrivenBufferSet();
             m_CullingDispatcher = new VividGPUDrivenCullingDispatcher();
             m_SceneDataBuilder = sceneDataBuilder ?? throw new ArgumentNullException(nameof(sceneDataBuilder));
+            m_GeometryStreamingManager = new VividGeometryStreamingManager();
             SceneData = new VividGPUDrivenSceneData();
             PrimitiveScene = new VividPrimitiveScene();
             m_PrimitiveSceneAdapter = new VividPrimitiveSceneAdapter();
@@ -143,6 +145,9 @@ namespace VividRP.Runtime.GPUDriven
             MeshLODErrorThreshold = VividGPUDrivenCullingContextUtility.DefaultMeshLODErrorThreshold;
             EnableSoftwareRasterization = VividGPUDrivenDefaults.EnableSoftwareRasterization;
             SoftwareRasterMaxClusterPixels = VividGPUDrivenDefaults.SoftwareRasterMaxClusterPixels;
+            EnableGeometryStreaming = VividGPUDrivenDefaults.EnableGeometryStreaming;
+            GeometryStreamingBudgetMB = VividGPUDrivenDefaults.GeometryStreamingBudgetMB;
+            GeometryStreamingEvictionFrames = VividGPUDrivenDefaults.GeometryStreamingEvictionFrames;
         }
 
         private static BackendConfiguration CreateDefaultBackendConfiguration()
@@ -436,6 +441,8 @@ namespace VividRP.Runtime.GPUDriven
 
         internal VividGPUDrivenCullingBuffers CullingBufferSet => m_CullingDispatcher.BufferSet;
 
+        internal VividGeometryStreamingManager GeometryStreamingManager => m_GeometryStreamingManager;
+
         public int ForcedMeshLODNodeDepth { get; set; }
 
         /// <summary>Maximum projected error in pixels; shadow clipmap mode uses texels.</summary>
@@ -444,6 +451,12 @@ namespace VividRP.Runtime.GPUDriven
         public bool EnableSoftwareRasterization { get; set; }
 
         public float SoftwareRasterMaxClusterPixels { get; set; }
+
+        public bool EnableGeometryStreaming { get; set; }
+
+        public float GeometryStreamingBudgetMB { get; set; }
+
+        public int GeometryStreamingEvictionFrames { get; set; }
 
         public GraphicsBuffer VisibleMeshletRenderRequestsBuffer => m_CullingDispatcher.BufferSet.VisibleMeshletRenderRequestsBuffer;
 
@@ -650,6 +663,19 @@ namespace VividRP.Runtime.GPUDriven
                         m_LegacyBindlessBackend.PrepareFrame();
                 }
 
+                if (EnableGeometryStreaming)
+                {
+                    long budgetBytes = (long)(Mathf.Max(1.0f, GeometryStreamingBudgetMB) * (1024.0f * 1024.0f));
+                    m_GeometryStreamingManager.PollCompletedReadbackAndUpdate(
+                        frameIndex,
+                        budgetBytes,
+                        Mathf.Max(1, GeometryStreamingEvictionFrames));
+                }
+                else
+                {
+                    m_GeometryStreamingManager.PromoteAllToFullResidency();
+                }
+
                 bool usePrimitiveSceneDirect = UsePrimitiveSceneDirect;
                 bool staticDataChanged;
                 bool materialDataChanged;
@@ -662,7 +688,10 @@ namespace VividRP.Runtime.GPUDriven
                         m_TextureBackend,
                         out materialDataChanged,
                         out instanceDataChanged,
-                        skipInstanceOnlyRebuild: usePrimitiveSceneDirect
+                        skipInstanceOnlyRebuild: usePrimitiveSceneDirect,
+                        geometryStreamingManager: m_GeometryStreamingManager,
+                        enableGeometryStreaming: EnableGeometryStreaming,
+                        frameIndex: frameIndex
                     );
                 }
 
@@ -937,7 +966,10 @@ namespace VividRP.Runtime.GPUDriven
                     PrimitiveScene,
                     m_PrimitiveSceneBufferSet,
                     UsePrimitiveSceneDirect,
-                    softwareRasterParameters
+                    softwareRasterParameters,
+                    EnableGeometryStreaming && passMask == VividInstancePassMask.Main
+                        ? m_GeometryStreamingManager
+                        : null
                 );
             }
 
@@ -1102,6 +1134,7 @@ namespace VividRP.Runtime.GPUDriven
             PrimitiveScene.Dispose();
             m_BufferSet.Dispose();
             m_PrimitiveSceneBufferSet.Dispose();
+            m_GeometryStreamingManager.Dispose();
             m_CullingDispatcher.Dispose();
             m_ShadowCullingDispatcher?.Dispose();
             m_ShadowCullingDispatcher = null;
@@ -1384,6 +1417,9 @@ namespace VividRP.Runtime.GPUDriven
             gpuDrivenSystem.MeshLODErrorThreshold = settings.meshLODPixelError;
             gpuDrivenSystem.EnableSoftwareRasterization = settings.enableSoftwareRasterization;
             gpuDrivenSystem.SoftwareRasterMaxClusterPixels = settings.softwareRasterMaxClusterPixels;
+            gpuDrivenSystem.EnableGeometryStreaming = settings.enableGeometryStreaming;
+            gpuDrivenSystem.GeometryStreamingBudgetMB = settings.geometryStreamingBudgetMB;
+            gpuDrivenSystem.GeometryStreamingEvictionFrames = settings.geometryStreamingEvictionFrames;
         }
 
         internal static Camera ResolveCullingCameraForDebug(Camera renderingCamera)

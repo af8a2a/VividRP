@@ -745,7 +745,8 @@ namespace VividRP.Runtime.RenderPass.Core
             if (sceneBuffers == null
                 || sceneBuffers.InstanceDataBuffer == null
                 || sceneBuffers.MeshletsBuffer == null
-                || sceneBuffers.SharedVertexBuffer == null
+                || sceneBuffers.SharedVertexPositionBuffer == null
+                || sceneBuffers.SharedMeshletPositionQuantBuffer == null
                 || sceneBuffers.SharedIndexBuffer == null)
             {
                 return;
@@ -841,8 +842,13 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeBufferParam(
                 m_MeshletCullingCompute,
                 kernel,
-                VividGPUDrivenShaderIDs._SharedVertexBuffer,
-                sceneBuffers.SharedVertexBuffer);
+                VividGPUDrivenShaderIDs._SharedVertexPositionBuffer,
+                sceneBuffers.SharedVertexPositionBuffer);
+            cmd.SetComputeBufferParam(
+                m_MeshletCullingCompute,
+                kernel,
+                VividGPUDrivenShaderIDs._SharedMeshletPositionQuantBuffer,
+                sceneBuffers.SharedMeshletPositionQuantBuffer);
             cmd.SetComputeBufferParam(
                 m_MeshletCullingCompute,
                 kernel,

@@ -10,8 +10,25 @@
 #define VIVID_MATERIAL_PROGRAM_KNOWN_FAILURE 2u
 #define VIVID_MAX_MESHLET_INDICES MAX_MESHLET_INDICES
 #define VIVID_INVALID_FORCED_MESH_LOD_NODE_DEPTH 0xffffffffu
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshletDecode.hlsli"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshLODError.hlsli"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshletDecode.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMeshLODError.hlsl"
+
+struct VividMeshletPositionQuant
+{
+    int3 OriginGrid;
+    float Step;
+};
+
+static const uint VIVID_MESHLET_POS_QUANT_MASK = 0x1FFFFFu;
+
+float3 DecodeVividMeshletQuantizedPosition(const uint2 packedPos, const VividMeshletPositionQuant quant)
+{
+    const uint qx = packedPos.x & VIVID_MESHLET_POS_QUANT_MASK;
+    const uint qy = (packedPos.x >> 21u) | ((packedPos.y & 0x3FFu) << 11u);
+    const uint qz = (packedPos.y >> 10u) & VIVID_MESHLET_POS_QUANT_MASK;
+    const int3 globalGrid = quant.OriginGrid + int3(qx, qy, qz);
+    return float3(globalGrid) * quant.Step;
+}
 
 static const uint VIVID_INDIRECT_DRAW_ARGS_STRIDE = 16u;
 static const uint VIVID_INDIRECT_DRAW_ARGS_VERTEX_COUNT_OFFSET = 0u;

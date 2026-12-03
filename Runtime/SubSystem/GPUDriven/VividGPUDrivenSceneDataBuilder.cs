@@ -138,6 +138,11 @@ namespace VividRP.Runtime.GPUDriven
         private uint m_PreviousGraphGlobalContentRevision;
         private uint m_PreviousVirtualTextureGlobalContentRevision;
         private uint m_PreviousFrozenCatalogGlobalRevision;
+        private bool m_PreviousGeometryStreamingEnabled;
+        private uint m_PreviousGeometryStreamingResidencyRevision;
+        private VividGeometryStreamingManager m_ActiveGeometryStreamingManager;
+        private bool m_ActiveGeometryStreamingEnabled;
+        private int m_ActiveGeometryStreamingFrameIndex;
 
         public bool Build(
             VividGPUDrivenSceneData sceneData,
@@ -181,7 +186,10 @@ namespace VividRP.Runtime.GPUDriven
             IGPUDrivenTextureBackend textureBackend,
             out bool materialDataChanged,
             out bool instanceDataChanged,
-            bool skipInstanceOnlyRebuild
+            bool skipInstanceOnlyRebuild,
+            VividGeometryStreamingManager geometryStreamingManager = null,
+            bool enableGeometryStreaming = false,
+            int frameIndex = 0
         )
         {
             if (sceneData == null)
@@ -199,6 +207,17 @@ namespace VividRP.Runtime.GPUDriven
                 throw new ArgumentNullException(nameof(textureBackend));
             }
 
+            bool effectiveStreamingEnabled = enableGeometryStreaming && geometryStreamingManager != null;
+            uint currentStreamingRevision = effectiveStreamingEnabled
+                ? geometryStreamingManager.ResidencyRevision
+                : 0u;
+            bool streamingStateChanged = m_PreviousGeometryStreamingEnabled != effectiveStreamingEnabled
+                || (effectiveStreamingEnabled && m_PreviousGeometryStreamingResidencyRevision != currentStreamingRevision);
+
+            m_ActiveGeometryStreamingManager = effectiveStreamingEnabled ? geometryStreamingManager : null;
+            m_ActiveGeometryStreamingEnabled = effectiveStreamingEnabled;
+            m_ActiveGeometryStreamingFrameIndex = frameIndex;
+
             m_ChangedMeshletAssetIds.Clear();
             m_ChangedMaterialProxyIds.Clear();
             m_ChangedFallbackMaterialIds.Clear();
@@ -211,17 +230,18 @@ namespace VividRP.Runtime.GPUDriven
             m_HasRenderabilityFrozenCatalog = false;
             // Global changes cannot be explained by any object's resource journal.
             m_ShadowChangesRequireFullRefresh = !m_HasBuiltStaticData
+                || streamingStateChanged
                 || !ReferenceEquals(m_PreviousTextureBackend, textureBackend)
                 || m_PreviousSurfaceBindingRevision != textureBackend.BindingRevision;
 
-            if (CanSkipBuild(database, textureBackend, skipInstanceOnlyRebuild))
+            if (!streamingStateChanged && CanSkipBuild(database, textureBackend, skipInstanceOnlyRebuild))
             {
                 materialDataChanged = false;
                 instanceDataChanged = false;
                 return false;
             }
 
-            bool staticDataChanged = !m_HasBuiltStaticData;
+            bool staticDataChanged = !m_HasBuiltStaticData || streamingStateChanged;
             using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenPrepareFrameBuildSceneDataCollectReferencesMarker.Auto())
             {
                 UpdateRendererRenderability(database);
@@ -370,6 +390,10 @@ namespace VividRP.Runtime.GPUDriven
             m_PreviousDatabaseResourceRevision = database.ResourceRevision;
             m_PreviousDatabaseInstanceRevision = database.InstanceRevision;
             m_PreviousMeshletAssetGlobalContentRevision = VividMeshletCollectionAsset.GlobalContentRevision;
+            m_PreviousGeometryStreamingEnabled = effectiveStreamingEnabled;
+            m_PreviousGeometryStreamingResidencyRevision = effectiveStreamingEnabled
+                ? geometryStreamingManager.ResidencyRevision
+                : 0u;
             CaptureTrackedMaterialProxyRevisions();
             return staticDataChanged;
         }
@@ -1449,16 +1473,28 @@ namespace VividRP.Runtime.GPUDriven
             uint meshLODStartIndex = (uint) sceneData.MeshLODNodeCount;
 
             VividMeshlet[] sourceMeshlets = meshletCollection.Meshlets ?? Array.Empty<VividMeshlet>();
-            for (int meshletIndex = 0; meshletIndex < sourceMeshlets.Length; meshletIndex++)
-            {
-                VividMeshlet meshlet = sourceMeshlets[meshletIndex];
-                meshlet.VertexOffset += vertexBaseOffset;
-                meshlet.TriangleOffset += indexBaseOffset;
-                sceneData.MutableMeshlets.Add(meshlet);
-            }
-
+            VividMeshletVertex[] sourceVertices = meshletCollection.VertexBuffer ?? Array.Empty<VividMeshletVertex>();
+            byte[] sourceIndices = meshletCollection.IndexBuffer ?? Array.Empty<byte>();
             var sourceMeshLODNodes = meshletCollection.MeshLODNodes;
             var sourceGroups = meshletCollection.MeshLODGroups;
+            int totalLevelCount = Mathf.Max(1, meshletCollection.MeshLODLevelCount);
+
+            uint feedbackMapValue = 0u;
+            int residentLevelCount = totalLevelCount;
+            if (m_ActiveGeometryStreamingEnabled && m_ActiveGeometryStreamingManager != null)
+            {
+                int assetSlot = m_ActiveGeometryStreamingManager.RegisterOrGetAssetSlot(
+                    objectId,
+                    meshletCollection,
+                    m_ActiveGeometryStreamingFrameIndex,
+                    startAtRootOnly: true);
+                residentLevelCount = Mathf.Clamp(
+                    m_ActiveGeometryStreamingManager.GetResidentLevelCount(objectId, totalLevelCount),
+                    1,
+                    totalLevelCount);
+                feedbackMapValue = (uint)(assetSlot + 1);
+            }
+
             // This path runs once per unique asset during a static rebuild.
             // Exact float-bit equality preserves every parent/child cut input.
             // Dynamic-only builds reuse the cached node ranges and group IDs.
@@ -1473,26 +1509,103 @@ namespace VividRP.Runtime.GPUDriven
                 }
                 m_MeshLODGroupRemap[groupIndex] = sceneGroupIndex;
             }
-            int maxVisibleMeshletRenderRequestCount = 0;
-            for (int nodeIndex = 0; nodeIndex < sourceMeshLODNodes.Length; nodeIndex++)
-            {
-                VividMeshLODNodePacked node = sourceMeshLODNodes[nodeIndex];
-                node.GroupIndex = m_MeshLODGroupRemap[node.GroupIndex];
-                if (node.HasParent) node.ParentGroupIndex = m_MeshLODGroupRemap[node.ParentGroupIndex];
-                node.MeshletStartIndex += meshletBaseOffset;
-                sceneData.MutableMeshLODNodes.Add(node);
-                maxVisibleMeshletRenderRequestCount = (int) Math.Min(
-                    int.MaxValue,
-                    (ulong) maxVisibleMeshletRenderRequestCount + node.MeshletCount);
-            }
 
-            sceneData.MutableVertices.AddRange(meshletCollection.VertexBuffer ?? Array.Empty<VividMeshletVertex>());
-            sceneData.MutableIndices.AddRange(meshletCollection.IndexBuffer ?? Array.Empty<byte>());
+            int maxVisibleMeshletRenderRequestCount = 0;
+            uint appendedNodeCount = 0u;
+
+            if (residentLevelCount >= totalLevelCount)
+            {
+                for (int meshletIndex = 0; meshletIndex < sourceMeshlets.Length; meshletIndex++)
+                {
+                    VividMeshlet meshlet = sourceMeshlets[meshletIndex];
+                    meshlet.VertexOffset += vertexBaseOffset;
+                    meshlet.TriangleOffset += indexBaseOffset;
+                    sceneData.MutableMeshlets.Add(meshlet);
+                }
+
+                for (int nodeIndex = 0; nodeIndex < sourceMeshLODNodes.Length; nodeIndex++)
+                {
+                    VividMeshLODNodePacked node = sourceMeshLODNodes[nodeIndex];
+                    node.GroupIndex = m_MeshLODGroupRemap[node.GroupIndex];
+                    if (node.HasParent) node.ParentGroupIndex = m_MeshLODGroupRemap[node.ParentGroupIndex];
+                    node.MeshletStartIndex += meshletBaseOffset;
+                    sceneData.MutableMeshLODNodes.Add(node);
+                    sceneData.MutableMeshLODStreamingFeedbackMap.Add(feedbackMapValue);
+                    appendedNodeCount++;
+                    maxVisibleMeshletRenderRequestCount = (int) Math.Min(
+                        int.MaxValue,
+                        (ulong) maxVisibleMeshletRenderRequestCount + node.MeshletCount);
+                }
+
+                sceneData.MutableVertices.AddRange(sourceVertices);
+                sceneData.MutableIndices.AddRange(sourceIndices);
+            }
+            else
+            {
+                // Partial residency: upload only LOD levels [0 .. residentLevelCount - 1]
+                // and compact their referenced meshlets, vertices, and index slices.
+                // VirtualShadowMapLODHierarchy automatically flags the finest resident level
+                // as StreamingLeafMask so rendering seamlessly falls back with zero holes.
+                for (int nodeIndex = 0; nodeIndex < sourceMeshLODNodes.Length; nodeIndex++)
+                {
+                    VividMeshLODNodePacked node = sourceMeshLODNodes[nodeIndex];
+                    if ((int)node.LevelIndex >= residentLevelCount)
+                        continue;
+
+                    uint newMeshletStart = (uint)sceneData.MeshletCount;
+                    uint srcMeshletStart = node.MeshletStartIndex;
+                    uint srcMeshletCount = node.MeshletCount;
+                    uint copiedMeshletCount = 0u;
+
+                    for (uint m = 0u; m < srcMeshletCount; m++)
+                    {
+                        uint srcMeshletIndex = srcMeshletStart + m;
+                        if (srcMeshletIndex >= (uint)sourceMeshlets.Length)
+                            break;
+
+                        VividMeshlet meshlet = sourceMeshlets[srcMeshletIndex];
+                        uint srcVertexStart = meshlet.VertexOffset;
+                        uint srcVertexCount = meshlet.VertexCount;
+                        uint srcIndexStart = meshlet.TriangleOffset;
+                        uint srcIndexCount = meshlet.TriangleCount * 3u;
+
+                        uint newVertexOffset = (uint)sceneData.VertexCount;
+                        uint clampedVertexCount = srcVertexStart < (uint)sourceVertices.Length
+                            ? (uint)Math.Min(srcVertexCount, (uint)sourceVertices.Length - srcVertexStart)
+                            : 0u;
+                        for (uint vi = 0u; vi < clampedVertexCount; vi++)
+                            sceneData.MutableVertices.Add(sourceVertices[srcVertexStart + vi]);
+
+                        uint newIndexOffset = (uint)sceneData.IndexCount;
+                        uint clampedIndexCount = srcIndexStart < (uint)sourceIndices.Length
+                            ? (uint)Math.Min(srcIndexCount, (uint)sourceIndices.Length - srcIndexStart)
+                            : 0u;
+                        for (uint ii = 0u; ii < clampedIndexCount; ii++)
+                            sceneData.MutableIndices.Add(sourceIndices[srcIndexStart + ii]);
+
+                        meshlet.VertexOffset = newVertexOffset;
+                        meshlet.TriangleOffset = newIndexOffset;
+                        sceneData.MutableMeshlets.Add(meshlet);
+                        copiedMeshletCount++;
+                    }
+
+                    node.GroupIndex = m_MeshLODGroupRemap[node.GroupIndex];
+                    if (node.HasParent) node.ParentGroupIndex = m_MeshLODGroupRemap[node.ParentGroupIndex];
+                    node.MeshletStartIndex = newMeshletStart;
+                    node.PackedMeshletCountLevel = (copiedMeshletCount & 0xFFFFu) | (node.LevelIndex << 16);
+                    sceneData.MutableMeshLODNodes.Add(node);
+                    sceneData.MutableMeshLODStreamingFeedbackMap.Add(feedbackMapValue);
+                    appendedNodeCount++;
+                    maxVisibleMeshletRenderRequestCount = (int) Math.Min(
+                        int.MaxValue,
+                        (ulong) maxVisibleMeshletRenderRequestCount + copiedMeshletCount);
+                }
+            }
 
             metadata = new MeshletAssetMetadata(
                 meshLODStartIndex,
-                (uint) sourceMeshLODNodes.Length,
-                (uint) Mathf.Max(1, meshletCollection.MeshLODLevelCount),
+                appendedNodeCount,
+                (uint) totalLevelCount,
                 meshletCollection.ContentVersion,
                 maxVisibleMeshletRenderRequestCount
             );

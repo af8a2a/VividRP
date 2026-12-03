@@ -1,4 +1,5 @@
 #pragma kernel CS
+#pragma kernel CSMainStreaming VIVID_GEOMETRY_STREAMING_FEEDBACK
 
 #pragma kernel CSVSM VIVID_VSM_EARLY_CULL
 #pragma kernel CSVSMCompacted VIVID_VSM_EARLY_CULL VIVID_VSM_COMPACT_VIEWS
@@ -34,6 +35,11 @@ StructuredBuffer<uint> _MeshletListBuildJobCounter;
 RWStructuredBuffer<VividMeshletRenderRequestPacked> _CandidateMeshletRenderRequests;
 RWStructuredBuffer<uint> _VisibleMeshletRenderRequestCounter;
 RWStructuredBuffer<uint> _VisibleRendererListMeshletCounts;
+#if defined(VIVID_GEOMETRY_STREAMING_FEEDBACK)
+StructuredBuffer<uint> _MeshLODStreamingFeedbackMap;
+RWStructuredBuffer<uint> _GeometryStreamingFeedback;
+uint _GeometryStreamingAssetCount;
+#endif
 
 void RunCulling(const uint3 groupThreadID : SV_GroupThreadID, const uint3 groupID : SV_GroupID)
 {
@@ -95,6 +101,40 @@ void RunCulling(const uint3 groupThreadID : SV_GroupThreadID, const uint3 groupI
         {
             continue;
         }
+
+#if defined(VIVID_GEOMETRY_STREAMING_FEEDBACK)
+        if (_GeometryStreamingAssetCount > 0u)
+        {
+            const uint assetSlotPlusOne = _MeshLODStreamingFeedbackMap[nodeIndex];
+            if (assetSlotPlusOne > 0u && (assetSlotPlusOne - 1u) < _GeometryStreamingAssetCount)
+            {
+                uint desiredLevel = meshLODNode.LevelIndex;
+                if (streamingLeaf && (meshLODNode.LevelIndex + 1u) < instanceData.MeshLODLevelCount)
+                {
+                    bool wantsRefine;
+                    if (_ForcedMeshLODNodeDepth != VIVID_INVALID_FORCED_MESH_LOD_NODE_DEPTH)
+                    {
+                        wantsRefine = meshLODNode.LevelIndex < _ForcedMeshLODNodeDepth;
+                    }
+                    else
+                    {
+                        const float4x4 localToClip = mul(lodSelectionContext.ViewProjectionMatrix, instanceData.ObjectToWorldMatrix);
+                        const float budget = _MeshLODErrorThreshold * instanceData.LODErrorScale;
+                        wantsRefine = VividLODProjectedError(
+                            meshLODNode.Bounds,
+                            meshLODNode.Error,
+                            localToClip,
+                            lodSelectionContext.ScreenSizePixels) > budget;
+                    }
+                    if (wantsRefine)
+                    {
+                        desiredLevel = meshLODNode.LevelIndex + 1u;
+                    }
+                }
+                InterlockedMax(_GeometryStreamingFeedback[assetSlotPlusOne - 1u], desiredLevel + 1u);
+            }
+        }
+#endif
 
 #if defined(VIVID_VSM_EARLY_CULL)
 #if defined(VIVID_VSM_AFFINE_BOUNDS)
@@ -177,6 +217,14 @@ void CS(uint3 groupThreadID : SV_GroupThreadID, uint3 groupID : SV_GroupID)
 {
     RunCulling(groupThreadID, groupID);
 }
+
+#if defined(VIVID_GEOMETRY_STREAMING_FEEDBACK)
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CSMainStreaming(uint3 groupThreadID : SV_GroupThreadID, uint3 groupID : SV_GroupID)
+{
+    RunCulling(groupThreadID, groupID);
+}
+#endif
 
 #if defined(VIVID_VSM_COMPACT_VIEWS)
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]

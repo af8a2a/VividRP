@@ -19,6 +19,16 @@ namespace VividRP.Runtime.RenderPass.Core
         internal const string ClearMaterialBinningArgsKernelName = "ClearMaterialBinningArgs";
         internal const string BinVisibilityTilesByProgramKernelName = "BinVisibilityTilesByProgram";
         internal const string ResolveVisibilityBufferBinnedKernelName = "ResolveVisibilityBufferBinned";
+        internal const string ResolveVisibilityBufferBinEmptyKernelName = "ResolveVisibilityBufferBinEmpty";
+        internal const int SpecializedAotProgramCount = 5;
+        private static readonly string[] s_SpecializedAotProgramKernelNames =
+        {
+            "ResolveVisibilityBufferBinProgram1",
+            "ResolveVisibilityBufferBinProgram2",
+            "ResolveVisibilityBufferBinProgram3",
+            "ResolveVisibilityBufferBinProgram4",
+            "ResolveVisibilityBufferBinProgram5",
+        };
         internal const string DualSlabSidecarKeyword = "VIVID_DUAL_SLAB_SIDECAR_OUTPUT";
         internal const string DualSlabSidecarTiledKeyword =
             "VIVID_DUAL_SLAB_SIDECAR_TILED";
@@ -164,6 +174,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_ClearMaterialBinningArgsKernel = -1;
         private int m_BinVisibilityTilesByProgramKernel = -1;
         private int m_ResolveVisibilityBufferBinnedKernel = -1;
+        private int m_ResolveVisibilityBufferBinEmptyKernel = -1;
+        private readonly int[] m_SpecializedAotProgramKernels = new int[SpecializedAotProgramCount];
         private GraphicsBuffer m_MaterialBinTileListBuffer;
         private GraphicsBuffer m_MaterialBinIndirectArgsBuffer;
         private int m_MaterialBinTileStride = 1;
@@ -191,6 +203,7 @@ namespace VividRP.Runtime.RenderPass.Core
         public VisibilityBufferGBufferResolvePass()
         {
             profilingSampler = new ProfilingSampler(nameof(VisibilityBufferGBufferResolvePass));
+            System.Array.Fill(m_SpecializedAotProgramKernels, -1);
 
             m_VisibilityBuffer = RenderGraphTexture.CreateInput("VisibilityBuffer", GraphicsFormat.R32G32_UInt);
             m_VisibilityBuffer.desc.FilterMode = FilterMode.Point;
@@ -269,6 +282,15 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ResolveVisibilityBufferBinnedKernel = TryFindKernel(
                 m_ResolveCompute,
                 ResolveVisibilityBufferBinnedKernelName);
+            m_ResolveVisibilityBufferBinEmptyKernel = TryFindKernel(
+                m_ResolveCompute,
+                ResolveVisibilityBufferBinEmptyKernelName);
+            for (int i = 0; i < m_SpecializedAotProgramKernels.Length; i++)
+            {
+                m_SpecializedAotProgramKernels[i] = TryFindKernel(
+                    m_ResolveCompute,
+                    s_SpecializedAotProgramKernelNames[i]);
+            }
 
             var shader = Shader.Find(VisibilityBufferGBufferResolveShaderName);
             if (shader != null)
@@ -542,6 +564,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ClearMaterialBinningArgsKernel = -1;
             m_BinVisibilityTilesByProgramKernel = -1;
             m_ResolveVisibilityBufferBinnedKernel = -1;
+            m_ResolveVisibilityBufferBinEmptyKernel = -1;
+            System.Array.Fill(m_SpecializedAotProgramKernels, -1);
             if (m_MaterialBinTileListBuffer != null)
             {
                 m_MaterialBinTileListBuffer.Dispose();
@@ -799,31 +823,7 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinIndirectArgsId, m_MaterialBinIndirectArgsBuffer);
             cmd.DispatchCompute(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, tileCountX, tileCountY, 1);
 
-            // 3. Bind outputs once for ResolveVisibilityBufferBinned, then DispatchIndirect only for active bins
-            if (hasVtBinding)
-            {
-                VirtualTextureFeedbackBindingUtility.BindFeedbackComputeTargets(
-                    cmd,
-                    m_ResolveCompute,
-                    m_ResolveVisibilityBufferBinnedKernel,
-                    vtBinding);
-            }
-
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, VisibilityBufferId, visibilityTexture);
-            cmd.SetComputeBufferParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, MaterialBinTileListSRVId, m_MaterialBinTileListBuffer);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutGBuffer1Id, m_GBuffer1.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutGBuffer2Id, m_GBuffer2.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutGBuffer3Id, m_GBuffer3.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutGBuffer4Id, m_GBuffer4.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutLayerAux0Id, m_LayerAux0.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferBinnedKernel, OutLayerAux1Id, m_LayerAux1.innerHandle);
-            cmd.SetComputeTextureParam(
-                m_ResolveCompute,
-                m_ResolveVisibilityBufferBinnedKernel,
-                OutSubstrateClosureBufferId,
-                substrateOutputId);
-
+            // 3. DispatchIndirect only for active bins, using specialized low-VGPR kernels for Bin 0 and built-in AOT Programs 1..5.
             VividGPUDrivenSceneData sceneData = system?.SceneData;
             IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms =
                 sceneData?.DynamicSlabPrograms;
@@ -832,6 +832,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 : ulong.MaxValue;
             bool hasOverflowBin = sceneData == null || sceneData.HasActiveOverflowProgramBin;
 
+            bool baseBinnedOutputsBound = false;
             int dispatchedBins = 0;
 
             // Bin 0: Empty/sky clear tiles only run when this pass owns GBuffer0..4.
@@ -839,12 +840,38 @@ namespace VividRP.Runtime.RenderPass.Core
             // preserves raster-drawn MeshRenderers alongside GPUDriven MeshletRenderers.
             if (!HasUpstreamGBuffer())
             {
-                RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.EmptyBinIndex);
+                if (m_ResolveVisibilityBufferBinEmptyKernel >= 0)
+                {
+                    BindResolveComputeOutputs(
+                        cmd,
+                        m_ResolveVisibilityBufferBinEmptyKernel,
+                        visibilityTexture,
+                        substrateOutputId,
+                        hasVtBinding: false,
+                        in vtBinding);
+                    cmd.DispatchCompute(
+                        m_ResolveCompute,
+                        m_ResolveVisibilityBufferBinEmptyKernel,
+                        m_MaterialBinIndirectArgsBuffer,
+                        (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.EmptyBinIndex));
+                }
+                else
+                {
+                    EnsureBaseBinnedOutputsBound(
+                        cmd,
+                        ref baseBinnedOutputsBound,
+                        visibilityTexture,
+                        substrateOutputId,
+                        hasVtBinding,
+                        in vtBinding);
+                    RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.EmptyBinIndex);
+                }
                 dispatchedBins++;
             }
 
             // Direct ProgramID bins [1 .. MaxDirectProgramBins]: O(popcount) active-only iteration.
             // Dynamic *.slab.shader bins dispatch their own standalone ComputeShader (zero switch divergence).
+            // Built-in AOT Programs 1..5 dispatch dedicated compile-time specialized kernels (eliminates mega-switch VGPR bloat).
             ulong remainingDirectMask = activeDirectMask;
             while (remainingDirectMask != 0ul)
             {
@@ -870,8 +897,30 @@ namespace VividRP.Runtime.RenderPass.Core
                         hasVtBinding,
                         in vtBinding);
                 }
+                else if (TryGetSpecializedAotProgramKernel(binIndex, out int specializedKernel))
+                {
+                    BindResolveComputeOutputs(
+                        cmd,
+                        specializedKernel,
+                        visibilityTexture,
+                        substrateOutputId,
+                        hasVtBinding,
+                        in vtBinding);
+                    cmd.DispatchCompute(
+                        m_ResolveCompute,
+                        specializedKernel,
+                        m_MaterialBinIndirectArgsBuffer,
+                        (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(binIndex));
+                }
                 else
                 {
+                    EnsureBaseBinnedOutputsBound(
+                        cmd,
+                        ref baseBinnedOutputsBound,
+                        visibilityTexture,
+                        substrateOutputId,
+                        hasVtBinding,
+                        in vtBinding);
                     RecordBaseBinnedResolveDispatch(cmd, binIndex);
                 }
 
@@ -881,11 +930,81 @@ namespace VividRP.Runtime.RenderPass.Core
             // Bin 65: Overflow catch-all (ProgramID == 0, > MaxDirectProgramBins, Invalid, terrain, or missing material).
             if (hasOverflowBin)
             {
+                EnsureBaseBinnedOutputsBound(
+                    cmd,
+                    ref baseBinnedOutputsBound,
+                    visibilityTexture,
+                    substrateOutputId,
+                    hasVtBinding,
+                    in vtBinding);
                 RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.OverflowBinIndex);
                 dispatchedBins++;
             }
 
             m_LastRecordedBinnedDispatchCount = dispatchedBins;
+        }
+
+        private bool TryGetSpecializedAotProgramKernel(int binIndex, out int kernel)
+        {
+            int arrayIndex = binIndex - VividMaterialBinningContract.FirstDirectProgramBinIndex;
+            if ((uint)arrayIndex < (uint)m_SpecializedAotProgramKernels.Length)
+            {
+                kernel = m_SpecializedAotProgramKernels[arrayIndex];
+                return kernel >= 0;
+            }
+
+            kernel = -1;
+            return false;
+        }
+
+        private void EnsureBaseBinnedOutputsBound(
+            CommandBuffer cmd,
+            ref bool alreadyBound,
+            Texture visibilityTexture,
+            RenderTargetIdentifier substrateOutputId,
+            bool hasVtBinding,
+            in VirtualTextureSpaceBinding vtBinding)
+        {
+            if (alreadyBound)
+                return;
+
+            BindResolveComputeOutputs(
+                cmd,
+                m_ResolveVisibilityBufferBinnedKernel,
+                visibilityTexture,
+                substrateOutputId,
+                hasVtBinding,
+                in vtBinding);
+            alreadyBound = true;
+        }
+
+        private void BindResolveComputeOutputs(
+            CommandBuffer cmd,
+            int kernel,
+            Texture visibilityTexture,
+            RenderTargetIdentifier substrateOutputId,
+            bool hasVtBinding,
+            in VirtualTextureSpaceBinding vtBinding)
+        {
+            if (hasVtBinding)
+            {
+                VirtualTextureFeedbackBindingUtility.BindFeedbackComputeTargets(
+                    cmd,
+                    m_ResolveCompute,
+                    kernel,
+                    vtBinding);
+            }
+
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, VisibilityBufferId, visibilityTexture);
+            cmd.SetComputeBufferParam(m_ResolveCompute, kernel, MaterialBinTileListSRVId, m_MaterialBinTileListBuffer);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer1Id, m_GBuffer1.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer2Id, m_GBuffer2.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer3Id, m_GBuffer3.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer4Id, m_GBuffer4.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutLayerAux0Id, m_LayerAux0.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutLayerAux1Id, m_LayerAux1.innerHandle);
+            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutSubstrateClosureBufferId, substrateOutputId);
         }
 
         private void RecordBaseBinnedResolveDispatch(CommandBuffer cmd, int binIndex)

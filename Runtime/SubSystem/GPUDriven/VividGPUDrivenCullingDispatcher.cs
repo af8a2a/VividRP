@@ -55,6 +55,7 @@ namespace VividRP.Runtime.GPUDriven
         private static readonly ProfilingSampler s_MainLODTraversal = new("GPUDriven.MainLODTraversal");
         private int m_GPUInstanceCullingKernel = -1;
         private int m_MeshletListBuildKernel = -1;
+        private int m_MeshletListBuildStreamingKernel = -1;
         private int m_GPUMeshletCullingKernel = -1;
         private int m_GPUMeshletMainSwSplitKernel = -1;
         private int m_GPUMeshletOcclusionTestAllKernel = -1;
@@ -99,7 +100,8 @@ namespace VividRP.Runtime.GPUDriven
             VividPrimitiveScene primitiveScene = null,
             VividPrimitiveSceneBufferSet primitiveBuffers = null,
             bool usePrimitiveSceneDirect = false,
-            VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default
+            VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default,
+            VividGeometryStreamingManager geometryStreamingManager = null
         )
         {
             if (camera == null)
@@ -138,7 +140,8 @@ namespace VividRP.Runtime.GPUDriven
                     primitiveScene,
                     primitiveBuffers,
                     usePrimitiveSceneDirect,
-                    softwareRasterParameters
+                    softwareRasterParameters,
+                    geometryStreamingManager
                 );
             }
         }
@@ -161,7 +164,8 @@ namespace VividRP.Runtime.GPUDriven
             VividPrimitiveScene primitiveScene = null,
             VividPrimitiveSceneBufferSet primitiveBuffers = null,
             bool usePrimitiveSceneDirect = false,
-            VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default
+            VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default,
+            VividGeometryStreamingManager geometryStreamingManager = null
         )
         {
             m_SingleCullingContext[0] = cullingContext;
@@ -185,7 +189,8 @@ namespace VividRP.Runtime.GPUDriven
                 primitiveScene,
                 primitiveBuffers,
                 usePrimitiveSceneDirect,
-                softwareRasterParameters);
+                softwareRasterParameters,
+                geometryStreamingManager);
         }
 
         public void DispatchBatch(
@@ -253,7 +258,8 @@ namespace VividRP.Runtime.GPUDriven
             VividPrimitiveScene primitiveScene = null,
             VividPrimitiveSceneBufferSet primitiveBuffers = null,
             bool usePrimitiveSceneDirect = false,
-            in VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default)
+            in VividGPUDrivenSoftwareRasterParameters softwareRasterParameters = default,
+            VividGeometryStreamingManager geometryStreamingManager = null)
         {
             ThrowIfDisposed();
 
@@ -378,7 +384,8 @@ namespace VividRP.Runtime.GPUDriven
                     in vsmCulling,
                     primitiveScene,
                     primitiveBuffers,
-                    directPrimitiveMode);
+                    directPrimitiveMode,
+                    geometryStreamingManager);
             }
 
             using (RenderPassProfilingUtility.PrepareFrameSubsystemGPUDrivenCullDispatchFixupDrawArgsMarker.Auto())
@@ -437,6 +444,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MainHierarchyRetestInstancesKernel = -1;
             m_MainHierarchyRetestNodesKernel = -1;
             m_MeshletListBuildKernel = -1;
+            m_MeshletListBuildStreamingKernel = -1;
             m_GPUMeshletCullingKernel = -1;
             m_GPUMeshletMainSwSplitKernel = -1;
             m_GPUMeshletOcclusionTestAllKernel = -1;
@@ -774,10 +782,18 @@ namespace VividRP.Runtime.GPUDriven
             in VirtualShadowMapCullingParameters vsmCulling,
             VividPrimitiveScene primitiveScene,
             VividPrimitiveSceneBufferSet primitiveBuffers,
-            bool directPrimitiveMode
+            bool directPrimitiveMode,
+            VividGeometryStreamingManager geometryStreamingManager = null
         )
         {
-            int kernel = m_MeshletListBuildKernel;
+            bool recordStreamingFeedback = !vsmCulling.IsEnabled
+                && geometryStreamingManager != null
+                && geometryStreamingManager.AssetCount > 0
+                && m_MeshletListBuildStreamingKernel >= 0
+                && sceneBuffers.MeshLODStreamingFeedbackMapBuffer != null;
+            int kernel = recordStreamingFeedback
+                ? m_MeshletListBuildStreamingKernel
+                : m_MeshletListBuildKernel;
             if (vsmCulling.IsEnabled)
             {
                 if (m_MeshletListBuildVSMKernel < 0) m_MeshletListBuildVSMKernel = m_MeshletListBuildCompute.FindKernel("CSVSM");
@@ -789,6 +805,24 @@ namespace VividRP.Runtime.GPUDriven
                     sceneBuffers.VSMGeometryBounds.BindLod(cmd, m_MeshletListBuildCompute, kernel);
                 }
                 vsmCulling.Bind(cmd, m_MeshletListBuildCompute, kernel);
+            }
+            else if (recordStreamingFeedback)
+            {
+                geometryStreamingManager.ClearFeedback(cmd);
+                cmd.SetComputeBufferParam(
+                    m_MeshletListBuildCompute,
+                    kernel,
+                    VividGPUDrivenShaderIDs._MeshLODStreamingFeedbackMap,
+                    sceneBuffers.MeshLODStreamingFeedbackMapBuffer);
+                cmd.SetComputeBufferParam(
+                    m_MeshletListBuildCompute,
+                    kernel,
+                    VividGPUDrivenShaderIDs._GeometryStreamingFeedback,
+                    geometryStreamingManager.FeedbackBuffer);
+                cmd.SetComputeIntParam(
+                    m_MeshletListBuildCompute,
+                    VividGPUDrivenShaderIDs._GeometryStreamingAssetCount,
+                    geometryStreamingManager.AssetCount);
             }
 
             cmd.SetComputeBufferParam(
@@ -932,6 +966,11 @@ namespace VividRP.Runtime.GPUDriven
                 BufferSet.MeshletListBuildIndirectArgsBuffer,
                 0
             );
+
+            if (recordStreamingFeedback)
+            {
+                geometryStreamingManager.ScheduleAsyncReadback(cmd);
+            }
         }
 
         private void DispatchFixupVisibleMeshletIndirectDrawArgs(
@@ -2016,6 +2055,7 @@ namespace VividRP.Runtime.GPUDriven
                 m_MeshletListBuildVSMCompactedKernel = -1;
                 m_MeshletListBuildCompute = meshletListBuildCompute;
                 m_MeshletListBuildKernel = m_MeshletListBuildCompute.FindKernel("CS");
+                m_MeshletListBuildStreamingKernel = TryFindKernel(m_MeshletListBuildCompute, "CSMainStreaming");
             }
 
             if (!ReferenceEquals(m_GPUMeshletCullingCompute, gpuMeshletCullingCompute))

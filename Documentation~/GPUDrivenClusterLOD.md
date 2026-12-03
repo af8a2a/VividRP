@@ -268,7 +268,7 @@ Set a new pixel override to retune quality. The existing C# system property and
 shader uniform named `MeshLODErrorThreshold` retain their names but now use pixel
 units; the old Volume API is an obsolete forwarding property.
 
-`VividMeshLODError.hlsli` uses the full local-to-clip matrix, viewport dimensions,
+`VividMeshLODError.hlsl` uses the full local-to-clip matrix, viewport dimensions,
 and the shared sphere's nearest W. A bound on the projection derivative includes
 the off-axis W contribution and supports nonuniform scale, shear, perspective,
 and orthographic cameras. Error is no longer multiplied by sphere radius squared

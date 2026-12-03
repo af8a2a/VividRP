@@ -25,7 +25,12 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _MeshLODNodes = Shader.PropertyToID(nameof(_MeshLODNodes));
         public static readonly int _Meshlets = Shader.PropertyToID(nameof(_Meshlets));
         public static readonly int _SharedVertexBuffer = Shader.PropertyToID(nameof(_SharedVertexBuffer));
+        public static readonly int _SharedVertexPositionBuffer = Shader.PropertyToID(nameof(_SharedVertexPositionBuffer));
+        public static readonly int _SharedMeshletPositionQuantBuffer = Shader.PropertyToID(nameof(_SharedMeshletPositionQuantBuffer));
         public static readonly int _SharedIndexBuffer = Shader.PropertyToID(nameof(_SharedIndexBuffer));
+        public static readonly int _MeshLODStreamingFeedbackMap = Shader.PropertyToID(nameof(_MeshLODStreamingFeedbackMap));
+        public static readonly int _GeometryStreamingFeedback = Shader.PropertyToID(nameof(_GeometryStreamingFeedback));
+        public static readonly int _GeometryStreamingAssetCount = Shader.PropertyToID(nameof(_GeometryStreamingAssetCount));
         public static readonly int _VividPrimitiveData = Shader.PropertyToID(nameof(_VividPrimitiveData));
         public static readonly int _VividPrimitiveTransformData = Shader.PropertyToID(nameof(_VividPrimitiveTransformData));
         public static readonly int _VividPrimitivePreviousTransformData = Shader.PropertyToID(nameof(_VividPrimitivePreviousTransformData));

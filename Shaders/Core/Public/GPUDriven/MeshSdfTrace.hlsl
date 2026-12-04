@@ -511,7 +511,7 @@ bool VividMeshSdfTryAdvanceReceiver(VividMeshSdfField field, VividMeshSdfTraceDa
     float distance, float maxDistance, out float nextDistance)
 {
     nextDistance = distance;
-    if (field.signMode != 2u || !all(receiver.entityId == instance.entityId))
+    if (field.signMode != 2u)
         return false;
 
     float outgoing = dot(directionWS, receiver.normalWS);
@@ -527,16 +527,18 @@ bool VividMeshSdfTryAdvanceReceiver(VividMeshSdfField field, VividMeshSdfTraceDa
     float3 gridOrigin = float3(dot(instance.worldToLocal0, p), dot(instance.worldToLocal1, p),
         dot(instance.worldToLocal2, p)) - field.originAndVoxelSize.xyz;
     float3 gridExtent = float3(field.dimensions - 1u) * voxel;
-    if (any(gridOrigin < 0.0) || any(gridOrigin > gridExtent) || VividMeshSdfSample(field, gridOrigin) >= 0.0)
+    if (any(gridOrigin < 0.0) || any(gridOrigin > gridExtent) || VividMeshSdfSample(field, gridOrigin) > 0.075 * voxel)
         return false;
 
     float3 gradient = SafeNormalize(mul(VividMeshSdfGradient(field, hitGrid), worldToLocal));
-    if (dot(gradient, receiver.normalWS) < 0.75 || dot(gradient, directionWS) <= 0.0)
+    float exitCos = dot(gradient, directionWS);
+    if (dot(gradient, receiver.normalWS) < 0.75 || exitCos <= 0.0)
         return false;
 
-    // Step only across this instance's local exit, keeping the original scene ray and all other hits.
+    // Step past this thin shell's co-oriented outward exit (both self and overlapping neighbor shells
+    // whose artificial half-thickness engulfs the receiver), keeping all other hits intact.
     float3 localDirection = mul(worldToLocal, directionWS);
-    float stepDistance = 0.125 * voxel / length(localDirection);
+    float stepDistance = 0.15 * voxel / (length(localDirection) * max(exitCos, 0.15));
     float limit = min(maxDistance, (extent - planeOffset) / outgoing);
     [loop]
     for (uint step = 1u; step <= 12u; ++step)
@@ -544,7 +546,7 @@ bool VividMeshSdfTryAdvanceReceiver(VividMeshSdfField field, VividMeshSdfTraceDa
         float candidate = distance + step * stepDistance;
         if (candidate >= limit)
             break;
-        if (VividMeshSdfSample(field, hitGrid + localDirection * (candidate - distance)) > 0.075 * voxel)
+        if (VividMeshSdfSample(field, hitGrid + localDirection * (candidate - distance)) > 0.10 * voxel)
         {
             nextDistance = candidate;
             return true;
@@ -624,7 +626,7 @@ bool VividTraceMeshSdfSceneNodes(float3 originWS, float3 directionWS, float minD
                 continue;
             #if defined(VIVID_SDF_RECEIVER)
                 float nextDistance;
-                if (any(receiver.entityId) && VividMeshSdfTryAdvanceReceiver(field, instance, receiver,
+                if (dot(receiver.normalWS, receiver.normalWS) > 0.5 && VividMeshSdfTryAdvanceReceiver(field, instance, receiver,
                     originWS, directionWS, positionInGrid, distance, hit.distance, nextDistance))
                 {
                     advancedReceiver = true;

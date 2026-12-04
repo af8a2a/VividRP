@@ -215,6 +215,8 @@ bool VividTraceGlobalSdf(float3 originWS, float3 directionWS, float minDistance,
 
     bool useMip = _GlobalSdfUseMipTrace != 0u;
     float t = entry.z;
+    float startT = t;
+    bool exitingStart = computeNormal;
     float previousT = t;
     float previousDistance = 0.0;
     uint previousLevel = VividGlobalSdfLevelCount;
@@ -235,6 +237,31 @@ bool VividTraceGlobalSdf(float3 originWS, float3 directionWS, float minDistance,
         float distance = VividGlobalSdfSampleTraceDistance(position, level, useMip);
         float expandSurfaceDistance = 0.5f * voxel; // UE ClipmapVoxelExtent.
         float expandSurfaceAmount = expandSurfaceDistance * saturate(t / (2.0f * expandSurfaceDistance));
+        if (exitingStart)
+        {
+            float hitThreshold = useMip ? expandSurfaceAmount : tolerance;
+            if (distance < hitThreshold)
+            {
+                float3 startNormal = VividGlobalSdfNormal(position, level);
+                if (dot(startNormal, directionWS) > 0.1f && (t - startT) < 2.5f * voxel)
+                {
+                    float nextT = min(t + max(0.5f * voxel, abs(distance)), exit.z);
+                    if (nextT > t)
+                    {
+                        previousT = t;
+                        previousDistance = distance;
+                        previousLevel = VividGlobalSdfLevelCount;
+                        t = nextT;
+                        continue;
+                    }
+                }
+                exitingStart = false;
+            }
+            else
+            {
+                exitingStart = false;
+            }
+        }
         bool crossed = previousLevel == level && (distance < 0.0) != (previousDistance < 0.0);
         if (useMip ? distance < expandSurfaceAmount : crossed || abs(distance) <= tolerance)
         {

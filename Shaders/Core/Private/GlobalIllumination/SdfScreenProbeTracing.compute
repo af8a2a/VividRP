@@ -958,7 +958,14 @@ void TraceProbe(uint3 id)
     #endif
     #if defined(VIVID_SDF_RECEIVER)
         if (_SdfCorrectReceiverSelfHits != 0u)
+        {
             receiver = LoadSdfReceiver(receiverPixel, position, normal);
+            if (dot(receiver.normalWS, receiver.normalWS) <= 0.5)
+            {
+                receiver.positionWS = position;
+                receiver.normalWS = normal;
+            }
+        }
     #endif
     uint seed = ProbeSeed(tile);
     float receiverSpeed = ProbeReceiverSpeed(receiverPixel, position);
@@ -1418,11 +1425,12 @@ VividMeshSdfReceiver LoadCompactReceiver(CompactProbe probe)
 {
     VividMeshSdfReceiver receiver = (VividMeshSdfReceiver)0;
 #if defined(VIVID_SDF_RECEIVER)
-    uint2 entityId = uint2(probe.receiverEntityLo, probe.receiverEntityHi);
-    if (_SdfCorrectReceiverSelfHits != 0u && any(entityId))
+    if (_SdfCorrectReceiverSelfHits != 0u)
     {
+        uint2 entityId = uint2(probe.receiverEntityLo, probe.receiverEntityHi);
+        bool hasGeometry = any(entityId) && dot(probe.receiverNormalWS, probe.receiverNormalWS) > 0.5;
         receiver.positionWS = probe.position;
-        receiver.normalWS = probe.receiverNormalWS;
+        receiver.normalWS = hasGeometry ? probe.receiverNormalWS : probe.normal;
         receiver.entityId = entityId;
     }
 #endif

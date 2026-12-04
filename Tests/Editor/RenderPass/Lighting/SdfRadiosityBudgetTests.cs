@@ -1,5 +1,9 @@
 using System;
+using System.Runtime.InteropServices;
 using NUnit.Framework;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
 using VividRP.Runtime.RenderPass.Core;
 
 namespace VividRP.Editor.Tests
@@ -252,6 +256,266 @@ namespace VividRP.Editor.Tests
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.That(total, Is.GreaterThan(0));
             Assert.That(allocated, Is.Zero);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TestMeshSdfField
+        {
+            public Vector4 originAndVoxelSize;
+            public uint dimX, dimY, dimZ, wordOffset;
+            public uint signMode, pageOffset;
+            public float shellThickness;
+            public uint mostlyTwoSided;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TestMeshSdfInstance
+        {
+            public Vector4 worldToLocal0, worldToLocal1, worldToLocal2;
+            public uint fieldIndex, layerMask, entityId0, entityId1;
+            public float distanceScale;
+            public uint motionFrame, pad0, pad1;
+            public Vector4 previousLocalToWorld0, previousLocalToWorld1, previousLocalToWorld2;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TestDiffuseSurface
+        {
+            public Vector4 albedoAndValid;
+            public Vector4 emission;
+            public Vector4 cardMinAndFirst;
+            public Vector4 cardExtent;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TestRadiosityFeedbackProbe
+        {
+            public Vector4 positionAndDepth;
+            public Vector4 normal;
+        }
+
+        [Test]
+        public void RadiosityFeedbackProbeSetup_LiftsThinShellCardsToOuterSurface()
+        {
+            const float shellThickness = 0.6f;
+            const float voxelSize = 0.3f;
+            const float depth = 0.25f;
+            const float scale = 0.5f;
+            var translation = new Vector3(1.0f, 2.0f, 3.0f);
+
+            var probes = DispatchPrepareRadiosityFeedbackProbes(
+                cardSize: 32, shellThickness, voxelSize, depth, scale, translation, clearCellCenters: false);
+
+            float expectedSolidY = translation.y + scale * (depth * 2.0f);
+            float expectedLiftWS = scale * (0.5f * shellThickness + 0.25f * voxelSize);
+            float expectedThinShellY = expectedSolidY + expectedLiftWS;
+            float expectedEncodedDepth = 1.0f + depth;
+
+            for (int i = 0; i < 64; i++)
+            {
+                var thin = probes[i];
+                var solid = probes[64 + i];
+
+                Assert.That(solid.positionAndDepth.y, Is.EqualTo(expectedSolidY).Within(1e-3f), $"Solid probe {i} Y");
+                Assert.That(thin.positionAndDepth.y, Is.EqualTo(expectedThinShellY).Within(1e-3f), $"ThinShell probe {i} Y");
+                Assert.That(thin.positionAndDepth.x, Is.EqualTo(solid.positionAndDepth.x).Within(1e-3f), $"Probe {i} X");
+                Assert.That(thin.positionAndDepth.z, Is.EqualTo(solid.positionAndDepth.z).Within(1e-3f), $"Probe {i} Z");
+                Assert.That(solid.positionAndDepth.w, Is.EqualTo(expectedEncodedDepth).Within(1e-3f), $"Solid probe {i} encoded depth");
+                Assert.That(thin.positionAndDepth.w, Is.EqualTo(expectedEncodedDepth).Within(1e-3f), $"ThinShell probe {i} encoded depth");
+                Assert.That(Vector3.Dot(new Vector3(thin.normal.x, thin.normal.y, thin.normal.z), Vector3.up), Is.GreaterThan(0.999f));
+            }
+        }
+
+        [Test]
+        public void RadiosityFeedbackProbeSetup_FallsBackToCoveredTexelWithinCell()
+        {
+            const float shellThickness = 0.6f;
+            const float voxelSize = 0.3f;
+            const float depth = 0.25f;
+            const float scale = 0.5f;
+            var translation = new Vector3(1.0f, 2.0f, 3.0f);
+
+            // Clear every 8x8 cell center pixel so only surrounding texels inside each cell are covered.
+            var probes = DispatchPrepareRadiosityFeedbackProbes(
+                cardSize: 32, shellThickness, voxelSize, depth, scale, translation, clearCellCenters: true);
+
+            float expectedSolidY = translation.y + scale * (depth * 2.0f);
+            float expectedThinShellY = expectedSolidY + scale * (0.5f * shellThickness + 0.25f * voxelSize);
+            float expectedEncodedDepth = 1.0f + depth;
+
+            for (int i = 0; i < 64; i++)
+            {
+                var thin = probes[i];
+                var solid = probes[64 + i];
+
+                Assert.That(thin.positionAndDepth.w, Is.EqualTo(expectedEncodedDepth).Within(1e-3f), $"ThinShell fallback probe {i} depth");
+                Assert.That(solid.positionAndDepth.w, Is.EqualTo(expectedEncodedDepth).Within(1e-3f), $"Solid fallback probe {i} depth");
+                Assert.That(thin.positionAndDepth.y, Is.EqualTo(expectedThinShellY).Within(1e-3f), $"ThinShell fallback probe {i} Y");
+                Assert.That(solid.positionAndDepth.y, Is.EqualTo(expectedSolidY).Within(1e-3f), $"Solid fallback probe {i} Y");
+            }
+        }
+
+        private static TestRadiosityFeedbackProbe[] DispatchPrepareRadiosityFeedbackProbes(
+            int cardSize,
+            float shellThickness,
+            float voxelSize,
+            float depth,
+            float scale,
+            Vector3 translation,
+            bool clearCellCenters)
+        {
+            if (!SystemInfo.supportsComputeShaders)
+                Assert.Ignore("Compute shaders are required.");
+
+            const string shaderPath =
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/GlobalIllumination/SdfRadiosity.compute";
+            var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(shaderPath);
+            Assert.That(shader, Is.Not.Null, $"Missing compute shader at {shaderPath}");
+
+            int kernel = shader.FindKernel("PrepareRadiosityFeedbackProbesCS");
+            const int probesPerCard = 64;
+            var localToWorld = Matrix4x4.TRS(translation, Quaternion.identity, new Vector3(scale, scale, scale));
+            var worldToLocal = localToWorld.inverse;
+
+            var fields = new[]
+            {
+                new TestMeshSdfField
+                {
+                    originAndVoxelSize = new Vector4(-2.0f, -1.0f, -2.0f, voxelSize),
+                    dimX = 4u, dimY = 4u, dimZ = 4u, wordOffset = 0u,
+                    signMode = 2u, pageOffset = 0xffffffffu, shellThickness = shellThickness, mostlyTwoSided = 1u,
+                },
+                new TestMeshSdfField
+                {
+                    originAndVoxelSize = new Vector4(-2.0f, -1.0f, -2.0f, voxelSize),
+                    dimX = 4u, dimY = 4u, dimZ = 4u, wordOffset = 0u,
+                    signMode = 1u, pageOffset = 0xffffffffu, shellThickness = shellThickness, mostlyTwoSided = 0u,
+                },
+            };
+
+            var instances = new[]
+            {
+                new TestMeshSdfInstance
+                {
+                    worldToLocal0 = worldToLocal.GetRow(0),
+                    worldToLocal1 = worldToLocal.GetRow(1),
+                    worldToLocal2 = worldToLocal.GetRow(2),
+                    fieldIndex = 0u,
+                    layerMask = 1u,
+                    distanceScale = scale,
+                    previousLocalToWorld0 = localToWorld.GetRow(0),
+                    previousLocalToWorld1 = localToWorld.GetRow(1),
+                    previousLocalToWorld2 = localToWorld.GetRow(2),
+                },
+                new TestMeshSdfInstance
+                {
+                    worldToLocal0 = worldToLocal.GetRow(0),
+                    worldToLocal1 = worldToLocal.GetRow(1),
+                    worldToLocal2 = worldToLocal.GetRow(2),
+                    fieldIndex = 1u,
+                    layerMask = 1u,
+                    distanceScale = scale,
+                    previousLocalToWorld0 = localToWorld.GetRow(0),
+                    previousLocalToWorld1 = localToWorld.GetRow(1),
+                    previousLocalToWorld2 = localToWorld.GetRow(2),
+                },
+            };
+
+            var surfaces = new[]
+            {
+                new TestDiffuseSurface
+                {
+                    albedoAndValid = new Vector4(0.8f, 0.8f, 0.8f, 1.0f),
+                    emission = Vector4.zero,
+                    cardMinAndFirst = new Vector4(-2.0f, 0.0f, -2.0f, 1.0f),
+                    cardExtent = new Vector4(4.0f, 2.0f, 4.0f, 1.0f),
+                },
+                new TestDiffuseSurface
+                {
+                    albedoAndValid = new Vector4(0.8f, 0.8f, 0.8f, 1.0f),
+                    emission = Vector4.zero,
+                    cardMinAndFirst = new Vector4(-2.0f, 0.0f, -2.0f, 1.0f),
+                    cardExtent = new Vector4(4.0f, 2.0f, 4.0f, 1.0f),
+                },
+            };
+
+            using var fieldsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, fields.Length, Marshal.SizeOf<TestMeshSdfField>());
+            using var instancesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, instances.Length, Marshal.SizeOf<TestMeshSdfInstance>());
+            using var surfacesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, surfaces.Length, Marshal.SizeOf<TestDiffuseSurface>());
+            using var localCardTable = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(float) * 4);
+            using var radiosityWork = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 6, sizeof(uint));
+            using var finalOrder = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, sizeof(uint));
+            using var probesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, probesPerCard * 2, Marshal.SizeOf<TestRadiosityFeedbackProbe>());
+
+            fieldsBuffer.SetData(fields);
+            instancesBuffer.SetData(instances);
+            surfacesBuffer.SetData(surfaces);
+            localCardTable.SetData(new[] { Vector4.zero });
+            radiosityWork.SetData(new uint[] { 2u, 2u, 0u, 2u, 1u, 2u });
+            finalOrder.SetData(new uint[] { 0u, 1u });
+
+            Texture2DArray albedoDepth = null;
+            Texture2DArray normalCoverage = null;
+            try
+            {
+                albedoDepth = new Texture2DArray(cardSize, cardSize, 6, TextureFormat.RGBAHalf, false, true);
+                normalCoverage = new Texture2DArray(cardSize, cardSize, 6, TextureFormat.RGBAHalf, false, true);
+                var albedoPixels = new Color[cardSize * cardSize];
+                var normalPixels = new Color[cardSize * cardSize];
+                for (int i = 0; i < albedoPixels.Length; i++)
+                {
+                    albedoPixels[i] = new Color(0.8f, 0.8f, 0.8f, depth);
+                    normalPixels[i] = new Color(0.5f, 1.0f, 0.5f, 1.0f);
+                }
+                if (clearCellCenters)
+                {
+                    for (int cy = 0; cy < 8; cy++)
+                    for (int cx = 0; cx < 8; cx++)
+                    {
+                        int px = Math.Min((2 * cx + 1) * cardSize / 16, cardSize - 1);
+                        int py = Math.Min((2 * cy + 1) * cardSize / 16, cardSize - 1);
+                        normalPixels[py * cardSize + px] = new Color(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
+                }
+                for (int slice = 0; slice < 6; slice++)
+                {
+                    albedoDepth.SetPixels(albedoPixels, slice);
+                    normalCoverage.SetPixels(normalPixels, slice);
+                }
+                albedoDepth.Apply(false, false);
+                normalCoverage.Apply(false, false);
+
+                var cmd = new CommandBuffer { name = "PrepareRadiosityFeedbackProbesThinShellTest" };
+                try
+                {
+                    cmd.SetComputeBufferParam(shader, kernel, "_MeshSdfFields", fieldsBuffer);
+                    cmd.SetComputeBufferParam(shader, kernel, "_MeshSdfInstances", instancesBuffer);
+                    cmd.SetComputeBufferParam(shader, kernel, "_SdfDiffuseSurfaces", surfacesBuffer);
+                    cmd.SetComputeBufferParam(shader, kernel, "_SdfLocalCardTable", localCardTable);
+                    cmd.SetComputeBufferParam(shader, kernel, "_SdfRadiosityWork", radiosityWork);
+                    cmd.SetComputeBufferParam(shader, kernel, "_SdfFinalLightingOrder", finalOrder);
+                    cmd.SetComputeTextureParam(shader, kernel, "_SdfSurfaceAlbedoDepth", albedoDepth);
+                    cmd.SetComputeTextureParam(shader, kernel, "_SdfSurfaceNormalCoverage", normalCoverage);
+                    cmd.SetComputeBufferParam(shader, kernel, "_SdfRadiosityFeedbackProbesWrite", probesBuffer);
+                    cmd.SetComputeIntParam(shader, "_SdfRadiosityFirstCard", 0);
+                    cmd.SetComputeIntParam(shader, "_SdfDiffuseLayerMask", 1);
+                    cmd.DispatchCompute(shader, kernel, 1, 1, 2);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                }
+                finally
+                {
+                    cmd.Release();
+                }
+
+                var probes = new TestRadiosityFeedbackProbe[probesPerCard * 2];
+                probesBuffer.GetData(probes);
+                return probes;
+            }
+            finally
+            {
+                if (albedoDepth != null) UnityEngine.Object.DestroyImmediate(albedoDepth);
+                if (normalCoverage != null) UnityEngine.Object.DestroyImmediate(normalCoverage);
+            }
         }
     }
 }

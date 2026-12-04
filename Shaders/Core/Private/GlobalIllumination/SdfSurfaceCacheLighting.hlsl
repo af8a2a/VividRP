@@ -234,6 +234,36 @@ uint2 RadiosityCardPixel(uint2 pixel, uint2 size)
     return min((2u * pixel + 1u) * size / (2u * RadiosityCardSize), size - 1u);
 }
 
+uint2 ResolveRadiosityCardPixel(uint2 cell, uint2 size, uint slice, out float4 packedNormal)
+{
+    uint2 center = RadiosityCardPixel(cell, size);
+    packedNormal = _SdfSurfaceNormalCoverage.Load(int4(center, slice, 0));
+    if (packedNormal.a > 0.0)
+        return center;
+
+    // When a radiosity cell's center lands inside a cutout/gap on a large card,
+    // pick a deterministic covered representative inside the same cell.
+    uint2 cellMin = cell * size / RadiosityCardSize;
+    uint2 cellMax = min(((cell + 1u) * size + RadiosityCardSize - 1u) / RadiosityCardSize, size) - 1u;
+    const int2 offsets[8] =
+    {
+        int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+        int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
+    };
+    [unroll]
+    for (uint i = 0u; i < 8u; i++)
+    {
+        uint2 candidate = uint2(clamp(int2(center) + offsets[i], int2(cellMin), int2(cellMax)));
+        float4 candidateNormal = _SdfSurfaceNormalCoverage.Load(int4(candidate, slice, 0));
+        if (candidateNormal.a > 0.0)
+        {
+            packedNormal = candidateNormal;
+            return candidate;
+        }
+    }
+    return center;
+}
+
 bool TryLoadCardIndirect(DiffuseSurface surface, VividMeshSdfHit hit, uint3 cardTexel, out float3 radiance)
 {
     radiance = 0.0;
@@ -268,8 +298,11 @@ bool TryLoadCardIndirect(DiffuseSurface surface, VividMeshSdfHit hit, uint3 card
         float4 sample = _SdfRadiosityInput.Load(int3(RadiosityAtlasPixel(card, cell), 0));
         if (sample.a == 0.0 || abs(sample.a - 1.0 - depth) * extent[axis] > depthTolerance)
             continue;
-        uint2 representative = RadiosityCardPixel(cell, size);
-        float3 sampleNormal = SafeNormalize(_SdfSurfaceNormalCoverage.Load(int4(representative, slice, 0)).xyz * 2.0 - 1.0);
+        float4 samplePackedNormal;
+        ResolveRadiosityCardPixel(cell, size, slice, samplePackedNormal);
+        if (samplePackedNormal.a == 0.0)
+            continue;
+        float3 sampleNormal = SafeNormalize(samplePackedNormal.xyz * 2.0 - 1.0);
         if (dot(normal, sampleNormal) < 0.9)
             continue;
         float2 w = lerp(1.0 - fraction, fraction, float2(offset));

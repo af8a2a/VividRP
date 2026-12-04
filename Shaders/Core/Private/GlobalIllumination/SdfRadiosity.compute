@@ -83,8 +83,8 @@ float4 GatherCardIndirect(uint card, uint2 cell)
     uint2 size;
     uint slices;
     _SdfSurfaceAlbedoDepth.GetDimensions(size.x, size.y, slices);
-    uint2 pixel = RadiosityCardPixel(cell, size);
-    float4 packedNormal = _SdfSurfaceNormalCoverage.Load(int4(pixel, slice, 0));
+    float4 packedNormal;
+    uint2 pixel = ResolveRadiosityCardPixel(cell, size, slice, packedNormal);
     if (packedNormal.a == 0.0)
         return 0.0;
     float3 normalLS = SafeNormalize(packedNormal.xyz * 2.0 - 1.0);
@@ -235,21 +235,28 @@ void PrepareRadiosityFeedbackProbesCS(uint3 id : SV_DispatchThreadID, uint probe
     uint2 size;
     uint slices;
     _SdfSurfaceAlbedoDepth.GetDimensions(size.x, size.y, slices);
-    uint2 pixel = RadiosityCardPixel(id.xy, size);
-    float4 packedNormal = _SdfSurfaceNormalCoverage.Load(int4(pixel, slice, 0));
+    float4 packedNormal;
+    uint2 pixel = ResolveRadiosityCardPixel(id.xy, size, slice, packedNormal);
     VividMeshSdfInstance instance = _MeshSdfInstances[instanceIndex];
     RadiosityFeedbackProbe data = (RadiosityFeedbackProbe)0;
     if (packedNormal.a > 0.0f && (instance.layerMask & _SdfDiffuseLayerMask) != 0u)
     {
+        VividMeshSdfField field = _MeshSdfFields[instance.fieldIndex];
         float depth = _SdfSurfaceAlbedoDepth.Load(int4(pixel, slice, 0)).a;
         float2 uv = (float2(pixel) + 0.5f) / float2(size);
         float3 relative = axis == 0u ? float3(depth, uv) : axis == 1u ? float3(uv.x, depth, uv.y) : float3(uv, depth);
+        float3 normalLS = SafeNormalize(packedNormal.xyz * 2.0f - 1.0f);
+        float3 local = lower + relative * extent;
+        // Thin-shell card depths lie on the original mesh center plane (d = -0.5 * shellThickness);
+        // lift to the outer SDF shell surface (plus a quarter-voxel trilinear margin) so Global SDF
+        // radiosity rays do not start inside their own baked thin shell and self-occlude.
+        if (field.signMode == 2u)
+            local += normalLS * (0.5f * field.shellThickness + 0.25f * field.originAndVoxelSize.w);
         float3 r0 = instance.worldToLocal0.xyz, r1 = instance.worldToLocal1.xyz, r2 = instance.worldToLocal2.xyz;
-        float3 delta = lower + relative * extent
+        float3 delta = local
             - float3(instance.worldToLocal0.w, instance.worldToLocal1.w, instance.worldToLocal2.w);
         float3 c0 = cross(r1, r2);
         float3 position = (c0 * delta.x + cross(r2, r0) * delta.y + cross(r0, r1) * delta.z) / dot(r0, c0);
-        float3 normalLS = packedNormal.xyz * 2.0f - 1.0f;
         if (all(isfinite(position)))
         {
             data.positionAndDepth = float4(position, 1.0f + depth);

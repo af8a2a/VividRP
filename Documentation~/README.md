@@ -18,6 +18,16 @@
 
 ## 分类文档目录
 
+### 0. Agent 工作指南与核心约束 (`Guides/`)
+
+| 文档 | 内容概要 |
+| --- | --- |
+| [../AGENTS.md](../AGENTS.md) | 根目录 Agent 入口：包上下文、全局不可机械化约束、验证命令与渐进加载索引 |
+| [Guides/UnitTestScopePolicy.md](Guides/UnitTestScopePolicy.md) | `Tests/Editor/` 高价值测试准入标准、禁用模式及 Unity CLI（`vivid_smoke` 等）替代方案 |
+| [Guides/ShaderAuthoringRules.md](Guides/ShaderAuthoringRules.md) | `.hlsl` 规范、标准包路径、`[GenerateHLSL]`/`StructLayout` ABI 约束与 D3D11 8-UAV 例外 |
+| [Guides/ReferencePortingContract.md](Guides/ReferencePortingContract.md) | UE5 / 论文参考代码移植 Ground Truth 契约（原样搬运、薄适配层、禁止静默近似、Deviation Log） |
+| [Guides/PerformanceAndABProtocol.md](Guides/PerformanceAndABProtocol.md) | 性能对比与交替 A/B 实验预算（4–8 次独立进程运行）及运动视觉回归规范 |
+
 ### 1. RenderGraph 与核心框架
 
 | 文档 | 内容概要 |
@@ -66,6 +76,9 @@
 | [SMRTReceiverPreparation.md](SMRTReceiverPreparation.md) | SMRT 接收面法线、投影参数、随机相位与起始纹素坐标在射线循环外的准备与跨层复用 |
 | [SMRTCostDiagnostics.md](SMRTCostDiagnostics.md) | `smrt-cost` 诊断工具用法、32 项逐像素源码级工作量计数器、R16_SFloat 重放一致性校验与性能测量注意事项 |
 | [LumenReflectionMigration.md](LumenReflectionMigration.md) | UE5 Lumen 高光反射一期移植进度（Software SDF + 原生降噪器）、材质系统重构耦合边界、Deviation Log 及后续 HWRT 演进路线图 |
+| [ScreenProbeImplementationAlignment.md](ScreenProbeImplementationAlignment.md) | VividRP Screen Probe Gather GI 与 UE 5.7.4 Lumen 实现对照主文档（权威汇总） |
+| [SdfEmissionSidedness.md](SdfEmissionSidedness.md) | Screen Hit / Mesh SDF / Radiosity / 远场材质单面判定规范与验证 |
+| [GiEvidenceRetention.md](GiEvidenceRetention.md) | GI 长期实验证据保留、磁盘预算与归档清理规范（本目录其余 70+ 篇 `ScreenProbe*.md` / `Radiosity*.md` / `Cornell*.md` 为按需查阅的 GI 专项实验与否决候选归档记录） |
 
 ### 5. 光线追踪、路径追踪与毛发
 

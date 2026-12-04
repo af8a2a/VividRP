@@ -7,18 +7,17 @@ and its remaining boundaries are recorded in the
 
 The backend uses explicit capture and a hard content gate. `success=true` for a capture
 requires `state=ready`; an existing `.wpix`, a successful Begin/End HRESULT, or
-GPU-fence completion alone is insufficient. The Frame Debugger raster/native
-render-pass crash is fixed in the current Unity **7000.0.0a16** project version
-(user-confirmed on 2026-11-15). The backend's crash-workaround whitelist has been
+GPU-fence completion alone is insufficient. The Frame Debugger raster/native render-pass crash was fixed as of Unity **7000.0.0a16**
+(user-confirmed on 2026-11-15; check `ProjectSettings/ProjectVersion.txt` for the active Editor version). The backend's crash-workaround whitelist has been
 removed; raster details and selected render-target PNG/EXR export are available.
-see the [Frame Debugger status and validation record](README.md).
+See the [Frame Debugger status and validation record](README.md).
 
 ## Setup and capture
 
 1. Build/deploy the optional native tools using
    [the build guide](../../PluginSource~/PixCaptureNative~/README.md).
 2. Launch the project's matching Unity Editor through **PIX Launch Win32**, with
-   arguments `-projectPath E:/VividRPSample -force-d3d12`. The capturer must be injected
+   arguments `-projectPath <UnityProjectRoot> -force-d3d12`. The capturer must be injected
    before D3D12 device creation. Starting from Unity Hub and loading the DLL later
    does not satisfy this requirement. The bridge checks an already loaded capturer
    and requires its installation to match the selected analyzer PIX installation.
@@ -30,9 +29,9 @@ see the [Frame Debugger status and validation record](README.md).
    supply the display name from the active graph, not a guessed global pass name.
 
 ```powershell
-$project = 'E:/VividRPSample'
+$project = 'E:/VividRP_Reborn' # replace with your containing Unity project root
 $pix = 'C:/Program Files/Microsoft PIX Preview/2606.18-preview'
-$analyzer = 'E:/VividRPSample/Packages/Custom_URP/Tools~/PIX/bin/vivid-pix-analyzer.exe'
+$analyzer = Join-Path (Get-Location) 'Tools~/PIX/bin/vivid-pix-analyzer.exe'
 
 unity command agentic_gpu_debugger --project-path $project --backend pix --action status --format json
 

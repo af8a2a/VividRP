@@ -5,80 +5,51 @@ description: 在 VividRP 中把对应的 Unity 渲染帧做成 A/B 对比视频�
 
 # VividRP 逐帧渲染对照视频
 
-核心流程：**预先排好确定性轨迹 → Unity 实际渲染 A/B（流式无损归档）→ 校验 manifest 一致性并配对编码对比视频**。不要用人工桌面录屏或间隔不固定的 Game View 截图充当确定性对照。已有两份录制目录或配对原帧时，直接从配对编码步骤开始，无需重新渲染。
+核心流程：**确定性轨迹 → Unity 流式无损直录 A/B（`lossless.mkv` + `manifest.json`）→ 校验 manifest 一致性并配对编码对比视频**。禁止用人工桌面录屏或非固定间隔截图充当确定性对照；已有配对录制目录时直接进入 `compare`。
 
-## 1. 设计对照
+完整 CLI 参数、内置轨迹数学（`static` / `pan` / `subpixel_pan` / `orbit`）、产物格式与安全边界见 SSOT：[RenderRecorder.md](../../../Editor/AgenticDebugger/RenderRecorder.md)。
 
-- 读取 [AGENTS.md](../../../AGENTS.md)、[unity-cli skill](../unity-cli/SKILL.md) 和 [RenderRecorder.md](../../../Editor/AgenticDebugger/RenderRecorder.md)，检查实际项目路径、Editor 版本、当前场景、未保存状态和可用命令。已有 Editor 时用现有会话；不启动 Unity Test Framework，不清空控制台。记录采集前的 Console 游标。
-- 先写下唯一变量。A/B 使用同一网格、位置、光照、曝光、后处理、分辨率、渲染比例、抗锯齿和相机轨迹。棚拍时，左右展品在不同位置容易受到不同强度的光；优先在同一个位置，逐批替换材质或切分支/开关。按需求固定时间、种子和历史预热策略；不要为了得到干净的视频私自关掉被测功能。
-- 轨迹由帧号 `i / (N - 1)` 决定，不由墙钟决定。记录采样轨迹和输出帧率，两者不是 GPU 实际耗时。选择能覆盖现象的最短序列。
-- 输出到唯一的本地目录，优先用 `Temp/AgenticDebugger/Recordings/<run>` 或项目外的临时目录；在项目内留证据时只用已确认被 Git 忽略的位置。不使用递归链接，不覆盖旧证据。
+## 1. 对照设计原则
 
-## 2. 优先路径：使用 `agentic_render_recorder` 直录与对比
+- 确认项目路径、Editor 版本、当前场景、未保存状态与 Console 游标；复用已有 Editor 会话，不启动 Unity Test Framework，不清空控制台。
+- **单一变量**：A/B 严格保持同一网格、机位、光照、曝光、后处理、分辨率、渲染比例、抗锯齿与轨迹。棚拍时优先在同一位置切换材质/开关，避免左右摆位引入光照差异；按需固定时间、种子和历史预热，不私自关闭被测功能。
+- **帧号驱动**：轨迹由 `i / (N - 1)` 决定而非墙钟；选择覆盖现象的最短序列。
+- **输出位置**：使用唯一目录（优先 `Temp/AgenticDebugger/Recordings/<run>` 或项目外临时目录），禁止覆盖旧证据、使用目录链接或提交大体积视频。
 
-VividRP 内置了常驻 CLI 命令 `agentic_render_recorder`（[RenderRecorderCommands.cs](../../../Editor/AgenticDebugger/Pipeline/RenderRecorderCommands.cs)），通过离屏 `RenderTexture` + `AsyncGPUReadback` 保序直连 `ffmpeg` 管道输出单文件无损 `lossless.mkv`（FFV1 intra-frame）与 `manifest.json`，无需写临时脚本或落盘上百张 PNG：
+## 2. 标准入口：`agentic_render_recorder`
 
 ```powershell
-$project = 'E:/VividRP_Reborn'
-
-# 1) 预检 VividRP、AsyncGPUReadback、ffmpeg 与默认相机
+# 1) 预检 VividRP / AsyncGPUReadback / ffmpeg / 默认相机（$project 取宿主 Unity 项目路径）
 unity command agentic_render_recorder --project-path $project --action preflight --format json
 
-# 2) 录制 A（内置轨迹：static | pan | subpixel_pan | orbit）
+# 2) 录制 A，再轮询 status 至 data.result.state == "ready"
 unity command agentic_render_recorder --project-path $project --action record `
   --output Temp/AgenticDebugger/Recordings/runA `
   --trajectory subpixel_pan --subpixel_x 1.0 --depth 2.0 `
   --frames 96 --warmup 16 --fps 32 --format json
-
-# 3) 轮询 status 直到 data.result.state == "ready"
 unity command agentic_render_recorder --project-path $project --action status --session_id <SESSION_ID> --format json
 
-# 4) 切换被测变量后，用完全相同的参数录制 B
-unity command agentic_render_recorder --project-path $project --action record `
-  --output Temp/AgenticDebugger/Recordings/runB `
-  --trajectory subpixel_pan --subpixel_x 1.0 --depth 2.0 `
-  --frames 96 --warmup 16 --fps 32 --format json
-
-# 5) 自动校验两份 manifest（分辨率/帧数/FPS/trajectoryHash）并生成 [A | B | |A-B|*8] 对比视频
-#    若只需 2 联 [A | B]，将 --diff_gain 设为 0
+# 3) 切换唯一变量后以相同参数录制 runB，再校验 manifest 并生成 [A | B | |A-B|*8]（diff_gain=0 为 2 联）
 unity command agentic_render_recorder --project-path $project --action compare `
   --input_a Temp/AgenticDebugger/Recordings/runA `
   --input_b Temp/AgenticDebugger/Recordings/runB `
-  --output Temp/AgenticDebugger/Recordings/compare_ab.mp4 `
-  --diff_gain 8 --format json
+  --output Temp/AgenticDebugger/Recordings/compare_ab.mp4 --diff_gain 8 --format json
 ```
 
-- 录制完成后，优先检查返回结果与 `manifest.json` 中的 `temporalStats`：确认 `allFramesBlack == false`、运动轨迹下 `firstLastIdentical == false`、`framesEncoded == framesTotal`，并检查 Console 增量。
-- 若需单独观看某一组，运行 `--action preview --input_a <runDir>` 按需从 `lossless.mkv` 转码 `preview.mp4`；若需对某一帧做像素级/离线 Python 统计，直接从 `lossless.mkv` 无损解码（FFV1 `bgr0` 与原始读回 RGB8 逐位一致）。
-- **静态复核**仍可先用 `capture game_view` 确认初始构图与光照。
+- 每次录制后必须校验 `manifest.json` 的 `temporalStats`：`allFramesBlack == false`、运动轨迹下 `firstLastIdentical == false`、`framesEncoded == framesTotal`，并检查 Console 增量。
+- 静态构图初查可用 `capture game_view`；单组回看用 `--action preview`；像素级定量统计直接无损解码 `lossless.mkv`（FFV1 `bgr0` 与读回 RGB8 逐位一致）。
 
-## 3. 回退路径：自定义复杂轨迹或已有 PNG 序列
+## 3. 回退路径（仅当内置轨迹无法覆盖时）
 
-仅当被测场景需要 `agentic_render_recorder` 尚未涵盖的自定义驱动（如逐帧改动态材质参数、驱动自定义动画/光源轨迹或读取中间 RenderGraph buffer）时，使用作用域受限的 Editor 诊断脚本：
+仅当需要逐帧改动态材质参数、驱动自定义动画/光源或读回中间 RenderGraph buffer 时，才编写临时 Editor 诊断脚本：
 
-- 不写入材质资产、场景或项目设置；先保存原状态，测试时临时调整相机及 fixture，`finally` 恢复相机、投影、`targetTexture`、对象启用状态和材质引用，退订回调并释放所拥有的纹理。按项目规则清理临时入口及其自动生成的 `.meta`。
-- 最终色由 [FinalBlitPass](../../../Runtime/RenderPass/Core/PostProcessing/FinalBlitPass.cs) 写入 `camera.targetTexture`；每步确认指定相机实际完成渲染，并按提交帧号顺序消费异步读回。
-- 对已有等长、同尺寸 PNG 序列配对编码时，使用偶数尺寸、`yuv420p`、固定 `-frames:v`（不用 `-shortest`、补帧或重采样）：
-
-```bash
-run='/absolute/path/to/capture'
-a="$run/A/frame-%04d.png"
-b="$run/B/frame-%04d.png"
-fps=32
-frames=96
-ffmpeg=$(command -v ffmpeg) || ffmpeg=$(python -I -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')
-"$ffmpeg" -hide_banner -n \
-  -framerate "$fps" -start_number 0 -i "$a" \
-  -framerate "$fps" -start_number 0 -i "$b" \
-  -filter_complex '[0:v][1:v]hstack=inputs=2[out]' -map '[out]' \
-  -frames:v "$frames" -an -c:v libx264 -crf 14 -pix_fmt yuv420p \
-  -movflags +faststart "$run/comparison.mp4"
-```
-
-- 细线有可能被 MP4 的 `yuv420p` 滤掉，有争议时看无损 `lossless.mkv` 解码帧或原始 PNG。交付有说明的 MP4、无损源路径、运行条件和局限；不要提交大体积视频或临时证据目录。
+- 不修改材质/场景/项目设置；`finally` 恢复相机、投影、`targetTexture`、对象启用状态与材质引用，退订回调、释放纹理并清理临时脚本及其自动生成的 `.meta`。
+- 最终色由 [FinalBlitPass](../../../Runtime/RenderPass/Core/PostProcessing/FinalBlitPass.cs) 写入 `camera.targetTexture`；按提交帧序消费异步读回。
+- 已有等长同尺寸 PNG 序列配对时，使用 `ffmpeg` 偶数尺寸、`libx264 -crf 14 -pix_fmt yuv420p +faststart`、固定 `-frames:v`（不用 `-shortest`、补帧或重采样）。细线可能被 `yuv420p` 柔化，有争议时以 `lossless.mkv` 解码帧或原始 PNG 为准。
 
 ## 4. 判读运动与闪烁
 
-- 动画不是指标。先用 `trajectory=static` 检查静止相机的噪声底，再切到 `pan` / `subpixel_pan` / `orbit` 测试运动场景。相机移动时逐帧比较屏幕固定像素会把正常的网纹位移算成闪烁；优先用网格/深度/运动矢量把同一表面点跨帧配准，避开轮廓、遮挡和几何断层，在无损原帧上报告亮度域、ROI 和指标。不要把视觉波动和 GPU 耗时混在同一次读回里，连续帧也不是独立性能样本。
-- 亚像素控制：`subpixel_pan` 通过移动 `camera.transform`（`2 * depth * tan(verticalFov / 2) / height`）实现约 1 像素平移，避免 SRP 未把手工投影偏移落实到最终画面的问题；录制后仍应抽查首/尾帧确认产生预期位移。
-- 例如 `StockingPressureLookDev` 的网袜：一组 96 帧固定远景横移，加一组约 1 像素相机平移。程序化菱格与 mipmap 遮罩在同一腿模位置拍摄；在无损帧上统计配准后的亮度波动，对比视频提供直观证据。该比较无法将更稳的画面只归因于 mipmap，因为程序化图案也有法线扰动，并且两组远景细纹对比度不同。
+- **动画不是指标**：先用 `trajectory=static` 测静止噪声底，再测 `pan` / `subpixel_pan` / `orbit`。
+- 相机移动时直接对固定屏幕像素做帧差会把正常位移误判为闪烁；应按网格/深度/运动矢量配准同一表面点，避开轮廓与遮挡断层，在无损原帧上报告亮度域、ROI 和指标，并避免把多重变量变化（如法线扰动 + 远景对比度差异）单一归因。
+- 视觉录制与 GPU 性能计时必须分离；连续帧不是独立性能样本。
+- `subpixel_pan` 移动 `camera.transform`（`2 * depth * tan(verticalFov / 2) / height`）以规避手工投影偏移未落实到最终画面的风险，录制后仍需抽查首/尾帧确认位移符合预期。

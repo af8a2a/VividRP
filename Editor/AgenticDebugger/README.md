@@ -9,7 +9,7 @@ CPU Profiler 的 `status / frames / frame / allocation` GC 分配查询见 [GCPr
 
 通过 Editor API / Unity CLI 读取 Unity Frame Debugger，不需要操作桌面窗口。
 核心程序集仅在 Editor 加载；`Pipeline/` 是可选的 `com.unity.pipeline` CLI 适配。
-当前项目版本：Unity **7000.0.0a16**（见项目 `ProjectSettings/ProjectVersion.txt`）。私有 API 被隔离在 `FrameDebuggerApi.cs`；
+当前项目 Editor 版本以宿主项目 `ProjectSettings/ProjectVersion.txt` 为准（私有 API 被隔离在 `FrameDebuggerApi.cs`）；
 缺少成员时返回 `unsupported_unity_api`，升级 Editor 后应重新运行 smoke 检查。
 
 **Frame Debugger 观察 Raster / Native RenderPass 时的崩溃问题已在当前版本修复（2026-11-15，用户确认）。**

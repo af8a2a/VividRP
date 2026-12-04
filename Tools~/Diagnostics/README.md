@@ -7,7 +7,7 @@ GI 长期实验在每轮收尾检查证据占用，大捕帧前检查预留空�
 ## 入口
 
 - Editor 菜单：`Tools > VividRP > Diagnostics` 下的 `Save State Snapshot`、`Profile Current Camera`、`Capture VSM Buffers`、`Cancel Current Diagnostic`。
-- C# / 已有 MCP eval：`VividRP.Editor.VividDiagnostics.Execute(requestJson)`，返回 JSON 字符串。
+- C# / `unity command script eval`：`VividRP.Editor.VividDiagnostics.Execute(requestJson)`，返回 JSON 字符串。
 - Unity CLI：可选的 `com.unity.pipeline >= 0.7.0-exp.1` 注册 `vivid_diagnostics` 命令。独立适配程序集避免让核心 Editor 工具依赖 Pipeline；没有该包时仍可使用菜单/API，不会自动安装包。
 - Python CLI：本目录 `vivid_diagnostics.py`，仅依赖 Python 标准库及已安装的 Unity CLI。所有进程调用传入参数数组，不经过 shell 拼接。
 
@@ -76,7 +76,7 @@ profile 使用当前场景设置，不施加固定射线/页预算 preset。做 
 
 `Shaders/Core/Private/CSMShadowResolve.compute` 提供编译期开关 `VIVID_VSM_SHADER_DEBUG_SYMBOLS`，默认 `0`。采集源码热点时将该文件开头的默认值临时改为 `1`，保存并等待 Unity 导入、编译完成，再捕获新的 GPU Trace；结束后恢复 `0` 并重新导入。也可由独立编译工具在源码之前定义该宏。它不是运行时 keyword，`EnableKeyword` 和 Player 的 C# Scripting Define Symbols 不会启用它。
 
-开关覆盖此 compute 文件中的所有入口及其包含的 VSM / SMRT HLSL；其他 compute / raster shader 不受此开关控制。当前 Unity 6000.7 使用 `#pragma enable_debug_symbols`。**Unity 同时关闭 Shader 优化**，所以开启符号的捕获用于源码定位，关闭符号的同路线冷/暖 replay 用于确认生产收益；不能将两种编译模式直接做性能 A/B。[Unity pragma 文档](https://docs.unity.com/en-us/engine/6000.7/manual/materials-and-shaders/shaders/reference/sl-pragma-directives)
+开关覆盖此 compute 文件中的所有入口及其包含的 VSM / SMRT HLSL；其他 compute / raster shader 不受此开关控制。Unity 使用 `#pragma enable_debug_symbols` 时**同时关闭 Shader 优化**，所以开启符号的捕获用于源码定位，关闭符号的同路线冷/暖 replay 用于确认生产收益；不能将两种编译模式直接做性能 A/B。[Unity pragma 文档](https://docs.unity.com/en-us/engine/6000.7/manual/materials-and-shaders/shaders/reference/sl-pragma-directives)
 
 ### 捕获与导出
 

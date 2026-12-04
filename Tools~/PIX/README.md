@@ -17,7 +17,7 @@ never restarts or kills a user's Editor. Use the Editor version in the containin
 project's `ProjectSettings/ProjectVersion.txt`. From the package directory:
 
 ```powershell
-python -X utf8 ./Tools~/PIX/vivid_pix_agent.py launch --project E:/VividRPSample --pix 'C:/Program Files/Microsoft PIX Preview/2606.18-preview' --editor E:/Unity/6000.7.0b1/Editor/Unity.exe --output ./Temp~/PIX-M3/launch-new
+python -X utf8 ./Tools~/PIX/vivid_pix_agent.py launch --project $project --pix $pix --editor $editor --output ./Temp~/PIX-M3/launch-new
 ```
 
 This uses the official `pixtool launch` early injection path and leaves
@@ -32,7 +32,7 @@ command) and keep the camera rendering. The workflow does not change the scene,
 camera, Play Mode or serialized pipeline settings. Discover exact markers:
 
 ```powershell
-unity command agentic_gpu_debugger --project-path E:/VividRPSample --backend pix --action preflight --format json
+unity command agentic_gpu_debugger --project-path $project --backend pix --action preflight --format json
 ```
 
 `preflight` exposes enabled cameras, active graph path, configured pass markers
@@ -46,7 +46,7 @@ The tested SampleScene/graph has this exact HZB marker. For another graph, choos
 its marker from preflight. Output directories must be new:
 
 ```powershell
-python -X utf8 ./Tools~/PIX/vivid_pix_agent.py diagnose --project E:/VividRPSample --pix 'C:/Program Files/Microsoft PIX Preview/2606.18-preview' --output ./Temp~/PIX-M3/diagnose-new --camera 'Main Camera' --marker 'VividRP.RenderPass.Record/5:HZBGeneratePass' --question 'Inspect HZB dispatch and its resources' --timing --counter 'CS Invocations' --accessed
+python -X utf8 ./Tools~/PIX/vivid_pix_agent.py diagnose --project $project --pix $pix --output ./Temp~/PIX-M3/diagnose-new --camera 'Main Camera' --marker 'VividRP.RenderPass.Record/5:HZBGeneratePass' --question 'Inspect HZB dispatch and its resources' --timing --counter 'CS Invocations' --accessed
 ```
 
 The workflow:

@@ -2271,7 +2271,9 @@ namespace VividRP.Runtime.GPUDriven
                 || string.Equals(propName, "_MaskMap", StringComparison.Ordinal)
                 || string.Equals(propName, "_RMOMap", StringComparison.Ordinal)
                 || string.Equals(propName, "_MetallicGlossMap", StringComparison.Ordinal)
-                || string.Equals(propName, "_RoughnessMap", StringComparison.Ordinal))
+                || string.Equals(propName, "_RoughnessMap", StringComparison.Ordinal)
+                || string.Equals(propName, "_HeightMap", StringComparison.Ordinal)
+                || string.Equals(propName, "_DisplacementMap", StringComparison.Ordinal))
             {
                 if ((fallbackSurfaceBinding.Flags & VividSurfaceBindingFlags.Mask) != 0)
                 {

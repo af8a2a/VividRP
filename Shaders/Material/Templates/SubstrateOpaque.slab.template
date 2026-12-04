@@ -1007,7 +1007,7 @@ SubShader
         #pragma vertex VertSlabVis
         #pragma fragment FragSlabVis
         #pragma use_dxc
-        #pragma multi_compile_local_fragment _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
+        #pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
 
         #define VIVID_SLAB_TARGET_VISIBILITY_RASTER 1
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
@@ -1241,7 +1241,7 @@ SubShader
         #pragma use_dxc
         #pragma vertex VertSlabVisShadow
         #pragma fragment FragSlabVisShadow
-        #pragma multi_compile_local_fragment _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
+        #pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
         #pragma multi_compile_local_fragment _ VIVID_VSM_CASTER
         #pragma multi_compile_local _ VIVID_VSM_PAGE_CASTER
 

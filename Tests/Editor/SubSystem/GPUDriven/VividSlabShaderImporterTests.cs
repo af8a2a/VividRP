@@ -22,6 +22,8 @@ namespace VividRP.Editor.Tests
             "Shaders/Material/Fabric/FabricSlab.slab.shader";
         private const string StockingSlabRelativePath =
             "Shaders/Material/Fabric/StockingSlab.slab.shader";
+        private const string DisplacedLitSlabRelativePath =
+            "Shaders/Material/Displacement/DisplacedLitSlab.slab.shader";
         private const string FurSlabRelativePath =
             "Shaders/Material/Fur/FurSlab.slab.shader";
         private const string BaseTemplateRelativePath =
@@ -1515,6 +1517,44 @@ namespace VividRP.Editor.Tests
             StringAssert.Contains("VividStockingParamsToOpenPBRV2Inputs(", assembled.ComputeResolveSource);
             StringAssert.DoesNotContain("switch (", assembled.ComputeResolveSource);
             StringAssert.DoesNotContain("switch(", assembled.ComputeResolveSource);
+        }
+
+        [Test]
+        public void Assemble_DisplacedLitSlab_ClassifiesHeightMapAsMaskAndEmitsTessRaster()
+        {
+            string displacedPath = VividPackagePathUtility.GetPreferredAssetPath(DisplacedLitSlabRelativePath);
+            string templatePath = VividPackagePathUtility.GetPreferredAssetPath(BaseTemplateRelativePath);
+
+            VividSlabShaderAssemblyResult assembled = VividSlabShaderAssembler.Assemble(
+                displacedPath,
+                File.ReadAllText(displacedPath),
+                templatePath,
+                File.ReadAllText(templatePath),
+                resolvedLinkedGraphPath: string.Empty,
+                compiledGraphProgram: null);
+
+            Assert.That(assembled.Succeeded, Is.True, string.Join("\n", assembled.Diagnostics));
+            Assert.That(assembled.ShaderName, Is.EqualTo("VividRP/Material/Displacement/DisplacedLitSlab"));
+            Assert.That(assembled.HasDisplacement, Is.True);
+            Assert.That(assembled.HasVertexOffset, Is.True);
+            Assert.That(assembled.HasCustomSurfaceHook, Is.True);
+            Assert.That(assembled.ComputeTessRasterSource, Is.Not.Null.And.Not.Empty);
+
+            VividSlabResourceSlot heightSlot = FindResourceSlot(assembled.ResourceSlots, "_HeightMap");
+            Assert.That(heightSlot.SampleKind, Is.EqualTo(VividSlabTextureSampleKind.Mask));
+            Assert.That(FindResourceSlot(assembled.ResourceSlots, "_BaseMap").SampleKind, Is.EqualTo(VividSlabTextureSampleKind.Color));
+            Assert.That(FindResourceSlot(assembled.ResourceSlots, "_BumpMap").SampleKind, Is.EqualTo(VividSlabTextureSampleKind.Normal));
+
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_DisplacementMagnitude").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_DisplacementMidLevel").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_FlipNormalY").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_PuddleLevel").WordCount, Is.EqualTo(1));
+
+            StringAssert.Contains(VividSlabProgramDescriptor.DefaultTessRasterDepthKernelName, assembled.ComputeTessRasterSource);
+            StringAssert.Contains(VividSlabProgramDescriptor.DefaultTessRasterVisKernelName, assembled.ComputeTessRasterSource);
+            StringAssert.Contains("VividSampleMaskGrad(", assembled.ComputeTessRasterSource);
+            StringAssert.Contains("VividSampleMaskGrad(", assembled.ComputeResolveSource);
+            StringAssert.Contains("VividCalculateDisplacedTriangleBarycentrics(", assembled.ComputeResolveSource);
         }
 
         private static VividSlabParameterSlot FindParamSlot(VividSlabParameterSlot[] slots, string propName)

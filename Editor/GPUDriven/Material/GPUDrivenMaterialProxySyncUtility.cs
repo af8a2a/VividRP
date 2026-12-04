@@ -98,6 +98,8 @@ namespace VividRP.Editor.GPUDriven
         private static readonly int s_RMOMapId = Shader.PropertyToID("_RMOMap");
         private static readonly int s_MetallicGlossMapId = Shader.PropertyToID("_MetallicGlossMap");
         private static readonly int s_RoughnessMapId = Shader.PropertyToID("_RoughnessMap");
+        private static readonly int s_HeightMapId = Shader.PropertyToID("_HeightMap");
+        private static readonly int s_DisplacementMapId = Shader.PropertyToID("_DisplacementMap");
         private static readonly int s_SpecMapId = Shader.PropertyToID("_SpecMap");
         private static readonly int s_UseSpecMapId = Shader.PropertyToID("_UseSpecMap");
         private static readonly int s_EmissionMapId = Shader.PropertyToID("_EmissionMap");
@@ -253,13 +255,17 @@ namespace VividRP.Editor.GPUDriven
             Texture2D specMap = (!sourceMaterial.HasProperty(s_UseSpecMapId) || sourceMaterial.GetFloat(s_UseSpecMapId) > 0.5f)
                 ? GetTexture2D(sourceMaterial, s_SpecMapId, "_SpecMap", warnings)
                 : null;
+            Texture2D heightMap = GetTexture2D(sourceMaterial, s_HeightMapId, "_HeightMap", warnings)
+                ?? GetTexture2D(sourceMaterial, s_DisplacementMapId, "_DisplacementMap", warnings);
             Texture2D maskMap = rmoMap != null
                 ? rmoMap
                 : metallicMap != null
                     ? metallicMap
                     : roughnessMap != null
                         ? roughnessMap
-                        : specMap;
+                        : specMap != null
+                            ? specMap
+                            : heightMap;
             GPUDrivenMaterialMaskMode maskMode = rmoMap != null
                 ? GPUDrivenMaterialMaskMode.RoughnessMetallicOcclusion
                 : metallicMap != null
@@ -268,7 +274,9 @@ namespace VividRP.Editor.GPUDriven
                         ? GPUDrivenMaterialMaskMode.Roughness
                         : specMap != null
                             ? GPUDrivenMaterialMaskMode.RoughnessMetallicOcclusion
-                            : GPUDrivenMaterialMaskMode.None;
+                            : heightMap != null
+                                ? GPUDrivenMaterialMaskMode.Roughness
+                                : GPUDrivenMaterialMaskMode.None;
             return new GPUDrivenMaterialProxySourceTextures(baseMap, bumpMap, maskMap, maskMode);
         }
 

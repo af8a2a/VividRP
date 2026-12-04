@@ -600,14 +600,19 @@ namespace VividRP.Runtime.GPUDriven
 
             bool refreshed = false;
             LocalKeywordSpace currentSpace = computeShader.keywordSpace;
-            if (!cachedKeyword.isValid || cachedKeywordSpace != currentSpace)
+            if (cachedKeywordSpace != currentSpace)
             {
                 cachedKeyword = currentSpace.FindKeyword(VirtualTextureBackendKeyword);
                 cachedKeywordSpace = currentSpace;
                 refreshed = true;
             }
+            else if (cachedKeyword != default && !cachedKeyword.isValid)
+            {
+                cachedKeyword = currentSpace.FindKeyword(VirtualTextureBackendKeyword);
+                refreshed = true;
+            }
 
-            if (!cachedKeyword.isValid)
+            if (cachedKeyword == default || !cachedKeyword.isValid)
                 return refreshed;
 
             bool expected = UsesVirtualTexture;

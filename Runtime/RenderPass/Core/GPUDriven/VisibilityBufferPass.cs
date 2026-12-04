@@ -184,6 +184,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private GraphicsBuffer m_SwRecoveredMeshletIndirectDispatchArgsBuffer;
         private GraphicsBuffer m_SwDepthBuffer;
         private GraphicsBuffer m_SwVisPackedBuffer;
+        private GraphicsBuffer m_TessSwDepthBuffer;
+        private GraphicsBuffer m_TessSwVisPackedBuffer;
         private GraphicsBuffer m_SpdGlobalAtomicBuffer;
         private int m_CopyOccluderDepthKernel = -1;
         private int m_DownsampleOccluderDepthKernel = -1;
@@ -475,20 +477,16 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 if (hasGPUDrivenDraws)
                 {
-                    DrawRendererLists(
+                    DrawRendererListsAndSoftwareRaster(
                         nativeCmd,
                         visibleMeshletRenderRequestsBuffer,
                         visibleMeshletIndirectArgsBuffer,
-                        system,
-                        virtualTextureReady,
-                        virtualTextureBinding);
-
-                    ExecuteSoftwareRasterPass(
-                        nativeCmd,
                         m_SwVisibleMeshletRenderRequestsBuffer,
                         m_SwVisibleMeshletCounterBuffer,
                         m_SwVisibleMeshletIndirectDispatchArgsBuffer,
-                        system);
+                        system,
+                        virtualTextureReady,
+                        virtualTextureBinding);
                 }
 
                 if (!hasGPUDrivenDraws)
@@ -552,6 +550,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_InitVisiblePatchesArgsKernel = -1;
             ReleaseSpdGlobalAtomicBuffer();
             ReleaseSwRasterPixelBuffers();
+            ReleaseTessSwRasterPixelBuffers();
             DisposeMeshShaderObjects();
             ResetOcclusionFrameState();
             m_FrameIndex = 0;
@@ -742,8 +741,8 @@ namespace VividRP.Runtime.RenderPass.Core
             int pixelCount = Mathf.Max(1, width * height);
             if (m_SwDepthBuffer != null
                 && m_SwVisPackedBuffer != null
-                && m_SwDepthBuffer.count == pixelCount
-                && m_SwVisPackedBuffer.count == pixelCount)
+                && m_SwDepthBuffer.count >= pixelCount
+                && m_SwVisPackedBuffer.count >= pixelCount)
             {
                 return;
             }
@@ -767,13 +766,134 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SwVisPackedBuffer = null;
         }
 
-        private void ExecuteSoftwareRasterPass(
+        private void EnsureTessSwRasterPixelBuffers(int width, int height)
+        {
+            int pixelCount = Mathf.Max(1, width * height);
+            if (m_TessSwDepthBuffer != null
+                && m_TessSwVisPackedBuffer != null
+                && m_TessSwDepthBuffer.count >= pixelCount
+                && m_TessSwVisPackedBuffer.count >= pixelCount)
+            {
+                return;
+            }
+
+            ReleaseTessSwRasterPixelBuffers();
+            m_TessSwDepthBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pixelCount, sizeof(uint))
+            {
+                name = "VisibilityBuffer_TessSwDepthBuffer",
+            };
+            m_TessSwVisPackedBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pixelCount, sizeof(uint))
+            {
+                name = "VisibilityBuffer_TessSwVisPackedBuffer",
+            };
+        }
+
+        private void ReleaseTessSwRasterPixelBuffers()
+        {
+            m_TessSwDepthBuffer?.Dispose();
+            m_TessSwDepthBuffer = null;
+            m_TessSwVisPackedBuffer?.Dispose();
+            m_TessSwVisPackedBuffer = null;
+        }
+
+        private void DrawRendererListsAndSoftwareRaster(
+            CommandBuffer cmd,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer indirectArgsBuffer,
+            GraphicsBuffer swRequests,
+            GraphicsBuffer swCounter,
+            GraphicsBuffer swIndirectArgs,
+            VividGPUDrivenSystem system,
+            bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding)
+        {
+            // Phase 1: All hardware rasterization (fixed-function + non-tessellated programmable Slabs)
+            // while Depth remains bound as DSV.
+            DrawRendererLists(
+                cmd,
+                visibleMeshletRenderRequestsBuffer,
+                indirectArgsBuffer,
+                system,
+                virtualTextureReady,
+                virtualTextureBinding);
+
+            // Phase 2: All compute SW rasterization (micro-polygon SW raster + Nanite Tessellation)
+            // reading HW Depth as read-only SRV without intermediate SV_Depth DSV->SRV ping-pong.
+            bool swDispatched = DispatchSoftwareRasterCompute(
+                cmd,
+                swRequests,
+                swCounter,
+                swIndirectArgs,
+                system,
+                out Vector4 swViewportSize);
+
+            bool tessDispatched = DispatchNaniteTessellationCompute(
+                cmd,
+                visibleMeshletRenderRequestsBuffer,
+                indirectArgsBuffer,
+                system,
+                virtualTextureReady,
+                out Vector4 tessViewportSize);
+
+            if (!swDispatched && !tessDispatched)
+                return;
+
+            // Phase 3: Re-bind VisibilityBuffer + Depth once and merge SW/Tessellation buffers via HW ZTest.
+            BindVisibilityTargets(cmd, clearTargets: false);
+
+            if (tessDispatched)
+            {
+                VividTessellationBuffers tessBuffers = system.GetOrCreateTessellationBuffers();
+                using (new ProfilingScope(cmd, s_NaniteTessMergeSampler))
+                {
+                    m_DrawProperties.Clear();
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwDepthBuffer, m_TessSwDepthBuffer);
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_TessSwVisPackedBuffer);
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletRenderRequests, visibleMeshletRenderRequestsBuffer);
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletCounter, tessBuffers.VisiblePatchesArgsBuffer);
+                    m_DrawProperties.SetVector(VividGPUDrivenShaderIDs._SwRasterViewportSize, tessViewportSize);
+                    cmd.DrawProcedural(
+                        Matrix4x4.identity,
+                        m_Materials[0],
+                        1,
+                        MeshTopology.Triangles,
+                        3,
+                        1,
+                        m_DrawProperties);
+                }
+            }
+
+            if (swDispatched)
+            {
+                using (new ProfilingScope(cmd, s_SwRasterMergeSampler))
+                {
+                    m_DrawProperties.Clear();
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwDepthBuffer, m_SwDepthBuffer);
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_SwVisPackedBuffer);
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletRenderRequests, swRequests);
+                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletCounter, swCounter);
+                    m_DrawProperties.SetVector(VividGPUDrivenShaderIDs._SwRasterViewportSize, swViewportSize);
+                    cmd.DrawProcedural(
+                        Matrix4x4.identity,
+                        m_Materials[0],
+                        1,
+                        MeshTopology.Triangles,
+                        3,
+                        1,
+                        m_DrawProperties);
+                }
+            }
+        }
+
+        private bool DispatchSoftwareRasterCompute(
             CommandBuffer cmd,
             GraphicsBuffer swRequests,
             GraphicsBuffer swCounter,
             GraphicsBuffer swIndirectArgs,
-            VividGPUDrivenSystem system)
+            VividGPUDrivenSystem system,
+            out Vector4 viewportSize)
         {
+            viewportSize = Vector4.zero;
             if (!m_SoftwareRasterEnabled
                 || system == null
                 || m_SoftwareRasterizerCompute == null
@@ -788,7 +908,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 || m_Materials[0] == null
                 || m_Depth?.innerHandle.IsValid() != true)
             {
-                return;
+                return false;
             }
 
             VividGPUDrivenBufferSet sceneBuffers = system.BufferSet;
@@ -799,12 +919,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 || sceneBuffers.SharedMeshletPositionQuantBuffer == null
                 || sceneBuffers.SharedIndexBuffer == null)
             {
-                return;
+                return false;
             }
 
             using (new ProfilingScope(cmd, s_SwRasterProfilingSampler))
             {
-                var viewportSize = new Vector4(
+                viewportSize = new Vector4(
                     m_SwRasterWidth,
                     m_SwRasterHeight,
                     1.0f / Mathf.Max(1, m_SwRasterWidth),
@@ -855,26 +975,93 @@ namespace VividRP.Runtime.RenderPass.Core
                     BindSoftwareRasterKernel(cmd, m_SwRasterVisKernel, sceneBuffers, system, swRequests, swCounter, viewportSize);
                     cmd.DispatchCompute(m_SoftwareRasterizerCompute, m_SwRasterVisKernel, swIndirectArgs, 0);
                 }
+            }
 
-                using (new ProfilingScope(cmd, s_SwRasterMergeSampler))
+            return true;
+        }
+
+        private bool DispatchNaniteTessellationCompute(
+            CommandBuffer cmd,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer indirectArgsBuffer,
+            VividGPUDrivenSystem system,
+            bool virtualTextureReady,
+            out Vector4 viewportSize)
+        {
+            viewportSize = Vector4.zero;
+            if (!m_NaniteTessellationEnabled
+                || system?.SceneData?.HasProgrammableVisibilityRasterPrograms() != true
+                || visibleMeshletRenderRequestsBuffer == null
+                || indirectArgsBuffer == null)
+            {
+                return false;
+            }
+
+            IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms =
+                system.SceneData.DynamicSlabPrograms;
+            int indirectCommandCount = indirectArgsBuffer.count / 4;
+            bool anyDispatched = false;
+            for (int i = 0; i < dynamicPrograms.Count; i++)
+            {
+                VividDynamicSlabProgramBinding binding = dynamicPrograms[i];
+                if (!binding.RequiresProgrammableVisibilityRaster
+                    || binding.RasterShader == null
+                    || binding.Descriptor == null
+                    || !binding.Descriptor.SupportsNaniteTessellation)
                 {
+                    continue;
+                }
+
+                if (!virtualTextureReady && binding.Descriptor.HasCustomCoverage)
+                    continue;
+
+                bool useDedicatedRasterBins =
+                    binding.ProgrammableRasterBinBase >= (int)VividRendererListID.Count
+                    && binding.ProgrammableRasterBinBase + VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram
+                        <= indirectCommandCount;
+                if (!useDedicatedRasterBins)
+                    continue;
+
+                // If a previous tessellated program already wrote m_TessSwDepthBuffer/m_TessSwVisPackedBuffer,
+                // merge it before reusing the buffers for a second tessellated Slab program.
+                if (anyDispatched)
+                {
+                    VividTessellationBuffers tessBuffers = system.GetOrCreateTessellationBuffers();
                     BindVisibilityTargets(cmd, clearTargets: false);
-                    m_DrawProperties.Clear();
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwDepthBuffer, m_SwDepthBuffer);
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_SwVisPackedBuffer);
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletRenderRequests, swRequests);
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletCounter, swCounter);
-                    m_DrawProperties.SetVector(VividGPUDrivenShaderIDs._SwRasterViewportSize, viewportSize);
-                    cmd.DrawProcedural(
-                        Matrix4x4.identity,
-                        m_Materials[0],
-                        1,
-                        MeshTopology.Triangles,
-                        3,
-                        1,
-                        m_DrawProperties);
+                    using (new ProfilingScope(cmd, s_NaniteTessMergeSampler))
+                    {
+                        m_DrawProperties.Clear();
+                        m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwDepthBuffer, m_TessSwDepthBuffer);
+                        m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_TessSwVisPackedBuffer);
+                        m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletRenderRequests, visibleMeshletRenderRequestsBuffer);
+                        m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletCounter, tessBuffers.VisiblePatchesArgsBuffer);
+                        m_DrawProperties.SetVector(VividGPUDrivenShaderIDs._SwRasterViewportSize, viewportSize);
+                        cmd.DrawProcedural(
+                            Matrix4x4.identity,
+                            m_Materials[0],
+                            1,
+                            MeshTopology.Triangles,
+                            3,
+                            1,
+                            m_DrawProperties);
+                    }
+                    anyDispatched = false;
+                }
+
+                if (TryExecuteNaniteTessellationComputeForProgram(
+                        cmd,
+                        visibleMeshletRenderRequestsBuffer,
+                        indirectArgsBuffer,
+                        system,
+                        in binding,
+                        virtualTextureReady,
+                        out viewportSize))
+                {
+                    anyDispatched = true;
                 }
             }
+
+            return anyDispatched;
         }
 
         private void BindSoftwareRasterKernel(
@@ -1041,12 +1228,9 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_TessFrustumPlaneVectors[i] = Vector4.zero;
             }
 
-            EnsureSwRasterPixelBuffers(m_TessViewportWidth, m_TessViewportHeight);
-            if (!m_SoftwareRasterEnabled)
-            {
-                PassRecorder.ImportBufferForPass(this, m_SwDepthBuffer, AccessFlags.ReadWrite);
-                PassRecorder.ImportBufferForPass(this, m_SwVisPackedBuffer, AccessFlags.ReadWrite);
-            }
+            EnsureTessSwRasterPixelBuffers(m_TessViewportWidth, m_TessViewportHeight);
+            PassRecorder.ImportBufferForPass(this, m_TessSwDepthBuffer, AccessFlags.ReadWrite);
+            PassRecorder.ImportBufferForPass(this, m_TessSwVisPackedBuffer, AccessFlags.ReadWrite);
 
             VividTessellationBuffers tessBuffers = system.GetOrCreateTessellationBuffers();
             tessBuffers.EnsureAllocated();
@@ -1062,20 +1246,22 @@ namespace VividRP.Runtime.RenderPass.Core
             m_NaniteTessellationEnabled = true;
         }
 
-        private bool TryExecuteNaniteTessellationForProgram(
+        private bool TryExecuteNaniteTessellationComputeForProgram(
             CommandBuffer cmd,
             GraphicsBuffer visibleMeshletRenderRequestsBuffer,
             GraphicsBuffer indirectArgsBuffer,
             VividGPUDrivenSystem system,
             in VividDynamicSlabProgramBinding binding,
-            bool virtualTextureReady)
+            bool virtualTextureReady,
+            out Vector4 viewportSize)
         {
+            viewportSize = Vector4.zero;
             if (!m_NaniteTessellationEnabled
                 || system == null
                 || m_NanitePatchSplitCompute == null
                 || m_SoftwareRasterizerCompute == null
-                || m_SwDepthBuffer == null
-                || m_SwVisPackedBuffer == null
+                || m_TessSwDepthBuffer == null
+                || m_TessSwVisPackedBuffer == null
                 || m_Materials[0] == null
                 || m_Depth?.innerHandle.IsValid() != true)
             {
@@ -1116,7 +1302,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_TessNearPlane,
                     invDiceRate,
                     m_TessIsOrtho ? 1.0f : 0.0f);
-                var viewportSize = new Vector4(
+                viewportSize = new Vector4(
                     m_TessViewportWidth,
                     m_TessViewportHeight,
                     1.0f / Mathf.Max(1, m_TessViewportWidth),
@@ -1166,12 +1352,14 @@ namespace VividRP.Runtime.RenderPass.Core
                     }
                 }
 
-                // 3. Build Level 0 PatchSplit indirect dispatch args from seeded SplitWorkQueue count.
+                // 3. Build Level 0 PatchSplit indirect dispatch args from seeded SplitWorkQueue count
+                //    and clear PatchSplitArgs1 (which held temporary CSPrepareTessSeedArgs).
                 using (new ProfilingScope(cmd, s_NaniteTessInitSplitArgsSampler))
                 {
                     cmd.SetComputeBufferParam(m_NanitePatchSplitCompute, m_InitPatchSplitArgsKernel, VividGPUDrivenShaderIDs._SplitWorkQueueState, tessBuffers.SplitWorkQueueStateBuffer);
                     cmd.SetComputeBufferParam(m_NanitePatchSplitCompute, m_InitPatchSplitArgsKernel, VividGPUDrivenShaderIDs._PatchSplitArgs0, tessBuffers.PatchSplitArgs0Buffer);
-                    cmd.DispatchCompute(m_NanitePatchSplitCompute, m_InitPatchSplitArgsKernel, 1, 1, 1);
+                    cmd.SetComputeBufferParam(m_NanitePatchSplitCompute, m_InitPatchSplitArgsKernel, VividGPUDrivenShaderIDs._PatchSplitArgs1, tessBuffers.PatchSplitArgs1Buffer);
+                    cmd.DispatchCompute(m_NanitePatchSplitCompute, m_InitPatchSplitArgsKernel, 2, 1, 1);
                 }
 
                 // 4. Recursive UE 5.7.4 PatchSplit ping-pong across levels 0 .. maxLevels - 1.
@@ -1215,8 +1403,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 {
                     cmd.SetComputeTextureParam(m_SoftwareRasterizerCompute, m_PrepareSwRasterKernel, VividGPUDrivenShaderIDs._InputDepth, m_Depth.innerHandle);
                     cmd.SetComputeBufferParam(m_SoftwareRasterizerCompute, m_PrepareSwRasterKernel, VividGPUDrivenShaderIDs._SwVisibleMeshletCounter, tessBuffers.VisiblePatchesArgsBuffer);
-                    cmd.SetComputeBufferParam(m_SoftwareRasterizerCompute, m_PrepareSwRasterKernel, VividGPUDrivenShaderIDs._SwDepthBuffer, m_SwDepthBuffer);
-                    cmd.SetComputeBufferParam(m_SoftwareRasterizerCompute, m_PrepareSwRasterKernel, VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_SwVisPackedBuffer);
+                    cmd.SetComputeBufferParam(m_SoftwareRasterizerCompute, m_PrepareSwRasterKernel, VividGPUDrivenShaderIDs._SwDepthBuffer, m_TessSwDepthBuffer);
+                    cmd.SetComputeBufferParam(m_SoftwareRasterizerCompute, m_PrepareSwRasterKernel, VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_TessSwVisPackedBuffer);
                     cmd.SetComputeVectorParam(m_SoftwareRasterizerCompute, VividGPUDrivenShaderIDs._SwRasterViewportSize, viewportSize);
                     cmd.DispatchCompute(
                         m_SoftwareRasterizerCompute,
@@ -1250,26 +1438,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 {
                     BindTessRasterKernel(cmd, tessRasterCs, visKernel, sceneBuffers, visibleMeshletRenderRequestsBuffer, tessBuffers, viewportSize);
                     cmd.DispatchCompute(tessRasterCs, visKernel, tessBuffers.VisiblePatchesArgsBuffer, 0);
-                }
-
-                // 8. Merge displaced micro-triangle depth & base triangle visibility back into HW VisibilityBuffer + Depth.
-                using (new ProfilingScope(cmd, s_NaniteTessMergeSampler))
-                {
-                    BindVisibilityTargets(cmd, clearTargets: false);
-                    m_DrawProperties.Clear();
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwDepthBuffer, m_SwDepthBuffer);
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_SwVisPackedBuffer);
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletRenderRequests, visibleMeshletRenderRequestsBuffer);
-                    m_DrawProperties.SetBuffer(VividGPUDrivenShaderIDs._SwVisibleMeshletCounter, tessBuffers.VisiblePatchesArgsBuffer);
-                    m_DrawProperties.SetVector(VividGPUDrivenShaderIDs._SwRasterViewportSize, viewportSize);
-                    cmd.DrawProcedural(
-                        Matrix4x4.identity,
-                        m_Materials[0],
-                        1,
-                        MeshTopology.Triangles,
-                        3,
-                        1,
-                        m_DrawProperties);
                 }
             }
 
@@ -1316,8 +1484,8 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._VisiblePatchesArgs, tessBuffers.VisiblePatchesArgsBuffer);
             cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._TessellationTable_Offsets, tessBuffers.TableOffsetsBuffer);
             cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._TessellationTable_VertsAndIndexes, tessBuffers.TableVertsAndIndexesBuffer);
-            cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._SwDepthBuffer, m_SwDepthBuffer);
-            cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_SwVisPackedBuffer);
+            cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._SwDepthBuffer, m_TessSwDepthBuffer);
+            cmd.SetComputeBufferParam(tessRasterCs, kernel, VividGPUDrivenShaderIDs._SwVisPackedBuffer, m_TessSwVisPackedBuffer);
             cmd.SetComputeVectorParam(tessRasterCs, VividGPUDrivenShaderIDs._SwRasterViewportSize, viewportSize);
             cmd.SetComputeMatrixParam(tessRasterCs, VividGPUDrivenShaderIDs._SwRasterViewProjectionMatrix, m_VisibilityViewProjectionMatrix);
             cmd.SetComputeFloatParam(tessRasterCs, VividGPUDrivenShaderIDs._SwProjectionFlipSign, m_ProjectionFlipSign);
@@ -1440,19 +1608,16 @@ namespace VividRP.Runtime.RenderPass.Core
                 }
 
                 BindVisibilityTargets(cmd, clearTargets: false);
-                DrawRendererLists(
+                DrawRendererListsAndSoftwareRaster(
                     cmd,
                     m_RecoveredMeshletRenderRequestsBuffer,
                     m_RecoveredMeshletIndirectDrawArgsBuffer,
-                    system,
-                    virtualTextureReady,
-                    virtualTextureBinding);
-                ExecuteSoftwareRasterPass(
-                    cmd,
                     m_SwRecoveredMeshletRenderRequestsBuffer,
                     m_SwRecoveredMeshletCounterBuffer,
                     m_SwRecoveredMeshletIndirectDispatchArgsBuffer,
-                    system);
+                    system,
+                    virtualTextureReady,
+                    virtualTextureBinding);
             }
             return true;
         }
@@ -1707,14 +1872,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 {
                     if (m_NaniteTessellationEnabled
                         && binding.Descriptor.SupportsNaniteTessellation
-                        && TryExecuteNaniteTessellationForProgram(
-                            cmd,
-                            visibleMeshletRenderRequestsBuffer,
-                            indirectArgsBuffer,
-                            system,
-                            in binding,
-                            virtualTextureReady))
+                        && TryResolveTessRasterKernels(binding.Descriptor, system, out _, out _, out _))
                     {
+                        // Handled in Phase 2 (DispatchNaniteTessellationCompute) + Phase 3 (SwMerge).
                         continue;
                     }
 

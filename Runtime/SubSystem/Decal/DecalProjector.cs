@@ -10,8 +10,15 @@ namespace VividRP.Runtime.SubSystem.Decal
         [SerializeField] [Min(0.0f)] private float m_BlendDistance;
 
         [Header("Decal Material")]
-        [SerializeField] private VividVirtualTextureAsset m_VirtualTextureAsset;
+        [SerializeField] private VividDecalMaterial m_Material;
+        [SerializeField] [Range(0.0f, 1.0f)] private float m_Opacity = 1.0f;
+        [SerializeField] [Range(0.0f, 0.5f)] private float m_DepthFade = 0.15f;
+        [SerializeField] private bool m_OverrideLayerMask;
+        [SerializeField] private byte m_DecalLayerMask = 0xFF;
         [SerializeField] private int m_DrawOrder;
+
+        [Header("Legacy Inline Material (Fallback when Material is null)")]
+        [SerializeField] private VividVirtualTextureAsset m_VirtualTextureAsset;
         [SerializeField] private Texture2D m_BaseColorTexture;
         [SerializeField] private Texture2D m_NormalTexture;
         [SerializeField] private Texture2D m_MetallicTexture;
@@ -19,6 +26,36 @@ namespace VividRP.Runtime.SubSystem.Decal
         [SerializeField] private Color m_BaseColor = Color.white;
         [SerializeField] [Range(0.0f, 1.0f)] private float m_Metallic;
         [SerializeField] [Range(0.0f, 1.0f)] private float m_Roughness = 0.5f;
+
+        public VividDecalMaterial Material
+        {
+            get => m_Material;
+            set => m_Material = value;
+        }
+
+        public float Opacity
+        {
+            get => m_Opacity;
+            set => m_Opacity = Mathf.Clamp01(value);
+        }
+
+        public float DepthFade
+        {
+            get => m_DepthFade;
+            set => m_DepthFade = Mathf.Clamp(value, 0.0f, 0.5f);
+        }
+
+        public bool OverrideLayerMask
+        {
+            get => m_OverrideLayerMask;
+            set => m_OverrideLayerMask = value;
+        }
+
+        public byte DecalLayerMask
+        {
+            get => m_DecalLayerMask;
+            set => m_DecalLayerMask = value;
+        }
 
         public VividVirtualTextureAsset VirtualTextureAsset
         {

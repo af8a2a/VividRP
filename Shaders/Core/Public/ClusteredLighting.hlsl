@@ -10,10 +10,13 @@ StructuredBuffer<uint> g_vLayeredLightList;
 StructuredBuffer<uint> g_LayeredOffset;
 StructuredBuffer<float> g_logBaseBuffer;
 StructuredBuffer<uint> g_vBigTileLightList;
+StructuredBuffer<uint> _DecalClusterOffset;
+StructuredBuffer<uint> _DecalClusterIndexList;
 uint _ClusteredPunctualLightGridEnabled;
 uint _ClusteredAreaLightGridEnabled;
 uint _ClusteredReflectionProbeGridEnabled;
 uint _ClusteredDecalGridEnabled;
+uint _UseDedicatedDecalClusterGrid;
 uint _NumTileBigTileX;
 uint _NumTileBigTileY;
 int _ClusterTileSize;
@@ -283,8 +286,24 @@ struct VividClusteredLighting
         if (_ClusteredDecalGridEnabled == 0u)
             return GetEmptyLightCell();
 
+        if (_UseDedicatedDecalClusterGrid != 0u)
+        {
+            uint numTilesX = GetTileCountX();
+            uint numTilesY = GetTileCountY();
+            uint cellIndex = (sliceIndex * numTilesY + tileCoord.y) * numTilesX + tileCoord.x;
+            return UnpackLightCell(_DecalClusterOffset[cellIndex]);
+        }
+
         uint packedOffset = g_LayeredOffset[GetLayeredOffsetBufferIndex(LIGHTCATEGORY_DECAL, tileCoord, sliceIndex)];
         return UnpackLightCell(packedOffset);
+    }
+
+    static uint LoadDecalIndex(VividClusteredLightCell decalCell, uint localIndex)
+    {
+        if (_UseDedicatedDecalClusterGrid != 0u)
+            return _DecalClusterIndexList[decalCell.offset + localIndex];
+
+        return g_vLayeredLightList[decalCell.offset + localIndex];
     }
 
     static VividClusteredLightCell LoadDecalCell(uint2 pixelCoord, float viewDepth)

@@ -1,0 +1,711 @@
+#pragma use_dxc
+#pragma target 6.0
+
+#pragma kernel ClearDecalGridArgs
+#pragma kernel CullDecalsGPU
+#pragma kernel BuildDecalClusterGrid
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividDecalCommon.hlsl"
+
+#define VIVID_DECAL_CULL_GROUP_SIZE     64u
+#define VIVID_DECAL_CLUSTER_SLICE_COUNT 64u
+#define VIVID_DECAL_TILE_SIZE           32u
+#define VIVID_DECAL_MAX_TILE_DECALS     128u
+
+// Shared decal scene buffers
+StructuredBuffer<VividDecalInstanceGpuData> _DecalInstances;
+StructuredBuffer<VividDecalLifetimeGpuData> _DecalLifetimes;
+StructuredBuffer<VividDecalMaterialGpuData> _DecalMaterials;
+
+// Depth & LightGrid shared log-base buffer
+Texture2D<float> _DepthTexture;
+Texture2D<float> _HZBTexture;
+StructuredBuffer<float> g_logBaseBuffer;
+
+// Intermediate & output GPU-driven decal grid buffers
+RWStructuredBuffer<uint> _VisibleDecalCounter;
+RWStructuredBuffer<VividVisibleDecalCullBounds> _VisibleDecalBounds;
+RWStructuredBuffer<uint> _DecalClusterListCursor;
+RWStructuredBuffer<uint> _DecalClusterOffset;
+RWStructuredBuffer<uint> _DecalClusterIndexList;
+RWStructuredBuffer<uint> _DecalActiveTileList;
+RWStructuredBuffer<uint> _DecalActiveTileIndirectArgs;
+
+// Read-only view for BuildDecalClusterGrid
+StructuredBuffer<uint> _VisibleDecalCounterSRV;
+StructuredBuffer<VividVisibleDecalCullBounds> _VisibleDecalBoundsSRV;
+
+// Camera & cluster parameters
+float4x4 _DecalWorldToView;
+float4x4 _DecalViewProj;
+float4x4 _DecalInvProj;
+float4 _DecalFrustumPlanes[6];
+float4 _DecalCameraPosWS;
+float4 _DecalScreenSize;        // xy = width, height; zw = 1/width, 1/height
+float4 _DecalDepthClipParams;   // x = nearClip, y = farClip, z = clusterLogBase, w = currentTime
+float4 _DecalCullParams;        // x = minPixelDiameter, y = hzbWidth, z = hzbHeight, w = hzbMipCount
+uint4  _DecalGridDims;          // x = tileCountX (32px), y = tileCountY (32px), z = sliceCount (64), w = isOrthographic
+uint4  _DecalPoolCounts;        // x = activeScanSlotCount, y = maxVisibleDecals, z = clusterIndexCapacity, w = isLogBaseEnabled
+uint4  _DecalActiveTileDims;    // x = resolveTileCountX (8px), y = resolveTileCountY (8px), z = hasDepthTexture, w = hasOccluderHzb
+
+groupshared uint s_TileDecalCount;
+groupshared uint s_TileDecalVisIdx[VIVID_DECAL_MAX_TILE_DECALS];
+groupshared uint s_TileDecalSortKey[VIVID_DECAL_MAX_TILE_DECALS];
+groupshared uint s_TileMaxViewZBits;
+groupshared uint s_TileHasOpaqueDepth;
+groupshared uint s_TileHasAnyDecal;
+groupshared uint s_SubtileMinViewZBits[16];
+groupshared uint s_SubtileMaxViewZBits[16];
+groupshared uint s_SubtileHasOpaque[16];
+groupshared uint s_WaveTotals[4];
+groupshared uint s_GroupAllocBase;
+
+float3 TransformWorldToPositiveViewSpace(float3 posWS)
+{
+    float3 posVS = mul(_DecalWorldToView, float4(posWS, 1.0f)).xyz;
+    posVS.z = -posVS.z;
+    return posVS;
+}
+
+float3 TransformWorldDirToPositiveViewSpace(float3 dirWS)
+{
+    float3 dirVS = mul((float3x3)_DecalWorldToView, dirWS);
+    dirVS.z = -dirVS.z;
+    return dirVS;
+}
+
+float ComputeLinearViewDepthFromDevice(float deviceDepth)
+{
+    float nearClip = max(_DecalDepthClipParams.x, 1e-4f);
+    float farClip = max(_DecalDepthClipParams.y, nearClip + 1e-4f);
+    if (_DecalGridDims.w != 0u)
+    {
+        #if UNITY_REVERSED_Z
+            return lerp(farClip, nearClip, deviceDepth);
+        #else
+            return lerp(nearClip, farClip, deviceDepth);
+        #endif
+    }
+
+    float4 clipPos = float4(0.0f, 0.0f, deviceDepth, 1.0f);
+    float4 viewPos = mul(_DecalInvProj, clipPos);
+    return max(-viewPos.z / max(abs(viewPos.w), 1e-6f), nearClip);
+}
+
+bool IsSkyDeviceDepth(float deviceDepth)
+{
+    #if UNITY_REVERSED_Z
+        return deviceDepth <= 1e-6f;
+    #else
+        return deviceDepth >= (1.0f - 1e-6f);
+    #endif
+}
+
+float ComputeClusterSliceZ(uint sliceIndex, uint sliceCount, float logBase)
+{
+    float nearClip = max(_DecalDepthClipParams.x, 1e-4f);
+    float farClip = max(_DecalDepthClipParams.y, nearClip + 1e-4f);
+    float C = (float)max(sliceCount, 1u);
+    float denom = max(pow(logBase, C) - 1.0f, 1e-6f);
+    float t = (pow(logBase, (float)sliceIndex) - 1.0f) / denom;
+    return lerp(nearClip, farClip, saturate(t));
+}
+
+float3 ReconstructPositiveViewCorner(float2 pixelCoord, float viewZ)
+{
+    float2 ndc = pixelCoord * _DecalScreenSize.zw * 2.0f - 1.0f;
+    #if UNITY_UV_STARTS_AT_TOP
+        ndc.y = -ndc.y;
+    #endif
+
+    if (_DecalGridDims.w != 0u)
+    {
+        float4 p = mul(_DecalInvProj, float4(ndc, 0.0f, 1.0f));
+        return float3(p.x / max(abs(p.w), 1e-6f), p.y / max(abs(p.w), 1e-6f), viewZ);
+    }
+
+    // Perspective ray direction at viewZ = 1 (positive Z forward).
+    float4 pFar = mul(_DecalInvProj, float4(ndc, 0.5f, 1.0f));
+    float3 viewDir = pFar.xyz / max(abs(pFar.w), 1e-6f);
+    float negZ = max(-viewDir.z, 1e-6f);
+    return float3((viewDir.x / negZ) * viewZ, (viewDir.y / negZ) * viewZ, viewZ);
+}
+
+bool TestObbAgainstFrustumPlanesWS(
+    float3 centerWS,
+    float radius,
+    float3 axisX,
+    float3 axisY,
+    float3 axisZ)
+{
+    [unroll]
+    for (uint i = 0u; i < 6u; ++i)
+    {
+        float4 plane = _DecalFrustumPlanes[i];
+        float dist = dot(plane.xyz, centerWS) + plane.w;
+        if (dist < -radius)
+            return false;
+
+        float effRadius = abs(dot(plane.xyz, axisX))
+                        + abs(dot(plane.xyz, axisY))
+                        + abs(dot(plane.xyz, axisZ));
+        if (dist < -effRadius)
+            return false;
+    }
+    return true;
+}
+
+// Tests whether an OBB (center + 3 scaled half-axes in positive view space) intersects
+// a convex cluster frustum defined by its 8 view-space corners.
+bool TestObbIntersectsClusterCorners(
+    float3 centerVS,
+    float3 scaledAxisX,
+    float3 scaledAxisY,
+    float3 scaledAxisZ,
+    float3 clusterCorners[8])
+{
+    // Test the 6 OBB face planes (3 slab pairs) against the 8 cluster corners.
+    float3 axes[3] = { scaledAxisX, scaledAxisY, scaledAxisZ };
+    [unroll]
+    for (uint a = 0u; a < 3u; ++a)
+    {
+        float3 axis = axes[a];
+        float axisLenSq = dot(axis, axis);
+        if (axisLenSq <= 1e-10f)
+            continue;
+
+        bool allAbove = true;
+        bool allBelow = true;
+        [unroll]
+        for (uint c = 0u; c < 8u; ++c)
+        {
+            float proj = dot(clusterCorners[c] - centerVS, axis);
+            if (proj <= axisLenSq) allAbove = false;
+            if (proj >= -axisLenSq) allBelow = false;
+        }
+        if (allAbove || allBelow)
+            return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// Kernel 1: Reset atomic counters and indirect dispatch arguments
+// ============================================================================
+[numthreads(1, 1, 1)]
+void ClearDecalGridArgs(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    _VisibleDecalCounter[0] = 0u;
+    _DecalClusterListCursor[0] = 0u;
+    _DecalActiveTileIndirectArgs[0] = 0u;
+    _DecalActiveTileIndirectArgs[1] = 1u;
+    _DecalActiveTileIndirectArgs[2] = 1u;
+}
+
+// ============================================================================
+// Kernel 2: GPU-Driven Frustum + Lifetime + Distance/ScreenSize Culling
+// ============================================================================
+[numthreads(VIVID_DECAL_CULL_GROUP_SIZE, 1, 1)]
+void CullDecalsGPU(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint slotIndex = dispatchThreadId.x;
+    uint scanCount = _DecalPoolCounts.x;
+    bool visible = false;
+    VividVisibleDecalCullBounds bounds = (VividVisibleDecalCullBounds)0;
+
+    if (slotIndex < scanCount)
+    {
+        VividDecalInstanceGpuData inst = _DecalInstances[slotIndex];
+        if (VividDecalIsInstanceActive(inst.flagsAndLayerMask))
+        {
+            float opacityFade = VividDecalGetInstanceOpacityFade(inst.flagsAndLayerMask);
+
+            // Pure GPU lifetime fade-out & expiration for runtime ring-buffer decals.
+            VividDecalLifetimeGpuData life = _DecalLifetimes[slotIndex];
+            if (life.expireTime > 0.0f)
+            {
+                float remaining = life.expireTime - _DecalDepthClipParams.w;
+                if (remaining <= 0.0f)
+                {
+                    opacityFade = 0.0f;
+                }
+                else if (life.invFadeOutDuration > 0.0f)
+                {
+                    opacityFade *= saturate(remaining * life.invFadeOutDuration);
+                }
+            }
+
+            if (opacityFade > 1e-4f)
+            {
+                VividDecalMaterialGpuData mat = _DecalMaterials[inst.materialIndex];
+                float3 centerWS = inst.worldCenterAndRadius.xyz;
+                float radius = inst.worldCenterAndRadius.w;
+
+                // Optional camera distance fade-out & cull.
+                if (mat.fadeDistanceParams.y > 0.0f)
+                {
+                    float camDist = length(centerWS - _DecalCameraPosWS.xyz);
+                    float distFade = 1.0f - saturate((camDist - mat.fadeDistanceParams.x) * mat.fadeDistanceParams.y);
+                    opacityFade *= distFade;
+                }
+
+                float3 scaledXWS = inst.worldRightAndHalfExtentX.xyz * inst.worldRightAndHalfExtentX.w;
+                float3 scaledYWS = inst.worldUpAndHalfExtentY.xyz * inst.worldUpAndHalfExtentY.w;
+                float3 scaledZWS = inst.worldForwardAndHalfExtentZ.xyz * inst.worldForwardAndHalfExtentZ.w;
+
+                if (opacityFade > 1e-4f && TestObbAgainstFrustumPlanesWS(centerWS, radius, scaledXWS, scaledYWS, scaledZWS))
+                {
+                    // Project OBB 8 corners to screen pixel rect and view-space depth range.
+                    float3 centerVS = TransformWorldToPositiveViewSpace(centerWS);
+                    float3 axisXVS = TransformWorldDirToPositiveViewSpace(scaledXWS);
+                    float3 axisYVS = TransformWorldDirToPositiveViewSpace(scaledYWS);
+                    float3 axisZVS = TransformWorldDirToPositiveViewSpace(scaledZWS);
+
+                    float nearClip = max(_DecalDepthClipParams.x, 1e-4f);
+                    float farClip = max(_DecalDepthClipParams.y, nearClip + 1e-4f);
+
+                    float zExtentVS = abs(axisXVS.z) + abs(axisYVS.z) + abs(axisZVS.z);
+                    float minViewZ = centerVS.z - zExtentVS;
+                    float maxViewZ = centerVS.z + zExtentVS;
+
+                    if (maxViewZ >= nearClip && minViewZ <= farClip)
+                    {
+                        float2 minPx = _DecalScreenSize.xy;
+                        float2 maxPx = float2(0.0f, 0.0f);
+                        float closestClipZ = 0.0f;
+                        bool crossesNear = false;
+
+                        [unroll]
+                        for (uint c = 0u; c < 8u; ++c)
+                        {
+                            float3 cornerWS = centerWS
+                                + (((c & 1u) != 0u) ? scaledXWS : -scaledXWS)
+                                + (((c & 2u) != 0u) ? scaledYWS : -scaledYWS)
+                                + (((c & 4u) != 0u) ? scaledZWS : -scaledZWS);
+                            float4 clip = mul(_DecalViewProj, float4(cornerWS, 1.0f));
+                            if (clip.w <= 1e-4f)
+                            {
+                                crossesNear = true;
+                                break;
+                            }
+
+                            float3 ndc = clip.xyz / clip.w;
+                            #if UNITY_UV_STARTS_AT_TOP
+                                ndc.y = -ndc.y;
+                            #endif
+                            float2 px = (ndc.xy * 0.5f + 0.5f) * _DecalScreenSize.xy;
+                            minPx = min(minPx, px);
+                            maxPx = max(maxPx, px);
+                            closestClipZ = max(closestClipZ, ndc.z);
+                        }
+
+                        if (crossesNear)
+                        {
+                            minPx = float2(0.0f, 0.0f);
+                            maxPx = _DecalScreenSize.xy;
+                        }
+                        else
+                        {
+                            minPx = clamp(minPx, float2(0.0f, 0.0f), _DecalScreenSize.xy);
+                            maxPx = clamp(maxPx, float2(0.0f, 0.0f), _DecalScreenSize.xy);
+                        }
+
+                        // Optional conservative behind-occluder HZB cull (requires min-reduced Reversed-Z pyramid).
+                        // Never culls decals in front of opaque geometry so forward/transparent decals are preserved.
+                        bool occludedByHzb = false;
+                        if (!crossesNear && _DecalActiveTileDims.w != 0u && _DecalCullParams.w > 0.5f)
+                        {
+                            float2 hzbSize = _DecalCullParams.yz;
+                            float2 uvMin = minPx * _DecalScreenSize.zw;
+                            float2 uvMax = maxPx * _DecalScreenSize.zw;
+                            uint2 pMin = uint2(floor(uvMin * hzbSize));
+                            uint2 pMax = uint2(floor(uvMax * hzbSize));
+                            uint maxMip = (uint)_DecalCullParams.w - 1u;
+                            uint mip = 0u;
+                            [unroll]
+                            for (uint m = 0u; m < 12u; ++m)
+                            {
+                                mip = min(m, maxMip);
+                                if (all((pMax >> mip) - (pMin >> mip) <= 1u))
+                                    break;
+                            }
+                            uint2 mipSize = max(1u, uint2(hzbSize) >> mip);
+                            uint2 cMin = min(pMin >> mip, mipSize - 1u);
+                            uint2 cMax = min(pMax >> mip, mipSize - 1u);
+                            float h0 = _HZBTexture.Load(int3(cMin.x, cMin.y, mip));
+                            float h1 = _HZBTexture.Load(int3(cMax.x, cMin.y, mip));
+                            float h2 = _HZBTexture.Load(int3(cMin.x, cMax.y, mip));
+                            float h3 = _HZBTexture.Load(int3(cMax.x, cMax.y, mip));
+                            float farthestOccluderZ = min(min(h0, h1), min(h2, h3));
+                            #if UNITY_REVERSED_Z
+                                occludedByHzb = (closestClipZ + 1e-4f) < farthestOccluderZ;
+                            #endif
+                        }
+
+                        float2 screenExtent = maxPx - minPx;
+                        float maxScreenDim = max(screenExtent.x, screenExtent.y);
+                        if (!occludedByHzb && screenExtent.x > 0.0f && screenExtent.y > 0.0f && maxScreenDim >= _DecalCullParams.x)
+                        {
+                            visible = true;
+                            bounds.viewCenterAndRadius = float4(centerVS, radius);
+                            bounds.viewAxisXAndMinZ = float4(axisXVS, max(minViewZ, nearClip));
+                            bounds.viewAxisYAndMaxZ = float4(axisYVS, min(maxViewZ, farClip));
+                            bounds.viewAxisZAndFade = float4(axisZVS, opacityFade);
+                            bounds.screenMinMaxPixel = float4(minPx.x, minPx.y, maxPx.x, maxPx.y);
+                            bounds.meta = uint4(slotIndex, inst.sortKey, 0u, 0u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Wave-aggregated stream compaction into _VisibleDecalBounds.
+    uint laneOffset = WavePrefixCountBits(visible);
+    uint waveCount = WaveActiveCountBits(visible);
+    uint waveBase = 0u;
+    if (WaveIsFirstLane() && waveCount > 0u)
+    {
+        InterlockedAdd(_VisibleDecalCounter[0], waveCount, waveBase);
+    }
+    waveBase = WaveReadLaneFirst(waveBase);
+
+    if (visible)
+    {
+        uint writeIdx = waveBase + laneOffset;
+        if (writeIdx < _DecalPoolCounts.y)
+        {
+            _VisibleDecalBounds[writeIdx] = bounds;
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 3: Per-32x32-Tile Coarse Cull + LDS Bitonic Sort (DrawOrder) +
+//           64-Slice Clustered Assignment + 8x8 Opaque Active-Tile Compaction
+// ============================================================================
+[numthreads(VIVID_DECAL_CLUSTER_SLICE_COUNT, 1, 1)]
+void BuildDecalClusterGrid(
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint tileX = groupId.x;
+    uint tileY = groupId.y;
+    uint sliceIdx = groupThreadId.x; // 0..63
+    uint tileCountX = max(_DecalGridDims.x, 1u);
+    uint tileCountY = max(_DecalGridDims.y, 1u);
+    uint sliceCount = min(max(_DecalGridDims.z, 1u), VIVID_DECAL_CLUSTER_SLICE_COUNT);
+
+    if (tileX >= tileCountX || tileY >= tileCountY)
+        return;
+
+    if (sliceIdx == 0u)
+    {
+        s_TileDecalCount = 0u;
+        s_TileMaxViewZBits = 0u;
+        s_TileHasOpaqueDepth = 0u;
+        s_TileHasAnyDecal = 0u;
+    }
+    if (sliceIdx < 16u)
+    {
+        s_SubtileMinViewZBits[sliceIdx] = 0x7F7FFFFFu; // +FLT_MAX
+        s_SubtileMaxViewZBits[sliceIdx] = 0u;
+        s_SubtileHasOpaque[sliceIdx] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 screenDims = uint2(_DecalScreenSize.xy);
+    uint2 tileOriginPx = uint2(tileX, tileY) * VIVID_DECAL_TILE_SIZE;
+    float2 tileMinPx = float2(tileOriginPx);
+    float2 tileMaxPx = min(tileMinPx + float2(VIVID_DECAL_TILE_SIZE, VIVID_DECAL_TILE_SIZE), _DecalScreenSize.xy);
+
+    // 1. Cooperatively compute per-8x8-subtile [minViewZ, maxViewZ] and tile maxViewZ from opaque Depth.
+    // 64 threads cover 32x32 = 1024 pixels (16 pixels per thread, strided within 16 subtiles).
+    if (_DecalActiveTileDims.z != 0u)
+    {
+        uint subtileIdx = sliceIdx >> 2u;       // 0..15 (4x4 grid of 8x8 subtiles)
+        uint laneInSubtile = sliceIdx & 3u;     // 0..3 (4 threads per 8x8 subtile -> 16 px each)
+        uint subtileLocalX = subtileIdx & 3u;
+        uint subtileLocalY = subtileIdx >> 2u;
+        uint2 subtileOrigin = tileOriginPx + uint2(subtileLocalX, subtileLocalY) * VIVID_DECAL_RESOLVE_TILE_SIZE;
+
+        float localMinZ = 3.402823466e+38f;
+        float localMaxZ = 0.0f;
+        bool localHasOpaque = false;
+
+        uint yStart = laneInSubtile * 2u;
+        [unroll]
+        for (uint dy = 0u; dy < 2u; ++dy)
+        {
+            uint py = subtileOrigin.y + yStart + dy;
+            if (py >= screenDims.y)
+                continue;
+
+            [unroll]
+            for (uint dx = 0u; dx < 8u; ++dx)
+            {
+                uint px = subtileOrigin.x + dx;
+                if (px >= screenDims.x)
+                    continue;
+
+                float d = _DepthTexture.Load(int3(px, py, 0));
+                if (!IsSkyDeviceDepth(d))
+                {
+                    float vz = ComputeLinearViewDepthFromDevice(d);
+                    localMinZ = min(localMinZ, vz);
+                    localMaxZ = max(localMaxZ, vz);
+                    localHasOpaque = true;
+                }
+            }
+        }
+
+        if (localHasOpaque)
+        {
+            InterlockedMin(s_SubtileMinViewZBits[subtileIdx], asuint(localMinZ));
+            InterlockedMax(s_SubtileMaxViewZBits[subtileIdx], asuint(localMaxZ));
+            InterlockedOr(s_SubtileHasOpaque[subtileIdx], 1u);
+            InterlockedMax(s_TileMaxViewZBits, asuint(localMaxZ));
+            InterlockedOr(s_TileHasOpaqueDepth, 1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float nearClip = max(_DecalDepthClipParams.x, 1e-4f);
+    float farClip = max(_DecalDepthClipParams.y, nearClip + 1e-4f);
+    // For cluster assignment (shared with transparents), only reject strictly behind opaque maxZ
+    // when the entire tile has no sky; if any sky pixel exists, keep full farClip so forward decals work.
+    float tileMaxViewZ = (_DecalActiveTileDims.z != 0u && s_TileHasOpaqueDepth != 0u)
+        ? asfloat(s_TileMaxViewZBits)
+        : farClip;
+
+    // 2. Coarse 2D screen-rect filter across all visible decals into LDS (up to 128 per 32x32 tile).
+    uint visibleCount = min(_VisibleDecalCounterSRV[0], _DecalPoolCounts.y);
+    for (uint i = sliceIdx; i < visibleCount; i += VIVID_DECAL_CLUSTER_SLICE_COUNT)
+    {
+        VividVisibleDecalCullBounds b = _VisibleDecalBoundsSRV[i];
+        bool overlaps2D = (b.screenMinMaxPixel.x < tileMaxPx.x)
+                       && (b.screenMinMaxPixel.z > tileMinPx.x)
+                       && (b.screenMinMaxPixel.y < tileMaxPx.y)
+                       && (b.screenMinMaxPixel.w > tileMinPx.y);
+        if (overlaps2D)
+        {
+            uint dst;
+            InterlockedAdd(s_TileDecalCount, 1u, dst);
+            if (dst < VIVID_DECAL_MAX_TILE_DECALS)
+            {
+                s_TileDecalVisIdx[dst] = i;
+                s_TileDecalSortKey[dst] = b.meta.y;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint tileDecalCount = min(s_TileDecalCount, VIVID_DECAL_MAX_TILE_DECALS);
+
+    // Fast path: empty tile -> zero all 64 cluster offsets and exit.
+    if (tileDecalCount == 0u)
+    {
+        if (sliceIdx < sliceCount)
+        {
+            uint cellIdx = VividGetDecalClusterCellIndex(uint2(tileX, tileY), sliceIdx, tileCountX, tileCountY);
+            _DecalClusterOffset[cellIdx] = 0u;
+        }
+        return;
+    }
+
+    // 3. Deterministic in-LDS Bitonic Sort by sortKey = (DrawOrder, StableSequence).
+    // Pad unused tail slots with sentinel 0xFFFFFFFF up to next power of 2 (max 128).
+    uint sortN = 1u;
+    while (sortN < tileDecalCount && sortN < VIVID_DECAL_MAX_TILE_DECALS)
+        sortN <<= 1u;
+
+    for (uint padIdx = tileDecalCount + sliceIdx; padIdx < sortN; padIdx += VIVID_DECAL_CLUSTER_SLICE_COUNT)
+    {
+        s_TileDecalSortKey[padIdx] = 0xFFFFFFFFu;
+        s_TileDecalVisIdx[padIdx] = 0xFFFFFFFFu;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tileDecalCount > 1u)
+    {
+        uint halfN = sortN >> 1u;
+        for (uint k = 2u; k <= sortN; k <<= 1u)
+        {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u)
+            {
+                if (sliceIdx < halfN)
+                {
+                    uint lowMask = j - 1u;
+                    uint highPart = (sliceIdx & ~lowMask) << 1u;
+                    uint i0 = highPart | (sliceIdx & lowMask);
+                    uint i1 = i0 | j;
+                    bool ascending = ((i0 & k) == 0u);
+
+                    uint key0 = s_TileDecalSortKey[i0];
+                    uint key1 = s_TileDecalSortKey[i1];
+                    uint idx0 = s_TileDecalVisIdx[i0];
+                    uint idx1 = s_TileDecalVisIdx[i1];
+
+                    bool shouldSwap = ascending
+                        ? (key0 > key1 || (key0 == key1 && idx0 > idx1))
+                        : (key0 < key1 || (key0 == key1 && idx0 < idx1));
+                    if (shouldSwap)
+                    {
+                        s_TileDecalSortKey[i0] = key1;
+                        s_TileDecalSortKey[i1] = key0;
+                        s_TileDecalVisIdx[i0] = idx1;
+                        s_TileDecalVisIdx[i1] = idx0;
+                    }
+                }
+                GroupMemoryBarrierWithGroupSync();
+            }
+        }
+    }
+
+    // 4. Per-Z-slice exact OBB vs cluster frustum intersection (preserving sorted DrawOrder).
+    float logBase = max(_DecalDepthClipParams.z, 1.0001f);
+    if (_DecalPoolCounts.w != 0u)
+    {
+        uint logBaseIdx = tileY * tileCountX + tileX;
+        logBase = max(g_logBaseBuffer[logBaseIdx], logBase);
+    }
+
+    uint sliceCountHits = 0u;
+    uint sliceLocalIndices[VIVID_DECAL_MAX_PER_CLUSTER];
+
+    if (sliceIdx < sliceCount)
+    {
+        float sliceNearZ = ComputeClusterSliceZ(sliceIdx, sliceCount, logBase);
+        float sliceFarZ = ComputeClusterSliceZ(sliceIdx + 1u, sliceCount, logBase);
+
+        float3 clusterCorners[8];
+        clusterCorners[0] = ReconstructPositiveViewCorner(float2(tileMinPx.x, tileMinPx.y), sliceNearZ);
+        clusterCorners[1] = ReconstructPositiveViewCorner(float2(tileMaxPx.x, tileMinPx.y), sliceNearZ);
+        clusterCorners[2] = ReconstructPositiveViewCorner(float2(tileMinPx.x, tileMaxPx.y), sliceNearZ);
+        clusterCorners[3] = ReconstructPositiveViewCorner(float2(tileMaxPx.x, tileMaxPx.y), sliceNearZ);
+        clusterCorners[4] = ReconstructPositiveViewCorner(float2(tileMinPx.x, tileMinPx.y), sliceFarZ);
+        clusterCorners[5] = ReconstructPositiveViewCorner(float2(tileMaxPx.x, tileMinPx.y), sliceFarZ);
+        clusterCorners[6] = ReconstructPositiveViewCorner(float2(tileMinPx.x, tileMaxPx.y), sliceFarZ);
+        clusterCorners[7] = ReconstructPositiveViewCorner(float2(tileMaxPx.x, tileMaxPx.y), sliceFarZ);
+
+        for (uint t = 0u; t < tileDecalCount && sliceCountHits < VIVID_DECAL_MAX_PER_CLUSTER; ++t)
+        {
+            uint visIdx = s_TileDecalVisIdx[t];
+            VividVisibleDecalCullBounds b = _VisibleDecalBoundsSRV[visIdx];
+            float dMinZ = b.viewAxisXAndMinZ.w;
+            float dMaxZ = b.viewAxisYAndMaxZ.w;
+
+            if (dMaxZ < sliceNearZ || dMinZ > sliceFarZ)
+                continue;
+
+            if (TestObbIntersectsClusterCorners(
+                    b.viewCenterAndRadius.xyz,
+                    b.viewAxisXAndMinZ.xyz,
+                    b.viewAxisYAndMaxZ.xyz,
+                    b.viewAxisZAndFade.xyz,
+                    clusterCorners))
+            {
+                sliceLocalIndices[sliceCountHits++] = b.meta.x; // original instance pool index
+            }
+        }
+    }
+
+    // Wave-aggregated allocation into _DecalClusterIndexList (single global atomic per 32x32 tile).
+    uint wavePrefix = WavePrefixSum(sliceCountHits);
+    uint waveTotal = WaveActiveSum(sliceCountHits);
+    uint waveSize = WaveGetLaneCount();
+    uint waveIdx = sliceIdx / waveSize;
+    uint numWaves = (VIVID_DECAL_CLUSTER_SLICE_COUNT + waveSize - 1u) / waveSize;
+
+    if (WaveIsFirstLane())
+        s_WaveTotals[waveIdx] = waveTotal;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (sliceIdx == 0u)
+    {
+        uint running = 0u;
+        for (uint w = 0u; w < numWaves; ++w)
+        {
+            uint wt = s_WaveTotals[w];
+            s_WaveTotals[w] = running;
+            running += wt;
+        }
+        s_TileHasAnyDecal = running > 0u ? 1u : 0u;
+        if (running > 0u)
+        {
+            InterlockedAdd(_DecalClusterListCursor[0], running, s_GroupAllocBase);
+        }
+        else
+        {
+            s_GroupAllocBase = 0u;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (sliceIdx < sliceCount)
+    {
+        uint writeOffset = s_GroupAllocBase + s_WaveTotals[waveIdx] + wavePrefix;
+        uint maxCapacity = _DecalPoolCounts.z;
+        uint safeCount = 0u;
+        if (writeOffset < maxCapacity && sliceCountHits > 0u)
+        {
+            safeCount = min(sliceCountHits, maxCapacity - writeOffset);
+            for (uint k = 0u; k < safeCount; ++k)
+            {
+                _DecalClusterIndexList[writeOffset + k] = sliceLocalIndices[k];
+            }
+        }
+
+        uint cellIdx = VividGetDecalClusterCellIndex(uint2(tileX, tileY), sliceIdx, tileCountX, tileCountY);
+        _DecalClusterOffset[cellIdx] = VividPackDecalClusterOffset(writeOffset, safeCount);
+    }
+
+    // 5. Emit tight 8x8 active opaque tiles for ClusteredDecalResolvePass Indirect Dispatch.
+    // Only subtiles with opaque geometry whose [subtileMinZ, subtileMaxZ] AND 8x8 pixel rect
+    // intersect at least one tile decal are enqueued.
+    if (s_TileHasAnyDecal != 0u && sliceIdx < 16u)
+    {
+        uint subLocalX = sliceIdx & 3u;
+        uint subLocalY = sliceIdx >> 2u;
+        uint2 resolveTileCoord = uint2(tileX, tileY) * 4u + uint2(subLocalX, subLocalY);
+
+        bool subtileActive = false;
+        if (resolveTileCoord.x < _DecalActiveTileDims.x
+            && resolveTileCoord.y < _DecalActiveTileDims.y
+            && (_DecalActiveTileDims.z == 0u || s_SubtileHasOpaque[sliceIdx] != 0u))
+        {
+            float2 subMinPx = float2(resolveTileCoord * VIVID_DECAL_RESOLVE_TILE_SIZE);
+            float2 subMaxPx = min(subMinPx + float2(VIVID_DECAL_RESOLVE_TILE_SIZE, VIVID_DECAL_RESOLVE_TILE_SIZE), _DecalScreenSize.xy);
+            float subMinZ = (_DecalActiveTileDims.z != 0u) ? asfloat(s_SubtileMinViewZBits[sliceIdx]) : nearClip;
+            float subMaxZ = (_DecalActiveTileDims.z != 0u) ? asfloat(s_SubtileMaxViewZBits[sliceIdx]) : tileMaxViewZ;
+
+            for (uint t = 0u; t < tileDecalCount; ++t)
+            {
+                VividVisibleDecalCullBounds b = _VisibleDecalBoundsSRV[s_TileDecalVisIdx[t]];
+                bool hit2D = (b.screenMinMaxPixel.x < subMaxPx.x)
+                          && (b.screenMinMaxPixel.z > subMinPx.x)
+                          && (b.screenMinMaxPixel.y < subMaxPx.y)
+                          && (b.screenMinMaxPixel.w > subMinPx.y);
+                bool hitZ = (b.viewAxisYAndMaxZ.w >= subMinZ) && (b.viewAxisXAndMinZ.w <= subMaxZ);
+                if (hit2D && hitZ)
+                {
+                    subtileActive = true;
+                    break;
+                }
+            }
+        }
+
+        if (subtileActive)
+        {
+            uint slot;
+            InterlockedAdd(_DecalActiveTileIndirectArgs[0], 1u, slot);
+            uint maxActiveTiles = _DecalActiveTileDims.x * _DecalActiveTileDims.y;
+            if (slot < maxActiveTiles)
+            {
+                _DecalActiveTileList[slot] = (resolveTileCoord.y << 16u) | (resolveTileCoord.x & 0xFFFFu);
+            }
+        }
+    }
+}

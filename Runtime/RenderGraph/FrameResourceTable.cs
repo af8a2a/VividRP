@@ -73,10 +73,14 @@ namespace VividRP.Runtime
         public const string DebugViewOutputName = "Vivid.Frame.DebugViewOutput";
         public const string SceneColorPrePostProcessName = "Vivid.Frame.SceneColorPrePostProcess";
         public const string ClusteredLightGridName = "Vivid.Frame.ClusteredLightGrid";
+        public const string ClusteredDecalGridName = "Vivid.Frame.ClusteredDecalGrid";
         public const string VirtualShadowMapLocalMaskName = "Vivid.Frame.VirtualShadowMapLocalMask";
 
         public static readonly FrameResourceSlotId SubstrateClosureBuffer =
             FrameResourceSlotId.Create(SubstrateClosureBufferName);
+
+        public static readonly FrameResourceSlotId ClusteredDecalGrid =
+            FrameResourceSlotId.Create(ClusteredDecalGridName);
 
         public static readonly FrameResourceSlotId LumenBentNormal =
             FrameResourceSlotId.Create(LumenBentNormalName);

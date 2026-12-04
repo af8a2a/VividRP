@@ -120,6 +120,7 @@ namespace VividRP.Runtime.SubSystem.Decal
         private readonly List<TerrainVirtualTextureDecalDirtyRegion> m_VirtualTextureDirtyRegions = new();
         private readonly Dictionary<EntityId, TerrainVirtualTextureDecalData> m_PreviousVirtualTextureDecals = new();
         private readonly Dictionary<EntityId, TerrainVirtualTextureDecalData> m_CurrentVirtualTextureDecals = new();
+        private VividDecalScene m_DecalScene;
 
         // Prepared snapshot produced by the PlayerLoop kick (or first SRP update) and consumed by SRP UpdateCore.
         // m_SourceProjectors[i] / m_Prepared[i] / m_CullingInstances[i] correspond to m_Sources[i] for i < m_SourceCount.
@@ -153,6 +154,7 @@ namespace VividRP.Runtime.SubSystem.Decal
 
         protected override void OnInitialize()
         {
+            m_DecalScene = new VividDecalScene();
             InsertIntoPlayerLoop();
         }
 
@@ -162,6 +164,9 @@ namespace VividRP.Runtime.SubSystem.Decal
             m_KickRan = false;
 
             RemoveFromPlayerLoop();
+
+            m_DecalScene?.Dispose();
+            m_DecalScene = null;
 
             if (m_Sources.IsCreated)
                 m_Sources.Dispose();
@@ -184,6 +189,34 @@ namespace VividRP.Runtime.SubSystem.Decal
             m_CurrentVirtualTextureDecals.Clear();
         }
 
+        internal static VividDecalScene Scene
+        {
+            get
+            {
+                if (!IsInitialized)
+                    Initialize();
+
+                return Instance.m_DecalScene;
+            }
+        }
+
+        public static VividDecalHandle SpawnDecal(in VividRuntimeDecalDesc desc)
+        {
+            VividDecalScene scene = Scene;
+            if (scene == null)
+                return VividDecalHandle.Invalid;
+
+            return scene.SpawnRuntimeDecal(in desc, Time.time);
+        }
+
+        public static void ClearRuntimeDecals()
+        {
+            if (!HasInstance)
+                return;
+
+            Instance.m_DecalScene?.ClearRuntimeDecals();
+        }
+
         internal static void Register(DecalProjector projector)
         {
             if (!IsInitialized)
@@ -195,6 +228,8 @@ namespace VividRP.Runtime.SubSystem.Decal
             var projectors = Instance.m_Projectors;
             if (!projectors.Contains(projector))
                 projectors.Add(projector);
+
+            Instance.m_DecalScene?.RegisterProjector(projector);
         }
 
         internal static void Unregister(DecalProjector projector)
@@ -203,6 +238,7 @@ namespace VividRP.Runtime.SubSystem.Decal
                 return;
 
             Instance.m_Projectors.Remove(projector);
+            Instance.m_DecalScene?.UnregisterProjector(projector);
         }
 
         private static void PlayerLoopKick()

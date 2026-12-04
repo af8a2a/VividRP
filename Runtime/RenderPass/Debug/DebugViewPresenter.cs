@@ -11,6 +11,18 @@ namespace VividRP.Runtime.RenderPass.Core
         GPUDriven = 1,
         [InspectorName("Lumen GI")]
         Lumen = 2,
+        [InspectorName("Material (GBuffer)")]
+        Material = 3,
+        [InspectorName("Lighting & Cluster")]
+        Cluster = 4,
+        [InspectorName("Exposure")]
+        Exposure = 5,
+        [InspectorName("Virtual Texture")]
+        VirtualTexture = 6,
+        [InspectorName("Reflection Probes")]
+        ReflectionProbes = 7,
+        [InspectorName("ReGIR")]
+        ReGIR = 8,
     }
 
     public enum DebugViewPresentationMode

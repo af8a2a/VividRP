@@ -310,7 +310,14 @@ namespace VividRP.Runtime
         internal TileClusterDebug tileClusterDebug
         {
             get => m_TileClusterDebug;
-            set => m_TileClusterDebug = value;
+            set
+            {
+                m_TileClusterDebug = value;
+                if (value != TileClusterDebug.None)
+                    m_DebugViewCategory = DebugViewCategory.Cluster;
+                else if (m_DebugViewCategory == DebugViewCategory.Cluster)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal TileClusterCategoryDebug tileClusterDebugByCategory
@@ -340,7 +347,15 @@ namespace VividRP.Runtime
         internal ReGIRDebugVisualizationMode reGIRDebugMode
         {
             get => ReGIRDebugPass.NormalizeVisualizationMode(m_ReGIRDebugMode);
-            set => m_ReGIRDebugMode = ReGIRDebugPass.NormalizeVisualizationMode(value);
+            set
+            {
+                var normalized = ReGIRDebugPass.NormalizeVisualizationMode(value);
+                m_ReGIRDebugMode = normalized;
+                if (normalized != ReGIRDebugVisualizationMode.None)
+                    m_DebugViewCategory = DebugViewCategory.ReGIR;
+                else if (m_DebugViewCategory == DebugViewCategory.ReGIR)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal float reGIRDebugOpacity
@@ -370,7 +385,14 @@ namespace VividRP.Runtime
         internal ExposureDebugMode exposureMode
         {
             get => m_ExposureMode;
-            set => m_ExposureMode = value;
+            set
+            {
+                m_ExposureMode = value;
+                if (value != ExposureDebugMode.None)
+                    m_DebugViewCategory = DebugViewCategory.Exposure;
+                else if (m_DebugViewCategory == DebugViewCategory.Exposure)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal float debugExposure
@@ -472,7 +494,14 @@ namespace VividRP.Runtime
         internal MaterialDebugVisualizationMode materialDebugMode
         {
             get => m_MaterialDebugMode;
-            set => m_MaterialDebugMode = value;
+            set
+            {
+                m_MaterialDebugMode = value;
+                if (value != MaterialDebugVisualizationMode.None)
+                    m_DebugViewCategory = DebugViewCategory.Material;
+                else if (m_DebugViewCategory == DebugViewCategory.Material)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal float materialDebugExposure
@@ -488,10 +517,42 @@ namespace VividRP.Runtime
             {
                 var normalized = NormalizeDebugViewCategory(value);
                 m_DebugViewCategory = normalized;
-                if (normalized == DebugViewCategory.GPUDriven && m_GPUDrivenDebugMode == GPUDrivenDebugViewMode.None)
-                    m_GPUDrivenDebugMode = GPUDrivenDebugViewMode.Overview;
-                else if (normalized == DebugViewCategory.Lumen && m_LumenDebugMode == LumenDebugViewMode.None)
-                    m_LumenDebugMode = LumenDebugViewMode.Overview;
+                switch (normalized)
+                {
+                    case DebugViewCategory.GPUDriven:
+                        if (m_GPUDrivenDebugMode == GPUDrivenDebugViewMode.None)
+                            m_GPUDrivenDebugMode = GPUDrivenDebugViewMode.Overview;
+                        break;
+                    case DebugViewCategory.Lumen:
+                        if (m_LumenDebugMode == LumenDebugViewMode.None)
+                            m_LumenDebugMode = LumenDebugViewMode.Overview;
+                        break;
+                    case DebugViewCategory.Material:
+                        if (m_MaterialDebugMode == MaterialDebugVisualizationMode.None)
+                            m_MaterialDebugMode = MaterialDebugVisualizationMode.BaseColor;
+                        break;
+                    case DebugViewCategory.Cluster:
+                        if (m_TileClusterDebug == TileClusterDebug.None)
+                            m_TileClusterDebug = TileClusterDebug.Cluster;
+                        break;
+                    case DebugViewCategory.Exposure:
+                        if (m_ExposureMode == ExposureDebugMode.None)
+                            m_ExposureMode = ExposureDebugMode.SceneEV100Values;
+                        break;
+                    case DebugViewCategory.VirtualTexture:
+                        if (m_VirtualTextureVisualizationMode == VirtualTextureVisualizationMode.None
+                            && m_TerrainRuntimeVirtualTextureDebugMode == TerrainRuntimeVirtualTextureDebugMode.None)
+                            m_VirtualTextureVisualizationMode = VirtualTextureVisualizationMode.PhysicalAtlas;
+                        break;
+                    case DebugViewCategory.ReflectionProbes:
+                        if (m_ReflectionProbeAtlasDebugMode == ReflectionProbeAtlasDebugMode.None)
+                            m_ReflectionProbeAtlasDebugMode = ReflectionProbeAtlasDebugMode.Atlas;
+                        break;
+                    case DebugViewCategory.ReGIR:
+                        if (m_ReGIRDebugMode == ReGIRDebugVisualizationMode.None)
+                            m_ReGIRDebugMode = ReGIRDebugVisualizationMode.Cells;
+                        break;
+                }
             }
         }
 
@@ -566,9 +627,51 @@ namespace VividRP.Runtime
                 ? lumenDebugMode
                 : LumenDebugViewMode.None;
 
+        internal MaterialDebugVisualizationMode EffectiveMaterialDebugMode =>
+            debugViewCategory == DebugViewCategory.Material
+                ? materialDebugMode
+                : MaterialDebugVisualizationMode.None;
+
+        internal TileClusterDebug EffectiveClusterDebugMode =>
+            debugViewCategory == DebugViewCategory.Cluster
+                ? tileClusterDebug
+                : TileClusterDebug.None;
+
+        internal ExposureDebugMode EffectiveExposureDebugMode =>
+            debugViewCategory == DebugViewCategory.Exposure
+                ? exposureMode
+                : ExposureDebugMode.None;
+
+        internal VirtualTextureVisualizationMode EffectiveVirtualTextureVisualizationMode =>
+            debugViewCategory == DebugViewCategory.VirtualTexture
+                ? virtualTextureVisualizationMode
+                : VirtualTextureVisualizationMode.None;
+
+        internal TerrainRuntimeVirtualTextureDebugMode EffectiveTerrainRVTDebugMode =>
+            debugViewCategory == DebugViewCategory.VirtualTexture
+                ? terrainRuntimeVirtualTextureDebugMode
+                : TerrainRuntimeVirtualTextureDebugMode.None;
+
+        internal ReflectionProbeAtlasDebugMode EffectiveReflectionProbeAtlasDebugMode =>
+            debugViewCategory == DebugViewCategory.ReflectionProbes
+                ? reflectionProbeAtlasDebugMode
+                : ReflectionProbeAtlasDebugMode.None;
+
+        internal ReGIRDebugVisualizationMode EffectiveReGIRDebugMode =>
+            debugViewCategory == DebugViewCategory.ReGIR
+                ? reGIRDebugMode
+                : ReGIRDebugVisualizationMode.None;
+
         internal bool HasActiveUnifiedDebugView =>
             EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.None
-            || EffectiveLumenDebugMode != LumenDebugViewMode.None;
+            || EffectiveLumenDebugMode != LumenDebugViewMode.None
+            || EffectiveMaterialDebugMode != MaterialDebugVisualizationMode.None
+            || EffectiveClusterDebugMode != TileClusterDebug.None
+            || EffectiveExposureDebugMode != ExposureDebugMode.None
+            || EffectiveVirtualTextureVisualizationMode != VirtualTextureVisualizationMode.None
+            || EffectiveTerrainRVTDebugMode != TerrainRuntimeVirtualTextureDebugMode.None
+            || EffectiveReflectionProbeAtlasDebugMode != ReflectionProbeAtlasDebugMode.None
+            || EffectiveReGIRDebugMode != ReGIRDebugVisualizationMode.None;
 
         internal bool IsActiveUnifiedDebugViewOverview =>
             GPUDrivenDebugViewPass.IsOverview(EffectiveGPUDrivenDebugMode)
@@ -666,7 +769,15 @@ namespace VividRP.Runtime
         internal ReflectionProbeAtlasDebugMode reflectionProbeAtlasDebugMode
         {
             get => ReflectionProbeAtlasDebugPass.NormalizeDebugMode(m_ReflectionProbeAtlasDebugMode);
-            set => m_ReflectionProbeAtlasDebugMode = ReflectionProbeAtlasDebugPass.NormalizeDebugMode(value);
+            set
+            {
+                var normalized = ReflectionProbeAtlasDebugPass.NormalizeDebugMode(value);
+                m_ReflectionProbeAtlasDebugMode = normalized;
+                if (normalized != ReflectionProbeAtlasDebugMode.None)
+                    m_DebugViewCategory = DebugViewCategory.ReflectionProbes;
+                else if (m_DebugViewCategory == DebugViewCategory.ReflectionProbes)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal int reflectionProbeAtlasArraySlice
@@ -702,14 +813,31 @@ namespace VividRP.Runtime
         internal TerrainRuntimeVirtualTextureDebugMode terrainRuntimeVirtualTextureDebugMode
         {
             get => NormalizeTerrainRuntimeVirtualTextureDebugMode(m_TerrainRuntimeVirtualTextureDebugMode);
-            set => m_TerrainRuntimeVirtualTextureDebugMode =
-                NormalizeTerrainRuntimeVirtualTextureDebugMode(value);
+            set
+            {
+                var normalized = NormalizeTerrainRuntimeVirtualTextureDebugMode(value);
+                m_TerrainRuntimeVirtualTextureDebugMode = normalized;
+                if (normalized != TerrainRuntimeVirtualTextureDebugMode.None)
+                    m_DebugViewCategory = DebugViewCategory.VirtualTexture;
+                else if (m_DebugViewCategory == DebugViewCategory.VirtualTexture
+                    && m_VirtualTextureVisualizationMode == VirtualTextureVisualizationMode.None)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal VirtualTextureVisualizationMode virtualTextureVisualizationMode
         {
             get => NormalizeVirtualTextureVisualizationMode(m_VirtualTextureVisualizationMode);
-            set => m_VirtualTextureVisualizationMode = NormalizeVirtualTextureVisualizationMode(value);
+            set
+            {
+                var normalized = NormalizeVirtualTextureVisualizationMode(value);
+                m_VirtualTextureVisualizationMode = normalized;
+                if (normalized != VirtualTextureVisualizationMode.None)
+                    m_DebugViewCategory = DebugViewCategory.VirtualTexture;
+                else if (m_DebugViewCategory == DebugViewCategory.VirtualTexture
+                    && m_TerrainRuntimeVirtualTextureDebugMode == TerrainRuntimeVirtualTextureDebugMode.None)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
         }
 
         internal VirtualTextureVisualizationTarget virtualTextureVisualizationTarget
@@ -957,7 +1085,7 @@ namespace VividRP.Runtime
 
         private static DebugViewCategory NormalizeDebugViewCategory(DebugViewCategory value)
         {
-            return value is >= DebugViewCategory.None and <= DebugViewCategory.Lumen
+            return value is >= DebugViewCategory.None and <= DebugViewCategory.ReGIR
                 ? value
                 : DebugViewCategory.None;
         }
@@ -1489,13 +1617,8 @@ namespace VividRP.Runtime
 
                 root.children.Add(CreateUnifiedDebugViewFoldout(data));
                 root.children.Add(CreateGPUDrivenToolsFoldout(data));
-                root.children.Add(CreateClusterFoldout(data));
-                root.children.Add(CreateReGIRFoldout(data));
                 root.children.Add(
                     CreateReferencedPathTracingFoldout(data));
-                root.children.Add(CreateExposureFoldout(data));
-                root.children.Add(CreateOverlayFoldout(data));
-                root.children.Add(CreateMaterialFoldout(data));
                 root.children.Add(CreateVirtualShadowMapFoldout(data));
                 root.children.Add(new DebugUI.BoolField
                 {
@@ -1504,9 +1627,9 @@ namespace VividRP.Runtime
                     getter = () => data.tsrPairedShadingGuides,
                     setter = value => data.tsrPairedShadingGuides = value,
                 });
-                root.children.Add(CreateReflectionProbeAtlasFoldout(data));
-                root.children.Add(CreateSliderFoldout(data));
                 root.children.Add(CreateVirtualTextureFoldout(data));
+                root.children.Add(CreateOverlayFoldout(data));
+                root.children.Add(CreateSliderFoldout(data));
                 return root;
             }
 
@@ -1536,6 +1659,55 @@ namespace VividRP.Runtime
                     value => data.lumenDebugMode = value);
                 lumenViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Lumen;
                 foldout.children.Add(lumenViewField);
+
+                var materialViewField = CreateEnumField(
+                    Strings.MaterialDebugMode,
+                    () => data.materialDebugMode,
+                    value => data.materialDebugMode = value);
+                materialViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Material;
+                foldout.children.Add(materialViewField);
+
+                var clusterViewField = CreateEnumField(
+                    Strings.TileClusterDebug,
+                    () => data.tileClusterDebug,
+                    value => data.tileClusterDebug = value);
+                clusterViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Cluster;
+                foldout.children.Add(clusterViewField);
+
+                var exposureViewField = CreateEnumField(
+                    Strings.ExposureMode,
+                    () => data.exposureMode,
+                    value => data.exposureMode = value);
+                exposureViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Exposure;
+                foldout.children.Add(exposureViewField);
+
+                var vtViewField = CreateEnumField(
+                    Strings.VirtualTextureVisualizationMode,
+                    () => data.virtualTextureVisualizationMode,
+                    value => data.virtualTextureVisualizationMode = value);
+                vtViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.VirtualTexture;
+                foldout.children.Add(vtViewField);
+
+                var rvtViewField = CreateEnumField(
+                    Strings.TerrainRuntimeVirtualTextureDebugMode,
+                    () => data.terrainRuntimeVirtualTextureDebugMode,
+                    value => data.terrainRuntimeVirtualTextureDebugMode = value);
+                rvtViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.VirtualTexture;
+                foldout.children.Add(rvtViewField);
+
+                var probeAtlasViewField = CreateEnumField(
+                    Strings.ReflectionProbeAtlasDebugMode,
+                    () => data.reflectionProbeAtlasDebugMode,
+                    value => data.reflectionProbeAtlasDebugMode = value);
+                probeAtlasViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ReflectionProbes;
+                foldout.children.Add(probeAtlasViewField);
+
+                var regirViewField = CreateEnumField(
+                    Strings.ReGIRDebugMode,
+                    () => data.reGIRDebugMode,
+                    value => data.reGIRDebugMode = value);
+                regirViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ReGIR;
+                foldout.children.Add(regirViewField);
 
                 foldout.children.Add(new DebugUI.Value
                 {
@@ -1646,16 +1818,150 @@ namespace VividRP.Runtime
                     isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Lumen,
                 });
 
+                // Cluster-specific parameters
+                foldout.children.Add(new DebugUI.BitField
+                {
+                    nameAndTooltip = Strings.TileClusterDebugByCategory,
+                    enumType = typeof(TileClusterCategoryDebug),
+                    getter = () => data.tileClusterDebugByCategory,
+                    setter = value => data.tileClusterDebugByCategory = (TileClusterCategoryDebug)value,
+                    isHiddenCallback = () =>
+                        data.debugViewCategory != DebugViewCategory.Cluster
+                        || data.tileClusterDebug == TileClusterDebug.MaterialFeatureVariants,
+                });
+                var clusterMaterialFeatureField = CreateEnumField(
+                    Strings.MaterialFeatureVariantDebug,
+                    () => data.materialFeatureVariantDebug,
+                    value => data.materialFeatureVariantDebug = value);
+                clusterMaterialFeatureField.isHiddenCallback = () =>
+                    data.debugViewCategory != DebugViewCategory.Cluster
+                    || data.tileClusterDebug != TileClusterDebug.MaterialFeatureVariants;
+                foldout.children.Add(clusterMaterialFeatureField);
+                var clusterSliceModeField = CreateEnumField(
+                    Strings.ClusterDebugMode,
+                    () => data.clusterDebugMode,
+                    value => data.clusterDebugMode = value);
+                clusterSliceModeField.isHiddenCallback = () =>
+                    data.debugViewCategory != DebugViewCategory.Cluster
+                    || data.tileClusterDebug != TileClusterDebug.Cluster;
+                foldout.children.Add(clusterSliceModeField);
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.ClusterDebugDistance,
+                    getter = () => data.clusterDebugDistance,
+                    setter = value => data.clusterDebugDistance = value,
+                    min = () => 0f,
+                    isHiddenCallback = () =>
+                        data.debugViewCategory != DebugViewCategory.Cluster
+                        || data.tileClusterDebug != TileClusterDebug.Cluster,
+                });
+
+                // Exposure-specific parameters
+                foldout.children.Add(new DebugUI.BoolField
+                {
+                    nameAndTooltip = Strings.CenterHistogramAroundMiddleGrey,
+                    getter = () => data.centerHistogramAroundMiddleGrey,
+                    setter = value => data.centerHistogramAroundMiddleGrey = value,
+                    isHiddenCallback = () => data.EffectiveExposureDebugMode != ExposureDebugMode.HistogramView,
+                });
+                foldout.children.Add(new DebugUI.BoolField
+                {
+                    nameAndTooltip = Strings.ShowTonemapCurveAlongHistogramView,
+                    getter = () => data.showTonemapCurveAlongHistogramView,
+                    setter = value => data.showTonemapCurveAlongHistogramView = value,
+                    isHiddenCallback = () => data.EffectiveExposureDebugMode != ExposureDebugMode.HistogramView,
+                });
+                foldout.children.Add(new DebugUI.BoolField
+                {
+                    nameAndTooltip = Strings.DisplayMaskOnly,
+                    getter = () => data.displayMaskOnly,
+                    setter = value => data.displayMaskOnly = value,
+                    isHiddenCallback = () => data.EffectiveExposureDebugMode != ExposureDebugMode.MeteringWeighted,
+                });
+                foldout.children.Add(new DebugUI.BoolField
+                {
+                    nameAndTooltip = Strings.DisplayOnSceneOverlay,
+                    getter = () => data.displayOnSceneOverlay,
+                    setter = value => data.displayOnSceneOverlay = value,
+                    isHiddenCallback = () => data.EffectiveExposureDebugMode == ExposureDebugMode.None,
+                });
+
+                // VirtualTexture-specific parameters
+                var vtTargetField = CreateEnumField(
+                    Strings.VirtualTextureVisualizationTarget,
+                    () => data.virtualTextureVisualizationTarget,
+                    value => data.virtualTextureVisualizationTarget = value);
+                vtTargetField.isHiddenCallback = () =>
+                    data.debugViewCategory != DebugViewCategory.VirtualTexture
+                    || data.virtualTextureVisualizationMode == VirtualTextureVisualizationMode.None;
+                foldout.children.Add(vtTargetField);
+                var vtLayerField = CreateEnumField(
+                    Strings.VirtualTextureVisualizationLayer,
+                    () => data.virtualTextureVisualizationLayer,
+                    value => data.virtualTextureVisualizationLayer = value);
+                vtLayerField.isHiddenCallback = () =>
+                    data.debugViewCategory != DebugViewCategory.VirtualTexture
+                    || (data.terrainRuntimeVirtualTextureDebugMode != TerrainRuntimeVirtualTextureDebugMode.ResolvedSurface
+                        && data.virtualTextureVisualizationMode != VirtualTextureVisualizationMode.PhysicalAtlas
+                        && data.virtualTextureVisualizationMode != VirtualTextureVisualizationMode.PhysicalAtlasAndPageTableResidency
+                        && data.virtualTextureVisualizationMode != VirtualTextureVisualizationMode.ResolvedWorldPosition);
+                foldout.children.Add(vtLayerField);
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.VirtualTextureVisualizationWorldPageSize,
+                    getter = () => data.virtualTextureVisualizationWorldPageSize,
+                    setter = value => data.virtualTextureVisualizationWorldPageSize = value,
+                    min = () => 0.001f,
+                    isHiddenCallback = () =>
+                        data.EffectiveVirtualTextureVisualizationMode != VirtualTextureVisualizationMode.ResolvedWorldPosition,
+                });
+
+                // ReflectionProbeAtlas-specific parameters
+                foldout.children.Add(new DebugUI.IntField
+                {
+                    nameAndTooltip = Strings.ReflectionProbeAtlasArraySlice,
+                    getter = () => data.reflectionProbeAtlasArraySlice,
+                    setter = value => data.reflectionProbeAtlasArraySlice = value,
+                    min = () => 0,
+                    max = () => Mathf.Max(0, VividReflectionProbeAtlasSystem.GetAtlasDebugSliceCount() - 1),
+                    isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ReflectionProbes,
+                });
+                foldout.children.Add(new DebugUI.IntField
+                {
+                    nameAndTooltip = Strings.ReflectionProbeAtlasMipLevel,
+                    getter = () => data.reflectionProbeAtlasMipLevel,
+                    setter = value => data.reflectionProbeAtlasMipLevel = value,
+                    min = () => 0,
+                    max = () => Mathf.Max(0, VividReflectionProbeAtlasSystem.GetAtlasDebugMipCount() - 1),
+                    isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ReflectionProbes,
+                });
+
+                // ReGIR-specific parameters
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.ReGIRDebugOpacity,
+                    getter = () => data.reGIRDebugOpacity,
+                    setter = value => data.reGIRDebugOpacity = value,
+                    min = () => 0f,
+                    max = () => 1f,
+                    isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ReGIR,
+                });
+
                 return foldout;
             }
 
             private static object GetActiveUnifiedDebugViewLegend(VividRenderingDebugSettingsData data)
             {
-                if (data.debugViewCategory == DebugViewCategory.GPUDriven)
-                    return GPUDrivenDebugViewPass.ModeDescription(data.EffectiveGPUDrivenDebugMode);
-                if (data.debugViewCategory == DebugViewCategory.Lumen)
-                    return LumenDebugViewPass.ModeDescription(data.EffectiveLumenDebugMode);
-                return string.Empty;
+                return data.debugViewCategory switch
+                {
+                    DebugViewCategory.GPUDriven => GPUDrivenDebugViewPass.ModeDescription(data.EffectiveGPUDrivenDebugMode),
+                    DebugViewCategory.Lumen => LumenDebugViewPass.ModeDescription(data.EffectiveLumenDebugMode),
+                    DebugViewCategory.Material or DebugViewCategory.Cluster or DebugViewCategory.VirtualTexture or DebugViewCategory.ReGIR =>
+                        DeferredDebugViewPass.ModeDescription(data),
+                    DebugViewCategory.Exposure => ExposureDebugViewPass.ModeDescription(data.EffectiveExposureDebugMode),
+                    DebugViewCategory.ReflectionProbes => ReflectionProbeAtlasDebugViewPass.ModeDescription(data.EffectiveReflectionProbeAtlasDebugMode),
+                    _ => string.Empty,
+                };
             }
 
             private static DebugUI.Foldout CreateClusterFoldout(VividRenderingDebugSettingsData data)

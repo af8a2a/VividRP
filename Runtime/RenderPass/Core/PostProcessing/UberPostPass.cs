@@ -7,6 +7,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
     public class UberPostPass : UnsafePass, IRenderGizmoPrePostProcessBoundaryPass, IPostProcessSourceOverridePass, IStablePassResourceLayout
     {
         private static readonly int ColorGradingLutId = Shader.PropertyToID("_VividColorGradingLut");
@@ -45,6 +46,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private RenderGraphTexture m_OutputTexture =
             RenderGraphTexture.CreateColorTarget("UberPostOutput", GraphicsFormat.R16G16B16A16_SFloat);
 
+        private readonly ExposureDebugViewPass m_ExposureDebugView = new();
         private Material m_Material;
         private ColorGradingSettingsData m_ColorGradingSettings;
         private FilmGrainSettingsData m_FilmGrainSettings;
@@ -200,6 +202,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 }
             }
 
+            var debugCameraData = frameData.Get<VividCameraData>();
+            int debugWidth = Mathf.Max(1, Mathf.RoundToInt(m_Viewport.width));
+            int debugHeight = Mathf.Max(1, Mathf.RoundToInt(m_Viewport.height));
+            m_ExposureDebugView.Prepare(
+                this,
+                frameData,
+                debugCameraData,
+                debugWidth,
+                debugHeight,
+                m_ExposureData,
+                in m_ColorGradingSettings);
         }
 
         public override void Create()
@@ -207,6 +220,7 @@ namespace VividRP.Runtime.RenderPass.Core
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
 
             m_Material = CoreUtils.CreateEngineMaterial(resources.UberPostShader);
+            m_ExposureDebugView.Create();
         }
 
         public override void Record(UnsafePassContext context)
@@ -331,6 +345,9 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetRenderTarget(m_OutputTexture.innerHandle);
             cmd.SetViewport(m_Viewport);
             Blitter.BlitTexture(unsafeCmd, sourceHandle, scaleBias, m_Material, 0);
+
+            if (m_ExposureDebugView.IsPrepared)
+                m_ExposureDebugView.Record(unsafeCmd, context, source);
         }
 
         public override void Dispose()
@@ -340,6 +357,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 CoreUtils.Destroy(m_Material);
                 m_Material = null;
             }
+
+            m_ExposureDebugView.Dispose();
         }
 
         private static long HashFrame(int frame, int state)

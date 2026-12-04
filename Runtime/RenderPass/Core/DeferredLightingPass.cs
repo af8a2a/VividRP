@@ -11,7 +11,8 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.LumenRoughSpecularName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenSpecularReflectionName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.VirtualShadowMapLocalMaskName, AccessFlags.Read, Optional = true)]
-    public class DeferredLightingPass : ComputePass, IStablePassResourceLayout
+    [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
+    public class DeferredLightingPass : ComputePass, IStablePassResourceLayout, IRenderGraphRecordingPass
     {
         private const int ClearThreadGroupSizeX = 8;
         private const int ClearThreadGroupSizeY = 8;
@@ -213,6 +214,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
 
         private RenderGraphTexture m_SlabLutTexture;
+        private readonly DeferredDebugViewPass m_DeferredDebugView = new();
 
         private ComputeShader m_DeferredLitCompute;
         private int m_ClearDeferredLitKernel = -1;
@@ -391,6 +393,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_SdfScreenSourceKernels[i] = m_DeferredLitCompute.FindKernel(SdfScreenSourceKernelNames[i]);
                 m_ClearSdfScreenSourceKernel = m_DeferredLitCompute.FindKernel(clearScreenSource);
             }
+
+            m_DeferredDebugView.Create();
         }
         
 
@@ -461,6 +465,27 @@ namespace VividRP.Runtime.RenderPass.Core
                 VirtualShadowMapPrototypeRuntime.LocalLightGrid);
             PrepareSlabLutResource(frameData);
             PrepareSkyTextureState(frameData.GetOrCreate<VividSkyData>());
+            m_DeferredDebugView.Prepare(this, frameData, cameraData, width, height);
+        }
+
+        public void RecordGraph(RenderGraphRecordingContext context)
+        {
+            context.RecordDefaultComputePass(this);
+            if (m_DeferredDebugView.IsPrepared)
+            {
+                m_DeferredDebugView.RecordSubPass(
+                    context,
+                    m_ColorTexture,
+                    m_DepthTexture,
+                    m_GBuffer0,
+                    m_GBuffer1,
+                    m_GBuffer2,
+                    m_GBuffer3,
+                    m_GBuffer4,
+                    m_MaterialTileFeatureFlags,
+                    m_MaterialFeatureTileList,
+                    m_MaterialFeatureIndirectArgs);
+            }
         }
 
         public void ClearPassResourceLayoutDirty()
@@ -539,6 +564,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SupportsClusteredReflectionProbes = false;
             m_IsLogBaseBufferEnabled = false;
             m_PixelCoordToViewDirWS = Matrix4x4.identity;
+            m_DeferredDebugView.Dispose();
         }
 
         internal static Vector4 BuildSkyTextureParams(Texture skyCubemap, float intensityMultiplier, float rotation)

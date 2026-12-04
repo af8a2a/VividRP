@@ -154,6 +154,10 @@ namespace VividRP.Runtime
 
             UploadReGIRLights(lightData);
             UploadReGIRParameters();
+
+            var regirFrameData = frameData.GetOrCreate<RenderPass.Core.VividReGIRFrameData>();
+            regirFrameData.Parameters = m_ReGIRParameterBuffer;
+            regirFrameData.Reservoirs = m_ReGIRReservoirBuffer;
         }
 
         public override void Record(ComputePassContext context)

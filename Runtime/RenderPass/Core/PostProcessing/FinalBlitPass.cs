@@ -14,6 +14,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private RenderGraphTexture source = new();
 
         private readonly DebugViewPresenter m_DebugViewPresenter = new();
+        private readonly ReflectionProbeAtlasDebugViewPass m_ReflectionProbeDebugView = new();
         private Material m_Material;
         private ColorGradingSettingsData m_ColorGradingSettings;
         private RenderTargetIdentifier m_CameraBackBufferTarget;
@@ -94,16 +95,24 @@ namespace VividRP.Runtime.RenderPass.Core
                 && ColorGradingSettingsResolver.TryGetResolved(frameData, out var settings, out _)
                 ? settings
                 : ColorGradingSettingsResolver.ResolveHDROutput(frameData);
+
+            int debugWidth = Mathf.Max(1, Mathf.RoundToInt(m_Viewport.width));
+            int debugHeight = Mathf.Max(1, Mathf.RoundToInt(m_Viewport.height));
+            m_ReflectionProbeDebugView.Prepare(this, frameData, cameraData, debugWidth, debugHeight);
         }
 
         public override void Create()
         {
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
             m_Material = CoreUtils.CreateEngineMaterial(resources.FinalBlitShader);
+            m_ReflectionProbeDebugView.Create();
         }
 
         public void PrepareRenderGraph(ContextContainer frameData)
         {
+            if (m_ReflectionProbeDebugView.IsPrepared)
+                return;
+
             if (FrameResourceTable.TryGet(frameData, out var frameResources)
                 && frameResources.UseTextureSlotForPass(this, FrameResourceSlots.DebugViewOutput, AccessFlags.Read, out _))
             {
@@ -135,6 +144,9 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var cmd = context.cmd;
             var unsafeCmd = CommandBufferHelpers.GetNativeCommandBuffer(cmd);
+            if (m_ReflectionProbeDebugView.IsPrepared)
+                m_ReflectionProbeDebugView.Record(unsafeCmd, context);
+
             var sourceTextureUVOrigin = context.GetTextureUVOrigin(source.innerHandle);
             var scaleBias = sourceHandle.GetScaleBias(sourceTextureUVOrigin, m_CameraBackBufferTextureUVOrigin);
             var debugFrame = context.TryGet<VividDebugViewFrameData>(out var activeDebug)
@@ -192,6 +204,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 CoreUtils.Destroy(m_Material);
                 m_Material = null;
             }
+
+            m_ReflectionProbeDebugView.Dispose();
         }
 
         private static TextureUVOrigin GetCameraBackBufferTextureUVOrigin(CameraType cameraType, bool hasTargetTexture)

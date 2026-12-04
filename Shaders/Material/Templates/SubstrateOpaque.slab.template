@@ -448,6 +448,11 @@ SubShader
 
             uint2 pixelCoord = (uint2)input.positionCS.xy;
 
+            #if !defined(VIVID_SLAB_EVALUATE_RECEIVE_DECALS)
+                #define VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx) (true)
+            #endif
+            bool receiveDecals = VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx);
+
             #if defined(VIVID_SLAB_MULTI_CLOSURE_OUTPUT)
             {
                 VividSlabMultiClosureOutput mcOutput;
@@ -460,7 +465,7 @@ SubShader
 
                 if (_WriteSubstrateClosureBuffer != 0u)
                 {
-                    uint headerFlags = VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;
+                    uint headerFlags = receiveDecals ? VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS : 0u;
                     [unroll]
                     for (uint ci = 0u; ci < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++ci)
                     {
@@ -483,7 +488,7 @@ SubShader
                 VividSurfaceSummaryData summary = VividBuildMultiClosureTopLayerSummary(
                     mcOutput,
                     true,
-                    true);
+                    receiveDecals);
                 return VividPackSurfaceSummaryGBuffer(summary);
             }
             #else
@@ -500,13 +505,13 @@ SubShader
                                 _OutSubstrateClosureBuffer,
                                 pixelCoord,
                                 hairInputs,
-                                VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS);
+                                receiveDecals ? VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS : 0u);
                         }
                         VividSurfaceSummaryData hairSummary = VividBuildHairSubstrateTopLayerSummary(
                             hairInputs,
                             hairSummaryNormalWS,
                             true,
-                            true);
+                            receiveDecals);
                         return VividPackSurfaceSummaryGBuffer(hairSummary);
                     }
                 }
@@ -521,7 +526,7 @@ SubShader
 
                 if (_WriteSubstrateClosureBuffer != 0u)
                 {
-                    uint headerFlags = VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;
+                    uint headerFlags = receiveDecals ? VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS : 0u;
                     if (any(v2Inputs.core.emissionLuminance * v2Inputs.core.emissionColor > 0.0f))
                         headerFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
                     #if defined(VIVID_SLAB_THIN_WALLED_TRANSMISSION)
@@ -538,7 +543,7 @@ SubShader
                     v2Inputs,
                     ambientOcclusion,
                     true,
-                    true);
+                    receiveDecals);
                 return VividPackSurfaceSummaryGBuffer(summary);
             }
             #endif

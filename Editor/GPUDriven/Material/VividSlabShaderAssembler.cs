@@ -524,15 +524,18 @@ namespace VividRP.Editor.GPUDriven
                 out int mergedParameterStrideInWords,
                 out VividSlabResourceSlot[] mergedResourceSlots);
 
-            string rasterReflectedAccessors = BuildRasterReflectedAccessors();
+            bool hasReceiveDecalsParam = HasParameterSlot(mergedParameterSlots, "_ReceiveDecals");
+            string rasterReflectedAccessors = BuildRasterReflectedAccessors(hasReceiveDecalsParam);
             string visibilityReflectedAccessors = BuildGpuDrivenReflectedAccessors(
                 mergedParameterSlots,
                 mergedResourceSlots,
-                isCompute: false);
+                isCompute: false,
+                hasReceiveDecalsParam: hasReceiveDecalsParam);
             string computeReflectedAccessors = BuildGpuDrivenReflectedAccessors(
                 mergedParameterSlots,
                 mergedResourceSlots,
-                isCompute: true);
+                isCompute: true,
+                hasReceiveDecalsParam: hasReceiveDecalsParam);
 
             // ShaderLab Properties block does not accept HLSL #line directives.
             if (s_GraphPropertiesDirectiveRegex.IsMatch(rasterText))
@@ -1098,8 +1101,24 @@ namespace VividRP.Editor.GPUDriven
             mergedResourceSlots = resourceList.ToArray();
         }
 
-        private static string BuildRasterReflectedAccessors()
+        private static bool HasParameterSlot(VividSlabParameterSlot[] paramSlots, string propertyName)
         {
+            if (paramSlots == null || string.IsNullOrEmpty(propertyName))
+                return false;
+
+            for (int i = 0; i < paramSlots.Length; i++)
+            {
+                if (string.Equals(paramSlots[i].PropertyName, propertyName, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        private static string BuildRasterReflectedAccessors(bool hasReceiveDecalsParam)
+        {
+            string receiveDecalsMacro = hasReceiveDecalsParam
+                ? "#define VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx) (_ReceiveDecals > 0.5f)\n"
+                : "#define VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx) (true)\n";
             return
                 "// [VividSlab] Unified parameter & texture accessors (Raster CBuffer/Texture2D path)\n"
                 + "#ifndef VIVID_SLAB_PARAM\n"
@@ -1113,13 +1132,17 @@ namespace VividRP.Editor.GPUDriven
                 + "#endif\n"
                 + "#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD\n"
                 + "#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) SAMPLE_TEXTURE2D_LOD(texName, sampler##texName, (uv), (lod))\n"
+                + "#endif\n"
+                + "#ifndef VIVID_SLAB_EVALUATE_RECEIVE_DECALS\n"
+                + receiveDecalsMacro
                 + "#endif";
         }
 
         private static string BuildGpuDrivenReflectedAccessors(
             VividSlabParameterSlot[] paramSlots,
             VividSlabResourceSlot[] resSlots,
-            bool isCompute)
+            bool isCompute,
+            bool hasReceiveDecalsParam)
         {
             var sb = new StringBuilder(1024);
             sb.AppendLine("// [VividSlab] Auto-reflected GPUDriven parameter & texture accessors");
@@ -1260,6 +1283,12 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("#endif");
             sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD");
             sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) VividSampleSlabTexLod_##texName((ctx).resourceAddress, (uv), (lod))");
+            sb.AppendLine("#endif");
+            sb.AppendLine("#ifndef VIVID_SLAB_EVALUATE_RECEIVE_DECALS");
+            if (hasReceiveDecalsParam)
+                sb.AppendLine("#define VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx) (VIVID_SLAB_PARAM(ctx, _ReceiveDecals) > 0.5f)");
+            else
+                sb.AppendLine("#define VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx) (true)");
             sb.AppendLine("#endif");
             return sb.ToString().TrimEnd();
         }
@@ -1822,7 +1851,8 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("            VividSlabPostEvaluateSurface(evalCtx, mcOutput.closures[0], mcOutput.ambientOcclusion);");
             sb.AppendLine("        #endif");
             sb.AppendLine();
-            sb.AppendLine("        VividSurfaceSummaryData summary = VividBuildMultiClosureTopLayerSummary(mcOutput, true, true);");
+            sb.AppendLine("        bool receiveDecals = VIVID_SLAB_EVALUATE_RECEIVE_DECALS(evalCtx);");
+            sb.AppendLine("        VividSurfaceSummaryData summary = VividBuildMultiClosureTopLayerSummary(mcOutput, true, receiveDecals);");
             sb.AppendLine("        VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(summary);");
             sb.AppendLine("        _OutGBuffer0[pixelCoord] = packedSummary.rt0;");
             sb.AppendLine("        _OutGBuffer1[pixelCoord] = packedSummary.rt1;");
@@ -1831,7 +1861,7 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine();
             sb.AppendLine("        if (_WriteSubstrateClosureBuffer != 0u)");
             sb.AppendLine("        {");
-            sb.AppendLine("            uint headerFlags = VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;");
+            sb.AppendLine("            uint headerFlags = receiveDecals ? VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS : 0u;");
             sb.AppendLine("            [unroll]");
             sb.AppendLine("            for (uint ci = 0u; ci < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++ci)");
             sb.AppendLine("            {");
@@ -1859,7 +1889,8 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("            float3 hairSummaryNormalWS = evalCtx.geometryNormalWS;");
             sb.AppendLine("            if (VividSlabTryEvaluateHairClosure(evalCtx, hairInputs, hairSummaryNormalWS))");
             sb.AppendLine("            {");
-            sb.AppendLine("                VividSurfaceSummaryData hairSummary = VividBuildHairSubstrateTopLayerSummary(hairInputs, hairSummaryNormalWS, true, true);");
+            sb.AppendLine("                bool hairReceiveDecals = VIVID_SLAB_EVALUATE_RECEIVE_DECALS(evalCtx);");
+            sb.AppendLine("                VividSurfaceSummaryData hairSummary = VividBuildHairSubstrateTopLayerSummary(hairInputs, hairSummaryNormalWS, true, hairReceiveDecals);");
             sb.AppendLine("                VividSurfaceSummaryGBufferOutput hairPacked = VividPackSurfaceSummaryGBuffer(hairSummary);");
             sb.AppendLine("                _OutGBuffer0[pixelCoord] = hairPacked.rt0;");
             sb.AppendLine("                _OutGBuffer1[pixelCoord] = hairPacked.rt1;");
@@ -1867,7 +1898,7 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("                _OutGBuffer3[pixelCoord] = hairPacked.rt3;");
             sb.AppendLine("                if (_WriteSubstrateClosureBuffer != 0u)");
             sb.AppendLine("                {");
-            sb.AppendLine("                    VividWriteSubstrateHair(_OutSubstrateClosureBuffer, pixelCoord, hairInputs, VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS);");
+            sb.AppendLine("                    VividWriteSubstrateHair(_OutSubstrateClosureBuffer, pixelCoord, hairInputs, hairReceiveDecals ? VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS : 0u);");
             sb.AppendLine("                }");
             sb.AppendLine("                return;");
             sb.AppendLine("            }");
@@ -1881,7 +1912,8 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("            VividSlabPostEvaluateSurface(evalCtx, v2Inputs, ambientOcclusion);");
             sb.AppendLine("        #endif");
             sb.AppendLine();
-            sb.AppendLine("        VividSurfaceSummaryData summary = VividBuildStandardLitSubstrateTopLayerSummary(v2Inputs, ambientOcclusion, true, true);");
+            sb.AppendLine("        bool receiveDecals = VIVID_SLAB_EVALUATE_RECEIVE_DECALS(evalCtx);");
+            sb.AppendLine("        VividSurfaceSummaryData summary = VividBuildStandardLitSubstrateTopLayerSummary(v2Inputs, ambientOcclusion, true, receiveDecals);");
             sb.AppendLine("        VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(summary);");
             sb.AppendLine("        _OutGBuffer0[pixelCoord] = packedSummary.rt0;");
             sb.AppendLine("        _OutGBuffer1[pixelCoord] = packedSummary.rt1;");
@@ -1890,7 +1922,7 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine();
             sb.AppendLine("        if (_WriteSubstrateClosureBuffer != 0u)");
             sb.AppendLine("        {");
-            sb.AppendLine("            uint headerFlags = VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;");
+            sb.AppendLine("            uint headerFlags = receiveDecals ? VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS : 0u;");
             sb.AppendLine("            if (any(v2Inputs.core.emissionLuminance * v2Inputs.core.emissionColor > 0.0f))");
             sb.AppendLine("                headerFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;");
             sb.AppendLine("            #if defined(VIVID_SLAB_THIN_WALLED_TRANSMISSION)");

@@ -231,7 +231,45 @@ namespace VividRP.Runtime
             int expectedHeight,
             out TextureHandle handle)
         {
+            return ImportClosureBufferOrDummyForPass(
+                pass,
+                frameData,
+                expectedWidth,
+                expectedHeight,
+                AccessFlags.Read,
+                out handle,
+                out _);
+        }
+
+        internal static bool ImportClosureBufferOrDummyForReadWritePass(
+            IRenderPass pass,
+            ContextContainer frameData,
+            int expectedWidth,
+            int expectedHeight,
+            out TextureHandle handle,
+            out int sliceCount)
+        {
+            return ImportClosureBufferOrDummyForPass(
+                pass,
+                frameData,
+                expectedWidth,
+                expectedHeight,
+                AccessFlags.ReadWrite,
+                out handle,
+                out sliceCount);
+        }
+
+        private static bool ImportClosureBufferOrDummyForPass(
+            IRenderPass pass,
+            ContextContainer frameData,
+            int expectedWidth,
+            int expectedHeight,
+            AccessFlags accessFlags,
+            out TextureHandle handle,
+            out int sliceCount)
+        {
             handle = default;
+            sliceCount = VividSubstrateContract.DefaultSliceCount;
             if (pass == null || !PassRecorder.HasActiveRenderGraph)
                 return false;
 
@@ -246,9 +284,12 @@ namespace VividRP.Runtime
                     && frameResources.UseTextureSlotForPass(
                         pass,
                         FrameResourceSlots.SubstrateClosureBuffer,
-                        AccessFlags.Read,
+                        accessFlags,
                         out handle))
                 {
+                    sliceCount = substrate.SliceCount > 0
+                        ? substrate.SliceCount
+                        : VividSubstrateContract.DefaultSliceCount;
                     return true;
                 }
             }
@@ -256,7 +297,7 @@ namespace VividRP.Runtime
             handle = PassRecorder.ImportTextureForPass(
                 pass,
                 GetOrCreateDummyClosureBufferRTHandle(),
-                AccessFlags.Read);
+                accessFlags);
             return false;
         }
     }

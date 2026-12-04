@@ -1,5 +1,4 @@
 #pragma use_dxc
-#pragma target 6.0
 
 #pragma kernel ClearDecalGridArgs
 #pragma kernel CullDecalsGPU

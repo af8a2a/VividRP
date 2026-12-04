@@ -802,6 +802,141 @@ bool VividTryLoadSubstrateOpenPBRV2Single(
         nextSlice);
 }
 
+// RWTexture2DArray<uint> read helpers for in-place Read-Modify-Write compute passes
+// (e.g., ClusteredDecalResolvePass) without an extra SRV/UAV copy.
+bool VividTryLoadSubstrateOpenPBRClosureAtRW(
+    RWTexture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    uint startSlice,
+    uint maxSlices,
+    out VividSubstrateOpenPBRClosureHeader closureHeader,
+    out VividOpenPBRV2Inputs inputs,
+    out uint nextSlice)
+{
+    closureHeader = (VividSubstrateOpenPBRClosureHeader)0;
+    inputs = VividCreateDefaultOpenPBRV2Inputs();
+    nextSlice = startSlice;
+
+    if (startSlice + VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT > maxSlices)
+        return false;
+
+    uint word0 = closureBuffer[uint3(pixelCoord, startSlice + 0u)];
+    uint word1 = closureBuffer[uint3(pixelCoord, startSlice + 1u)];
+    uint word2 = closureBuffer[uint3(pixelCoord, startSlice + 2u)];
+    uint word3 = closureBuffer[uint3(pixelCoord, startSlice + 3u)];
+    uint word4 = closureBuffer[uint3(pixelCoord, startSlice + 4u)];
+
+    if (!VividTryUnpackSubstrateOpenPBRCoreWords(
+            word0,
+            word1,
+            word2,
+            word3,
+            word4,
+            closureHeader,
+            inputs.core))
+    {
+        return false;
+    }
+
+    inputs.coatNormalWS = inputs.core.normalWS;
+    uint sliceCursor = startSlice + VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT;
+    uint expectedEnd = sliceCursor + closureHeader.extensionUintCount;
+    if (expectedEnd > maxSlices)
+        return false;
+
+    uint featureMask = closureHeader.featureBits;
+    if ((featureMask & VIVID_SUBSTRATE_FEATURE_COAT) != 0u)
+    {
+        if (sliceCursor + VIVID_SUBSTRATE_COAT_BASE_EXT_UINTS > expectedEnd)
+            return false;
+        uint coat0 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        uint coat1 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        inputs.coatWeight = VividSubstrateUnpackUNorm(coat0 & 0xFFu, 0xFFu);
+        inputs.coatRoughness = VividSubstrateUnpackUNorm((coat0 >> 8u) & 0xFFu, 0xFFu);
+        inputs.coatDarkening = VividSubstrateUnpackUNorm((coat0 >> 16u) & 0xFFu, 0xFFu);
+        inputs.coatIor = VividSubstrateUnpackCoatIor8((coat0 >> 24u) & 0xFFu);
+        float4 coatColorAndFlags = VividSubstrateUnpackRGBA8(coat1);
+        inputs.coatColor = saturate(SRGBToLinear(coatColorAndFlags.rgb));
+        uint coatFlags = (coat1 >> 24u) & 0xFFu;
+        if ((coatFlags & VIVID_SUBSTRATE_COAT_FLAG_INDEPENDENT_NORMAL) != 0u)
+        {
+            if (sliceCursor >= expectedEnd)
+                return false;
+            uint coatNormalPacked = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+            inputs.coatNormalWS = VividSubstrateUnpackNormalOct16x2(coatNormalPacked);
+            inputs.hasIndependentCoatNormal = 1u;
+        }
+    }
+    if ((featureMask & VIVID_SUBSTRATE_FEATURE_FUZZ) != 0u)
+    {
+        if (sliceCursor + VIVID_SUBSTRATE_FUZZ_EXT_UINTS > expectedEnd)
+            return false;
+        uint fuzz0 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        uint fuzz1 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        float4 fuzzColorAndWeight = VividSubstrateUnpackRGBA8(fuzz0);
+        inputs.fuzzColor = saturate(SRGBToLinear(fuzzColorAndWeight.rgb));
+        inputs.fuzzWeight = fuzzColorAndWeight.a;
+        inputs.fuzzRoughness = VividSubstrateUnpackUNorm(fuzz1 & 0xFFu, 0xFFu);
+    }
+    if ((featureMask & VIVID_SUBSTRATE_FEATURE_ANISOTROPY) != 0u)
+    {
+        if (sliceCursor + VIVID_SUBSTRATE_ANISO_EXT_UINTS > expectedEnd)
+            return false;
+        uint aniso0 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        uint aniso1 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        inputs.specularAnisotropy = VividSubstrateUnpackUNorm(aniso0 & 0xFFu, 0xFFu);
+        inputs.specularAnisotropyRotation = VividSubstrateUnpackUNorm((aniso0 >> 8u) & 0xFFu, 0xFFu) * TWO_PI;
+        uint anisoFlags = (aniso0 >> 16u) & 0xFFu;
+        inputs.tangentHandedness = (anisoFlags & VIVID_SUBSTRATE_ANISO_FLAG_NEGATIVE_HANDEDNESS) != 0u ? -1.0f : 1.0f;
+        inputs.tangentWS = VividSubstrateUnpackNormalOct16x2(aniso1);
+    }
+    if ((featureMask & VIVID_SUBSTRATE_FEATURE_SUBSURFACE) != 0u)
+    {
+        if (sliceCursor + VIVID_SUBSTRATE_SSS_EXT_UINTS > expectedEnd)
+            return false;
+        uint sss0 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        uint sss1 = closureBuffer[uint3(pixelCoord, sliceCursor++)];
+        VividSubstrateSubsurfaceData sssData = VividSubstrateUnpackSubsurfaceExtWords(sss0, sss1);
+        inputs.subsurfaceColor = sssData.color;
+        inputs.subsurfaceWeight = sssData.weight;
+        inputs.subsurfaceMfpMeters = sssData.mfpMeters;
+        inputs.subsurfaceTransmissionScale = sssData.transmissionScale;
+    }
+
+    nextSlice = expectedEnd;
+    return true;
+}
+
+bool VividTryLoadSubstrateOpenPBRV2SingleRW(
+    RWTexture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    out VividOpenPBRV2Inputs inputs,
+    out VividSubstratePixelHeader header)
+{
+    inputs = VividCreateDefaultOpenPBRV2Inputs();
+    uint headerWord = closureBuffer[uint3(pixelCoord, 0u)];
+    header = VividUnpackSubstratePixelHeader(headerWord);
+    if (!VividIsSubstrateHeaderValid(header)
+        || (header.mode != VIVID_SUBSTRATE_MODE_SINGLE_SIMPLE
+            && header.mode != VIVID_SUBSTRATE_MODE_SINGLE_COMPLEX)
+        || header.closureCount != 1u)
+    {
+        return false;
+    }
+
+    uint maxSlices = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + header.payloadUintCount;
+    VividSubstrateOpenPBRClosureHeader closureHeader;
+    uint nextSlice;
+    return VividTryLoadSubstrateOpenPBRClosureAtRW(
+        closureBuffer,
+        pixelCoord,
+        VIVID_SUBSTRATE_HEADER_SLICE_COUNT,
+        maxSlices,
+        closureHeader,
+        inputs,
+        nextSlice);
+}
+
 uint VividPackSubstrateOperatorWord(VividSubstrateOperatorDesc op)
 {
     uint opKind = op.opKind & VIVID_SUBSTRATE_OP_KIND_MASK;
@@ -1066,6 +1201,70 @@ bool VividTryLoadSubstrateMultiClosure(
             VividSubstrateOpenPBRClosureHeader cHeader;
             uint nextSlice;
             if (!VividTryLoadSubstrateOpenPBRClosureAt(
+                    closureBuffer,
+                    pixelCoord,
+                    cursor,
+                    maxSlices,
+                    cHeader,
+                    closures[cIdx],
+                    nextSlice))
+            {
+                return false;
+            }
+            cursor = nextSlice;
+        }
+    }
+    return true;
+}
+
+bool VividTryLoadSubstrateMultiClosureRW(
+    RWTexture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    out VividSubstratePixelHeader header,
+    out VividOpenPBRV2Inputs closures[VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL],
+    out VividSubstrateOperatorDesc operators[VIVID_SUBSTRATE_MAX_OPERATORS_PER_PIXEL])
+{
+    [unroll]
+    for (uint i = 0u; i < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++i)
+        closures[i] = VividCreateDefaultOpenPBRV2Inputs();
+    [unroll]
+    for (uint j = 0u; j < VIVID_SUBSTRATE_MAX_OPERATORS_PER_PIXEL; ++j)
+        operators[j] = VividCreateDefaultSubstrateOperatorDesc(VIVID_SUBSTRATE_TOPOLOGY_HORIZONTAL_MIX, 0.0f);
+
+    uint headerWord = closureBuffer[uint3(pixelCoord, 0u)];
+    header = VividUnpackSubstratePixelHeader(headerWord);
+    if (!VividIsSubstrateHeaderValid(header)
+        || header.mode != VIVID_SUBSTRATE_MODE_MULTI_CLOSURE
+        || header.closureCount < 2u
+        || header.closureCount > VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL)
+    {
+        return false;
+    }
+
+    uint opCount = header.closureCount - 1u;
+    uint maxSlices = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + header.payloadUintCount;
+    uint cursor = VIVID_SUBSTRATE_HEADER_SLICE_COUNT;
+    if (cursor + opCount > maxSlices)
+        return false;
+
+    [unroll]
+    for (uint opIdx = 0u; opIdx < VIVID_SUBSTRATE_MAX_OPERATORS_PER_PIXEL; ++opIdx)
+    {
+        if (opIdx < opCount)
+        {
+            uint opWord = closureBuffer[uint3(pixelCoord, cursor++)];
+            operators[opIdx] = VividUnpackSubstrateOperatorWord(opWord);
+        }
+    }
+
+    [unroll]
+    for (uint cIdx = 0u; cIdx < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++cIdx)
+    {
+        if (cIdx < header.closureCount)
+        {
+            VividSubstrateOpenPBRClosureHeader cHeader;
+            uint nextSlice;
+            if (!VividTryLoadSubstrateOpenPBRClosureAtRW(
                     closureBuffer,
                     pixelCoord,
                     cursor,

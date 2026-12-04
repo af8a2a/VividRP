@@ -1,0 +1,284 @@
+#pragma use_dxc
+#pragma kernel ResolveClusteredDecals
+#pragma multi_compile_local _ VIVID_DECAL_BINDLESS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividOpenPBROpaqueGBuffer.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl"
+#define VIVIDRP_STANDARD_LIT_TO_OPENPBR_SUBSTRATE_ONLY 1
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl"
+#if defined(VIVID_DECAL_BINDLESS)
+    #include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/Bindless.hlsl"
+#endif
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalCore.hlsl"
+
+Texture2D<float> _DepthTexture;
+StructuredBuffer<uint> _DecalActiveTileList;
+
+RWTexture2D<float4> _OutGBuffer0;
+RWTexture2D<float4> _OutGBuffer1;
+RWTexture2D<float4> _OutGBuffer2;
+RWTexture2D<float4> _OutGBuffer3;
+RWTexture2DArray<uint> _OutSubstrateClosureBuffer;
+
+float4x4 _DecalResolveInvViewProj;
+float4 _DecalResolveScreenSize; // xy = width, height; zw = 1/width, 1/height
+uint _SubstrateClosureBufferEnabled;
+uint _DecalSubstrateMaxSlices;
+
+bool IsSkyDepth(float deviceDepth)
+{
+    #if UNITY_REVERSED_Z
+        return deviceDepth <= 1e-6f;
+    #else
+        return deviceDepth >= (1.0f - 1e-6f);
+    #endif
+}
+
+float3 ReconstructWorldPosFromDepth(uint2 pixelCoord, float deviceDepth)
+{
+    float2 ndc = (float2(pixelCoord) + 0.5f) * _DecalResolveScreenSize.zw * 2.0f - 1.0f;
+    #if UNITY_UV_STARTS_AT_TOP
+        ndc.y = -ndc.y;
+    #endif
+    float4 h = mul(_DecalResolveInvViewProj, float4(ndc, deviceDepth, 1.0f));
+    return h.xyz / max(abs(h.w), 1e-6f) * (h.w < 0.0f ? -1.0f : 1.0f);
+}
+
+uint EstimateMultiClosureTotalSlices(
+    uint closureCount,
+    VividOpenPBRV2Inputs closures[VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL])
+{
+    uint total = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + (closureCount - 1u) * VIVID_SUBSTRATE_OP_WORD_UINTS;
+    [unroll]
+    for (uint i = 0u; i < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++i)
+    {
+        if (i < closureCount)
+        {
+            uint fm = VividSubstrateGetOpenPBRV2FeatureMask(closures[i]);
+            total += VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT + VividSubstrateComputeOpenPBRV2ExtensionUints(fm);
+        }
+    }
+    return total;
+}
+
+[numthreads(VIVID_DECAL_RESOLVE_TILE_SIZE, VIVID_DECAL_RESOLVE_TILE_SIZE, 1)]
+void ResolveClusteredDecals(
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint packedTile = _DecalActiveTileList[groupId.x];
+    uint2 tileCoord = uint2(packedTile & 0xFFFFu, packedTile >> 16u);
+    uint2 pixelCoord = tileCoord * VIVID_DECAL_RESOLVE_TILE_SIZE + groupThreadId.xy;
+
+    if (pixelCoord.x >= (uint)_DecalResolveScreenSize.x || pixelCoord.y >= (uint)_DecalResolveScreenSize.y)
+        return;
+
+    float deviceDepth = _DepthTexture.Load(int3(pixelCoord, 0));
+    if (IsSkyDepth(deviceDepth))
+        return;
+
+    float4 rt0 = _OutGBuffer0[pixelCoord];
+    float4 rt1 = _OutGBuffer1[pixelCoord];
+
+    bool validSummary = VividIsSurfaceSummaryGBufferABIValid(rt1.a);
+    uint summaryHeader = validSummary ? VividDecodeDeferredExportHeader(rt0.a) : VIVID_DEFERRED_EXPORT_CLASS_EMPTY;
+    bool summaryReceiveDecals = validSummary && VividHasDeferredExportFlag(summaryHeader, VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_DECALS);
+    bool summaryReceiveSSR = validSummary && VividHasDeferredExportFlag(summaryHeader, VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_SSR);
+
+    VividSubstratePixelHeader subHeader = (VividSubstratePixelHeader)0;
+    bool hasValidSubstrate = false;
+    if (_SubstrateClosureBufferEnabled != 0u)
+    {
+        uint headerWord = _OutSubstrateClosureBuffer[uint3(pixelCoord, 0u)];
+        subHeader = VividUnpackSubstratePixelHeader(headerWord);
+        hasValidSubstrate = VividIsSubstrateHeaderValid(subHeader);
+    }
+
+    // Reception gate: Substrate pixels obey Substrate Header ReceiveDecals;
+    // non-Substrate pixels obey TopLayer Summary ReceiveDecals.
+    if (hasValidSubstrate)
+    {
+        if ((subHeader.flags & VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS) == 0u)
+            return;
+
+        // Hair and Eye closures are skipped unless explicitly opted in; skip here for physical fidelity.
+        if (subHeader.mode == VIVID_SUBSTRATE_MODE_HAIR || subHeader.mode == VIVID_SUBSTRATE_MODE_EYE)
+            return;
+    }
+    else
+    {
+        if (!summaryReceiveDecals)
+            return;
+    }
+
+    float3 positionWS = ReconstructWorldPosFromDepth(pixelCoord, deviceDepth);
+    float3 baseNormalWS = VividDecodeSurfaceSummaryNormal(rt1.xy);
+
+    float3 dPosWSDx;
+    float3 dPosWSDy;
+    VividComputeTangentPlanePositionDerivatives(
+        pixelCoord,
+        _DecalResolveScreenSize.zw,
+        _DecalResolveInvViewProj,
+        _DecalResolveCameraPosWS.xyz,
+        positionWS,
+        baseNormalWS,
+        dPosWSDx,
+        dPosWSDy);
+
+    // Phase 1/2 uses 0xFF surface mask (Phase 4 can bind R8_UInt per-pixel RenderingLayerMask here).
+    VividDecalAccumulator acc;
+    VividEvaluateClusteredDecals(
+        pixelCoord,
+        positionWS,
+        dPosWSDx,
+        dPosWSDy,
+        baseNormalWS,
+        0xFFu,
+        acc);
+
+    if (!acc.hasAnyEffect)
+        return;
+
+    float4 rt2 = _OutGBuffer2[pixelCoord];
+    float4 rt3 = _OutGBuffer3[pixelCoord];
+    float existingAO = saturate(rt2.a);
+    float3 existingEmissive = max(rt3.rgb, 0.0f);
+    float3 finalEmissive = existingEmissive * saturate(1.0f - acc.opaqueCoverage) + acc.emissiveAdd;
+    bool hasFinalEmission = any(finalEmissive > 1e-5f);
+
+    uint maxSlices = min(max(_DecalSubstrateMaxSlices, VIVID_SUBSTRATE_OPENPBR_SINGLE_TOTAL_SLICES), VIVID_SUBSTRATE_MAX_SLICE_COUNT);
+
+    // Path 1: Single-Closure Substrate (SingleSimple / SingleComplex -> supports Wetness Simple->Complex upgrade!)
+    if (hasValidSubstrate
+        && (subHeader.mode == VIVID_SUBSTRATE_MODE_SINGLE_SIMPLE
+            || subHeader.mode == VIVID_SUBSTRATE_MODE_SINGLE_COMPLEX))
+    {
+        VividOpenPBRV2Inputs v2;
+        VividSubstratePixelHeader loadedHeader;
+        if (VividTryLoadSubstrateOpenPBRV2SingleRW(_OutSubstrateClosureBuffer, pixelCoord, v2, loadedHeader))
+        {
+            float blendedAO = existingAO;
+            VividApplyDecalAccumulatorToOpenPBRV2(acc, v2, blendedAO);
+
+            // Guard slice budget in case a custom low-budget pass runs with < 15 slices.
+            uint requiredSlices = VIVID_SUBSTRATE_HEADER_SLICE_COUNT
+                + VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT
+                + VividSubstrateComputeOpenPBRV2ExtensionUints(VividSubstrateGetOpenPBRV2FeatureMask(v2));
+            if (requiredSlices > maxSlices)
+            {
+                v2.coatWeight = 0.0f;
+                v2.hasIndependentCoatNormal = 0u;
+            }
+
+            uint outFlags = loadedHeader.flags;
+            if (hasFinalEmission)
+                outFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+            else
+                outFlags &= ~VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+
+            VividWriteSubstrateOpenPBRV2Single(_OutSubstrateClosureBuffer, pixelCoord, v2, outFlags);
+
+            VividSurfaceSummaryData summary = VividBuildStandardLitSubstrateTopLayerSummary(
+                v2,
+                blendedAO,
+                summaryReceiveSSR,
+                true);
+            summary.emissive = finalEmissive;
+
+            VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(summary);
+            _OutGBuffer0[pixelCoord] = packedSummary.rt0;
+            _OutGBuffer1[pixelCoord] = packedSummary.rt1;
+            _OutGBuffer2[pixelCoord] = packedSummary.rt2;
+            _OutGBuffer3[pixelCoord] = packedSummary.rt3;
+            return;
+        }
+    }
+
+    // Path 2: Multi-Closure Substrate (2..4 closures)
+    if (hasValidSubstrate && subHeader.mode == VIVID_SUBSTRATE_MODE_MULTI_CLOSURE)
+    {
+        VividSubstratePixelHeader loadedHeader;
+        VividOpenPBRV2Inputs closures[VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL];
+        VividSubstrateOperatorDesc operators[VIVID_SUBSTRATE_MAX_OPERATORS_PER_PIXEL];
+        if (VividTryLoadSubstrateMultiClosureRW(_OutSubstrateClosureBuffer, pixelCoord, loadedHeader, closures, operators))
+        {
+            VividDecalAccumulator mcAcc = acc;
+            // First test with full accumulator; if wetness coat expansion would exceed maxSlices, strip coat expansion safely.
+            VividOpenPBRV2Inputs modulated[VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL];
+            float blendedAO = existingAO;
+            [unroll]
+            for (uint c = 0u; c < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++c)
+            {
+                modulated[c] = closures[c];
+                if (c < loadedHeader.closureCount)
+                {
+                    float layerAO = existingAO;
+                    VividApplyDecalAccumulatorToOpenPBRV2(mcAcc, modulated[c], layerAO);
+                    if (c == 0u)
+                        blendedAO = layerAO;
+                }
+            }
+
+            if (EstimateMultiClosureTotalSlices(loadedHeader.closureCount, modulated) > maxSlices)
+            {
+                mcAcc.wetnessCoatWeight = 0.0f;
+                [unroll]
+                for (uint c2 = 0u; c2 < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++c2)
+                {
+                    modulated[c2] = closures[c2];
+                    if (c2 < loadedHeader.closureCount)
+                    {
+                        float layerAO = existingAO;
+                        VividApplyDecalAccumulatorToOpenPBRV2(mcAcc, modulated[c2], layerAO);
+                        if (c2 == 0u)
+                            blendedAO = layerAO;
+                    }
+                }
+            }
+
+            uint outFlags = loadedHeader.flags;
+            if (hasFinalEmission)
+                outFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+            else
+                outFlags &= ~VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+
+            VividWriteSubstrateMultiClosure(
+                _OutSubstrateClosureBuffer,
+                pixelCoord,
+                loadedHeader.closureCount,
+                modulated,
+                operators,
+                outFlags,
+                maxSlices);
+
+            VividSurfaceSummaryData summary = VividUnpackSurfaceSummaryGBuffer(rt0, rt1, rt2, rt3, 0.0f.xxxx);
+            VividApplyDecalAccumulatorToSurfaceSummary(acc, summary);
+            summary.ambientOcclusion = blendedAO;
+            summary.emissive = finalEmissive;
+
+            VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(summary);
+            _OutGBuffer0[pixelCoord] = packedSummary.rt0;
+            _OutGBuffer1[pixelCoord] = packedSummary.rt1;
+            _OutGBuffer2[pixelCoord] = packedSummary.rt2;
+            _OutGBuffer3[pixelCoord] = packedSummary.rt3;
+            return;
+        }
+    }
+
+    // Path 3: Non-Substrate TopLayer Summary fallback (legacy TerrainLit / FastSlab / DualSlab)
+    if (validSummary)
+    {
+        VividSurfaceSummaryData summary = VividUnpackSurfaceSummaryGBuffer(rt0, rt1, rt2, rt3, 0.0f.xxxx);
+        VividApplyDecalAccumulatorToSurfaceSummary(acc, summary);
+        summary.emissive = finalEmissive;
+
+        VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(summary);
+        _OutGBuffer0[pixelCoord] = packedSummary.rt0;
+        _OutGBuffer1[pixelCoord] = packedSummary.rt1;
+        _OutGBuffer2[pixelCoord] = packedSummary.rt2;
+        _OutGBuffer3[pixelCoord] = packedSummary.rt3;
+    }
+}

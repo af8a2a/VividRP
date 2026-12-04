@@ -421,21 +421,53 @@ def check_unity_meta_orphans(root: Path) -> list[Finding]:
                 if fn.endswith(".meta"):
                     meta_paths.append(current / fn)
 
+    ignored_paths: set[str] = set()
+    if git_dir.exists() and meta_paths:
+        missing_assets = [
+            _rel_posix(Path(str(mp)[: -len(".meta")]), root)
+            for mp in meta_paths
+            if mp.exists() and not Path(str(mp)[: -len(".meta")]).exists()
+        ]
+        if missing_assets:
+            ign_proc = subprocess.run(
+                ["git", "check-ignore", "--stdin"],
+                cwd=root,
+                input="\n".join(missing_assets) + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ign_proc.returncode in (0, 1):
+                for line in ign_proc.stdout.splitlines():
+                    if line.strip():
+                        ignored_paths.add(line.strip().replace("\\", "/"))
+
     for meta_path in meta_paths:
         if not meta_path.exists():
             continue
         asset_path = Path(str(meta_path)[: -len(".meta")])
-        if not asset_path.exists():
-            findings.append(
-                Finding(
-                    rule="unity-meta-orphan",
-                    severity="error",
-                    path=_rel_posix(meta_path, root),
-                    line=1,
-                    message=f"Orphaned Unity .meta file without matching asset '{asset_path.name}'.",
-                    fix="Delete the orphaned .meta file or restore its paired asset; never manually fabricate .meta files.",
-                )
+        if asset_path.exists():
+            continue
+        rel_asset = _rel_posix(asset_path, root)
+        if rel_asset in ignored_paths:
+            continue
+        try:
+            meta_head = meta_path.read_text(encoding="utf-8-sig", errors="replace")[:512]
+        except OSError:
+            meta_head = ""
+        # Git does not track empty directories; a tracked folderAsset .meta is expected in fresh worktrees.
+        if "folderAsset: yes" in meta_head:
+            continue
+        findings.append(
+            Finding(
+                rule="unity-meta-orphan",
+                severity="error",
+                path=_rel_posix(meta_path, root),
+                line=1,
+                message=f"Orphaned Unity .meta file without matching asset '{asset_path.name}'.",
+                fix="Delete the orphaned .meta file or restore its paired asset; never manually fabricate .meta files.",
             )
+        )
     return findings
 
 

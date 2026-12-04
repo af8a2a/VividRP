@@ -127,6 +127,10 @@ class RepoInvariantCounterexampleTests(unittest.TestCase):
         (self.root / "Runtime").mkdir(parents=True)
         (self.root / "Runtime/Real.cs").write_text("// ok\n", encoding="utf-8")
         (self.root / "Runtime/Real.cs.meta").write_text("fileFormatVersion: 2\n", encoding="utf-8")
+        (self.root / "Runtime/EmptyFolder.meta").write_text(
+            "fileFormatVersion: 2\nfolderAsset: yes\n",
+            encoding="utf-8",
+        )
         (self.root / "Runtime/Deleted.cs.meta").write_text("fileFormatVersion: 2\n", encoding="utf-8")
         findings = MOD.check_unity_meta_orphans(self.root)
         self.assertEqual(len(findings), 1)

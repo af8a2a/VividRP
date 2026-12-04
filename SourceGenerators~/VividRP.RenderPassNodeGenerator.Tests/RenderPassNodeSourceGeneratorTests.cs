@@ -434,6 +434,78 @@ namespace VividRP.Runtime
             Assert.IsTrue(diagnostics.Any(d => d.GetMessage().Contains("CameraHistoryAccess")));
         }
 
+        [TestMethod]
+        public void ReportsVRPG007ForGpuStructsMissingExplicitSafeStructLayout()
+        {
+            const string runtimeSource = @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace UnityEngine.Rendering
+{
+    [AttributeUsage(AttributeTargets.Struct | AttributeTargets.Class)]
+    public sealed class GenerateHLSLAttribute : Attribute { }
+}
+
+namespace VividRP.Runtime
+{
+    using UnityEngine.Rendering;
+
+    [GenerateHLSL]
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ValidSequentialGpuStruct { public uint A; }
+
+    [GenerateHLSL]
+    [StructLayout(LayoutKind.Explicit)]
+    public struct ValidExplicitGpuStruct { [FieldOffset(0)] public uint A; }
+
+    [GenerateHLSL]
+    public struct MissingLayoutGpuStruct { public uint A; }
+
+    [StructLayout(LayoutKind.Auto)]
+    public struct AutoLayoutStruct { public uint A; }
+
+    public struct PlainCpuStruct { public int Count; }
+}
+";
+
+            var run = RunRuntimeGenerator(runtimeSource);
+
+            var diagnostics = run.GeneratorDiagnostics.Where(d => d.Id == "VRPG007").ToArray();
+            Assert.AreEqual(2, diagnostics.Length, "Expected VRPG007 for MissingLayoutGpuStruct and AutoLayoutStruct only.");
+            Assert.IsTrue(diagnostics.All(d => d.Severity == DiagnosticSeverity.Error));
+            Assert.IsTrue(diagnostics.Any(d => d.GetMessage().Contains("MissingLayoutGpuStruct")));
+            Assert.IsTrue(diagnostics.Any(d => d.GetMessage().Contains("AutoLayoutStruct")));
+            Assert.IsFalse(diagnostics.Any(d => d.GetMessage().Contains("ValidSequentialGpuStruct")));
+            Assert.IsFalse(diagnostics.Any(d => d.GetMessage().Contains("ValidExplicitGpuStruct")));
+            Assert.IsFalse(diagnostics.Any(d => d.GetMessage().Contains("PlainCpuStruct")));
+        }
+
+        private static GeneratorRun RunRuntimeGenerator(string runtimeSource)
+        {
+            var runtimeCompilation = CSharpCompilation.Create(
+                "VividRP.Runtime",
+                new[] { CSharpSyntaxTree.ParseText(runtimeSource, s_ParseOptions) },
+                s_PlatformReferences,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+                    .WithDeterministic(true));
+
+            GeneratorDriver driver = CSharpGeneratorDriver.Create(
+                generators: new[] { new RenderPassNodeSourceGenerator().AsSourceGenerator() },
+                parseOptions: s_ParseOptions);
+            driver = driver.RunGeneratorsAndUpdateCompilation(
+                runtimeCompilation,
+                out var outputCompilation,
+                out _);
+
+            var generatorResult = driver.GetRunResult().Results.Single();
+            var generatedSources = generatorResult.GeneratedSources.ToDictionary(
+                source => source.HintName,
+                source => source.SourceText.ToString(),
+                StringComparer.Ordinal);
+            return new GeneratorRun(outputCompilation, generatedSources, generatorResult.Diagnostics);
+        }
+
         private static GeneratorRun RunGenerator(
             string runtimeSource,
             string editorAssemblyName = "VividRP.Editor")

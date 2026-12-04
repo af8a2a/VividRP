@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using UnityEngine.Rendering;
 
 namespace VividRP.Runtime.GPUDriven.Meshlets
@@ -15,6 +16,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
     }
 
     [GenerateHLSL]
+    [StructLayout(LayoutKind.Sequential)]
     public struct VividMeshletListBuildJob
     {
         public const uint MaxLODNodesPerThreadGroup = VividMeshletComputeShaders.MeshletListBuildThreadGroupSize;

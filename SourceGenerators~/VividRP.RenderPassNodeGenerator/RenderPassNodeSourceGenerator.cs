@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Microsoft.CodeAnalysis;
@@ -25,6 +26,12 @@ namespace VividRP.RenderPassNodeGenerator
         private const string CameraHistoryAccessMetadataName = "VividRP.Runtime.CameraHistoryAccessAttribute";
         private const string RenderGraphTextureMetadataName = "VividRP.Runtime.RenderGraphTexture";
         private const string RenderGraphBufferMetadataName = "VividRP.Runtime.RenderGraphBuffer";
+        private const string GenerateHlslMetadataName = "UnityEngine.Rendering.GenerateHLSLAttribute";
+        private const string StructLayoutMetadataName = "System.Runtime.InteropServices.StructLayoutAttribute";
+
+        private const int LayoutKindAuto = (int)LayoutKind.Auto;
+        private const int LayoutKindSequential = (int)LayoutKind.Sequential;
+        private const int LayoutKindExplicit = (int)LayoutKind.Explicit;
 
         private const int AccessFlagRead = 1;
         private const int AccessFlagWrite = 2;
@@ -73,6 +80,14 @@ namespace VividRP.RenderPassNodeGenerator
             id: "VRPG006",
             title: "Empty FrameResourceSlot or CameraHistoryAccess name",
             messageFormat: "Render pass '{0}' has an empty [{1}] name",
+            category: "VividRP.SourceGeneration",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        private static readonly DiagnosticDescriptor s_InvalidGpuStructLayout = new DiagnosticDescriptor(
+            id: "VRPG007",
+            title: "GPU-shared struct requires explicit Sequential or Explicit StructLayout",
+            messageFormat: "Struct '{0}' {1}; declare [StructLayout(LayoutKind.Sequential)] or [StructLayout(LayoutKind.Explicit)] (never LayoutKind.Auto) to match HLSL layout across Unity/CoreCLR upgrades",
             category: "VividRP.SourceGeneration",
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true);
@@ -172,6 +187,8 @@ namespace VividRP.RenderPassNodeGenerator
             Compilation compilation,
             IAssemblySymbol runtimeAssembly)
         {
+            ValidateGpuStructLayouts(context, compilation, runtimeAssembly);
+
             var renderPassInterface = runtimeAssembly.GetTypeByMetadataName(RenderPassInterfaceMetadataName);
             if (renderPassInterface == null)
                 return;
@@ -186,6 +203,67 @@ namespace VividRP.RenderPassNodeGenerator
             {
                 context.CancellationToken.ThrowIfCancellationRequested();
                 ValidatePassContract(context, candidateType, validationSymbols);
+            }
+        }
+
+        private static void ValidateGpuStructLayouts(
+            SourceProductionContext context,
+            Compilation compilation,
+            IAssemblySymbol runtimeAssembly)
+        {
+            var structLayoutAttr = compilation.GetTypeByMetadataName(StructLayoutMetadataName);
+            var generateHlslAttr = compilation.GetTypeByMetadataName(GenerateHlslMetadataName);
+
+            foreach (var type in EnumerateTypes(runtimeAssembly.GlobalNamespace, context.CancellationToken))
+            {
+                context.CancellationToken.ThrowIfCancellationRequested();
+                if (type.TypeKind != TypeKind.Struct)
+                    continue;
+
+                bool hasGenerateHlsl = false;
+                bool hasExplicitSafeLayout = false;
+                bool hasAutoLayout = false;
+
+                foreach (var attribute in type.GetAttributes())
+                {
+                    var attrClass = attribute.AttributeClass;
+                    if (attrClass == null)
+                        continue;
+
+                    if ((generateHlslAttr != null && SymbolEqualityComparer.Default.Equals(attrClass, generateHlslAttr))
+                        || string.Equals(attrClass.Name, "GenerateHLSLAttribute", StringComparison.Ordinal))
+                    {
+                        hasGenerateHlsl = true;
+                    }
+                    else if (structLayoutAttr != null && SymbolEqualityComparer.Default.Equals(attrClass, structLayoutAttr))
+                    {
+                        if (attribute.ConstructorArguments.Length > 0
+                            && attribute.ConstructorArguments[0].Value is int layoutKind)
+                        {
+                            if (layoutKind == LayoutKindSequential || layoutKind == LayoutKindExplicit)
+                                hasExplicitSafeLayout = true;
+                            else if (layoutKind == LayoutKindAuto)
+                                hasAutoLayout = true;
+                        }
+                    }
+                }
+
+                if (hasAutoLayout)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        s_InvalidGpuStructLayout,
+                        type.Locations.FirstOrDefault() ?? Location.None,
+                        type.ToDisplayString(),
+                        "uses LayoutKind.Auto"));
+                }
+                else if (hasGenerateHlsl && !hasExplicitSafeLayout)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        s_InvalidGpuStructLayout,
+                        type.Locations.FirstOrDefault() ?? Location.None,
+                        type.ToDisplayString(),
+                        "is marked [GenerateHLSL] without an explicit [StructLayout]"));
+                }
             }
         }
 

@@ -11,14 +11,21 @@
 StructuredBuffer<VividDecalInstanceGpuData> _DecalInstances;
 StructuredBuffer<VividDecalLifetimeGpuData> _DecalLifetimes;
 StructuredBuffer<VividDecalMaterialGpuData> _DecalMaterials;
+#ifndef VIVIDRP_DECAL_CLUSTER_BUFFERS_DECLARED
+#define VIVIDRP_DECAL_CLUSTER_BUFFERS_DECLARED
 StructuredBuffer<uint> _DecalClusterOffset;
 StructuredBuffer<uint> _DecalClusterIndexList;
+#endif
 StructuredBuffer<float> _DecalLogBaseBuffer;
+#if !defined(VIVID_DECAL_BINDLESS)
+    TEXTURE2D_ARRAY(_DecalColorTextureArray);
+    TEXTURE2D_ARRAY(_DecalLinearTextureArray);
+#endif
 
 float4x4 _DecalResolveWorldToView;
 float4 _DecalResolveCameraPosWS;
 float4 _DecalResolveDepthParams;   // x = nearClip, y = farClip, z = clusterLogBase, w = currentTime
-uint4  _DecalResolveGridDims;      // x = tileCountX, y = tileCountY, z = sliceCount, w = flags (bit0=enabled, bit1=logBaseEnabled, bit2=bindlessEnabled, bit3=isOrtho)
+float4 _DecalResolveGridDims;      // x = tileCountX, y = tileCountY, z = sliceCount, w = flags (bit0=enabled, bit1=logBaseEnabled, bit2=texturesEnabled, bit3=isOrtho)
 
 struct VividDecalAccumulator
 {
@@ -62,16 +69,30 @@ VividDecalAccumulator VividCreateDefaultDecalAccumulator(float3 baseNormalWS)
     return acc;
 }
 
-float4 VividDecalSampleTextureGrad(bool bindlessEnabled, uint textureIndex, float2 uv, float2 uvDdx, float2 uvDdy, float4 fallbackValue)
+float4 VividDecalSampleColorGrad(bool texturesEnabled, uint textureIndex, float2 uv, float2 uvDdx, float2 uvDdy, float4 fallbackValue)
 {
+    if (!texturesEnabled || textureIndex == VIVID_DECAL_INVALID_TEXTURE_INDEX)
+        return fallbackValue;
+
     #if defined(VIVID_DECAL_BINDLESS)
-    if (bindlessEnabled && textureIndex != VIVID_DECAL_INVALID_TEXTURE_INDEX)
-    {
         Texture2D tex = GetBindlessTexture2D(NonUniformResourceIndex(textureIndex));
         return SAMPLE_TEXTURE2D_GRAD(tex, sampler_LinearClamp, uv, uvDdx, uvDdy);
-    }
+    #else
+        return SAMPLE_TEXTURE2D_ARRAY_GRAD(_DecalColorTextureArray, sampler_LinearClamp, uv, (float)textureIndex, uvDdx, uvDdy);
     #endif
-    return fallbackValue;
+}
+
+float4 VividDecalSampleLinearGrad(bool texturesEnabled, uint textureIndex, float2 uv, float2 uvDdx, float2 uvDdy, float4 fallbackValue)
+{
+    if (!texturesEnabled || textureIndex == VIVID_DECAL_INVALID_TEXTURE_INDEX)
+        return fallbackValue;
+
+    #if defined(VIVID_DECAL_BINDLESS)
+        Texture2D tex = GetBindlessTexture2D(NonUniformResourceIndex(textureIndex));
+        return SAMPLE_TEXTURE2D_GRAD(tex, sampler_LinearClamp, uv, uvDdx, uvDdy);
+    #else
+        return SAMPLE_TEXTURE2D_ARRAY_GRAD(_DecalLinearTextureArray, sampler_LinearClamp, uv, (float)textureIndex, uvDdx, uvDdy);
+    #endif
 }
 
 float3 VividDecalUnpackNormalTS(float4 packedNormal, float normalScale)
@@ -151,7 +172,7 @@ void VividComputeTangentPlanePositionDerivatives(
 
 uint VividDecalComputeClusterSlice(uint2 tileCoord, float viewDepth)
 {
-    uint sliceCount = max(_DecalResolveGridDims.z, 1u);
+    uint sliceCount = max((uint)_DecalResolveGridDims.z, 1u);
     if (sliceCount <= 1u)
         return 0u;
 
@@ -159,10 +180,11 @@ uint VividDecalComputeClusterSlice(uint2 tileCoord, float viewDepth)
     float farClip = max(_DecalResolveDepthParams.y, nearClip + 1e-4f);
     float depth = clamp(viewDepth, nearClip, farClip);
 
+    uint gridFlags = (uint)_DecalResolveGridDims.w;
     float logBase = max(_DecalResolveDepthParams.z, 1.0001f);
-    if ((_DecalResolveGridDims.w & 2u) != 0u)
+    if ((gridFlags & 2u) != 0u)
     {
-        uint tileCountX = max(_DecalResolveGridDims.x, 1u);
+        uint tileCountX = max((uint)_DecalResolveGridDims.x, 1u);
         logBase = max(_DecalLogBaseBuffer[tileCoord.y * tileCountX + tileCoord.x], logBase);
     }
 
@@ -183,11 +205,12 @@ void VividEvaluateClusteredDecals(
 {
     acc = VividCreateDefaultDecalAccumulator(baseNormalWS);
 
-    if ((_DecalResolveGridDims.w & 1u) == 0u)
+    uint gridFlags = (uint)_DecalResolveGridDims.w;
+    if ((gridFlags & 1u) == 0u)
         return;
 
-    uint tileCountX = max(_DecalResolveGridDims.x, 1u);
-    uint tileCountY = max(_DecalResolveGridDims.y, 1u);
+    uint tileCountX = max((uint)_DecalResolveGridDims.x, 1u);
+    uint tileCountY = max((uint)_DecalResolveGridDims.y, 1u);
     uint2 tileCoord = uint2(
         min(pixelCoord.x / 32u, tileCountX - 1u),
         min(pixelCoord.y / 32u, tileCountY - 1u));
@@ -204,7 +227,7 @@ void VividEvaluateClusteredDecals(
     if (cellCount == 0u)
         return;
 
-    bool bindlessEnabled = (_DecalResolveGridDims.w & 4u) != 0u;
+    bool texturesEnabled = (gridFlags & 4u) != 0u;
     float currentTime = _DecalResolveDepthParams.w;
     float3 surfaceN = acc.normalWS;
 
@@ -275,7 +298,7 @@ void VividEvaluateClusteredDecals(
         float2 uvDdx = VividTransformWorldDirToDecal(inst, positionWSDdx).xz * mat.uvScaleBias.xy;
         float2 uvDdy = VividTransformWorldDirToDecal(inst, positionWSDdy).xz * mat.uvScaleBias.xy;
 
-        float4 baseSample = VividDecalSampleTextureGrad(bindlessEnabled, mat.textureIndices.x, uv, uvDdx, uvDdy, 1.0f.xxxx);
+        float4 baseSample = VividDecalSampleColorGrad(texturesEnabled, mat.textureIndices.x, uv, uvDdx, uvDdy, 1.0f.xxxx);
 
         float opacity = saturate(fade * mat.baseColor.a * baseSample.a);
         UNITY_BRANCH
@@ -296,22 +319,22 @@ void VividEvaluateClusteredDecals(
         float3 decalEmissive = mat.emissiveAndAo.rgb;
 
         bool needOrm = (writeMask & (VIVID_DECAL_WRITE_ROUGHNESS | VIVID_DECAL_WRITE_METALLIC | VIVID_DECAL_WRITE_AO)) != 0u;
-        if (needOrm && bindlessEnabled)
+        if (needOrm && texturesEnabled)
         {
             if ((texFlags & VIVID_DECAL_TEXFLAG_SEPARATE_METALLIC_ROUGHNESS) != 0u)
             {
                 if (mat.textureIndices.z != VIVID_DECAL_INVALID_TEXTURE_INDEX)
                 {
-                    decalMetallic = saturate(VividDecalSampleTextureGrad(bindlessEnabled, mat.textureIndices.z, uv, uvDdx, uvDdy, float4(decalMetallic, 0, 0, 1)).r);
+                    decalMetallic = saturate(VividDecalSampleLinearGrad(texturesEnabled, mat.textureIndices.z, uv, uvDdx, uvDdy, float4(decalMetallic, 0, 0, 1)).r);
                 }
                 if (mat.textureIndices.w != VIVID_DECAL_INVALID_TEXTURE_INDEX)
                 {
-                    decalRoughness = saturate(VividDecalSampleTextureGrad(bindlessEnabled, mat.textureIndices.w, uv, uvDdx, uvDdy, float4(decalRoughness, 0, 0, 1)).r);
+                    decalRoughness = saturate(VividDecalSampleLinearGrad(texturesEnabled, mat.textureIndices.w, uv, uvDdx, uvDdy, float4(decalRoughness, 0, 0, 1)).r);
                 }
             }
             else if (mat.textureIndices.z != VIVID_DECAL_INVALID_TEXTURE_INDEX)
             {
-                float4 orm = VividDecalSampleTextureGrad(bindlessEnabled, mat.textureIndices.z, uv, uvDdx, uvDdy, float4(1.0f, 1.0f, 1.0f, 1.0f));
+                float4 orm = VividDecalSampleLinearGrad(texturesEnabled, mat.textureIndices.z, uv, uvDdx, uvDdy, float4(1.0f, 1.0f, 1.0f, 1.0f));
                 decalAo = lerp(1.0f, saturate(orm.r), saturate(mat.emissiveAndAo.a));
                 decalRoughness = saturate(orm.g * mat.materialParams.y);
                 decalMetallic = saturate(orm.b * mat.materialParams.x);
@@ -320,11 +343,11 @@ void VividEvaluateClusteredDecals(
 
         if ((writeMask & VIVID_DECAL_WRITE_EMISSIVE) != 0u)
         {
-            if (bindlessEnabled
+            if (texturesEnabled
                 && (texFlags & VIVID_DECAL_TEXFLAG_SEPARATE_METALLIC_ROUGHNESS) == 0u
                 && mat.textureIndices.w != VIVID_DECAL_INVALID_TEXTURE_INDEX)
             {
-                decalEmissive *= VividDecalSampleTextureGrad(bindlessEnabled, mat.textureIndices.w, uv, uvDdx, uvDdy, 1.0f.xxxx).rgb;
+                decalEmissive *= VividDecalSampleColorGrad(texturesEnabled, mat.textureIndices.w, uv, uvDdx, uvDdy, 1.0f.xxxx).rgb;
             }
             acc.emissiveAdd += max(decalEmissive, 0.0f) * opacity;
         }
@@ -412,11 +435,11 @@ void VividEvaluateClusteredDecals(
         }
 
         if ((writeMask & VIVID_DECAL_WRITE_NORMAL) != 0u
-            && bindlessEnabled
+            && texturesEnabled
             && mat.textureIndices.y != VIVID_DECAL_INVALID_TEXTURE_INDEX)
         {
             float3 decalNormalTS = VividDecalUnpackNormalTS(
-                VividDecalSampleTextureGrad(bindlessEnabled, mat.textureIndices.y, uv, uvDdx, uvDdy, float4(0.5f, 0.5f, 1.0f, 0.5f)),
+                VividDecalSampleLinearGrad(texturesEnabled, mat.textureIndices.y, uv, uvDdx, uvDdy, float4(0.5f, 0.5f, 1.0f, 0.5f)),
                 mat.materialParams.z);
 
             float3 blendedNormalWS;

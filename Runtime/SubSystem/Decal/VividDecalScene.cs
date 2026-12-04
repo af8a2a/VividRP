@@ -72,12 +72,14 @@ namespace VividRP.Runtime.SubSystem.Decal
         private GraphicsBuffer m_InstanceBuffer;
         private GraphicsBuffer m_LifetimeBuffer;
         private GraphicsBuffer m_MaterialBuffer;
+        private VividDecalTextureArrayPool m_TextureArrayPool;
 
         private int m_HighestActiveStaticSlot = -1;
         private int m_RuntimeRingCursor;
         private int m_RuntimeRingActiveCount;
         private uint m_NextStableSequence = 1u;
         private uint m_LastBindlessRevision;
+        private bool m_LastUseBindless;
         private bool m_ForceFullMaterialUpload = true;
         private bool m_ForceFullInstanceUpload = true;
         private bool m_IsDisposed;
@@ -169,6 +171,26 @@ namespace VividRP.Runtime.SubSystem.Decal
         public GraphicsBuffer LifetimeBuffer => m_LifetimeBuffer;
 
         public GraphicsBuffer MaterialBuffer => m_MaterialBuffer;
+
+        public RenderTexture ColorTextureArray
+        {
+            get
+            {
+                m_TextureArrayPool ??= new VividDecalTextureArrayPool();
+                return m_TextureArrayPool.ColorTextureArray;
+            }
+        }
+
+        public RenderTexture LinearTextureArray
+        {
+            get
+            {
+                m_TextureArrayPool ??= new VividDecalTextureArrayPool();
+                return m_TextureArrayPool.LinearTextureArray;
+            }
+        }
+
+        public bool IsUsingBindless => m_LastUseBindless;
 
         public VividDecalHandle RegisterProjector(DecalProjector projector)
         {
@@ -305,19 +327,28 @@ namespace VividRP.Runtime.SubSystem.Decal
         }
 
         /// <summary>
-        /// Synchronizes dirty projectors, materials, and Bindless texture indices to persistent GPU buffers.
+        /// Synchronizes dirty projectors, materials, and texture indices to persistent GPU buffers.
+        /// Defaults to the zero-DLL Texture2DArray pool (VirtualTexture mode); only uses Bindless
+        /// ResourceDescriptorHeap indices when useBindless is true and bindlessContainer is available.
         /// Zero managed heap allocation on steady-state frames.
         /// </summary>
-        public void SyncToGpu(BindlessTextureContainer bindlessContainer)
+        public void SyncToGpu(BindlessTextureContainer bindlessContainer, bool useBindless = false)
         {
             if (m_IsDisposed)
                 return;
 
-            bool hasBindless = bindlessContainer != null && bindlessContainer.IsAvailable;
-            uint bindlessRev = hasBindless ? bindlessContainer.TextureBindingRevision : 0u;
-            bool bindlessChanged = bindlessRev != m_LastBindlessRevision;
-            if (bindlessChanged)
+            bool effectiveBindless = useBindless && bindlessContainer != null && bindlessContainer.IsAvailable;
+            uint bindlessRev = effectiveBindless ? bindlessContainer.TextureBindingRevision : 0u;
+            bool backendChanged = effectiveBindless != m_LastUseBindless || bindlessRev != m_LastBindlessRevision;
+            if (backendChanged)
+            {
+                m_LastUseBindless = effectiveBindless;
                 m_LastBindlessRevision = bindlessRev;
+                m_ForceFullMaterialUpload = true;
+            }
+
+            if (!effectiveBindless)
+                m_TextureArrayPool ??= new VividDecalTextureArrayPool();
 
             // 1. Scan active static projectors for transform/property/material changes.
             for (int i = m_ActiveStaticSlotIndices.Count - 1; i >= 0; --i)
@@ -367,9 +398,9 @@ namespace VividRP.Runtime.SubSystem.Decal
                 ulong transformHash = ComputeTransformHash(in wd);
                 ulong propertyHash = ComputeProjectorPropertyHash(projector, materialSlot);
 
-                if (asset == null && (propertyHash != rec.LastPropertyHash || bindlessChanged || m_ForceFullMaterialUpload))
+                if (asset == null && (propertyHash != rec.LastPropertyHash || backendChanged || m_ForceFullMaterialUpload))
                 {
-                    UpdateLegacyInlineMaterialData(materialSlot, projector, in wd, bindlessContainer, hasBindless);
+                    UpdateLegacyInlineMaterialData(materialSlot, projector, in wd, bindlessContainer, effectiveBindless);
                 }
 
                 if (transformHash != rec.LastTransformHash
@@ -401,7 +432,7 @@ namespace VividRP.Runtime.SubSystem.Decal
                 }
             }
 
-            // 2. Refresh dirty VividDecalMaterial assets (or all on bindless revision change).
+            // 2. Refresh dirty VividDecalMaterial assets (or all on texture backend change).
             for (int m = 1; m < m_MaterialSlots.Count; ++m)
             {
                 MaterialSlotRecord matRec = m_MaterialSlots[m];
@@ -409,20 +440,23 @@ namespace VividRP.Runtime.SubSystem.Decal
                     continue;
 
                 if (matRec.Asset.ContentVersion != matRec.LastContentVersion
-                    || bindlessChanged
+                    || backendChanged
                     || m_ForceFullMaterialUpload)
                 {
                     matRec.LastContentVersion = matRec.Asset.ContentVersion;
                     m_MaterialSlots[m] = matRec;
 
                     m_MaterialMirror[m] = matRec.Asset.BuildGpuData(
-                        ResolveBindlessIndex(matRec.Asset.BaseColorMap, bindlessContainer, hasBindless),
-                        ResolveBindlessIndex(matRec.Asset.NormalMap, bindlessContainer, hasBindless),
-                        ResolveBindlessIndex(matRec.Asset.ORMMap, bindlessContainer, hasBindless),
-                        ResolveBindlessIndex(matRec.Asset.EmissiveMap, bindlessContainer, hasBindless));
+                        ResolveTextureIndex(matRec.Asset.BaseColorMap, isColor: true, isNormal: false, bindlessContainer, effectiveBindless),
+                        ResolveTextureIndex(matRec.Asset.NormalMap, isColor: false, isNormal: true, bindlessContainer, effectiveBindless),
+                        ResolveTextureIndex(matRec.Asset.ORMMap, isColor: false, isNormal: false, bindlessContainer, effectiveBindless),
+                        ResolveTextureIndex(matRec.Asset.EmissiveMap, isColor: true, isNormal: false, bindlessContainer, effectiveBindless));
                     MarkMaterialDirty((uint)m);
                 }
             }
+
+            if (!effectiveBindless)
+                m_TextureArrayPool?.FlushPendingMipGeneration();
 
             EnsureGpuBuffersAllocated();
             FlushDirtyUploads();
@@ -464,6 +498,8 @@ namespace VividRP.Runtime.SubSystem.Decal
             m_LifetimeBuffer = null;
             m_MaterialBuffer?.Dispose();
             m_MaterialBuffer = null;
+            m_TextureArrayPool?.Dispose();
+            m_TextureArrayPool = null;
 
             if (m_InstanceMirror.IsCreated) m_InstanceMirror.Dispose();
             if (m_LifetimeMirror.IsCreated) m_LifetimeMirror.Dispose();
@@ -669,10 +705,10 @@ namespace VividRP.Runtime.SubSystem.Decal
             bool hasBindless)
         {
             Color linearBase = projector.BaseColor.linear;
-            uint baseTex = ResolveBindlessIndex(projector.BaseColorTexture, bindlessContainer, hasBindless);
-            uint normalTex = ResolveBindlessIndex(projector.NormalTexture, bindlessContainer, hasBindless);
-            uint metallicTex = ResolveBindlessIndex(projector.MetallicTexture, bindlessContainer, hasBindless);
-            uint roughnessTex = ResolveBindlessIndex(projector.RoughnessTexture, bindlessContainer, hasBindless);
+            uint baseTex = ResolveTextureIndex(projector.BaseColorTexture, isColor: true, isNormal: false, bindlessContainer, hasBindless);
+            uint normalTex = ResolveTextureIndex(projector.NormalTexture, isColor: false, isNormal: true, bindlessContainer, hasBindless);
+            uint metallicTex = ResolveTextureIndex(projector.MetallicTexture, isColor: false, isNormal: false, bindlessContainer, hasBindless);
+            uint roughnessTex = ResolveTextureIndex(projector.RoughnessTexture, isColor: false, isNormal: false, bindlessContainer, hasBindless);
 
             VividDecalChannelWriteMask writeMask = VividDecalChannelWriteMask.BaseColor
                                                    | VividDecalChannelWriteMask.Roughness
@@ -779,17 +815,29 @@ namespace VividRP.Runtime.SubSystem.Decal
             return seq;
         }
 
-        private static uint ResolveBindlessIndex(
-            Texture texture,
+        private uint ResolveTextureIndex(
+            Texture2D texture,
+            bool isColor,
+            bool isNormal,
             BindlessTextureContainer container,
-            bool hasBindless)
+            bool useBindless)
         {
-            if (!hasBindless || texture == null)
+            if (texture == null)
                 return VividDecalMaterialGpuData.InvalidTextureIndex;
 
-            return container.TryGetOrCreateIndex(texture, out uint index)
-                ? index
-                : VividDecalMaterialGpuData.InvalidTextureIndex;
+            if (useBindless)
+            {
+                return container != null && container.TryGetOrCreateIndex(texture, out uint index)
+                    ? index
+                    : VividDecalMaterialGpuData.InvalidTextureIndex;
+            }
+
+            if (m_TextureArrayPool == null)
+                return VividDecalMaterialGpuData.InvalidTextureIndex;
+
+            return isColor
+                ? m_TextureArrayPool.GetOrRegisterColorTexture(texture)
+                : m_TextureArrayPool.GetOrRegisterLinearTexture(texture, isNormal);
         }
 
         private static ulong ComputeTransformHash(in BoundProxyWorldData wd)

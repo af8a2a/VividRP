@@ -12,6 +12,7 @@ namespace VividRP.Runtime.RenderPass.Core
     /// and Cauchy/Abbe RGB dispersion. Binds same-frame OpaqueColorPyramid, OpaqueDepth,
     /// BackfaceData, Clustered LightGrid, Reflection Probes, Sky IBL, and CSM Shadow.
     /// </summary>
+    [FrameResourceSlot(FrameResourceSlots.ClusteredDecalGridName, AccessFlags.Read, Optional = true)]
     public sealed class ForwardRefractionPass : UnsafePass, IAllowGlobalStateModificationPass
     {
         public const string RefractionBackShaderTagName = "VividRefractionBack";
@@ -164,6 +165,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_SupportsClusteredProbes;
         private bool m_IsLogBaseBufferEnabled;
         private Vector4 m_SkyTextureParams;
+        private VividClusteredDecalData m_ClusteredDecalData;
+        private Camera m_ActiveCamera;
 
         public ForwardRefractionPass()
         {
@@ -242,6 +245,23 @@ namespace VividRP.Runtime.RenderPass.Core
 
             // Prepare Clustered LightGrid metadata
             PrepareClusteredLighting(frameData, camera);
+
+            // Prepare Clustered Decal Grid dependency & metadata (optional)
+            m_ActiveCamera = camera;
+            m_ClusteredDecalData = frameData.Contains<VividClusteredDecalData>()
+                ? frameData.Get<VividClusteredDecalData>()
+                : null;
+            if (m_ClusteredDecalData != null && m_ClusteredDecalData.HasValidBuffers)
+            {
+                PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.decalInstances, AccessFlags.Read);
+                PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.decalMaterials, AccessFlags.Read);
+                PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.decalClusterOffset, AccessFlags.Read);
+                PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.decalClusterIndexList, AccessFlags.Read);
+                if (m_ClusteredDecalData.decalLifetimes != null)
+                    PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.decalLifetimes, AccessFlags.Read);
+                if (m_ClusteredDecalData.logBaseBuffer != null)
+                    PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.logBaseBuffer, AccessFlags.Read);
+            }
         }
 
         public override void Record(UnsafePassContext context)
@@ -327,6 +347,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 nativeCmd.SetGlobalInt(ClusteredAreaEnabledId, m_SupportsClusteredArea ? 1 : 0);
                 nativeCmd.SetGlobalInt(ClusteredProbesEnabledId, m_SupportsClusteredProbes ? 1 : 0);
 
+                VividClusteredDecalGlobalBinder.BindActiveGlobals(nativeCmd, m_ClusteredDecalData, m_ActiveCamera);
+
                 // Draw onto existing SceneColor + Depth (preserve opaque background and depth!)
                 CoreUtils.SetRenderTarget(
                     nativeCmd,
@@ -347,6 +369,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DummyProbeBuffer?.Dispose(); m_DummyProbeBuffer = null;
             m_DummyUintBuffer?.Dispose(); m_DummyUintBuffer = null;
             m_DummyFloatBuffer?.Dispose(); m_DummyFloatBuffer = null;
+            m_ClusteredDecalData = null;
+            m_ActiveCamera = null;
         }
 
         private void PrepareClusteredLighting(ContextContainer frameData, Camera camera)

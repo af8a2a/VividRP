@@ -8,6 +8,7 @@ Shader "VividRP/Material/Unlit"
         [SubToggle(SurfaceOptions, _)] _AlphaCutoffEnable("Alpha Clipping", Float) = 0.0
         [Sub(SurfaceOptions)] _AlphaCutoff("Alpha Cutoff", Range(0.0, 1.0)) = 0.5
         [SubEnum(SurfaceOptions, Back, 2, Front, 1, Off, 0)] _CullMode("Cull", Float) = 2.0
+        [SubToggle(SurfaceOptions, _)] _ReceiveDecals("Receive Decals", Float) = 0.0
         [SubToggle(SurfaceOptions, _)] _TransparentZWrite("Transparent ZWrite", Float) = 0.0
         [Sub(SurfaceOptions)] _QueueOffset("Queue Offset", Float) = 0.0
         [HideInInspector] _TransparentSortPriority("Transparent Sort Priority", Float) = 0.0
@@ -124,6 +125,7 @@ Shader "VividRP/Material/Unlit"
                 #pragma vertex Vert
                 #pragma fragment FragForward
 
+                #define VIVIDRP_UNLIT_FORWARD_PASS 1
                 #include "Packages/com.vivid.render-pipelines/Shaders/Material/Unlit/UnlitPass.hlsl"
             ENDHLSL
         }
@@ -148,6 +150,7 @@ Shader "VividRP/Material/Unlit"
                 #pragma vertex Vert
                 #pragma fragment FragForward
 
+                #define VIVIDRP_UNLIT_FORWARD_PASS 1
                 #include "Packages/com.vivid.render-pipelines/Shaders/Material/Unlit/UnlitPass.hlsl"
             ENDHLSL
         }

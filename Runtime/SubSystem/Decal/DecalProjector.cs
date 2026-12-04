@@ -113,6 +113,18 @@ namespace VividRP.Runtime.SubSystem.Decal
 
         public float BlendDistance => m_BlendDistance;
 
+        public Vector3 Size
+        {
+            get => m_BoundProxy.size;
+            set
+            {
+                m_BoundProxy.size = new Vector3(
+                    Mathf.Max(Mathf.Abs(value.x), 1e-4f),
+                    Mathf.Max(Mathf.Abs(value.y), 1e-4f),
+                    Mathf.Max(Mathf.Abs(value.z), 1e-4f));
+            }
+        }
+
         private void OnEnable()
         {
             DecalSystem.Register(this);

@@ -20,6 +20,8 @@ namespace VividRP.Runtime
         public GraphicsBuffer decalActiveTileList;
         public GraphicsBuffer decalActiveTileIndirectArgs;
         public GraphicsBuffer logBaseBuffer;
+        public RenderTexture decalColorTextureArray;
+        public RenderTexture decalLinearTextureArray;
 
         public BufferHandle decalClusterOffsetHandle;
         public BufferHandle decalClusterIndexListHandle;
@@ -40,6 +42,7 @@ namespace VividRP.Runtime
         public int clusterLog2SliceCount;
         public float currentTime;
         public bool isLogBaseBufferEnabled;
+        public bool useBindlessTextures;
         public bool isEnabled;
 
         public bool HasValidBuffers =>
@@ -62,6 +65,8 @@ namespace VividRP.Runtime
             decalActiveTileList = null;
             decalActiveTileIndirectArgs = null;
             logBaseBuffer = null;
+            decalColorTextureArray = null;
+            decalLinearTextureArray = null;
 
             decalClusterOffsetHandle = default;
             decalClusterIndexListHandle = default;
@@ -82,6 +87,7 @@ namespace VividRP.Runtime
             clusterLog2SliceCount = 0;
             currentTime = 0.0f;
             isLogBaseBufferEnabled = false;
+            useBindlessTextures = false;
             isEnabled = false;
         }
     }

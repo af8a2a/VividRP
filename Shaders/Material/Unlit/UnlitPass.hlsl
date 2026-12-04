@@ -14,6 +14,10 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/MetaPass.hlsl"
 #endif
 
+#if defined(VIVIDRP_UNLIT_FORWARD_PASS)
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
+#endif
+
 #if defined(VIVIDRP_UNLIT_SHADOW_CASTER_PASS)
 float4 _ShadowBias;
 #endif
@@ -30,6 +34,7 @@ CBUFFER_START(UnityPerMaterial)
     float _AlbedoAffectEmissive;
     float _SurfaceType;
     float _BlendMode;
+    float _ReceiveDecals;
 CBUFFER_END
 
 TEXTURE2D(_UnlitColorMap);
@@ -130,6 +135,7 @@ float4 FragMotionVectors(Varyings input) : SV_Target
 struct Attributes
 {
     float3 positionOS : POSITION;
+    float3 normalOS : NORMAL;
     float2 uv : TEXCOORD0;
     float2 uv1 : TEXCOORD1;
     float2 uv2 : TEXCOORD2;
@@ -140,7 +146,10 @@ struct Varyings
 {
     float4 positionCS : SV_POSITION;
     float2 uv : TEXCOORD0;
-#if defined(VIVIDRP_UNLIT_META_PASS) && defined(EDITOR_VISUALIZATION)
+#if defined(VIVIDRP_UNLIT_FORWARD_PASS)
+    float3 positionWS : TEXCOORD1;
+    float3 normalWS : TEXCOORD2;
+#elif defined(VIVIDRP_UNLIT_META_PASS) && defined(EDITOR_VISUALIZATION)
     float2 vizUV : TEXCOORD1;
     float4 lightCoord : TEXCOORD2;
 #endif
@@ -188,6 +197,10 @@ Varyings Vert(Attributes input)
 #endif
 
     output.uv = TransformUnlitUV(input.uv);
+#if defined(VIVIDRP_UNLIT_FORWARD_PASS)
+    output.positionWS = TransformObjectToWorld(input.positionOS);
+    output.normalWS = TransformObjectToWorldNormal(input.normalOS);
+#endif
     return output;
 }
 
@@ -224,6 +237,33 @@ float4 FragForward(Varyings input) : SV_Target
     ApplyUnlitAlphaClip(colorSample.a);
 
     float3 emissive = ApplyUnlitEmissionExposure(SampleUnlitEmission(input.uv, colorSample.rgb));
+
+#if defined(VIVIDRP_UNLIT_FORWARD_PASS)
+    if (_ReceiveDecals > 0.5f)
+    {
+        VividDecalAccumulator decalAcc;
+        VividEvaluateClusteredDecalsForward(input.positionCS.xy, input.positionWS, input.normalWS, 0xFFu, decalAcc);
+        if (decalAcc.hasAnyEffect)
+        {
+            float3 dummyNormal = input.normalWS;
+            float dummyRough = 0.5f;
+            float3 decalColor = colorSample.rgb;
+            float3 decalEmissive = emissive;
+            float alpha = colorSample.a;
+            VividApplyClusteredDecalsToForwardSurface(
+                decalAcc,
+                decalColor,
+                dummyNormal,
+                dummyRough,
+                decalEmissive,
+                alpha);
+            colorSample.rgb = decalColor;
+            colorSample.a = alpha;
+            emissive = decalEmissive;
+        }
+    }
+#endif
+
     return float4(VividApplyPreExposure(colorSample.rgb + emissive), colorSample.a);
 }
 

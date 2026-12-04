@@ -159,10 +159,17 @@ namespace VividRP.Runtime.RenderPass.Core
             if (scene == null)
                 return;
 
+            // Default to zero-DLL Texture2DArray pool (VirtualTexture mode).
+            // Only activate native Bindless ResourceDescriptorHeap when explicitly configured in Bindless backend mode.
+            VividRenderPipelineAsset pipelineAsset = VividRenderPipelineAsset.GetActiveAsset();
             BindlessTextureContainer bindless = VividGPUDrivenSystem.HasInstance
                 ? VividGPUDrivenSystem.instance.BindlessTextureContainer
                 : null;
-            scene.SyncToGpu(bindless);
+            bool useBindless = pipelineAsset != null
+                && pipelineAsset.GPUDrivenTextureBackend == GPUDrivenTextureBackendMode.Bindless
+                && bindless != null
+                && bindless.IsAvailable;
+            scene.SyncToGpu(bindless, useBindless);
 
             m_ActiveScanSlotCount = scene.ActiveScanSlotCount;
             if (m_ActiveScanSlotCount <= 0
@@ -179,7 +186,7 @@ namespace VividRP.Runtime.RenderPass.Core
             if (m_Height <= 0) m_Height = Mathf.Max(1, Screen.height);
 
             m_DepthTexture.Resize(m_Width, m_Height);
-            m_HasDepthTexture = m_DepthTexture != null && m_DepthTexture.IsValid();
+            m_HasDepthTexture = m_DepthTexture != null;
 
             // Reuse exact LightGridPass cluster geometry & g_logBaseBuffer when available.
             VividClusteredLightingData lightingData = frameData.Contains<VividClusteredLightingData>()
@@ -219,7 +226,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 && lightGridLogBase != null
                 && lightGridLogBase.IsValid();
 
-            UpdateCameraMatricesAndFrustum(camera);
+            UpdateCameraMatricesAndFrustum(cameraData, camera);
             EnsureGpuBuffersAllocated();
 
             GraphicsBuffer activeLogBase = m_IsLogBaseBufferEnabled ? lightGridLogBase : m_DummyLogBaseBuffer;
@@ -247,6 +254,8 @@ namespace VividRP.Runtime.RenderPass.Core
             decalFrameData.decalActiveTileList = m_ActiveTileListBuffer;
             decalFrameData.decalActiveTileIndirectArgs = m_ActiveTileIndirectArgsBuffer;
             decalFrameData.logBaseBuffer = activeLogBase;
+            decalFrameData.decalColorTextureArray = useBindless ? null : scene.ColorTextureArray;
+            decalFrameData.decalLinearTextureArray = useBindless ? null : scene.LinearTextureArray;
             decalFrameData.decalClusterOffsetHandle = m_ClusterOffsetHandle;
             decalFrameData.decalClusterIndexListHandle = m_ClusterIndexListHandle;
             decalFrameData.decalActiveTileListHandle = m_ActiveTileListHandle;
@@ -265,6 +274,7 @@ namespace VividRP.Runtime.RenderPass.Core
             decalFrameData.clusterLog2SliceCount = m_ClusterLog2SliceCount;
             decalFrameData.currentTime = m_CurrentTime;
             decalFrameData.isLogBaseBufferEnabled = m_IsLogBaseBufferEnabled;
+            decalFrameData.useBindlessTextures = useBindless;
             decalFrameData.isEnabled = true;
 
             m_ShouldExecute = true;
@@ -381,10 +391,10 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeIntParams(m_ComputeShader, DecalActiveTileDimsId, m_ActiveTileDimsInt4);
         }
 
-        private void UpdateCameraMatricesAndFrustum(Camera camera)
+        private void UpdateCameraMatricesAndFrustum(VividCameraData cameraData, Camera camera)
         {
-            m_WorldToViewMatrix = camera.worldToCameraMatrix;
-            Matrix4x4 gpuProj = GL.GetGPUProjectionMatrix(camera.projectionMatrix, false);
+            m_WorldToViewMatrix = cameraData.GetViewMatrix();
+            Matrix4x4 gpuProj = cameraData.GetGPUProjectionMatrix(renderIntoTexture: true);
             m_ViewProjMatrix = gpuProj * m_WorldToViewMatrix;
             m_InvProjMatrix = gpuProj.inverse;
 

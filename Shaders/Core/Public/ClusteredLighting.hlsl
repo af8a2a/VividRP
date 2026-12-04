@@ -10,8 +10,11 @@ StructuredBuffer<uint> g_vLayeredLightList;
 StructuredBuffer<uint> g_LayeredOffset;
 StructuredBuffer<float> g_logBaseBuffer;
 StructuredBuffer<uint> g_vBigTileLightList;
+#ifndef VIVIDRP_DECAL_CLUSTER_BUFFERS_DECLARED
+#define VIVIDRP_DECAL_CLUSTER_BUFFERS_DECLARED
 StructuredBuffer<uint> _DecalClusterOffset;
 StructuredBuffer<uint> _DecalClusterIndexList;
+#endif
 uint _ClusteredPunctualLightGridEnabled;
 uint _ClusteredAreaLightGridEnabled;
 uint _ClusteredReflectionProbeGridEnabled;

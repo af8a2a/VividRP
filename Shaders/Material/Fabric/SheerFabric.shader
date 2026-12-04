@@ -54,6 +54,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
         [Tex(WeaveAndPattern)] _PatternMap("Pattern Mask (R: Opaque Embroidery)", 2D) = "black" {}
         [Sub(WeaveAndPattern)] _PatternMap_ST("Pattern UV Tiling & Offset", Vector) = (1, 1, 0, 0)
         [Sub(WeaveAndPattern)] _PatternMapStrength("Pattern Map Strength", Range(0.0, 1.0)) = 0.0
+        [Toggle] _ReceiveDecals("Receive Decals", Float) = 1.0
 
         [HideInInspector] _MainTex("BaseMap", 2D) = "white" {}
         [HideInInspector] _Color("Base Color", Color) = (0.94, 0.92, 0.88, 1.0)
@@ -77,6 +78,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividAreaLightCommon.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
         #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
 
         CBUFFER_START(UnityPerMaterial)
@@ -110,6 +112,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
             float4 _PatternColor;
             float4 _PatternMap_ST;
             float _PatternMapStrength;
+            float _ReceiveDecals;
         CBUFFER_END
 
         TEXTURE2D(_BaseMap);
@@ -501,6 +504,25 @@ Shader "VividRP/Material/Fabric/SheerFabric"
             float smoothness = saturate(_Smoothness);
             float perceptualRough = clamp(1.0f - smoothness, 0.12f, 0.92f);
             perceptualRough = lerp(perceptualRough, max(perceptualRough, 0.62f), patternMask * 0.85f);
+
+            float3 decalEmissive = 0.0f.xxx;
+            if (_ReceiveDecals > 0.5f)
+            {
+                VividDecalAccumulator decalAcc;
+                VividEvaluateClusteredDecalsForward(input.positionCS.xy, input.positionWS, N, 0xFFu, decalAcc);
+                if (decalAcc.hasAnyEffect)
+                {
+                    VividApplyClusteredDecalsToForwardSurface(
+                        decalAcc,
+                        diffuseAlbedo,
+                        N,
+                        perceptualRough,
+                        decalEmissive,
+                        effectiveAlpha);
+                    perceptualRough = clamp(perceptualRough, 0.04f, 1.0f);
+                }
+            }
+
             float roughAlpha = max(perceptualRough * perceptualRough, 0.014f);
             float anisoAmt = abs(anisoClamped) * (1.0f - patternMask * 0.70f);
             float aspect = sqrt(max(1.0f - 0.9f * anisoAmt, 0.05f));
@@ -691,7 +713,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
                 surfacePreExposed = max(surfacePreExposed + bgDelta, 0.0f.xxx);
             }
 
-            return float4(surfacePreExposed, effectiveAlpha);
+            return float4(surfacePreExposed + VividApplyPreExposure(decalEmissive), effectiveAlpha);
         }
         ENDHLSL
 

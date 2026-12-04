@@ -156,6 +156,23 @@ namespace VividRP.Runtime.SubSystem.Decal
         {
             m_DecalScene = new VividDecalScene();
             InsertIntoPlayerLoop();
+            RegisterExistingProjectors();
+        }
+
+        private void RegisterExistingProjectors()
+        {
+            var existing = Object.FindObjectsByType<DecalProjector>(FindObjectsInactive.Exclude);
+            for (int i = 0; i < existing.Length; ++i)
+            {
+                DecalProjector projector = existing[i];
+                if (projector == null || !projector.isActiveAndEnabled)
+                    continue;
+
+                if (!m_Projectors.Contains(projector))
+                    m_Projectors.Add(projector);
+
+                m_DecalScene?.RegisterProjector(projector);
+            }
         }
 
         protected override void OnDeinitialize()
@@ -257,59 +274,10 @@ namespace VividRP.Runtime.SubSystem.Decal
             // Drain any leftover cull/prepare from the previous frame (e.g. SRP swapped, no camera rendered).
             CompleteScheduledWork();
 
-            BuildVirtualTextureSnapshot();
-
-            int projectorCount = m_Projectors.Count;
-            EnsureSnapshotCapacity(projectorCount);
-
-            int sourceCount = 0;
-            for (int i = 0; i < projectorCount; i++)
-            {
-                DecalProjector projector = m_Projectors[i];
-                if (projector == null || !projector.isActiveAndEnabled)
-                    continue;
-
-                if (!projector.TryCreateBoundProxyWorldData(out BoundProxyWorldData wd))
-                    continue;
-
-                m_SourceProjectors[sourceCount] = projector;
-                m_Sources[sourceCount] = new DecalSourceData
-                {
-                    worldCenter = wd.worldCenter,
-                    worldRotation = wd.worldRotation,
-                    boxSize = wd.boxSize,
-                    baseColor = (Vector4)projector.BaseColor,
-                    blendDistance = projector.BlendDistance,
-                    metallic = projector.Metallic,
-                    roughness = projector.Roughness,
-                    drawOrder = projector.DrawOrder,
-                    stableId = EntityId.ToULong(wd.entityId),
-                };
-                sourceCount++;
-            }
-
-            m_SourceCount = sourceCount;
+            // Legacy Terrain RVT decal baking and CPU-culled ClusteredBindless light-list decals
+            // are superseded by VividDecalScene + ClusteredDecalGridPass + ClusteredDecalResolvePass.
+            m_SourceCount = 0;
             m_KickRan = true;
-
-            if (sourceCount == 0)
-                return;
-
-            var job = new PrepareDecalsJob
-            {
-                Sources = m_Sources,
-                Prepared = m_Prepared,
-                CullingInstances = m_CullingInstances,
-            };
-
-            if (!allowAsyncSchedule || ShouldRunInline(sourceCount))
-            {
-                job.Run(sourceCount);
-                return;
-            }
-
-            m_PreparedJobHandle = job.Schedule(sourceCount, k_PrepareJobBatchSize);
-            m_PrepareScheduled = true;
-            JobHandle.ScheduleBatchedJobs();
         }
 
         private void EnsureSnapshotCapacity(int requiredCapacity)
@@ -618,21 +586,10 @@ namespace VividRP.Runtime.SubSystem.Decal
 
         private static bool TryResolveGPUDrivenDecalBindlessContainer(out BindlessTextureContainer bindlessTextureContainer)
         {
+            // Retired legacy GBufferPass VividGBufferGPUDrivenDecal path;
+            // ClusteredDecalGridPass + ClusteredDecalResolvePass now drive all GPU-Driven decals.
             bindlessTextureContainer = null;
-
-            var asset = VividRenderPipelineAsset.GetActiveAsset();
-            if (asset == null
-                || !asset.EnableGPUDriven
-                || !asset.EnableGPUDrivenDecal
-                || asset.DecalTechnique != VividDecalTechnique.ClusteredBindless)
-                return false;
-
-            var gpuDrivenSystem = VividGPUDrivenSystem.instance;
-            if (gpuDrivenSystem == null || !gpuDrivenSystem.IsAvailable)
-                return false;
-
-            bindlessTextureContainer = gpuDrivenSystem.BindlessTextureContainer;
-            return bindlessTextureContainer != null && bindlessTextureContainer.IsAvailable;
+            return false;
         }
 
         internal static TerrainVirtualTextureDecalSnapshot GetTerrainVirtualTextureSnapshot()

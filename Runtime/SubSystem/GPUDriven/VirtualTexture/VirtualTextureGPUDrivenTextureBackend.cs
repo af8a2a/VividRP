@@ -750,28 +750,11 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
         private bool ResolveTerrainDecalTechniqueEnabled()
         {
-            VividRenderPipelineAsset asset = VividRenderPipelineAsset.GetActiveAsset();
-            if (asset == null
-                || !asset.EnableGPUDrivenDecal
-                || asset.DecalTechnique != VividDecalTechnique.TerrainRuntimeVirtualTexture)
-            {
-                return false;
-            }
-
-            if (!asset.TryValidateTerrainRuntimeVirtualTextureDecals(out _))
-                return false;
-
-            bool valid = TerrainRuntimeVirtualTextureEnabled;
-            if (!valid && !m_TerrainDecalConfigurationWarningIssued)
-            {
-                m_TerrainDecalConfigurationWarningIssued = true;
-                Debug.LogWarning(
-                    "[VividRP] Terrain Runtime Virtual Texture decals are disabled: "
-                    + "the active Terrain RVT backend does not expose the required DX12 compute capabilities. "
-                    + "The renderer will not fall back to Clustered Bindless decals.",
-                    asset);
-            }
-            return valid;
+            // Terrain RVT decal baking has been retired in favor of the unified GPU-Driven
+            // Clustered Decal pipeline (ClusteredDecalGridPass + ClusteredDecalResolvePass),
+            // which projects full-precision decals onto Terrain, Substrate, and Forward surfaces.
+            // Terrain RVT itself remains active for terrain splatmap baking.
+            return false;
         }
 
         internal void WarnInvalidTerrainDecal(DecalProjector projector, string reason)

@@ -294,9 +294,9 @@ namespace VividRP.Runtime.RenderPass.Core
 
         internal static bool ShouldUseGPUDrivenDecalShaderTag(ContextContainer frameData)
         {
-            return frameData != null
-                && frameData.Contains<VividGPUDrivenDecalData>()
-                && frameData.Get<VividGPUDrivenDecalData>().isEnabled;
+            // Retired legacy VividGBufferGPUDrivenDecal pass: all opaque/Substrate/Terrain decals
+            // are now resolved in ClusteredDecalResolvePass after GBufferPass + VisibilityBufferGBufferResolvePass.
+            return false;
         }
 
         private void UpdateRenderListShaderTags(ContextContainer frameData)

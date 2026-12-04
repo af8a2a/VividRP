@@ -77,6 +77,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 4800000, guid: 8fc0c26bc17f0c34199116c378c2318e, type: 3}
   - ResourceName: Shaders/Core/Private/Decal/ClusteredDecalResolve.compute
     ResourceObject: {fileID: 7200000, guid: be469f34a98eb5f4892e7b5f78da5faf, type: 3}
+  - ResourceName: Shaders/Core/Private/Decal/DecalTextureArrayCopy
+    ResourceObject: {fileID: 4800000, guid: 17f5d5d1c2b190441ab49e42104102ff, type: 3}
   - ResourceName: Shaders/Core/Private/Decal/GPUDecalClusterGrid.compute
     ResourceObject: {fileID: 7200000, guid: a1c5688999c1274459315dd35fc41b56, type: 3}
   - ResourceName: Shaders/Core/Private/DepthOfField

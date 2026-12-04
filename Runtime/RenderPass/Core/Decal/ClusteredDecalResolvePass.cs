@@ -16,7 +16,7 @@ namespace VividRP.Runtime.RenderPass.Core
     /// </summary>
     [FrameResourceSlot(FrameResourceSlots.ClusteredDecalGridName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.SubstrateClosureBufferName, AccessFlags.ReadWrite, Optional = true)]
-    public sealed class ClusteredDecalResolvePass : ComputePass
+    public sealed class ClusteredDecalResolvePass : UnsafePass, IAllowGlobalStateModificationPass
     {
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int DecalInstancesId = Shader.PropertyToID("_DecalInstances");
@@ -26,6 +26,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int DecalClusterIndexListId = Shader.PropertyToID("_DecalClusterIndexList");
         private static readonly int DecalLogBaseBufferId = Shader.PropertyToID("_DecalLogBaseBuffer");
         private static readonly int DecalActiveTileListId = Shader.PropertyToID("_DecalActiveTileList");
+        private static readonly int DecalColorTextureArrayId = Shader.PropertyToID("_DecalColorTextureArray");
+        private static readonly int DecalLinearTextureArrayId = Shader.PropertyToID("_DecalLinearTextureArray");
 
         private static readonly int OutGBuffer0Id = Shader.PropertyToID("_OutGBuffer0");
         private static readonly int OutGBuffer1Id = Shader.PropertyToID("_OutGBuffer1");
@@ -75,8 +77,11 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_SubstrateClosureBufferHandle;
         private bool m_HasSubstrateClosureBuffer;
         private int m_SubstrateSliceCount = VividSubstrateContract.DefaultSliceCount;
+        private VividClusteredDecalData m_ActiveDecalData;
+        private RenderTexture m_ColorTextureArray;
+        private RenderTexture m_LinearTextureArray;
 
-        private readonly int[] m_GridDimsInt4 = new int[4];
+        private Vector4 m_GridDimsVec4;
         private int m_Width = 1;
         private int m_Height = 1;
         private Matrix4x4 m_WorldToViewMatrix = Matrix4x4.identity;
@@ -113,6 +118,9 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Prepare(ContextContainer frameData)
         {
             m_ShouldExecute = false;
+            m_ActiveDecalData = null;
+            m_ColorTextureArray = null;
+            m_LinearTextureArray = null;
 
             if (m_ComputeShader == null || m_ResolveKernel < 0)
                 return;
@@ -160,8 +168,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 out m_SubstrateClosureBufferHandle,
                 out m_SubstrateSliceCount);
 
-            m_WorldToViewMatrix = camera.worldToCameraMatrix;
-            Matrix4x4 gpuProj = GL.GetGPUProjectionMatrix(camera.projectionMatrix, false);
+            m_WorldToViewMatrix = cameraData.GetViewMatrix();
+            Matrix4x4 gpuProj = cameraData.GetGPUProjectionMatrix(renderIntoTexture: true);
             m_InvViewProjMatrix = (gpuProj * m_WorldToViewMatrix).inverse;
 
             Vector3 camPos = camera.transform.position;
@@ -172,31 +180,48 @@ namespace VividRP.Runtime.RenderPass.Core
                 decalData.clusterBase,
                 decalData.currentTime);
 
-            m_BindlessAvailable = VividGPUDrivenSystem.HasInstance
-                && VividGPUDrivenSystem.instance.BindlessTextureContainer != null
-                && VividGPUDrivenSystem.instance.BindlessTextureContainer.IsAvailable;
+            m_ActiveDecalData = decalData;
+            m_BindlessAvailable = decalData.useBindlessTextures;
+            m_ColorTextureArray = decalData.decalColorTextureArray;
+            m_LinearTextureArray = decalData.decalLinearTextureArray;
+
+            bool texturesEnabled = m_BindlessAvailable
+                || (m_ColorTextureArray != null && m_LinearTextureArray != null);
 
             int flags = 1 // enabled
                 | (decalData.isLogBaseBufferEnabled ? 2 : 0)
-                | (m_BindlessAvailable ? 4 : 0)
+                | (texturesEnabled ? 4 : 0)
                 | (decalData.clusterIsOrthographic != 0 ? 8 : 0);
 
-            m_GridDimsInt4[0] = Mathf.Max(1, decalData.clusterTileCountX);
-            m_GridDimsInt4[1] = Mathf.Max(1, decalData.clusterTileCountY);
-            m_GridDimsInt4[2] = Mathf.Max(1, decalData.clusterSliceCount);
-            m_GridDimsInt4[3] = flags;
+            m_GridDimsVec4 = new Vector4(
+                Mathf.Max(1, decalData.clusterTileCountX),
+                Mathf.Max(1, decalData.clusterTileCountY),
+                Mathf.Max(1, decalData.clusterSliceCount),
+                flags);
 
             m_ShouldExecute = true;
         }
 
-        public override void Record(ComputePassContext context)
+        public override void Record(UnsafePassContext context)
         {
-            if (!m_ShouldExecute || m_ComputeShader == null || m_ResolveKernel < 0)
+            CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+            if (!m_ShouldExecute || m_ComputeShader == null || m_ResolveKernel < 0 || !AreTargetHandlesValid())
+            {
+                VividClusteredDecalGlobalBinder.BindDisabledGlobals(cmd);
                 return;
+            }
 
-            var cmd = context.cmd;
             using (new ProfilingScope(cmd, profilingSampler))
             {
+                // Publish Clustered Decal globals once for all downstream Forward / Transparent passes.
+                VividClusteredDecalGlobalBinder.BindActiveGlobals(
+                    cmd,
+                    m_ActiveDecalData,
+                    in m_WorldToViewMatrix,
+                    in m_CameraPosWS,
+                    in m_DepthParams,
+                    in m_GridDimsVec4);
+
                 if (m_HasBindlessKeyword)
                 {
                     cmd.SetKeyword(m_ComputeShader, in m_BindlessKeyword, m_BindlessAvailable);
@@ -210,7 +235,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     DecalResolveScreenSizeId,
                     new Vector4(m_Width, m_Height, 1.0f / Mathf.Max(m_Width, 1), 1.0f / Mathf.Max(m_Height, 1)));
                 cmd.SetComputeVectorParam(m_ComputeShader, DecalResolveDepthParamsId, m_DepthParams);
-                cmd.SetComputeIntParams(m_ComputeShader, DecalResolveGridDimsId, m_GridDimsInt4);
+                cmd.SetComputeVectorParam(m_ComputeShader, DecalResolveGridDimsId, m_GridDimsVec4);
                 cmd.SetComputeIntParam(
                     m_ComputeShader,
                     SubstrateClosureBufferEnabledId,
@@ -225,6 +250,14 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeBufferParam(m_ComputeShader, m_ResolveKernel, DecalClusterIndexListId, m_DecalClusterIndexListHandle);
                 cmd.SetComputeBufferParam(m_ComputeShader, m_ResolveKernel, DecalLogBaseBufferId, m_DecalLogBaseHandle);
                 cmd.SetComputeBufferParam(m_ComputeShader, m_ResolveKernel, DecalActiveTileListId, m_DecalActiveTileListHandle);
+
+                if (!m_BindlessAvailable)
+                {
+                    if (m_ColorTextureArray != null)
+                        cmd.SetComputeTextureParam(m_ComputeShader, m_ResolveKernel, DecalColorTextureArrayId, m_ColorTextureArray);
+                    if (m_LinearTextureArray != null)
+                        cmd.SetComputeTextureParam(m_ComputeShader, m_ResolveKernel, DecalLinearTextureArrayId, m_LinearTextureArray);
+                }
 
                 cmd.SetComputeTextureParam(m_ComputeShader, m_ResolveKernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
                 cmd.SetComputeTextureParam(m_ComputeShader, m_ResolveKernel, OutGBuffer1Id, m_GBuffer1.innerHandle);
@@ -246,6 +279,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ResolveKernel = -1;
             m_HasBindlessKeyword = false;
             m_BindlessAvailable = false;
+            m_ActiveDecalData = null;
+            m_ColorTextureArray = null;
+            m_LinearTextureArray = null;
             m_SubstrateClosureBufferHandle = default;
             m_HasSubstrateClosureBuffer = false;
             m_ShouldExecute = false;
@@ -253,11 +289,20 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private bool AreTargetsValid()
         {
-            return m_DepthTexture?.IsValid() == true
-                && m_GBuffer0?.IsValid() == true
-                && m_GBuffer1?.IsValid() == true
-                && m_GBuffer2?.IsValid() == true
-                && m_GBuffer3?.IsValid() == true;
+            return m_DepthTexture != null
+                && m_GBuffer0 != null
+                && m_GBuffer1 != null
+                && m_GBuffer2 != null
+                && m_GBuffer3 != null;
+        }
+
+        private bool AreTargetHandlesValid()
+        {
+            return m_DepthTexture != null && m_DepthTexture.innerHandle.IsValid()
+                && m_GBuffer0 != null && m_GBuffer0.innerHandle.IsValid()
+                && m_GBuffer1 != null && m_GBuffer1.innerHandle.IsValid()
+                && m_GBuffer2 != null && m_GBuffer2.innerHandle.IsValid()
+                && m_GBuffer3 != null && m_GBuffer3.innerHandle.IsValid();
         }
 
         private static RenderGraphTexture CreateGBufferTarget(string name, GraphicsFormat format)

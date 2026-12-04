@@ -17,9 +17,6 @@ namespace VividRP.Editor.RenderPipeline
             "Set the color space used for color grading. ACES tonemapping always grades in ACEScg; use this to select the grading space for the other tonemappers.");
         private static readonly GUIContent s_AsyncComputeLabel = EditorGUIUtility.TrTextContent("Async Compute");
         private static readonly GUIContent s_GpuDrivenLabel = EditorGUIUtility.TrTextContent("GPU Driven");
-        private static readonly GUIContent s_GpuDrivenDecalLabel = EditorGUIUtility.TrTextContent(
-            "GPU Driven Decal",
-            "Enables decals. The selected Decal Technique determines whether decals use clustered bindless sampling or are composed into Terrain RVT pages.");
         private static readonly GUIContent s_SrpBatcherLabel = EditorGUIUtility.TrTextContent("SRP Batcher");
         private static readonly GUIContent s_GlobalIlluminationLabel = EditorGUIUtility.TrTextContent(
             "Global Illumination",
@@ -107,56 +104,13 @@ namespace VividRP.Editor.RenderPipeline
 
             AddVirtualTextureFoldout(root);
 
-            var gpuDrivenDecalField = new PropertyField(
-                serializedObject.FindProperty("m_EnableGPUDrivenDecal"),
-                s_GpuDrivenDecalLabel.text)
+            var clusteredDecalInfo = new HelpBox(
+                "Decals use the unified GPU-Driven Clustered Decal pipeline (ClusteredDecalGridPass + ClusteredDecalResolvePass) across Opaque/Substrate, Terrain, and Forward/Transparent surfaces. In Virtual Texture mode (default), decal textures use the zero-DLL GPU Texture2DArray pool.",
+                HelpBoxMessageType.Info)
             {
-                name = "vivid-rp-asset-gpu-driven-decal-field",
-                tooltip = s_GpuDrivenDecalLabel.tooltip,
+                name = "vivid-rp-asset-clustered-decal-info",
             };
-            root.Add(gpuDrivenDecalField);
-
-            var decalTechniqueProperty = serializedObject.FindProperty("m_DecalTechnique");
-            var decalTechniqueField = new PropertyField(decalTechniqueProperty, "Decal Technique")
-            {
-                name = "vivid-rp-asset-decal-technique-field",
-                tooltip = "Clustered Bindless supports all receiving surfaces. Terrain Runtime Virtual Texture composes decals into VividTerrain RVT pages only.",
-            };
-            root.Add(decalTechniqueField);
-
-            var terrainRVTDecalDependencies = new HelpBox(
-                string.Empty,
-                HelpBoxMessageType.Warning)
-            {
-                name = "vivid-rp-asset-terrain-rvt-decal-dependencies",
-            };
-            root.Add(terrainRVTDecalDependencies);
-
-            void RefreshDecalDependencies()
-            {
-                serializedObject.UpdateIfRequiredOrScript();
-                bool terrainRVTTechnique = decalTechniqueProperty.enumValueIndex
-                                           == (int)VividDecalTechnique.TerrainRuntimeVirtualTexture;
-                bool valid = ((VividRenderPipelineAsset)target)
-                    .TryValidateTerrainRuntimeVirtualTextureDecals(out string reason);
-                terrainRVTDecalDependencies.text = valid
-                    ? "Terrain RVT decals affect VividTerrain receivers only. Projectors must use a compatible combined GPUDrivenSurface VVT asset."
-                    : reason + " The VT decal path remains disabled and does not fall back to Clustered Bindless.";
-                terrainRVTDecalDependencies.messageType = valid
-                    ? HelpBoxMessageType.Info
-                    : HelpBoxMessageType.Warning;
-                terrainRVTDecalDependencies.style.display = terrainRVTTechnique
-                    ? DisplayStyle.Flex
-                    : DisplayStyle.None;
-            }
-
-            gpuDrivenField.RegisterValueChangeCallback(_ => RefreshDecalDependencies());
-            gpuDrivenTextureBackendField.RegisterValueChangeCallback(_ => RefreshDecalDependencies());
-            gpuDrivenDecalField.RegisterValueChangeCallback(_ => RefreshDecalDependencies());
-            decalTechniqueField.RegisterValueChangeCallback(_ => RefreshDecalDependencies());
-            root.Q<PropertyField>("vivid-rp-asset-terrain-rvt-field")
-                ?.RegisterValueChangeCallback(_ => RefreshDecalDependencies());
-            RefreshDecalDependencies();
+            root.Add(clusteredDecalInfo);
 
             var srpBatcherField = new PropertyField(serializedObject.FindProperty("m_EnableSRPBatcher"), s_SrpBatcherLabel.text)
             {

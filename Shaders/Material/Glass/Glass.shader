@@ -37,6 +37,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
         _ClearCoatMask ("Clear Coat Weight", Range(0.0, 1.0)) = 0.0
         _ClearCoatSmoothness ("Clear Coat Smoothness", Range(0.0, 1.0)) = 0.95
         [HDR] _EmissionColor ("Emission Color", Color) = (0.0, 0.0, 0.0, 1.0)
+        [Toggle] _ReceiveDecals ("Receive Decals", Float) = 1.0
 
         // Hidden StandardLitInput compatibility defaults for ReferencedPathtracingDXR parity
         [HideInInspector] _Cutoff ("Alpha Cutoff", Range(0.0, 1.0)) = 0.5
@@ -52,7 +53,6 @@ Shader "VividRP/Material/Glass/OpticalGlass"
         [HideInInspector] _AlphaClip ("Alpha Clip", Float) = 0.0
         [HideInInspector] _WorkflowMode ("Workflow Mode", Float) = 0.0
         [HideInInspector] _ReceiveSSR ("Receive SSR", Float) = 1.0
-        [HideInInspector] _ReceiveDecals ("Receive Decals", Float) = 0.0
         [HideInInspector] _SubsurfaceColor ("Subsurface Color", Color) = (0.8, 0.5, 0.4, 1.0)
         [HideInInspector] _SubsurfaceRadiusScale ("Subsurface Radius Scale", Vector) = (1.0, 0.35, 0.19, 0.0)
         [HideInInspector] _SubsurfaceWeight ("Subsurface Weight", Float) = 0.0
@@ -228,6 +228,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividAreaLightCommon.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
 
             VIVIDRP_GLASS_DECLARE_UNITY_PER_MATERIAL_CBUFFER
 
@@ -704,9 +705,34 @@ Shader "VividRP/Material/Glass/OpticalGlass"
 
                 float3 baseTint = saturate(SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv0).rgb * _BaseColor.rgb);
                 float perceptualRoughness = clamp(1.0f - _Smoothness, 0.02f, 1.0f);
-                float alpha = max(perceptualRoughness * perceptualRoughness, 0.002f);
                 float ior = max(_SpecularIOR, 1.01f);
                 float transWeight = saturate(_TransmissionWeight);
+
+                float3 decalOverlayAlbedo = 0.0f.xxx;
+                float decalOpaqueCoverage = 0.0f;
+                float3 decalEmissive = 0.0f.xxx;
+                if (_ReceiveDecals > 0.5f)
+                {
+                    VividDecalAccumulator decalAcc;
+                    VividEvaluateClusteredDecalsForward(input.positionCS.xy, input.positionWS, N, 0xFFu, decalAcc);
+                    if (decalAcc.hasAnyEffect)
+                    {
+                        float decalOpacity = 0.0f;
+                        VividApplyClusteredDecalsToForwardSurface(
+                            decalAcc,
+                            baseTint,
+                            N,
+                            perceptualRoughness,
+                            decalEmissive,
+                            decalOpacity);
+                        NdotV = max(dot(N, V), 1e-4f);
+                        perceptualRoughness = clamp(perceptualRoughness, 0.02f, 1.0f);
+                        decalOpaqueCoverage = saturate(decalAcc.opaqueCoverage);
+                        decalOverlayAlbedo = decalAcc.baseColor;
+                        transWeight *= saturate(1.0f - decalOpaqueCoverage);
+                    }
+                }
+                float alpha = max(perceptualRoughness * perceptualRoughness, 0.002f);
 
                 // Resolve solid thickness and exit backface normal
                 float4 backface = (_RefractionHasBackfaceData != 0u)
@@ -826,9 +852,13 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                 if (_RefractionDebugMode == 4u)
                     return float4(VividApplyPreExposure(volumeScatter), 1.0f);
 
-                // Combine refracted pre-exposed background with freshly pre-exposed surface reflection, volume scatter & emission
+                // Combine refracted pre-exposed background with freshly pre-exposed surface reflection, decal deposit, volume scatter & emission
+                float3 decalDiffuseLit = decalOpaqueCoverage > 1e-4f
+                    ? (decalOverlayAlbedo * EvaluateGlassEnvironment(N, 0.95f) * decalOpaqueCoverage * (1.0f - F))
+                    : 0.0f.xxx;
                 float3 surfacePreExposed = VividApplyPreExposure(
-                    max(directSpec + envSpec + internalCue + volumeScatter * ((1.0f - F) * transWeight) + max(_EmissionColor.rgb, 0.0f.xxx), 0.0f.xxx));
+                    max(directSpec + envSpec + internalCue + decalDiffuseLit + volumeScatter * ((1.0f - F) * transWeight)
+                        + max(_EmissionColor.rgb, 0.0f.xxx) * saturate(1.0f - decalOpaqueCoverage) + decalEmissive, 0.0f.xxx));
                 float3 transmittedPreExposed = refractedPreExposed * ((1.0f - F) * transWeight) * (volumeTransmittance * scatterExtinction * baseTint);
 
                 return float4(max(surfacePreExposed + transmittedPreExposed, 0.0f.xxx), 1.0f);

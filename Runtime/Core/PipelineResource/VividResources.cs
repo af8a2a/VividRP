@@ -471,6 +471,9 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/Decal/ClusteredDecalResolve.compute")]
         public ComputeShader ClusteredDecalResolveCompute;
 
+        [VividResourcePath("Shaders/Core/Private/Decal/DecalTextureArrayCopy")]
+        public Shader DecalTextureArrayCopyShader;
+
         // Film Grain preset textures
         [VividResourcePath("Texture/FilmGrain/Thin01.png")]
         public Texture2D FilmGrainThin1;

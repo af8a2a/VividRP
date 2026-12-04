@@ -10,14 +10,38 @@ namespace VividRP.Editor
     [CustomEditor(typeof(GPUDrivenSettingsVolume))]
     internal sealed class GPUDrivenSettingsVolumeEditor : VolumeComponentEditor
     {
+        private static readonly GUIContent s_MeshLodPixelErrorLabel = new("Mesh LOD Pixel Error");
+        private static readonly GUIContent s_SoftwareRasterHeader = new("Software Rasterization");
+        private static readonly GUIContent s_GeometryStreamingHeader = new("Geometry Streaming");
+        private static readonly GUIContent s_WpoHeader = new("World Position Offset");
+        private static readonly GUIContent s_NaniteTessellationHeader = new("Nanite Tessellation");
+
         private SerializedDataParameter m_ForcedMeshLODNodeDepth;
         private SerializedDataParameter m_MeshLODErrorThreshold;
+        private SerializedDataParameter m_EnableSoftwareRasterization;
+        private SerializedDataParameter m_SoftwareRasterMaxClusterPixels;
+        private SerializedDataParameter m_EnableGeometryStreaming;
+        private SerializedDataParameter m_GeometryStreamingBudgetMB;
+        private SerializedDataParameter m_GeometryStreamingEvictionFrames;
+        private SerializedDataParameter m_DefaultWpoDisableDistance;
+        private SerializedDataParameter m_EnableNaniteTessellation;
+        private SerializedDataParameter m_TessellationPixelsPerEdge;
+        private SerializedDataParameter m_MaxPatchSplitLevels;
 
         public override void OnEnable()
         {
             var fetcher = new PropertyFetcher<GPUDrivenSettingsVolume>(serializedObject);
             m_ForcedMeshLODNodeDepth = Unpack(fetcher.Find(x => x.forcedMeshLODNodeDepth));
             m_MeshLODErrorThreshold = Unpack(fetcher.Find(x => x.meshLODPixelError));
+            m_EnableSoftwareRasterization = Unpack(fetcher.Find(x => x.enableSoftwareRasterization));
+            m_SoftwareRasterMaxClusterPixels = Unpack(fetcher.Find(x => x.softwareRasterMaxClusterPixels));
+            m_EnableGeometryStreaming = Unpack(fetcher.Find(x => x.enableGeometryStreaming));
+            m_GeometryStreamingBudgetMB = Unpack(fetcher.Find(x => x.geometryStreamingBudgetMB));
+            m_GeometryStreamingEvictionFrames = Unpack(fetcher.Find(x => x.geometryStreamingEvictionFrames));
+            m_DefaultWpoDisableDistance = Unpack(fetcher.Find(x => x.defaultWpoDisableDistance));
+            m_EnableNaniteTessellation = Unpack(fetcher.Find(x => x.enableNaniteTessellation));
+            m_TessellationPixelsPerEdge = Unpack(fetcher.Find(x => x.tessellationPixelsPerEdge));
+            m_MaxPatchSplitLevels = Unpack(fetcher.Find(x => x.maxPatchSplitLevels));
         }
 
         public override bool RequiresConstantRepaint()
@@ -33,7 +57,28 @@ namespace VividRP.Editor
                 EditorGUILayout.HelpBox("Negative forced LOD depth values keep automatic mesh LOD selection.", MessageType.Info);
             }
 
-            PropertyField(m_MeshLODErrorThreshold, new GUIContent("Mesh LOD Pixel Error"));
+            PropertyField(m_MeshLODErrorThreshold, s_MeshLodPixelErrorLabel);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField(s_SoftwareRasterHeader, EditorStyles.boldLabel);
+            PropertyField(m_EnableSoftwareRasterization);
+            PropertyField(m_SoftwareRasterMaxClusterPixels);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField(s_GeometryStreamingHeader, EditorStyles.boldLabel);
+            PropertyField(m_EnableGeometryStreaming);
+            PropertyField(m_GeometryStreamingBudgetMB);
+            PropertyField(m_GeometryStreamingEvictionFrames);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField(s_WpoHeader, EditorStyles.boldLabel);
+            PropertyField(m_DefaultWpoDisableDistance);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField(s_NaniteTessellationHeader, EditorStyles.boldLabel);
+            PropertyField(m_EnableNaniteTessellation);
+            PropertyField(m_TessellationPixelsPerEdge);
+            PropertyField(m_MaxPatchSplitLevels);
 
             EditorGUILayout.Space();
             DrawStatsPanel();

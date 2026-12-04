@@ -44,22 +44,8 @@ namespace VividRP.Runtime.RenderPass.Core
         ScreenProbeRayState = 34,
     }
 
-    internal sealed class VividLumenDebugFrameData : ContextItem
-    {
-        internal LumenDebugViewMode Mode;
-        internal TextureHandle Output;
-        internal bool Produced;
-
-        public override void Reset()
-        {
-            Mode = LumenDebugViewMode.None;
-            Output = default;
-            Produced = false;
-        }
-    }
-
     // Diagnostic kernels execute alongside the gather so they can inspect its transient resources.
-    // FinalBlit consumes only the composited diagnostic image, after post-processing.
+    // FinalBlit composites the unified DebugViewOutput image after post-processing via DebugViewPresenter.
     internal sealed class LumenDebugViewPass
     {
         internal static readonly ProfilingSampler Sampler = new(nameof(LumenDebugViewPass));
@@ -145,15 +131,18 @@ namespace VividRP.Runtime.RenderPass.Core
             TextureDesc outputTextureDesc = m_OutputDesc.desc;
             var handle = FrameResourceTable.GetOrCreate(frameData).CreateAndPublishTextureForPass(
                 owner,
-                FrameResourceSlots.LumenDebugOutput,
+                FrameResourceSlots.DebugViewOutput,
                 in outputTextureDesc,
                 AccessFlags.Write);
             if (!handle.IsValid())
                 return;
 
-            var data = frameData.GetOrCreate<VividLumenDebugFrameData>();
-            data.Mode = Mode = mode;
+            Mode = mode;
+            var data = frameData.GetOrCreate<VividDebugViewFrameData>();
+            data.Category = DebugViewCategory.Lumen;
             data.Output = handle;
+            data.IsOverview = overview;
+            data.Produced = false;
 
             if (cards <= 0 || mode is not (LumenDebugViewMode.DirectLightingUpdates or LumenDebugViewMode.IndirectLightingUpdates)
                 || !SystemInfo.IsFormatSupported(GraphicsFormat.R32G32_SFloat, GraphicsFormatUsage.LoadStore | GraphicsFormatUsage.Sample))

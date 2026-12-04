@@ -5,7 +5,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
-    [FrameResourceSlot(FrameResourceSlots.LumenDebugOutputName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Read, Optional = true)]
     public class FinalBlitPass : UnsafePass, IPostProcessSourceOverridePass, IStablePassResourceLayout, IRenderGraphPreparePass, IRenderGraphSideEffectPass
     {
         private static readonly int HDROutputParamsId = Shader.PropertyToID("_HDROutputParams");
@@ -13,6 +13,7 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Access = AccessFlags.Read)]
         private RenderGraphTexture source = new();
 
+        private readonly DebugViewPresenter m_DebugViewPresenter = new();
         private Material m_Material;
         private ColorGradingSettingsData m_ColorGradingSettings;
         private RenderTargetIdentifier m_CameraBackBufferTarget;
@@ -104,13 +105,17 @@ namespace VividRP.Runtime.RenderPass.Core
         public void PrepareRenderGraph(ContextContainer frameData)
         {
             if (FrameResourceTable.TryGet(frameData, out var frameResources)
-                && frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenDebugOutput, AccessFlags.Read, out _))
+                && frameResources.UseTextureSlotForPass(this, FrameResourceSlots.DebugViewOutput, AccessFlags.Read, out _))
             {
                 return;
             }
 
-            if (frameData.Contains<VividLumenDebugFrameData>())
-                PassRecorder.RegisterImportedTextureForPass(this, frameData.Get<VividLumenDebugFrameData>().Output);
+            if (frameData.Contains<VividDebugViewFrameData>())
+            {
+                var debug = frameData.Get<VividDebugViewFrameData>();
+                if (debug.Output.IsValid())
+                    PassRecorder.RegisterImportedTextureForPass(this, debug.Output);
+            }
         }
 
         public override void Record(UnsafePassContext context)
@@ -132,12 +137,15 @@ namespace VividRP.Runtime.RenderPass.Core
             var unsafeCmd = CommandBufferHelpers.GetNativeCommandBuffer(cmd);
             var sourceTextureUVOrigin = context.GetTextureUVOrigin(source.innerHandle);
             var scaleBias = sourceHandle.GetScaleBias(sourceTextureUVOrigin, m_CameraBackBufferTextureUVOrigin);
-            var debug = context.TryGet<VividLumenDebugFrameData>(out var debugFrame) && debugFrame.Produced
-                ? debugFrame : null;
+            var debugFrame = context.TryGet<VividDebugViewFrameData>(out var activeDebug)
+                && activeDebug.Produced
+                && activeDebug.Output.IsValid()
+                ? activeDebug
+                : null;
             cmd.SetRenderTarget(m_CameraBackBufferTarget);
             if (m_ShouldSetViewport)
                 cmd.SetViewport(m_Viewport);
-            BlitDisplay(context, unsafeCmd, sourceHandle, scaleBias, m_Viewport, m_CameraBackBufferTextureUVOrigin, debug);
+            BlitDisplay(context, unsafeCmd, sourceHandle, scaleBias, m_Viewport, m_CameraBackBufferTextureUVOrigin, debugFrame);
 
 #if UNITY_EDITOR
             var camera = context.Get<VividCameraData>()?.camera;
@@ -147,7 +155,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetRenderTarget(screenshotTarget);
                 var screenshotViewport = new Rect(0f, 0f, screenshotTarget.width, screenshotTarget.height);
                 cmd.SetViewport(screenshotViewport);
-                BlitDisplay(context, unsafeCmd, sourceHandle, screenshotScaleBias, screenshotViewport, TextureUVOrigin.BottomLeft, debug);
+                BlitDisplay(context, unsafeCmd, sourceHandle, screenshotScaleBias, screenshotViewport, TextureUVOrigin.BottomLeft, debugFrame);
                 VividAdditionalCameraData.MarkFinalFrameScreenshotCaptureTargetWritten(camera);
 
                 cmd.SetRenderTarget(m_CameraBackBufferTarget);
@@ -158,20 +166,23 @@ namespace VividRP.Runtime.RenderPass.Core
         }
 
         private void BlitDisplay(UnsafePassContext context, CommandBuffer cmd, RTHandle sourceHandle,
-            Vector4 scaleBias, Rect viewport, TextureUVOrigin targetOrigin, VividLumenDebugFrameData debug)
+            Vector4 scaleBias, Rect viewport, TextureUVOrigin targetOrigin, VividDebugViewFrameData debugFrame)
         {
-            RTHandle debugHandle = debug?.Output ?? default;
-            bool overview = debugHandle != null && LumenDebugViewPass.IsOverview(debug.Mode);
-            if (debugHandle == null || overview)
+            if (debugFrame == null)
+            {
                 Blitter.BlitTexture(cmd, sourceHandle, scaleBias, m_Material, 0);
-            if (debugHandle == null)
                 return;
-            if (overview)
-                cmd.SetViewport(LumenDebugViewPass.GetOverviewViewport(viewport));
-            var debugScaleBias = debugHandle.GetScaleBias(context.GetTextureUVOrigin(debug.Output), targetOrigin);
-            Blitter.BlitTexture(cmd, debugHandle, debugScaleBias, m_Material, 0);
-            if (overview)
-                cmd.SetViewport(viewport);
+            }
+
+            m_DebugViewPresenter.Composite(
+                context,
+                cmd,
+                m_Material,
+                sourceHandle,
+                scaleBias,
+                viewport,
+                targetOrigin,
+                debugFrame);
         }
 
         public override void Dispose()

@@ -53,7 +53,7 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.LumenBentNormalName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenRoughSpecularName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenSpecularReflectionName, AccessFlags.Write, Optional = true)]
-    [FrameResourceSlot(FrameResourceSlots.LumenDebugOutputName, AccessFlags.Write, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
     public sealed class LumenIndirectDiffusePass : ComputePass, IRenderGraphPreparePass, IRenderGraphRecordingPass
     {
 #if UNITY_EDITOR
@@ -1489,7 +1489,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SpatialFilter = useSettings && m_FilterKernel >= 0 && IsEnabledForGather(settings.screenProbeSpatialFilter, legacyGather);
             m_HitDistanceFilter = m_SpatialFilter && m_HitFilterKernel >= 0 && settings.screenProbeHitDistanceFilter.value;
             m_Output.Resize(m_Width, m_Height);
-            var debugMode = VividRenderingDebugDisplaySettings.Data.lumenDebugMode;
+            var debugMode = VividRenderingDebugDisplaySettings.Data.EffectiveLumenDebugMode;
             m_RecordRayDiagnostics = (useSettings && settings.recordRayDiagnostics.value)
                 || debugMode == LumenDebugViewMode.ScreenProbeRayState;
             m_RecordFirstHitDiagnostics = useSettings && settings.recordRayDiagnostics.value && settings.recordFirstHitDiagnostics.value;
@@ -4723,12 +4723,16 @@ namespace VividRP.Runtime.RenderPass.Core
         private void RecordLumenDebugView(ComputePassContext context, VividSdfSurfaceCache cache, TextureHandle black,
             bool pixelTemporal, bool compositeBent, int frame)
         {
-            if (m_DebugTextureKernel < 0 || !context.TryGet<VividLumenDebugFrameData>(out var debug) || !debug.Output.IsValid())
+            if (m_DebugTextureKernel < 0
+                || m_LumenDebugView.Mode == LumenDebugViewMode.None
+                || !context.TryGet<VividDebugViewFrameData>(out var debug)
+                || debug.Category != DebugViewCategory.Lumen
+                || !debug.Output.IsValid())
                 return;
 
             var cmd = context.cmd;
             var shader = m_TraceCompute;
-            var mode = debug.Mode;
+            var mode = m_LumenDebugView.Mode;
             int kernel = m_DebugTextureKernel;
             bool available;
             using var scope = new ProfilingScope(cmd, LumenDebugViewPass.Sampler);
@@ -4864,7 +4868,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     or LumenDebugViewMode.DedicatedReflectionRays
                     or LumenDebugViewMode.Overview
                 && FrameResourceTable.TryGet(context.FrameData, out var frameResources)
-                && frameResources.TryGetTexture(FrameResourceSlots.LumenDebugOutput, out var debugOutput))
+                && frameResources.TryGetTexture(FrameResourceSlots.DebugViewOutput, out var debugOutput))
             {
                 builder.UseTexture(debugOutput, AccessFlags.ReadWrite);
             }
@@ -4983,10 +4987,10 @@ namespace VividRP.Runtime.RenderPass.Core
             var mode = owner.m_LumenDebugView.Mode;
             if (mode is LumenDebugViewMode.ReflectionView or LumenDebugViewMode.DedicatedReflectionRays or LumenDebugViewMode.Overview
                 && data.FrameData != null
-                && data.FrameData.Contains<VividLumenDebugFrameData>())
+                && data.FrameData.Contains<VividDebugViewFrameData>())
             {
-                var debug = data.FrameData.Get<VividLumenDebugFrameData>();
-                if (debug.Output.IsValid())
+                var debug = data.FrameData.Get<VividDebugViewFrameData>();
+                if (debug.Category == DebugViewCategory.Lumen && debug.Output.IsValid())
                 {
                     float exposure = VividRenderingDebugDisplaySettings.Data.lumenDebugExposure;
                     float exposureMultiplier = Mathf.Pow(2f, Mathf.Clamp(float.IsFinite(exposure) ? exposure : 0f, -16f, 16f));

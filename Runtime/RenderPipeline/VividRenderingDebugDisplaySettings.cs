@@ -120,12 +120,37 @@ namespace VividRP.Runtime
         [SerializeField]
         private float m_ReGIRDebugOpacity = DefaultReGIRDebugOpacity;
 
-        [SerializeField]
-        internal LumenDebugViewMode lumenDebugMode;
-        internal bool lumenCaptureVisualizationFeedback;
+        internal const float DefaultDebugViewSliderSplit = 50f;
+        internal const float DefaultDebugViewOverlaySize = 0.35f;
+        internal const float DefaultDebugViewOpacity = 1f;
 
         [SerializeField]
-        internal float lumenDebugExposure;
+        private DebugViewCategory m_DebugViewCategory = DebugViewCategory.None;
+
+        [SerializeField]
+        private DebugViewPresentationMode m_DebugViewPresentationMode = DebugViewPresentationMode.Fullscreen;
+
+        [SerializeField]
+        private float m_DebugViewSliderSplit = DefaultDebugViewSliderSplit;
+
+        [SerializeField]
+        private float m_DebugViewOverlaySize = DefaultDebugViewOverlaySize;
+
+        [SerializeField]
+        private DebugViewOverlayCorner m_DebugViewOverlayCorner = DebugViewOverlayCorner.TopRight;
+
+        [SerializeField]
+        private float m_DebugViewOpacity = DefaultDebugViewOpacity;
+
+        [SerializeField]
+        private OverlayDebugChannelMode m_DebugViewChannelMode = OverlayDebugChannelMode.RGB;
+
+        [SerializeField]
+        private float m_DebugViewExposure;
+
+        [SerializeField]
+        private LumenDebugViewMode m_LumenDebugMode = LumenDebugViewMode.None;
+        internal bool lumenCaptureVisualizationFeedback;
 
         [SerializeField]
         private ReferencedPathTracingTransportDebugMode
@@ -193,6 +218,12 @@ namespace VividRP.Runtime
 
         [SerializeField]
         private float m_MaterialDebugExposure;
+
+        [SerializeField]
+        private GPUDrivenDebugViewMode m_GPUDrivenDebugMode = GPUDrivenDebugViewMode.None;
+
+        [SerializeField]
+        private int m_GPUDrivenDebugHzbMip;
 
         [SerializeField]
         private VisibilityBufferDebugVisualizationMode m_VisibilityBufferDebugMode =
@@ -450,6 +481,146 @@ namespace VividRP.Runtime
             set => m_MaterialDebugExposure = value;
         }
 
+        internal DebugViewCategory debugViewCategory
+        {
+            get => NormalizeDebugViewCategory(m_DebugViewCategory);
+            set
+            {
+                var normalized = NormalizeDebugViewCategory(value);
+                m_DebugViewCategory = normalized;
+                if (normalized == DebugViewCategory.GPUDriven && m_GPUDrivenDebugMode == GPUDrivenDebugViewMode.None)
+                    m_GPUDrivenDebugMode = GPUDrivenDebugViewMode.Overview;
+                else if (normalized == DebugViewCategory.Lumen && m_LumenDebugMode == LumenDebugViewMode.None)
+                    m_LumenDebugMode = LumenDebugViewMode.Overview;
+            }
+        }
+
+        internal DebugViewPresentationMode debugViewPresentationMode
+        {
+            get => NormalizeDebugViewPresentationMode(m_DebugViewPresentationMode);
+            set => m_DebugViewPresentationMode = NormalizeDebugViewPresentationMode(value);
+        }
+
+        internal float debugViewSliderSplit
+        {
+            get => Mathf.Clamp(m_DebugViewSliderSplit, 0f, 100f);
+            set => m_DebugViewSliderSplit = Mathf.Clamp(value, 0f, 100f);
+        }
+
+        internal float debugViewOverlaySize
+        {
+            get => Mathf.Clamp(m_DebugViewOverlaySize, 0.15f, 0.75f);
+            set => m_DebugViewOverlaySize = Mathf.Clamp(value, 0.15f, 0.75f);
+        }
+
+        internal DebugViewOverlayCorner debugViewOverlayCorner
+        {
+            get => NormalizeDebugViewOverlayCorner(m_DebugViewOverlayCorner);
+            set => m_DebugViewOverlayCorner = NormalizeDebugViewOverlayCorner(value);
+        }
+
+        internal float debugViewOpacity
+        {
+            get => Mathf.Clamp01(m_DebugViewOpacity);
+            set => m_DebugViewOpacity = Mathf.Clamp01(value);
+        }
+
+        internal OverlayDebugChannelMode debugViewChannelMode
+        {
+            get => OverlayDebugPass.NormalizeChannelMode(m_DebugViewChannelMode);
+            set => m_DebugViewChannelMode = OverlayDebugPass.NormalizeChannelMode(value);
+        }
+
+        internal float debugViewExposure
+        {
+            get => Mathf.Clamp(m_DebugViewExposure, -16f, 16f);
+            set => m_DebugViewExposure = Mathf.Clamp(value, -16f, 16f);
+        }
+
+        internal LumenDebugViewMode lumenDebugMode
+        {
+            get => m_LumenDebugMode;
+            set
+            {
+                m_LumenDebugMode = value;
+                if (value != LumenDebugViewMode.None)
+                    m_DebugViewCategory = DebugViewCategory.Lumen;
+                else if (m_DebugViewCategory == DebugViewCategory.Lumen)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
+        }
+
+        internal float lumenDebugExposure
+        {
+            get => debugViewExposure;
+            set => debugViewExposure = value;
+        }
+
+        internal GPUDrivenDebugViewMode EffectiveGPUDrivenDebugMode =>
+            debugViewCategory == DebugViewCategory.GPUDriven
+                ? gpuDrivenDebugMode
+                : GPUDrivenDebugViewMode.None;
+
+        internal LumenDebugViewMode EffectiveLumenDebugMode =>
+            debugViewCategory == DebugViewCategory.Lumen
+                ? lumenDebugMode
+                : LumenDebugViewMode.None;
+
+        internal bool HasActiveUnifiedDebugView =>
+            EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.None
+            || EffectiveLumenDebugMode != LumenDebugViewMode.None;
+
+        internal bool IsActiveUnifiedDebugViewOverview =>
+            GPUDrivenDebugViewPass.IsOverview(EffectiveGPUDrivenDebugMode)
+            || LumenDebugViewPass.IsOverview(EffectiveLumenDebugMode);
+
+        internal GPUDrivenDebugViewMode gpuDrivenDebugMode
+        {
+            get => NormalizeGPUDrivenDebugMode(m_GPUDrivenDebugMode);
+            set
+            {
+                var normalized = NormalizeGPUDrivenDebugMode(value);
+                m_GPUDrivenDebugMode = normalized;
+                if (normalized != GPUDrivenDebugViewMode.None)
+                    m_DebugViewCategory = DebugViewCategory.GPUDriven;
+                else if (m_DebugViewCategory == DebugViewCategory.GPUDriven)
+                    m_DebugViewCategory = DebugViewCategory.None;
+                switch (normalized)
+                {
+                    case GPUDrivenDebugViewMode.Instance:
+                        m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.Instance;
+                        break;
+                    case GPUDrivenDebugViewMode.Cluster:
+                        m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.Cluster;
+                        break;
+                    case GPUDrivenDebugViewMode.ClusterLOD:
+                        m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.ClusterLOD;
+                        break;
+                    case GPUDrivenDebugViewMode.Triangle:
+                        m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.Triangle;
+                        break;
+                    case GPUDrivenDebugViewMode.Wireframe:
+                        m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.Wireframe;
+                        break;
+                    case GPUDrivenDebugViewMode.BarycentricCoordinates:
+                        m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.BarycentricCoordinates;
+                        break;
+                }
+            }
+        }
+
+        internal float gpuDrivenDebugExposure
+        {
+            get => debugViewExposure;
+            set => debugViewExposure = value;
+        }
+
+        internal int gpuDrivenDebugHzbMip
+        {
+            get => Mathf.Clamp(m_GPUDrivenDebugHzbMip, 0, GPUDriven.VividGPUDrivenOcclusionHistorySystem.MaxMipCount - 1);
+            set => m_GPUDrivenDebugHzbMip = Mathf.Clamp(value, 0, GPUDriven.VividGPUDrivenOcclusionHistorySystem.MaxMipCount - 1);
+        }
+
         internal VisibilityBufferDebugVisualizationMode visibilityBufferDebugMode
         {
             get => NormalizeVisibilityBufferDebugMode(m_VisibilityBufferDebugMode);
@@ -624,7 +795,15 @@ namespace VividRP.Runtime
             || m_ClusterDebugMode != ClusterDebugMode.VisualizeOpaque
             || !Mathf.Approximately(m_ClusterDebugDistance, 1f)
             || reGIRDebugMode != DefaultReGIRDebugMode
-            || lumenDebugMode != LumenDebugViewMode.None
+            || m_DebugViewCategory != DebugViewCategory.None
+            || m_DebugViewPresentationMode != DebugViewPresentationMode.Fullscreen
+            || !Mathf.Approximately(m_DebugViewSliderSplit, DefaultDebugViewSliderSplit)
+            || !Mathf.Approximately(m_DebugViewOverlaySize, DefaultDebugViewOverlaySize)
+            || m_DebugViewOverlayCorner != DebugViewOverlayCorner.TopRight
+            || !Mathf.Approximately(m_DebugViewOpacity, DefaultDebugViewOpacity)
+            || m_DebugViewChannelMode != OverlayDebugChannelMode.RGB
+            || !Mathf.Approximately(m_DebugViewExposure, 0f)
+            || m_LumenDebugMode != LumenDebugViewMode.None
             || lumenCaptureVisualizationFeedback
             || !Mathf.Approximately(m_ReGIRDebugOpacity, DefaultReGIRDebugOpacity)
             || referencedPathTracingTransportDebugMode
@@ -650,6 +829,8 @@ namespace VividRP.Runtime
             || channelMode != OverlayDebugChannelMode.RGB
             || m_MaterialDebugMode != MaterialDebugVisualizationMode.None
             || !Mathf.Approximately(m_MaterialDebugExposure, 0f)
+            || m_GPUDrivenDebugMode != GPUDrivenDebugViewMode.None
+            || m_GPUDrivenDebugHzbMip != 0
             || m_VisibilityBufferDebugMode != VisibilityBufferDebugVisualizationMode.Cluster
             || !Mathf.Approximately(m_VisibilityBufferDebugExposure, 0f)
             || !Mathf.Approximately(
@@ -687,9 +868,16 @@ namespace VividRP.Runtime
             m_ClusterDebugDistance = 1f;
             m_ReGIRDebugMode = DefaultReGIRDebugMode;
             m_ReGIRDebugOpacity = DefaultReGIRDebugOpacity;
-            lumenDebugMode = LumenDebugViewMode.None;
+            m_DebugViewCategory = DebugViewCategory.None;
+            m_DebugViewPresentationMode = DebugViewPresentationMode.Fullscreen;
+            m_DebugViewSliderSplit = DefaultDebugViewSliderSplit;
+            m_DebugViewOverlaySize = DefaultDebugViewOverlaySize;
+            m_DebugViewOverlayCorner = DebugViewOverlayCorner.TopRight;
+            m_DebugViewOpacity = DefaultDebugViewOpacity;
+            m_DebugViewChannelMode = OverlayDebugChannelMode.RGB;
+            m_DebugViewExposure = 0f;
+            m_LumenDebugMode = LumenDebugViewMode.None;
             lumenCaptureVisualizationFeedback = false;
-            lumenDebugExposure = 0f;
             m_ReferencedPathTracingTransportDebugMode =
                 DefaultReferencedPathTracingTransportDebugMode;
             m_ReferencedPathTracingEnvironmentDebugMode =
@@ -713,6 +901,8 @@ namespace VividRP.Runtime
             m_ChannelMode = OverlayDebugChannelMode.RGB;
             m_MaterialDebugMode = MaterialDebugVisualizationMode.None;
             m_MaterialDebugExposure = 0f;
+            m_GPUDrivenDebugMode = GPUDrivenDebugViewMode.None;
+            m_GPUDrivenDebugHzbMip = 0;
             m_VisibilityBufferDebugMode = VisibilityBufferDebugVisualizationMode.Cluster;
             m_VisibilityBufferDebugExposure = 0f;
             m_VisibilityBufferWireframeThickness =
@@ -763,6 +953,36 @@ namespace VividRP.Runtime
                 and <= TerrainRuntimeVirtualTextureDebugMode.ResolvedSurface
                     ? value
                     : TerrainRuntimeVirtualTextureDebugMode.None;
+        }
+
+        private static DebugViewCategory NormalizeDebugViewCategory(DebugViewCategory value)
+        {
+            return value is >= DebugViewCategory.None and <= DebugViewCategory.Lumen
+                ? value
+                : DebugViewCategory.None;
+        }
+
+        private static DebugViewPresentationMode NormalizeDebugViewPresentationMode(DebugViewPresentationMode value)
+        {
+            return value is >= DebugViewPresentationMode.Fullscreen and <= DebugViewPresentationMode.Overlay
+                ? value
+                : DebugViewPresentationMode.Fullscreen;
+        }
+
+        private static DebugViewOverlayCorner NormalizeDebugViewOverlayCorner(DebugViewOverlayCorner value)
+        {
+            return value is >= DebugViewOverlayCorner.TopRight and <= DebugViewOverlayCorner.BottomLeft
+                ? value
+                : DebugViewOverlayCorner.TopRight;
+        }
+
+        private static GPUDrivenDebugViewMode NormalizeGPUDrivenDebugMode(
+            GPUDrivenDebugViewMode value)
+        {
+            return value is >= GPUDrivenDebugViewMode.None
+                and <= GPUDrivenDebugViewMode.VisibilityDepth
+                    ? value
+                    : GPUDrivenDebugViewMode.None;
         }
 
         private static VisibilityBufferDebugVisualizationMode NormalizeVisibilityBufferDebugMode(
@@ -1056,6 +1276,72 @@ namespace VividRP.Runtime
                 tooltip = "Exposure compensation applied to HDR material debug values."
             };
 
+            public static readonly NameAndTooltip DebugViewCategoryLabel = new()
+            {
+                name = "Category",
+                tooltip = "Select which subsystem produces the active zero-graph-edit debug view (mutually exclusive)."
+            };
+
+            public static readonly NameAndTooltip DebugViewPresentationModeLabel = new()
+            {
+                name = "Display Mode",
+                tooltip = "Choose how the debug view is composited over the rendered frame: Fullscreen, Slider split-compare, or corner Overlay (PiP)."
+            };
+
+            public static readonly NameAndTooltip DebugViewSliderSplitLabel = new()
+            {
+                name = "Slider Split (%)",
+                tooltip = "Horizontal split position (0% = full debug view, 100% = full normal scene)."
+            };
+
+            public static readonly NameAndTooltip DebugViewOverlayCornerLabel = new()
+            {
+                name = "Overlay Corner",
+                tooltip = "Screen corner where the Picture-in-Picture overlay is anchored."
+            };
+
+            public static readonly NameAndTooltip DebugViewOverlaySizeLabel = new()
+            {
+                name = "Overlay Size",
+                tooltip = "Fraction of the viewport covered by the Picture-in-Picture debug overlay."
+            };
+
+            public static readonly NameAndTooltip DebugViewOpacityLabel = new()
+            {
+                name = "Opacity",
+                tooltip = "Blend opacity of the debug view over the normal rendered scene."
+            };
+
+            public static readonly NameAndTooltip DebugViewChannelModeLabel = new()
+            {
+                name = "Channel",
+                tooltip = "Isolate RGB or an individual R/G/B/A channel from the active debug view."
+            };
+
+            public static readonly NameAndTooltip DebugViewExposureLabel = new()
+            {
+                name = "Exposure (EV)",
+                tooltip = "Exposure compensation applied to the active debug view."
+            };
+
+            public static readonly NameAndTooltip GPUDrivenDebugView = new()
+            {
+                name = "View",
+                tooltip = "Visualize GPUDriven VisibilityBuffer, LOD, rasterizer paths, Nanite Tessellation, and HZB directly after post-processing without editing RenderGraph."
+            };
+
+            public static readonly NameAndTooltip GPUDrivenDebugExposure = new()
+            {
+                name = "Exposure (EV)",
+                tooltip = "Exposure compensation applied to the GPUDriven debug view."
+            };
+
+            public static readonly NameAndTooltip GPUDrivenDebugHzbMip = new()
+            {
+                name = "HZB Mip Level",
+                tooltip = "Mip level sampled from the current frame occluder depth pyramid (HZB)."
+            };
+
             public static readonly NameAndTooltip VisibilityBufferDebugMode = new()
             {
                 name = "Mode",
@@ -1201,15 +1487,15 @@ namespace VividRP.Runtime
                     opened = true,
                 };
 
+                root.children.Add(CreateUnifiedDebugViewFoldout(data));
+                root.children.Add(CreateGPUDrivenToolsFoldout(data));
                 root.children.Add(CreateClusterFoldout(data));
                 root.children.Add(CreateReGIRFoldout(data));
-                root.children.Add(CreateLumenFoldout(data));
                 root.children.Add(
                     CreateReferencedPathTracingFoldout(data));
                 root.children.Add(CreateExposureFoldout(data));
                 root.children.Add(CreateOverlayFoldout(data));
                 root.children.Add(CreateMaterialFoldout(data));
-                root.children.Add(CreateVisibilityBufferFoldout(data));
                 root.children.Add(CreateVirtualShadowMapFoldout(data));
                 root.children.Add(new DebugUI.BoolField
                 {
@@ -1224,35 +1510,152 @@ namespace VividRP.Runtime
                 return root;
             }
 
-            private static DebugUI.Foldout CreateLumenFoldout(VividRenderingDebugSettingsData data)
+            private static DebugUI.Foldout CreateUnifiedDebugViewFoldout(VividRenderingDebugSettingsData data)
             {
-                var foldout = new DebugUI.Foldout { displayName = "Lumen Debug Views" };
+                var foldout = new DebugUI.Foldout
+                {
+                    displayName = "Debug View",
+                    opened = true,
+                };
+
                 foldout.children.Add(CreateEnumField(
+                    Strings.DebugViewCategoryLabel,
+                    () => data.debugViewCategory,
+                    value => data.debugViewCategory = value));
+
+                var gpuDrivenViewField = CreateEnumField(
+                    Strings.GPUDrivenDebugView,
+                    () => data.gpuDrivenDebugMode,
+                    value => data.gpuDrivenDebugMode = value);
+                gpuDrivenViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.GPUDriven;
+                foldout.children.Add(gpuDrivenViewField);
+
+                var lumenViewField = CreateEnumField(
                     new NameAndTooltip { name = "View", tooltip = "Visualize realtime GI and its tracing data after post-processing." },
-                    () => data.lumenDebugMode, value => data.lumenDebugMode = value));
+                    () => data.lumenDebugMode,
+                    value => data.lumenDebugMode = value);
+                lumenViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Lumen;
+                foldout.children.Add(lumenViewField);
+
+                foldout.children.Add(new DebugUI.Value
+                {
+                    displayName = "Legend",
+                    getter = () => GetActiveUnifiedDebugViewLegend(data),
+                    isHiddenCallback = () => !data.HasActiveUnifiedDebugView,
+                });
+
+                var presentationField = CreateEnumField(
+                    Strings.DebugViewPresentationModeLabel,
+                    () => data.debugViewPresentationMode,
+                    value => data.debugViewPresentationMode = value);
+                presentationField.isHiddenCallback = () =>
+                    !data.HasActiveUnifiedDebugView || data.IsActiveUnifiedDebugViewOverview;
+                foldout.children.Add(presentationField);
+
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.DebugViewSliderSplitLabel,
+                    getter = () => data.debugViewSliderSplit,
+                    setter = value => data.debugViewSliderSplit = value,
+                    min = () => 0f,
+                    max = () => 100f,
+                    isHiddenCallback = () =>
+                        !data.HasActiveUnifiedDebugView
+                        || data.IsActiveUnifiedDebugViewOverview
+                        || data.debugViewPresentationMode != DebugViewPresentationMode.Slider,
+                });
+
+                var overlayCornerField = CreateEnumField(
+                    Strings.DebugViewOverlayCornerLabel,
+                    () => data.debugViewOverlayCorner,
+                    value => data.debugViewOverlayCorner = value);
+                overlayCornerField.isHiddenCallback = () =>
+                    !data.HasActiveUnifiedDebugView
+                    || data.IsActiveUnifiedDebugViewOverview
+                    || data.debugViewPresentationMode != DebugViewPresentationMode.Overlay;
+                foldout.children.Add(overlayCornerField);
+
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.DebugViewOverlaySizeLabel,
+                    getter = () => data.debugViewOverlaySize,
+                    setter = value => data.debugViewOverlaySize = value,
+                    min = () => 0.15f,
+                    max = () => 0.75f,
+                    isHiddenCallback = () =>
+                        !data.HasActiveUnifiedDebugView
+                        || data.IsActiveUnifiedDebugViewOverview
+                        || data.debugViewPresentationMode != DebugViewPresentationMode.Overlay,
+                });
+
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.DebugViewOpacityLabel,
+                    getter = () => data.debugViewOpacity,
+                    setter = value => data.debugViewOpacity = value,
+                    min = () => 0f,
+                    max = () => 1f,
+                    isHiddenCallback = () => !data.HasActiveUnifiedDebugView,
+                });
+
+                var channelField = CreateEnumField(
+                    Strings.DebugViewChannelModeLabel,
+                    () => data.debugViewChannelMode,
+                    value => data.debugViewChannelMode = value);
+                channelField.isHiddenCallback = () => !data.HasActiveUnifiedDebugView;
+                foldout.children.Add(channelField);
+
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.DebugViewExposureLabel,
+                    getter = () => data.debugViewExposure,
+                    setter = value => data.debugViewExposure = value,
+                    min = () => -16f,
+                    max = () => 16f,
+                    isHiddenCallback = () => !data.HasActiveUnifiedDebugView,
+                });
+
+                // Category-specific parameters
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    nameAndTooltip = Strings.VisibilityBufferWireframeThickness,
+                    getter = () => data.visibilityBufferWireframeThickness,
+                    setter = value => data.visibilityBufferWireframeThickness = value,
+                    min = () => 0.5f,
+                    max = () => 50f,
+                    isHiddenCallback = () =>
+                        data.EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.Wireframe,
+                });
+                foldout.children.Add(new DebugUI.IntField
+                {
+                    nameAndTooltip = Strings.GPUDrivenDebugHzbMip,
+                    getter = () => data.gpuDrivenDebugHzbMip,
+                    setter = value => data.gpuDrivenDebugHzbMip = value,
+                    min = () => 0,
+                    max = () => GPUDrivenDebugViewPass.MaxHzbMipLevel,
+                    isHiddenCallback = () =>
+                        data.EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.OccluderDepthPyramid
+                        && data.EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.Overview,
+                });
                 foldout.children.Add(new DebugUI.BoolField
                 {
                     displayName = "Capture Visualization Feedback",
                     tooltip = "Keep recording page accesses. Lumen Scene and Surface Cache also record high-resolution requests to the actual resident page.",
                     getter = () => data.lumenCaptureVisualizationFeedback,
                     setter = value => data.lumenCaptureVisualizationFeedback = value,
+                    isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.Lumen,
                 });
-                foldout.children.Add(new DebugUI.FloatField
-                {
-                    displayName = "Exposure (EV)",
-                    getter = () => data.lumenDebugExposure,
-                    setter = value => data.lumenDebugExposure = value,
-                    min = () => -16f,
-                    max = () => 16f,
-                    isHiddenCallback = () => data.lumenDebugMode == LumenDebugViewMode.None,
-                });
-                foldout.children.Add(new DebugUI.Value
-                {
-                    displayName = "Legend",
-                    getter = () => LumenDebugViewPass.ModeDescription(data.lumenDebugMode),
-                    isHiddenCallback = () => data.lumenDebugMode == LumenDebugViewMode.None,
-                });
+
                 return foldout;
+            }
+
+            private static object GetActiveUnifiedDebugViewLegend(VividRenderingDebugSettingsData data)
+            {
+                if (data.debugViewCategory == DebugViewCategory.GPUDriven)
+                    return GPUDrivenDebugViewPass.ModeDescription(data.EffectiveGPUDrivenDebugMode);
+                if (data.debugViewCategory == DebugViewCategory.Lumen)
+                    return LumenDebugViewPass.ModeDescription(data.EffectiveLumenDebugMode);
+                return string.Empty;
             }
 
             private static DebugUI.Foldout CreateClusterFoldout(VividRenderingDebugSettingsData data)
@@ -1523,36 +1926,14 @@ namespace VividRP.Runtime
                 return foldout;
             }
 
-            private static DebugUI.Foldout CreateVisibilityBufferFoldout(VividRenderingDebugSettingsData data)
+            private static DebugUI.Foldout CreateGPUDrivenToolsFoldout(VividRenderingDebugSettingsData data)
             {
                 var foldout = new DebugUI.Foldout
                 {
-                    displayName = Strings.VisibilityBufferName,
-                    opened = true,
+                    displayName = "GPU Driven Tools & Status",
+                    opened = false,
                 };
 
-                foldout.children.Add(CreateEnumField(
-                    Strings.VisibilityBufferDebugMode,
-                    () => data.visibilityBufferDebugMode,
-                    value => data.visibilityBufferDebugMode = value));
-                foldout.children.Add(new DebugUI.FloatField
-                {
-                    nameAndTooltip = Strings.VisibilityBufferDebugExposure,
-                    getter = () => data.visibilityBufferDebugExposure,
-                    setter = value => data.visibilityBufferDebugExposure = value,
-                    min = () => -16f,
-                    max = () => 16f,
-                });
-                foldout.children.Add(new DebugUI.FloatField
-                {
-                    nameAndTooltip = Strings.VisibilityBufferWireframeThickness,
-                    getter = () => data.visibilityBufferWireframeThickness,
-                    setter = value => data.visibilityBufferWireframeThickness = value,
-                    min = () => 0.1f,
-                    isHiddenCallback = () =>
-                        data.visibilityBufferDebugMode
-                            != VisibilityBufferDebugVisualizationMode.Wireframe,
-                });
                 foldout.children.Add(new DebugUI.BoolField
                 {
                     nameAndTooltip = Strings.ForceMeshletCullingFromMainCamera,
@@ -1565,7 +1946,41 @@ namespace VividRP.Runtime
                     getter = GetGPUDrivenOcclusionObservationStatus,
                     isHiddenCallback = () => !data.forceMeshletCullingFromMainCamera,
                 });
+                foldout.children.Add(new DebugUI.Value
+                {
+                    displayName = "Pipeline Features",
+                    getter = GPUDrivenDebugViewPass.GetRuntimeFeaturesSummary,
+                });
+                foldout.children.Add(new DebugUI.Value
+                {
+                    displayName = "Scene Geometry",
+                    getter = GetGPUDrivenSceneGeometrySummary,
+                });
+                foldout.children.Add(new DebugUI.Value
+                {
+                    displayName = "Texture Backend",
+                    getter = GetGPUDrivenTextureBackendSummary,
+                });
                 return foldout;
+            }
+
+            private static object GetGPUDrivenSceneGeometrySummary()
+            {
+                var stats = GPUDriven.VividGPUDrivenStatsRegistry.LastStats;
+                if (!stats.IsAvailable)
+                    return string.IsNullOrEmpty(stats.StatusMessage) ? "Inactive" : stats.StatusMessage;
+
+                return $"{stats.InstanceCount} inst | {stats.MeshletCount} meshlets | {stats.MeshLODNodeCount} LOD nodes | {stats.MaterialCount} mats";
+            }
+
+            private static object GetGPUDrivenTextureBackendSummary()
+            {
+                var stats = GPUDriven.VividGPUDrivenStatsRegistry.LastStats;
+                if (!stats.IsAvailable)
+                    return "Inactive";
+
+                string name = string.IsNullOrEmpty(stats.TextureBackendName) ? "Unknown" : stats.TextureBackendName;
+                return stats.TextureBackendAvailable ? $"{name} (Ready)" : $"{name} (Unavailable)";
             }
 
             private static object GetGPUDrivenOcclusionObservationStatus()

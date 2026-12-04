@@ -18,6 +18,7 @@ namespace VividRP.Runtime.RenderPass.Core
         ExperimentalMeshShader = 1,
     }
 
+    [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
     public class VisibilityBufferPass : UnsafePass
     {
         internal const string VisibilityBufferShaderName = "Hidden/VividRP/GPUDriven/VisibilityBufferPass";
@@ -150,6 +151,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly VividMeshShaderDispatch[] m_MeshShaderDispatchBatch =
             new VividMeshShaderDispatch[(int)VividRendererListID.Count];
         private readonly MaterialPropertyBlock m_DrawProperties = new MaterialPropertyBlock();
+        private readonly GPUDrivenDebugViewPass m_GPUDrivenDebugView = new();
         private readonly float[] m_VirtualTextureSpaceParams = new float[VirtualTextureSpaceShaderParams.IntCount];
         private readonly float[] m_VirtualTextureMipOffsets = new float[VirtualTextureFeedbackProcessor.MaxMipCount];
         private readonly Vector4[] m_VirtualTextureLayerFallbacks = new Vector4[VTStackDesc.MaxLayerCount];
@@ -198,6 +200,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_InitPatchSplitArgsKernel = -1;
         private int m_PatchSplitKernel = -1;
         private int m_InitVisiblePatchesArgsKernel = -1;
+        private int m_VisibilityWidth;
+        private int m_VisibilityHeight;
         private int m_OccluderWidth;
         private int m_OccluderHeight;
         private int m_OccluderTextureWidth;
@@ -361,6 +365,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 ConfigureMaterial(material, (VividRendererListID)rendererListIndex);
                 m_Materials[rendererListIndex] = material;
             }
+
+            m_GPUDrivenDebugView.Create();
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -439,6 +445,24 @@ namespace VividRP.Runtime.RenderPass.Core
             PrepareOcclusionResources(gpuDrivenFrameData, width, height);
             PrepareSoftwareRasterResources(gpuDrivenFrameData, width, height);
             PrepareNaniteTessellationResources(cameraData, gpuDrivenFrameData, width, height);
+
+            m_VisibilityWidth = width;
+            m_VisibilityHeight = height;
+            GPUDrivenDebugViewPass.ReportFrameCapabilities(
+                m_OcclusionCullingEnabled,
+                m_OccluderMipCount,
+                m_SoftwareRasterEnabled,
+                m_NaniteTessellationEnabled,
+                m_RasterizationPath == VisibilityBufferRasterizationPath.ExperimentalMeshShader
+                    && HasMeshShaderCompatibleTargets()
+                    && AreMeshShaderObjectsValid());
+            m_GPUDrivenDebugView.Prepare(
+                this,
+                frameData,
+                cameraData,
+                width,
+                height,
+                VividRenderingDebugDisplaySettings.Data.EffectiveGPUDrivenDebugMode);
         }
 
         public override void Record(UnsafePassContext context)
@@ -477,54 +501,95 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 if (hasGPUDrivenDraws)
                 {
-                    DrawRendererListsAndSoftwareRaster(
+                    ExecuteVisibilityAndOcclusion(
                         nativeCmd,
                         visibleMeshletRenderRequestsBuffer,
                         visibleMeshletIndirectArgsBuffer,
-                        m_SwVisibleMeshletRenderRequestsBuffer,
-                        m_SwVisibleMeshletCounterBuffer,
-                        m_SwVisibleMeshletIndirectDispatchArgsBuffer,
                         system,
                         virtualTextureReady,
-                        virtualTextureBinding);
+                        in virtualTextureBinding);
                 }
 
-                if (!hasGPUDrivenDraws)
-                    return;
-
-                if (m_OcclusionObservationMode)
+                if (m_GPUDrivenDebugView.Mode != GPUDrivenDebugViewMode.None)
                 {
-                    ExecuteOcclusionRecovery(
+                    bool meshShaderActive =
+                        m_RasterizationPath == VisibilityBufferRasterizationPath.ExperimentalMeshShader
+                        && HasMeshShaderCompatibleTargets()
+                        && AreMeshShaderObjectsValid();
+                    m_GPUDrivenDebugView.Record(
                         nativeCmd,
-                        system,
-                        virtualTextureReady,
-                        virtualTextureBinding);
-                    return;
+                        context,
+                        m_VisibilityBuffer,
+                        m_Depth,
+                        m_CurrentOccluderDepthPyramid,
+                        m_OccluderWidth,
+                        m_OccluderHeight,
+                        m_OccluderTextureWidth,
+                        m_OccluderTextureHeight,
+                        m_OccluderMipCount,
+                        m_VisibilityWidth,
+                        m_VisibilityHeight,
+                        m_SoftwareRasterEnabled,
+                        m_SwRasterMaxClusterPixels,
+                        meshShaderActive,
+                        m_NaniteTessellationEnabled,
+                        in m_VisibilityViewProjectionMatrix,
+                        system);
                 }
+            }
+        }
 
-                if (!CanGenerateCurrentOccluderDepthPyramid(system))
-                    return;
+        private void ExecuteVisibilityAndOcclusion(
+            CommandBuffer nativeCmd,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer visibleMeshletIndirectArgsBuffer,
+            VividGPUDrivenSystem system,
+            bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding)
+        {
+            DrawRendererListsAndSoftwareRaster(
+                nativeCmd,
+                visibleMeshletRenderRequestsBuffer,
+                visibleMeshletIndirectArgsBuffer,
+                m_SwVisibleMeshletRenderRequestsBuffer,
+                m_SwVisibleMeshletCounterBuffer,
+                m_SwVisibleMeshletIndirectDispatchArgsBuffer,
+                system,
+                virtualTextureReady,
+                virtualTextureBinding);
 
-                GenerateCurrentOccluderDepthPyramid(nativeCmd);
-                VividGPUDrivenOcclusionHistorySystem.CommitCurrent(
-                    m_Camera,
-                    m_OccluderDepthPyramidHistory,
-                    m_CurrentViewProjectionMatrix,
-                    m_OccluderWidth,
-                    m_OccluderHeight,
-                    m_OccluderTextureWidth,
-                    m_OccluderTextureHeight,
-                    m_OccluderMipCount);
-
-                if (!m_OcclusionHistoryValid)
-                    return;
-
+            if (m_OcclusionObservationMode)
+            {
                 ExecuteOcclusionRecovery(
                     nativeCmd,
                     system,
                     virtualTextureReady,
                     virtualTextureBinding);
+                return;
             }
+
+            if (!CanGenerateCurrentOccluderDepthPyramid(system))
+                return;
+
+            GenerateCurrentOccluderDepthPyramid(nativeCmd);
+            VividGPUDrivenOcclusionHistorySystem.CommitCurrent(
+                m_Camera,
+                m_OccluderDepthPyramidHistory,
+                m_CurrentViewProjectionMatrix,
+                m_OccluderWidth,
+                m_OccluderHeight,
+                m_OccluderTextureWidth,
+                m_OccluderTextureHeight,
+                m_OccluderMipCount);
+
+            if (!m_OcclusionHistoryValid)
+                return;
+
+            ExecuteOcclusionRecovery(
+                nativeCmd,
+                system,
+                virtualTextureReady,
+                virtualTextureBinding);
         }
 
         public override void Dispose()
@@ -563,6 +628,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_Materials[materialIndex] = null;
             }
             DisposeProgrammableSlabMaterials();
+            m_GPUDrivenDebugView.Dispose();
         }
 
         private void PrepareOcclusionResources(

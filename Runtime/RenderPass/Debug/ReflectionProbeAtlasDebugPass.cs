@@ -12,6 +12,7 @@ namespace VividRP.Runtime.RenderPass.Core
         Slot = 2,
     }
 
+    [System.Obsolete("Use RenderingDebugger -> Debug View -> Reflection Probes instead (works without editing RenderGraph).")]
     public sealed class ReflectionProbeAtlasDebugPass : RasterPass
     {
         internal const string ReflectionProbeAtlasDebugShaderName = "Hidden/VividRP/ReflectionProbeAtlasDebug";

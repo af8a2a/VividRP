@@ -346,10 +346,10 @@ namespace VividRP.Runtime
 
         internal ReGIRDebugVisualizationMode reGIRDebugMode
         {
-            get => ReGIRDebugPass.NormalizeVisualizationMode(m_ReGIRDebugMode);
+            get => DeferredDebugViewPass.NormalizeReGIRVisualizationMode(m_ReGIRDebugMode);
             set
             {
-                var normalized = ReGIRDebugPass.NormalizeVisualizationMode(value);
+                var normalized = DeferredDebugViewPass.NormalizeReGIRVisualizationMode(value);
                 m_ReGIRDebugMode = normalized;
                 if (normalized != ReGIRDebugVisualizationMode.None)
                     m_DebugViewCategory = DebugViewCategory.ReGIR;
@@ -768,10 +768,10 @@ namespace VividRP.Runtime
 
         internal ReflectionProbeAtlasDebugMode reflectionProbeAtlasDebugMode
         {
-            get => ReflectionProbeAtlasDebugPass.NormalizeDebugMode(m_ReflectionProbeAtlasDebugMode);
+            get => ReflectionProbeAtlasDebugViewPass.NormalizeDebugMode(m_ReflectionProbeAtlasDebugMode);
             set
             {
-                var normalized = ReflectionProbeAtlasDebugPass.NormalizeDebugMode(value);
+                var normalized = ReflectionProbeAtlasDebugViewPass.NormalizeDebugMode(value);
                 m_ReflectionProbeAtlasDebugMode = normalized;
                 if (normalized != ReflectionProbeAtlasDebugMode.None)
                     m_DebugViewCategory = DebugViewCategory.ReflectionProbes;
@@ -2105,8 +2105,8 @@ namespace VividRP.Runtime
             {
                 var foldout = new DebugUI.Foldout
                 {
-                    displayName = Strings.OverlayName,
-                    opened = true,
+                    displayName = "Custom Port Overlay (Graph Node)",
+                    opened = false,
                 };
 
                 foldout.children.Add(new DebugUI.FloatField
@@ -2353,8 +2353,8 @@ namespace VividRP.Runtime
             {
                 var foldout = new DebugUI.Foldout
                 {
-                    displayName = Strings.SliderName,
-                    opened = true,
+                    displayName = "Custom Port Slider (Graph Node)",
+                    opened = false,
                 };
 
                 foldout.children.Add(new DebugUI.FloatField

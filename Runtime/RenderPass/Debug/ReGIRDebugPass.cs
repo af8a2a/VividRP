@@ -13,6 +13,7 @@ namespace VividRP.Runtime.RenderPass.Core
         ReservoirWeight = 3,
     }
 
+    [System.Obsolete("Use RenderingDebugger -> Debug View -> ReGIR instead (works without editing RenderGraph).")]
     public sealed class ReGIRDebugPass : RasterPass
     {
         internal const string ReGIRDebugShaderName = "Hidden/VividRP/ReGIRDebug";

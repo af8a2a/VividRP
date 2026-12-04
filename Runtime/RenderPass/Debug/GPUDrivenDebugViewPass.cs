@@ -46,6 +46,7 @@ namespace VividRP.Runtime.RenderPass.Core
     // without editing RenderGraph (.vrdg) assets. FinalBlit composites DebugViewOutput via DebugViewPresenter.
     internal sealed class GPUDrivenDebugViewPass
     {
+        internal const string VisibilityBufferDebugShaderName = "Hidden/VividRP/VisibilityBufferDebug";
         internal static readonly ProfilingSampler Sampler = new(nameof(GPUDrivenDebugViewPass));
 
         private const int GPUDrivenDebugShaderPassIndex = 1;
@@ -157,11 +158,11 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
             var shader = resources?.VisibilityBufferDebugShader;
-            shader ??= Shader.Find(VisibilityBufferDebugPass.VisibilityBufferDebugShaderName);
+            shader ??= Shader.Find(VisibilityBufferDebugShaderName);
             if (shader == null)
             {
                 Debug.LogWarning(
-                    $"[VividRP] Could not find shader '{VisibilityBufferDebugPass.VisibilityBufferDebugShaderName}' for {nameof(GPUDrivenDebugViewPass)}.");
+                    $"[VividRP] Could not find shader '{VisibilityBufferDebugShaderName}' for {nameof(GPUDrivenDebugViewPass)}.");
                 return;
             }
 

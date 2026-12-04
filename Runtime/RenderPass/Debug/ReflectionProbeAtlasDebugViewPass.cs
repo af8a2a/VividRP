@@ -12,6 +12,7 @@ namespace VividRP.Runtime.RenderPass.Core
     /// </summary>
     internal sealed class ReflectionProbeAtlasDebugViewPass
     {
+        internal const string ReflectionProbeAtlasDebugShaderName = "Hidden/VividRP/ReflectionProbeAtlasDebug";
         private static readonly ProfilingSampler s_Sampler = new(nameof(ReflectionProbeAtlasDebugViewPass));
 
         private static readonly int s_ReflectionAtlasId = Shader.PropertyToID("_ReflectionAtlas");
@@ -51,7 +52,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
             var shader = resources?.ReflectionProbeAtlasDebugShader
-                ?? Shader.Find(ReflectionProbeAtlasDebugPass.ReflectionProbeAtlasDebugShaderName);
+                ?? Shader.Find(ReflectionProbeAtlasDebugShaderName);
             if (shader != null)
                 m_Material = CoreUtils.CreateEngineMaterial(shader);
         }
@@ -114,10 +115,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 out Vector4 scaleOffset);
             bool hasScaleOffset = atlasAvailable && scaleOffset.x > 0f && scaleOffset.y > 0f;
 
-            int resolvedSlice = ReflectionProbeAtlasDebugPass.ResolveIndex(
+            int resolvedSlice = ResolveIndex(
                 settings != null ? settings.reflectionProbeAtlasArraySlice : 0,
                 sliceCount);
-            int resolvedMip = ReflectionProbeAtlasDebugPass.ResolveIndex(
+            int resolvedMip = ResolveIndex(
                 settings != null ? settings.reflectionProbeAtlasMipLevel : 0,
                 mipCount);
             float exposure = settings != null ? settings.debugViewExposure : 0f;
@@ -143,6 +144,22 @@ namespace VividRP.Runtime.RenderPass.Core
                 CoreUtils.DrawFullScreen(cmd, m_Material, m_PropertyBlock, 0);
                 debug.Produced = true;
             }
+        }
+
+        internal static ReflectionProbeAtlasDebugMode NormalizeDebugMode(ReflectionProbeAtlasDebugMode mode)
+        {
+            return mode switch
+            {
+                ReflectionProbeAtlasDebugMode.None => ReflectionProbeAtlasDebugMode.None,
+                ReflectionProbeAtlasDebugMode.Atlas => ReflectionProbeAtlasDebugMode.Atlas,
+                ReflectionProbeAtlasDebugMode.Slot => ReflectionProbeAtlasDebugMode.Slot,
+                _ => ReflectionProbeAtlasDebugMode.None,
+            };
+        }
+
+        internal static int ResolveIndex(int requestedIndex, int count)
+        {
+            return Mathf.Clamp(requestedIndex, 0, Mathf.Max(0, count - 1));
         }
 
         internal void Dispose()

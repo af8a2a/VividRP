@@ -16,6 +16,7 @@ namespace VividRP.Runtime.RenderPass.Core
         HistogramView = 3,
     }
 
+    [System.Obsolete("Use RenderingDebugger -> Debug View -> Exposure instead (works without editing RenderGraph).")]
     public sealed class ExposureDebugPass : UnsafePass
     {
         internal const string ExposureDebugShaderName = "Hidden/VividRP/Debug/Exposure";

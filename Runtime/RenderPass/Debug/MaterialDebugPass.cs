@@ -209,6 +209,7 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Record(RasterPassContext context)
         {
             if (m_ShouldSkipExecution
+                || (context.TryGet<VividDebugViewFrameData>(out var unifiedDebug) && unifiedDebug.Produced)
                 || m_Material == null
                 || !AreTextureHandlesValid())
             {

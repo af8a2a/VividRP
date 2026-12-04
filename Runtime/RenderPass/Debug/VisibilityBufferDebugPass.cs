@@ -21,6 +21,7 @@ namespace VividRP.Runtime.RenderPass.Core
         Attributes0Error = 1,
     }
 
+    [System.Obsolete("Use RenderingDebugger -> Debug View -> GPU Driven instead (works without editing RenderGraph).")]
     public sealed class VisibilityBufferDebugPass : RasterPass
     {
         internal const string VisibilityBufferDebugShaderName = "Hidden/VividRP/VisibilityBufferDebug";

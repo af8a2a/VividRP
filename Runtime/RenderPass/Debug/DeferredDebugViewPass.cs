@@ -28,6 +28,8 @@ namespace VividRP.Runtime.RenderPass.Core
     /// </summary>
     internal sealed class DeferredDebugViewPass
     {
+        internal const string VirtualTextureVisualizationShaderName = "Hidden/VividRP/VirtualTextureVisualization";
+        internal const string ReGIRDebugShaderName = "Hidden/VividRP/ReGIRDebug";
         private const int MaterialFeatureTileSize = 8;
         private const int BigTileMaxLightCount = 511;
         private const int ClusterDebugPassIndex = 0;
@@ -196,9 +198,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ClusterDebugMaterial = CreateOptionalMaterial(
                 resources?.ClusterDebugShader ?? Shader.Find(ClusterDebugPass.ClusterDebugShaderName));
             m_VTDebugMaterial = CreateOptionalMaterial(
-                Shader.Find(VirtualTextureVisualizationPass.VirtualTextureVisualizationShaderName));
+                Shader.Find(VirtualTextureVisualizationShaderName));
             m_ReGIRDebugMaterial = CreateOptionalMaterial(
-                resources?.ReGIRDebugShader ?? Shader.Find(ReGIRDebugPass.ReGIRDebugShaderName));
+                resources?.ReGIRDebugShader ?? Shader.Find(ReGIRDebugShaderName));
         }
 
         internal void Prepare(
@@ -583,10 +585,10 @@ namespace VividRP.Runtime.RenderPass.Core
             int gpuDrivenAllocationId = VividGPUDrivenSystem.TryGetVirtualTextureAllocationId(out int allocationId)
                 ? allocationId
                 : 0;
-            VirtualTextureVisualizationTarget effectiveTarget = VirtualTextureVisualizationPass.ResolveVisualizationTarget(
+            VirtualTextureVisualizationTarget effectiveTarget = ResolveVTVisualizationTarget(
                 settings.virtualTextureVisualizationTarget,
                 rvtMode);
-            bool hasBinding = VirtualTextureVisualizationPass.TryResolveVisualizationBinding(
+            bool hasBinding = TryResolveVTVisualizationBinding(
                 m_VirtualTextureFrameData,
                 effectiveTarget,
                 gpuDrivenAllocationId,
@@ -763,6 +765,103 @@ namespace VividRP.Runtime.RenderPass.Core
                 material.SetBuffer(s_LayeredLightListId, data.layeredLightList.ImportedGraphicsBuffer);
             if (data?.logBaseBuffer?.ImportedGraphicsBuffer != null)
                 material.SetBuffer(s_LogBaseBufferId, data.logBaseBuffer.ImportedGraphicsBuffer);
+        }
+
+        internal static ReGIRDebugVisualizationMode NormalizeReGIRVisualizationMode(
+            ReGIRDebugVisualizationMode mode)
+        {
+            return mode is >= ReGIRDebugVisualizationMode.None and <= ReGIRDebugVisualizationMode.ReservoirWeight
+                ? mode
+                : ReGIRDebugVisualizationMode.None;
+        }
+
+        internal static VirtualTextureVisualizationTarget ResolveVTVisualizationTarget(
+            VirtualTextureVisualizationTarget target,
+            TerrainRuntimeVirtualTextureDebugMode terrainRVTMode)
+        {
+            return terrainRVTMode == TerrainRuntimeVirtualTextureDebugMode.None
+                ? target
+                : VirtualTextureVisualizationTarget.GPUDriven;
+        }
+
+        internal static bool TryResolveVTVisualizationBinding(
+            VividVirtualTextureFrameData frameData,
+            VirtualTextureVisualizationTarget target,
+            int gpuDrivenAllocationId,
+            out VirtualTextureSpaceBinding binding)
+        {
+            binding = default;
+            if (frameData == null)
+                return false;
+
+            switch (target)
+            {
+                case VirtualTextureVisualizationTarget.GPUDriven:
+                    return TryGetGPUDrivenVTBinding(frameData, gpuDrivenAllocationId, out binding);
+                case VirtualTextureVisualizationTarget.FirstPublic:
+                    return TryGetFirstValidVTBinding(frameData, includePrivateSpaces: false, out binding);
+                case VirtualTextureVisualizationTarget.FirstAvailable:
+                    return TryGetFirstValidVTBinding(frameData, includePrivateSpaces: true, out binding);
+                default:
+                    if (TryGetGPUDrivenVTBinding(frameData, gpuDrivenAllocationId, out binding))
+                        return true;
+                    if (TryGetFirstValidVTBinding(frameData, includePrivateSpaces: false, out binding))
+                        return true;
+                    return TryGetFirstValidVTBinding(frameData, includePrivateSpaces: true, out binding);
+            }
+        }
+
+        private static bool TryGetGPUDrivenVTBinding(
+            VividVirtualTextureFrameData frameData,
+            int gpuDrivenAllocationId,
+            out VirtualTextureSpaceBinding binding)
+        {
+            if (gpuDrivenAllocationId > 0
+                && frameData.TryGetBindingForAllocation(gpuDrivenAllocationId, out binding)
+                && binding.IsValid)
+            {
+                return true;
+            }
+
+            var bindings = frameData.Bindings;
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                VirtualTextureSpaceBinding candidate = bindings[i];
+                if (!candidate.IsValid
+                    || !string.Equals(
+                        candidate.SpaceName,
+                        VirtualTextureGPUDrivenTextureBackend.SpaceName,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                binding = candidate;
+                return true;
+            }
+
+            binding = default;
+            return false;
+        }
+
+        private static bool TryGetFirstValidVTBinding(
+            VividVirtualTextureFrameData frameData,
+            bool includePrivateSpaces,
+            out VirtualTextureSpaceBinding binding)
+        {
+            var bindings = frameData.Bindings;
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                VirtualTextureSpaceBinding candidate = bindings[i];
+                if (!candidate.IsValid || (!includePrivateSpaces && candidate.PrivateSpace))
+                    continue;
+
+                binding = candidate;
+                return true;
+            }
+
+            binding = default;
+            return false;
         }
 
         private static DebugViewCategory ResolveActiveDeferredCategory(VividRenderingDebugSettingsData settings)

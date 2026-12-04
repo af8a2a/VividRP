@@ -9,6 +9,7 @@ using VividRP.Runtime.GPUDriven.VirtualTexture;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    [Obsolete("Use RenderingDebugger -> Debug View -> Virtual Texture instead (works without editing RenderGraph).")]
     public sealed class VirtualTextureVisualizationPass : RasterPass
     {
         internal const string VirtualTextureVisualizationShaderName = "Hidden/VividRP/VirtualTextureVisualization";

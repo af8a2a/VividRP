@@ -12,6 +12,7 @@ namespace VividRP.Runtime.RenderPass.Core
     /// </summary>
     internal sealed class ExposureDebugViewPass
     {
+        internal const string ExposureDebugShaderName = "Hidden/VividRP/Debug/Exposure";
         private const int HistogramBucketCount = 64;
         private const float MeteringModeAverage = 0f;
         private const float MeteringModeMaskWeighted = 3f;
@@ -79,7 +80,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
-            var shader = resources?.ExposureDebugShader ?? Shader.Find(ExposureDebugPass.ExposureDebugShaderName);
+            var shader = resources?.ExposureDebugShader ?? Shader.Find(ExposureDebugShaderName);
             if (shader != null)
                 m_Material = CoreUtils.CreateEngineMaterial(shader);
         }

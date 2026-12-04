@@ -92,8 +92,6 @@
 | --- | --- |
 | [VividRPWizard.md](VividRPWizard.md) | **Window > Rendering > VividRP Wizard** 向导：Windows Standalone Direct3D 12 首选 API 与 Build Profile DXC 配置 |
 | [Bindless.md](Bindless.md) | `UnityBindless.dll` 早加载机制说明（`UUM-134389`）、`BindlessNative~` 载荷与 `Setup-Bindless.ps1` 安装流程 |
-| [Unity7000a16Upgrade.md](Unity7000a16Upgrade.md) | Unity `7000.0.0a16`（`0745a91df592`）兼容性升级、CoreRP 17.7.0 同步与 GPU 结构体验证记录 |
-| [Unity7000a9Upgrade.md](Unity7000a9Upgrade.md) | Unity `7000.0.0a9`（`69e891f60f9a`）包基线升级记录 |
 | [StartupMemoryIsolation.md](StartupMemoryIsolation.md) | 启动内存隔离诊断模式（`VIVIDRP_STARTUP_SRP=minimal`）与外部目录链接安全防护 |
 | [AgenticPixM3Acceptance.md](AgenticPixM3Acceptance.md) | Agentic PIX M3 端到端捕获、多队列校验、DOS 8.3 路径修复、异步 CommandBuffer 标志恢复与验收边界记录 |
 | [../Editor/AgenticDebugger/README.md](../Editor/AgenticDebugger/README.md) | AgenticDebugger（Frame Debugger / [PIX](../Editor/AgenticDebugger/PIX.md) / [GC Profiler](../Editor/AgenticDebugger/GCProfiler.md)）CLI 与 C# 自动化诊断接口说明 |

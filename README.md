@@ -5,7 +5,7 @@
 VividRP 是一个面向新世代 Unity 的实验性可编程渲染管线（Scriptable Render Pipeline, SRP）包。它以**可视化、数据驱动的 RenderGraph 工作流**为核心，并在此基础上探索延迟渲染、Substrate 多 Closure 材质体系（IDE-valid `.slab.shader`，覆盖默认 `StandardLitSlab`、Burley SSS 皮肤、原生 Substrate 眼球、实体光学玻璃与焦散、丝绸/闪光丝、延迟贴身丝袜与双 Pass 半透明薄纱、Hybrid Shell / Marschner 短毛）、实时发丝级毛发（3-Layer Visibility Atlas + Strand-Space 着色与 Biased L1 SH）、GPU Driven（GPUScene / Visibility Buffer）、Bindless、基于 Mesh/Global SDF 与 Surface Cache 的实时全局光照（Screen Probe Gather GI 与 UE5 Lumen 架构高光反射）、光线追踪（DXR）、参考路径追踪、Meshlet APV 光照烘焙、体积雾、虚拟纹理（VT/SVT）、虚拟阴影图（VSM）和时域超分辨率等高端渲染技术。
 
 > [!IMPORTANT]
-> - **Unity 版本基线**：当前开发与验证基线为 Unity `7000.0.0a22`（提交 `dbac4d68c4de`；历史升级记录见 [Unity 7000.0.0a16 兼容性说明](Documentation~/Unity7000a16Upgrade.md)）。
+> - **Unity 版本基线**：当前开发与验证基线为 Unity `7000.0.0a22`（提交 `dbac4d68c4de`；实际版本以宿主项目 `ProjectSettings/ProjectVersion.txt` 与 `package.json` 为准）。
 > - **核心依赖**：VividRP 依赖定制版 [CoreRP](https://github.com/af8a2a/CoreRP.git)（`17.7.0`）及 Unity 官方 `com.unity.collections`（`7.0.0`）、`com.unity.pipeline`（`1.0.1`）。请先在 Package Manager 中选择 **Add package from git URL** 添加 `https://github.com/af8a2a/CoreRP.git`（或使用项目内置同步的 `Packages/CoreRP`）。
 > - **推荐运行环境**：Windows + DirectX 12。Bindless、GPU Driven 16-bit 算术及光线追踪工作流均依赖 DX12 / DXR 与 Shader Model 6.2+ 能力。
 > - **开发状态**：VividRP 正在积极迭代中。部分子系统为实验性实现，不承诺跨平台、生产就绪或向后兼容。
@@ -342,14 +342,13 @@ Packages/VividRP/
 ### 工具、配置与升级记录
 - [VividRP Wizard（DX12 / DXC 配置向导）](Documentation~/VividRPWizard.md)
 - [Bindless 原生插件设置说明](Documentation~/Bindless.md)
-- [Unity 7000.0.0a16 兼容性与升级记录](Documentation~/Unity7000a16Upgrade.md) / [Unity 7000.0.0a9 升级记录](Documentation~/Unity7000a9Upgrade.md)
 - [启动内存隔离与安全防护说明](Documentation~/StartupMemoryIsolation.md)
 - [Agentic PIX M3 验收记录](Documentation~/AgenticPixM3Acceptance.md) / [AgenticDebugger 说明](Editor/AgenticDebugger/README.md)
 - [Roslyn RenderPass 节点生成器说明](SourceGenerators~/README.md)
 
 ### 演进路线图（`Roadmap~`）
-- [Shadow](Roadmap~/Shadow.md) · [Virtual Shadow Map](Roadmap~/VirtualShadowMapRoadmap.md) · [Directional VSM 优化](Roadmap~/DirectionalVSMOptimization_20260917.md)
+- [Virtual Shadow Map](Roadmap~/VirtualShadowMapRoadmap.md) · [Directional VSM 优化](Roadmap~/DirectionalVSMOptimization_20260917.md)
 - [Sky](Roadmap~/Sky.md) · [Light Culling](Roadmap~/lightculling-roadmap.md)
-- [Virtual Texture](Roadmap~/VirtualTextureSystem.md) · [SVT](Roadmap~/SVTRoadmap.md)
+- [SVT](Roadmap~/SVTRoadmap.md)
 - [参考路径追踪](Roadmap~/ReferencePathTracingRoadmap.md) · [毛发路径追踪](Roadmap~/HairPathTracingRoadmap.md)
 - [Agentic PIX 路线图](Roadmap~/AgenticPixRoadmap.md)

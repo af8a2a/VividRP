@@ -5,7 +5,7 @@ English | [简体中文](README.md)
 VividRP is an experimental Scriptable Render Pipeline (SRP) package for next-generation Unity. It centers on a **visual, data-driven RenderGraph workflow** and explores high-end rendering systems including deferred rendering, a Substrate multi-closure material architecture (IDE-valid `.slab.shader` covering the default `StandardLitSlab`, Burley SSS skin, native Substrate eyes, solid optical glass with caustics, silk/shot silk, deferred sheer stockings, two-pass sheer organza/chiffon, and Hybrid Shell / Marschner fur), real-time strand-based hair (3-Layer Visibility Atlas + strand-space shading & Biased L1 SH), GPU Driven rendering (GPUScene / Visibility Buffer), Bindless, Mesh/Global SDF & Surface Cache real-time global illumination (Screen Probe Gather Diffuse GI & UE5-based Lumen Specular Reflections), Ray Tracing (DXR), reference path tracing, Meshlet APV light baking, volumetrics, virtual texturing (VT/SVT), virtual shadow maps (VSM), and temporal upscaling.
 
 > [!IMPORTANT]
-> - **Unity Baseline**: The current development and verification baseline is Unity `7000.0.0a22` (revision `dbac4d68c4de`; see [Unity 7000.0.0a16 Compatibility](Documentation~/Unity7000a16Upgrade.md) for historical upgrade notes).
+> - **Unity Baseline**: The current development and verification baseline is Unity `7000.0.0a22` (revision `dbac4d68c4de`; check the containing project's `ProjectSettings/ProjectVersion.txt` and `package.json` for authoritative versions).
 > - **Core Dependencies**: VividRP depends on customized [CoreRP](https://github.com/af8a2a/CoreRP.git) (`17.7.0`) alongside Unity official `com.unity.collections` (`7.0.0`) and `com.unity.pipeline` (`1.0.1`). In Package Manager, use **Add package from git URL** to add `https://github.com/af8a2a/CoreRP.git` (or use the synchronized `Packages/CoreRP` in the containing project).
 > - **Recommended Platform**: Windows + DirectX 12. Bindless, GPU Driven 16-bit arithmetic, and Ray Tracing workflows require DX12 / DXR and Shader Model 6.2+ capabilities.
 > - **Development Status**: VividRP is under active development. Several subsystems are experimental and are not guaranteed to be cross-platform, production-ready, or backward-compatible.
@@ -342,14 +342,13 @@ See **[Documentation~/README.md](Documentation~/README.md)** for the full catego
 ### Tooling, Setup & Upgrade Notes
 - [VividRP Wizard (DX12 / DXC Setup)](Documentation~/VividRPWizard.md)
 - [Bindless Native Plugin Setup](Documentation~/Bindless.md)
-- [Unity 7000.0.0a16 Compatibility & Upgrade Notes](Documentation~/Unity7000a16Upgrade.md) / [Unity 7000.0.0a9 Notes](Documentation~/Unity7000a9Upgrade.md)
 - [Startup Memory Isolation & Directory Link Safeguards](Documentation~/StartupMemoryIsolation.md)
 - [Agentic PIX M3 Acceptance](Documentation~/AgenticPixM3Acceptance.md) / [AgenticDebugger Guide](Editor/AgenticDebugger/README.md)
 - [Roslyn RenderPass Node Source Generator](SourceGenerators~/README.md)
 
 ### Roadmaps (`Roadmap~`)
-- [Shadow](Roadmap~/Shadow.md) · [Virtual Shadow Map](Roadmap~/VirtualShadowMapRoadmap.md) · [Directional VSM Optimization](Roadmap~/DirectionalVSMOptimization_20260917.md)
+- [Virtual Shadow Map](Roadmap~/VirtualShadowMapRoadmap.md) · [Directional VSM Optimization](Roadmap~/DirectionalVSMOptimization_20260917.md)
 - [Sky](Roadmap~/Sky.md) · [Light Culling](Roadmap~/lightculling-roadmap.md)
-- [Virtual Texture](Roadmap~/VirtualTextureSystem.md) · [SVT](Roadmap~/SVTRoadmap.md)
+- [SVT](Roadmap~/SVTRoadmap.md)
 - [Reference Path Tracing](Roadmap~/ReferencePathTracingRoadmap.md) · [Hair Path Tracing](Roadmap~/HairPathTracingRoadmap.md)
 - [Agentic PIX Roadmap](Roadmap~/AgenticPixRoadmap.md)

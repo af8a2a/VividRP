@@ -160,13 +160,16 @@ namespace VividRP.Runtime.VirtualShadowMap
             int localMaxResolution,
             float localLodBias,
             float distantThresholdPx,
-            bool useReceiverMask)
+            bool useReceiverMask,
+            int maxFullLocalFaces = MaxFullLocalVSMs,
+            bool adaptiveDistantThreshold = false)
         {
             if (cameraData?.camera == null)
             {
                 m_UseResidentLightGrid = false;
                 m_ResidentLocalLightCapacity = 0;
                 m_CollectedCount = 0;
+                m_CollectedAreaLightCount = 0;
                 m_PunctualLightCount = 0;
                 m_AreaLightCount = 0;
                 return 0;
@@ -194,7 +197,9 @@ namespace VividRP.Runtime.VirtualShadowMap
                         localMaxResolution,
                         localLodBias,
                         distantThresholdPx,
-                        useReceiverMask);
+                        useReceiverMask,
+                        maxFullLocalFaces,
+                        adaptiveDistantThreshold);
                 }
             }
 
@@ -203,6 +208,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_UseResidentLightGrid = false;
                 m_ResidentLocalLightCapacity = 0;
                 m_CollectedCount = 0;
+                m_CollectedAreaLightCount = 0;
                 m_PunctualLightCount = 0;
                 m_AreaLightCount = 0;
                 return 0;
@@ -216,7 +222,20 @@ namespace VividRP.Runtime.VirtualShadowMap
                 localMaxResolution,
                 localLodBias,
                 distantThresholdPx,
-                useReceiverMask);
+                useReceiverMask,
+                maxFullLocalFaces,
+                adaptiveDistantThreshold);
+        }
+
+        internal static float ResolveEffectiveDistantThresholdPx(
+            float baseDistantThresholdPx,
+            int candidateCount,
+            bool adaptive)
+        {
+            if (!adaptive || baseDistantThresholdPx <= 0.0f || candidateCount <= 12)
+                return baseDistantThresholdPx;
+            float densityScale = Mathf.Min(2.5f, 1.0f + (candidateCount - 12) * 0.04f);
+            return baseDistantThresholdPx * densityScale;
         }
 
         private int CollectLocalLightsFromCullState(
@@ -226,7 +245,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             int localMaxResolution,
             float localLodBias,
             float distantThresholdPx,
-            bool useReceiverMask)
+            bool useReceiverMask,
+            int maxFullLocalFaces = MaxFullLocalVSMs,
+            bool adaptiveDistantThreshold = false)
         {
             m_UseResidentLightGrid = true;
             m_ResidentLocalLightCapacity = Mathf.Max(totalSlotCapacity, 1);
@@ -302,6 +323,9 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_CandidateScreenDiameters[j + 1] = score;
             }
 
+            int fullFaceBudget = Mathf.Clamp(maxFullLocalFaces, 1, MaxFullLocalVSMs);
+            float effectiveDistantThresholdPx = ResolveEffectiveDistantThresholdPx(
+                distantThresholdPx, candidateCount, adaptiveDistantThreshold);
             int fullVsmUsed = 0;
             int singlePageVsmUsed = 0;
             int maxSinglePageVSMs = (int)VirtualShadowMapAddressing.MaxSinglePageShadowMaps;
@@ -330,8 +354,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                     faceCost = vsmLightType == VividVSMLightType.Point ? VirtualShadowMapRegistry.PointFaceCount : 1;
                 }
 
-                bool isSinglePage = distantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= distantThresholdPx;
-                if (!isSinglePage && fullVsmUsed + faceCost > MaxFullLocalVSMs)
+                bool isSinglePage = effectiveDistantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= effectiveDistantThresholdPx;
+                if (!isSinglePage && fullVsmUsed + faceCost > fullFaceBudget)
                 {
                     if (distantThresholdPx > 0.0f)
                         isSinglePage = true;
@@ -386,7 +410,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             int localMaxResolution,
             float localLodBias,
             float distantThresholdPx,
-            bool useReceiverMask)
+            bool useReceiverMask,
+            int maxFullLocalFaces = MaxFullLocalVSMs,
+            bool adaptiveDistantThreshold = false)
         {
             m_UseResidentLightGrid = false;
             m_ResidentLocalLightCapacity = 0;
@@ -487,7 +513,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_CandidateScreenDiameters[j + 1] = score;
             }
 
-            // 3. Assign Full VSM slots up to MaxFullLocalVSMs, automatically downgrading distant/overflow lights to Single-Page.
+            // 3. Assign Full VSM slots up to fullFaceBudget, automatically downgrading distant/overflow lights to Single-Page.
+            int fullFaceBudget = Mathf.Clamp(maxFullLocalFaces, 1, MaxFullLocalVSMs);
+            float effectiveDistantThresholdPx = ResolveEffectiveDistantThresholdPx(
+                distantThresholdPx, candidateCount, adaptiveDistantThreshold);
             int fullVsmUsed = 0;
             int singlePageVsmUsed = 0;
             int maxSinglePageVSMs = (int)VirtualShadowMapAddressing.MaxSinglePageShadowMaps;
@@ -513,8 +542,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                     faceCost = vsmLightType == VividVSMLightType.Point ? VirtualShadowMapRegistry.PointFaceCount : 1;
                 }
 
-                bool isSinglePage = distantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= distantThresholdPx;
-                if (!isSinglePage && fullVsmUsed + faceCost > MaxFullLocalVSMs)
+                bool isSinglePage = effectiveDistantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= effectiveDistantThresholdPx;
+                if (!isSinglePage && fullVsmUsed + faceCost > fullFaceBudget)
                 {
                     if (distantThresholdPx > 0.0f)
                         isSinglePage = true;

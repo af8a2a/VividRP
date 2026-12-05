@@ -1112,8 +1112,10 @@ void VSMShadowResolveUE11(uint3 id : SV_DispatchThreadID)
 #pragma kernel VSMUnityRigidPrefixSumArgsCS
 #pragma kernel VSMUnityRigidEmitWindowsCS
 
-// Phase 3 Tier 2: Specialized One-Pass Local Light kernels (punctual-only, statically unrolled SMRT steps, empty-write skip).
+// Phase 3 Tier 2/3: Specialized One-Pass Local Light kernels (punctual-only, statically unrolled SMRT steps, empty-write skip, indirect active tiles).
 #pragma kernel VSMResolveLocalShadowsPunctual VIVID_VSM_LOCAL_PUNCTUAL_ONLY VIVID_VSM_LOCAL_SKIP_EMPTY_WRITE
 #pragma kernel VSMResolveLocalShadowsPunctualS2 VIVID_VSM_LOCAL_PUNCTUAL_ONLY VIVID_VSM_LOCAL_SKIP_EMPTY_WRITE VIVID_SMRT_TEMPLATE_STATIC_SAMPLES_PER_RAY=2
 #pragma kernel VSMResolveLocalShadowsPunctualS4 VIVID_VSM_LOCAL_PUNCTUAL_ONLY VIVID_VSM_LOCAL_SKIP_EMPTY_WRITE VIVID_SMRT_TEMPLATE_STATIC_SAMPLES_PER_RAY=4
 #pragma kernel VSMResolveLocalShadowsAllS4 VIVID_VSM_LOCAL_SKIP_EMPTY_WRITE VIVID_SMRT_TEMPLATE_STATIC_SAMPLES_PER_RAY=4
+#pragma kernel VSMResetLocalResolveArgsCS
+#pragma kernel VSMBuildLocalResolveTilesCS

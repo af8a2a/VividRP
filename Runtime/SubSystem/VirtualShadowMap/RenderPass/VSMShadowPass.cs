@@ -753,7 +753,9 @@ namespace VividRP.Runtime.RenderPass.Core
                     settings.virtualShadowMapLocalResolution.value,
                     settings.virtualShadowMapResolutionLodBiasLocal.value,
                     settings.virtualShadowMapDistantLightPixelThreshold.value,
-                    useReceiverMask: true);
+                    useReceiverMask: true,
+                    maxFullLocalFaces: settings.virtualShadowMapLocalFullFaceBudget.value,
+                    adaptiveDistantThreshold: true);
                 if (localCount > 0)
                 {
                     registry.PrepareFrame(
@@ -2419,12 +2421,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 ? frameData.Get<VividClusteredLightingData>() : null;
             var localGrid = VirtualShadowMapPrototypeRuntime.LocalLightGrid;
             var registry = VirtualShadowMapPrototypeRuntime.Registry;
+            int localFullFaceBudget = settings != null
+                ? settings.virtualShadowMapLocalFullFaceBudget.value
+                : VirtualShadowMapLocalLightGrid.MaxFullLocalVSMs;
             int localCount = localGrid.CollectLocalLights(
                 lightData, cameraData,
                 localResolution,
                 localLodBias,
                 distantThreshold,
-                useReceiverMask: true);
+                useReceiverMask: true,
+                maxFullLocalFaces: localFullFaceBudget,
+                adaptiveDistantThreshold: true);
             if (localCount <= 0)
                 return;
 

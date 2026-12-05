@@ -11,6 +11,10 @@
 #endif
 
 RWTexture2D<uint4> _VSMLocalShadowMaskBitsRW;
+RWStructuredBuffer<uint> _VSMLocalActiveTilesRW;
+StructuredBuffer<uint> _VSMLocalActiveTiles;
+RWByteAddressBuffer _VSMLocalResolveDispatchArgsRW;
+int _VSMLocalCheckAreaTiles;
 
 // x = rayCount, y = samplesPerRay, z = maxSlopeBiasLocal (dimensionless), w = cotMaxRayAngleFromLight
 float4 _VSMLocalSMRTParameters;
@@ -627,12 +631,22 @@ float TraceLocalLightVSM(
     float4 receiverShadowUVz;
     uint mipLevel = isSinglePage ? 0u : VividVSMSelectLocalMipLevel(proj, positionWS, viewDepth, receiverShadowUVz);
 
-    const uint maxRayCount = (uint)clamp((int)_VSMLocalSMRTParameters.x, 1, 16);
+    const uint baseMaxRayCount = (uint)clamp((int)_VSMLocalSMRTParameters.x, 1, 16);
     uint samplesPerRay = (uint)clamp((int)_VSMLocalSMRTParameters.y, 0, 16);
 
-    // Single-Page distant lights, point-source lights (zero sourceRadius), or hard-shadow settings
-    // use single-tap O(1) lookup instead of running the multi-ray SMRT loop.
-    if (isSinglePage || coneSin <= 1e-5 || samplesPerRay == 0u)
+    // Tier 3A: Per-pixel attenuation-edge & sub-pixel penumbra adaptive SMRT scaling.
+    // Near the outer light range boundary (window attenuation -> 0) or for very narrow angular radii,
+    // downgrade smoothly to 1-tap hard lookup or fewer rays with negligible visual delta.
+    const float lightRange = proj.selectionSphere.w;
+    const float rangeFade = lightRange > 1e-4
+        ? saturate((lightRange - distToLight) / max(lightRange * 0.25, 1e-4))
+        : 1.0;
+    const float penumbraScale = saturate((coneSin - 0.0015) / 0.0135);
+    const float qualityScale = min(rangeFade, penumbraScale);
+
+    // Single-Page distant lights, sub-pixel/point-source lights, near-zero-contribution edges,
+    // or hard-shadow settings use single-tap O(1) lookup instead of running the multi-ray SMRT loop.
+    if (isSinglePage || coneSin <= 0.0015 || rangeFade <= 0.15 || samplesPerRay == 0u)
     {
 #if defined(VIVID_VSM_LOCAL_RECEIVER_DEBUG)
         g_VSMLocalDebugRays += 1u;
@@ -640,6 +654,8 @@ float TraceLocalLightVSM(
 #endif
         return SampleLocalLightHardVSM(offsetVsmId, positionWS, worldNormal, viewDepth, mipLevel);
     }
+
+    const uint maxRayCount = max(1u, min(baseMaxRayCount, (uint)ceil((float)baseMaxRayCount * qualityScale)));
 
     const float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromShadowUVz(proj, receiverShadowUVz, worldNormal);
     const VSMLocalPageTableCache pageCache = BuildVSMLocalPageTableCache(proj, mipLevel);
@@ -787,12 +803,17 @@ float TraceAreaLightVSM(
     float4 receiverShadowUVz;
     uint mipLevel = isSinglePage ? 0u : VividVSMSelectLocalMipLevel(proj, positionWS, viewDepth, receiverShadowUVz);
 
-    const uint maxRayCount = (uint)clamp((int)_VSMLocalSMRTParameters.x, 1, 16);
+    const uint baseMaxRayCount = (uint)clamp((int)_VSMLocalSMRTParameters.x, 1, 16);
     uint samplesPerRay = (uint)clamp((int)_VSMLocalSMRTParameters.y, 0, 16);
     bool isRect = clippedArea.lightType == VIVID_VSM_AREA_TYPE_RECTANGLE;
     float maxExtent = isRect ? max(clippedArea.width, clippedArea.height) : clippedArea.width;
 
-    if (isSinglePage || maxExtent <= 1e-5 || samplesPerRay == 0u)
+    const float lightRange = proj.selectionSphere.w;
+    const float rangeFade = lightRange > 1e-4
+        ? saturate((lightRange - distToCenter) / max(lightRange * 0.25, 1e-4))
+        : 1.0;
+
+    if (isSinglePage || maxExtent <= 1e-5 || rangeFade <= 0.15 || samplesPerRay == 0u)
     {
 #if defined(VIVID_VSM_LOCAL_RECEIVER_DEBUG)
         g_VSMLocalDebugRays += 1u;
@@ -800,6 +821,8 @@ float TraceAreaLightVSM(
 #endif
         return SampleLocalLightHardVSM(offsetVsmId, positionWS, worldNormal, viewDepth, mipLevel);
     }
+
+    const uint maxRayCount = max(1u, min(baseMaxRayCount, (uint)ceil((float)baseMaxRayCount * rangeFade)));
 
     const float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromShadowUVz(proj, receiverShadowUVz, worldNormal);
     const VSMLocalPageTableCache pageCache = BuildVSMLocalPageTableCache(proj, mipLevel);
@@ -1145,6 +1168,97 @@ void ResolveLocalShadowsMain(uint3 id)
     _VSMLocalShadowMaskBitsRW[pixelPos] = maskBits;
 }
 
+// Tier 3B: Active-tile indirect dispatch builder for local shadow resolve.
+// Scans only _VSMPrunedLightOffsetCount per LightGrid tile (e.g. 60x34 tiles at 1080p)
+// and emits 8x8 resolve groups only for tiles with at least one shadowed local light.
+[numthreads(1, 1, 1)]
+void VSMResetLocalResolveArgsCS(uint3 id : SV_DispatchThreadID)
+{
+    _VSMLocalResolveDispatchArgsRW.Store3(0u, uint3(0u, 1u, 1u));
+}
+
+[numthreads(8, 8, 1)]
+void VSMBuildLocalResolveTilesCS(uint3 id : SV_DispatchThreadID)
+{
+    uint tileSize = max((uint)_VSMClusterParams.x, 1u);
+    uint tileCountX = max((uint)_VSMClusterParams.y, 1u);
+    uint tileCountY = max((uint)_VSMClusterParams.z, 1u);
+    uint sliceCount = max((uint)_VSMClusterParams.w, 1u);
+    if (id.x >= tileCountX || id.y >= tileCountY)
+        return;
+
+    uint tileBase = id.y * tileCountX + id.x;
+    uint tileStride = tileCountX * tileCountY;
+    bool hasShadowedLights = false;
+    [loop]
+    for (uint s = 0u; s < sliceCount; s++)
+    {
+        uint clusterIdx = s * tileStride + tileBase;
+        uint pPacked = _VSMPrunedLightOffsetCount[clusterIdx];
+        uint pCount = (pPacked >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
+        if (pCount > 0u)
+        {
+            hasShadowedLights = true;
+            break;
+        }
+        if (_VSMLocalCheckAreaTiles != 0)
+        {
+            uint aPacked = _VSMPrunedLightOffsetCount[(uint)_VSMClusterCount + clusterIdx];
+            uint aCount = (aPacked >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
+            if (aCount > 0u)
+            {
+                hasShadowedLights = true;
+                break;
+            }
+        }
+    }
+
+    uint maxGroupsX = ((uint)_CSMOutputWidth + 7u) >> 3u;
+    uint maxGroupsY = ((uint)_CSMOutputHeight + 7u) >> 3u;
+    uint gx0 = (id.x * tileSize) >> 3u;
+    uint gy0 = (id.y * tileSize) >> 3u;
+    uint gx1 = min(((id.x + 1u) * tileSize + 7u) >> 3u, maxGroupsX);
+    uint gy1 = min(((id.y + 1u) * tileSize + 7u) >> 3u, maxGroupsY);
+    uint emitCount = (hasShadowedLights && gx0 < gx1 && gy0 < gy1) ? ((gx1 - gx0) * (gy1 - gy0)) : 0u;
+
+    uint baseOffset = 0u;
+#if defined(VIVID_VSM_LOCAL_WAVE_INTRINSICS)
+    uint waveTotal = WaveActiveSum(emitCount);
+    if (waveTotal == 0u)
+        return;
+    uint wavePrefix = WavePrefixSum(emitCount);
+    if (WaveIsFirstLane())
+        _VSMLocalResolveDispatchArgsRW.InterlockedAdd(0u, waveTotal, baseOffset);
+    baseOffset = WaveReadLaneFirst(baseOffset) + wavePrefix;
+#else
+    if (emitCount == 0u)
+        return;
+    _VSMLocalResolveDispatchArgsRW.InterlockedAdd(0u, emitCount, baseOffset);
+#endif
+
+    if (emitCount == 0u)
+        return;
+
+    uint writeIdx = baseOffset;
+    [loop]
+    for (uint gy = gy0; gy < gy1; gy++)
+    {
+        [loop]
+        for (uint gx = gx0; gx < gx1; gx++)
+        {
+            _VSMLocalActiveTilesRW[writeIdx++] = (gx & 0xFFFFu) | ((gy & 0xFFFFu) << 16u);
+        }
+    }
+}
+
+void ResolveLocalShadowsIndirect(uint3 groupId, uint3 groupThreadId)
+{
+    uint packedGroup = _VSMLocalActiveTiles[groupId.x];
+    uint2 groupXY = uint2(packedGroup & 0xFFFFu, packedGroup >> 16u);
+    uint2 dispatchPixel = groupXY * 8u + groupThreadId.xy;
+    ResolveLocalShadowsMain(uint3(dispatchPixel, 0u));
+}
+
 [numthreads(8, 8, 1)]
 void VSMResolveLocalShadows(uint3 id : SV_DispatchThreadID)
 {
@@ -1152,27 +1266,27 @@ void VSMResolveLocalShadows(uint3 id : SV_DispatchThreadID)
 }
 
 [numthreads(8, 8, 1)]
-void VSMResolveLocalShadowsPunctual(uint3 id : SV_DispatchThreadID)
+void VSMResolveLocalShadowsPunctual(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    ResolveLocalShadowsMain(id);
+    ResolveLocalShadowsIndirect(groupId, groupThreadId);
 }
 
 [numthreads(8, 8, 1)]
-void VSMResolveLocalShadowsPunctualS2(uint3 id : SV_DispatchThreadID)
+void VSMResolveLocalShadowsPunctualS2(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    ResolveLocalShadowsMain(id);
+    ResolveLocalShadowsIndirect(groupId, groupThreadId);
 }
 
 [numthreads(8, 8, 1)]
-void VSMResolveLocalShadowsPunctualS4(uint3 id : SV_DispatchThreadID)
+void VSMResolveLocalShadowsPunctualS4(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    ResolveLocalShadowsMain(id);
+    ResolveLocalShadowsIndirect(groupId, groupThreadId);
 }
 
 [numthreads(8, 8, 1)]
-void VSMResolveLocalShadowsAllS4(uint3 id : SV_DispatchThreadID)
+void VSMResolveLocalShadowsAllS4(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    ResolveLocalShadowsMain(id);
+    ResolveLocalShadowsIndirect(groupId, groupThreadId);
 }
 
 #if defined(VIVID_VSM_LOCAL_RECEIVER_DEBUG)

@@ -17,6 +17,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal const string ResolveLocalPunctualS2KernelName = "VSMResolveLocalShadowsPunctualS2";
         internal const string ResolveLocalPunctualS4KernelName = "VSMResolveLocalShadowsPunctualS4";
         internal const string ResolveLocalAllS4KernelName = "VSMResolveLocalShadowsAllS4";
+        internal const string ResetResolveArgsKernelName = "VSMResetLocalResolveArgsCS";
+        internal const string BuildResolveTilesKernelName = "VSMBuildLocalResolveTilesCS";
         // UE r.Shadow.Virtual.SMRT.MaxSlopeBiasLocal = 50, MaxRayAngleFromLight = 0.03 rad.
         internal const float DefaultMaxSlopeBiasLocal = 50.0f;
         internal const float DefaultMaxRayAngleFromLightRad = 0.03f;
@@ -39,16 +41,24 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int FrameIndexId = Shader.PropertyToID("_CSMFrameIndex");
         private static readonly int ReceiverOffsetParametersId = Shader.PropertyToID("_VSMReceiverOffsetParameters");
         private static readonly int ReceiverViewForwardId = Shader.PropertyToID("_VSMReceiverViewForward");
+        private static readonly int ActiveTilesRWId = Shader.PropertyToID("_VSMLocalActiveTilesRW");
+        private static readonly int ActiveTilesId = Shader.PropertyToID("_VSMLocalActiveTiles");
+        private static readonly int ResolveDispatchArgsRWId = Shader.PropertyToID("_VSMLocalResolveDispatchArgsRW");
+        private static readonly int CheckAreaTilesId = Shader.PropertyToID("_VSMLocalCheckAreaTiles");
 
         private static readonly ProfilingSampler ResolveLocalSampler = new("VSM.ResolveLocalShadows");
 
         private RTHandle m_LocalShadowMaskBits;
         private RTHandle m_FallbackMaskBits;
         private GraphicsBuffer m_FallbackPrunedBuffer;
+        private GraphicsBuffer m_ActiveResolveTiles;
+        private GraphicsBuffer m_ResolveDispatchArgs;
         private int m_Width;
         private int m_Height;
         private TextureHandle m_ResolveMaskHandle;
         private TextureHandle m_ResolvePoolHandle;
+        private BufferHandle m_ResolveActiveTilesHandle;
+        private BufferHandle m_ResolveDispatchArgsHandle;
         private TextureHandle m_DeferredMaskHandle;
         private BufferHandle m_DeferredPrunedOffsetsHandle;
         private BufferHandle m_DeferredPrunedIndicesHandle;
@@ -65,6 +75,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_DeferredLocalMaskActive = false;
             m_ResolveMaskHandle = default;
             m_ResolvePoolHandle = default;
+            m_ResolveActiveTilesHandle = default;
+            m_ResolveDispatchArgsHandle = default;
             m_DeferredMaskHandle = default;
             m_DeferredPrunedOffsetsHandle = default;
             m_DeferredPrunedIndicesHandle = default;
@@ -129,6 +141,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             Active = false;
             m_ResolveMaskHandle = default;
             m_ResolvePoolHandle = default;
+            m_ResolveActiveTilesHandle = default;
+            m_ResolveDispatchArgsHandle = default;
 
             if (width <= 0 || height <= 0
                 || localGrid == null || !localGrid.Active
@@ -150,6 +164,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
 
             EnsureMaskTexture(width, height);
+            EnsureIndirectTileBuffers(width, height);
             if (m_LocalShadowMaskBits?.rt == null)
                 return false;
 
@@ -157,6 +172,10 @@ namespace VividRP.Runtime.VirtualShadowMap
             {
                 m_ResolveMaskHandle = PassRecorder.ImportTextureForPass(pass, m_LocalShadowMaskBits, AccessFlags.Write);
                 m_ResolvePoolHandle = PassRecorder.ImportTextureForPass(pass, localPipeline.PhysicalPagePool, AccessFlags.Read);
+                if (m_ActiveResolveTiles != null && m_ActiveResolveTiles.IsValid())
+                    m_ResolveActiveTilesHandle = PassRecorder.ImportBufferForPass(pass, m_ActiveResolveTiles, AccessFlags.ReadWrite);
+                if (m_ResolveDispatchArgs != null && m_ResolveDispatchArgs.IsValid())
+                    m_ResolveDispatchArgsHandle = PassRecorder.ImportBufferForPass(pass, m_ResolveDispatchArgs, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, localPipeline.PageTable, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.UnifiedProjections, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.PrunedLightOffsetCount, AccessFlags.Read);
@@ -176,7 +195,10 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal void RecordResolve(
             ComputeCommandBuffer cmd,
             ComputeShader shader,
+            int defaultResolveKernel,
             int resolveLocalKernel,
+            int resetArgsKernel,
+            int buildTilesKernel,
             VirtualShadowMapLocalLightGrid localGrid,
             VirtualShadowMapLocalCasterPipeline localPipeline,
             TextureHandle depthTexture,
@@ -196,45 +218,76 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return;
             }
 
+            int tileSize = Mathf.RoundToInt(localGrid.ClusterParams.x);
+            int tileCountX = Mathf.RoundToInt(localGrid.ClusterParams.y);
+            int tileCountY = Mathf.RoundToInt(localGrid.ClusterParams.z);
+            bool isSpecializedIndirect = resolveLocalKernel != defaultResolveKernel;
+            bool canUseIndirect = isSpecializedIndirect
+                && resetArgsKernel >= 0
+                && buildTilesKernel >= 0
+                && m_ResolveActiveTilesHandle.IsValid()
+                && m_ResolveDispatchArgsHandle.IsValid()
+                && tileSize >= 8 && (tileSize & 7) == 0
+                && tileCountX > 0 && tileCountY > 0;
+
+            int activeKernel = canUseIndirect ? resolveLocalKernel : defaultResolveKernel;
+            if (activeKernel < 0)
+                return;
+
             bool hasBlueNoise = BlueNoise.Instance != null;
             using (new ProfilingScope(cmd, ResolveLocalSampler))
             {
+                cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.ClusterCountId, localGrid.ClusterCount);
+                cmd.SetComputeIntParam(shader, OutputWidthId, m_Width);
+                cmd.SetComputeIntParam(shader, OutputHeightId, m_Height);
+                cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterParamsId, localGrid.ClusterParams);
+
+                if (canUseIndirect)
+                {
+                    cmd.SetComputeBufferParam(shader, resetArgsKernel, ResolveDispatchArgsRWId, m_ResolveDispatchArgsHandle);
+                    cmd.DispatchCompute(shader, resetArgsKernel, 1, 1, 1);
+
+                    cmd.SetComputeIntParam(shader, CheckAreaTilesId, localGrid.HasCollectedAreaLights ? 1 : 0);
+                    cmd.SetComputeBufferParam(shader, buildTilesKernel, VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, localGrid.PrunedLightOffsetCount);
+                    cmd.SetComputeBufferParam(shader, buildTilesKernel, ActiveTilesRWId, m_ResolveActiveTilesHandle);
+                    cmd.SetComputeBufferParam(shader, buildTilesKernel, ResolveDispatchArgsRWId, m_ResolveDispatchArgsHandle);
+                    cmd.DispatchCompute(shader, buildTilesKernel, CoreUtils.DivRoundUp(tileCountX, 8), CoreUtils.DivRoundUp(tileCountY, 8), 1);
+
+                    cmd.SetComputeBufferParam(shader, activeKernel, ActiveTilesId, m_ResolveActiveTilesHandle);
+                }
+
                 if (hasBlueNoise)
-                    BlueNoise.Instance.Bind(cmd, shader, resolveLocalKernel);
+                    BlueNoise.Instance.Bind(cmd, shader, activeKernel);
 
-                cmd.SetComputeTextureParam(shader, resolveLocalKernel, DepthTextureId, depthTexture);
-                cmd.SetComputeTextureParam(shader, resolveLocalKernel, GBuffer1Id, gbuffer1);
-                cmd.SetComputeTextureParam(shader, resolveLocalKernel, PhysicalPagePoolId, m_ResolvePoolHandle);
-                cmd.SetComputeTextureParam(shader, resolveLocalKernel, LocalShadowMaskBitsRWId, m_ResolveMaskHandle);
+                cmd.SetComputeTextureParam(shader, activeKernel, DepthTextureId, depthTexture);
+                cmd.SetComputeTextureParam(shader, activeKernel, GBuffer1Id, gbuffer1);
+                cmd.SetComputeTextureParam(shader, activeKernel, PhysicalPagePoolId, m_ResolvePoolHandle);
+                cmd.SetComputeTextureParam(shader, activeKernel, LocalShadowMaskBitsRWId, m_ResolveMaskHandle);
 
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, PageTableId, localPipeline.PageTable);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapProjectionSet.BufferId, localGrid.UnifiedProjections);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, localGrid.PrunedLightOffsetCount);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PrunedLightIndicesId, localGrid.PrunedLightIndices);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PunctualLightVSMInfoId, localGrid.PunctualLightVSMInfo);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.ResidentLocalLightShadingDataId, localGrid.SourceResidentShadingData);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PunctualLightsId, localGrid.SourcePunctualLights);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.AreaLightVSMInfoId, localGrid.AreaLightVSMInfo);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.AreaLightsId, localGrid.SourceAreaLights);
-                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.LogBaseBufferId, localGrid.SourceLogBaseBuffer);
+                cmd.SetComputeBufferParam(shader, activeKernel, PageTableId, localPipeline.PageTable);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapProjectionSet.BufferId, localGrid.UnifiedProjections);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, localGrid.PrunedLightOffsetCount);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.PrunedLightIndicesId, localGrid.PrunedLightIndices);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.PunctualLightVSMInfoId, localGrid.PunctualLightVSMInfo);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.ResidentLocalLightShadingDataId, localGrid.SourceResidentShadingData);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.PunctualLightsId, localGrid.SourcePunctualLights);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.AreaLightVSMInfoId, localGrid.AreaLightVSMInfo);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.AreaLightsId, localGrid.SourceAreaLights);
+                cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapLocalLightGrid.LogBaseBufferId, localGrid.SourceLogBaseBuffer);
 
                 cmd.SetComputeIntParam(shader, VirtualShadowMapProjectionSet.CountId, localGrid.UnifiedProjectionCount);
                 cmd.SetComputeIntParam(shader, PageTableEntryCountId, localGrid.UnifiedPageTableEntryCount);
                 cmd.SetComputeIntParam(shader, PageSizeId, VirtualShadowMapPrototypeRuntime.PageSize);
-                cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.ClusterCountId, localGrid.ClusterCount);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.PunctualLightCountId, localGrid.PunctualLightCount);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.AreaLightCountId, localGrid.AreaLightCount);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.UseResidentLightGridId, localGrid.UsesResidentLightGrid ? 1 : 0);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.ResidentLocalLightCapacityId, localGrid.ResidentLocalLightCapacity);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.LocalPagePressureEnabledId, 0);
-                cmd.SetComputeIntParam(shader, OutputWidthId, m_Width);
-                cmd.SetComputeIntParam(shader, OutputHeightId, m_Height);
                 cmd.SetComputeIntParam(shader, FrameIndexId, frameIndex);
 
                 cmd.SetComputeMatrixParam(shader, InvViewProjMatrixId, invViewProjection);
                 cmd.SetComputeMatrixParam(shader, VirtualShadowMapLocalLightGrid.CameraViewMatrixId, localGrid.CameraViewMatrix);
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.CameraViewParamsId, localGrid.CameraViewParams);
-                cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterParamsId, localGrid.ClusterParams);
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterDepthParamsId, localGrid.ClusterDepthParams);
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterZParamsId, localGrid.ClusterZParams);
                 cmd.SetComputeVectorParam(shader, ReceiverOffsetParametersId, receiverOffsetParameters);
@@ -242,9 +295,16 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeVectorParam(shader, LocalSMRTParametersId, BuildLocalSMRTParameters(settings));
                 cmd.SetComputeVectorParam(shader, LocalSMRTSettingsId, BuildLocalSMRTSettings(settings, hasBlueNoise));
 
-                int gx = CoreUtils.DivRoundUp(m_Width, 8);
-                int gy = CoreUtils.DivRoundUp(m_Height, 8);
-                cmd.DispatchCompute(shader, resolveLocalKernel, gx, gy, 1);
+                if (canUseIndirect)
+                {
+                    cmd.DispatchCompute(shader, activeKernel, m_ResolveDispatchArgsHandle, 0u);
+                }
+                else
+                {
+                    int gx = CoreUtils.DivRoundUp(m_Width, 8);
+                    int gy = CoreUtils.DivRoundUp(m_Height, 8);
+                    cmd.DispatchCompute(shader, activeKernel, gx, gy, 1);
+                }
             }
         }
 
@@ -336,6 +396,31 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_Height = height;
         }
 
+        private void EnsureIndirectTileBuffers(int width, int height)
+        {
+            int maxGroups = Mathf.Max(1, CoreUtils.DivRoundUp(width, 8) * CoreUtils.DivRoundUp(height, 8));
+            if (m_ActiveResolveTiles == null || !m_ActiveResolveTiles.IsValid() || m_ActiveResolveTiles.count < maxGroups)
+            {
+                m_ActiveResolveTiles?.Dispose();
+                m_ActiveResolveTiles = new GraphicsBuffer(GraphicsBuffer.Target.Structured, maxGroups, sizeof(uint))
+                {
+                    name = "VSMLocalActiveResolveTiles",
+                };
+            }
+
+            if (m_ResolveDispatchArgs == null || !m_ResolveDispatchArgs.IsValid())
+            {
+                m_ResolveDispatchArgs?.Dispose();
+                m_ResolveDispatchArgs = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments,
+                    3,
+                    sizeof(uint))
+                {
+                    name = "VSMLocalResolveDispatchArgs",
+                };
+            }
+        }
+
         private void EnsureFallbackResources()
         {
             if ((m_FallbackMaskBits == null || m_FallbackMaskBits.rt == null) && IsMaskFormatSupported())
@@ -391,6 +476,10 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_FallbackMaskBits = null;
             m_FallbackPrunedBuffer?.Dispose();
             m_FallbackPrunedBuffer = null;
+            m_ActiveResolveTiles?.Dispose();
+            m_ActiveResolveTiles = null;
+            m_ResolveDispatchArgs?.Dispose();
+            m_ResolveDispatchArgs = null;
             m_Width = 0;
             m_Height = 0;
         }

@@ -125,6 +125,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_VSMLocalResolvePunctualS2Kernel = -1;
         private int m_VSMLocalResolvePunctualS4Kernel = -1;
         private int m_VSMLocalResolveAllS4Kernel = -1;
+        private int m_VSMResetLocalResolveArgsKernel = -1;
+        private int m_VSMBuildLocalResolveTilesKernel = -1;
         private bool m_VSMLocalResolveActive;
         private VirtualShadowMapVolume m_CachedCsmSettings;
 
@@ -221,6 +223,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMLocalResolvePunctualS2Kernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalPunctualS2KernelName);
             m_VSMLocalResolvePunctualS4Kernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalPunctualS4KernelName);
             m_VSMLocalResolveAllS4Kernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalAllS4KernelName);
+            m_VSMResetLocalResolveArgsKernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResetResolveArgsKernelName);
+            m_VSMBuildLocalResolveTilesKernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.BuildResolveTilesKernelName);
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -523,7 +527,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 VirtualShadowMapPrototypeRuntime.LocalShadowResolver.RecordResolve(
                     cmd,
                     m_ResolveCompute,
+                    m_VSMLocalResolveKernel,
                     resolveLocalKernel,
+                    m_VSMResetLocalResolveArgsKernel,
+                    m_VSMBuildLocalResolveTilesKernel,
                     localGrid,
                     VirtualShadowMapPrototypeRuntime.LocalCasterPipeline,
                     m_DepthTexture.innerHandle,
@@ -569,6 +576,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMLocalResolvePunctualS2Kernel = -1;
             m_VSMLocalResolvePunctualS4Kernel = -1;
             m_VSMLocalResolveAllS4Kernel = -1;
+            m_VSMResetLocalResolveArgsKernel = -1;
+            m_VSMBuildLocalResolveTilesKernel = -1;
             m_VSMLocalResolveActive = false;
             m_CachedCsmSettings = null;
             m_LevelHintShadowData = null;

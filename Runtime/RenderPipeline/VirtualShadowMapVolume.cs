@@ -38,6 +38,8 @@ namespace VividRP.Runtime
         public ClampedIntParameter virtualShadowMapDistantLightRefreshBudget = new(8, 0, 64);
         [Tooltip("Maximum share of the local physical page pool usable by fine (Pass 2) local pages, protecting coarse/Single-Page slots and keeping directional clipmaps isolated.")]
         public ClampedFloatParameter virtualShadowMapLocalFinePageQuotaRatio = new(0.85f, 0.1f, 1.0f);
+        [Tooltip("Maximum full multi-mip local VSM projection faces per frame (default 36 = up to 6 full 6-face Point lights or 36 Spot lights). Additional lights automatically downgrade to cached Single-Page (1-tap) VSMs.")]
+        public ClampedIntParameter virtualShadowMapLocalFullFaceBudget = new(36, 6, 64);
         [Tooltip("Virtual shadow resolution per projection (default 16384 = 128x128 pages). 0 follows the light's CSM resolution; otherwise rounded up to a power of two (at least 512). Does not resize the physical page budget.")]
         public ClampedIntParameter virtualShadowMapResolution = new(16384, 0, 16384);
         [Tooltip("Maximum resident physical pages shared by the static and dynamic shadow layers (default 2048). Higher budgets retain more fine detail and use more GPU memory.")]

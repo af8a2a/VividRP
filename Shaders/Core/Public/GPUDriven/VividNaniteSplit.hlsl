@@ -34,7 +34,19 @@ uint _TessMaxSplitLevels;
 uint _TessSourceRasterBinBase;
 uint _TessSourceRasterBinCount;
 
-groupshared uint s_TessWorkBoundary[VIVID_NANITE_SPLIT_GROUP_SIZE];
+// Verbatim UE PR #10648 (WorkDistribution.ush::MyFindNthSetBit)
+uint VividFindNthSetBit(const uint mask, const int index)
+{
+    const int last = (int)countbits(mask) - index - 1;
+
+    uint p = 16u;
+    p = (int)countbits(mask >> p) <= last ? (p - 8u) : (p + 8u);
+    p = (int)countbits(mask >> p) <= last ? (p - 4u) : (p + 4u);
+    p = (int)countbits(mask >> p) <= last ? (p - 2u) : (p + 2u);
+    p = (int)countbits(mask >> p) <= last ? (p - 1u) : (p + 1u);
+    p = (int)countbits(mask >> p) == last ? (p - 1u) : p;
+    return p;
+}
 
 uint VividPullTessIndex(const VividDecodedMeshlet meshlet, const uint indexID)
 {
@@ -345,10 +357,10 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
         }
     }
 
-    // Verbatim UE 5.7.4 WorkDistribution.ush::DistributeWork wave compaction & child dispatch.
-    const uint laneCount = WaveGetLaneCount();
-    const uint laneIndex = groupIndex & (laneCount - 1u);
-    const uint queueOffsetBase = groupIndex & ~(laneCount - 1u);
+    // Verbatim UE PR #10648 (WorkDistribution.ush::DistributeWork, USE_LDS = 0)
+    // Wave-only compaction & child dispatch (0 B LDS, 0 group barriers).
+    const uint laneCount = min(WaveGetLaneCount(), VIVID_NANITE_SPLIT_GROUP_SIZE);
+    const uint laneIndex = WaveGetLaneIndex();
 
     int workHead = 0;
     int workTail = 0;
@@ -363,33 +375,27 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
         workTail = (int)WaveReadLaneAt(workAccum, laneCount - 1u);
 
         const bool bHasWork = numChildren != 0u;
-        const uint qIdx = WavePrefixCountBits(bHasWork);
-
         if (WaveActiveAnyTrue(numChildren == 0u))
         {
-            if (bHasWork)
-                s_TessWorkBoundary[queueOffsetBase + qIdx] = laneIndex;
-            GroupMemoryBarrierWithGroupSync();
-            workSource = s_TessWorkBoundary[groupIndex];
+            const uint waveHasWorkMask = WaveActiveBallot(bHasWork).x;
+            const uint activeCount = countbits(waveHasWorkMask);
+            workSource = laneIndex < activeCount
+                ? VividFindNthSetBit(waveHasWorkMask, (int)laneIndex)
+                : 0u;
             workAccum = WaveReadLaneAt(workAccum, workSource);
-            if (laneIndex >= WaveActiveCountBits(bHasWork))
+            if (laneIndex >= activeCount)
                 workAccum = (uint)workTail + laneCount;
         }
     }
 
+    const uint lowerLaneMask = (1u << laneIndex) - 1u;
     while (workHead < workTail)
     {
-        s_TessWorkBoundary[groupIndex] = 0u;
-        GroupMemoryBarrierWithGroupSync();
-
         const uint lastItemIndex = workAccum - (uint)workHead - 1u;
-        if (lastItemIndex < laneCount)
-            s_TessWorkBoundary[queueOffsetBase + lastItemIndex] = 1u;
+        const uint workBoundaryMask = lastItemIndex < laneCount ? (1u << lastItemIndex) : 0u;
+        const uint workBoundaryBits = WaveActiveBitOr(workBoundaryMask);
 
-        GroupMemoryBarrierWithGroupSync();
-
-        const bool bIsBoundary = s_TessWorkBoundary[groupIndex] != 0u;
-        const uint qIdx = (uint)sourceHead + WavePrefixCountBits(bIsBoundary);
+        const uint qIdx = min((uint)sourceHead + countbits(workBoundaryBits & lowerLaneMask), laneCount - 1u);
         const uint sourceIndex = WaveReadLaneAt(workSource, qIdx);
 
         const uint firstWorkItem = qIdx > 0u ? WaveReadLaneAt(workAccum, qIdx - 1u) : 0u;
@@ -447,7 +453,7 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
         }
 
         workHead += (int)laneCount;
-        sourceHead += (int)WaveActiveCountBits(bIsBoundary);
+        sourceHead += (int)countbits(workBoundaryBits);
     }
 }
 

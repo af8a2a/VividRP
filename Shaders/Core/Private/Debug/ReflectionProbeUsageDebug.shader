@@ -106,13 +106,12 @@ Shader "VividRP/Material/ReflectionProbeUsageDebug"
             float3 reflectionDirectionWS = SafeNormalize(reflect(-viewDirectionWS, normalWS));
             float perceptualRoughness = saturate(_PerceptualRoughness);
 
-            VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, input.positionWS);
-            uint reflectionProbeCount = VividLightingLoop::GetReflectionProbeCount(lightLoop);
+            VividReflectionProbeRange probes = VividLight::ReflectionProbes(pixelCoord, input.positionWS);
+            uint reflectionProbeCount = probes.Count();
 
             float3 weightedRadiance = 0.0;
             float reflectionProbeWeight = 0.0;
-            bool hasReflectionProbe = VividLightingLoop::TryEvaluateReflectionProbes(
-                lightLoop,
+            bool hasReflectionProbe = probes.TryEvaluateAll(
                 input.positionWS,
                 normalWS,
                 reflectionDirectionWS,

@@ -1,7 +1,7 @@
 #ifndef VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER_INCLUDED
 #define VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER_INCLUDED
 
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
 
 static const uint VIVID_DECAL_INVALID_TEXTURE_INDEX = 0xffffffffu;
 
@@ -152,14 +152,14 @@ void ApplyVividGPUDrivenDecalsToGBufferSurfaceData(
     if (!HasVividMaterialFeature(surfaceData.materialFeatures, VIVID_MATERIALFEATURE_DECAL_RECEIVE))
         return;
 
-    VividClusteredLightCell decalCell = VividClusteredLighting::LoadDecalCell(pixelCoord, positionWS);
+    VividDecalRange decals = VividLight::Decals(pixelCoord, positionWS);
     float3 positionWSDdx = ddx(positionWS);
     float3 positionWSDdy = ddy(positionWS);
 
+    uint decalIndex;
     UNITY_LOOP
-    for (uint localIndex = 0u; localIndex < decalCell.count; localIndex++)
+    while (decals.NextIndex(decalIndex))
     {
-        uint decalIndex = VividClusteredLighting::LoadLightIndex(decalCell, localIndex);
         VividDecalClusterData decal = _DecalData[decalIndex];
         
         VividDecalSampleContext sampleContext;
@@ -207,14 +207,14 @@ void ApplyVividGPUDrivenDecalsToStandardLitParams(
     if (!receiveDecals)
         return;
 
-    VividClusteredLightCell decalCell = VividClusteredLighting::LoadDecalCell(pixelCoord, positionWS);
+    VividDecalRange decals = VividLight::Decals(pixelCoord, positionWS);
     float3 positionWSDdx = ddx(positionWS);
     float3 positionWSDdy = ddy(positionWS);
 
+    uint decalIndex;
     UNITY_LOOP
-    for (uint localIndex = 0u; localIndex < decalCell.count; localIndex++)
+    while (decals.NextIndex(decalIndex))
     {
-        uint decalIndex = VividClusteredLighting::LoadLightIndex(decalCell, localIndex);
         VividDecalClusterData decal = _DecalData[decalIndex];
 
         VividDecalSampleContext sampleContext;
@@ -265,14 +265,14 @@ void ApplyVividGPUDrivenDecalsToOpenPBRV2Inputs(
     if (!receiveDecals)
         return;
 
-    VividClusteredLightCell decalCell = VividClusteredLighting::LoadDecalCell(pixelCoord, positionWS);
+    VividDecalRange decals = VividLight::Decals(pixelCoord, positionWS);
     float3 positionWSDdx = ddx(positionWS);
     float3 positionWSDdy = ddy(positionWS);
 
+    uint decalIndex;
     UNITY_LOOP
-    for (uint localIndex = 0u; localIndex < decalCell.count; localIndex++)
+    while (decals.NextIndex(decalIndex))
     {
-        uint decalIndex = VividClusteredLighting::LoadLightIndex(decalCell, localIndex);
         VividDecalClusterData decal = _DecalData[decalIndex];
 
         VividDecalSampleContext sampleContext;

@@ -3,6 +3,7 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Lighting.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
 
 struct VividLightingLoopContext
 {
@@ -23,14 +24,40 @@ uint _DecalCount;
 
 struct VividLightingLoop
 {
-    static VividLightingLoopContext Create(uint2 pixelCoord, float viewDepth)
+    static VividLightingLoopContext CreateFromCluster(VividLightCluster cluster)
     {
         VividLightingLoopContext context = (VividLightingLoopContext)0;
-        context.punctualLightCell = VividClusteredLighting::LoadPunctualLightCell(pixelCoord, viewDepth);
-        context.areaLightCell = VividClusteredLighting::LoadAreaLightCell(pixelCoord, viewDepth);
-        context.reflectionProbeCell = VividClusteredLighting::LoadReflectionProbeCell(pixelCoord, viewDepth);
-        context.decalCell = VividClusteredLighting::LoadDecalCell(pixelCoord, viewDepth);
+
+        VividLocalLightRange punctuals = cluster.Punctuals();
+        context.punctualLightCell.offset = punctuals.shadowedOffset;
+        context.punctualLightCell.shadowedCount = punctuals.shadowedCount;
+        context.punctualLightCell.unshadowedOffset = punctuals.unshadowedOffset;
+        context.punctualLightCell.count = punctuals.Count();
+
+        VividLocalLightRange areas = cluster.Areas();
+        context.areaLightCell.offset = areas.shadowedOffset;
+        context.areaLightCell.shadowedCount = areas.shadowedCount;
+        context.areaLightCell.unshadowedOffset = areas.unshadowedOffset;
+        context.areaLightCell.count = areas.Count();
+
+        VividReflectionProbeRange probes = cluster.ReflectionProbes();
+        context.reflectionProbeCell.offset = probes.offset;
+        context.reflectionProbeCell.count = probes.count;
+        context.reflectionProbeCell.shadowedCount = 0u;
+        context.reflectionProbeCell.unshadowedOffset = probes.offset;
+
+        VividDecalRange decals = cluster.Decals();
+        context.decalCell.offset = decals.offset;
+        context.decalCell.count = decals.count;
+        context.decalCell.shadowedCount = 0u;
+        context.decalCell.unshadowedOffset = decals.offset;
+
         return context;
+    }
+
+    static VividLightingLoopContext Create(uint2 pixelCoord, float viewDepth)
+    {
+        return CreateFromCluster(VividLightCluster::FromPixelDepth(pixelCoord, viewDepth));
     }
 
     static VividBigTileLightingLoopContext CreateBigTile(uint2 pixelCoord)
@@ -42,12 +69,7 @@ struct VividLightingLoop
 
     static VividLightingLoopContext Create(uint2 pixelCoord, float3 positionWS)
     {
-        VividLightingLoopContext context = (VividLightingLoopContext)0;
-        context.punctualLightCell = VividClusteredLighting::LoadPunctualLightCell(pixelCoord, positionWS);
-        context.areaLightCell = VividClusteredLighting::LoadAreaLightCell(pixelCoord, positionWS);
-        context.reflectionProbeCell = VividClusteredLighting::LoadReflectionProbeCell(pixelCoord, positionWS);
-        context.decalCell = VividClusteredLighting::LoadDecalCell(pixelCoord, positionWS);
-        return context;
+        return CreateFromCluster(VividLightCluster::FromPixelWorldPos(pixelCoord, positionWS));
     }
 
     static uint GetPunctualLightCount(VividLightingLoopContext context)
@@ -201,7 +223,7 @@ struct VividLightingLoop
 
     static uint GetDecalIndex(VividLightingLoopContext context, uint localIndex)
     {
-        return VividClusteredLighting::LoadLightIndex(context.decalCell, localIndex);
+        return VividClusteredLighting::LoadDecalIndex(context.decalCell, localIndex);
     }
 
     static uint GetBigTileLightCount(VividBigTileLightingLoopContext context)

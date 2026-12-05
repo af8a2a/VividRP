@@ -226,7 +226,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividAreaLightCommon.hlsl"
-            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
@@ -411,40 +411,36 @@ Shader "VividRP/Material/Glass/OpticalGlass"
 
                 // 1. Directional lights
                 float mainShadow = _DirectionalShadowTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r;
+                VividDirectionalLightRange dirLights = VividLight::Directionals();
+                DirectionalLightData dl;
+                uint di;
                 [loop]
-                for (uint di = 0u; di < _DirectionalLightCount; ++di)
+                while (dirLights.Next(dl, di))
                 {
-                    DirectionalLightData dl = _DirectionalLights[di];
                     float3 L = SafeNormalize(dl.directionWS);
-                    float shadow = ((int)di == _MainDirectionalLightIndex) ? saturate(mainShadow) : 1.0f;
+                    float shadow = dirLights.IsMain(di) ? saturate(mainShadow) : 1.0f;
                     float cosTheta = dot(V, -L);
                     float phase = VividGlassHenyeyGreensteinPhase(cosTheta, g);
                     inScatter += max(dl.color, 0.0f.xxx) * (shadow * phase * 2.5f);
                 }
 
                 // 2. Clustered Punctual lights
-                if (_ClusteredPunctualLightGridEnabled != 0u && _PunctualLightCount > 0u)
+                VividLocalLightRange scatterPunctuals = VividLight::Cluster(pixelCoord, linearViewZ).Punctuals();
+                PunctualLightData pl;
+                [loop]
+                while (scatterPunctuals.NextPunctual(pl))
                 {
-                    VividClusteredLightCell cell = VividClusteredLighting::LoadPunctualLightCell(pixelCoord, linearViewZ);
-                    [loop]
-                    for (uint i = 0u; i < cell.count; ++i)
-                    {
-                        uint lightIdx = VividClusteredLighting::LoadLightIndex(cell, i);
-                        if (_VividLocalLightTotalCapacity > 0u && lightIdx >= _VividLocalLightTotalCapacity)
-                            continue;
-                        PunctualLightData pl = GetPunctualLight(lightIdx);
-                        float3 L;
-                        float4 distances;
-                        GetVividPunctualLightVectors(posWS, pl, L, distances);
-                        if (distances.y <= 1e-6f)
-                            continue;
-                        float atten = VividPunctualLightAttenuationWithDistanceModification(pl, posWS - pl.positionWS, distances);
-                        if (atten <= 0.0f)
-                            continue;
-                        float cosTheta = dot(V, -L);
-                        float phase = VividGlassHenyeyGreensteinPhase(cosTheta, g);
-                        inScatter += max(pl.color, 0.0f.xxx) * (atten * phase * 2.5f);
-                    }
+                    float3 L;
+                    float4 distances;
+                    GetVividPunctualLightVectors(posWS, pl, L, distances);
+                    if (distances.y <= 1e-6f)
+                        continue;
+                    float atten = VividPunctualLightAttenuationWithDistanceModification(pl, posWS - pl.positionWS, distances);
+                    if (atten <= 0.0f)
+                        continue;
+                    float cosTheta = dot(V, -L);
+                    float phase = VividGlassHenyeyGreensteinPhase(cosTheta, g);
+                    inScatter += max(pl.color, 0.0f.xxx) * (atten * phase * 2.5f);
                 }
 
                 // 3. Ambient isotropic volume fill from environment
@@ -482,56 +478,51 @@ Shader "VividRP/Material/Glass/OpticalGlass"
 
                 // 1. Directional Lights + CSM Shadow
                 float mainShadow = _DirectionalShadowTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r;
+                VividDirectionalLightRange dirLights = VividLight::Directionals();
+                DirectionalLightData dl;
+                uint di;
                 [loop]
-                for (uint di = 0u; di < _DirectionalLightCount; ++di)
+                while (dirLights.Next(dl, di))
                 {
-                    DirectionalLightData dl = _DirectionalLights[di];
                     float3 L = SafeNormalize(dl.directionWS);
-                    float shadow = ((int)di == _MainDirectionalLightIndex) ? saturate(mainShadow) : 1.0f;
+                    float shadow = dirLights.IsMain(di) ? saturate(mainShadow) : 1.0f;
                     float3 radiance = max(dl.color, 0.0f.xxx) * shadow;
                     spec += EvaluateGlassSpecBRDF(N, V, L, alpha, ior) * radiance;
                     if (coatWeight > 1e-3f)
                         spec += coatWeight * EvaluateGlassSpecBRDF(N, V, L, coatAlpha, 1.5f) * radiance;
                 }
 
+                VividLightCluster cluster = VividLight::Cluster(pixelCoord, linearViewZ);
+
                 // 2. Clustered Punctual Lights
-                if (_ClusteredPunctualLightGridEnabled != 0u && _PunctualLightCount > 0u)
+                VividLocalLightRange punctuals = cluster.Punctuals();
+                PunctualLightData pl;
+                [loop]
+                while (punctuals.NextPunctual(pl))
                 {
-                    VividClusteredLightCell cell = VividClusteredLighting::LoadPunctualLightCell(pixelCoord, linearViewZ);
-                    [loop]
-                    for (uint i = 0u; i < cell.count; ++i)
-                    {
-                        uint lightIdx = VividClusteredLighting::LoadLightIndex(cell, i);
-                        if (_VividLocalLightTotalCapacity > 0u && lightIdx >= _VividLocalLightTotalCapacity)
-                            continue;
-                        PunctualLightData pl = GetPunctualLight(lightIdx);
-                        float3 L;
-                        float4 distances;
-                        GetVividPunctualLightVectors(posWS, pl, L, distances);
-                        if (distances.y <= 1e-6f || dot(N, L) <= 0.0f)
-                            continue;
-                        float atten = VividPunctualLightAttenuationWithDistanceModification(pl, posWS - pl.positionWS, distances);
-                        if (atten <= 0.0f)
-                            continue;
-                        float3 radiance = max(pl.color, 0.0f.xxx) * atten;
-                        spec += EvaluateGlassSpecBRDF(N, V, L, alpha, ior) * radiance;
-                        if (coatWeight > 1e-3f)
-                            spec += coatWeight * EvaluateGlassSpecBRDF(N, V, L, coatAlpha, 1.5f) * radiance;
-                    }
+                    float3 L;
+                    float4 distances;
+                    GetVividPunctualLightVectors(posWS, pl, L, distances);
+                    if (distances.y <= 1e-6f || dot(N, L) <= 0.0f)
+                        continue;
+                    float atten = VividPunctualLightAttenuationWithDistanceModification(pl, posWS - pl.positionWS, distances);
+                    if (atten <= 0.0f)
+                        continue;
+                    float3 radiance = max(pl.color, 0.0f.xxx) * atten;
+                    spec += EvaluateGlassSpecBRDF(N, V, L, alpha, ior) * radiance;
+                    if (coatWeight > 1e-3f)
+                        spec += coatWeight * EvaluateGlassSpecBRDF(N, V, L, coatAlpha, 1.5f) * radiance;
                 }
 
                 // 3. Clustered Area Lights (representative-point specular)
-                if (_ClusteredAreaLightGridEnabled != 0u && _AreaLightCount > 0u)
+                VividLocalLightRange areas = cluster.Areas();
+                if (areas.HasAny())
                 {
-                    VividClusteredLightCell areaCell = VividClusteredLighting::LoadAreaLightCell(pixelCoord, linearViewZ);
                     float3 R = reflect(-V, N);
+                    AreaLightData al;
                     [loop]
-                    for (uint i = 0u; i < areaCell.count; ++i)
+                    while (areas.NextArea(al))
                     {
-                        uint areaIdx = VividClusteredLighting::LoadLightIndex(areaCell, i);
-                        if (_VividLocalLightTotalCapacity > 0u && areaIdx >= _VividLocalLightTotalCapacity)
-                            continue;
-                        AreaLightData al = GetAreaLight(areaIdx);
                         float3 toCenter = al.positionWS - posWS;
                         float centerDist = length(toCenter);
                         if (centerDist <= 1e-4f || centerDist > max(al.range, 1e-3f))

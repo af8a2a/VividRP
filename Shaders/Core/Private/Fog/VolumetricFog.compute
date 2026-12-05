@@ -20,6 +20,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapWorldSample.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividLocalFogVolumeCommon.hlsl"
@@ -318,8 +319,6 @@ void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 lightScattering = 0.0f;
     float phaseG = _VolFogAlbedoAndPhaseG.w;
     int frameMod8 = (int)_VolFogHistoryParams.z;
-    uint visibleLocalLightCount = min(_VisibleLocalLightCount, VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS);
-    uint dirCount = min(_DirectionalLightCount, 4u);
 
     if (hasMedium)
     {
@@ -340,15 +339,17 @@ void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 camToVoxelDir = relWorldPos * rcp(max(camVecLen, 1e-6f));
 
             // 1. Directional Lights (with world-space VSM shadow on primary sun)
+            VividDirectionalLightRange dirLights = VividLight::Directionals(4u);
+            DirectionalLightData dirLight;
+            uint dIdx;
             [loop]
-            for (uint dIdx = 0u; dIdx < dirCount; ++dIdx)
+            while (dirLights.Next(dirLight, dIdx))
             {
-                DirectionalLightData dirLight = _DirectionalLights[dIdx];
                 if (dirLight.affectVolumetric == 0u || dirLight.volumetricDimmer <= 0.0f)
                     continue;
 
                 float shadowFactor = 1.0f;
-                if ((int)dIdx == _MainDirectionalLightIndex && dirLight.shadowStrength > 0.0f)
+                if (dirLights.IsMain(dIdx) && dirLight.shadowStrength > 0.0f)
                 {
                     float rawShadow = 1.0f;
                     bool hitFineVsm = false;
@@ -400,30 +401,18 @@ void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
 
             // 3. Punctual Lights (Point & Spot) from resident GPU pool with UE voxel-size distance bias
-            if (visibleLocalLightCount > 0u)
+            VividVisibleLocalLightRange visibleLocals = VividLight::VisibleLocals(VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS);
+            if (visibleLocals.HasAny())
             {
                 float3 nextCellRelWS = VividComputeCellRelWorldPosition(dispatchThreadId + uint3(1u, 1u, 1u), cellOffset);
                 float cellRadius = length(nextCellRelWS - relWorldPos);
                 float distBiasSqr = max(cellRadius, 0.05f);
                 distBiasSqr *= distBiasSqr;
 
+                PunctualLightData pLight;
                 [loop]
-                for (uint pIdx = 0u; pIdx < visibleLocalLightCount; ++pIdx)
+                while (visibleLocals.NextVolumetricPunctual(pLight))
                 {
-                    uint slot = _VisibleLocalLightSlots[pIdx];
-                    if (_VividLocalLightTotalCapacity > 0u && slot >= _VividLocalLightTotalCapacity)
-                        continue;
-
-                    VividLocalLightShadingGpuData rawLight = _VividLocalLightShadingData[slot];
-                    uint typeAndFlags = rawLight.typeAndFlags;
-                    if ((typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_AREA) != 0u
-                        || (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) == 0u
-                        || rawLight.volumetricDimmer <= 0.0f)
-                    {
-                        continue;
-                    }
-
-                    PunctualLightData pLight = UnpackPunctualLightData(rawLight);
 
                     float3 toLightDir;
                     float4 distances;

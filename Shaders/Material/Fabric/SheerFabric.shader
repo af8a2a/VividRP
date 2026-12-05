@@ -76,7 +76,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/BakedGI.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividAreaLightCommon.hlsl"
-        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
@@ -552,12 +552,14 @@ Shader "VividRP/Material/Fabric/SheerFabric"
 
             // 1. Directional Lights + CSM Shadow
             float mainShadow = _DirectionalShadowTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r;
+            VividDirectionalLightRange dirLights = VividLight::Directionals();
+            DirectionalLightData dl;
+            uint di;
             [loop]
-            for (uint di = 0u; di < _DirectionalLightCount; ++di)
+            while (dirLights.Next(dl, di))
             {
-                DirectionalLightData dl = _DirectionalLights[di];
                 float3 L = SafeNormalize(dl.directionWS);
-                float shadow = ((int)di == _MainDirectionalLightIndex) ? saturate(mainShadow) : 1.0f;
+                float shadow = dirLights.IsMain(di) ? saturate(mainShadow) : 1.0f;
                 float3 radiance = max(dl.color, 0.0f.xxx) * shadow;
                 AccumulateSheerLightContribution(
                     N, anisoT, anisoB, V, L, radiance,
@@ -566,46 +568,39 @@ Shader "VividRP/Material/Fabric/SheerFabric"
                     directDiffuse, directSpec, directTranslucency);
             }
 
+            VividLightCluster cluster = VividLight::Cluster(pixelCoord, fragViewZ);
+
             // 2. Clustered Punctual Lights (Spot & Point)
-            if (_ClusteredPunctualLightGridEnabled != 0u && _PunctualLightCount > 0u)
+            VividLocalLightRange punctuals = cluster.Punctuals();
+            PunctualLightData pl;
+            [loop]
+            while (punctuals.NextPunctual(pl))
             {
-                VividClusteredLightCell cell = VividClusteredLighting::LoadPunctualLightCell(pixelCoord, fragViewZ);
-                [loop]
-                for (uint i = 0u; i < cell.count; ++i)
-                {
-                    uint lightIdx = VividClusteredLighting::LoadLightIndex(cell, i);
-                    if (_VividLocalLightTotalCapacity > 0u && lightIdx >= _VividLocalLightTotalCapacity)
-                        continue;
-                    PunctualLightData pl = GetPunctualLight(lightIdx);
-                    float3 L;
-                    float4 distances;
-                    GetVividPunctualLightVectors(input.positionWS, pl, L, distances);
-                    if (distances.y <= 1e-6f)
-                        continue;
-                    float atten = VividPunctualLightAttenuationWithDistanceModification(pl, input.positionWS - pl.positionWS, distances);
-                    if (atten <= 0.0f)
-                        continue;
-                    float3 radiance = max(pl.color, 0.0f.xxx) * atten;
-                    AccumulateSheerLightContribution(
-                        N, anisoT, anisoB, V, L, radiance,
-                        diffuseAlbedo, F0, ax, ay, sheenWeight, sheenRough, sheenColor,
-                        transStrength, transTint, _TranslucencyFocus,
-                        directDiffuse, directSpec, directTranslucency);
-                }
+                float3 L;
+                float4 distances;
+                GetVividPunctualLightVectors(input.positionWS, pl, L, distances);
+                if (distances.y <= 1e-6f)
+                    continue;
+                float atten = VividPunctualLightAttenuationWithDistanceModification(pl, input.positionWS - pl.positionWS, distances);
+                if (atten <= 0.0f)
+                    continue;
+                float3 radiance = max(pl.color, 0.0f.xxx) * atten;
+                AccumulateSheerLightContribution(
+                    N, anisoT, anisoB, V, L, radiance,
+                    diffuseAlbedo, F0, ax, ay, sheenWeight, sheenRough, sheenColor,
+                    transStrength, transTint, _TranslucencyFocus,
+                    directDiffuse, directSpec, directTranslucency);
             }
 
             // 3. Clustered Area Lights (Representative-point specular + diffuse/backlit)
-            if (_ClusteredAreaLightGridEnabled != 0u && _AreaLightCount > 0u)
+            VividLocalLightRange areas = cluster.Areas();
+            if (areas.HasAny())
             {
-                VividClusteredLightCell areaCell = VividClusteredLighting::LoadAreaLightCell(pixelCoord, fragViewZ);
                 float3 R = reflect(-V, N);
+                AreaLightData al;
                 [loop]
-                for (uint i = 0u; i < areaCell.count; ++i)
+                while (areas.NextArea(al))
                 {
-                    uint areaIdx = VividClusteredLighting::LoadLightIndex(areaCell, i);
-                    if (_VividLocalLightTotalCapacity > 0u && areaIdx >= _VividLocalLightTotalCapacity)
-                        continue;
-                    AreaLightData al = GetAreaLight(areaIdx);
                     float3 toCenter = al.positionWS - input.positionWS;
                     float centerDist = length(toCenter);
                     if (centerDist <= 1e-4f || centerDist > max(al.range, 1e-3f))

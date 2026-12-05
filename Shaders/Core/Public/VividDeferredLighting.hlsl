@@ -253,16 +253,13 @@ struct VividDeferredLocalShadowContext
 
 VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
     uint2 pixelCoord,
-    float3 positionWS)
+    uint2 tileCoord,
+    uint sliceIndex)
 {
     VividDeferredLocalShadowContext ctx = (VividDeferredLocalShadowContext)0;
     if (_VSMLocalShadowMaskEnabled == 0u
         || (_ClusteredPunctualLightGridEnabled == 0u && _ClusteredAreaLightGridEnabled == 0u))
         return ctx;
-
-    uint2 tileCoord = VividClusteredLighting::GetTileCoord(pixelCoord);
-    float viewDepth = VividClusteredLighting::GetViewDepthWS(positionWS);
-    uint sliceIndex = VividClusteredLighting::GetSliceIndex(pixelCoord, viewDepth);
 
     uint punctualCount = 0u;
     uint punctualOffset = 0u;
@@ -301,6 +298,25 @@ VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
     ctx.areaPrunedOffset = areaOffset;
     ctx.areaPrunedCount = areaCount;
     return ctx;
+}
+
+VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
+    uint2 pixelCoord,
+    VividLightCluster cluster)
+{
+    if (!cluster.HasShadowedLocalLights())
+        return (VividDeferredLocalShadowContext)0;
+    return CreateDeferredLocalShadowContext(pixelCoord, cluster.tileCoord, cluster.sliceIndex);
+}
+
+VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
+    uint2 pixelCoord,
+    float3 positionWS)
+{
+    uint2 tileCoord = VividClusteredLighting::GetTileCoord(pixelCoord);
+    float viewDepth = VividClusteredLighting::GetViewDepthWS(positionWS);
+    uint sliceIndex = VividClusteredLighting::GetSliceIndex(pixelCoord, viewDepth);
+    return CreateDeferredLocalShadowContext(pixelCoord, tileCoord, sliceIndex);
 }
 
 float EvaluateDeferredLocalShadowAttenuation(
@@ -389,7 +405,8 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
     OpenPBR_PreparedBsdf prepared = VividPrepareOpenPBROpaque(resolved, viewDirectionWS);
     OpenPBR_DiffuseSpecular albedo = VividEvaluateOpenPBROpaqueAlbedo(
         inputs, resolved.geometry_basis.n, viewDirectionWS);
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
     bool realtimeOpenPbrDiffuse = false;
     #if defined(VIVID_REALTIME_DIFFUSE_GI)
         realtimeOpenPbrDiffuse = _RealtimeOpenPbrDiffuse != 0u;
@@ -399,26 +416,26 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
         LoadVividRealtimeDiffuseGI(pixelCoord, summary.diffuseAlbedo), realtimeOpenPbrDiffuse,
         LoadVividRealtimeRoughSpecular(pixelCoord), VividHasRealtimeRoughSpecular(),
         LoadVividRealtimeLumenReflections(pixelCoord), VividHasRealtimeLumenReflections());
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dirLight;
+    uint dirIndex;
     [loop]
-    for (uint i = 0u; i < _DirectionalLightCount; ++i)
+    while (dirLights.Next(dirLight, dirIndex))
     {
-        DirectionalLightData light = GetDirectionalLight(i);
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, i, light);
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
         diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs,
-            SafeNormalize(light.directionWS), max(light.color, 0.0) * shadow);
+            SafeNormalize(dirLight.directionWS), max(dirLight.color, 0.0) * shadow);
         VividAccumulateOpenPBROpaqueLight(VividEvaluateOpenPBROpaqueLight(prepared,
-            inputs.normalWS, SafeNormalize(light.directionWS), max(light.color, 0.0) * shadow), result);
+            inputs.normalWS, SafeNormalize(dirLight.directionWS), max(dirLight.color, 0.0) * shadow), result);
     }
-    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualCount > 0u || areaCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData light;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint i = 0u; i < punctualCount; ++i)
+    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, i);
-        PunctualLightData light = GetPunctualLight(punctualLightIndex);
         float3 direction;
         float4 distances;
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
@@ -426,7 +443,8 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
             continue;
         float attenuation = VividPunctualLightAttenuationWithDistanceModification(
             light, positionWS - light.positionWS, distances);
-        attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+        if (isShadowed)
+            attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
         if (attenuation > 0.0)
         {
             diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs,
@@ -435,16 +453,17 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
                 inputs.normalWS, direction, max(light.color, 0.0) * attenuation), result);
         }
     }
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint i = 0u; i < areaCount; ++i)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, i);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0;
         if (areaShadow > 0.0)
         {
             float3 areaBounce;
             OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBROpaqueAreaLight(inputs,
-                albedo, positionWS, viewDirectionWS, GetAreaLight(areaLightIndex), areaBounce);
+                albedo, positionWS, viewDirectionWS, VividLight::FetchArea(areaLightIndex), areaBounce);
             contrib.diffuse *= areaShadow;
             contrib.specular *= areaShadow;
             VividAccumulateOpenPBROpaqueLight(contrib, result);
@@ -552,7 +571,8 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
     OpenPBR_PreparedBsdf prepared = VividPrepareOpenPBRV2(resolved, viewDirectionWS);
     VividOpenPBRV2AlbedoComponents comp = VividEvaluateOpenPBRV2AlbedoComponents(
         v2Inputs, resolved, prepared, viewDirectionWS);
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
     bool realtimeOpenPbrDiffuse = false;
     #if defined(VIVID_REALTIME_DIFFUSE_GI)
         realtimeOpenPbrDiffuse = _RealtimeOpenPbrDiffuse != 0u;
@@ -564,13 +584,15 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
         LoadVividRealtimeRoughSpecular(pixelCoord), VividHasRealtimeRoughSpecular(),
         LoadVividRealtimeLumenReflections(pixelCoord), VividHasRealtimeLumenReflections());
 
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dirLight;
+    uint dirIndex;
     [loop]
-    for (uint i = 0u; i < _DirectionalLightCount; ++i)
+    while (dirLights.Next(dirLight, dirIndex))
     {
-        DirectionalLightData light = GetDirectionalLight(i);
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, i, light);
-        float3 lightDir = SafeNormalize(light.directionWS);
-        float3 radiance = max(light.color, 0.0f) * shadow;
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
+        float3 lightDir = SafeNormalize(dirLight.directionWS);
+        float3 radiance = max(dirLight.color, 0.0f) * shadow;
         if (dot(baseNormal, lightDir) > 0.0f || (resolved.coat_weight > 0.0f && dot(coatNormal, lightDir) > 0.0f))
         {
             diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(v2Inputs.core, lightDir, radiance);
@@ -580,24 +602,22 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
         if (twoSidedFoliage)
         {
             result.diffuseLighting += EvaluateVividTwoSidedFoliageTransmission(
-                v2Inputs, baseNormal, viewDirectionWS, lightDir, light.color, shadow, surfaceAO);
+                v2Inputs, baseNormal, viewDirectionWS, lightDir, dirLight.color, shadow, surfaceAO);
         }
         else if (thinWalledTransmissive)
         {
             result.diffuseLighting += EvaluateVividThinWalledTransmission(
-                v2Inputs, baseNormal, viewDirectionWS, lightDir, light.color, shadow, surfaceAO);
+                v2Inputs, baseNormal, viewDirectionWS, lightDir, dirLight.color, shadow, surfaceAO);
         }
     }
-    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualCount > 0u || areaCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData light;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint i = 0u; i < punctualCount; ++i)
+    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, i);
-        PunctualLightData light = GetPunctualLight(punctualLightIndex);
         float3 direction;
         float4 distances;
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
@@ -607,7 +627,7 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
             light, positionWS - light.positionWS, distances);
         if (attenuation > 0.0f)
         {
-            float localShadow = EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+            float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
             if (localShadow > 0.0f && (dot(baseNormal, direction) > 0.0f || (resolved.coat_weight > 0.0f && dot(coatNormal, direction) > 0.0f)))
             {
                 float3 radiance = max(light.color, 0.0f) * (attenuation * localShadow);
@@ -627,17 +647,18 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
             }
         }
     }
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint i = 0u; i < areaCount; ++i)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, i);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
         if (areaShadow > 0.0f)
         {
             float3 areaBounce;
             OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBRV2AreaLight(
                 v2Inputs, resolved, comp, positionWS, viewDirectionWS,
-                GetAreaLight(areaLightIndex), areaBounce);
+                VividLight::FetchArea(areaLightIndex), areaBounce);
             contrib.diffuse *= areaShadow;
             contrib.specular *= areaShadow;
             VividAccumulateOpenPBROpaqueLight(contrib, result);
@@ -705,7 +726,8 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
         header.closureCount, closures, albedoList, operators, viewDirectionWS,
         viewWeights, indirectDiffWeights, indirectSpecWeights);
 
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
     bool realtimeOpenPbrDiffuse = false;
     #if defined(VIVID_REALTIME_DIFFUSE_GI)
         realtimeOpenPbrDiffuse = _RealtimeOpenPbrDiffuse != 0u;
@@ -740,13 +762,15 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
     }
 
     // 2. Direct directional lights
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dirLight;
+    uint dirIndex;
     [loop]
-    for (uint i = 0u; i < _DirectionalLightCount; ++i)
+    while (dirLights.Next(dirLight, dirIndex))
     {
-        DirectionalLightData light = GetDirectionalLight(i);
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, i, light);
-        float3 lightDir = SafeNormalize(light.directionWS);
-        float3 radiance = max(light.color, 0.0f) * shadow;
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
+        float3 lightDir = SafeNormalize(dirLight.directionWS);
+        float3 radiance = max(dirLight.color, 0.0f) * shadow;
         float3 directWeights[VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL];
         VividComputeMultiClosureDirectWeights(
             header.closureCount, closures, operators, viewWeights, lightDir, directWeights);
@@ -770,16 +794,14 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
     }
 
     // 3. Direct punctual lights
-    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualCount > 0u || areaCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData light;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint i = 0u; i < punctualCount; ++i)
+    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, i);
-        PunctualLightData light = GetPunctualLight(punctualLightIndex);
         float3 direction;
         float4 distances;
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
@@ -787,7 +809,8 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
             continue;
         float attenuation = VividPunctualLightAttenuationWithDistanceModification(
             light, positionWS - light.positionWS, distances);
-        attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+        if (isShadowed)
+            attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
         if (attenuation <= 0.0f)
             continue;
         float3 radiance = max(light.color, 0.0f) * attenuation;
@@ -814,14 +837,15 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
     }
 
     // 4. Area lights (LTC weighted by indirect diffuse/specular transmission weights)
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint i = 0u; i < areaCount; ++i)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, i);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
         if (areaShadow <= 0.0f)
             continue;
-        AreaLightData areaLight = GetAreaLight(areaLightIndex);
+        AreaLightData areaLight = VividLight::FetchArea(areaLightIndex);
         [unroll]
         for (uint c = 0u; c < VIVID_SUBSTRATE_MAX_CLOSURES_PER_PIXEL; ++c)
         {
@@ -849,7 +873,8 @@ VividSimpleSlabDeferredLighting EvaluateDeferredFastSlabLighting(
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
     VividSimpleSlabPreLightData preLight =
         VividPrepareSimpleSlabDeferredLighting(slab, viewDirectionWS);
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
     VividSimpleSlabIndirectLighting indirectLighting = VividEvaluateSimpleSlabIndirectLighting(
         summary, slab, preLight, lightLoop, positionWS, viewDirectionWS,
         LoadVividRealtimeDiffuseGI(pixelCoord, summary.diffuseAlbedo),
@@ -857,27 +882,27 @@ VividSimpleSlabDeferredLighting EvaluateDeferredFastSlabLighting(
         LoadVividRealtimeLumenReflections(pixelCoord), VividHasRealtimeLumenReflections());
     VividSimpleSlabDirectLighting directLighting = VividCreateEmptySimpleSlabDirectLighting();
 
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dirLight;
+    uint dirIndex;
     [loop]
-    for (uint lightIndex = 0; lightIndex < _DirectionalLightCount; ++lightIndex)
+    while (dirLights.Next(dirLight, dirIndex))
     {
-        DirectionalLightData light = GetDirectionalLight(lightIndex);
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, lightIndex, light);
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
         VividAccumulateSimpleSlabDirectLighting(
-            VividEvaluateSimpleSlabDirectionalLight(slab, preLight.energy, viewDirectionWS, light, shadow),
+            VividEvaluateSimpleSlabDirectionalLight(slab, preLight.energy, viewDirectionWS, dirLight, shadow),
             directLighting);
     }
 
-    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualCount > 0u || areaCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData light;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint lightIndex = 0; lightIndex < punctualCount; ++lightIndex)
+    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, lightIndex);
-        PunctualLightData light = GetPunctualLight(punctualLightIndex);
-        float localShadow = EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+        float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
         if (localShadow <= 0.0f)
             continue;
         VividAccumulateSimpleSlabDirectLighting(
@@ -887,17 +912,18 @@ VividSimpleSlabDeferredLighting EvaluateDeferredFastSlabLighting(
             directLighting);
     }
 
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint lightIndex = 0; lightIndex < areaCount; ++lightIndex)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, lightIndex);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
         if (areaShadow <= 0.0f)
             continue;
-        AreaLightData light = GetAreaLight(areaLightIndex);
+        AreaLightData areaLight = VividLight::FetchArea(areaLightIndex);
         VividAccumulateSimpleSlabDirectLighting(
             VividScaleSimpleSlabDirectLighting(
-                VividEvaluateSimpleSlabAreaLight(slab, preLight, positionWS, light),
+                VividEvaluateSimpleSlabAreaLight(slab, preLight, positionWS, areaLight),
                 areaShadow.xxx),
             directLighting);
     }
@@ -1017,7 +1043,8 @@ VividSimpleSlabDeferredLighting EvaluateDeferredDualSlabLighting(
     VividSimpleSlabEnergy topEnergy = topPreLightData.energy;
     VividSimpleSlabDirectLighting baseSimpleDirectLighting = VividCreateEmptySimpleSlabDirectLighting();
     VividSimpleSlabDirectLighting topSimpleDirectLighting = VividCreateEmptySimpleSlabDirectLighting();
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
 
     float3 topWeight = layerWeight.xxx;
     float3 environmentTransmittance =
@@ -1040,13 +1067,15 @@ VividSimpleSlabDeferredLighting EvaluateDeferredDualSlabLighting(
         realtimeRoughSpecular, hasRealtimeRoughSpecular,
         realtimeLumenReflections, hasRealtimeLumenReflections);
 
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData directionalLight;
+    uint dirIndex;
     [loop]
-    for (uint lightIndex = 0; lightIndex < _DirectionalLightCount; lightIndex++)
+    while (dirLights.Next(directionalLight, dirIndex))
     {
-        DirectionalLightData directionalLight = GetDirectionalLight(lightIndex);
         float shadowAttenuation = EvaluateDeferredDirectionalShadowAttenuation(
             pixelCoord,
-            lightIndex,
+            dirIndex,
             directionalLight);
         float3 baseWeight = isVerticalLayer
             ? lerp(
@@ -1080,17 +1109,15 @@ VividSimpleSlabDeferredLighting EvaluateDeferredDualSlabLighting(
             topSimpleDirectLighting);
     }
 
-    uint punctualLightCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaLightCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualLightCount > 0u || areaLightCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData punctualLight;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint localLightIndex = 0; localLightIndex < punctualLightCount; localLightIndex++)
+    while (punctuals.NextPunctual(punctualLight, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, localLightIndex);
-        PunctualLightData punctualLight = GetPunctualLight(punctualLightIndex);
-        float localShadow = EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, punctualLight);
+        float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, punctualLight) : 1.0f;
         if (localShadow <= 0.0f)
             continue;
         float3 lightDirectionWS;
@@ -1132,14 +1159,15 @@ VividSimpleSlabDeferredLighting EvaluateDeferredDualSlabLighting(
             topSimpleDirectLighting);
     }
 
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint lightIndex = 0; lightIndex < areaLightCount; ++lightIndex)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, lightIndex);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
         if (areaShadow <= 0.0f)
             continue;
-        AreaLightData areaLight = GetAreaLight(areaLightIndex);
+        AreaLightData areaLight = VividLight::FetchArea(areaLightIndex);
         VividAccumulateSimpleSlabDirectLighting(
             VividScaleSimpleSlabDirectLighting(
                 VividEvaluateSimpleSlabAreaLight(baseSimpleSlab, basePreLightData, positionWS, areaLight),
@@ -1210,7 +1238,8 @@ bool TryEvaluateDeferredHairLighting(
     bsdfIn.shellDepth = hair.shellDepth;
     bsdfIn.ambientOcclusion = saturate(summary.ambientOcclusion);
 
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
 
     // 1. Indirect Lighting (Lumen Diffuse GI / ProbeVolume / Sky + Reflections via cylinder normal V_perp)
     float3 cylNormal = VividComputeHairCylinderNormal(bsdfIn.tangentWS, viewDirectionWS, summary.normalWS);
@@ -1265,13 +1294,15 @@ bool TryEvaluateDeferredHairLighting(
     result.screenSpaceReflectionFGD = F_env.xxx;
 
     // 2. Direct Directional Lights (Marschner R/TT/TRT + Medulla + Dual Scattering shadow penetration)
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dirLight;
+    uint dirIndex;
     [loop]
-    for (uint i = 0u; i < _DirectionalLightCount; ++i)
+    while (dirLights.Next(dirLight, dirIndex))
     {
-        DirectionalLightData light = GetDirectionalLight(i);
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, i, light);
-        float3 lightDir = SafeNormalize(light.directionWS);
-        float3 unshadowed = max(light.color, 0.0f.xxx);
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
+        float3 lightDir = SafeNormalize(dirLight.directionWS);
+        float3 unshadowed = max(dirLight.color, 0.0f.xxx);
 
         // Macro-body horizon wrap: deep roots follow opaque skin N.L while outer fur tips
         // wrap softly around the silhouette and transmit backlit TT glow cleanly.
@@ -1293,16 +1324,14 @@ bool TryEvaluateDeferredHairLighting(
     }
 
     // 3. Direct Punctual Lights
-    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualCount > 0u || areaCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData light;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint i = 0u; i < punctualCount; ++i)
+    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, i);
-        PunctualLightData light = GetPunctualLight(punctualLightIndex);
         float3 direction;
         float4 distances;
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
@@ -1312,7 +1341,7 @@ bool TryEvaluateDeferredHairLighting(
             light, positionWS - light.positionWS, distances);
         if (attenuation > 0.0f)
         {
-            float localShadow = EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+            float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
             float shadowSat = saturate(localShadow);
             float NdotL = dot(bsdfIn.geomNormalWS, direction);
             float skinWrap = saturate((NdotL + 0.35f) / 1.35f);
@@ -1333,24 +1362,25 @@ bool TryEvaluateDeferredHairLighting(
     }
 
     // 4. Direct Area Lights (representative direction + projected solid-angle energy)
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint i = 0u; i < areaCount; ++i)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, i);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
         if (areaShadow <= 0.0f)
             continue;
-        AreaLightData light = GetAreaLight(areaLightIndex);
-        ApplyRectangularAreaLightBarnDoor(light, positionWS);
-        float intensity = EvaluateAreaLightIntensity(light, positionWS);
+        AreaLightData areaLight = VividLight::FetchArea(areaLightIndex);
+        ApplyRectangularAreaLightBarnDoor(areaLight, positionWS);
+        float intensity = EvaluateAreaLightIntensity(areaLight, positionWS);
         if (intensity <= 0.0f)
             continue;
-        float3 toLight = light.positionWS - positionWS;
+        float3 toLight = areaLight.positionWS - positionWS;
         float distSq = max(dot(toLight, toLight), 1e-4f);
         float dist = sqrt(distSq);
         float3 lightDir = toLight / dist;
-        float area = max(light.width * light.height, 1e-4f);
-        float frontFacing = saturate(dot(light.forwardWS, -lightDir));
+        float area = max(areaLight.width * areaLight.height, 1e-4f);
+        float frontFacing = saturate(dot(areaLight.forwardWS, -lightDir));
         float solidAngle = saturate(area * frontFacing / (distSq + area * VIVID_HAIR_INV_PI));
         if (solidAngle > 1e-5f)
         {
@@ -1360,7 +1390,7 @@ bool TryEvaluateDeferredHairLighting(
             float backlitVis = smoothstep(-0.65f, 0.25f, NdotL) * lerp(0.15f, 1.0f, bsdfIn.shellDepth);
             float dualVis = lerp(0.25f, 1.0f, skinWrap);
 
-            float3 radiance = max(light.color, 0.0f.xxx) * (intensity * solidAngle * areaShadow);
+            float3 radiance = max(areaLight.color, 0.0f.xxx) * (intensity * solidAngle * areaShadow);
             VividHairFurBSDFResponse resp = VividEvaluateHairFurDirect(bsdfIn, viewDirectionWS, lightDir, 1.0f);
             float3 directSpec = radiance * (resp.lobeR + resp.lobeTRT) * reflectionVis;
             float3 directDiff = radiance * (resp.lobeTT * backlitVis + resp.lobeMedulla * reflectionVis + resp.lobeDualScatter * dualVis);
@@ -1420,7 +1450,8 @@ bool TryEvaluateDeferredEyeLighting(
         return true;
     }
 
-    VividLightingLoopContext lightLoop = VividLightingLoop::Create(pixelCoord, positionWS);
+    VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
+    VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
 
     // 1. Indirect Diffuse (Lumen GI / Probe Volume / Sky Ambient) + Indirect Cornea Specular (Lumen Reflections / Probes / Sky)
     bool realtimeOpenPbrDiffuse = false;
@@ -1469,15 +1500,17 @@ bool TryEvaluateDeferredEyeLighting(
     float3 totalCaustics = 0.0f.xxx;
 
     // 2. Direct Directional Lights
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dirLight;
+    uint dirIndex;
     [loop]
-    for (uint i = 0u; i < _DirectionalLightCount; ++i)
+    while (dirLights.Next(dirLight, dirIndex))
     {
-        DirectionalLightData light = GetDirectionalLight(i);
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, i, light);
+        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
         if (shadow <= 0.0f)
             continue;
-        float3 lightDir = SafeNormalize(light.directionWS);
-        float3 radiance = max(light.color, 0.0f.xxx) * shadow;
+        float3 lightDir = SafeNormalize(dirLight.directionWS);
+        float3 radiance = max(dirLight.color, 0.0f.xxx) * shadow;
         VividEyeBSDFResponse resp = VividEvaluateEyeDirect(eyeInputs, viewDirectionWS, lightDir);
         result.diffuseLighting += radiance * resp.diffuse * ao;
         result.specularLighting += radiance * resp.specular;
@@ -1486,17 +1519,14 @@ bool TryEvaluateDeferredEyeLighting(
     }
 
     // 3. Direct Punctual Lights
-    uint punctualCount = VividLightingLoop::GetPunctualLightCount(lightLoop);
-    uint areaCount = VividLightingLoop::GetAreaLightCount(lightLoop);
-    VividDeferredLocalShadowContext localShadowCtx = (VividDeferredLocalShadowContext)0;
-    if (punctualCount > 0u || areaCount > 0u)
-        localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, positionWS);
-
+    VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData light;
+    uint punctualLightIndex;
+    bool isShadowed;
     [loop]
-    for (uint i = 0u; i < punctualCount; ++i)
+    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
     {
-        uint punctualLightIndex = VividLightingLoop::GetPunctualLightIndex(lightLoop, i);
-        PunctualLightData light = GetPunctualLight(punctualLightIndex);
         float3 direction;
         float4 distances;
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
@@ -1506,7 +1536,7 @@ bool TryEvaluateDeferredEyeLighting(
             light, positionWS - light.positionWS, distances);
         if (attenuation <= 0.0f)
             continue;
-        float localShadow = EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+        float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
         if (localShadow <= 0.0f)
             continue;
 
@@ -1519,14 +1549,15 @@ bool TryEvaluateDeferredEyeLighting(
     }
 
     // 4. Direct Area Lights (exact LTC GGX wet-cornea studio catchlights + concave iris/caustic diffuse)
+    VividLocalLightRange areas = cluster.Areas();
+    uint areaLightIndex;
     [loop]
-    for (uint i = 0u; i < areaCount; ++i)
+    while (areas.NextSlot(areaLightIndex, isShadowed))
     {
-        uint areaLightIndex = VividLightingLoop::GetAreaLightIndex(lightLoop, i);
-        float areaShadow = EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex);
+        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
         if (areaShadow <= 0.0f)
             continue;
-        AreaLightData areaLight = GetAreaLight(areaLightIndex);
+        AreaLightData areaLight = VividLight::FetchArea(areaLightIndex);
         ApplyRectangularAreaLightBarnDoor(areaLight, positionWS);
         float intensity = EvaluateAreaLightIntensity(areaLight, positionWS);
         if (intensity <= 0.0f)

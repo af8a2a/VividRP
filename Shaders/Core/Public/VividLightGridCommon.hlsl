@@ -45,6 +45,21 @@ struct VividLocalLightCullGpuData
 
     float3 shapeParams;
     uint   typeAndFlags;
+
+    uint GetKind() { return typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_KIND_MASK; }
+    uint GetBucket() { return (typeAndFlags & VIVID_LOCAL_LIGHT_BUCKET_MASK) >> VIVID_LOCAL_LIGHT_BUCKET_SHIFT; }
+    bool IsPoint() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_POINT; }
+    bool IsSpot() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_SPOT; }
+    bool IsBox() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_BOX; }
+    bool IsTube() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_TUBE; }
+    bool IsRect() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_RECT; }
+    bool IsArea() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_AREA) != 0u; }
+    bool IsPunctual() { return !IsArea(); }
+    bool IsActive() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_ACTIVE) != 0u; }
+    bool AffectsVolumetric() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) != 0u; }
+    bool CastsShadows() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_CAST_SHADOWS) != 0u; }
+    bool IsDynamicZone() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_DYNAMIC_ZONE) != 0u; }
+    bool IsReGIREligible() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_REGIR_ELIGIBLE) != 0u; }
 };
 
 // Exact 128-byte match with VividRP.Runtime.Lighting.VividLocalLightShadingGpuData
@@ -76,6 +91,21 @@ struct VividLocalLightShadingGpuData
     float  indirectMultiplier;
     float  spotConeAxisScale;
     uint   reserved;
+
+    uint GetKind() { return typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_KIND_MASK; }
+    uint GetBucket() { return (typeAndFlags & VIVID_LOCAL_LIGHT_BUCKET_MASK) >> VIVID_LOCAL_LIGHT_BUCKET_SHIFT; }
+    bool IsPoint() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_POINT; }
+    bool IsSpot() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_SPOT; }
+    bool IsBox() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_BOX; }
+    bool IsTube() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_TUBE; }
+    bool IsRect() { return GetKind() == VIVID_LOCAL_LIGHT_KIND_RECT; }
+    bool IsArea() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_AREA) != 0u; }
+    bool IsPunctual() { return !IsArea(); }
+    bool IsActive() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_ACTIVE) != 0u; }
+    bool AffectsVolumetric() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) != 0u; }
+    bool CastsShadows() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_CAST_SHADOWS) != 0u; }
+    bool IsDynamicZone() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_DYNAMIC_ZONE) != 0u; }
+    bool IsReGIREligible() { return (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_REGIR_ELIGIBLE) != 0u; }
 };
 
 uint VividGetLocalLightKind(uint typeAndFlags)

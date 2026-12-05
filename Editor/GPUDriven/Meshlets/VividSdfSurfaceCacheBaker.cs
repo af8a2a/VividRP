@@ -328,7 +328,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             if (renderers == null || renderers.Count == 0 || maxTotalLocalCards <= 0)
                 return result;
 
-            var entries = CollectEntries(renderers, out var scores, out var submeshMaterials, out var maxWorldScales, out var maxWorldExtents);
+            var entries = CollectEntries(renderers, out var scores, out var submeshMaterials, out var maxWorldScales, out var maxWorldExtents, out var staticMeshes);
             if (entries.Count == 0)
                 return result;
 
@@ -355,6 +355,20 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             {
                 int idx = candidateIndices[k];
                 var entry = entries[idx];
+                double scoreWeight = Math.Sqrt(Math.Max(scores[idx], 1.0));
+                var staticMesh = staticMeshes[idx];
+                if (staticMesh != null && staticMesh.LocalCards.Count > 0)
+                {
+                    int prebakedCount = Math.Min(staticMesh.LocalCards.Count, maxCardsPerMesh);
+                    for (int g = 0; g < prebakedCount; g++)
+                    {
+                        var card = staticMesh.LocalCards[g];
+                        ranked.Add((new LocalCardCapture(entry.Mesh, entry.Material, card.Bounds, card.Face),
+                            card.WeightedCoverage * scoreWeight));
+                    }
+                    continue;
+                }
+
                 var mats = submeshMaterials[idx];
                 bool[] submeshTwoSided = null;
                 if (mats != null && mats.Length > 0)
@@ -371,7 +385,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 {
                     var card = generated[g];
                     ranked.Add((new LocalCardCapture(entry.Mesh, entry.Material, card.Bounds, card.Face),
-                        card.WeightedCoverage * Math.Sqrt(Math.Max(scores[idx], 1.0))));
+                        card.WeightedCoverage * scoreWeight));
                 }
             }
 
@@ -387,7 +401,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             out List<double> scores,
             out List<Material[]> submeshMaterials)
         {
-            return CollectEntries(renderers, out scores, out submeshMaterials, out _, out _);
+            return CollectEntries(renderers, out scores, out submeshMaterials, out _, out _, out _);
         }
 
         private static List<VividSdfSurfaceCache.Entry> CollectEntries(
@@ -395,7 +409,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             out List<double> scores,
             out List<Material[]> submeshMaterials,
             out List<float> maxWorldScales,
-            out List<float> maxWorldExtents)
+            out List<float> maxWorldExtents,
+            out List<VividStaticMesh> staticMeshes)
         {
             var indexByKey = new Dictionary<(Mesh, Material), int>();
             var entries = new List<VividSdfSurfaceCache.Entry>();
@@ -403,6 +418,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             submeshMaterials = new List<Material[]>();
             maxWorldScales = new List<float>();
             maxWorldExtents = new List<float>();
+            staticMeshes = new List<VividStaticMesh>();
             for (int i = 0; i < renderers.Count; i++)
             {
                 var renderer = renderers[i];
@@ -439,6 +455,11 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     scores[existingIndex] += area;
                     if (worldScale > maxWorldScales[existingIndex]) maxWorldScales[existingIndex] = worldScale;
                     if (worldExtent > maxWorldExtents[existingIndex]) maxWorldExtents[existingIndex] = worldExtent;
+                    if (renderer.staticMesh != null
+                        && (staticMeshes[existingIndex] == null || staticMeshes[existingIndex].LocalCards.Count == 0))
+                    {
+                        staticMeshes[existingIndex] = renderer.staticMesh;
+                    }
                     continue;
                 }
 
@@ -454,6 +475,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 submeshMaterials.Add(mats);
                 maxWorldScales.Add(worldScale);
                 maxWorldExtents.Add(worldExtent);
+                staticMeshes.Add(renderer.staticMesh);
             }
             return entries;
         }

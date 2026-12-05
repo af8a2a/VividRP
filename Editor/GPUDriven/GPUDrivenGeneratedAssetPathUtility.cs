@@ -9,6 +9,7 @@ namespace VividRP.Editor.GPUDriven
         internal const string RootFolderName = "GPUDrivenGenerated";
         internal const string MaterialProxyFolderName = "MaterialProxy";
         internal const string MeshletAssetFolderName = "MeshletAsset";
+        internal const string StaticMeshFolderName = "StaticMesh";
         internal const string StreamedVirtualTextureFolderName = "SVT";
         internal const string StreamedVirtualTextureBinaryFolderName = "Bin";
 
@@ -25,6 +26,11 @@ namespace VividRP.Editor.GPUDriven
         internal static string EnsureMeshSdfFolder(string sourceFolder)
         {
             return EnsureFolder(EnsureGeneratedRoot(sourceFolder), "MeshSDF");
+        }
+
+        internal static string EnsureStaticMeshFolder(string sourceFolder)
+        {
+            return EnsureFolder(EnsureGeneratedRoot(sourceFolder), StaticMeshFolderName);
         }
 
         internal static string ResolveStreamedVirtualTextureFolderForProxy(string proxyAssetPath)

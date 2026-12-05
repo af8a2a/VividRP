@@ -750,6 +750,115 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void StaticMeshImporter_CreatesUnifiedAssetAndProvidesZeroAllocBindings()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempStaticMeshTest_" + System.Guid.NewGuid().ToString("N");
+            string meshPath = tempFolder + "/DoubleWall.asset";
+            string matPath = tempFolder + "/TempMat.mat";
+            GameObject go = null;
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+
+                var mesh = new Mesh
+                {
+                    name = "DoubleWall",
+                    vertices = new[]
+                    {
+                        // Front wall at z = +2
+                        new Vector3(-2f, -2f, 2f), new Vector3(2f, -2f, 2f), new Vector3(2f, 2f, 2f), new Vector3(-2f, 2f, 2f),
+                        // Inner recessed wall at z = 0
+                        new Vector3(-2f, -2f, 0f), new Vector3(2f, -2f, 0f), new Vector3(2f, 2f, 0f), new Vector3(-2f, 2f, 0f),
+                    },
+                    uv = new[]
+                    {
+                        new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f),
+                        new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f),
+                    },
+                    triangles = new[]
+                    {
+                        0, 1, 2, 0, 2, 3,
+                        4, 5, 6, 4, 6, 7,
+                    },
+                };
+                mesh.RecalculateNormals();
+                mesh.RecalculateTangents();
+                mesh.RecalculateBounds();
+                AssetDatabase.CreateAsset(mesh, meshPath);
+
+                var material = new Material(shader);
+                material.SetFloat("_Surface", 0f);
+                material.SetFloat("_AlphaClip", 0f);
+                AssetDatabase.CreateAsset(material, matPath);
+                AssetDatabase.SaveAssets();
+
+                VividStaticMesh staticMesh = VividStaticMeshImporter.CreateOrLoadForMesh(mesh, referenceWorldScale: 1f);
+                Assert.That(staticMesh, Is.Not.Null);
+                Assert.That(staticMesh.SourceMesh, Is.SameAs(mesh));
+                Assert.That(staticMesh.SubMeshCount, Is.EqualTo(1));
+                Assert.That(staticMesh.MeshletCollections.Count, Is.EqualTo(1));
+                Assert.That(staticMesh.GetMeshletCollection(0), Is.Not.Null);
+                Assert.That(staticMesh.GetMeshletCollection(0).Meshlets.Length, Is.GreaterThan(0));
+                Assert.That(staticMesh.MeshSdf, Is.Not.Null);
+                Assert.That(staticMesh.MeshSdf.SignMode, Is.EqualTo(VividMeshSdfSignMode.Solid));
+                Assert.That(staticMesh.MeshSdf.DistanceField, Is.Not.Null);
+                Assert.That(staticMesh.LocalCards.Count, Is.GreaterThanOrEqualTo(1));
+
+                go = new GameObject("StaticMeshRendererTarget");
+                var renderer = go.AddComponent<MeshletRenderer>();
+                Assert.That(renderer.SetStaticMesh(staticMesh, clearLegacyReferences: true), Is.True);
+                Assert.That(renderer.SetSourceMaterials(new[] { material }), Is.True);
+                Assert.That(renderer.staticMesh, Is.SameAs(staticMesh));
+                Assert.That(renderer.sourceMesh, Is.SameAs(mesh));
+                Assert.That(renderer.meshletCollections.Count, Is.EqualTo(1));
+                Assert.That(renderer.GetMeshletCollection(0), Is.SameAs(staticMesh.GetMeshletCollection(0)));
+                Assert.That(renderer.meshSdf, Is.SameAs(staticMesh.MeshSdf));
+                Assert.That(renderer.HasValidGeometryBindings(), Is.True);
+
+                // Verify steady-state unified getters allocate 0 B managed memory.
+                int touch = 0;
+                for (int i = 0; i < 16; i++)
+                {
+                    touch += renderer.sourceMesh != null ? 1 : 0;
+                    touch += renderer.meshletCollections.Count;
+                    touch += renderer.GetMeshletCollection(0) != null ? 1 : 0;
+                    touch += renderer.meshSdf != null ? 1 : 0;
+                    touch += renderer.subMeshCount;
+                    touch += renderer.localBounds.extents.x > 0f ? 1 : 0;
+                }
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 256; i++)
+                {
+                    touch += renderer.sourceMesh != null ? 1 : 0;
+                    touch += renderer.meshletCollections.Count;
+                    touch += renderer.GetMeshletCollection(0) != null ? 1 : 0;
+                    touch += renderer.meshSdf != null ? 1 : 0;
+                    touch += renderer.subMeshCount;
+                    touch += renderer.localBounds.extents.x > 0f ? 1 : 0;
+                }
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+                Assert.That(touch, Is.GreaterThan(0));
+
+                // Verify SurfaceCacheBaker reuses pre-baked LocalCards from VividStaticMesh.
+                var autoCards = VividSdfSurfaceCacheBaker.BuildAutomaticLocalCards(new[] { renderer });
+                Assert.That(autoCards.Count, Is.EqualTo(staticMesh.LocalCards.Count));
+                Assert.That(autoCards[0].Face, Is.EqualTo(staticMesh.LocalCards[0].Face));
+                Assert.That(autoCards[0].Bounds.center, Is.EqualTo(staticMesh.LocalCards[0].Bounds.center));
+                Assert.That(autoCards[0].Bounds.size, Is.EqualTo(staticMesh.LocalCards[0].Bounds.size));
+            }
+            finally
+            {
+                if (go != null)
+                    Object.DestroyImmediate(go);
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
         public void MeshSdfImporter_BakeScene_AutomaticallyCreatesSceneSurfaceCache()
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)

@@ -121,6 +121,7 @@ namespace VividRP.Editor.GPUDriven
         private readonly Dictionary<EntityId, UnityEditor.Editor> m_SourceMaterialEditors = new();
         private readonly Dictionary<EntityId, UnityEditor.Editor> m_MaterialProxyEditors = new();
 
+        private SerializedProperty m_StaticMesh;
         private SerializedProperty m_SourceMesh;
         private SerializedProperty m_SourceMaterials;
         private SerializedProperty m_SourceRenderingEnabled;
@@ -136,10 +137,12 @@ namespace VividRP.Editor.GPUDriven
         private bool m_ShowMaterials = true;
         private bool m_ShowProxyBindings = true;
         private bool m_ShowSelectedProxyInspector;
+        private bool m_ShowLegacyGeometryBindings;
         private int m_SelectedMaterialSlot;
 
         private void OnEnable()
         {
+            m_StaticMesh = serializedObject.FindProperty("m_StaticMesh");
             m_SourceMesh = serializedObject.FindProperty("m_SourceMesh");
             m_SourceMaterials = serializedObject.FindProperty("m_SourceMaterials");
             m_SourceRenderingEnabled = serializedObject.FindProperty("m_SourceRenderingEnabled");
@@ -164,9 +167,27 @@ namespace VividRP.Editor.GPUDriven
             var meshletRenderer = (MeshletRenderer) target;
             serializedObject.Update();
 
+            EditorGUILayout.PropertyField(m_StaticMesh, new GUIContent("Static Mesh"));
+            if (m_StaticMesh.objectReferenceValue is VividStaticMesh boundStaticMesh)
+            {
+                string sdfSummary = boundStaticMesh.MeshSdf != null && boundStaticMesh.MeshSdf.DistanceField != null
+                    ? $"{boundStaticMesh.MeshSdf.DistanceField.width}x{boundStaticMesh.MeshSdf.DistanceField.height}x{boundStaticMesh.MeshSdf.DistanceField.depth} ({boundStaticMesh.MeshSdf.SignMode})"
+                    : "None";
+                EditorGUILayout.HelpBox(
+                    $"Unified Static Mesh: {boundStaticMesh.SubMeshCount} submesh(es), SDF={sdfSummary}, Pre-baked LocalCards={boundStaticMesh.LocalCards.Count}.",
+                    MessageType.None);
+            }
+
             using (new EditorGUI.DisabledScope(true))
             {
-                EditorGUILayout.PropertyField(m_SourceMesh);
+                if (m_StaticMesh.objectReferenceValue is VividStaticMesh activeStaticMesh && activeStaticMesh.SourceMesh != null)
+                {
+                    EditorGUILayout.ObjectField("Source Mesh", activeStaticMesh.SourceMesh, typeof(Mesh), false);
+                }
+                else
+                {
+                    EditorGUILayout.PropertyField(m_SourceMesh);
+                }
             }
 
             DrawMaterialsPanel(meshletRenderer);
@@ -182,22 +203,88 @@ namespace VividRP.Editor.GPUDriven
 
             EditorGUILayout.Space();
             EditorGUILayout.LabelField("Meshlets", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(m_MeshletCollections, true);
-            EditorGUILayout.PropertyField(m_MeshSdf);
-            if (serializedObject.ApplyModifiedProperties())
+            if (m_StaticMesh.objectReferenceValue != null)
             {
-                VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+                m_ShowLegacyGeometryBindings = EditorGUILayout.Foldout(
+                    m_ShowLegacyGeometryBindings,
+                    "Legacy Geometry Overrides (Unused while Static Mesh is assigned)",
+                    true);
+                if (m_ShowLegacyGeometryBindings)
+                {
+                    using (new EditorGUI.DisabledScope(true))
+                    {
+                        EditorGUILayout.PropertyField(m_MeshletCollections, true);
+                        EditorGUILayout.PropertyField(m_MeshSdf);
+                    }
+                }
+            }
+            else
+            {
+                EditorGUILayout.PropertyField(m_MeshletCollections, true);
+                EditorGUILayout.PropertyField(m_MeshSdf);
             }
 
-            if (targets.Length == 1 && meshletRenderer.sourceMesh != null && !meshletRenderer.sourceWasSkinned
-                && GUILayout.Button("Bake Mesh SDF"))
+            if (serializedObject.ApplyModifiedProperties())
             {
-                VividMeshSdfAsset asset = VividMeshSdfImporter.CreateForMesh(meshletRenderer.sourceMesh);
-                if (asset != null)
+                foreach (UnityEngine.Object inspectedTarget in targets)
                 {
-                    serializedObject.Update();
-                    m_MeshSdf.objectReferenceValue = asset;
-                    serializedObject.ApplyModifiedProperties();
+                    if (inspectedTarget is MeshletRenderer inspectedRenderer)
+                    {
+                        VividMeshletRendererDatabase.instance.UpdateRendererData(inspectedRenderer);
+                    }
+                }
+            }
+
+            if (targets.Length == 1 && meshletRenderer.sourceMesh != null && !meshletRenderer.sourceWasSkinned)
+            {
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    if (meshletRenderer.staticMesh == null)
+                    {
+                        if (GUILayout.Button("Build & Bind VividStaticMesh"))
+                        {
+                            Vector3 lossy = meshletRenderer.transform.lossyScale;
+                            float worldScale = Mathf.Max(
+                                Mathf.Abs(lossy.x),
+                                Mathf.Max(Mathf.Abs(lossy.y), Mathf.Abs(lossy.z)));
+                            VividStaticMesh staticMeshAsset = VividStaticMeshImporter.CreateOrLoadForMesh(
+                                meshletRenderer.sourceMesh,
+                                Mathf.Max(worldScale, 1e-4f));
+                            if (staticMeshAsset != null)
+                            {
+                                Undo.RecordObject(meshletRenderer, "Bind VividStaticMesh");
+                                meshletRenderer.SetStaticMesh(staticMeshAsset, clearLegacyReferences: true);
+                                EditorUtility.SetDirty(meshletRenderer);
+                                VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+                                serializedObject.Update();
+                            }
+                        }
+
+                        if (GUILayout.Button("Bake Mesh SDF (Legacy)"))
+                        {
+                            VividMeshSdfAsset asset = VividMeshSdfImporter.CreateForMesh(meshletRenderer.sourceMesh);
+                            if (asset != null)
+                            {
+                                serializedObject.Update();
+                                m_MeshSdf.objectReferenceValue = asset;
+                                serializedObject.ApplyModifiedProperties();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (GUILayout.Button("Reimport VividStaticMesh"))
+                        {
+                            string assetPath = AssetDatabase.GetAssetPath(meshletRenderer.staticMesh);
+                            if (!string.IsNullOrEmpty(assetPath))
+                            {
+                                AssetDatabase.ImportAsset(
+                                    assetPath,
+                                    ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
+                                VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+                            }
+                        }
+                    }
                 }
             }
 

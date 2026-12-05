@@ -20,6 +20,9 @@ namespace VividRP.Runtime.GPUDriven
             All = RenderData | Resources,
         }
 
+        [SerializeField, Tooltip("Unified static mesh asset (Mesh + Meshlets + Mesh SDF + LocalCards). When assigned, overrides legacy m_SourceMesh / m_MeshletCollections / m_MeshSdf fields.")]
+        private VividStaticMesh m_StaticMesh;
+
         [SerializeField]
         [HideInInspector]
         private Mesh m_SourceMesh;
@@ -93,7 +96,9 @@ namespace VividRP.Runtime.GPUDriven
 
         public Renderer sourceRenderer => null;
 
-        public Mesh sourceMesh => m_SourceMesh;
+        public VividStaticMesh staticMesh => m_StaticMesh;
+
+        public Mesh sourceMesh => m_StaticMesh != null ? m_StaticMesh.SourceMesh : m_SourceMesh;
 
         public IReadOnlyList<Material> sourceMaterials => m_SourceMaterials;
 
@@ -126,10 +131,22 @@ namespace VividRP.Runtime.GPUDriven
 
         public bool sourceWasSkinned => m_SourceWasSkinned;
 
-        public IReadOnlyList<VividMeshletCollectionAsset> meshletCollections => m_MeshletCollections;
+        public IReadOnlyList<VividMeshletCollectionAsset> meshletCollections =>
+            m_StaticMesh != null ? m_StaticMesh.MeshletCollections : m_MeshletCollections;
 
-        public VividMeshSdfAsset meshSdf => !m_SourceWasSkinned && m_MeshSdf != null
-            && m_MeshSdf.SourceMesh == m_SourceMesh && m_MeshSdf.DistanceField != null ? m_MeshSdf : null;
+        public VividMeshSdfAsset meshSdf
+        {
+            get
+            {
+                if (m_SourceWasSkinned)
+                    return null;
+                if (m_StaticMesh != null)
+                    return m_StaticMesh.MeshSdf;
+                return m_MeshSdf != null && m_MeshSdf.SourceMesh == m_SourceMesh && m_MeshSdf.DistanceField != null
+                    ? m_MeshSdf
+                    : null;
+            }
+        }
 
         public IReadOnlyList<GPUDrivenMaterialProxy> materialProxies => m_MaterialProxies;
 
@@ -191,11 +208,51 @@ namespace VividRP.Runtime.GPUDriven
                 : componentPadding;
         }
 
-        public int subMeshCount => m_SourceMesh != null ? Mathf.Max(1, m_SourceMesh.subMeshCount) : 0;
+        public int subMeshCount
+        {
+            get
+            {
+                Mesh mesh = sourceMesh;
+                return mesh != null ? Mathf.Max(1, mesh.subMeshCount) : 0;
+            }
+        }
 
-        public Bounds localBounds => m_SourceMesh != null
-            ? VividMeshletVertexPacking.ExpandBoundsForQuantization(m_SourceMesh.bounds)
-            : default;
+        public Bounds localBounds
+        {
+            get
+            {
+                Mesh mesh = sourceMesh;
+                return mesh != null
+                    ? VividMeshletVertexPacking.ExpandBoundsForQuantization(mesh.bounds)
+                    : default;
+            }
+        }
+
+        public bool SetStaticMesh(VividStaticMesh staticMesh, bool clearLegacyReferences = false)
+        {
+            bool changed = m_StaticMesh != staticMesh;
+            m_StaticMesh = staticMesh;
+            if (staticMesh != null)
+            {
+                if (clearLegacyReferences)
+                {
+                    if (m_SourceMesh != null) { m_SourceMesh = null; changed = true; }
+                    if (m_MeshletCollections is { Length: > 0 }) { m_MeshletCollections = Array.Empty<VividMeshletCollectionAsset>(); changed = true; }
+                    if (m_MeshSdf != null) { m_MeshSdf = null; changed = true; }
+                }
+                else if (staticMesh.SourceMesh != null && m_SourceMesh != staticMesh.SourceMesh)
+                {
+                    m_SourceMesh = staticMesh.SourceMesh;
+                    changed = true;
+                }
+            }
+
+            bool materialsChanged = EnsureSourceMaterialArraySize();
+            bool proxiesChanged = EnsureMaterialProxyArraySize();
+            if (changed || materialsChanged || proxiesChanged)
+                MarkResourcesDirty();
+            return changed || materialsChanged || proxiesChanged;
+        }
 
         public bool RefreshSource()
         {
@@ -327,6 +384,11 @@ namespace VividRP.Runtime.GPUDriven
 
         public VividMeshletCollectionAsset GetMeshletCollection(int subMeshIndex)
         {
+            if (m_StaticMesh != null)
+            {
+                return m_StaticMesh.GetMeshletCollection(subMeshIndex);
+            }
+
             if (subMeshIndex < 0 || m_MeshletCollections == null || subMeshIndex >= m_MeshletCollections.Length)
             {
                 return null;
@@ -364,12 +426,13 @@ namespace VividRP.Runtime.GPUDriven
 
             if (m_TakeOverSourceRenderer)
             {
-                int expectedCount = Mathf.Max(1, m_SourceMesh.subMeshCount);
+                Mesh mesh = sourceMesh;
+                int expectedCount = Mathf.Max(1, mesh.subMeshCount);
                 int actualCount = m_MaterialProxies?.Length ?? 0;
                 if (actualCount != expectedCount)
                 {
                     validationMessage =
-                        $"Expected {expectedCount} GPUDriven material proxies for '{m_SourceMesh.name}', but found {actualCount}.";
+                        $"Expected {expectedCount} GPUDriven material proxies for '{mesh.name}', but found {actualCount}.";
                     return false;
                 }
 
@@ -381,7 +444,7 @@ namespace VividRP.Runtime.GPUDriven
                     }
 
                     validationMessage =
-                        $"Missing GPUDriven material proxy for submesh {subMeshIndex} on '{m_SourceMesh.name}'.";
+                        $"Missing GPUDriven material proxy for submesh {subMeshIndex} on '{mesh.name}'.";
                     return false;
                 }
             }
@@ -422,21 +485,23 @@ namespace VividRP.Runtime.GPUDriven
 
         internal bool HasValidGeometryBindings()
         {
-            if (m_SourceMesh == null)
+            Mesh mesh = sourceMesh;
+            if (mesh == null)
             {
                 return false;
             }
 
-            int expectedCount = Mathf.Max(1, m_SourceMesh.subMeshCount);
-            int actualCount = m_MeshletCollections?.Length ?? 0;
+            int expectedCount = Mathf.Max(1, mesh.subMeshCount);
+            IReadOnlyList<VividMeshletCollectionAsset> collections = meshletCollections;
+            int actualCount = collections?.Count ?? 0;
             if (actualCount != expectedCount)
             {
                 return false;
             }
 
-            for (int subMeshIndex = 0; subMeshIndex < m_MeshletCollections.Length; subMeshIndex++)
+            for (int subMeshIndex = 0; subMeshIndex < actualCount; subMeshIndex++)
             {
-                VividMeshletCollectionAsset meshletCollection = m_MeshletCollections[subMeshIndex];
+                VividMeshletCollectionAsset meshletCollection = GetMeshletCollection(subMeshIndex);
                 if (meshletCollection == null || meshletCollection.SourceSubmeshIndex != subMeshIndex)
                 {
                     return false;
@@ -448,27 +513,29 @@ namespace VividRP.Runtime.GPUDriven
 
         internal bool TryValidateGeometryBindings(out string validationMessage)
         {
-            if (m_SourceMesh == null)
+            Mesh mesh = sourceMesh;
+            if (mesh == null)
             {
                 validationMessage =
-                    "Source Mesh is not assigned or captured. Capture source data from an attached Renderer before enabling GPUDriven rendering.";
+                    "Source Mesh is not assigned or captured. Assign a VividStaticMesh or capture source data from an attached Renderer before enabling GPUDriven rendering.";
                 return false;
             }
 
-            int expectedCount = Mathf.Max(1, m_SourceMesh.subMeshCount);
-            int actualCount = m_MeshletCollections?.Length ?? 0;
+            int expectedCount = Mathf.Max(1, mesh.subMeshCount);
+            IReadOnlyList<VividMeshletCollectionAsset> collections = meshletCollections;
+            int actualCount = collections?.Count ?? 0;
             if (actualCount != expectedCount)
             {
-                validationMessage = $"Expected {expectedCount} meshlet assets for '{m_SourceMesh.name}', but found {actualCount}.";
+                validationMessage = $"Expected {expectedCount} meshlet assets for '{mesh.name}', but found {actualCount}.";
                 return false;
             }
 
-            for (int subMeshIndex = 0; subMeshIndex < m_MeshletCollections.Length; subMeshIndex++)
+            for (int subMeshIndex = 0; subMeshIndex < actualCount; subMeshIndex++)
             {
-                VividMeshletCollectionAsset meshletCollection = m_MeshletCollections[subMeshIndex];
+                VividMeshletCollectionAsset meshletCollection = GetMeshletCollection(subMeshIndex);
                 if (meshletCollection == null)
                 {
-                    validationMessage = $"Missing meshlet asset for submesh {subMeshIndex} on '{m_SourceMesh.name}'.";
+                    validationMessage = $"Missing meshlet asset for submesh {subMeshIndex} on '{mesh.name}'.";
                     return false;
                 }
 
@@ -561,6 +628,11 @@ namespace VividRP.Runtime.GPUDriven
 
         private bool EnsureMeshletCollectionArraySize()
         {
+            if (m_StaticMesh != null)
+            {
+                return false;
+            }
+
             int expectedCount = subMeshCount;
             if (expectedCount <= 0)
             {

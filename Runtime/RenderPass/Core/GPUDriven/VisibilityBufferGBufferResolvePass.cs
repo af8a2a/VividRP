@@ -236,14 +236,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 "DiffuseIrradiance",
                 GraphicsFormat.B10G11R11_UFloatPack32);
             m_GBuffer4.desc.EnableRandomWrite = true;
-            m_LayerAux0 = RenderGraphTexture.CreateColorTarget(
+            m_LayerAux0 = RenderGraphTexture.CreateOutput(
                 "LayerAux0",
                 GraphicsFormat.R8G8B8A8_UNorm);
-            m_LayerAux0.desc.EnableRandomWrite = true;
-            m_LayerAux1 = RenderGraphTexture.CreateColorTarget(
+            m_LayerAux1 = RenderGraphTexture.CreateOutput(
                 "LayerAux1",
                 GraphicsFormat.R8G8B8A8_UNorm);
-            m_LayerAux1.desc.EnableRandomWrite = true;
             m_DualSlabSidecarTileList = RenderGraphBuffer.CreateStructured(
                 "DualSlabSidecarTileList",
                 1,
@@ -400,8 +398,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 true,
                 "DiffuseIrradiance");
             // Preserve the static RenderGraph ports while avoiding two
-            // full-resolution allocations on frames without Dual Slab or native
-            // OpenPBR pixels. Both profiles share the sidecar resource ports.
+            // full-resolution allocations and per-frame clears on frames without Dual Slab
+            // or native OpenPBR pixels. When active, both compute resolve and legacy raster
+            // fallback write/clear all pixels without needing RenderGraph RTV clears.
             ConfigurePassOwnedTarget(
                 m_LayerAux0,
                 m_DefaultLayerAux0,
@@ -409,7 +408,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_RequiresDualSlabSidecar ? height : 1,
                 GraphicsFormat.R8G8B8A8_UNorm,
                 true,
-                "LayerAux0");
+                "LayerAux0",
+                clearBuffer: false);
             ConfigurePassOwnedTarget(
                 m_LayerAux1,
                 m_DefaultLayerAux1,
@@ -417,7 +417,15 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_RequiresDualSlabSidecar ? height : 1,
                 GraphicsFormat.R8G8B8A8_UNorm,
                 true,
-                "LayerAux1");
+                "LayerAux1",
+                clearBuffer: false);
+            if (!m_RequiresDualSlabSidecar)
+            {
+                if (ReferenceEquals(m_LayerAux0, m_DefaultLayerAux0))
+                    PassRecorder.ImportTexture(m_LayerAux0, RenderGraphDummyTextures.GetBlack2DUav(3));
+                if (ReferenceEquals(m_LayerAux1, m_DefaultLayerAux1))
+                    PassRecorder.ImportTexture(m_LayerAux1, RenderGraphDummyTextures.GetBlack2DUav(4));
+            }
 
             PrepareSubstrateClosureBuffer(frameData, cameraData, width, height);
         }
@@ -1102,7 +1110,8 @@ namespace VividRP.Runtime.RenderPass.Core
             int height,
             GraphicsFormat format,
             bool enableRandomWrite,
-            string name)
+            string name,
+            bool clearBuffer = true)
         {
             if (texture?.desc == null)
                 return;
@@ -1121,7 +1130,7 @@ namespace VividRP.Runtime.RenderPass.Core
             texture.desc.MsaaSamples = MSAASamples.None;
             texture.desc.FilterMode = FilterMode.Point;
             texture.desc.WrapMode = TextureWrapMode.Clamp;
-            texture.desc.ClearBuffer = true;
+            texture.desc.ClearBuffer = clearBuffer;
             texture.desc.ClearColor = Color.clear;
             texture.desc.UseMipMap = false;
             texture.desc.AutoGenerateMips = false;

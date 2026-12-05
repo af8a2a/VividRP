@@ -1395,10 +1395,14 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ReflectionDiffuseExecuted = false;
             if (PassRecorder.HasActiveRenderGraph)
             {
-                TextureDesc globalFallbackDesc = m_GlobalFallback.desc;
-                m_GlobalFallback.innerHandle = PassRecorder.CreateTextureForPass(this, in globalFallbackDesc, AccessFlags.Read);
-                TextureDesc surfaceCacheFallbackDesc = m_SurfaceCacheArrayFallback.desc;
-                m_SurfaceCacheArrayFallback.innerHandle = PassRecorder.CreateTextureForPass(this, in surfaceCacheFallbackDesc, AccessFlags.Read);
+                m_GlobalFallback.innerHandle = PassRecorder.ImportTextureForPass(
+                    this,
+                    RenderGraphDummyTextures.Black3D,
+                    AccessFlags.Read);
+                m_SurfaceCacheArrayFallback.innerHandle = PassRecorder.ImportTextureForPass(
+                    this,
+                    RenderGraphDummyTextures.Black2DArray,
+                    AccessFlags.Read);
             }
             else
             {
@@ -5244,7 +5248,8 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             var texture = RenderGraphTexture.CreateOutput(name, format);
             texture.desc.EnableRandomWrite = true;
-            texture.desc.ClearBuffer = true;
+            // All pixels/probe texels are written by Lumen compute kernels; avoids graphics-queue RTV clears + RTV->UAV barriers.
+            texture.desc.ClearBuffer = false;
             texture.desc.ClearColor = Color.clear;
             return texture;
         }
@@ -5261,6 +5266,7 @@ namespace VividRP.Runtime.RenderPass.Core
             var texture = RenderGraphTexture.CreateOutput("Unused Global SDF Binding", GraphicsFormat.R32_SFloat);
             texture.Resize(1, 1);
             texture.desc.Dimension = TextureDimension.Tex3D;
+            texture.desc.EnableRandomWrite = false;
             return texture;
         }
 
@@ -5270,6 +5276,7 @@ namespace VividRP.Runtime.RenderPass.Core
             texture.Resize(1, 1);
             texture.desc.Dimension = TextureDimension.Tex2DArray;
             texture.desc.Slices = 1;
+            texture.desc.EnableRandomWrite = false;
             return texture;
         }
     }

@@ -161,14 +161,15 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_LightDepthBuffer = RenderGraphTexture.CreateDepthTarget("CausticsLightDepthBuffer", DepthBits.Depth32);
             m_LightDepthBuffer.Resize(CausticsMapResolution, CausticsMapResolution);
-            m_LightDepthBuffer.desc.ClearBuffer = true;
+            m_LightDepthBuffer.desc.ClearBuffer = false;
         }
 
         private static void ConfigureLightTarget(RenderGraphTexture tex, GraphicsFormat format, FilterMode filterMode)
         {
             tex.Resize(CausticsMapResolution, CausticsMapResolution);
             tex.desc.ColorFormat = format;
-            tex.desc.ClearBuffer = true;
+            // Record() clears all transient light-space targets per active light before rasterization.
+            tex.desc.ClearBuffer = false;
             tex.desc.ClearColor = Color.clear;
             tex.desc.FilterMode = filterMode;
             tex.desc.WrapMode = TextureWrapMode.Clamp;
@@ -222,7 +223,7 @@ namespace VividRP.Runtime.RenderPass.Core
             ConfigureLightTarget(m_LightTransmittanceMap, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Point);
             ConfigureLightTarget(m_LightFocusMap, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear);
             m_LightDepthBuffer.Resize(CausticsMapResolution, CausticsMapResolution);
-            m_LightDepthBuffer.desc.ClearBuffer = true;
+            m_LightDepthBuffer.desc.ClearBuffer = false;
 
             SelectCausticLights(frameData, cameraData?.camera);
         }

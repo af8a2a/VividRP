@@ -59,6 +59,20 @@ namespace VividRP.Runtime
             m_LensFlareMaterial.SetOverrideTag("RenderType", "Transparent");
         }
 
+        public override bool IsActive(ContextContainer frameData)
+        {
+            if (m_LensFlareMaterial == null || frameData == null)
+                return false;
+
+            var camera = frameData.Contains<VividCameraData>()
+                ? frameData.Get<VividCameraData>()?.camera
+                : null;
+            if (camera == null || !CoreUtils.ArePostProcessesEnabled(camera))
+                return false;
+
+            return ScreenSpaceLensFlareSettingsResolver.Resolve().enabled;
+        }
+
         public override void Prepare(ContextContainer frameData)
         {
             var cameraData = frameData.Get<VividCameraData>();
@@ -190,7 +204,8 @@ namespace VividRP.Runtime
             texture.desc.EnableRandomWrite = true;
             texture.desc.FilterMode = FilterMode.Bilinear;
             texture.desc.WrapMode = TextureWrapMode.Clamp;
-            texture.desc.ClearBuffer = true;
+            // LensFlareCommonSRP overwrites streak/result targets via full-screen Blitter.DrawQuad.
+            texture.desc.ClearBuffer = false;
             texture.desc.ClearColor = Color.clear;
             texture.desc.Name = name;
         }

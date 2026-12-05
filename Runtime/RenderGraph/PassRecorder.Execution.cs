@@ -547,6 +547,7 @@ namespace VividRP.Runtime
             VividRayTracingAccelerationStructureStatsRegistry.Clear();
             s_EditModeFrameIndex = 0;
             RenderPassProfilingUtility.Clear();
+            RenderGraphDummyTextures.Dispose();
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void PrepareFrame(RenderGraphData graphAsset, CommandBuffer cmdBuffer)

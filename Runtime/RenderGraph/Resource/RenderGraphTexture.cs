@@ -243,6 +243,8 @@ namespace VividRP.Runtime
         {
             var desc = RenderGraphTextureDesc.CreateColorTarget(1, 1, format);
             desc.Name = name;
+            desc.EnableRandomWrite = true;
+            desc.ClearBuffer = false;
 
             var target = new RenderGraphTexture
             {

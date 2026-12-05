@@ -300,58 +300,47 @@ namespace VividRP.Runtime.RenderPass.Core
             m_GBuffer1 = RenderGraphTexture.CreateInput("GBuffer1", GraphicsFormat.A2B10G10R10_UNormPack32);
             m_GBuffer2 = RenderGraphTexture.CreateInput("GBuffer2", GraphicsFormat.R8G8B8A8_UNorm);
             m_GBuffer3 = RenderGraphTexture.CreateInput("GBuffer3", GraphicsFormat.B10G11R11_UFloatPack32);
-            m_LocalDiffuseIrradiance = RenderGraphTexture.CreateColorTarget(
+            m_LocalDiffuseIrradiance = RenderGraphTexture.CreateInput(
                 "DiffuseIrradiance",
                 GraphicsFormat.B10G11R11_UFloatPack32);
-            m_LocalDiffuseIrradiance.desc.ClearBuffer = true;
-            m_LocalDiffuseIrradiance.desc.ClearColor = Color.clear;
             m_GBuffer4 = m_LocalDiffuseIrradiance;
             m_LocalRealtimeDiffuseGI = RenderGraphTexture.CreateInput("RealtimeDiffuseGI", GraphicsFormat.R16G16B16A16_SFloat);
             m_RealtimeDiffuseGI = m_LocalRealtimeDiffuseGI;
-            m_LocalLayerAux0 = RenderGraphTexture.CreateColorTarget(
+            m_LocalLayerAux0 = RenderGraphTexture.CreateInput(
                 "LayerAux0",
                 GraphicsFormat.R8G8B8A8_UNorm);
-            m_LocalLayerAux0.desc.ClearBuffer = true;
-            m_LocalLayerAux0.desc.ClearColor = Color.clear;
             m_LocalLayerAux0.desc.FilterMode = FilterMode.Point;
             m_LocalLayerAux0.desc.WrapMode = TextureWrapMode.Clamp;
             m_LayerAux0 = m_LocalLayerAux0;
-            m_LocalLayerAux1 = RenderGraphTexture.CreateColorTarget(
+            m_LocalLayerAux1 = RenderGraphTexture.CreateInput(
                 "LayerAux1",
                 GraphicsFormat.R8G8B8A8_UNorm);
-            m_LocalLayerAux1.desc.ClearBuffer = true;
-            m_LocalLayerAux1.desc.ClearColor = Color.clear;
             m_LocalLayerAux1.desc.FilterMode = FilterMode.Point;
             m_LocalLayerAux1.desc.WrapMode = TextureWrapMode.Clamp;
             m_LayerAux1 = m_LocalLayerAux1;
             m_DepthTexture = RenderGraphTexture.CreateInput("Depth", GraphicsFormat.None, DepthBits.Depth32);
-            m_LocalDirectionalShadowTexture = RenderGraphTexture.CreateColorTarget("DirectionalShadowTexture", GraphicsFormat.R16_SFloat);
-            m_LocalDirectionalShadowTexture.desc.ClearBuffer = true;
-            m_LocalDirectionalShadowTexture.desc.ClearColor = Color.white;
+            m_LocalDirectionalShadowTexture = RenderGraphTexture.CreateInput("DirectionalShadowTexture", GraphicsFormat.R16_SFloat);
             m_LocalDirectionalShadowTexture.desc.FilterMode = FilterMode.Point;
             m_LocalDirectionalShadowTexture.desc.WrapMode = TextureWrapMode.Clamp;
             m_DirectionalShadowTexture = m_LocalDirectionalShadowTexture;
-            m_LocalGTAOTexture = RenderGraphTexture.CreateColorTarget("GTAOTexture", GraphicsFormat.R8_UNorm);
-            m_LocalGTAOTexture.desc.ClearBuffer = true;
-            m_LocalGTAOTexture.desc.ClearColor = Color.white;
+            m_LocalGTAOTexture = RenderGraphTexture.CreateInput("GTAOTexture", GraphicsFormat.R8_UNorm);
             m_LocalGTAOTexture.desc.FilterMode = FilterMode.Point;
             m_LocalGTAOTexture.desc.WrapMode = TextureWrapMode.Clamp;
             m_GTAOTexture = m_LocalGTAOTexture;
-            m_LocalScreenSpaceReflectionTexture = RenderGraphTexture.CreateColorTarget(
+            m_LocalScreenSpaceReflectionTexture = RenderGraphTexture.CreateInput(
                 "ScreenSpaceReflectionOutput",
                 GraphicsFormat.R16G16B16A16_SFloat);
-            m_LocalScreenSpaceReflectionTexture.desc.ClearBuffer = true;
-            m_LocalScreenSpaceReflectionTexture.desc.ClearColor = Color.clear;
             m_LocalScreenSpaceReflectionTexture.desc.FilterMode = FilterMode.Point;
             m_LocalScreenSpaceReflectionTexture.desc.WrapMode = TextureWrapMode.Clamp;
             m_ScreenSpaceReflectionTexture = m_LocalScreenSpaceReflectionTexture;
+            // ClearDeferredLit / ClearDeferredLitSdfSource unconditionally overwrites every pixel of Color and Debug.
             m_ColorTexture = RenderGraphTexture.CreateOutput("Color", GraphicsFormat.R16G16B16A16_SFloat);
             m_ColorTexture.desc.EnableRandomWrite = true;
-            m_ColorTexture.desc.ClearBuffer = true;
+            m_ColorTexture.desc.ClearBuffer = false;
             m_ColorTexture.desc.ClearColor = Color.clear;
             m_DebugTexture = RenderGraphTexture.CreateOutput("DeferredLightingDebug", GraphicsFormat.R16G16B16A16_SFloat);
             m_DebugTexture.desc.EnableRandomWrite = true;
-            m_DebugTexture.desc.ClearBuffer = true;
+            m_DebugTexture.desc.ClearBuffer = false;
             m_DebugTexture.desc.ClearColor = Color.clear;
             m_DebugTexture.desc.FilterMode = FilterMode.Point;
             m_DebugTexture.desc.WrapMode = TextureWrapMode.Clamp;
@@ -458,13 +447,30 @@ namespace VividRP.Runtime.RenderPass.Core
             m_GBuffer1.Resize(width, height);
             m_GBuffer2.Resize(width, height);
             m_GBuffer3.Resize(width, height);
-            m_GBuffer4.Resize(width, height);
+            if (ReferenceEquals(m_GBuffer4, m_LocalDiffuseIrradiance))
+                PassRecorder.ImportTexture(m_LocalDiffuseIrradiance, RenderGraphDummyTextures.Black2D);
+            else
+                m_GBuffer4.Resize(width, height);
+            if (ReferenceEquals(m_RealtimeDiffuseGI, m_LocalRealtimeDiffuseGI))
+                PassRecorder.ImportTexture(m_LocalRealtimeDiffuseGI, RenderGraphDummyTextures.Black2D);
+            if (ReferenceEquals(m_LayerAux0, m_LocalLayerAux0))
+                PassRecorder.ImportTexture(m_LocalLayerAux0, RenderGraphDummyTextures.Black2D);
+            if (ReferenceEquals(m_LayerAux1, m_LocalLayerAux1))
+                PassRecorder.ImportTexture(m_LocalLayerAux1, RenderGraphDummyTextures.Black2D);
+            if (ReferenceEquals(m_DirectionalShadowTexture, m_LocalDirectionalShadowTexture))
+                PassRecorder.ImportTexture(m_LocalDirectionalShadowTexture, RenderGraphDummyTextures.White2D);
             // LayerAux inputs are owned by the Resolve producer. Keep an
             // unbound local sentinel at 1x1 and never rewrite an override's
             // descriptor from the consumer pass.
             m_DepthTexture.Resize(width, height);
-            m_GTAOTexture.Resize(width, height);
-            m_ScreenSpaceReflectionTexture.Resize(width, height);
+            if (ReferenceEquals(m_GTAOTexture, m_LocalGTAOTexture))
+                PassRecorder.ImportTexture(m_LocalGTAOTexture, RenderGraphDummyTextures.White2D);
+            else
+                m_GTAOTexture.Resize(width, height);
+            if (ReferenceEquals(m_ScreenSpaceReflectionTexture, m_LocalScreenSpaceReflectionTexture))
+                PassRecorder.ImportTexture(m_LocalScreenSpaceReflectionTexture, RenderGraphDummyTextures.Black2D);
+            else
+                m_ScreenSpaceReflectionTexture.Resize(width, height);
             m_ColorTexture.Resize(width, height);
             m_DebugTexture.Resize(width, height);
             m_SubsurfaceDiffuse.Resize(width, height);

@@ -190,7 +190,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DirectionalShadowTexture.desc.WrapMode = TextureWrapMode.Clamp;
             m_DirectionalShadowTexture.desc.EnableRandomWrite = true;
             m_FilterTexture = RenderGraphTexture.CreateOutput("CSMShadowFilterTexture", GraphicsFormat.R16_SFloat);
-            m_FilterTexture.desc.ClearBuffer = true;
+            m_FilterTexture.desc.ClearBuffer = false;
             m_FilterTexture.desc.ClearColor = Color.white;
             m_FilterTexture.desc.FilterMode = FilterMode.Point;
             m_FilterTexture.desc.WrapMode = TextureWrapMode.Clamp;
@@ -263,7 +263,9 @@ namespace VividRP.Runtime.RenderPass.Core
             var height = cameraData.actualHeight;
 
             m_DirectionalShadowTexture.Resize(width, height);
-            m_FilterTexture.Resize(width, height);
+            m_DirectionalShadowTexture.desc.ClearBuffer = true;
+            m_FilterTexture.Resize(1, 1);
+            m_FilterTexture.desc.ClearBuffer = false;
             m_DispatchGroupCountX = CoreUtils.DivRoundUp(width, ThreadGroupSizeX);
             m_DispatchGroupCountY = CoreUtils.DivRoundUp(height, ThreadGroupSizeY);
 
@@ -305,6 +307,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             m_IsActive = true;
+            // Full-screen resolve kernels write every pixel (including sky = 1.0); only clear to white when inactive.
+            m_DirectionalShadowTexture.desc.ClearBuffer = m_Kernel < 0;
 
             m_CascadeCount = shadowData.cascadeCount;
             m_MaxShadowDistance = shadowData.maxShadowDistance;
@@ -398,6 +402,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     && m_VSMBilateralFilterHKernel >= 0
                     && m_VSMBilateralFilterVKernel >= 0;
                 m_EnableBilateralDenoise = allowVSMDenoise;
+                if (m_EnableBilateralDenoise)
+                    m_FilterTexture.Resize(width, height);
                 m_EnableVSMTemporal = m_HasVSMHistory = false;
                 if (allowVSMDenoise
                     && m_VSMTemporalKernel >= 0

@@ -118,7 +118,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_HzbTexture = CreateHzbInput("HZB");
             m_GBuffer1 = RenderGraphTexture.CreateInput("GBuffer1", GraphicsFormat.A2B10G10R10_UNormPack32);
-            m_GTAOTexture = CreateTexture("GTAOTexture", GraphicsFormat.R8_UNorm, clearBuffer: true, clearColor: Color.white);
+            m_GTAOTexture = CreateTexture("GTAOTexture", GraphicsFormat.R8_UNorm, clearBuffer: false, clearColor: Color.white);
             m_WorkingAOTermTexture = CreateTexture("GTAOWorkingAOTerm", GraphicsFormat.R8_UInt);
             m_WorkingAOTermPongTexture = CreateTexture("GTAOWorkingAOTermPong", GraphicsFormat.R8_UInt);
             m_WorkingEdgesTexture = CreateTexture("GTAOWorkingEdges", GraphicsFormat.R8_UNorm);
@@ -142,6 +142,31 @@ namespace VividRP.Runtime.RenderPass.Core
             CreateCacao(resources);
         }
 
+        public override bool IsActive(ContextContainer frameData)
+        {
+            var camera = frameData != null && frameData.Contains<VividCameraData>()
+                ? frameData.Get<VividCameraData>()?.camera
+                : null;
+            bool postProcessingAllowed = camera != null && CoreUtils.ArePostProcessesEnabled(camera);
+            var settings = postProcessingAllowed ? GTAOSettingsResolver.Resolve() : GTAOSettingsData.CreateDefault();
+
+            bool canRun = settings.enabled && (settings.implementation == AmbientOcclusionImplementation.FidelityFXCACAO
+                ? m_CacaoCompute != null
+                : m_GTAOCompute != null
+                    && ResolveQualityKernel(settings.qualityLevel) >= 0
+                    && m_DenoiseKernel >= 0
+                    && m_DenoiseLastKernel >= 0);
+
+            if (!canRun)
+            {
+                if (m_GTAOTexture != null)
+                    PassRecorder.ImportTexture(m_GTAOTexture, RenderGraphDummyTextures.White2D);
+                return false;
+            }
+
+            return true;
+        }
+
         public override void Prepare(ContextContainer frameData)
         {
             var cameraData = frameData.GetOrCreate<VividCameraData>();
@@ -154,7 +179,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
             ResizeTexture(m_HzbTexture, m_Width, m_Height);
             ResizeTexture(m_GBuffer1, m_Width, m_Height);
-            ResizeOutputTexture(m_GTAOTexture, m_Width, m_Height, GraphicsFormat.R8_UNorm, Color.white);
+            // Active XeGTAO/CACAO compute passes write every pixel; inactive frames import whiteTexture in IsActive().
+            ResizeOutputTexture(m_GTAOTexture, m_Width, m_Height, GraphicsFormat.R8_UNorm, Color.white, clearBuffer: false);
             bool useCacao = m_Settings.enabled
                 && m_Settings.implementation == AmbientOcclusionImplementation.FidelityFXCACAO;
             int gtaoWorkingWidth = useCacao ? 1 : m_Width;

@@ -265,11 +265,14 @@ namespace VividRP.Runtime
                     m_MipCount - 1);
 
                 ConfigureOutputTexture(bloomTexture, baseW, baseH, "BloomTexture");
-                ConfigureOutputTexture(
-                    screenSpaceLensFlareBloomMipTexture,
-                    Mathf.Max(1, baseW >> m_ScreenSpaceLensFlareBloomMip),
-                    Mathf.Max(1, baseH >> m_ScreenSpaceLensFlareBloomMip),
-                    "ScreenSpaceLensFlareBloomMipTexture");
+                if (m_ShouldOutputScreenSpaceLensFlareMip)
+                {
+                    ConfigureOutputTexture(
+                        screenSpaceLensFlareBloomMipTexture,
+                        Mathf.Max(1, baseW >> m_ScreenSpaceLensFlareBloomMip),
+                        Mathf.Max(1, baseH >> m_ScreenSpaceLensFlareBloomMip),
+                        "ScreenSpaceLensFlareBloomMipTexture");
+                }
 
                 for (int i = 0; i < m_MipCount; i++)
                 {
@@ -405,21 +408,14 @@ namespace VividRP.Runtime
                     ClearTexture(cmd, bloomOutput);
             }
 
-            if (screenSpaceLensFlareMipOutput != null)
+            if (screenSpaceLensFlareMipOutput != null && m_ShouldOutputScreenSpaceLensFlareMip)
             {
-                if (m_ShouldOutputScreenSpaceLensFlareMip)
-                {
-                    Blitter.BlitCameraTexture(
-                        cmd,
-                        m_MipUpHandles[m_ScreenSpaceLensFlareBloomMip],
-                        screenSpaceLensFlareMipOutput,
-                        0f,
-                        true);
-                }
-                else
-                {
-                    ClearTexture(cmd, screenSpaceLensFlareMipOutput);
-                }
+                Blitter.BlitCameraTexture(
+                    cmd,
+                    m_MipUpHandles[m_ScreenSpaceLensFlareBloomMip],
+                    screenSpaceLensFlareMipOutput,
+                    0f,
+                    true);
             }
 
             float bloomIntensity = m_Settings.enabled
@@ -519,7 +515,7 @@ namespace VividRP.Runtime
             texture.desc.EnableRandomWrite = true;
             texture.desc.FilterMode = FilterMode.Bilinear;
             texture.desc.WrapMode = TextureWrapMode.Clamp;
-            texture.desc.ClearBuffer = true;
+            texture.desc.ClearBuffer = false;
             texture.desc.ClearColor = Color.clear;
             texture.desc.Name = name;
         }

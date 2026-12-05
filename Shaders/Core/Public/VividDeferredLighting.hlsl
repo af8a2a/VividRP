@@ -210,7 +210,8 @@ float SampleGTAO(uint2 pixelCoord)
     if (VividHasRealtimeDiffuseGI())
         return 1.0;
 
-    return LOAD_TEXTURE2D(_GTAOTexture,pixelCoord).x;
+    float2 uv = (float2(pixelCoord) + 0.5) * _ScreenSize.zw;
+    return _GTAOTexture.SampleLevel(sampler_PointClamp, uv, 0).x;
 }
 
 float4 LoadScreenSpaceReflection(

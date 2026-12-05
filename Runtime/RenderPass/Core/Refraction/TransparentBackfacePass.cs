@@ -12,7 +12,7 @@ namespace VividRP.Runtime.RenderPass.Core
     /// Gives ForwardRefractionPass exact exit thickness and exit normals for double-sided
     /// Snell refraction and Beer-Lambert volume absorption on arbitrary meshes.
     /// </summary>
-    public sealed class TransparentBackfacePass : UnsafePass, IAllowGlobalStateModificationPass
+    public sealed class TransparentBackfacePass : RasterPass
     {
         public const string BackfaceShaderTagName = "VividTransparentBackface";
 
@@ -72,6 +72,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_BackfaceData.Resize(width, height);
             m_BackfaceData.desc.ColorFormat = GraphicsFormat.R16G16B16A16_SFloat;
+            // Native RenderPass folds both attachment clears into RenderBufferLoadAction.Clear.
             m_BackfaceData.desc.ClearBuffer = true;
             m_BackfaceData.desc.ClearColor = Color.clear;
             m_BackfaceData.desc.FilterMode = FilterMode.Point;
@@ -81,29 +82,12 @@ namespace VividRP.Runtime.RenderPass.Core
             m_BackfaceDepth.desc.ClearBuffer = true;
         }
 
-        public override void Record(UnsafePassContext context)
+        public override void Record(RasterPassContext context)
         {
-            if (m_BackfaceData == null
-                || !m_BackfaceData.innerHandle.IsValid()
-                || m_BackfaceDepth == null
-                || !m_BackfaceDepth.innerHandle.IsValid())
-            {
+            if (m_RenderList == null || !m_RenderList.IsValid)
                 return;
-            }
 
-            var nativeCmd = context.GetNativeCommandBuffer();
-            using (new ProfilingScope(nativeCmd, profilingSampler))
-            {
-                CoreUtils.SetRenderTarget(
-                    nativeCmd,
-                    m_BackfaceData.innerHandle,
-                    m_BackfaceDepth.innerHandle,
-                    ClearFlag.All,
-                    Color.clear);
-
-                if (m_RenderList != null && m_RenderList.IsValid)
-                    nativeCmd.DrawRendererList(m_RenderList);
-            }
+            context.cmd.DrawRendererList(m_RenderList);
         }
     }
 }

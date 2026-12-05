@@ -271,7 +271,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_Attributes0.desc.Name = "VisibilityBufferAttributes0";
             m_Attributes0.desc.FilterMode = FilterMode.Point;
             m_Attributes0.desc.WrapMode = TextureWrapMode.Clamp;
-            m_Attributes0.desc.ClearBuffer = true;
+            m_Attributes0.desc.ClearBuffer = false;
             m_Attributes0.desc.ClearColor = Color.clear;
             m_Attributes0.desc.UseMipMap = false;
             m_Attributes0.desc.AutoGenerateMips = false;
@@ -287,7 +287,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_Attributes1.desc.Name = "VisibilityBufferAttributes1";
             m_Attributes1.desc.FilterMode = FilterMode.Point;
             m_Attributes1.desc.WrapMode = TextureWrapMode.Clamp;
-            m_Attributes1.desc.ClearBuffer = true;
+            m_Attributes1.desc.ClearBuffer = false;
             m_Attributes1.desc.ClearColor = Color.clear;
             m_Attributes1.desc.UseMipMap = false;
             m_Attributes1.desc.AutoGenerateMips = false;
@@ -303,7 +303,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_Barycentrics.desc.Name = "VisibilityBufferBarycentrics";
             m_Barycentrics.desc.FilterMode = FilterMode.Point;
             m_Barycentrics.desc.WrapMode = TextureWrapMode.Clamp;
-            m_Barycentrics.desc.ClearBuffer = true;
+            m_Barycentrics.desc.ClearBuffer = false;
             m_Barycentrics.desc.ClearColor = Color.clear;
             m_Barycentrics.desc.UseMipMap = false;
             m_Barycentrics.desc.AutoGenerateMips = false;
@@ -394,10 +394,17 @@ namespace VividRP.Runtime.RenderPass.Core
 
             ResizePassOwnedTexture(m_VisibilityBuffer, m_DefaultVisibilityBuffer, width, height);
             // Preserve the legacy RenderGraph ports for serialized .vrdg compatibility while
-            // keeping the unused auxiliary MRTs at 1x1 so rasterization only writes 8 B/px VisibilityBuffer.
+            // importing persistent 1x1 dummy targets so unused auxiliary ports avoid pool
+            // allocations and per-frame GraphicsHelper.Clear calls.
             ResizePassOwnedTexture(m_Attributes0, m_DefaultAttributes0, 1, 1);
             ResizePassOwnedTexture(m_Attributes1, m_DefaultAttributes1, 1, 1);
             ResizePassOwnedTexture(m_Barycentrics, m_DefaultBarycentrics, 1, 1);
+            if (ReferenceEquals(m_Attributes0, m_DefaultAttributes0))
+                PassRecorder.ImportTexture(m_Attributes0, RenderGraphDummyTextures.GetBlack2DUav(0));
+            if (ReferenceEquals(m_Attributes1, m_DefaultAttributes1))
+                PassRecorder.ImportTexture(m_Attributes1, RenderGraphDummyTextures.GetBlack2DUav(1));
+            if (ReferenceEquals(m_Barycentrics, m_DefaultBarycentrics))
+                PassRecorder.ImportTexture(m_Barycentrics, RenderGraphDummyTextures.GetBlack2DUav(2));
             ResizePassOwnedTexture(m_Depth, m_DefaultDepth, width, height);
 
             var receiver = frameData.GetOrCreate<VividSdfReceiverFrameData>();

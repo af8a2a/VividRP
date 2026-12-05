@@ -22,6 +22,7 @@ namespace VividRP.Editor
             public readonly bool flipGreen;
             public readonly float lowerPercentile;
             public readonly float upperPercentile;
+            public readonly float smoothingSigma;
 
             public BakeSettings(
                 int resolution = 1024,
@@ -29,7 +30,8 @@ namespace VividRP.Editor
                 float baseColorCreviceWeight = 0.20f,
                 bool flipGreen = true,
                 float lowerPercentile = 0.01f,
-                float upperPercentile = 0.99f)
+                float upperPercentile = 0.99f,
+                float smoothingSigma = 0.9f)
             {
                 this.resolution = resolution;
                 this.lowFrequencyCutoff = lowFrequencyCutoff;
@@ -37,15 +39,17 @@ namespace VividRP.Editor
                 this.flipGreen = flipGreen;
                 this.lowerPercentile = lowerPercentile;
                 this.upperPercentile = upperPercentile;
+                this.smoothingSigma = smoothingSigma;
             }
 
             public static readonly BakeSettings CobblestoneDefault = new(
                 resolution: 1024,
                 lowFrequencyCutoff: 0.006f,
-                baseColorCreviceWeight: 0.20f,
+                baseColorCreviceWeight: 0.16f,
                 flipGreen: true,
                 lowerPercentile: 0.01f,
-                upperPercentile: 0.99f);
+                upperPercentile: 0.99f,
+                smoothingSigma: 1.0f);
         }
 
         [MenuItem(BakeMenuPath, true)]
@@ -210,6 +214,8 @@ namespace VividRP.Editor
             double[] hIm = new double[count];
             double twoPiOverN = (2.0 * Math.PI) / size;
             double hp = Math.Max(0.0, settings.lowFrequencyCutoff);
+            double sigma = Math.Max(0.0, settings.smoothingSigma);
+            double halfSigmaSq = 0.5 * sigma * sigma;
 
             for (int y = 0; y < size; y++)
             {
@@ -228,13 +234,14 @@ namespace VividRP.Editor
                         continue;
                     }
 
-                    // Frankot-Chellappa with smooth high-pass denominator to remove global bowing/tilt:
-                    // H = (-i * wx * P - i * wy * Q) / (wx^2 + wy^2 + hp)
-                    // Since -i*(a + i*b) = b - i*a:
+                    // Frankot-Chellappa with smooth high-pass denominator to remove global bowing/tilt
+                    // and optional periodic Gaussian low-pass (sigma) to suppress 1-2px crevice grit spikes:
+                    // H = exp(-0.5 * |w|^2 * sigma^2) * (-i * wx * P - i * wy * Q) / (wx^2 + wy^2 + hp)
                     int idx = row + x;
                     double numRe = wx * pIm[idx] + wy * qIm[idx];
                     double numIm = -(wx * pRe[idx] + wy * qRe[idx]);
-                    double invDenom = 1.0 / (denom + hp);
+                    double lp = halfSigmaSq > 1e-8 ? Math.Exp(-denom * halfSigmaSq) : 1.0;
+                    double invDenom = lp / (denom + hp);
                     hRe[idx] = numRe * invDenom;
                     hIm[idx] = numIm * invDenom;
                 }
@@ -274,7 +281,8 @@ namespace VividRP.Editor
                         int kx = x <= size / 2 ? x : x - size;
                         double wx = kx * twoPiOverN;
                         double w2 = wx * wx + wy * wy;
-                        double gain = w2 / (w2 + lumHp);
+                        double lp = halfSigmaSq > 1e-8 ? Math.Exp(-w2 * halfSigmaSq) : 1.0;
+                        double gain = lp * w2 / (w2 + lumHp);
                         lumRe[row + x] *= gain;
                         lumIm[row + x] *= gain;
                     }

@@ -50,7 +50,8 @@ namespace VividRP.Editor.Tests
                 baseColorCreviceWeight: 0.0f,
                 flipGreen: flipGreen,
                 lowerPercentile: 0.0f,
-                upperPercentile: 1.0f);
+                upperPercentile: 1.0f,
+                smoothingSigma: 0.0f);
 
             float[] reconstructed = NormalToHeightBaker.IntegrateSeamlessHeight(normals, null, size, settings);
             Assert.That(reconstructed, Has.Length.EqualTo(size * size));

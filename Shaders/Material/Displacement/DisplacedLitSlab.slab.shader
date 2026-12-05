@@ -42,9 +42,14 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
         [SubToggle(Displacement, _)] _UseVertexColorMask("Mask Displacement by VertexColor.R", Float) = 0.0
         [SubToggle(Displacement, _)] _UseUV1ForHeight("Sample Height Map from UV1", Float) = 0.0
 
-        [Main(CavityAndWetness, _, on, off)] _CavityAndWetness("Crevice AO & Puddles", Float) = 1
-        [Sub(CavityAndWetness)] _CavityAOStrength("Crevice AO Strength", Range(0.0, 1.0)) = 0.50
-        [Sub(CavityAndWetness)] _CavityAORange("Crevice AO Height Range", Range(0.05, 1.0)) = 0.55
+        [Main(CavityAndWetness, _, on, off)] _CavityAndWetness("Crevice Soil, AO & Puddles", Float) = 1
+        [Sub(CavityAndWetness)] _CavityAOStrength("Crevice AO Strength", Range(0.0, 1.0)) = 0.45
+        [Sub(CavityAndWetness)] _CavityAORange("Crevice Height Range", Range(0.05, 1.0)) = 0.55
+        [Sub(CavityAndWetness)] _CreviceRoughness("Crevice Soil Roughness", Range(0.04, 1.0)) = 0.95
+        [Sub(CavityAndWetness)] _CreviceSpecularWeight("Crevice Specular Weight", Range(0.0, 1.0)) = 0.30
+        [Sub(CavityAndWetness)] _CreviceSoilTint("Crevice Soil Tint", Color) = (0.42, 0.36, 0.29, 1.0)
+        [Sub(CavityAndWetness)] _CreviceSoilBlend("Crevice Soil Tint Blend", Range(0.0, 1.0)) = 0.0
+        [Sub(CavityAndWetness)] _CreviceMicroGrain("Crevice Soil Micro-Grain", Range(0.0, 1.0)) = 0.45
         [Sub(CavityAndWetness)] _PuddleLevel("Crevice Puddle Level (0=Dry)", Range(0.0, 0.8)) = 0.0
         [Sub(CavityAndWetness)] _PuddlePorosityDarken("Wet Stone Porosity Darken", Range(0.0, 0.8)) = 0.40
         [Sub(CavityAndWetness)] _PuddleRoughness("Puddle Water Roughness", Range(0.02, 0.25)) = 0.05
@@ -82,6 +87,11 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
     float _UseUV1ForHeight;
     float _CavityAOStrength;
     float _CavityAORange;
+    float _CreviceRoughness;
+    float _CreviceSpecularWeight;
+    float4 _CreviceSoilTint;
+    float _CreviceSoilBlend;
+    float _CreviceMicroGrain;
     float _PuddleLevel;
     float _PuddlePorosityDarken;
     float _PuddleRoughness;
@@ -167,6 +177,36 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
     // @vivid-surface-begin
     #define VIVID_SLAB_HAS_CUSTOM_POST_SURFACE 1
 
+    float VividDisplacedSoilHash21(const float2 p)
+    {
+        float3 p3 = frac(float3(p.xyx) * 0.1031f);
+        p3 += dot(p3, p3.yzx + 33.33f);
+        return frac((p3.x + p3.y) * p3.z);
+    }
+
+    // Smooth 2D value noise returning (value, d/dx, d/dy) for anti-aliased soil micro-grain.
+    float3 VividDisplacedSoilNoiseDeriv(const float2 uv)
+    {
+        float2 i = floor(uv);
+        float2 f = frac(uv);
+        float2 u = f * f * (3.0f - 2.0f * f);
+        float2 du = 6.0f * f * (1.0f - f);
+
+        float a = VividDisplacedSoilHash21(i);
+        float b = VividDisplacedSoilHash21(i + float2(1.0f, 0.0f));
+        float c = VividDisplacedSoilHash21(i + float2(0.0f, 1.0f));
+        float d = VividDisplacedSoilHash21(i + float2(1.0f, 1.0f));
+
+        float k0 = a;
+        float k1 = b - a;
+        float k2 = c - a;
+        float k3 = a - b - c + d;
+
+        float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+        float2 grad = du * float2(k1 + k3 * u.y, k2 + k3 * u.x);
+        return float3(val, grad);
+    }
+
     void VividSlabPostEvaluateSurface(
         const VividSlabEvalContext ctx,
         inout VividOpenPBRV2Inputs v2,
@@ -202,10 +242,12 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
             normalTS.y = -normalTS.y;
         float3 worldN = SafeNormalize(T * normalTS.x + B * normalTS.y + geomN * normalTS.z);
 
-        // Crevice AO driven by the exact same heightfield used for Nanite displacement
+        // Crevice AO & matte dry soil response driven by the same heightfield used for Nanite displacement
         float cavityStrength = saturate(VIVID_SLAB_PARAM(ctx, _CavityAOStrength));
         float cavityRange = max(VIVID_SLAB_PARAM(ctx, _CavityAORange), 0.05f);
-        float cavityAO = lerp(1.0f - cavityStrength, 1.0f, smoothstep(0.0f, cavityRange, heightSample));
+        float stoneMask = smoothstep(0.0f, cavityRange, heightSample);
+        float creviceMask = 1.0f - stoneMask;
+        float cavityAO = lerp(1.0f - cavityStrength, 1.0f, stoneMask);
 
         float3 albedo = saturate(baseSample.rgb * baseTint);
 
@@ -214,7 +256,39 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
         float specVariance = saturate(uvFootprintSq * 256.0f * bumpScale) * specAAStrength * 0.25f;
         roughness = sqrt(saturate(roughness * roughness + specVariance));
 
-        // Optional crevice rain puddles
+        // Dry matte soil / mortar inside recessed grooves: raise roughness, suppress dielectric sheen,
+        // apply Oren-Nayar diffuse roughness, optional dusty earth tint, and UV-footprint-filtered micro-grain.
+        float creviceRoughness = clamp(VIVID_SLAB_PARAM(ctx, _CreviceRoughness), 0.04f, 1.0f);
+        float creviceSpecWeight = saturate(VIVID_SLAB_PARAM(ctx, _CreviceSpecularWeight));
+        float3 creviceSoilTint = saturate(VIVID_SLAB_PARAM(ctx, _CreviceSoilTint).rgb);
+        float creviceSoilBlend = saturate(VIVID_SLAB_PARAM(ctx, _CreviceSoilBlend));
+        float creviceMicroGrain = saturate(VIVID_SLAB_PARAM(ctx, _CreviceMicroGrain));
+
+        float specularWeight = lerp(1.0f, creviceSpecWeight, creviceMask);
+        float diffuseRoughness = lerp(0.15f, 0.78f, creviceMask);
+        roughness = lerp(roughness, max(roughness, creviceRoughness), creviceMask);
+
+        if (creviceSoilBlend > 0.001f && creviceMask > 0.001f)
+        {
+            albedo = lerp(albedo, creviceSoilTint, creviceMask * creviceSoilBlend);
+        }
+
+        if (creviceMicroGrain > 0.001f && creviceMask > 0.001f)
+        {
+            float uvStep = sqrt(max(uvFootprintSq, 1e-10f));
+            float grainFade1 = saturate(1.0f - uvStep * 110.0f);
+            float grainFade2 = saturate(1.0f - uvStep * 260.0f);
+            float3 g1 = VividDisplacedSoilNoiseDeriv(baseUv * 72.0f) * grainFade1;
+            float3 g2 = VividDisplacedSoilNoiseDeriv(baseUv * 185.0f) * grainFade2;
+            float grainVal = (g1.x - 0.5f * grainFade1) * 0.65f + (g2.x - 0.5f * grainFade2) * 0.35f;
+            float2 grainGrad = (g1.yz * 0.65f + g2.yz * 0.35f) * (creviceMicroGrain * creviceMask * 0.24f);
+
+            albedo = saturate(albedo * (1.0f + grainVal * creviceMicroGrain * creviceMask * 0.26f));
+            worldN = SafeNormalize(worldN - T * grainGrad.x - B * grainGrad.y);
+            roughness = saturate(roughness + abs(grainVal) * creviceMicroGrain * creviceMask * 0.08f);
+        }
+
+        // Optional crevice rain puddles (off by default when _PuddleLevel == 0)
         float puddleLevel = saturate(VIVID_SLAB_PARAM(ctx, _PuddleLevel));
         if (puddleLevel > 0.001f)
         {
@@ -232,6 +306,8 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
             roughness = lerp(roughness, puddleRough, puddleMask);
             metallic = lerp(metallic, 0.0f, puddleMask);
             specularIor = lerp(specularIor, 1.333f, puddleMask);
+            specularWeight = lerp(specularWeight, 1.0f, puddleMask);
+            diffuseRoughness = lerp(diffuseRoughness, 0.0f, puddleMask);
             cavityAO = lerp(cavityAO, 1.0f, puddleMask * 0.65f);
         }
 
@@ -244,9 +320,9 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
 
         v2.core.baseColor = albedo;
         v2.core.baseWeight = 1.0f;
-        v2.core.baseDiffuseRoughness = 0.0f;
+        v2.core.baseDiffuseRoughness = diffuseRoughness;
         v2.core.baseMetalness = metallic;
-        v2.core.specularWeight = 1.0f;
+        v2.core.specularWeight = specularWeight;
         v2.core.specularColor = 1.0f.xxx;
         v2.core.specularRoughness = roughness;
         v2.core.specularIor = specularIor;

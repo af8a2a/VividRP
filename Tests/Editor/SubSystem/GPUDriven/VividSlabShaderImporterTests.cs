@@ -1548,6 +1548,10 @@ namespace VividRP.Editor.Tests
             Assert.That(FindParamSlot(assembled.ParameterSlots, "_DisplacementMagnitude").WordCount, Is.EqualTo(1));
             Assert.That(FindParamSlot(assembled.ParameterSlots, "_DisplacementMidLevel").WordCount, Is.EqualTo(1));
             Assert.That(FindParamSlot(assembled.ParameterSlots, "_FlipNormalY").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_CreviceRoughness").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_CreviceSpecularWeight").WordCount, Is.EqualTo(1));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_CreviceSoilTint").WordCount, Is.EqualTo(4));
+            Assert.That(FindParamSlot(assembled.ParameterSlots, "_CreviceMicroGrain").WordCount, Is.EqualTo(1));
             Assert.That(FindParamSlot(assembled.ParameterSlots, "_PuddleLevel").WordCount, Is.EqualTo(1));
 
             StringAssert.Contains(VividSlabProgramDescriptor.DefaultTessRasterDepthKernelName, assembled.ComputeTessRasterSource);

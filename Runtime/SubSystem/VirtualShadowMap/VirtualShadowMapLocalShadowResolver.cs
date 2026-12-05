@@ -44,6 +44,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int ActiveTilesRWId = Shader.PropertyToID("_VSMLocalActiveTilesRW");
         private static readonly int ActiveTilesId = Shader.PropertyToID("_VSMLocalActiveTiles");
         private static readonly int ResolveDispatchArgsRWId = Shader.PropertyToID("_VSMLocalResolveDispatchArgsRW");
+        private static readonly int ResolveDispatchArgsId = Shader.PropertyToID("_VSMLocalResolveDispatchArgs");
         private static readonly int CheckAreaTilesId = Shader.PropertyToID("_VSMLocalCheckAreaTiles");
 
         private static readonly ProfilingSampler ResolveLocalSampler = new("VSM.ResolveLocalShadows");
@@ -254,6 +255,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.DispatchCompute(shader, buildTilesKernel, CoreUtils.DivRoundUp(tileCountX, 8), CoreUtils.DivRoundUp(tileCountY, 8), 1);
 
                     cmd.SetComputeBufferParam(shader, activeKernel, ActiveTilesId, m_ResolveActiveTilesHandle);
+                    cmd.SetComputeBufferParam(shader, activeKernel, ResolveDispatchArgsId, m_ResolveDispatchArgsHandle);
                 }
 
                 if (hasBlueNoise)
@@ -408,12 +410,12 @@ namespace VividRP.Runtime.VirtualShadowMap
                 };
             }
 
-            if (m_ResolveDispatchArgs == null || !m_ResolveDispatchArgs.IsValid())
+            if (m_ResolveDispatchArgs == null || !m_ResolveDispatchArgs.IsValid() || m_ResolveDispatchArgs.count < 4)
             {
                 m_ResolveDispatchArgs?.Dispose();
                 m_ResolveDispatchArgs = new GraphicsBuffer(
                     GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments,
-                    3,
+                    4,
                     sizeof(uint))
                 {
                     name = "VSMLocalResolveDispatchArgs",

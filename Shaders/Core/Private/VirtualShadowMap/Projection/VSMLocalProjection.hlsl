@@ -14,7 +14,9 @@ RWTexture2D<uint4> _VSMLocalShadowMaskBitsRW;
 RWStructuredBuffer<uint> _VSMLocalActiveTilesRW;
 StructuredBuffer<uint> _VSMLocalActiveTiles;
 RWByteAddressBuffer _VSMLocalResolveDispatchArgsRW;
+ByteAddressBuffer _VSMLocalResolveDispatchArgs;
 int _VSMLocalCheckAreaTiles;
+#define VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE 256u
 
 // x = rayCount, y = samplesPerRay, z = maxSlopeBiasLocal (dimensionless), w = cotMaxRayAngleFromLight
 float4 _VSMLocalSMRTParameters;
@@ -1174,7 +1176,8 @@ void ResolveLocalShadowsMain(uint3 id)
 [numthreads(1, 1, 1)]
 void VSMResetLocalResolveArgsCS(uint3 id : SV_DispatchThreadID)
 {
-    _VSMLocalResolveDispatchArgsRW.Store3(0u, uint3(0u, 1u, 1u));
+    // Layout: [0]=dispatchX (<=256), [1]=dispatchY (<=65535), [2]=dispatchZ (1), [3]=activeTileCount.
+    _VSMLocalResolveDispatchArgsRW.Store4(0u, uint4(0u, 1u, 1u, 0u));
 }
 
 [numthreads(8, 8, 1)]
@@ -1228,12 +1231,26 @@ void VSMBuildLocalResolveTilesCS(uint3 id : SV_DispatchThreadID)
         return;
     uint wavePrefix = WavePrefixSum(emitCount);
     if (WaveIsFirstLane())
-        _VSMLocalResolveDispatchArgsRW.InterlockedAdd(0u, waveTotal, baseOffset);
+    {
+        _VSMLocalResolveDispatchArgsRW.InterlockedAdd(12u, waveTotal, baseOffset);
+        uint newTotal = baseOffset + waveTotal;
+        uint reqX = min(newTotal, VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE);
+        uint reqY = (newTotal + VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE - 1u) / VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE;
+        uint ignored = 0u;
+        _VSMLocalResolveDispatchArgsRW.InterlockedMax(0u, reqX, ignored);
+        _VSMLocalResolveDispatchArgsRW.InterlockedMax(4u, reqY, ignored);
+    }
     baseOffset = WaveReadLaneFirst(baseOffset) + wavePrefix;
 #else
     if (emitCount == 0u)
         return;
-    _VSMLocalResolveDispatchArgsRW.InterlockedAdd(0u, emitCount, baseOffset);
+    _VSMLocalResolveDispatchArgsRW.InterlockedAdd(12u, emitCount, baseOffset);
+    uint newTotal = baseOffset + emitCount;
+    uint reqX = min(newTotal, VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE);
+    uint reqY = (newTotal + VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE - 1u) / VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE;
+    uint ignored = 0u;
+    _VSMLocalResolveDispatchArgsRW.InterlockedMax(0u, reqX, ignored);
+    _VSMLocalResolveDispatchArgsRW.InterlockedMax(4u, reqY, ignored);
 #endif
 
     if (emitCount == 0u)
@@ -1253,7 +1270,11 @@ void VSMBuildLocalResolveTilesCS(uint3 id : SV_DispatchThreadID)
 
 void ResolveLocalShadowsIndirect(uint3 groupId, uint3 groupThreadId)
 {
-    uint packedGroup = _VSMLocalActiveTiles[groupId.x];
+    uint tileIdx = groupId.y * VIVID_VSM_LOCAL_TILE_DISPATCH_STRIDE + groupId.x;
+    uint activeTileCount = _VSMLocalResolveDispatchArgs.Load(12u);
+    if (tileIdx >= activeTileCount)
+        return;
+    uint packedGroup = _VSMLocalActiveTiles[tileIdx];
     uint2 groupXY = uint2(packedGroup & 0xFFFFu, packedGroup >> 16u);
     uint2 dispatchPixel = groupXY * 8u + groupThreadId.xy;
     ResolveLocalShadowsMain(uint3(dispatchPixel, 0u));

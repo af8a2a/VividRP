@@ -9,7 +9,7 @@ namespace VividRP.Runtime.VirtualShadowMap
 {
     // Phase 3: Zero-GC One-Pass Local Light Shadow Projection resolver and mask manager.
     // Owns the R32G32B32A32_UInt packed mask (4-bit x 32 local lights/pixel + blue-noise dither)
-    // and bridges VSMShadowPass -> CSMShadowResolvePass -> DeferredLightingPass without graph asset edits.
+    // and bridges VSMShadowPass -> ScreenSpaceShadowPass -> DeferredLightingPass without graph asset edits.
     internal sealed class VirtualShadowMapLocalShadowResolver : IDisposable
     {
         internal const string ResolveLocalKernelName = "VSMResolveLocalShadows";
@@ -66,7 +66,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_DeferredPrunedIndicesHandle = default;
         }
 
-        internal static Vector4 BuildLocalSMRTParameters(CascadedShadowSettingsVolume settings)
+        internal static Vector4 BuildLocalSMRTParameters(VirtualShadowMapVolume settings)
         {
             bool smrt = settings != null && settings.virtualShadowMapSMRT.value;
             int rayCount = smrt ? Mathf.Clamp(settings.virtualShadowMapSMRTRayCount.value, 1, 16) : 1;
@@ -75,7 +75,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             return new Vector4(rayCount, samplesPerRay, DefaultMaxSlopeBiasLocal, cotMaxAngle);
         }
 
-        internal static Vector4 BuildLocalSMRTSettings(CascadedShadowSettingsVolume settings, bool useSTBN)
+        internal static Vector4 BuildLocalSMRTSettings(VirtualShadowMapVolume settings, bool useSTBN)
         {
             if (settings == null || !settings.virtualShadowMapSMRT.value)
                 return new Vector4(0.0f, 0.0f, 0.0f, useSTBN ? 1.0f : 0.0f);
@@ -152,7 +152,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             int frameIndex,
             Vector4 receiverOffsetParameters,
             Vector4 receiverViewForward,
-            CascadedShadowSettingsVolume settings)
+            VirtualShadowMapVolume settings)
         {
             if (!Active || shader == null || resolveLocalKernel < 0
                 || localGrid == null || !localGrid.Active

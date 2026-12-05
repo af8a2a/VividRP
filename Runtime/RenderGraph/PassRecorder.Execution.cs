@@ -1362,6 +1362,9 @@ namespace VividRP.Runtime
 
         private static Type ResolveType(string assemblyQualifiedOrFullName)
         {
+            if (string.IsNullOrEmpty(assemblyQualifiedOrFullName))
+                return null;
+
             var type = Type.GetType(assemblyQualifiedOrFullName, throwOnError: false);
             if (type != null)
                 return type;
@@ -1371,6 +1374,13 @@ namespace VividRP.Runtime
                 type = assembly.GetType(assemblyQualifiedOrFullName, throwOnError: false);
                 if (type != null)
                     return type;
+            }
+
+            if (assemblyQualifiedOrFullName.StartsWith(
+                    "VividRP.Runtime.RenderPass.Core.CSMShadowResolvePass",
+                    StringComparison.Ordinal))
+            {
+                return typeof(VividRP.Runtime.RenderPass.Core.ScreenSpaceShadowPass);
             }
 
             return null;

@@ -12,7 +12,7 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VirtualShadowMapUnifiedPhase0Tests
     {
-        private const string ProductionShader = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ProductionShader = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
 
         [Test]
         public void UnifiedStructs_MatchHLSLSizeAndFieldOffsets()

@@ -76,7 +76,7 @@ namespace VividRP.Editor.Tests
         {
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             try
             {
                 const int levels = 2;
@@ -458,7 +458,7 @@ namespace VividRP.Editor.Tests
         {
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             try
             {
                 using var masks = new VirtualShadowMapReceiverMaskTestBuffers(shader, 32, 1, true);

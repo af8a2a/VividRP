@@ -168,7 +168,7 @@ namespace VividRP.Runtime
                 case "VisibilityBufferPass": case "VisibilityBufferResolvePass":
                 case "VisibilityBufferGBufferResolvePass": case "ExperimentalVisibilityBufferPass":
                 case "ExperimentalClosureBufferPass": case "ExperimentalClosureClassificationPass": return 0;
-                case "CSMShadowPass": case "CSMShadowResolvePass": case "ShadowCasterPass":
+                case "CSMShadowPass": case "ScreenSpaceShadowPass": case "ShadowCasterPass":
                 case "ShadowClassifyPass": case "VSMShadowPass": case "DirectionalRayTracedShadowPass":
                 case "SIGMAShadowDenoisePass": return 1;
                 case "LightGridPass": case "LightGridGlobalPass": case "ReGIRGridBuildPass":

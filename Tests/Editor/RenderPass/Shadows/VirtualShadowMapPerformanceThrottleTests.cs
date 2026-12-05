@@ -13,12 +13,12 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VirtualShadowMapPerformanceThrottleTests
     {
-        private const string ShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
 
         [Test]
         public void DefaultsAndStablePrepare_DoNotAllocateOrEnableLegacyQuotas()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(ShaderPath);
             try
             {
@@ -56,7 +56,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void ProductionLifecycle_RejectsAbortedAndDisabledFeedbackAndPreservesStableBuffers()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(ShaderPath);
             using var cmd = new CommandBuffer();
             try

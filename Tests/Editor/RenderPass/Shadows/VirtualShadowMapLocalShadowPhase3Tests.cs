@@ -12,7 +12,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
 {
     public sealed class VirtualShadowMapLocalShadowPhase3Tests
     {
-        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const int ClusterPackingOffsetBits = 26;
         private const uint PageTableValidBit = 0x80000000u;
 
@@ -41,7 +41,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
         {
             var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(ResolveShaderPath);
             if (shader == null)
-                shader = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/CSMShadowResolve.compute");
+                shader = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/ScreenSpaceShadow.compute");
             return shader;
         }
 

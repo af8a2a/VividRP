@@ -160,7 +160,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 frameData.GetOrCreate<VividLightData>(),
                 m_SupportsRayTracing,
                 hasSceneAccelerationStructure);
-            var csmSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var csmSettings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             var isCSMActive = csmSettings != null && csmSettings.IsActive();
             m_ShaderVariablesRayTracing =
                 ShaderVariablesRayTracingUtility.Create(frameData.GetOrCreate<VividRayTracingSettingsData>());

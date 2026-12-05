@@ -82,7 +82,7 @@ namespace VividRP.Runtime
             // including inactive and failed shadow configurations.
             Reset();
 
-            var csmSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var csmSettings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             if (csmSettings == null || !csmSettings.IsActive())
                 return;
 

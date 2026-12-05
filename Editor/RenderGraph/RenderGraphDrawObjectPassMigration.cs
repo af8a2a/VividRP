@@ -93,7 +93,7 @@ namespace VividRP.Editor.RenderGraph
             bool changed = false;
             foreach (var resolve in graph.GetNodes().OfType<RenderPassNodeData>().ToArray())
             {
-                if (resolve.GetPassType() != typeof(CSMShadowResolvePass)) continue;
+                if (resolve.GetPassType() != typeof(ScreenSpaceShadowPass)) continue;
                 var atlas = resolve.GetInputPortByName("m_CSMShadowAtlas")?.FirstConnectedPort;
                 if (!(atlas?.GetNode() is RenderPassNodeData shadow)
                     || shadow.GetPassType() != typeof(CSMShadowPass)) continue;

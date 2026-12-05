@@ -294,7 +294,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RasterStateInitialized = false;
             base.Create();
             m_VirtualShadowMapPageManagementCompute =
-                PipelineResourceManager.Get<VividRPCoreResources>()?.CSMShadowResolveCompute;
+                PipelineResourceManager.Get<VividRPCoreResources>()?.ScreenSpaceShadowCompute;
             m_VSMUpdateProductionBudgetKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMUpdateProductionBudget");
             m_VSMCaptureProductionWorkKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMCaptureProductionWork");
             m_VSMCompleteProductionFeedbackKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMCompleteProductionFeedback");
@@ -390,7 +390,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DynamicShadowRevision = 0u;
             m_VirtualShadowMapPrototypeCacheKey = default;
             m_IsActive = false;
-            var shadowSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var shadowSettings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             m_PageUpdateBudget = 0; // UE produces all requested dirty pages; throttle request resolution instead.
             m_RasterVertexBudget = 0; // Vertex quotas are not UE Nanite load/time feedback.
             var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
@@ -423,7 +423,7 @@ namespace VividRP.Runtime.RenderPass.Core
             PrepareVirtualShadowMapPrototype(cameraData, frameData);
             if (m_VirtualShadowMapPrototypeActive)
             {
-                var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+                var settings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
                 float angularDiameter = VividAdditionalLightData.DefaultCelestialBodyAngularDiameter;
                 var lightData = frameData.GetOrCreate<VividLightData>();
                 if (DirectionalRayTracedShadowPass.TryResolveMainDirectionalLight(lightData, out _, out var light)
@@ -693,7 +693,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private void PrepareVirtualShadowMapPrototype(VividCameraData cameraData, ContextContainer frameData)
         {
             m_UseGPUCacheInvalidation = false;
-            var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var settings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             bool vsmEnabled = settings != null && settings.UseVirtualShadowMaps;
             if (!vsmEnabled
                 || (!m_HasUnityShadowCasters && !m_HasMeshletShadowCasters))
@@ -2365,7 +2365,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private void PrepareLocalOnlyVirtualShadowMap(
             VividCameraData cameraData,
             ContextContainer frameData,
-            CascadedShadowSettingsVolume settings)
+            VirtualShadowMapVolume settings)
         {
             bool localLightsEnabled = settings == null || (settings.active && settings.virtualShadowMapLocalLights.value);
             if (!localLightsEnabled

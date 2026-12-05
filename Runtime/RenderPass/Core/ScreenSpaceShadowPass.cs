@@ -3,21 +3,23 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
     [FrameResourceSlot(FrameResourceSlots.VirtualShadowMapLocalMaskName, AccessFlags.ReadWrite, Optional = true)]
-    public sealed class CSMShadowResolvePass : ComputePass, IBlueNoiseConsumerPass
+    [MovedFrom(true, sourceNamespace: "VividRP.Runtime.RenderPass.Core", sourceAssembly: "VividRP.Runtime", sourceClassName: "CSMShadowResolvePass")]
+    public sealed class ScreenSpaceShadowPass : ComputePass, IBlueNoiseConsumerPass
     {
 #if UNITY_EDITOR
         // Opt-in diagnostics run after resolve with this camera's live graph resources.
         // No subscriber means no texture resolution, dispatch, readback, or allocation.
         internal static event System.Action<ComputePassContext, Texture, Texture, Texture> EditorReceiverCapture;
-        internal static event System.Action<CSMShadowResolvePass, ComputePassContext, int, int> EditorSMRTCostCapture;
+        internal static event System.Action<ScreenSpaceShadowPass, ComputePassContext, int, int> EditorSMRTCostCapture;
 #endif
         private const int ThreadGroupSizeX = 8;
         private const int ThreadGroupSizeY = 8;
-        private const string KernelName = "CSMShadowResolve";
+        private const string KernelName = "ScreenSpaceShadow";
 
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int GBuffer1Id = Shader.PropertyToID("_GBuffer1");
@@ -120,7 +122,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_VSMAdaptiveHintsKernel = -1;
         private int m_VSMLocalResolveKernel = -1;
         private bool m_VSMLocalResolveActive;
-        private CascadedShadowSettingsVolume m_CachedCsmSettings;
+        private VirtualShadowMapVolume m_CachedCsmSettings;
 
         private ComputeShader m_ResolveCompute;
         private int m_Kernel = -1;
@@ -166,9 +168,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private float m_PCSSBlockerSearchAngularDiameter = VividAdditionalLightData.DefaultDirLightPCSSBlockerSearchAngularDiameter;
         private float m_PCSSBlockerSamplingClumpExponent = VividAdditionalLightData.DefaultDirLightPCSSBlockerSamplingClumpExponent;
 
-        public CSMShadowResolvePass()
+        public ScreenSpaceShadowPass()
         {
-            profilingSampler = new ProfilingSampler(nameof(CSMShadowResolvePass));
+            profilingSampler = new ProfilingSampler(nameof(ScreenSpaceShadowPass));
             m_DepthTexture = RenderGraphTexture.CreateInput("Depth", GraphicsFormat.None, DepthBits.Depth32);
             m_GBuffer1 = RenderGraphTexture.CreateInput("GBuffer1", GraphicsFormat.A2B10G10R10_UNormPack32);
             m_CSMShadowAtlas = RenderGraphTexture.CreateInput("CSMShadowAtlas", GraphicsFormat.None, DepthBits.Depth16);
@@ -191,12 +193,12 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Create()
         {
-            m_ResolveCompute = PipelineResourceManager.Get<VividRPCoreResources>()?.CSMShadowResolveCompute;
+            m_ResolveCompute = PipelineResourceManager.Get<VividRPCoreResources>()?.ScreenSpaceShadowCompute;
 
             if (m_ResolveCompute == null)
             {
                 Debug.LogWarning(
-                    $"[VividRP] Could not find compute shader resource for {nameof(CSMShadowResolvePass)}.");
+                    $"[VividRP] Could not find compute shader resource for {nameof(ScreenSpaceShadowPass)}.");
                 return;
             }
 
@@ -255,7 +257,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var shadowData = frameData.GetOrCreate<VividShadowData>();
             m_LevelHintShadowData = shadowData;
-            var csmSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var csmSettings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             m_CachedCsmSettings = csmSettings;
             m_ViewProjMatrix = cameraData.GetGPUViewProjectionMatrix(renderIntoTexture: true);
             m_InvViewProjMatrix = m_ViewProjMatrix.inverse;
@@ -396,7 +398,7 @@ namespace VividRP.Runtime.RenderPass.Core
         }
 
         internal static bool ShouldEnableVSMDenoise(
-            CascadedShadowSettingsVolume settings,
+            VirtualShadowMapVolume settings,
             VividAdditionalCameraData additionalCameraData)
         {
             if (settings == null || !settings.screenSpaceShadowDenoise.value)
@@ -405,7 +407,7 @@ namespace VividRP.Runtime.RenderPass.Core
         }
 
         internal static bool ShouldEnableVSMTemporalDenoise(
-            CascadedShadowSettingsVolume settings,
+            VirtualShadowMapVolume settings,
             VividAdditionalCameraData additionalCameraData,
             Vector4 smrtParameters)
         {
@@ -416,7 +418,7 @@ namespace VividRP.Runtime.RenderPass.Core
         }
 
         private void PrepareVSMHistory(VividCameraData cameraData, VividTemporalData temporal,
-            CascadedShadowSettingsVolume settings)
+            VirtualShadowMapVolume settings)
         {
             m_ShadowHistoryStates.PurgeDestroyedCameras();
             m_ShadowHistoryState = m_ShadowHistoryStates.GetOrCreateBase(cameraData.camera);
@@ -528,7 +530,7 @@ namespace VividRP.Runtime.RenderPass.Core
             // fallback CSM output to SMRT history or use it for the next ray budget.
             m_EnableVSMTemporal &= VirtualShadowMapPrototypeRuntime.IsFrameActive;
 
-            RecordFullScreenCSMResolve(context);
+            RecordFullScreenShadowResolve(context);
             if (m_VirtualShadowMapPrototypeActive && VirtualShadowMapPrototypeRuntime.IsFrameActive)
                 VirtualShadowMapPrototypeRuntime.MarkReceiverResolveProduced(
                     m_CameraEntityId, m_FrameIndex);
@@ -573,7 +575,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_CascadeBorders = Vector4.zero;
         }
 
-        private void RecordFullScreenCSMResolve(ComputePassContext context)
+        private void RecordFullScreenShadowResolve(ComputePassContext context)
         {
             var cmd = context.cmd;
             using var resolveScope = new ProfilingScope(cmd,

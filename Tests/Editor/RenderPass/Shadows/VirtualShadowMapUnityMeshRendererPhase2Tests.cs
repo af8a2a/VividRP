@@ -12,7 +12,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
 {
     public sealed class VirtualShadowMapUnityMeshRendererPhase2Tests
     {
-        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const uint PageDirtyBit = 1u << 2;
         private const uint PageCachedBit = 1u << 3;
         private const uint PageDynamicDirtyBit = 1u << 15;
@@ -114,7 +114,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var source = AssetDatabase.LoadAssetAtPath<ComputeShader>(ResolveShaderPath);
             if (source == null)
-                source = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/CSMShadowResolve.compute");
+                source = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/ScreenSpaceShadow.compute");
             Assert.That(source, Is.Not.Null);
             int kernel = source.FindKernel("VSMInvalidateLocalPagesCS");
             Assert.That(kernel, Is.GreaterThanOrEqualTo(0));

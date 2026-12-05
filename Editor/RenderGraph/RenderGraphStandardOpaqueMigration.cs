@@ -254,7 +254,7 @@ namespace VividRP.Editor.RenderGraph
                 FindPass(rootPasses, typeof(MotionVectorPass)),
                 "m_CameraDepthStencilTexture_In");
 
-            var csmShadowResolveNode = FindPass(rootPasses, typeof(CSMShadowResolvePass));
+            var csmShadowResolveNode = FindPass(rootPasses, typeof(ScreenSpaceShadowPass));
             changed |= ConnectDepthConsumer(
                 graph,
                 visibilityDepthOutput,

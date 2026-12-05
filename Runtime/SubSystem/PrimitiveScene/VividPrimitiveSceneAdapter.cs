@@ -43,7 +43,7 @@ namespace VividRP.Runtime.PrimitiveScene
 
             using (s_SyncMarker.Auto())
             {
-                var shadowSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+                var shadowSettings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
                 primitiveScene.FramesStaticThreshold = (uint)Mathf.Max(0,
                     shadowSettings?.virtualShadowMapCacheFramesStaticThreshold.value
                         ?? (int)VividPrimitiveScene.ShadowCacheFramesStaticThreshold);

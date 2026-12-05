@@ -1,5 +1,6 @@
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Serialization;
 
 namespace VividRP.Runtime
 {
@@ -367,8 +368,9 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/ShadowClassify")]
         public ComputeShader ShadowClassifyCompute;
 
-        [VividResourcePath("Shaders/Core/Private/CSMShadowResolve")]
-        public ComputeShader CSMShadowResolveCompute;
+        [VividResourcePath("Shaders/Core/Private/ScreenSpaceShadow")]
+        [FormerlySerializedAs("CSMShadowResolveCompute")]
+        public ComputeShader ScreenSpaceShadowCompute;
 
         [VividResourcePath("Shaders/Core/Private/GenerateViewZ")]
         public ComputeShader GenerateViewZCompute;

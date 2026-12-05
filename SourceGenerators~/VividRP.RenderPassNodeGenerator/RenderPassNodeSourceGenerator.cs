@@ -28,6 +28,7 @@ namespace VividRP.RenderPassNodeGenerator
         private const string RenderGraphBufferMetadataName = "VividRP.Runtime.RenderGraphBuffer";
         private const string GenerateHlslMetadataName = "UnityEngine.Rendering.GenerateHLSLAttribute";
         private const string StructLayoutMetadataName = "System.Runtime.InteropServices.StructLayoutAttribute";
+        private const string MovedFromMetadataName = "UnityEngine.Scripting.APIUpdating.MovedFromAttribute";
 
         private const int LayoutKindAuto = (int)LayoutKind.Auto;
         private const int LayoutKindSequential = (int)LayoutKind.Sequential;
@@ -144,7 +145,8 @@ namespace VividRP.RenderPassNodeGenerator
                 .Select(type => new PassCandidate(
                     type.Name,
                     type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    type.ToDisplayString()))
+                    type.ToDisplayString(),
+                    GetMovedFromClassName(type)))
                 .ToArray();
 
             var collisions = candidates
@@ -617,6 +619,55 @@ namespace VividRP.RenderPassNodeGenerator
             return false;
         }
 
+        private static string? GetMovedFromClassName(INamedTypeSymbol type)
+        {
+            foreach (var attr in type.GetAttributes())
+            {
+                if (!string.Equals(
+                        attr.AttributeClass?.ToDisplayString(),
+                        MovedFromMetadataName,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string? sourceClassName = null;
+                if (attr.AttributeConstructor != null)
+                {
+                    var parameters = attr.AttributeConstructor.Parameters;
+                    var count = Math.Min(parameters.Length, attr.ConstructorArguments.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (string.Equals(parameters[i].Name, "sourceClassName", StringComparison.Ordinal))
+                        {
+                            sourceClassName = attr.ConstructorArguments[i].Value as string;
+                            break;
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(sourceClassName))
+                {
+                    foreach (var namedArg in attr.NamedArguments)
+                    {
+                        if (string.Equals(namedArg.Key, "sourceClassName", StringComparison.Ordinal))
+                        {
+                            sourceClassName = namedArg.Value.Value as string;
+                            break;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(sourceClassName)
+                    && !string.Equals(sourceClassName, type.Name, StringComparison.Ordinal))
+                {
+                    return sourceClassName;
+                }
+            }
+
+            return null;
+        }
+
         private static string BuildNodesSource(IReadOnlyList<PassCandidate> candidates)
         {
             var builder = new StringBuilder();
@@ -628,6 +679,14 @@ namespace VividRP.RenderPassNodeGenerator
             {
                 var nodeIdentifier = EscapeIdentifier(candidate.NodeName);
                 AppendLine(builder, "    [global::System.Serializable]");
+                if (!string.IsNullOrWhiteSpace(candidate.MovedFromClassName))
+                {
+                    var escapedSourceClassName = SymbolDisplay.FormatLiteral(candidate.MovedFromClassName!, quote: true);
+                    AppendLine(
+                        builder,
+                        $"    [global::UnityEngine.Scripting.APIUpdating.MovedFrom(true, \"VividRP.Editor.RenderGraph.Generated\", \"VividRP.Editor\", {escapedSourceClassName})]");
+                }
+
                 AppendLine(
                     builder,
                     $"    internal sealed class {nodeIdentifier} : global::VividRP.Editor.RenderGraph.RenderPassNodeData");
@@ -740,11 +799,16 @@ namespace VividRP.RenderPassNodeGenerator
 
         private sealed class PassCandidate
         {
-            internal PassCandidate(string nodeName, string passTypeName, string diagnosticTypeName)
+            internal PassCandidate(
+                string nodeName,
+                string passTypeName,
+                string diagnosticTypeName,
+                string? movedFromClassName)
             {
                 NodeName = nodeName;
                 PassTypeName = passTypeName;
                 DiagnosticTypeName = diagnosticTypeName;
+                MovedFromClassName = movedFromClassName;
             }
 
             internal string NodeName { get; }
@@ -752,6 +816,8 @@ namespace VividRP.RenderPassNodeGenerator
             internal string PassTypeName { get; }
 
             internal string DiagnosticTypeName { get; }
+
+            internal string? MovedFromClassName { get; }
         }
     }
 }

@@ -10,7 +10,7 @@ using VividRP.Runtime;
 
 namespace VividRP.Editor.RenderGraph
 {
-    [ScriptedImporter(8, RenderGraphEditorGraph.AssetExtension)]
+    [ScriptedImporter(9, RenderGraphEditorGraph.AssetExtension)]
     internal sealed class RenderGraphImporter : ScriptedImporter
     {
         public override void OnImportAsset(AssetImportContext ctx)

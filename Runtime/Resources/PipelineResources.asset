@@ -37,8 +37,6 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 53067c774fab54b44965255f7ccef814, type: 3}
   - ResourceName: Shaders/Core/Private/Bloom/BloomUpsample.compute
     ResourceObject: {fileID: 7200000, guid: e1d72709f493eff4b9dec6418757b59f, type: 3}
-  - ResourceName: Shaders/Core/Private/CSMShadowResolve
-    ResourceObject: {fileID: 7200000, guid: 46a3b53f4378e9044ac12b6bedeb99d5, type: 3}
   - ResourceName: Shaders/Core/Private/CameraMotionVectors
     ResourceObject: {fileID: 4800000, guid: 6a169e932f9bd824ca065335bba5eb55, type: 3}
   - ResourceName: Shaders/Core/Private/ColorPyramid/ColorPyramid.compute
@@ -257,6 +255,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 4800000, guid: f9ea26c818e16a04fa0b6f8d7ae1a662, type: 3}
   - ResourceName: Shaders/Core/Private/PreIntegratedFGD_GGXDisneyDiffuse
     ResourceObject: {fileID: 4800000, guid: 18a8ea50c3082fb4bba4e2e27578983f, type: 3}
+  - ResourceName: Shaders/Core/Private/ScreenSpaceShadow
+    ResourceObject: {fileID: 7200000, guid: 46a3b53f4378e9044ac12b6bedeb99d5, type: 3}
   - ResourceName: Shaders/Core/Private/ShadowClassify
     ResourceObject: {fileID: 7200000, guid: 3a6fdd688e96b924dbaf2f1c27e7b53d, type: 3}
   - ResourceName: Shaders/Core/Private/Sky/AmbientProbeConvolution.compute

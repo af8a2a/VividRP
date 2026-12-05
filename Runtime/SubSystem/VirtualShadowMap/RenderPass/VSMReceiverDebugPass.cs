@@ -136,7 +136,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Create()
         {
-            m_Compute = PipelineResourceManager.Get<VividRPCoreResources>()?.CSMShadowResolveCompute;
+            m_Compute = PipelineResourceManager.Get<VividRPCoreResources>()?.ScreenSpaceShadowCompute;
             m_Kernel = m_Compute != null && m_Compute.HasKernel("VSMReceiverDebug")
                 ? m_Compute.FindKernel("VSMReceiverDebug") : -1;
             m_LocalKernel = m_Compute != null && m_Compute.HasKernel("VSMLocalReceiverDebug")
@@ -156,7 +156,7 @@ namespace VividRP.Runtime.RenderPass.Core
             var camera = frameData.GetOrCreate<VividCameraData>();
             ConfigureOutputSize(camera.actualWidth, camera.actualHeight);
             if (DebugPassCameraUtility.ShouldSkipExecution(camera)) return;
-            var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var settings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             var shadow = frameData.GetOrCreate<VividShadowData>();
             m_LevelHintShadowData = shadow;
             if (settings == null || !settings.UseVirtualShadowMaps || !shadow.isCSMActive

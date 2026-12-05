@@ -25,7 +25,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static readonly int SMRTSampleIndexOffsetId = Shader.PropertyToID("_VSMSMRTSampleIndexOffset");
 
         internal static int BuildSMRTSampleIndexOffset(
-            CascadedShadowSettingsVolume settings, VividAdditionalCameraData camera, int frameIndex)
+            VirtualShadowMapVolume settings, VividAdditionalCameraData camera, int frameIndex)
         {
             // UE STBN addresses time by StateFrameIndex; no TSR cycle remapping.
             return 0;
@@ -41,7 +41,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             return (frameIndex / jitterPhaseCount) & 255;
         }
 
-        internal static Vector4 BuildSMRTParameters(CascadedShadowSettingsVolume settings, float angularDiameter)
+        internal static Vector4 BuildSMRTParameters(VirtualShadowMapVolume settings, float angularDiameter)
             => settings == null || !settings.virtualShadowMapSMRT.value || angularDiameter <= 0
                 ? Vector4.zero : new Vector4(
                     settings.virtualShadowMapSMRTRayCount.value,
@@ -52,7 +52,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static readonly int SMRTSettingsId = Shader.PropertyToID("_VSMSMRTSettings");
 
         // Keep UE's centimetre-based setting; the shader's depthScale is per metre.
-        internal static Vector4 BuildSMRTSettings(CascadedShadowSettingsVolume settings)
+        internal static Vector4 BuildSMRTSettings(VirtualShadowMapVolume settings)
             => settings == null ? Vector4.zero : new Vector4(
                 settings.virtualShadowMapSMRTExtrapolateMaxSlope.value * 0.01f,
                 settings.virtualShadowMapSMRTTexelDitherScale.value,
@@ -61,11 +61,11 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static int SMRTPermutationIndex(int samples, bool adaptive, bool slope)
             => (slope ? 6 : 0) + (adaptive ? 3 : 0) + (samples == 2 ? 1 : samples == 4 ? 2 : 0);
 
-        internal static bool BuildSMRTAdaptiveEnabled(CascadedShadowSettingsVolume settings, Vector4 smrtParameters)
+        internal static bool BuildSMRTAdaptiveEnabled(VirtualShadowMapVolume settings, Vector4 smrtParameters)
             => settings != null && settings.virtualShadowMapSMRTAdaptiveRays.value
                 && smrtParameters.x > 0 && smrtParameters.w > 0;
 
-        internal static Vector4 BuildParameters(CascadedShadowSettingsVolume settings)
+        internal static Vector4 BuildParameters(VirtualShadowMapVolume settings)
             => settings == null ? Vector4.zero : BuildClipmapParameters(
                 settings.virtualShadowMapResolutionLodBias.value,
                 settings.virtualShadowMapPagePressure.value, 4, 1, 1, PerformanceThrottleEnabled(settings));
@@ -83,7 +83,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             return Mathf.Max(width, 1);
         }
 
-        internal static Vector4 BuildParameters(CascadedShadowSettingsVolume settings,
+        internal static Vector4 BuildParameters(VirtualShadowMapVolume settings,
             VividCameraData camera, int virtualResolution)
         {
             if (settings == null) return Vector4.zero;
@@ -101,7 +101,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 settings.virtualShadowMapPagePressure.value, virtualResolution, width, scaleX, PerformanceThrottleEnabled(settings));
         }
 
-        private static bool PerformanceThrottleEnabled(CascadedShadowSettingsVolume settings)
+        private static bool PerformanceThrottleEnabled(VirtualShadowMapVolume settings)
             => settings.virtualShadowMapThrottleLoadBudget.value > 0;
 
         // VividRP clipmap FullLevelDim = 2^(Level+3) cm (rawRadius = 2^(Level+1), radius = 2^(Level+2)).

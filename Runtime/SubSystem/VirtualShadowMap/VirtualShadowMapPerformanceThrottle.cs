@@ -58,7 +58,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int s_ParametersId = Shader.PropertyToID("_VSMThrottleParameters");
         private static readonly int s_DrawMaskId = Shader.PropertyToID("_VSMRasterFeedbackDrawMask");
 
-        internal static bool Prepare(CascadedShadowSettingsVolume settings, ComputeShader shader)
+        internal static bool Prepare(VirtualShadowMapVolume settings, ComputeShader shader)
         {
             float load = settings.virtualShadowMapThrottleLoadBudget.value;
             bool enabled = load > 0;

@@ -12,8 +12,8 @@ using VividRP.Runtime.RenderPass.Core;
 namespace VividRP.Editor
 {
     [CanEditMultipleObjects]
-    [CustomEditor(typeof(CascadedShadowSettingsVolume))]
-    internal sealed class CascadedShadowSettingsVolumeEditor : VolumeComponentEditor
+    [CustomEditor(typeof(VirtualShadowMapVolume))]
+    internal sealed class VirtualShadowMapVolumeEditor : VolumeComponentEditor
     {
         private enum WorkingUnit
         {
@@ -103,15 +103,15 @@ namespace VividRP.Editor
 
         private EditorPrefBoolFlags<WorkingUnit> m_WorkingUnitState;
 
-        public CascadedShadowSettingsVolumeEditor()
+        public VirtualShadowMapVolumeEditor()
         {
-            const string key = "VividRP:CascadedShadowSettingsVolumeEditor:WorkingUnit";
+            const string key = "VividRP:VirtualShadowMapVolumeEditor:WorkingUnit";
             m_WorkingUnitState = new EditorPrefBoolFlags<WorkingUnit>(key);
         }
 
         public override void OnEnable()
         {
-            var fetcher = new PropertyFetcher<CascadedShadowSettingsVolume>(serializedObject);
+            var fetcher = new PropertyFetcher<VirtualShadowMapVolume>(serializedObject);
             m_EnableCSM = Unpack(fetcher.Find(x => x.enableCSM));
             m_EnableVirtualShadowMapPrototype = Unpack(fetcher.Find(x => x.enableVirtualShadowMapPrototype));
             m_VirtualShadowMapLocalLights = Unpack(fetcher.Find(x => x.virtualShadowMapLocalLights));
@@ -351,7 +351,7 @@ namespace VividRP.Editor
 
         private int GetCascadeCount()
         {
-            return Mathf.Clamp(m_CascadeCount.value.intValue, 1, CascadedShadowSettingsVolume.DefaultCascadeCount);
+            return Mathf.Clamp(m_CascadeCount.value.intValue, 1, VirtualShadowMapVolume.DefaultCascadeCount);
         }
 
         private float GetMaxShadowDistance()
@@ -533,7 +533,7 @@ namespace VividRP.Editor
             bool requireOverride)
         {
             if (profile == null
-                || !profile.TryGet(out CascadedShadowSettingsVolume settings)
+                || !profile.TryGet(out VirtualShadowMapVolume settings)
                 || settings == null
                 || !settings.active)
             {

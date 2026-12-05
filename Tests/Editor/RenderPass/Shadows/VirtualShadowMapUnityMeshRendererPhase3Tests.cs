@@ -11,7 +11,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
 {
     public sealed class VirtualShadowMapUnityMeshRendererPhase3Tests
     {
-        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const uint PageAllocatedBit = 1u << 1;
         private const uint PageDirtyBit = 1u << 2;
         private const uint PageCachedBit = 1u << 3;
@@ -169,7 +169,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
 
             ComputeShader cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(ResolveShaderPath);
             if (cs == null)
-                cs = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/CSMShadowResolve.compute");
+                cs = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/ScreenSpaceShadow.compute");
             Assert.That(cs, Is.Not.Null);
 
             var kernels = VirtualShadowMapUnityRigidIndirectRenderer.FindKernels(cs);

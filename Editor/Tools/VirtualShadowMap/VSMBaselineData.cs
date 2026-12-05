@@ -75,7 +75,7 @@ namespace VividRP.Editor
                 throw new ArgumentException("Invalid VSM case. Resolution must be a multiple of 128 in [512, 16384]; check the other parameter ranges.");
         }
 
-        internal void Apply(CascadedShadowSettingsVolume settings)
+        internal void Apply(VirtualShadowMapVolume settings)
         {
             settings.enableCSM.Override(true);
             settings.enableVirtualShadowMapPrototype.Override(true);
@@ -92,7 +92,7 @@ namespace VividRP.Editor
             settings.screenSpaceShadowDenoise.Override(screenSpaceDenoise);
         }
 
-        internal bool Matches(CascadedShadowSettingsVolume settings)
+        internal bool Matches(VirtualShadowMapVolume settings)
             => settings != null && settings.enableCSM.value && settings.enableVirtualShadowMapPrototype.value
                 && settings.virtualShadowMapResolution.value == resolution && settings.virtualShadowMapPCF.value == pcf
                 && settings.virtualShadowMapStochasticFiltering.value == stochasticFiltering

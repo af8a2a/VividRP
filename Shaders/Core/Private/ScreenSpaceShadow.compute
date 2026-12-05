@@ -1,4 +1,4 @@
-#pragma kernel CSMShadowResolve VIVID_VSM_RESOLVE_RECEIVERS VIVID_VSM_PAGE_PRESSURE VIVID_VSM_GROUP_PROJECTION_CACHE
+#pragma kernel ScreenSpaceShadow VIVID_VSM_RESOLVE_RECEIVERS VIVID_VSM_PAGE_PRESSURE VIVID_VSM_GROUP_PROJECTION_CACHE
 #pragma kernel VSMReceiverDebug VIVID_VSM_RECEIVER_DEBUG VIVID_VSM_PAGE_PRESSURE VIVID_VSM_ADAPTIVE_RAYS VIVID_VSM_GROUP_PROJECTION_CACHE VIVID_VSM_AVAILABLE_LEVEL_HINTS
 #pragma kernel VSMMarkReceiverPages VIVID_VSM_MARK_RECEIVERS VIVID_VSM_PAGE_PRESSURE
 #pragma kernel VSMPrototypeClearReceiverRequests
@@ -849,7 +849,7 @@ float FilterCSMShadow(uint2 pixelCoord, int2 axis)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/VirtualShadowMap/Projection/VSMLocalProjection.hlsl"
 
 [numthreads(8, 8, 1)]
-void CSMShadowResolve(uint3 dispatchThreadID : SV_DispatchThreadID)
+void ScreenSpaceShadow(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     InitializeVSMSMRTProjections((dispatchThreadID.x & 7u) + ((dispatchThreadID.y & 7u) << 3u));
     if (dispatchThreadID.x >= (uint)_CSMOutputWidth || dispatchThreadID.y >= (uint)_CSMOutputHeight)

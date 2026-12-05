@@ -105,9 +105,9 @@ namespace VividRP.Runtime
             return VolumeManager.instance.stack?.GetComponent<ReferencedPathTracingSettingsVolume>();
         }
 
-        internal static CascadedShadowSettingsVolume GetCascadedShadowSettingsVolume()
+        internal static VirtualShadowMapVolume GetVirtualShadowMapVolume()
         {
-            return VolumeManager.instance.stack?.GetComponent<CascadedShadowSettingsVolume>();
+            return VolumeManager.instance.stack?.GetComponent<VirtualShadowMapVolume>();
         }
 
         internal static GPUDrivenSettingsVolume GetGPUDrivenSettingsVolume()

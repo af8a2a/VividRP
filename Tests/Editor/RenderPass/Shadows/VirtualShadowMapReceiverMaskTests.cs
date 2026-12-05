@@ -76,7 +76,7 @@ namespace VividRP.Editor.Tests
         private readonly GraphicsBuffer m_DisabledHierarchy;
         private static readonly string[] s_Kernels =
         {
-            "CSMShadowResolve",
+            "ScreenSpaceShadow",
             "VSMReceiverDebug",
             "VSMMarkReceiverPages",
             "VSMMarkReceiverPagesGrouped",
@@ -308,7 +308,7 @@ namespace VividRP.Editor.Tests
         {
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             using var masks = new VirtualShadowMapReceiverMaskTestBuffers(shader, 2, 2, true);
             using var metadata = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, 16);
             using var flags = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, 4);

@@ -12,8 +12,8 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
 {
     public sealed class VirtualShadowMapAreaLightTests
     {
-        private const string PageManagementShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
-        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string PageManagementShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
+        private const string ResolveShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const int ClusterPackingOffsetBits = 26;
         private const uint ClusterPackingOffsetMask = (1u << ClusterPackingOffsetBits) - 1u;
         private const uint PageTableValidBit = 0x80000000u;
@@ -237,7 +237,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var source = LoadShader(
                 PageManagementShaderPath,
-                "Packages/VividRP/Shaders/Core/Private/CSMShadowResolve.compute");
+                "Packages/VividRP/Shaders/Core/Private/ScreenSpaceShadow.compute");
             Assert.That(source, Is.Not.Null);
             var shader = UnityEngine.Object.Instantiate(source);
 
@@ -329,7 +329,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
 
             ComputeShader shader = LoadShader(
                 ResolveShaderPath,
-                "Packages/VividRP/Shaders/Core/Private/CSMShadowResolve.compute");
+                "Packages/VividRP/Shaders/Core/Private/ScreenSpaceShadow.compute");
             Assert.That(shader, Is.Not.Null);
             int kernel = shader.FindKernel(VirtualShadowMapLocalShadowResolver.ResolveLocalKernelName);
             Assert.That(kernel, Is.GreaterThanOrEqualTo(0));

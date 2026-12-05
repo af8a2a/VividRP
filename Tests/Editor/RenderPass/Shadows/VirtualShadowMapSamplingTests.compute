@@ -65,7 +65,7 @@
 #pragma kernel UploadUnifiedPool
 
 // Exercise the shipping functions, not a second shader implementation.
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"
 
 StructuredBuffer<float4> _SamplingInputs;
 StructuredBuffer<int2> _SamplingOffsets;

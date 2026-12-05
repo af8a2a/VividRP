@@ -175,7 +175,7 @@ namespace VividRP.Editor
 
         private static void WriteSnapshot(string folder, string name, Camera camera)
         {
-            var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var settings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             var snapshot = new Snapshot
             {
                 utc = DateTime.UtcNow.ToString("O"), unityVersion = Application.unityVersion,
@@ -214,7 +214,7 @@ namespace VividRP.Editor
             private readonly Camera m_Camera;
             private readonly Action<ScriptableRenderContext, Camera> m_EndCamera;
             private readonly Action<ComputePassContext, Texture, Texture, Texture> m_Resolve;
-            private readonly Action<CSMShadowResolvePass, ComputePassContext, int, int> m_SMRTCost;
+            private readonly Action<ScreenSpaceShadowPass, ComputePassContext, int, int> m_SMRTCost;
             private readonly Action<AsyncGPUReadbackRequest> m_SMRTCostReadback;
             private static readonly ProfilingSampler s_SMRTCostReplay = new("VSM.SMRTCostReplay");
             private readonly EditorApplication.CallbackFunction m_Update;
@@ -252,14 +252,14 @@ namespace VividRP.Editor
                     RenderPipelineManager.endCameraRendering += m_EndCamera;
                 }
                 else if (m_Request.action == "smrt-cost")
-                    CSMShadowResolvePass.EditorSMRTCostCapture += m_SMRTCost;
+                    ScreenSpaceShadowPass.EditorSMRTCostCapture += m_SMRTCost;
                 else
                 {
                     var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VividDiagnostics).Assembly);
                     m_Copy = AssetDatabase.LoadAssetAtPath<ComputeShader>(package.assetPath + "/Editor/Tools/Diagnostics/VividDiagnosticCopy.compute");
                     if (m_Copy == null) throw new InvalidOperationException("Diagnostic depth-copy shader is not imported.");
                     m_CopyKernel = m_Copy.FindKernel("CopyDepth");
-                    CSMShadowResolvePass.EditorReceiverCapture += m_Resolve;
+                    ScreenSpaceShadowPass.EditorReceiverCapture += m_Resolve;
                 }
                 EditorApplication.update += m_Update;
                 AssemblyReloadEvents.beforeAssemblyReload += m_Reload;
@@ -336,7 +336,7 @@ namespace VividRP.Editor
                 m_Manifest.channels.Add(channel); Result.pendingReadbacks++;
             }
 
-            private void CaptureSMRTCost(CSMShadowResolvePass pass, ComputePassContext context, int width, int height)
+            private void CaptureSMRTCost(ScreenSpaceShadowPass pass, ComputePassContext context, int width, int height)
             {
                 if (m_Stopped || m_Queued) return;
                 var camera = context.Get<VividCameraData>();
@@ -422,8 +422,8 @@ namespace VividRP.Editor
                 if (m_Stopped) return;
                 m_Stopped = true;
                 RenderPipelineManager.endCameraRendering -= m_EndCamera;
-                CSMShadowResolvePass.EditorReceiverCapture -= m_Resolve;
-                CSMShadowResolvePass.EditorSMRTCostCapture -= m_SMRTCost;
+                ScreenSpaceShadowPass.EditorReceiverCapture -= m_Resolve;
+                ScreenSpaceShadowPass.EditorSMRTCostCapture -= m_SMRTCost;
                 EditorApplication.update -= m_Update;
                 AssemblyReloadEvents.beforeAssemblyReload -= m_Reload;
                 EditorApplication.quitting -= m_Quit;

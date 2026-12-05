@@ -168,7 +168,7 @@ namespace VividRP.Editor
         private ComputeShader m_Compute;
         private RenderTexture m_Output, m_Data;
         private VolumeProfile m_Profile;
-        private CascadedShadowSettingsVolume m_Settings;
+        private VirtualShadowMapVolume m_Settings;
         private GameObject m_Override;
         private int m_Kernel, m_Step = -WarmupFrames, m_LastBegin = -1, m_LastEnd = -1, m_LastRecord = -1, m_Pending, m_Queued = -1;
         private bool m_ReadbackError, m_Disposed, m_Started;
@@ -227,7 +227,7 @@ namespace VividRP.Editor
                 if (m_Report.roiOnly) capture.PrepareDetailed(this);
             }
             CreateOverride();
-            m_Compute = Object.Instantiate(PipelineResourceManager.Get<VividRPCoreResources>().CSMShadowResolveCompute);
+            m_Compute = Object.Instantiate(PipelineResourceManager.Get<VividRPCoreResources>().ScreenSpaceShadowCompute);
             m_Compute.hideFlags = HideFlags.HideAndDontSave; m_Kernel = m_Compute.FindKernel("VSMReceiverDebug");
             m_Output = CreateTexture("VSM Quality Preview", GraphicsFormat.R8G8B8A8_UNorm);
             m_Data = CreateTexture("VSM Quality Data", GraphicsFormat.R32G32B32A32_SFloat);
@@ -242,7 +242,7 @@ namespace VividRP.Editor
             Time.timeScale = 0; Time.captureDeltaTime = 1f / 30;
             Application.targetFrameRate = 30; QualitySettings.vSyncCount = 0; Application.runInBackground = true;
             m_StartTime = m_LastCameraTime = EditorApplication.timeSinceStartup;
-            CSMShadowResolvePass.EditorReceiverCapture += m_Record;
+            ScreenSpaceShadowPass.EditorReceiverCapture += m_Record;
             RenderPipelineManager.beginCameraRendering += m_Begin; RenderPipelineManager.endCameraRendering += m_End;
             EditorApplication.update += m_Update; AssemblyReloadEvents.beforeAssemblyReload += m_Reload;
             EditorApplication.playModeStateChanged += m_PlayMode;
@@ -268,7 +268,7 @@ namespace VividRP.Editor
             try
             {
                 VolumeManager.instance.Update(stack, m_Camera.transform, mask);
-                m_Settings = Object.Instantiate(stack.GetComponent<CascadedShadowSettingsVolume>());
+                m_Settings = Object.Instantiate(stack.GetComponent<VirtualShadowMapVolume>());
             }
             finally { VolumeManager.instance.DestroyStack(stack); }
             m_Settings.hideFlags = HideFlags.HideAndDontSave; m_Settings.SetAllOverridesTo(true);
@@ -313,7 +313,7 @@ namespace VividRP.Editor
             m_LastRecord = Time.frameCount;
             bool active = VirtualShadowMapPrototypeRuntime.HasReceiverDebugSnapshot(EntityId.ToULong(m_Camera.GetEntityId()),
                 camera.frameIndex >= 0 ? camera.frameIndex : Time.frameCount);
-            var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var settings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             if (m_Step == 0)
             {
                 m_Report.physicalPageCapacity = VirtualShadowMapPrototypeRuntime.PhysicalPageCapacity;
@@ -368,7 +368,7 @@ namespace VividRP.Editor
             cmd.RequestAsyncReadback(VirtualShadowMapPrototypeRuntime.AllocatorCounters, m_CounterCallback);
         }
 
-        private void Bind(CommandBuffer cmd, VividCameraData camera, VividShadowData shadow, VividLightData lightData, CascadedShadowSettingsVolume settings,
+        private void Bind(CommandBuffer cmd, VividCameraData camera, VividShadowData shadow, VividLightData lightData, VirtualShadowMapVolume settings,
             Texture depth, Texture normal, Texture sourceShadow)
         {
             BlueNoise.Instance?.Bind(cmd, m_Compute, m_Kernel);
@@ -509,7 +509,7 @@ namespace VividRP.Editor
         {
             if (m_Disposed) return;
             m_Disposed = true;
-            CSMShadowResolvePass.EditorReceiverCapture -= m_Record;
+            ScreenSpaceShadowPass.EditorReceiverCapture -= m_Record;
             RenderPipelineManager.beginCameraRendering -= m_Begin; RenderPipelineManager.endCameraRendering -= m_End;
             EditorApplication.update -= m_Update; AssemblyReloadEvents.beforeAssemblyReload -= m_Reload; EditorApplication.playModeStateChanged -= m_PlayMode;
             if (m_Pending > 0) AsyncGPUReadback.WaitAllRequests();

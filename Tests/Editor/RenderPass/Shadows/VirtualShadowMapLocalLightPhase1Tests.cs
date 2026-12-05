@@ -12,7 +12,7 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VirtualShadowMapLocalLightPhase1Tests
     {
-        private const string ProductionShader = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ProductionShader = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const uint LightClusterOffsetBits = 26u;
         private const uint LightClusterOffsetMask = (1u << 26) - 1u;
         private const uint LightClusterCountMask = 63u;

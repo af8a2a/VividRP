@@ -194,7 +194,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_PageStateResourcesAvailable = false;
             m_LocalPageResourcesAvailable = false;
 
-            var settings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var settings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             bool vsmEnabled = settings == null || settings.UseVirtualShadowMaps;
             bool localScope = NormalizeLightScope(m_LightScope) == VSMDebugLightScope.Local;
             if (vsmEnabled

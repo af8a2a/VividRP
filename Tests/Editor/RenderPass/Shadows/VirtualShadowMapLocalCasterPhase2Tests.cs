@@ -11,7 +11,7 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VirtualShadowMapLocalCasterPhase2Tests
     {
-        private const string ProductionShader = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ProductionShader = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const uint PageAllocatedBit = 1u << 1;
         private const uint PageDirtyBit = 1u << 2;
         private const uint PageDynamicDirtyBit = 1u << 15;

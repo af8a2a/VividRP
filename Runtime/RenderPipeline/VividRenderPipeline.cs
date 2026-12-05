@@ -669,7 +669,7 @@ namespace VividRP.Runtime
                 return;
 
             var shadowDistance = Mathf.Min(cullingParameters.shadowDistance, camera.farClipPlane);
-            var csmSettings = VividVolumeManagerUtility.GetCascadedShadowSettingsVolume();
+            var csmSettings = VividVolumeManagerUtility.GetVirtualShadowMapVolume();
             if (csmSettings != null && csmSettings.IsActive())
                 shadowDistance = Mathf.Min(shadowDistance, csmSettings.maxShadowDistance.value);
 

@@ -1,12 +1,15 @@
 using System;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace VividRP.Runtime
 {
     [Serializable]
-    [VolumeComponentMenu("VividRP/Shadows/Virtual Shadow Maps")]
-    public sealed class CascadedShadowSettingsVolume : VolumeComponent
+    [VolumeComponentMenu("VividRP/Shadows/Virtual Shadow Map")]
+    [DisplayInfo(name = "Virtual Shadow Map")]
+    [MovedFrom(true, sourceNamespace: "VividRP.Runtime", sourceAssembly: "VividRP.Runtime", sourceClassName: "CascadedShadowSettingsVolume")]
+    public sealed class VirtualShadowMapVolume : VolumeComponent
     {
         public const int MinShadowResolution = 512;
         public const int MaxShadowResolution = 4096;

@@ -672,7 +672,7 @@ namespace VividRP.Runtime
             Unreal = 4,
         }
 
-        [Obsolete("Per-light CSM cascade resolution is deprecated; directional shadow resolution is controlled by CascadedShadowSettingsVolume.")]
+        [Obsolete("Per-light CSM cascade resolution is deprecated; directional shadow resolution is controlled by VirtualShadowMapVolume.")]
         public enum CSMShadowMapResolution
         {
             Resolution512 = 512,
@@ -1088,7 +1088,7 @@ namespace VividRP.Runtime
             }
         }
 
-        [Obsolete("Per-light CSM cascade resolution is deprecated; directional shadow resolution is controlled by CascadedShadowSettingsVolume.")]
+        [Obsolete("Per-light CSM cascade resolution is deprecated; directional shadow resolution is controlled by VirtualShadowMapVolume.")]
         public CSMShadowMapResolution shadowMapResolution
         {
             get

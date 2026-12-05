@@ -257,6 +257,54 @@ namespace VividRP.Runtime
             }
         }
 
+        [TestMethod]
+        public void ForwardsMovedFromSourceClassNameToGeneratedNode()
+        {
+            const string runtimeSource = @"
+namespace UnityEngine.Scripting.APIUpdating
+{
+    [System.AttributeUsage(System.AttributeTargets.Class)]
+    public sealed class MovedFromAttribute : System.Attribute
+    {
+        public MovedFromAttribute(
+            bool autoUpdateAPI,
+            string sourceNamespace = null,
+            string sourceAssembly = null,
+            string sourceClassName = null)
+        {
+        }
+    }
+}
+
+namespace VividRP.Runtime
+{
+    public interface IRenderPass { }
+
+    [UnityEngine.Scripting.APIUpdating.MovedFrom(
+        true,
+        sourceNamespace: ""VividRP.Runtime.RenderPass.Core"",
+        sourceAssembly: ""VividRP.Runtime"",
+        sourceClassName: ""LegacyShadowResolvePass"")]
+    public sealed class ScreenSpaceShadowPass : IRenderPass { }
+
+    [UnityEngine.Scripting.APIUpdating.MovedFrom(
+        true,
+        sourceNamespace: ""VividRP.Runtime.OldNamespace"",
+        sourceAssembly: ""VividRP.Runtime"")]
+    public sealed class NamespaceOnlyMovedPass : IRenderPass { }
+}
+";
+
+            var run = RunGenerator(runtimeSource);
+
+            AssertNoErrors(run.OutputCompilation);
+            var nodes = run.GeneratedSources[NodesHintName];
+            StringAssert.Contains(
+                nodes,
+                "[global::UnityEngine.Scripting.APIUpdating.MovedFrom(true, \"VividRP.Editor.RenderGraph.Generated\", \"VividRP.Editor\", \"LegacyShadowResolvePass\")]");
+            AssertDoesNotContain(nodes, "OldNamespace");
+        }
+
         private const string RuntimeContractScaffolding = @"
 using System;
 

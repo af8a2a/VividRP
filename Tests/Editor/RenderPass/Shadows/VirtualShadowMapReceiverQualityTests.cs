@@ -17,7 +17,7 @@ namespace VividRP.Editor.Tests
         {
             var cameraObject = new GameObject("VSM history allocation test");
             var camera = cameraObject.AddComponent<Camera>();
-            using var states = new CameraRelativeSystem<CSMShadowResolvePass.ShadowHistoryState>();
+            using var states = new CameraRelativeSystem<ScreenSpaceShadowPass.ShadowHistoryState>();
             var descriptor = RenderGraphTextureDesc.CreateColorTarget(33, 25,
                 UnityEngine.Experimental.Rendering.GraphicsFormat.R16G16B16A16_SFloat);
             try
@@ -25,7 +25,7 @@ namespace VividRP.Editor.Tests
                 for (int i = 0; i < 64; i++)
                 {
                     states.GetOrCreateBase(camera);
-                    CSMShadowResolvePass.ConfigureHistoryDescriptor(descriptor, 33, 25);
+                    ScreenSpaceShadowPass.ConfigureHistoryDescriptor(descriptor, 33, 25);
                     CameraHistoryRenderGraphBridge.CreateDescriptor(descriptor);
                 }
                 long before = GC.GetAllocatedBytesForCurrentThread();
@@ -33,7 +33,7 @@ namespace VividRP.Editor.Tests
                 {
                     states.PurgeDestroyedCameras();
                     states.GetOrCreateBase(camera);
-                    CSMShadowResolvePass.ConfigureHistoryDescriptor(descriptor, 33, 25);
+                    ScreenSpaceShadowPass.ConfigureHistoryDescriptor(descriptor, 33, 25);
                     CameraHistoryRenderGraphBridge.CreateDescriptor(descriptor);
                 }
                 long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
@@ -45,7 +45,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void Volume_AlwaysUsesUESelectionAndClampsQualityInputs()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 Assert.That(settings.virtualShadowMapScreenDensity.value, Is.False);
@@ -70,7 +70,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void PagePressure_IsIndependentOfLegacyDensityToggle()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 Assert.That(settings.virtualShadowMapPagePressure.value, Is.True);
@@ -88,7 +88,7 @@ namespace VividRP.Editor.Tests
         {
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var shader = UnityEngine.Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             using var receiverMasks = new VirtualShadowMapReceiverMaskTestBuffers(shader);
             using var metadata = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
             using var pressure = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3, 16);
@@ -271,7 +271,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SMRT_ZeroAnglePreservesReferenceAndStableBindingDoesNotAllocate()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             using var cmd = new CommandBuffer();
             try
             {
@@ -284,7 +284,7 @@ namespace VividRP.Editor.Tests
                 Assert.That(parameters.x, Is.EqualTo(7)); Assert.That(parameters.y, Is.EqualTo(8));
                 Assert.That(parameters.w, Is.EqualTo(Mathf.Sin(.25f * Mathf.Deg2Rad)).Within(1e-7));
                 var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                    "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute");
+                    "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute");
                 Assert.That(shader, Is.Not.Null);
                 for (int i = 0; i < 32; i++) RecordSMRT(cmd, settings, shader);
                 long before = GC.GetAllocatedBytesForCurrentThread();
@@ -329,7 +329,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SMRT_UEParametersAndPermutationAxes()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 settings.virtualShadowMapSMRT.value = true;
@@ -350,7 +350,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SMRT_SettingsBindingAllocatesNoManagedMemory()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 Assert.That(VirtualShadowMapReceiverQuality.BuildSMRTSettings(null), Is.EqualTo(Vector4.zero));
@@ -372,7 +372,7 @@ namespace VividRP.Editor.Tests
         [TestCase(12.5f, 25)]
         public void SMRT_ExtrapolationMatchesUEForEquivalentDepthRanges(float ueSlope, float depthRangeMetres)
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 settings.virtualShadowMapSMRTExtrapolateMaxSlope.value = ueSlope;
@@ -390,7 +390,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SMRT_AdaptiveBindingRequiresActiveRaysAndAllocatesNoManagedMemory()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 Assert.That(VirtualShadowMapReceiverQuality.BuildSMRTAdaptiveEnabled(null, Vector4.one), Is.False);
@@ -419,7 +419,7 @@ namespace VividRP.Editor.Tests
             finally { UnityEngine.Object.DestroyImmediate(settings); }
         }
 
-        [TestCase("CSMShadowResolve")]
+        [TestCase("ScreenSpaceShadow")]
         [TestCase("VSMShadowResolve")]
         [TestCase("VSMShadowResolveAdaptive")]
         [TestCase("VSMShadowResolveHints")]
@@ -432,7 +432,7 @@ namespace VividRP.Editor.Tests
             try
             {
                 var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                    "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute");
+                    "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute");
                 int kernel = shader.FindKernel(kernelName);
                 var noise = BlueNoise.Instance;
                 for (int i = 0; i < 32; i++) { cmd.Clear(); noise.Bind(cmd, shader, kernel); }
@@ -470,7 +470,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void SMRTJoint_RequiresEnabledSMRTAndActiveTSRJitter()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             var go = new GameObject("SMRT joint sampling test", typeof(Camera), typeof(VividAdditionalCameraData));
             var camera = go.GetComponent<VividAdditionalCameraData>();
             try
@@ -521,7 +521,7 @@ namespace VividRP.Editor.Tests
         [Test]
         public void LegacyTransitionValues_DoNotEnableBlending()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 settings.virtualShadowMapTransition.value = .4f;
@@ -561,7 +561,7 @@ namespace VividRP.Editor.Tests
         public void UEClipmapBias_StableCameraPreparationAllocatesZeroBytes()
         {
             var go = new GameObject("VSM clipmap bias allocation test");
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 var camera = new VividCameraData { camera = go.AddComponent<Camera>(), actualWidth = 1920 };
@@ -582,7 +582,7 @@ namespace VividRP.Editor.Tests
             cam.fieldOfView = 45f;
             cam.aspect = 16f / 9f;
             var acd = go.GetComponent<VividAdditionalCameraData>();
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 var cameraData = new VividCameraData
@@ -626,25 +626,25 @@ namespace VividRP.Editor.Tests
         [Test]
         public void VSMDenoiseGating_SkipsTemporalAAAndActivatesWithoutTemporalAAZeroAlloc()
         {
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             var go = new GameObject("VSM denoise gating test", typeof(Camera), typeof(VividAdditionalCameraData));
             var camera = go.GetComponent<VividAdditionalCameraData>();
             var activeSmrt = new Vector4(7, 8, 1.5f, 0.00436f);
             try
             {
                 camera.antialiasing = VividAntialiasingMode.None;
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.False);
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.False);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMDenoise(settings, camera), Is.False);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.False);
 
                 settings.screenSpaceShadowDenoise.value = true;
                 settings.virtualShadowMapSMRTTemporalDenoise.value = true;
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.True);
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.True);
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, Vector4.zero), Is.False);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMDenoise(settings, camera), Is.True);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.True);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, Vector4.zero), Is.False);
 
                 camera.antialiasing = VividAntialiasingMode.CMAA2;
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.True);
-                Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.True);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMDenoise(settings, camera), Is.True);
+                Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.True);
 
                 foreach (var temporalMode in new[]
                 {
@@ -655,17 +655,17 @@ namespace VividRP.Editor.Tests
                 })
                 {
                     camera.antialiasing = temporalMode;
-                    Assert.That(CSMShadowResolvePass.ShouldEnableVSMDenoise(settings, camera), Is.False);
-                    Assert.That(CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.False);
+                    Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMDenoise(settings, camera), Is.False);
+                    Assert.That(ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt), Is.False);
                 }
 
                 camera.antialiasing = VividAntialiasingMode.None;
                 for (int i = 0; i < 32; i++)
-                    CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt);
+                    ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt);
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 int enabled = 0;
                 for (int i = 0; i < 256; i++)
-                    if (CSMShadowResolvePass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt)) enabled++;
+                    if (ScreenSpaceShadowPass.ShouldEnableVSMTemporalDenoise(settings, camera, activeSmrt)) enabled++;
                 long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
                 Assert.That(allocated, Is.Zero);
                 Assert.That(enabled, Is.EqualTo(256));
@@ -678,7 +678,7 @@ namespace VividRP.Editor.Tests
         {
             Assume.That(VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform(), Is.True);
             var shader = UnityEngine.Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             var upload = UnityEngine.Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
                 "Packages/com.vivid.render-pipelines/Tests/Editor/RenderPass/Shadows/VirtualShadowMapSamplingTests.compute"));
             Assert.That(shader, Is.Not.Null);
@@ -941,7 +941,7 @@ namespace VividRP.Editor.Tests
             }
         }
 
-        private static void RecordSMRT(CommandBuffer cmd, CascadedShadowSettingsVolume settings, ComputeShader shader)
+        private static void RecordSMRT(CommandBuffer cmd, VirtualShadowMapVolume settings, ComputeShader shader)
         {
             cmd.Clear();
             cmd.SetComputeVectorParam(shader, VirtualShadowMapReceiverQuality.SMRTParametersId,

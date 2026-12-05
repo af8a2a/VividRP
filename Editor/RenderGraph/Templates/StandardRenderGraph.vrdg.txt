@@ -16255,7 +16255,7 @@ MonoBehaviour:
             ScaleFactor: {x: 1, y: 1}
             Name: Texture
     - rid: 8515051670614835207
-      type: {class: CSMShadowResolvePass, ns: VividRP.Editor.RenderGraph.Generated, asm: VividRP.Editor}
+      type: {class: ScreenSpaceShadowPass, ns: VividRP.Editor.RenderGraph.Generated, asm: VividRP.Editor}
       data:
         m_PassName: 
     - rid: 8515051670614835210

@@ -14,7 +14,7 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VirtualShadowMapCacheInvalidationTests
     {
-        private const string ShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string ShaderPath = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const uint Allocated = 2, StaticDirty = 4, Cached = 8, DynamicDirty = 1u << 15;
         private static VirtualShadowMapInvalidationSource Source(float x, uint revision = 1, uint flags = 3, uint generation = 1)
             => new() { BoundsMin = new float4(x, .1f, .2f, 0), BoundsMax = new float4(x + .04f, .14f, .3f, 0),
@@ -142,7 +142,7 @@ namespace VividRP.Editor.Tests
             using var scene = new VividPrimitiveScene();
             var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(ShaderPath);
             using var cmd = new CommandBuffer();
-            var settings = ScriptableObject.CreateInstance<CascadedShadowSettingsVolume>();
+            var settings = ScriptableObject.CreateInstance<VirtualShadowMapVolume>();
             try
             {
                 Assert.That(UnsafeUtility.SizeOf<VirtualShadowMapInvalidationSource>(), Is.EqualTo(48));

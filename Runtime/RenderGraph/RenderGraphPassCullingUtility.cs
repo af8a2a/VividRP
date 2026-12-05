@@ -277,6 +277,13 @@ namespace VividRP.Runtime
                     return type;
             }
 
+            if (assemblyQualifiedOrFullName.StartsWith(
+                    "VividRP.Runtime.RenderPass.Core.CSMShadowResolvePass",
+                    StringComparison.Ordinal))
+            {
+                return typeof(VividRP.Runtime.RenderPass.Core.ScreenSpaceShadowPass);
+            }
+
             return null;
         }
     }

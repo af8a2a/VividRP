@@ -10,7 +10,7 @@ namespace VividRP.Editor.Tests
 {
     public sealed class VirtualShadowMapPageTableTests
     {
-        private const string Production = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute";
+        private const string Production = "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute";
         private const string Sampling = "Packages/com.vivid.render-pipelines/Tests/Editor/RenderPass/Shadows/VirtualShadowMapSamplingTests.compute";
 
         [SetUp]

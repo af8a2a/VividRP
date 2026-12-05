@@ -45,7 +45,7 @@ namespace VividRP.Editor
         private readonly Action<ScriptableRenderContext, Camera> m_EndCameraCallback;
         private GameObject m_VolumeObject;
         private VolumeProfile m_Profile;
-        private CascadedShadowSettingsVolume m_Settings;
+        private VirtualShadowMapVolume m_Settings;
         private int m_CaseIndex, m_LastTickFrame = -1, m_CaseStartFrame, m_CollectAfterFrame;
         private int m_LastCameraFrame = -1, m_CameraSerial, m_LastObservedCameraSerial;
         private double m_CaseStartTime, m_LastCameraTime, m_LastGpuTimingTime;
@@ -226,7 +226,7 @@ namespace VividRP.Editor
             try
             {
                 VolumeManager.instance.Update(stack, m_Camera.transform, mask);
-                m_Settings = Object.Instantiate(stack.GetComponent<CascadedShadowSettingsVolume>());
+                m_Settings = Object.Instantiate(stack.GetComponent<VirtualShadowMapVolume>());
             }
             finally { VolumeManager.instance.DestroyStack(stack); }
             m_Settings.hideFlags = HideFlags.HideAndDontSave;
@@ -463,7 +463,7 @@ namespace VividRP.Editor
             m_LastMainLight = frameData.Get<VividLightData>().mainVisibleLight.light;
             m_Result.selectedCameraFrames++;
             if (active) m_Result.vsmActiveFrames++;
-            if (!m_Result.settings.Matches(VividVolumeManagerUtility.GetCascadedShadowSettingsVolume()))
+            if (!m_Result.settings.Matches(VividVolumeManagerUtility.GetVirtualShadowMapVolume()))
                 m_Result.settingsMismatchFrames++;
             m_Result.effectiveResolution = VirtualShadowMapPrototypeRuntime.VirtualResolution;
             m_Result.clipmapLevels = VirtualShadowMapPrototypeRuntime.Projections.Count;

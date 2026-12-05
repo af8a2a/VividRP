@@ -89,7 +89,7 @@ namespace VividRP.Editor.Tests
         public void UEAllocation_ProtectsRequestedPagesAndPreservesEveryLRUSlotOnOverflow()
         {
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             using var table = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, 4);
             using var metadata = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, 16);
             using var owners = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, 4);
@@ -149,7 +149,7 @@ namespace VividRP.Editor.Tests
         public void UEAllocation_MultipleChunksPreserveLRUCacheLifetimeAndWorkLists(int capacity)
         {
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             int pages = capacity * 2 + 17;
             using var table = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pages, 4);
             using var metadata = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pages, 16);
@@ -294,7 +294,7 @@ namespace VividRP.Editor.Tests
         public void UEPoolPressure_UsesFastReductionTenFrameDelayAndSlowRecovery()
         {
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             using var pressure = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3, 16);
             using var requests = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4);
             using var masks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8);
@@ -514,7 +514,7 @@ namespace VividRP.Editor.Tests
 
             internal Fixture(bool allocator = false)
             {
-                string path = allocator ? "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"
+                string path = allocator ? "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"
                     : "Packages/com.vivid.render-pipelines/Tests/Editor/RenderPass/Shadows/VirtualShadowMapSamplingTests.compute";
                 var source = AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
                 Assert.That(source, Is.Not.Null, path);
@@ -2289,7 +2289,7 @@ namespace VividRP.Editor.Tests
         public void Allocator_RequestBitsetPreservesOrderAcrossWordsAndMaximumLayout(int count)
         {
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(
-                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"));
+                "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"));
             using var receiverMasks = new VirtualShadowMapReceiverMaskTestBuffers(shader);
             using var table = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, 4);
             using var metadata = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, 16);

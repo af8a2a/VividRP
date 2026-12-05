@@ -12,7 +12,7 @@
 #pragma require Native16Bit
 #define VIVID_VSM_SHADOW_HZB 1
 #define VIVID_VSM_GEOMETRY_BOUNDS 1
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/CSMShadowResolve.compute"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/ScreenSpaceShadow.compute"
 
 StructuredBuffer<uint2> _HZBTestDepth;
 RWStructuredBuffer<uint> _HZBTestResults;

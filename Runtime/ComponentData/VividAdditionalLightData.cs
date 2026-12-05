@@ -85,6 +85,8 @@ namespace VividRP.Runtime
 
         internal IReadOnlyList<VividLightRenderData> sceneLightData => m_PreparedSceneLightData;
 
+        internal List<VividAdditionalLightData> registeredAdditionalLightData => m_RegisteredAdditionalLightData;
+
         internal Light FindBrightestPointLight(int cullingMask)
         {
             Light selected = null;
@@ -885,6 +887,15 @@ namespace VividRP.Runtime
         private bool m_InteractsWithSky = true;
 
         [SerializeField]
+        private bool m_UseAtmosphereIlluminanceOverride;
+
+        [SerializeField]
+        private Color m_AtmosphereColor = Color.white;
+
+        [SerializeField, Min(0.0f)]
+        private float m_AtmosphereIntensity;
+
+        [SerializeField]
         private bool m_EnableTimeOfDay;
 
         [SerializeField, Range(0.0f, TimeOfDayHours)]
@@ -1313,6 +1324,44 @@ namespace VividRP.Runtime
                 m_InteractsWithSky = value;
                 NotifyLightDataChanged();
             }
+        }
+
+        /// <summary>
+        /// When enabled on a directional light, <see cref="atmosphereColor"/> and <see cref="atmosphereIntensity"/>
+        /// supply the top-of-atmosphere (TOA) illuminance used by PhysicallyBasedSky independently of ground-level
+        /// direct lighting intensity. This enables physical nautical/civil twilight scattering while keeping direct
+        /// scene light intensity at zero below the horizon.
+        /// </summary>
+        public bool useAtmosphereIlluminanceOverride
+        {
+            get => m_UseAtmosphereIlluminanceOverride && light != null && light.type == LightType.Directional;
+            set
+            {
+                if (m_UseAtmosphereIlluminanceOverride == value)
+                    return;
+
+                m_UseAtmosphereIlluminanceOverride = value;
+                NotifyLightDataChanged();
+            }
+        }
+
+        public Color atmosphereColor
+        {
+            get => m_AtmosphereColor;
+            set
+            {
+                if (m_AtmosphereColor == value)
+                    return;
+
+                m_AtmosphereColor = value;
+                NotifyLightDataChanged();
+            }
+        }
+
+        public float atmosphereIntensity
+        {
+            get => m_AtmosphereIntensity;
+            set => SetNonNegativeFloat(ref m_AtmosphereIntensity, value, 0.0f);
         }
 
         public bool enableTimeOfDay
@@ -2003,6 +2052,7 @@ namespace VividRP.Runtime
             m_FlareFalloff = SanitizeNonNegativeFloat(m_FlareFalloff, 4.0f);
             m_FlareMultiplier = SanitizeClampedFloat(m_FlareMultiplier, 0.0f, 1.0f, 1.0f);
             m_Distance = SanitizeNonNegativeFloat(m_Distance, DefaultCelestialBodyDistance);
+            m_AtmosphereIntensity = SanitizeNonNegativeFloat(m_AtmosphereIntensity, 0.0f);
         }
 
         private void MigrateLegacyAngularDiameterSettings()

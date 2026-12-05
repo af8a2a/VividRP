@@ -547,7 +547,10 @@ namespace VividRP.Runtime
 
             if (sunLight != null && m_SunAdditionalData == null)
             {
-                sunLight.TryGetComponent(out m_SunAdditionalData);
+                if (!sunLight.TryGetComponent(out m_SunAdditionalData))
+                {
+                    m_SunAdditionalData = sunLight.gameObject.AddComponent<VividAdditionalLightData>();
+                }
             }
 
             if (moonLight == null && createMoonLightIfMissing)
@@ -919,7 +922,8 @@ namespace VividRP.Runtime
                 sunAzimuthDeg = Mathf.Repeat(solarAzimuthOffset + 90f + nightT * 180f, 360f);
             }
 
-            sunLux = EvaluateAtmosphericLux(sunElevationDeg, maxSunLux, 5.5f, 0.14f);
+            sunLux = EvaluateAtmosphericLux(sunElevationDeg, maxSunLux, 12.0f, 0.20f);
+            float sunAtmosphereScale = EvaluateSunAtmosphereScale(sunElevationDeg);
 
             float moonAzimuthDeg = Mathf.Repeat(sunAzimuthDeg + 180f, 360f);
             if (hour >= sunsetHour || hour <= sunriseHour)
@@ -934,7 +938,7 @@ namespace VividRP.Runtime
                 moonElevationDeg = -Mathf.Sin(dayT * Mathf.PI) * maxMoonElevation;
             }
 
-            float nightPresence = 1f - SmoothStepRange(-4f, 2f, sunElevationDeg);
+            float nightPresence = 1f - SmoothStepRange(-6f, 1f, sunElevationDeg);
             float moonHorizonFade = SmoothStepRange(0f, 8f, moonElevationDeg);
             moonLux = maxMoonLux * nightPresence * moonHorizonFade;
 
@@ -951,6 +955,18 @@ namespace VividRP.Runtime
                     {
                         m_SunAdditionalData.interactsWithSky = true;
                     }
+
+                    // Supply pure Top-Of-Atmosphere (TOA) solar irradiance to PhysicallyBasedSky
+                    // independently of ground-level direct sunLux so nautical/civil twilight
+                    // (-18 deg..0 deg) scatters naturally in the upper atmosphere with zero
+                    // underground direct light leakage and zero double-reddening at sunrise/sunset.
+                    if (!m_SunAdditionalData.useAtmosphereIlluminanceOverride)
+                    {
+                        m_SunAdditionalData.useAtmosphereIlluminanceOverride = true;
+                    }
+
+                    m_SunAdditionalData.atmosphereColor = new Color(1.00f, 0.98f, 0.95f, 1f);
+                    m_SunAdditionalData.atmosphereIntensity = maxSunLux * sunAtmosphereScale;
                 }
 
                 Vector3 dirToSun = SphericalToDirection(sunElevationDeg, sunAzimuthDeg);
@@ -1014,7 +1030,7 @@ namespace VividRP.Runtime
 
                 if (m_MoonAdditionalData != null)
                 {
-                    bool moonSky = moonElevationDeg > -2f && moonLux > 0.5f;
+                    bool moonSky = moonElevationDeg > -4f;
                     if (m_MoonAdditionalData.interactsWithSky != moonSky)
                     {
                         m_MoonAdditionalData.interactsWithSky = moonSky;
@@ -1164,6 +1180,29 @@ namespace VividRP.Runtime
             return t * t * (3f - 2f * t);
         }
 
+        /// <summary>
+        /// Evaluates the top-of-atmosphere (TOA) solar irradiance multiplier fed into
+        /// PhysicallyBasedSky across astronomical/nautical/civil twilight and daytime.
+        /// Below -18 deg returns 0 (astronomical night). Between -9.5 deg and +20 deg,
+        /// applies a smooth grazing-horizon envelope to approximate tropospheric horizon
+        /// extinction and prevent the cloudless stratospheric-to-tropospheric density cliff
+        /// from clipping the forward-scattering sky while shadowed streets and night lights
+        /// are still adapting. Net sky radiance remains strictly monotonic with elevation.
+        /// </summary>
+        protected static float EvaluateSunAtmosphereScale(float sunElevationDeg)
+        {
+            float twilightOn = SmoothStepRange(-18f, -11.5f, sunElevationDeg);
+            if (twilightOn <= 0f)
+            {
+                return 0f;
+            }
+
+            float intoGrazing = SmoothStepRange(-9.5f, -3.5f, sunElevationDeg);
+            float outOfGrazing = SmoothStepRange(0.5f, 20.0f, sunElevationDeg);
+            float grazingFactor = Mathf.Lerp(1.0f, 0.12f, intoGrazing * (1.0f - outOfGrazing));
+            return twilightOn * grazingFactor;
+        }
+
         protected static float EvaluateAtmosphericLux(float elevationDeg, float maxLux, float horizonFadeDeg, float extinction)
         {
             if (maxLux <= 0f || elevationDeg <= 0f)
@@ -1182,8 +1221,8 @@ namespace VividRP.Runtime
 
         protected virtual Color EvaluateSunColor(float elevationDeg)
         {
-            Color horizonColor = new Color(1.00f, 0.52f, 0.24f, 1f);
-            Color goldenColor = new Color(1.00f, 0.80f, 0.58f, 1f);
+            Color horizonColor = new Color(1.00f, 0.68f, 0.42f, 1f);
+            Color goldenColor = new Color(1.00f, 0.84f, 0.64f, 1f);
             Color dayColor = new Color(1.00f, 0.98f, 0.95f, 1f);
 
             if (elevationDeg <= 12f)

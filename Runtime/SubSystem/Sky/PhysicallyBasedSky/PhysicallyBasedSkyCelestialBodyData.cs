@@ -234,54 +234,145 @@ namespace VividRP.Runtime
             ref int celestialLightHash,
             ref int celestialBodyHash)
         {
-            if (context.lightData == null || !context.lightData.hasVisibleLights)
-                return false;
-
-            var visibleLights = context.lightData.visibleLights;
-            if (!visibleLights.IsCreated || visibleLights.Length == 0)
+            var hasVisibleLights = context.lightData != null
+                && context.lightData.hasVisibleLights
+                && context.lightData.visibleLights.IsCreated
+                && context.lightData.visibleLights.Length > 0;
+            var visibleLights = hasVisibleLights ? context.lightData.visibleLights : default;
+            var registeredLights = VividLightRenderDatabase.instance.registeredAdditionalLightData;
+            if (!hasVisibleLights && (registeredLights == null || registeredLights.Count == 0))
                 return false;
 
             var initialCelestialLightCount = celestialLightCount;
             var initialCelestialBodyCount = celestialBodyCount;
 
-            for (var lightIndex = 0; lightIndex < visibleLights.Length && celestialBodyCount < MaxCelestialBodies; lightIndex++)
+            if (hasVisibleLights)
             {
-                var light = visibleLights[lightIndex].light;
-                if (!light || light.type != LightType.Directional)
-                    continue;
+                for (var lightIndex = 0; lightIndex < visibleLights.Length && celestialBodyCount < MaxCelestialBodies; lightIndex++)
+                {
+                    var light = visibleLights[lightIndex].light;
+                    if (!light || light.type != LightType.Directional)
+                        continue;
 
-                TryAppendDirectionalLight(
-                    light,
-                    includeEmissiveLights: true,
-                    context,
-                    celestialBodies,
-                    ref celestialLightCount,
-                    ref celestialBodyCount,
-                    ref celestialLightExposure,
-                    ref celestialLightHash,
-                    ref celestialBodyHash);
+                    TryAppendDirectionalLight(
+                        light,
+                        includeEmissiveLights: true,
+                        context,
+                        celestialBodies,
+                        ref celestialLightCount,
+                        ref celestialBodyCount,
+                        ref celestialLightExposure,
+                        ref celestialLightHash,
+                        ref celestialBodyHash);
+                }
             }
 
-            for (var lightIndex = 0; lightIndex < visibleLights.Length && celestialBodyCount < MaxCelestialBodies; lightIndex++)
-            {
-                var light = visibleLights[lightIndex].light;
-                if (light == null || light.type != LightType.Directional)
-                    continue;
+            AppendRegisteredAtmosphereOverrideDirectionalLights(
+                registeredLights,
+                hasVisibleLights,
+                visibleLights,
+                includeEmissiveLights: true,
+                context,
+                celestialBodies,
+                ref celestialLightCount,
+                ref celestialBodyCount,
+                ref celestialLightExposure,
+                ref celestialLightHash,
+                ref celestialBodyHash);
 
-                TryAppendDirectionalLight(
-                    light,
-                    includeEmissiveLights: false,
-                    context,
-                    celestialBodies,
-                    ref celestialLightCount,
-                    ref celestialBodyCount,
-                    ref celestialLightExposure,
-                    ref celestialLightHash,
-                    ref celestialBodyHash);
+            if (hasVisibleLights)
+            {
+                for (var lightIndex = 0; lightIndex < visibleLights.Length && celestialBodyCount < MaxCelestialBodies; lightIndex++)
+                {
+                    var light = visibleLights[lightIndex].light;
+                    if (light == null || light.type != LightType.Directional)
+                        continue;
+
+                    TryAppendDirectionalLight(
+                        light,
+                        includeEmissiveLights: false,
+                        context,
+                        celestialBodies,
+                        ref celestialLightCount,
+                        ref celestialBodyCount,
+                        ref celestialLightExposure,
+                        ref celestialLightHash,
+                        ref celestialBodyHash);
+                }
             }
+
+            AppendRegisteredAtmosphereOverrideDirectionalLights(
+                registeredLights,
+                hasVisibleLights,
+                visibleLights,
+                includeEmissiveLights: false,
+                context,
+                celestialBodies,
+                ref celestialLightCount,
+                ref celestialBodyCount,
+                ref celestialLightExposure,
+                ref celestialLightHash,
+                ref celestialBodyHash);
 
             return celestialLightCount > initialCelestialLightCount
                    || celestialBodyCount > initialCelestialBodyCount;
+        }
+
+        private static void AppendRegisteredAtmosphereOverrideDirectionalLights(
+            System.Collections.Generic.List<VividAdditionalLightData> registeredLights,
+            bool hasVisibleLights,
+            Unity.Collections.NativeArray<VisibleLight> visibleLights,
+            bool includeEmissiveLights,
+            in SkyRendererContext context,
+            PhysicallyBasedSkyCelestialBodyData[] celestialBodies,
+            ref int celestialLightCount,
+            ref int celestialBodyCount,
+            ref float celestialLightExposure,
+            ref int celestialLightHash,
+            ref int celestialBodyHash)
+        {
+            if (registeredLights == null || registeredLights.Count == 0)
+                return;
+
+            for (var lightIndex = 0; lightIndex < registeredLights.Count && celestialBodyCount < MaxCelestialBodies; lightIndex++)
+            {
+                var additionalData = registeredLights[lightIndex];
+                if (additionalData == null
+                    || !additionalData.isActiveAndEnabled
+                    || !additionalData.useAtmosphereIlluminanceOverride)
+                {
+                    continue;
+                }
+
+                var light = additionalData.light;
+                if (!light || light.type != LightType.Directional)
+                    continue;
+
+                if (hasVisibleLights && ContainsVisibleLight(visibleLights, light))
+                    continue;
+
+                TryAppendDirectionalLight(
+                    light,
+                    includeEmissiveLights,
+                    context,
+                    celestialBodies,
+                    ref celestialLightCount,
+                    ref celestialBodyCount,
+                    ref celestialLightExposure,
+                    ref celestialLightHash,
+                    ref celestialBodyHash);
+            }
+        }
+
+        private static bool ContainsVisibleLight(Unity.Collections.NativeArray<VisibleLight> visibleLights, Light targetLight)
+        {
+            for (var i = 0; i < visibleLights.Length; i++)
+            {
+                if (visibleLights[i].light == targetLight)
+                    return true;
+            }
+
+            return false;
         }
 
         private static bool TryBuildFromSceneLights(
@@ -608,6 +699,9 @@ namespace VividRP.Runtime
             if (!light)
                 return Vector3.zero;
 
+            if (additionalData != null && additionalData.useAtmosphereIlluminanceOverride)
+                return ToLinearVector(additionalData.atmosphereColor) * Mathf.Max(additionalData.atmosphereIntensity, 0.0f);
+
             var trackedLightData = VividLightRenderDatabase.instance.UpdateLightData(light, additionalData);
             return trackedLightData.color;
         }
@@ -737,7 +831,13 @@ namespace VividRP.Runtime
 
         private static float ComputeExposure(in PhysicallyBasedSkyCelestialBodyData celestialBody)
         {
-            return GetMaxColorChannel(celestialBody.color) * Mathf.Max(-celestialBody.forward.y, 0.0f);
+            // Keep a smooth exposure floor across civil/nautical twilight (-18 deg..0 deg)
+            // so near-horizon forward scattering never overflows FP16 SkyViewLUT while deep
+            // twilight values remain comfortably inside normal FP16 precision.
+            var elevationSin = -celestialBody.forward.y;
+            var twilightWeight = Mathf.Clamp01((elevationSin + 0.31f) / 0.31f);
+            var twilightFloor = 0.015f * twilightWeight * twilightWeight;
+            return GetMaxColorChannel(celestialBody.color) * Mathf.Max(elevationSin, twilightFloor);
         }
 
         private static float GetMaxColorChannel(Vector3 color)

@@ -585,6 +585,170 @@ namespace VividRP.Editor.Tests
             }
         }
 
+        private static float SampleMeshSdfAtLocalPoint(VividMeshSdfAsset asset, Vector3 localPoint)
+        {
+            Texture3D field = asset.DistanceField;
+            int w = field.width, h = field.height, d = field.depth;
+            var data = field.GetPixelData<Unity.Mathematics.half>(0);
+            Vector3 voxel = (localPoint - asset.SampleOrigin) / asset.VoxelSize;
+            int x = Mathf.Clamp(Mathf.RoundToInt(voxel.x), 0, w - 1);
+            int y = Mathf.Clamp(Mathf.RoundToInt(voxel.y), 0, h - 1);
+            int z = Mathf.Clamp(Mathf.RoundToInt(voxel.z), 0, d - 1);
+            return data[x + w * (y + h * z)];
+        }
+
+        private static Mesh CreateSingleSidedQuadMesh(float halfWidth, float halfHeight, float z)
+        {
+            // Unity left-handed CW winding facing +Z: cross(B - A, C - A) = (0, 0, +1).
+            var mesh = new Mesh
+            {
+                vertices = new[]
+                {
+                    new Vector3(-halfWidth, -halfHeight, z),
+                    new Vector3( halfWidth, -halfHeight, z),
+                    new Vector3( halfWidth,  halfHeight, z),
+                    new Vector3(-halfWidth,  halfHeight, z),
+                },
+                triangles = new[] { 0, 1, 2, 0, 2, 3 },
+            };
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        [Test]
+        public void MeshSdfBaker_OpenSingleSidedWall_BakesZeroThicknessSolidSignedField()
+        {
+            var mesh = CreateSingleSidedQuadMesh(2f, 2f, 0f);
+            var sdf = ScriptableObject.CreateInstance<VividMeshSdfAsset>();
+            try
+            {
+                VividMeshSdfBaker.Bake(sdf, mesh, mesh, 0.2f, 64, VividMeshSdfSignMode.Auto, 0f);
+                Assert.That(sdf.SignMode, Is.EqualTo(VividMeshSdfSignMode.Solid));
+                Assert.That(sdf.ShellThickness, Is.EqualTo(0f));
+                Assert.That(sdf.MostlyTwoSided, Is.False);
+
+                // In front of the open wall (+Z): positive distance with zero outward shell bloat.
+                float front = SampleMeshSdfAtLocalPoint(sdf, new Vector3(0f, 0f, 0.4f));
+                Assert.That(front, Is.EqualTo(0.4f).Within(sdf.VoxelSize * 0.75f));
+                Assert.That(front, Is.GreaterThan(0.2f));
+
+                // Immediately behind the open wall (-Z): negative interior via UE5 98-ray backface sign test.
+                float back = SampleMeshSdfAtLocalPoint(sdf, new Vector3(0f, 0f, -0.4f));
+                Assert.That(back, Is.LessThan(-0.15f));
+            }
+            finally
+            {
+                if (sdf.DistanceField != null) Object.DestroyImmediate(sdf.DistanceField);
+                Object.DestroyImmediate(sdf);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Test]
+        public void MeshSdfBaker_GenerateAsIfTwoSided_SetsMostlyTwoSidedAndNonNegativeField()
+        {
+            var mesh = CreateSingleSidedQuadMesh(2f, 2f, 0f);
+            var sdf = ScriptableObject.CreateInstance<VividMeshSdfAsset>();
+            try
+            {
+                VividMeshSdfBaker.Bake(sdf, mesh, mesh, 0.2f, 64, VividMeshSdfSignMode.Auto, 0f,
+                    submeshTwoSided: null, generateAsIfTwoSided: true);
+                Assert.That(sdf.SignMode, Is.EqualTo(VividMeshSdfSignMode.Solid));
+                Assert.That(sdf.ShellThickness, Is.EqualTo(0f));
+                Assert.That(sdf.MostlyTwoSided, Is.True);
+
+                float front = SampleMeshSdfAtLocalPoint(sdf, new Vector3(0f, 0f, 0.4f));
+                float back = SampleMeshSdfAtLocalPoint(sdf, new Vector3(0f, 0f, -0.4f));
+                Assert.That(front, Is.GreaterThan(0.2f));
+                Assert.That(back, Is.GreaterThan(0.2f));
+            }
+            finally
+            {
+                if (sdf.DistanceField != null) Object.DestroyImmediate(sdf.DistanceField);
+                Object.DestroyImmediate(sdf);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Test]
+        public void MeshSdfBaker_ClosedCube_RetainsNegativeDeepInterior()
+        {
+            var temp = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            var mesh = Object.Instantiate(temp.GetComponent<MeshFilter>().sharedMesh);
+            Object.DestroyImmediate(temp);
+            // Scale cube to 4m so center is > 4 voxels deep inside.
+            var verts = mesh.vertices;
+            for (int i = 0; i < verts.Length; i++) verts[i] *= 4f;
+            mesh.vertices = verts;
+            mesh.RecalculateBounds();
+
+            var sdf = ScriptableObject.CreateInstance<VividMeshSdfAsset>();
+            try
+            {
+                VividMeshSdfBaker.Bake(sdf, mesh, mesh, 0.25f, 64, VividMeshSdfSignMode.Auto, 0f);
+                Assert.That(sdf.SignMode, Is.EqualTo(VividMeshSdfSignMode.Solid));
+                Assert.That(sdf.ShellThickness, Is.EqualTo(0f));
+
+                float center = SampleMeshSdfAtLocalPoint(sdf, Vector3.zero);
+                float outside = SampleMeshSdfAtLocalPoint(sdf, new Vector3(0f, 0f, 2.5f));
+                Assert.That(center, Is.LessThan(-1.5f));
+                Assert.That(outside, Is.GreaterThan(0.25f));
+            }
+            finally
+            {
+                if (sdf.DistanceField != null) Object.DestroyImmediate(sdf.DistanceField);
+                Object.DestroyImmediate(sdf);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Test]
+        public void MeshCardBuilder_RecessedParallelWall_GeneratesInnerLocalCard()
+        {
+            // Two parallel +Z walls at z = +2 (front occluder) and z = 0 (recessed inner facade), both 4m x 4m.
+            var mesh = new Mesh
+            {
+                vertices = new[]
+                {
+                    // Front wall at z = +2
+                    new Vector3(-2f, -2f, 2f), new Vector3(2f, -2f, 2f), new Vector3(2f, 2f, 2f), new Vector3(-2f, 2f, 2f),
+                    // Inner recessed wall at z = 0
+                    new Vector3(-2f, -2f, 0f), new Vector3(2f, -2f, 0f), new Vector3(2f, 2f, 0f), new Vector3(-2f, 2f, 0f),
+                },
+                triangles = new[]
+                {
+                    0, 1, 2, 0, 2, 3,
+                    4, 5, 6, 4, 6, 7,
+                },
+            };
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            try
+            {
+                var cards = VividMeshCardBuilder.BuildInnerLocalCards(
+                    mesh, mesh.bounds, worldScale: 1f, submeshTwoSided: null, generateAsIfTwoSided: false, maxLumenMeshCards: 12);
+                Assert.That(cards.Count, Is.GreaterThanOrEqualTo(1), "Expected at least one inner LocalCard for the occluded z=0 wall.");
+
+                bool foundInnerPlusZ = false;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (cards[i].Face == 5 && cards[i].Bounds.min.z <= 0.1f && cards[i].Bounds.max.z >= -0.1f && cards[i].Bounds.max.z < 1.9f)
+                        foundInnerPlusZ = true;
+                }
+                Assert.That(foundInnerPlusZ, Is.True, "Inner LocalCard on +Z face should enclose the recessed z=0 wall behind z=+2.");
+
+                var twoSidedCards = VividMeshCardBuilder.BuildInnerLocalCards(
+                    mesh, mesh.bounds, worldScale: 1f, submeshTwoSided: null, generateAsIfTwoSided: true, maxLumenMeshCards: 12);
+                Assert.That(twoSidedCards.Count, Is.EqualTo(0), "Mostly two-sided meshes should revert to box projection.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
         [Test]
         public void MeshSdfImporter_BakeScene_AutomaticallyCreatesSceneSurfaceCache()
         {

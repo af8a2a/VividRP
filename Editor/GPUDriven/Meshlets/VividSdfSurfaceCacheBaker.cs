@@ -26,6 +26,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         private static readonly int Metallic = Shader.PropertyToID("_CardMetallic");
         private static readonly int MinAndFace = Shader.PropertyToID("_CardMinAndFace");
         private static readonly int InverseExtent = Shader.PropertyToID("_CardInverseExtent");
+        private static readonly int AlphaCutoff = Shader.PropertyToID("_CardAlphaCutoff");
 
         /// <summary>Mesh-space capture bounds. Faces are -X, +X, -Y, +Y, -Z, +Z.</summary>
         public readonly struct LocalCardCapture
@@ -106,7 +107,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         {
             var folder = EnsureSceneCacheFolder(scene.path);
             string path = AssetDatabase.GenerateUniqueAssetPath(folder + "/Surface Cache.asset");
-            var cache = Bake(renderers, path, 64, Array.Empty<LocalCardCapture>(), prioritizeWithinSliceLimit: true);
+            var autoLocalCards = BuildAutomaticLocalCards(renderers);
+            var cache = Bake(renderers, path, 64, autoLocalCards, prioritizeWithinSliceLimit: true);
             BindSceneCache(scene, cache);
             return cache;
         }
@@ -143,7 +145,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
 
             var folder = EnsureSceneCacheFolder(scene.path);
             string path = AssetDatabase.GenerateUniqueAssetPath(folder + "/Surface Cache.asset");
-            cache = Bake(renderers, path, 64, Array.Empty<LocalCardCapture>(), prioritizeWithinSliceLimit: true);
+            var autoLocalCards = BuildAutomaticLocalCards(renderers);
+            cache = Bake(renderers, path, 64, autoLocalCards, prioritizeWithinSliceLimit: true);
             binding = BindSceneCache(scene, cache);
             return true;
         }
@@ -312,8 +315,71 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             return material != null && material.shader != null
                 && (material.shader.name == "VividRP/Material/Archived/StandardLit (Archived)"
                     || material.shader.name == "VividRP/Material/StandardLitSlab")
-                && material.GetFloat("_Surface") == 0f
-                && material.GetFloat("_AlphaClip") == 0f;
+                && (!material.HasProperty("_Surface") || material.GetFloat("_Surface") == 0f);
+        }
+
+        internal static List<LocalCardCapture> BuildAutomaticLocalCards(
+            IReadOnlyList<MeshletRenderer> renderers,
+            int maxTotalLocalCards = 192,
+            int maxCardsPerMesh = 12,
+            float minWorldExtentMeters = 2.0f)
+        {
+            var result = new List<LocalCardCapture>();
+            if (renderers == null || renderers.Count == 0 || maxTotalLocalCards <= 0)
+                return result;
+
+            var entries = CollectEntries(renderers, out var scores, out var submeshMaterials, out var maxWorldScales, out var maxWorldExtents);
+            if (entries.Count == 0)
+                return result;
+
+            int maxSlices = SystemInfo.maxTextureArraySlices;
+            int baseSlices = entries.Count * VividSdfSurfaceCache.CardsPerMesh;
+            int budget = baseSlices < maxSlices
+                ? Math.Min(maxTotalLocalCards, maxSlices - baseSlices)
+                : Math.Min(maxTotalLocalCards, Math.Max(0, maxSlices / 8));
+            if (budget <= 0)
+                return result;
+
+            // Only build inner LocalCards for large multi-meter meshes (sorted by total world surface area).
+            var candidateIndices = new List<int>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (maxWorldExtents[i] >= minWorldExtentMeters)
+                    candidateIndices.Add(i);
+            }
+            candidateIndices.Sort((a, b) => scores[b].CompareTo(scores[a]));
+
+            var ranked = new List<(LocalCardCapture card, double priority)>();
+            int inspectLimit = Math.Min(candidateIndices.Count, 48);
+            for (int k = 0; k < inspectLimit; k++)
+            {
+                int idx = candidateIndices[k];
+                var entry = entries[idx];
+                var mats = submeshMaterials[idx];
+                bool[] submeshTwoSided = null;
+                if (mats != null && mats.Length > 0)
+                {
+                    submeshTwoSided = new bool[mats.Length];
+                    for (int m = 0; m < mats.Length; m++)
+                        submeshTwoSided[m] = mats[m] != null && mats[m].HasProperty("_Cull") && mats[m].GetFloat("_Cull") == 0f;
+                }
+
+                var generated = VividMeshCardBuilder.BuildInnerLocalCards(
+                    entry.Mesh, entry.Bounds, maxWorldScales[idx], submeshTwoSided,
+                    generateAsIfTwoSided: false, maxLumenMeshCards: maxCardsPerMesh);
+                for (int g = 0; g < generated.Count; g++)
+                {
+                    var card = generated[g];
+                    ranked.Add((new LocalCardCapture(entry.Mesh, entry.Material, card.Bounds, card.Face),
+                        card.WeightedCoverage * Math.Sqrt(Math.Max(scores[idx], 1.0))));
+                }
+            }
+
+            ranked.Sort((a, b) => b.priority.CompareTo(a.priority));
+            int keep = Math.Min(budget, ranked.Count);
+            for (int i = 0; i < keep; i++)
+                result.Add(ranked[i].card);
+            return result;
         }
 
         private static List<VividSdfSurfaceCache.Entry> CollectEntries(
@@ -321,10 +387,22 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             out List<double> scores,
             out List<Material[]> submeshMaterials)
         {
+            return CollectEntries(renderers, out scores, out submeshMaterials, out _, out _);
+        }
+
+        private static List<VividSdfSurfaceCache.Entry> CollectEntries(
+            IReadOnlyList<MeshletRenderer> renderers,
+            out List<double> scores,
+            out List<Material[]> submeshMaterials,
+            out List<float> maxWorldScales,
+            out List<float> maxWorldExtents)
+        {
             var indexByKey = new Dictionary<(Mesh, Material), int>();
             var entries = new List<VividSdfSurfaceCache.Entry>();
             scores = new List<double>();
             submeshMaterials = new List<Material[]>();
+            maxWorldScales = new List<float>();
+            maxWorldExtents = new List<float>();
             for (int i = 0; i < renderers.Count; i++)
             {
                 var renderer = renderers[i];
@@ -347,11 +425,20 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 if (primaryMaterial == null)
                     continue;
 
-                double area = ComputeWorldBoundsSurfaceArea(mesh.bounds, renderer.transform.lossyScale);
+                Vector3 lossy = renderer.transform.lossyScale;
+                float worldScale = Mathf.Max(Mathf.Abs(lossy.x), Mathf.Max(Mathf.Abs(lossy.y), Mathf.Abs(lossy.z)));
+                Vector3 meshSize = mesh.bounds.size;
+                float worldExtent = Mathf.Max(
+                    Mathf.Abs(meshSize.x * lossy.x),
+                    Mathf.Max(Mathf.Abs(meshSize.y * lossy.y), Mathf.Abs(meshSize.z * lossy.z)));
+
+                double area = ComputeWorldBoundsSurfaceArea(mesh.bounds, lossy);
                 var key = (mesh, primaryMaterial);
                 if (indexByKey.TryGetValue(key, out int existingIndex))
                 {
                     scores[existingIndex] += area;
+                    if (worldScale > maxWorldScales[existingIndex]) maxWorldScales[existingIndex] = worldScale;
+                    if (worldExtent > maxWorldExtents[existingIndex]) maxWorldExtents[existingIndex] = worldExtent;
                     continue;
                 }
 
@@ -365,6 +452,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 entries.Add(new VividSdfSurfaceCache.Entry { Mesh = mesh, Material = primaryMaterial, Bounds = bounds });
                 scores.Add(area);
                 submeshMaterials.Add(mats);
+                maxWorldScales.Add(worldScale);
+                maxWorldExtents.Add(worldExtent);
             }
             return entries;
         }
@@ -536,6 +625,9 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             properties.SetVector(Metallic, new Vector4(material.GetFloat("_Metallic"),
                 material.GetFloat("_MetallicRemapMin"), material.GetFloat("_MetallicRemapMax"),
                 rmo ? 1f : legacy ? 2f : 0f));
+            bool alphaClip = material.HasProperty("_AlphaClip") && material.GetFloat("_AlphaClip") > 0.5f;
+            float cutoff = alphaClip && material.HasProperty("_Cutoff") ? material.GetFloat("_Cutoff") : -1f;
+            properties.SetFloat(AlphaCutoff, cutoff);
         }
     }
 }

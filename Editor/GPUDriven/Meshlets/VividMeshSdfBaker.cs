@@ -15,6 +15,98 @@ namespace VividRP.Editor.GPUDriven.Meshlets
     {
         private const int PaddingSamples = 4;
         private const int TrianglesPerLeaf = 4;
+        // Verbatim UE 5.7 MeshDistanceFieldUtilities.cpp constants.
+        private const int NumVoxelDistanceSamples = 49;
+        private const float BandSizeInVoxels = 4.0f;
+        private const float PullbackEpsilon = 1e-4f;
+        private const float BackfaceSignThreshold = 0.25f;
+
+        // Verbatim UE FRandomStream LCG (UnrealMathUtility / RandomStream.h).
+        internal struct UeRandomStream
+        {
+            private uint m_Seed;
+
+            public UeRandomStream(int initialSeed)
+            {
+                m_Seed = unchecked((uint)initialSeed);
+            }
+
+            public float GetFraction()
+            {
+                m_Seed = unchecked(m_Seed * 196314165u + 907633515u);
+                uint bits = (m_Seed >> 9) | 0x3F800000u;
+                return math.asfloat(bits) - 1.0f;
+            }
+        }
+
+        // Verbatim port of UE 5.7 MeshRepresentationCommon.cpp::UniformSampleHemisphere.
+        internal static float3 UniformSampleHemisphere(double2 uniforms)
+        {
+            uniforms = uniforms * 2.0 - 1.0;
+
+            if (uniforms.x == 0.0 && uniforms.y == 0.0)
+                return float3.zero;
+
+            double r;
+            double theta;
+
+            if (math.abs(uniforms.x) > math.abs(uniforms.y))
+            {
+                r = uniforms.x;
+                theta = (math.PI / 4.0) * (uniforms.y / uniforms.x);
+            }
+            else
+            {
+                r = uniforms.y;
+                theta = (math.PI / 2.0) - (math.PI / 4.0) * (uniforms.x / uniforms.y);
+            }
+
+            // Concentric disk sample -> hemisphere [P. Shirley, K. Chiu 1997].
+            double u = r * math.cos(theta);
+            double v = r * math.sin(theta);
+            double r2 = r * r;
+            double scale = math.sqrt(math.max(0.0, 2.0 - r2));
+            return new float3((float)(u * scale), (float)(v * scale), (float)(1.0 - r2));
+        }
+
+        // Verbatim port of UE 5.7 MeshRepresentationCommon.cpp::GenerateStratifiedUniformHemisphereSamples.
+        internal static float3[] GenerateStratifiedUniformHemisphereSamples(int numSamples, ref UeRandomStream randomStream)
+        {
+            int numSamplesDim = (int)math.floor(math.sqrt(numSamples));
+            var samples = new float3[numSamplesDim * numSamplesDim];
+            int write = 0;
+
+            for (int indexX = 0; indexX < numSamplesDim; indexX++)
+            {
+                for (int indexY = 0; indexY < numSamplesDim; indexY++)
+                {
+                    float u1 = randomStream.GetFraction();
+                    float u2 = randomStream.GetFraction();
+
+                    double fraction1 = (indexX + u1) / (double)numSamplesDim;
+                    double fraction2 = (indexY + u2) / (double)numSamplesDim;
+                    samples[write++] = UniformSampleHemisphere(new double2(fraction1, fraction2));
+                }
+            }
+            return samples;
+        }
+
+        // Verbatim port of UE 5.7 MeshDistanceFieldUtilities.cpp::BuildSignedDistanceField sample sphere.
+        internal static float3[] BuildVoxelSignSampleDirections()
+        {
+            var randomStream = new UeRandomStream(0);
+            float3[] upper = GenerateStratifiedUniformHemisphereSamples(NumVoxelDistanceSamples, ref randomStream);
+            float3[] lower = GenerateStratifiedUniformHemisphereSamples(NumVoxelDistanceSamples, ref randomStream);
+            var directions = new float3[upper.Length + lower.Length];
+            Array.Copy(upper, 0, directions, 0, upper.Length);
+            for (int i = 0; i < lower.Length; i++)
+            {
+                float3 sample = lower[i];
+                sample.z *= -1.0f;
+                directions[upper.Length + i] = sample;
+            }
+            return directions;
+        }
 
         internal static void Bake(
             VividMeshSdfAsset asset,
@@ -25,17 +117,34 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             VividMeshSdfSignMode signMode,
             float shellThickness)
         {
+            Bake(asset, source, geometry, targetVoxelSize, maxAxisSamples, signMode, shellThickness,
+                submeshTwoSided: null, generateAsIfTwoSided: false);
+        }
+
+        internal static void Bake(
+            VividMeshSdfAsset asset,
+            Mesh source,
+            Mesh geometry,
+            float targetVoxelSize,
+            int maxAxisSamples,
+            VividMeshSdfSignMode signMode,
+            float shellThickness,
+            bool[] submeshTwoSided,
+            bool generateAsIfTwoSided)
+        {
             if (!math.isfinite(targetVoxelSize) || targetVoxelSize <= 0f
                 || maxAxisSamples < 16 || maxAxisSamples > 256
                 || !math.isfinite(shellThickness) || shellThickness < 0f
                 || !Enum.IsDefined(typeof(VividMeshSdfSignMode), signMode))
                 throw new ArgumentException("Invalid Mesh SDF bake settings.");
 
-            Triangle[] triangles = ReadTriangles(geometry, out bool closed, out Bounds bounds);
+            Triangle[] triangles = ReadTriangles(geometry, submeshTwoSided, generateAsIfTwoSided,
+                out bool closed, out bool mostlyTwoSided, out Bounds bounds);
+
+            // UE5 Lumen never forces open architectural meshes into an inflated ThinShell:
+            // Auto resolves to zero-thickness ray-signed Solid; ThinShell is reserved for explicit requests.
             if (signMode == VividMeshSdfSignMode.Auto)
-                signMode = closed ? VividMeshSdfSignMode.Solid : VividMeshSdfSignMode.ThinShell;
-            if (signMode == VividMeshSdfSignMode.Solid && !closed)
-                throw new ArgumentException("Solid Mesh SDF requires closed edges with consistent winding. Use Thin Shell or a closed replacement mesh.");
+                signMode = VividMeshSdfSignMode.Solid;
 
             bool thinShell = signMode == VividMeshSdfSignMode.ThinShell;
             float explicitThickness = thinShell ? shellThickness : 0f;
@@ -61,20 +170,29 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             var nodes = new List<Node>();
             BuildNode(triangles, nodes, 0, triangles.Length);
 
+            float3[] sampleDirections = BuildVoxelSignSampleDirections();
+            // Verbatim UE5 LocalSpaceTraceDistance = length(voxelSize) * BandSizeInVoxels.
+            float localSpaceTraceDistance = math.sqrt(3.0f) * voxelSize * BandSizeInVoxels;
+
             using var nativeTriangles = new NativeArray<Triangle>(triangles, Allocator.TempJob);
             using var nativeNodes = new NativeArray<Node>(nodes.ToArray(), Allocator.TempJob);
+            using var nativeDirections = new NativeArray<float3>(sampleDirections, Allocator.TempJob);
             using var samples = new NativeArray<half>(
                 dimensions.x * dimensions.y * dimensions.z, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
             new BakeJob
             {
                 Triangles = nativeTriangles,
                 Nodes = nativeNodes,
+                SampleDirections = nativeDirections,
                 Samples = samples,
                 Dimensions = dimensions,
                 Origin = origin,
                 VoxelSize = voxelSize,
                 HalfThickness = thickness * 0.5f,
+                LocalSpaceTraceDistance = localSpaceTraceDistance,
                 Solid = !thinShell,
+                Closed = closed,
+                GenerateAsIfTwoSided = generateAsIfTwoSided,
             }.Schedule(samples.Length, 64).Complete();
 
             var texture = new Texture3D(
@@ -88,7 +206,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             {
                 texture.SetPixelData(samples, 0);
                 texture.Apply(false, false);
-                asset.Initialize(source, texture, bounds, origin, voxelSize, signMode, thickness);
+                asset.Initialize(source, texture, bounds, origin, voxelSize, signMode, thickness, mostlyTwoSided);
             }
             catch
             {
@@ -97,7 +215,13 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             }
         }
 
-        private static Triangle[] ReadTriangles(Mesh mesh, out bool closed, out Bounds bounds)
+        private static Triangle[] ReadTriangles(
+            Mesh mesh,
+            bool[] submeshTwoSided,
+            bool generateAsIfTwoSided,
+            out bool closed,
+            out bool mostlyTwoSided,
+            out Bounds bounds)
         {
             using var snapshot = MeshUtility.AcquireReadOnlyMeshData(mesh);
             Mesh.MeshData data = snapshot[0];
@@ -107,12 +231,17 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             var welded = new Dictionary<Vector3, int>();
             var edges = new Dictionary<(int, int), (int count, int winding)>();
             bounds = default;
+            long twoSidedTriangleCount = 0;
 
             for (int submesh = 0; submesh < data.subMeshCount; submesh++)
             {
                 var section = data.GetSubMesh(submesh);
                 if (section.topology != MeshTopology.Triangles)
                     continue;
+                bool isSectionTwoSided = generateAsIfTwoSided
+                    || (submeshTwoSided != null && submesh < submeshTwoSided.Length && submeshTwoSided[submesh]);
+                byte twoSidedFlag = isSectionTwoSided ? (byte)1 : (byte)0;
+
                 using var indices = new NativeArray<int>(section.indexCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
                 data.GetIndices(indices, submesh, true);
                 for (int i = 0; i < indices.Length; i += 3)
@@ -133,7 +262,9 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     bounds.Encapsulate(a);
                     bounds.Encapsulate(b);
                     bounds.Encapsulate(c);
-                    triangles.Add(new Triangle { A = a, B = b, C = c, Normal = normal, NormalSq = normalSq });
+                    triangles.Add(new Triangle { A = a, B = b, C = c, Normal = normal, NormalSq = normalSq, TwoSided = twoSidedFlag });
+                    if (isSectionTwoSided)
+                        twoSidedTriangleCount++;
                     int ia = Weld(a);
                     int ib = Weld(b);
                     int ic = Weld(c);
@@ -149,6 +280,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             closed = true;
             foreach (var edge in edges.Values)
                 closed &= edge.count == 2 && edge.winding == 0;
+            // Verbatim UE 5.7 MeshRepresentationCommon.cpp:575.
+            mostlyTwoSided = twoSidedTriangleCount * 4L >= triangles.Count || generateAsIfTwoSided;
             return triangles.ToArray();
 
             int Weld(Vector3 point)
@@ -171,16 +304,17 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             }
         }
 
-        private struct Triangle
+        internal struct Triangle
         {
             public float3 A;
             public float3 B;
             public float3 C;
             public float3 Normal;
             public float NormalSq;
+            public byte TwoSided;
         }
 
-        private struct Node
+        internal struct Node
         {
             public float3 Min;
             public float3 Max;
@@ -189,7 +323,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             public int Escape;
         }
 
-        private static void BuildNode(Triangle[] triangles, List<Node> nodes, int first, int count)
+        internal static void BuildNode(Triangle[] triangles, List<Node> nodes, int first, int count)
         {
             var node = new Node { Min = float.PositiveInfinity, Max = float.NegativeInfinity };
             float3 centroidMin = float.PositiveInfinity;
@@ -230,12 +364,16 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         {
             [ReadOnly] public NativeArray<Triangle> Triangles;
             [ReadOnly] public NativeArray<Node> Nodes;
+            [ReadOnly] public NativeArray<float3> SampleDirections;
             [WriteOnly] public NativeArray<half> Samples;
             public int3 Dimensions;
             public float3 Origin;
             public float VoxelSize;
             public float HalfThickness;
+            public float LocalSpaceTraceDistance;
             public bool Solid;
+            public bool Closed;
+            public bool GenerateAsIfTwoSided;
 
             public void Execute(int index)
             {
@@ -243,8 +381,19 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 var coord = new int3(index % Dimensions.x, row % Dimensions.y, row / Dimensions.y);
                 float3 point = Origin + (float3)coord * VoxelSize;
                 float distance = math.sqrt(NearestDistanceSq(point));
-                if (Solid && distance > 0f && IsInside(point))
-                    distance = -distance;
+
+                if (Solid && distance > 0f)
+                {
+                    if (distance <= LocalSpaceTraceDistance)
+                    {
+                        if (IsInsideByBackfaceRays(point))
+                            distance = -distance;
+                    }
+                    else if (Closed && !GenerateAsIfTwoSided && IsInsideByWinding(point))
+                    {
+                        distance = -distance;
+                    }
+                }
                 Samples[index] = (half)(distance - HalfThickness);
             }
 
@@ -267,9 +416,104 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 return nearest;
             }
 
-            private bool IsInside(float3 point)
+            // Verbatim port of UE 5.7 FSparseMeshDistanceFieldAsyncTask::DoWork backface sign test.
+            private bool IsInsideByBackfaceRays(float3 point)
             {
-                // Independent ray directions handle shared-edge hits without inflating a solid.
+                int hit = 0;
+                int hitBack = 0;
+                int sampleCount = SampleDirections.Length;
+                float pullback = PullbackEpsilon * LocalSpaceTraceDistance;
+                float maxT = LocalSpaceTraceDistance + pullback;
+
+                for (int s = 0; s < sampleCount; s++)
+                {
+                    float3 unitDir = SampleDirections[s];
+                    float3 startPos = point - pullback * unitDir;
+                    if (TraceClosestHit(startPos, unitDir, maxT, out bool hitBackface, out byte hitTwoSided))
+                    {
+                        hit++;
+                        if (hitBackface && hitTwoSided == 0)
+                            hitBack++;
+                    }
+                }
+
+                return hit > 0 && hitBack > BackfaceSignThreshold * sampleCount;
+            }
+
+            private bool TraceClosestHit(float3 origin, float3 direction, float maxT, out bool hitBackface, out byte hitTwoSided)
+            {
+                hitBackface = false;
+                hitTwoSided = 0;
+                float bestT = maxT;
+                bool found = false;
+                float3 safeDir = math.select(direction, math.select(new float3(-1e-8f), new float3(1e-8f), direction >= 0f), math.abs(direction) < 1e-8f);
+                float3 invDir = 1f / safeDir;
+
+                for (int i = 0; i < Nodes.Length;)
+                {
+                    Node node = Nodes[i];
+                    float3 t0 = (node.Min - origin) * invDir;
+                    float3 t1 = (node.Max - origin) * invDir;
+                    float tNear = math.cmax(math.min(t0, t1));
+                    float tFar = math.cmin(math.max(t0, t1));
+                    if (tFar < 0f || tNear > tFar || tNear > bestT)
+                    {
+                        i = node.Escape;
+                        continue;
+                    }
+                    for (int j = node.First; j < node.First + node.Count; j++)
+                    {
+                        Triangle tri = Triangles[j];
+                        if (IntersectTriangle(origin, direction, tri, bestT, out float t, out bool backface))
+                        {
+                            bestT = t;
+                            hitBackface = backface;
+                            hitTwoSided = tri.TwoSided;
+                            found = true;
+                        }
+                    }
+                    i++;
+                }
+                return found;
+            }
+
+            private static bool IntersectTriangle(
+                float3 origin, float3 direction, Triangle triangle, float maxT, out float t, out bool backface)
+            {
+                t = 0f;
+                backface = false;
+                float3 ab = triangle.B - triangle.A;
+                float3 ac = triangle.C - triangle.A;
+                float3 p = math.cross(direction, ac);
+                float determinant = math.dot(ab, p);
+                if (math.abs(determinant) <= 1e-12f)
+                    return false;
+
+                float invDeterminant = 1f / determinant;
+                float3 s = origin - triangle.A;
+                float u = math.dot(s, p) * invDeterminant;
+                if (u < 0f || u > 1f)
+                    return false;
+
+                float3 q = math.cross(s, ab);
+                float v = math.dot(direction, q) * invDeterminant;
+                if (v < 0f || u + v > 1f)
+                    return false;
+
+                t = math.dot(ac, q) * invDeterminant;
+                if (t < 0f || t > maxT)
+                    return false;
+
+                // In Unity left-handed coordinates, outward frontface normal is cross(ab, ac).
+                // det = dot(ab, cross(dir, ac)) = -dot(dir, cross(ab, ac)) = -dot(dir, Normal),
+                // so dot(dir, Normal) > 0 corresponds to determinant < 0.
+                backface = determinant < 0f;
+                return true;
+            }
+
+            private bool IsInsideByWinding(float3 point)
+            {
+                // Independent ray directions handle shared-edge hits for closed solids far from the narrow band.
                 bool a = RayWinding(point, new float3(1f, 0.37139f, 0.12983f));
                 bool b = RayWinding(point, new float3(-0.19317f, 1f, 0.47619f));
                 return a == b ? a : RayWinding(point, new float3(0.23419f, -0.32917f, 1f));

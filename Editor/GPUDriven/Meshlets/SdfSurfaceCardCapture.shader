@@ -23,6 +23,7 @@ Shader "Hidden/VividRP/SDF Surface Card Capture"
             float4 _CardMetallic;
             float4 _CardMinAndFace;
             float4 _CardInverseExtent;
+            float _CardAlphaCutoff;
 
             struct Varyings
             {
@@ -57,7 +58,10 @@ Shader "Hidden/VividRP/SDF Surface Card Capture"
 
             void Frag(Varyings input, out float4 albedoDepth : SV_Target0, out float4 normalCoverage : SV_Target1)
             {
-                float3 albedo = SAMPLE_TEXTURE2D(_CardBaseMap, sampler_CardBaseMap, input.uv).rgb * _CardBaseColor.rgb;
+                float4 baseSample = SAMPLE_TEXTURE2D(_CardBaseMap, sampler_CardBaseMap, input.uv) * _CardBaseColor;
+                if (_CardAlphaCutoff >= 0.0)
+                    clip(baseSample.a - _CardAlphaCutoff);
+                float3 albedo = baseSample.rgb;
                 float metallic = _CardMetallic.x;
                 if (_CardMetallic.w > 0.0)
                 {

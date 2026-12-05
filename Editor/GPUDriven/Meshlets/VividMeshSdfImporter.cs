@@ -50,12 +50,15 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         private const string Extension = "vmeshsdf";
         private const string CreateMenu = "Assets/Create/VividRP/Mesh SDF";
         private const string BakeActiveSceneMenu = "VividRP/Lighting/Bake Active Scene Mesh SDFs";
+        private const string RebakeActiveSceneMenu = "VividRP/Lighting/Rebake Active Scene Mesh SDFs & Surface Cache";
 
         [Min(0.0001f)] public float TargetVoxelSize = 0.1f;
         [Range(16, 256)] public int MaxAxisSamples = 256;
         public VividMeshSdfSignMode SignMode;
-        [Min(0f), Tooltip("Total thickness in mesh-local units. Zero uses two voxels.")]
+        [Min(0f), Tooltip("Total thickness in mesh-local units (used only when SignMode is ThinShell). Zero uses two voxels.")]
         public float ShellThickness;
+        [Tooltip("Treat all triangles as two-sided during SDF sign evaluation (UE5 bGenerateDistanceFieldAsIfTwoSided, e.g. foliage).")]
+        public bool GenerateAsIfTwoSided;
         [Tooltip("Optional bake geometry authored in the source mesh's local space.")]
         public Mesh ReplacementMesh;
 
@@ -98,7 +101,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     ctx.DependsOnArtifact(AssetDatabase.GetAssetPath(ReplacementMesh));
 
                 VividMeshSdfBaker.Bake(asset, mesh, ReplacementMesh != null ? ReplacementMesh : mesh,
-                    TargetVoxelSize, MaxAxisSamples, SignMode, ShellThickness);
+                    TargetVoxelSize, MaxAxisSamples, SignMode, ShellThickness,
+                    submeshTwoSided: null, generateAsIfTwoSided: GenerateAsIfTwoSided);
                 asset.name = mesh.name + " Mesh SDF";
                 ctx.AddObjectToAsset("DistanceField", asset.DistanceField);
             }
@@ -139,7 +143,16 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         private static void BakeActiveScene()
         {
             var scene = SceneManager.GetActiveScene();
-            var result = BakeScene(scene, bakeSurfaceCache: true, showProgress: true);
+            var result = BakeScene(scene, bakeSurfaceCache: true, showProgress: true, forceRebake: false);
+            if (result.SceneSurfaceCache != null)
+                Selection.activeGameObject = result.SceneSurfaceCache.gameObject;
+        }
+
+        [MenuItem(RebakeActiveSceneMenu)]
+        private static void RebakeActiveScene()
+        {
+            var scene = SceneManager.GetActiveScene();
+            var result = BakeScene(scene, bakeSurfaceCache: true, showProgress: true, forceRebake: true);
             if (result.SceneSurfaceCache != null)
                 Selection.activeGameObject = result.SceneSurfaceCache.gameObject;
         }
@@ -147,7 +160,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         internal static VividMeshSdfSceneBakeResult BakeScene(
             Scene scene,
             bool bakeSurfaceCache = true,
-            bool showProgress = true)
+            bool showProgress = true,
+            bool forceRebake = false)
         {
             if (!scene.IsValid() || !scene.isLoaded)
                 throw new ArgumentException("A valid, loaded scene is required to bake Mesh SDFs.", nameof(scene));
@@ -160,6 +174,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             var eligibleRenderers = new List<MeshletRenderer>(allRenderers.Count);
             var renderersNeedingBake = new List<MeshletRenderer>();
             var uniqueMeshes = new List<Mesh>();
+            var meshTwoSided = new Dictionary<Mesh, bool>();
             var bakedAssets = new Dictionary<Mesh, VividMeshSdfAsset>();
             for (int i = 0; i < allRenderers.Count; i++)
             {
@@ -168,13 +183,20 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     continue;
                 eligibleRenderers.Add(renderer);
                 var existing = renderer.meshSdf;
-                if (existing != null && existing.SourceMesh == renderer.sourceMesh && existing.DistanceField != null)
+                bool needsBake = forceRebake || existing == null || existing.SourceMesh != renderer.sourceMesh || existing.DistanceField == null;
+                if (!needsBake)
                     continue;
                 renderersNeedingBake.Add(renderer);
+                bool isTwoSided = IsMostlyTwoSidedMaterials(renderer.sourceMaterials);
                 if (!bakedAssets.ContainsKey(renderer.sourceMesh))
                 {
                     bakedAssets.Add(renderer.sourceMesh, null);
                     uniqueMeshes.Add(renderer.sourceMesh);
+                    meshTwoSided[renderer.sourceMesh] = isTwoSided;
+                }
+                else if (isTwoSided)
+                {
+                    meshTwoSided[renderer.sourceMesh] = true;
                 }
             }
 
@@ -209,7 +231,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                         break;
                     }
 
-                    VividMeshSdfAsset asset = CreateForMesh(mesh);
+                    VividMeshSdfAsset asset = CreateForMesh(mesh, forceRebake, meshTwoSided.TryGetValue(mesh, out bool twoSided) && twoSided);
                     if (asset != null)
                         bakedAssets[mesh] = asset;
                     else
@@ -291,7 +313,24 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 surfaceCacheWarning);
         }
 
-        internal static VividMeshSdfAsset CreateForMesh(Mesh mesh)
+        private static bool IsMostlyTwoSidedMaterials(IReadOnlyList<Material> materials)
+        {
+            if (materials == null || materials.Count == 0)
+                return false;
+            int total = 0;
+            int twoSided = 0;
+            for (int i = 0; i < materials.Count; i++)
+            {
+                var mat = materials[i];
+                if (mat == null) continue;
+                total++;
+                if (mat.HasProperty("_Cull") && mat.GetFloat("_Cull") == 0f)
+                    twoSided++;
+            }
+            return total > 0 && twoSided * 4 >= total;
+        }
+
+        internal static VividMeshSdfAsset CreateForMesh(Mesh mesh, bool forceReimport = false, bool generateAsIfTwoSided = false)
         {
             if (mesh == null || !AssetDatabase.TryGetGUIDAndLocalFileIdentifier(mesh, out string guid, out long localFileId))
                 return null;
@@ -302,10 +341,26 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 : "Assets";
             string folder = GPUDrivenGeneratedAssetPathUtility.EnsureMeshSdfFolder(sourceFolder);
             string path = FormattableString.Invariant($"{folder}/MeshSDF_{guid}_{localFileId}.{Extension}");
+            bool created = false;
             if (!File.Exists(path))
             {
                 File.WriteAllText(path, JsonUtility.ToJson(new Source { Guid = guid, LocalFileId = localFileId }, true));
                 AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport);
+                created = true;
+            }
+
+            if ((created || forceReimport) && AssetImporter.GetAtPath(path) is VividMeshSdfImporter importer)
+            {
+                bool changed = false;
+                if (importer.GenerateAsIfTwoSided != generateAsIfTwoSided)
+                {
+                    importer.GenerateAsIfTwoSided = generateAsIfTwoSided;
+                    changed = true;
+                }
+                if (changed)
+                    importer.SaveAndReimport();
+                else if (forceReimport)
+                    AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
             }
 
             var asset = AssetDatabase.LoadAssetAtPath<VividMeshSdfAsset>(path);

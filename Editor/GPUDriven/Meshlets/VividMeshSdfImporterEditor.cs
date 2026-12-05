@@ -31,6 +31,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             EditorGUILayout.LabelField("Sign Mode", asset.SignMode.ToString());
             if (asset.SignMode == VividMeshSdfSignMode.ThinShell)
                 EditorGUILayout.LabelField("Shell Thickness", $"{asset.ShellThickness:G6} local units");
+            EditorGUILayout.LabelField("Mostly Two-Sided", asset.MostlyTwoSided ? "Yes" : "No");
 
             var axis = (SliceAxis)EditorGUILayout.EnumPopup("Slice Axis", m_Axis);
             var dimensions = new int3(field.width, field.height, field.depth);

@@ -52,7 +52,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             Vector3 sampleOrigin,
             float voxelSize,
             VividMeshSdfSignMode signMode,
-            float shellThickness)
+            float shellThickness,
+            bool mostlyTwoSided = false)
         {
             m_SourceMesh = sourceMesh;
             m_DistanceField = distanceField;
@@ -61,6 +62,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             m_VoxelSize = voxelSize;
             m_SignMode = signMode;
             m_ShellThickness = shellThickness;
+            m_MostlyTwoSided = mostlyTwoSided;
             IncrementGlobalRevision();
         }
 

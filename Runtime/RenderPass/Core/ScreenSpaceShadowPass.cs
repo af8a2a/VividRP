@@ -121,6 +121,10 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_VSMHintsKernel = -1;
         private int m_VSMAdaptiveHintsKernel = -1;
         private int m_VSMLocalResolveKernel = -1;
+        private int m_VSMLocalResolvePunctualKernel = -1;
+        private int m_VSMLocalResolvePunctualS2Kernel = -1;
+        private int m_VSMLocalResolvePunctualS4Kernel = -1;
+        private int m_VSMLocalResolveAllS4Kernel = -1;
         private bool m_VSMLocalResolveActive;
         private VirtualShadowMapVolume m_CachedCsmSettings;
 
@@ -213,6 +217,10 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMHintsKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowResolveHints");
             m_VSMAdaptiveHintsKernel = FindKernelOrInvalid(m_ResolveCompute, "VSMShadowResolveAdaptiveHints");
             m_VSMLocalResolveKernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalKernelName);
+            m_VSMLocalResolvePunctualKernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalPunctualKernelName);
+            m_VSMLocalResolvePunctualS2Kernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalPunctualS2KernelName);
+            m_VSMLocalResolvePunctualS4Kernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalPunctualS4KernelName);
+            m_VSMLocalResolveAllS4Kernel = FindKernelOrInvalid(m_ResolveCompute, VirtualShadowMapLocalShadowResolver.ResolveLocalAllS4KernelName);
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -502,11 +510,21 @@ namespace VividRP.Runtime.RenderPass.Core
                 && m_DepthTexture.innerHandle.IsValid()
                 && m_GBuffer1.innerHandle.IsValid())
             {
+                var localGrid = VirtualShadowMapPrototypeRuntime.LocalLightGrid;
+                Vector4 localSmrtParams = VirtualShadowMapLocalShadowResolver.BuildLocalSMRTParameters(m_CachedCsmSettings);
+                int resolveLocalKernel = VirtualShadowMapLocalShadowResolver.SelectResolveLocalKernel(
+                    m_VSMLocalResolveKernel,
+                    m_VSMLocalResolvePunctualKernel,
+                    m_VSMLocalResolvePunctualS2Kernel,
+                    m_VSMLocalResolvePunctualS4Kernel,
+                    m_VSMLocalResolveAllS4Kernel,
+                    localGrid.HasCollectedAreaLights,
+                    localSmrtParams);
                 VirtualShadowMapPrototypeRuntime.LocalShadowResolver.RecordResolve(
                     cmd,
                     m_ResolveCompute,
-                    m_VSMLocalResolveKernel,
-                    VirtualShadowMapPrototypeRuntime.LocalLightGrid,
+                    resolveLocalKernel,
+                    localGrid,
                     VirtualShadowMapPrototypeRuntime.LocalCasterPipeline,
                     m_DepthTexture.innerHandle,
                     m_GBuffer1.innerHandle,
@@ -547,6 +565,10 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VSMKernel = m_VSMAdaptiveKernel = -1;
             m_VSMHintsKernel = m_VSMAdaptiveHintsKernel = -1;
             m_VSMLocalResolveKernel = -1;
+            m_VSMLocalResolvePunctualKernel = -1;
+            m_VSMLocalResolvePunctualS2Kernel = -1;
+            m_VSMLocalResolvePunctualS4Kernel = -1;
+            m_VSMLocalResolveAllS4Kernel = -1;
             m_VSMLocalResolveActive = false;
             m_CachedCsmSettings = null;
             m_LevelHintShadowData = null;

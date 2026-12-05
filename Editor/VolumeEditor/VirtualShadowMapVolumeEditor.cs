@@ -89,6 +89,8 @@ namespace VividRP.Editor
         private SerializedDataParameter m_VirtualShadowMapSMRTAdaptiveRays;
         private SerializedDataParameter m_VirtualShadowMapSMRTRayCount;
         private SerializedDataParameter m_VirtualShadowMapSMRTSamplesPerRay;
+        private SerializedDataParameter m_VirtualShadowMapSMRTRayCountLocal;
+        private SerializedDataParameter m_VirtualShadowMapSMRTSamplesPerRayLocal;
         private SerializedDataParameter m_VirtualShadowMapSMRTMaxRayLength;
         private SerializedDataParameter m_CascadeCount;
         private SerializedDataParameter m_MaxShadowDistance;
@@ -140,6 +142,8 @@ namespace VividRP.Editor
             m_VirtualShadowMapSMRTAdaptiveRays = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTAdaptiveRays));
             m_VirtualShadowMapSMRTRayCount = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTRayCount));
             m_VirtualShadowMapSMRTSamplesPerRay = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTSamplesPerRay));
+            m_VirtualShadowMapSMRTRayCountLocal = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTRayCountLocal));
+            m_VirtualShadowMapSMRTSamplesPerRayLocal = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTSamplesPerRayLocal));
             m_VirtualShadowMapSMRTMaxRayLength = Unpack(fetcher.Find(x => x.virtualShadowMapSMRTMaxRayLength));
             m_CascadeCount = Unpack(fetcher.Find(x => x.cascadeCount));
             m_MaxShadowDistance = Unpack(fetcher.Find(x => x.maxShadowDistance));
@@ -176,6 +180,8 @@ namespace VividRP.Editor
             PropertyField(m_VirtualShadowMapSMRTAdaptiveRays);
             PropertyField(m_VirtualShadowMapSMRTRayCount);
             PropertyField(m_VirtualShadowMapSMRTSamplesPerRay);
+            PropertyField(m_VirtualShadowMapSMRTRayCountLocal);
+            PropertyField(m_VirtualShadowMapSMRTSamplesPerRayLocal);
             PropertyField(m_VirtualShadowMapSMRTAdaptiveRayCount);
             PropertyField(m_VirtualShadowMapSMRTTexelDitherScale);
             PropertyField(m_VirtualShadowMapSMRTExtrapolateMaxSlope);

@@ -13,6 +13,10 @@ namespace VividRP.Runtime.VirtualShadowMap
     internal sealed class VirtualShadowMapLocalShadowResolver : IDisposable
     {
         internal const string ResolveLocalKernelName = "VSMResolveLocalShadows";
+        internal const string ResolveLocalPunctualKernelName = "VSMResolveLocalShadowsPunctual";
+        internal const string ResolveLocalPunctualS2KernelName = "VSMResolveLocalShadowsPunctualS2";
+        internal const string ResolveLocalPunctualS4KernelName = "VSMResolveLocalShadowsPunctualS4";
+        internal const string ResolveLocalAllS4KernelName = "VSMResolveLocalShadowsAllS4";
         // UE r.Shadow.Virtual.SMRT.MaxSlopeBiasLocal = 50, MaxRayAngleFromLight = 0.03 rad.
         internal const float DefaultMaxSlopeBiasLocal = 50.0f;
         internal const float DefaultMaxRayAngleFromLightRad = 0.03f;
@@ -69,10 +73,37 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static Vector4 BuildLocalSMRTParameters(VirtualShadowMapVolume settings)
         {
             bool smrt = settings != null && settings.virtualShadowMapSMRT.value;
-            int rayCount = smrt ? Mathf.Clamp(settings.virtualShadowMapSMRTRayCount.value, 1, 16) : 1;
-            int samplesPerRay = smrt ? Mathf.Clamp(settings.virtualShadowMapSMRTSamplesPerRay.value, 0, 16) : 0;
+            int rayCount = smrt ? Mathf.Clamp(settings.virtualShadowMapSMRTRayCountLocal.value, 1, 16) : 1;
+            int samplesPerRay = smrt ? Mathf.Clamp(settings.virtualShadowMapSMRTSamplesPerRayLocal.value, 0, 16) : 0;
             float cotMaxAngle = 1.0f / Mathf.Tan(DefaultMaxRayAngleFromLightRad);
             return new Vector4(rayCount, samplesPerRay, DefaultMaxSlopeBiasLocal, cotMaxAngle);
+        }
+
+        internal static int SelectResolveLocalKernel(
+            int defaultKernel,
+            int punctualKernel,
+            int punctualS2Kernel,
+            int punctualS4Kernel,
+            int allS4Kernel,
+            bool hasAreaLights,
+            Vector4 localSmrtParameters)
+        {
+            int samplesPerRay = Mathf.RoundToInt(localSmrtParameters.y);
+            if (!hasAreaLights)
+            {
+                if (samplesPerRay == 2 && punctualS2Kernel >= 0)
+                    return punctualS2Kernel;
+                if (samplesPerRay == 4 && punctualS4Kernel >= 0)
+                    return punctualS4Kernel;
+                if (punctualKernel >= 0)
+                    return punctualKernel;
+            }
+            else if (samplesPerRay == 4 && allS4Kernel >= 0)
+            {
+                return allS4Kernel;
+            }
+
+            return defaultKernel;
         }
 
         internal static Vector4 BuildLocalSMRTSettings(VirtualShadowMapVolume settings, bool useSTBN)

@@ -87,6 +87,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private bool m_UseResidentLightGrid;
         private int m_ResidentLocalLightCapacity;
         private int m_CollectedCount;
+        private int m_CollectedAreaLightCount;
         private int m_PunctualLightCount;
         private int m_AreaLightCount;
         private int m_ClusterCount;
@@ -103,6 +104,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal bool UsesResidentLightGrid => m_UseResidentLightGrid;
         internal int ResidentLocalLightCapacity => m_ResidentLocalLightCapacity;
         internal int CollectedLightCount => m_CollectedCount;
+        internal int CollectedAreaLightCount => m_CollectedAreaLightCount;
+        internal bool HasCollectedAreaLights => m_CollectedAreaLightCount > 0;
         internal int PunctualLightCount => m_PunctualLightCount;
         internal int AreaLightCount => m_AreaLightCount;
         internal int ClusterCount => m_ClusterCount;
@@ -134,6 +137,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_UseResidentLightGrid = false;
             m_ResidentLocalLightCapacity = 0;
             m_CollectedCount = 0;
+            m_CollectedAreaLightCount = 0;
             m_PunctualLightCount = 0;
             m_AreaLightCount = 0;
             m_ClusterCount = 0;
@@ -227,6 +231,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_UseResidentLightGrid = true;
             m_ResidentLocalLightCapacity = Mathf.Max(totalSlotCapacity, 1);
             m_CollectedCount = 0;
+            m_CollectedAreaLightCount = 0;
             m_PunctualLightCount = m_ResidentLocalLightCapacity;
             m_AreaLightCount = m_ResidentLocalLightCapacity;
 
@@ -346,6 +351,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 }
 
                 EnsureDescriptorCapacity(m_CollectedCount + 1);
+                if (isArea)
+                    m_CollectedAreaLightCount++;
                 m_CollectedDescriptors[m_CollectedCount++] = new VividVSMLocalLightDescriptor
                 {
                     LightEntityId = cand.lightEntityId,
@@ -384,6 +391,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_UseResidentLightGrid = false;
             m_ResidentLocalLightCapacity = 0;
             m_CollectedCount = 0;
+            m_CollectedAreaLightCount = 0;
             m_PunctualLightCount = 0;
             m_AreaLightCount = 0;
             if (lightData == null)
@@ -528,6 +536,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 EnsureDescriptorCapacity(m_CollectedCount + 1);
                 if (isArea)
                 {
+                    m_CollectedAreaLightCount++;
                     ref readonly VividLightData.AreaLightShadowMeta meta = ref lightData.areaLightShadowMeta[i];
                     ref readonly VividLightData.AreaLightData area = ref lightData.areaLights[i];
                     bool isTube = vsmLightType == VividVSMLightType.Tube;

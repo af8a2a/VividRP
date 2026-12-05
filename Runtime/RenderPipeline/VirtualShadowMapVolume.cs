@@ -94,6 +94,10 @@ namespace VividRP.Runtime
         public ClampedIntParameter virtualShadowMapSMRTRayCount = new(7, 0, 16);
         [Tooltip("UE fixed-step count for the whole ray. Traces from far to near with squared spacing, plus one sample at the receiver (at most N+1 positions). Coarse fallback can probe multiple page tables at each position.")]
         public ClampedIntParameter virtualShadowMapSMRTSamplesPerRay = new(8, 1, 32);
+        [Tooltip("UE r.Shadow.Virtual.SMRT.RayCountLocal: maximum SMRT rays per local light (default 4). Decoupled from directional ray count so multi-light scenes scale efficiently.")]
+        public ClampedIntParameter virtualShadowMapSMRTRayCountLocal = new(4, 1, 16);
+        [Tooltip("UE r.Shadow.Virtual.SMRT.SamplesPerRayLocal: fixed-step samples per local SMRT ray (default 4). Values 2 and 4 select statically unrolled GPU kernels.")]
+        public ClampedIntParameter virtualShadowMapSMRTSamplesPerRayLocal = new(4, 0, 16);
         [HideInInspector, Tooltip("Legacy world-length value. Replaced by SMRT Ray Length Scale times view distance.")]
         public ClampedFloatParameter virtualShadowMapSMRTMaxRayLength = new(10, 0.1f, 100);
         [Tooltip("UE directional ray length = this scale times distance from the view origin.")]

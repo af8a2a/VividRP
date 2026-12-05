@@ -143,6 +143,54 @@ VSMPunctualLightData VSMLoadPunctualLight(uint slot)
     return _VSMPunctualLights[slot];
 }
 
+// Compact 48-byte shadow-only punctual light view (skips color, volumetric*, rightWS, upWS, power).
+struct VSMLocalShadowPunctual
+{
+    float3 positionWS;
+    float  range;
+    float3 directionWS;
+    uint   lightType;
+    float  angleScale;
+    float  angleOffset;
+    float  shapeRadiusSquared;
+};
+
+VSMLocalShadowPunctual VSMLoadPunctualLightForShadow(uint slot)
+{
+    VSMLocalShadowPunctual o;
+    if (_VSMUseResidentLightGrid != 0)
+    {
+        VividLocalLightShadingGpuData s = _VSMResidentLocalLightShadingData[slot];
+        uint kind = VividGetLocalLightKind(s.typeAndFlags);
+        o.positionWS = s.positionWS;
+        o.range = s.range;
+        o.directionWS = s.directionWS;
+        o.lightType = kind;
+        if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+        {
+            o.angleScale = s.shapeParams.z;
+            o.angleOffset = s.shapeParams.w;
+            o.shapeRadiusSquared = s.shapeParams.y;
+        }
+        else
+        {
+            o.angleScale = 0.0;
+            o.angleOffset = 1.0;
+            o.shapeRadiusSquared = (kind == VIVID_LOCAL_LIGHT_KIND_BOX) ? 0.0 : s.shapeParams.y;
+        }
+        return o;
+    }
+    VSMPunctualLightData p = _VSMPunctualLights[slot];
+    o.positionWS = p.positionWS;
+    o.range = p.range;
+    o.directionWS = p.directionWS;
+    o.lightType = p.lightType;
+    o.angleScale = p.angleScale;
+    o.angleOffset = p.angleOffset;
+    o.shapeRadiusSquared = p.shapeRadiusSquared;
+    return o;
+}
+
 VSMAreaLightData VSMLoadAreaLight(uint slot)
 {
     if (_VSMUseResidentLightGrid != 0)

@@ -917,6 +917,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 indirectArgsBuffer,
                 system,
                 virtualTextureReady,
+                in virtualTextureBinding,
                 out Vector4 tessViewportSize);
 
             if (!swDispatched && !tessDispatched)
@@ -1058,6 +1059,7 @@ namespace VividRP.Runtime.RenderPass.Core
             GraphicsBuffer indirectArgsBuffer,
             VividGPUDrivenSystem system,
             bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding,
             out Vector4 viewportSize)
         {
             viewportSize = Vector4.zero;
@@ -1068,6 +1070,9 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 return false;
             }
+
+            if (system.UsesVirtualTexture && (!virtualTextureReady || !virtualTextureBinding.IsValid))
+                return false;
 
             IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms =
                 system.SceneData.DynamicSlabPrograms;
@@ -1115,6 +1120,7 @@ namespace VividRP.Runtime.RenderPass.Core
                         system,
                         in binding,
                         virtualTextureReady,
+                        in virtualTextureBinding,
                         out viewportSize))
                 {
                     anyDispatched = true;
@@ -1320,6 +1326,7 @@ namespace VividRP.Runtime.RenderPass.Core
             VividGPUDrivenSystem system,
             in VividDynamicSlabProgramBinding binding,
             bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding,
             out Vector4 viewportSize)
         {
             viewportSize = Vector4.zero;
@@ -1335,6 +1342,9 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 return false;
             }
+
+            if (system.UsesVirtualTexture && (!virtualTextureReady || !virtualTextureBinding.IsValid))
+                return false;
 
             VividGPUDrivenBufferSet sceneBuffers = system.BufferSet;
             if (sceneBuffers == null
@@ -1494,22 +1504,25 @@ namespace VividRP.Runtime.RenderPass.Core
                         1);
                 }
 
-                // 7. Bind read-only VirtualTexture space globals (height sampling without feedback UAVs)
-                //    and dispatch single-pass 64-bit atomic micro-triangle SW raster.
-                if (system.UsesVirtualTexture && virtualTextureReady)
-                {
-                    GPUDrivenVirtualTextureBindingUtility.BindReadOnlySpaceGlobals(
-                        cmd,
-                        m_VirtualTextureFrameData,
-                        m_VirtualTextureSpaceParams,
-                        m_VirtualTextureMipOffsets,
-                        m_VirtualTextureLayerFallbacks,
-                        m_FrameIndex,
-                        out _);
-                }
-
+                // 7. Bind read-only VirtualTexture resources directly to the TessRaster compute kernel
+                //    (height sampling without feedback UAVs) and dispatch single-pass 64-bit atomic SW raster.
                 using (new ProfilingScope(cmd, s_NaniteTessRasterSampler))
                 {
+                    if (system.UsesVirtualTexture
+                        && !GPUDrivenVirtualTextureBindingUtility.BindReadOnlySpaceToCompute(
+                            cmd,
+                            tessRasterCs,
+                            tessRasterKernel,
+                            in virtualTextureBinding,
+                            m_VirtualTextureSpaceParams,
+                            m_VirtualTextureMipOffsets,
+                            m_VirtualTextureLayerFallbacks,
+                            m_FrameIndex,
+                            m_VirtualTextureFrameData != null ? m_VirtualTextureFrameData.AdaptiveMipBias : 0.0f))
+                    {
+                        return false;
+                    }
+
                     BindTessRasterKernel(cmd, tessRasterCs, tessRasterKernel, sceneBuffers, visibleMeshletRenderRequestsBuffer, tessBuffers, viewportSize);
                     cmd.DispatchCompute(tessRasterCs, tessRasterKernel, tessBuffers.VisiblePatchesArgsBuffer, 0);
                 }

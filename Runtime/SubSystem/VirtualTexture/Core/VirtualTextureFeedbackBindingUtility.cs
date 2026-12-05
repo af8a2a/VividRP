@@ -131,6 +131,56 @@ namespace VividRP.Runtime
             cmd.SetGlobalInt(VirtualTextureShaderIDs._VTDebugMode, (int)VirtualTextureDebugMode.None);
         }
 
+        internal static bool BindReadOnlySpaceToCompute(
+            CommandBuffer cmd,
+            ComputeShader computeShader,
+            int kernelIndex,
+            in VirtualTextureSpaceBinding binding,
+            float[] spaceParams,
+            float[] mipOffsets,
+            Vector4[] layerFallbacks,
+            int frameIndex,
+            float adaptiveMipBias)
+        {
+            if (cmd == null || computeShader == null || kernelIndex < 0 || !binding.IsValid)
+                return false;
+
+            ClearArray(spaceParams);
+            ClearArray(mipOffsets);
+            ClearArray(layerFallbacks);
+
+            binding.ShaderParams.CopyTo(spaceParams);
+            CopyMipOffsets(binding.MipOffsets, mipOffsets);
+            CopyLayerFallbacks(binding.LayerFallbacks, layerFallbacks);
+
+            cmd.SetComputeBufferParam(
+                computeShader,
+                kernelIndex,
+                VirtualTextureShaderIDs._VTPageTable,
+                binding.PageTableBuffer);
+            BindPhysicalCachesToCompute(cmd, computeShader, kernelIndex, binding);
+            cmd.SetComputeFloatParams(computeShader, VirtualTextureShaderIDs._VTSpaceParams, spaceParams);
+            cmd.SetComputeFloatParams(computeShader, VirtualTextureShaderIDs._VTMipOffsets, mipOffsets);
+            cmd.SetComputeVectorArrayParam(computeShader, VirtualTextureShaderIDs._VTLayerFallbacks, layerFallbacks);
+            cmd.SetComputeIntParam(computeShader, VirtualTextureShaderIDs._VTFeedbackEnabled, 0);
+            cmd.SetComputeVectorParam(computeShader, VirtualTextureShaderIDs._VTFeedbackViewParams, Vector4.zero);
+            cmd.SetComputeIntParam(computeShader, VirtualTextureShaderIDs._VTFeedbackFrameIndex, frameIndex);
+            cmd.SetComputeIntParam(computeShader, VirtualTextureShaderIDs._VTFeedbackSampleRate, 1);
+            cmd.SetComputeIntParam(computeShader, VirtualTextureShaderIDs._VTFeedbackRequestCapacity, 0);
+            cmd.SetComputeIntParam(computeShader, VirtualTextureShaderIDs._VTFeedbackResidentHashCapacity, 0);
+            cmd.SetComputeFloatParam(
+                computeShader,
+                VirtualTextureShaderIDs._VTAdaptiveMipBias,
+                VirtualTextureSystem.ResolveAdaptiveMipBias(
+                    binding.SpaceId,
+                    adaptiveMipBias));
+            cmd.SetComputeIntParam(
+                computeShader,
+                VirtualTextureShaderIDs._VTDebugMode,
+                (int)VirtualTextureDebugMode.None);
+            return true;
+        }
+
         internal static bool BindFeedbackTargets(CommandBuffer cmd, in VirtualTextureSpaceBinding binding)
         {
             if (cmd == null || !binding.HasFeedback)
@@ -262,6 +312,28 @@ namespace VividRP.Runtime
                     ? physicalCaches[physicalGroup]
                     : null;
                 cmd.SetGlobalTexture(shaderIds[physicalGroup], cache != null ? cache : fallback);
+            }
+        }
+
+        private static void BindPhysicalCachesToCompute(
+            CommandBuffer cmd,
+            ComputeShader computeShader,
+            int kernelIndex,
+            in VirtualTextureSpaceBinding binding)
+        {
+            Texture2D fallback = binding.PhysicalCache;
+            var physicalCaches = binding.PhysicalCaches;
+            int[] shaderIds = VirtualTextureShaderIDs.PhysicalCaches;
+            for (int physicalGroup = 0; physicalGroup < shaderIds.Length; physicalGroup++)
+            {
+                Texture2D cache = physicalCaches != null && physicalGroup < physicalCaches.Count
+                    ? physicalCaches[physicalGroup]
+                    : null;
+                cmd.SetComputeTextureParam(
+                    computeShader,
+                    kernelIndex,
+                    shaderIds[physicalGroup],
+                    cache != null ? cache : fallback);
             }
         }
 

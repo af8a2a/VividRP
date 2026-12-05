@@ -1118,7 +1118,7 @@ namespace VividRP.Runtime
             if (m_LfvInstancesBuffer == null || !m_LfvInstancesBuffer.IsValid())
             {
                 ReleaseBuffer(ref m_LfvInstancesBuffer);
-                // 1:1 stride match with VividLocalFogVolumeGpuInstance (48 B) & HLSL VividLocalFogVolumePackedInstance.
+                // 1:1 stride match with VividLocalFogVolumeGpuInstance (64 B) & HLSL VividLocalFogVolumePackedInstance.
                 m_LfvInstancesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, LfvMaxInstances, VividLocalFogVolumeGpuInstance.Stride)
                 {
                     name = "VividLFVInstances"

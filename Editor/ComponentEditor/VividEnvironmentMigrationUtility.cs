@@ -190,14 +190,18 @@ namespace VividRP.Editor
 
                 var p = legacy.parameters;
                 var boxSize = p.scaleMode == VividLocalVolumetricFogScaleMode.Size ? p.size : legacy.transform.lossyScale;
-                var equivRadius = Mathf.Max(0.25f, (Mathf.Abs(boxSize.x) + Mathf.Abs(boxSize.y) + Mathf.Abs(boxSize.z)) / 6.0f);
-                var uniformScale = equivRadius / VividLocalFogVolume.BaseVolumeRadiusMeters;
-                go.transform.localScale = Vector3.one * uniformScale;
+                go.transform.localScale = Vector3.one;
 
                 var lfv = go.AddComponent<VividLocalFogVolume>();
+                lfv.shape = VividLocalFogVolumeShape.Box;
+                lfv.boxSize = new Vector3(
+                    Mathf.Max(0.05f, Mathf.Abs(boxSize.x)),
+                    Mathf.Max(0.05f, Mathf.Abs(boxSize.y)),
+                    Mathf.Max(0.05f, Mathf.Abs(boxSize.z)));
+                lfv.boxEdgeFade = 0.15f;
                 lfv.radialFogExtinction = Mathf.Max(0.0f, 1.0f / Mathf.Max(p.meanFreePath, 0.05f));
                 // UE5 LFV multiplies radial and height coverages: (1 - Tr) * (1 - Th).
-                // Keeping HeightFogExtinction > 0 with offset above the sphere (+2) yields full spherical radial fog.
+                // Keeping HeightFogExtinction > 0 with offset above the volume (+2) yields full uniform box fog.
                 lfv.heightFogExtinction = 1.0f;
                 lfv.heightFogFalloff = 100.0f;
                 lfv.heightFogOffset = 2.0f;

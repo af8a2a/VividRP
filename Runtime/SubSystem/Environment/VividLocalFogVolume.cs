@@ -4,18 +4,26 @@ using UnityEngine;
 
 namespace VividRP.Runtime
 {
+    public enum VividLocalFogVolumeShape
+    {
+        Sphere = 0,
+        Box = 1
+    }
+
     /// <summary>
-    /// Packed GPU instance payload matching UE 5.7.4 <c>FLocalFogVolumeGPUInstanceData</c>
-    /// (<c>LocalFogVolumeRendering.cpp:463-480</c>, <c>LocalFogVolumeCommon.ush:84-134</c>).
-    /// 48 bytes (3 x uint4):
-    /// - Data0: TranslatedWorldPos.xyz (fp32), UniformScaleMeters (fp32)
-    /// - Data1: Packed half2(XVec.xy), half2(XVec.z, YVec.x), half2(YVec.yz), 0
+    /// Packed GPU instance payload extending UE 5.7.4 <c>FLocalFogVolumeGPUInstanceData</c>
+    /// (<c>LocalFogVolumeRendering.cpp:463-480</c>, <c>LocalFogVolumeCommon.ush:84-134</c>)
+    /// with adjustable oriented Box support.
+    /// 64 bytes (4 x uint4, 1 cache line):
+    /// - Data0: TranslatedWorldPos.xyz (fp32), BoundingRadiusMeters (fp32)
+    /// - Data1: Packed half2(XVec.xy), half2(XVec.z, YVec.x), half2(YVec.yz), ShapeMode (0=Sphere, 1=Box)
     /// - Data2: R11G11B10F(RadialExt, HeightExt, SafeFalloff), R11G11B10F(Emissive.rgb), UNorm8888(Albedo.rgb, PhaseG), HeightFogOffset (fp32)
+    /// - Data3: InvHalfExtentsMeters.xyz (fp32), BoxEdgeFade (fp32)
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct VividLocalFogVolumeGpuInstance
     {
-        public const int Stride = 48;
+        public const int Stride = 64;
 
         public uint data0X;
         public uint data0Y;
@@ -31,12 +39,18 @@ namespace VividRP.Runtime
         public uint data2Y;
         public uint data2Z;
         public uint data2W;
+
+        public uint data3X;
+        public uint data3Y;
+        public uint data3Z;
+        public uint data3W;
     }
 
     /// <summary>
-    /// UE 5.7.4 <c>ULocalFogVolumeComponent</c>-aligned spherical local fog volume.
+    /// UE 5.7.4 <c>ULocalFogVolumeComponent</c>-aligned local fog volume supporting both
+    /// Sphere (UE5 default) and adjustable oriented Box shapes.
     /// Supports dual-path rendering: voxelized into VolumetricFog within VolumetricFogViewDistanceMeters
-    /// (receiving full VSM shadows and local lights) and analytically integrated in HeightFog beyond.
+    /// (receiving full VSM/GlobalSDF shadows and local lights) and analytically integrated in HeightFog beyond.
     /// </summary>
     [ExecuteAlways]
     [DisallowMultipleComponent]
@@ -49,14 +63,25 @@ namespace VividRP.Runtime
         private const float SafeFalloffThreshold = 1.0f;
         private const float FalloffScaleUI = 0.01f;
 
+        [Header("Shape")]
+        [Tooltip("Volume geometry shape: Sphere (UE5 default) or oriented adjustable Box.")]
+        public VividLocalFogVolumeShape shape = VividLocalFogVolumeShape.Sphere;
+
+        [Tooltip("Full box dimensions (Width, Height, Depth) in local meters when Shape is Box. Multiplied by Transform lossyScale.")]
+        public Vector3 boxSize = new Vector3(10.0f, 10.0f, 10.0f);
+
+        [Range(0.0f, 1.0f)]
+        [Tooltip("Normalized inward fade distance from box faces (0 = sharp box boundary, 1 = smooth fade from center to faces).")]
+        public float boxEdgeFade = 0.2f;
+
         [Header("Radial Fog Distribution")]
         [Min(0.0f)]
-        [Tooltip("Extinction coefficient at the center of the unit sphere (radial falloff 1 - r^2).")]
+        [Tooltip("Extinction coefficient at the center of the sphere (or interior of the box).")]
         public float radialFogExtinction = 1.0f;
 
         [Header("Height Fog Distribution")]
         [Min(0.0f)]
-        [Tooltip("Extinction coefficient at local height 0 inside the unit sphere.")]
+        [Tooltip("Extinction coefficient at local height 0 inside the unit volume (-1..+1 spans bottom to top).")]
         public float heightFogExtinction = 1.0f;
 
         [Min(1.0f)]
@@ -64,7 +89,7 @@ namespace VividRP.Runtime
         public float heightFogFalloff = 1000.0f;
 
         [Range(-2.0f, 2.0f)]
-        [Tooltip("Local vertical offset relative to the volume center in unit sphere space (-1..1 spans the sphere).")]
+        [Tooltip("Local vertical offset relative to the volume center in unit space (-1..1 spans the volume height).")]
         public float heightFogOffset = 0.0f;
 
         [Header("Shading")]
@@ -88,7 +113,7 @@ namespace VividRP.Runtime
         public bool IsContributing()
         {
             return (radialFogExtinction > 0.0f || heightFogExtinction > 0.0f)
-                && GetUniformScaleMeters() > 1e-4f;
+                && GetBoundingSphereRadiusMeters() > 1e-4f;
         }
 
         public float GetUniformScaleMeters()
@@ -98,19 +123,41 @@ namespace VividRP.Runtime
             return Mathf.Max(maxAbsScale * BaseVolumeRadiusMeters, 0.0f);
         }
 
+        public Vector3 GetWorldBoxSizeMeters()
+        {
+            var scale = transform.lossyScale;
+            return new Vector3(
+                Mathf.Max(boxSize.x, 0.01f) * Mathf.Max(Mathf.Abs(scale.x), 1e-4f),
+                Mathf.Max(boxSize.y, 0.01f) * Mathf.Max(Mathf.Abs(scale.y), 1e-4f),
+                Mathf.Max(boxSize.z, 0.01f) * Mathf.Max(Mathf.Abs(scale.z), 1e-4f));
+        }
+
+        public Vector3 GetBoxHalfExtentsMeters()
+        {
+            return GetWorldBoxSizeMeters() * 0.5f;
+        }
+
+        public float GetBoundingSphereRadiusMeters()
+        {
+            if (shape == VividLocalFogVolumeShape.Box)
+                return GetBoxHalfExtentsMeters().magnitude;
+
+            return GetUniformScaleMeters();
+        }
+
         public Vector4 GetCullingSphereRelativeToCamera(Vector3 cameraPositionWS)
         {
             var centerRelCam = transform.position - cameraPositionWS;
-            return new Vector4(centerRelCam.x, centerRelCam.y, centerRelCam.z, GetUniformScaleMeters());
+            return new Vector4(centerRelCam.x, centerRelCam.y, centerRelCam.z, GetBoundingSphereRadiusMeters());
         }
 
         /// <summary>
-        /// Packs this instance into UE 5.7.4's 48-byte <c>FLocalFogVolumeGPUInstanceData</c> layout
-        /// in camera-relative translated world space (meters).
+        /// Packs this instance into the 64-byte GPU layout in camera-relative translated world space (meters).
         /// </summary>
         public VividLocalFogVolumeGpuInstance PackGpuInstance(Vector3 cameraPositionWS)
         {
             var uniformScaleMeters = Mathf.Max(GetUniformScaleMeters(), 1e-4f);
+            var boundingRadiusMeters = Mathf.Max(GetBoundingSphereRadiusMeters(), 1e-4f);
             var safeFalloff = Mathf.Max(heightFogFalloff, SafeFalloffThreshold) * FalloffScaleUI;
 
             var translatedPos = transform.position - cameraPositionWS;
@@ -123,6 +170,24 @@ namespace VividRP.Runtime
             if (xVec.sqrMagnitude > 1e-32f) xVec.Normalize();
             if (yVec.sqrMagnitude > 1e-32f) yVec.Normalize();
 
+            Vector3 invHalfExtents;
+            float data0Scale;
+            if (shape == VividLocalFogVolumeShape.Box)
+            {
+                var halfExt = GetBoxHalfExtentsMeters();
+                invHalfExtents = new Vector3(
+                    1.0f / Mathf.Max(halfExt.x, 1e-4f),
+                    1.0f / Mathf.Max(halfExt.y, 1e-4f),
+                    1.0f / Mathf.Max(halfExt.z, 1e-4f));
+                data0Scale = boundingRadiusMeters;
+            }
+            else
+            {
+                var invR = 1.0f / uniformScaleMeters;
+                invHalfExtents = new Vector3(invR, invR, invR);
+                data0Scale = uniformScaleMeters;
+            }
+
             var albedoLin = fogAlbedo.linear;
             var emissiveLin = fogEmissive.linear;
 
@@ -131,17 +196,22 @@ namespace VividRP.Runtime
                 data0X = FloatAsUInt(translatedPos.x),
                 data0Y = FloatAsUInt(translatedPos.y),
                 data0Z = FloatAsUInt(translatedPos.z),
-                data0W = FloatAsUInt(uniformScaleMeters),
+                data0W = FloatAsUInt(data0Scale),
 
                 data1X = PackHalf2(xVec.x, xVec.y),
                 data1Y = PackHalf2(xVec.z, yVec.x),
                 data1Z = PackHalf2(yVec.y, yVec.z),
-                data1W = 0u,
+                data1W = (uint)shape,
 
                 data2X = PackR11G11B10F(Mathf.Max(0.0f, radialFogExtinction), Mathf.Max(0.0f, heightFogExtinction), safeFalloff),
                 data2Y = PackR11G11B10F(Mathf.Max(0.0f, emissiveLin.r), Mathf.Max(0.0f, emissiveLin.g), Mathf.Max(0.0f, emissiveLin.b)),
                 data2Z = PackUNorm8888(albedoLin.r, albedoLin.g, albedoLin.b, Mathf.Clamp(fogPhaseG, 0.0f, 0.999f)),
-                data2W = FloatAsUInt(heightFogOffset)
+                data2W = FloatAsUInt(heightFogOffset),
+
+                data3X = FloatAsUInt(invHalfExtents.x),
+                data3Y = FloatAsUInt(invHalfExtents.y),
+                data3Z = FloatAsUInt(invHalfExtents.z),
+                data3W = FloatAsUInt(Mathf.Clamp01(boxEdgeFade))
             };
         }
 
@@ -157,6 +227,10 @@ namespace VividRP.Runtime
 
         private void OnValidate()
         {
+            boxSize.x = Mathf.Max(0.05f, boxSize.x);
+            boxSize.y = Mathf.Max(0.05f, boxSize.y);
+            boxSize.z = Mathf.Max(0.05f, boxSize.z);
+            boxEdgeFade = Mathf.Clamp01(boxEdgeFade);
             radialFogExtinction = Mathf.Max(0.0f, radialFogExtinction);
             heightFogExtinction = Mathf.Max(0.0f, heightFogExtinction);
             heightFogFalloff = Mathf.Max(SafeFalloffThreshold, heightFogFalloff);
@@ -167,11 +241,24 @@ namespace VividRP.Runtime
 
         private void OnDrawGizmosSelected()
         {
+            Gizmos.color = new Color(0.55f, 0.85f, 1.0f, 0.45f);
+            if (shape == VividLocalFogVolumeShape.Box)
+            {
+                var worldSize = GetWorldBoxSizeMeters();
+                if (worldSize.sqrMagnitude <= 1e-6f)
+                    return;
+
+                var prevMatrix = Gizmos.matrix;
+                Gizmos.matrix = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one);
+                Gizmos.DrawWireCube(Vector3.zero, worldSize);
+                Gizmos.matrix = prevMatrix;
+                return;
+            }
+
             var radius = GetUniformScaleMeters();
             if (radius <= 0.0f)
                 return;
 
-            Gizmos.color = new Color(0.55f, 0.85f, 1.0f, 0.45f);
             Gizmos.DrawWireSphere(transform.position, radius);
         }
 

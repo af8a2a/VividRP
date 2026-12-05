@@ -1,4 +1,5 @@
 using UnityEditor;
+using UnityEditor.IMGUI.Controls;
 using UnityEngine;
 using VividRP.Runtime;
 
@@ -178,16 +179,79 @@ namespace VividRP.Editor
     [CustomEditor(typeof(VividLocalFogVolume))]
     internal sealed class VividLocalFogVolumeEditor : UnityEditor.Editor
     {
+        private readonly BoxBoundsHandle m_BoxBoundsHandle = new();
+
+        private SerializedProperty m_ShapeProp;
+        private SerializedProperty m_BoxSizeProp;
+        private SerializedProperty m_BoxEdgeFadeProp;
+        private SerializedProperty m_RadialFogExtinctionProp;
+        private SerializedProperty m_HeightFogExtinctionProp;
+        private SerializedProperty m_HeightFogFalloffProp;
+        private SerializedProperty m_HeightFogOffsetProp;
+        private SerializedProperty m_FogPhaseGProp;
+        private SerializedProperty m_FogAlbedoProp;
+        private SerializedProperty m_FogEmissiveProp;
+        private SerializedProperty m_FogSortPriorityProp;
+
+        private void OnEnable()
+        {
+            m_ShapeProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.shape));
+            m_BoxSizeProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.boxSize));
+            m_BoxEdgeFadeProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.boxEdgeFade));
+            m_RadialFogExtinctionProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.radialFogExtinction));
+            m_HeightFogExtinctionProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.heightFogExtinction));
+            m_HeightFogFalloffProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.heightFogFalloff));
+            m_HeightFogOffsetProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.heightFogOffset));
+            m_FogPhaseGProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.fogPhaseG));
+            m_FogAlbedoProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.fogAlbedo));
+            m_FogEmissiveProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.fogEmissive));
+            m_FogSortPriorityProp = serializedObject.FindProperty(nameof(VividLocalFogVolume.fogSortPriority));
+        }
+
         public override void OnInspectorGUI()
         {
             var lfv = (VividLocalFogVolume)target;
-            base.OnInspectorGUI();
+            serializedObject.Update();
+
+            using (new EditorGUI.DisabledScope(true))
+                EditorGUILayout.ObjectField("Script", MonoScript.FromMonoBehaviour(lfv), typeof(VividLocalFogVolume), false);
+
+            EditorGUILayout.PropertyField(m_ShapeProp);
+            var isBox = (VividLocalFogVolumeShape)m_ShapeProp.enumValueIndex == VividLocalFogVolumeShape.Box;
+            if (isBox)
+            {
+                EditorGUILayout.PropertyField(m_BoxSizeProp, new GUIContent("Box Size (m)"));
+                EditorGUILayout.PropertyField(m_BoxEdgeFadeProp, new GUIContent("Box Edge Fade"));
+            }
+
+            EditorGUILayout.PropertyField(
+                m_RadialFogExtinctionProp,
+                new GUIContent(isBox ? "Box Fog Extinction" : "Radial Fog Extinction"));
+
+            EditorGUILayout.PropertyField(m_HeightFogExtinctionProp);
+            EditorGUILayout.PropertyField(m_HeightFogFalloffProp);
+            EditorGUILayout.PropertyField(m_HeightFogOffsetProp);
+            EditorGUILayout.PropertyField(m_FogPhaseGProp);
+            EditorGUILayout.PropertyField(m_FogAlbedoProp);
+            EditorGUILayout.PropertyField(m_FogEmissiveProp);
+            EditorGUILayout.PropertyField(m_FogSortPriorityProp);
+
+            serializedObject.ApplyModifiedProperties();
 
             EditorGUILayout.Space(6);
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
                 EditorGUILayout.LabelField("Local Fog Volume Summary", EditorStyles.boldLabel);
-                EditorGUILayout.LabelField("World Sphere Radius", $"{lfv.GetUniformScaleMeters():F2} m  (Base = {VividLocalFogVolume.BaseVolumeRadiusMeters:F1} m * maxScale)");
+                if (lfv.shape == VividLocalFogVolumeShape.Box)
+                {
+                    var worldSize = lfv.GetWorldBoxSizeMeters();
+                    EditorGUILayout.LabelField("World Box Size", $"{worldSize.x:F2} x {worldSize.y:F2} x {worldSize.z:F2} m");
+                    EditorGUILayout.LabelField("Culling Radius", $"{lfv.GetBoundingSphereRadiusMeters():F2} m");
+                }
+                else
+                {
+                    EditorGUILayout.LabelField("World Sphere Radius", $"{lfv.GetUniformScaleMeters():F2} m  (Base = {VividLocalFogVolume.BaseVolumeRadiusMeters:F1} m * maxScale)");
+                }
                 EditorGUILayout.LabelField("Dual-Path Mode", "Voxelized in VolumetricFog near-field; analytical in HeightFog far-field.");
             }
         }
@@ -198,10 +262,46 @@ namespace VividRP.Editor
             if (lfv == null)
                 return;
 
+            var handleColor = new Color(0.45f, 0.85f, 1.0f, 0.85f);
+            if (lfv.shape == VividLocalFogVolumeShape.Box)
+            {
+                var worldSize = lfv.GetWorldBoxSizeMeters();
+                m_BoxBoundsHandle.center = Vector3.zero;
+                m_BoxBoundsHandle.size = worldSize;
+                m_BoxBoundsHandle.SetColor(handleColor);
+
+                var handleMatrix = Matrix4x4.TRS(lfv.transform.position, lfv.transform.rotation, Vector3.one);
+                using (new Handles.DrawingScope(handleColor, handleMatrix))
+                {
+                    EditorGUI.BeginChangeCheck();
+                    m_BoxBoundsHandle.DrawHandle();
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObjects(new Object[] { lfv, lfv.transform }, "Resize Box Local Fog Volume");
+
+                        var scale = lfv.transform.lossyScale;
+                        var invScaleX = 1.0f / Mathf.Max(Mathf.Abs(scale.x), 1e-4f);
+                        var invScaleY = 1.0f / Mathf.Max(Mathf.Abs(scale.y), 1e-4f);
+                        var invScaleZ = 1.0f / Mathf.Max(Mathf.Abs(scale.z), 1e-4f);
+
+                        lfv.boxSize = new Vector3(
+                            Mathf.Max(0.05f, m_BoxBoundsHandle.size.x * invScaleX),
+                            Mathf.Max(0.05f, m_BoxBoundsHandle.size.y * invScaleY),
+                            Mathf.Max(0.05f, m_BoxBoundsHandle.size.z * invScaleZ));
+
+                        if (m_BoxBoundsHandle.center.sqrMagnitude > 1e-10f)
+                            lfv.transform.position += lfv.transform.rotation * m_BoxBoundsHandle.center;
+
+                        EditorUtility.SetDirty(lfv);
+                    }
+                }
+                return;
+            }
+
             var center = lfv.transform.position;
             var currentRadius = lfv.GetUniformScaleMeters();
 
-            Handles.color = new Color(0.45f, 0.85f, 1.0f, 0.8f);
+            Handles.color = handleColor;
             EditorGUI.BeginChangeCheck();
             var newRadius = Handles.RadiusHandle(lfv.transform.rotation, center, currentRadius);
             if (EditorGUI.EndChangeCheck())

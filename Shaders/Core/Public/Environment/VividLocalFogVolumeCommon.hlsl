@@ -9,23 +9,31 @@
 // - Local vertical height axis is Unity +Y (RayStartU.y, RayDirU.y) instead of UE +Z.
 // - Unity HLSL column-major float3x3 stores inverse rotation rows; mul(PreTranslatedInvTransform, vec)
 //   transforms camera-relative world vectors into unit-sphere local space.
-// - StructuredBuffer<uint4> stores 3 x uint4 (48 B) per instance matching VividLocalFogVolumeGpuInstance.
+// - StructuredBuffer<VividLocalFogVolumePackedInstance> stores 4 x uint4 (64 B) per instance matching VividLocalFogVolumeGpuInstance,
+//   extending UE 5.7.4 Sphere LFV with oriented non-uniform Box shape + soft border fade.
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividHeightFogCommon.hlsl"
+
+#define VIVID_LFV_SHAPE_SPHERE 0u
+#define VIVID_LFV_SHAPE_BOX    1u
 
 struct VividLocalFogVolumePackedInstance
 {
     uint4 d0;
     uint4 d1;
     uint4 d2;
+    uint4 d3;
 };
 
 struct VividLocalFogVolumeGpuInstanceData
 {
     float3x3 PreTranslatedInvTransform;
     float3   TranslatedWorldPos; // Camera-relative world position (meters)
-    float    UniformScale;       // Sphere radius in meters
+    float    UniformScale;       // Sphere radius or Box bounding radius in meters
     float    UniformScaleInv;
+
+    uint     Shape;              // 0 = Sphere, 1 = Box
+    float    BoxEdgeFade;        // Normalized inward face fade [0..1] for Box
 
     float    RadialFogExtinction;
     float    HeightFogExtinction;
@@ -66,6 +74,38 @@ float4 VividUnpackUNorm8888(uint packed)
         (float)((packed >> 24u) & 0xFFu)) * (1.0f / 255.0f);
 }
 
+// Slab ray intersection against the unit cube [-1, +1]^3. Returns float2(-1, -1) on miss.
+float2 VividRayIntersectUnitBox(float3 rayOrigin, float3 rayDir)
+{
+    float3 safeDir = float3(
+        abs(rayDir.x) < 1e-6f ? (rayDir.x >= 0.0f ? 1e-6f : -1e-6f) : rayDir.x,
+        abs(rayDir.y) < 1e-6f ? (rayDir.y >= 0.0f ? 1e-6f : -1e-6f) : rayDir.y,
+        abs(rayDir.z) < 1e-6f ? (rayDir.z >= 0.0f ? 1e-6f : -1e-6f) : rayDir.z);
+    float3 invDir = rcp(safeDir);
+    float3 t0 = (-1.0f - rayOrigin) * invDir;
+    float3 t1 = ( 1.0f - rayOrigin) * invDir;
+    float3 tMin3 = min(t0, t1);
+    float3 tMax3 = max(t0, t1);
+    float tNear = max(max(tMin3.x, tMin3.y), tMin3.z);
+    float tFar  = min(min(tMax3.x, tMax3.y), tMax3.z);
+    if (tFar < max(tNear, 0.0f))
+        return float2(-1.0f, -1.0f);
+    return float2(max(tNear, 0.0f), max(tFar, 0.0f));
+}
+
+// Smooth inward face fade inside the unit cube [-1, +1]^3 (0 outside, 1 in core).
+float VividEvaluateUnitBoxFade(float3 unitSpacePos, float boxEdgeFade)
+{
+    float3 distToFace = 1.0f - abs(unitSpacePos);
+    if (any(distToFace <= 0.0f))
+        return 0.0f;
+    if (boxEdgeFade <= 1e-4f)
+        return 1.0f;
+    float3 f = saturate(distToFace * rcp(boxEdgeFade));
+    f = f * f * (3.0f - 2.0f * f);
+    return f.x * f.y * f.z;
+}
+
 VividLocalFogVolumeGpuInstanceData VividGetLocalFogVolumeGpuInstanceData(
     StructuredBuffer<VividLocalFogVolumePackedInstance> lfvInstancesBuffer,
     uint index)
@@ -76,10 +116,13 @@ VividLocalFogVolumeGpuInstanceData VividGetLocalFogVolumeGpuInstanceData(
     uint4 d0 = packedInst.d0;
     uint4 d1 = packedInst.d1;
     uint4 d2 = packedInst.d2;
+    uint4 d3 = packedInst.d3;
 
     data.TranslatedWorldPos = asfloat(d0.xyz);
     data.UniformScale = max(asfloat(d0.w), 1e-4f);
     data.UniformScaleInv = rcp(data.UniformScale);
+    data.Shape = d1.w;
+    data.BoxEdgeFade = saturate(asfloat(d3.w));
 
     float3 xVec;
     float3 yVec;
@@ -90,10 +133,14 @@ VividLocalFogVolumeGpuInstanceData VividGetLocalFogVolumeGpuInstanceData(
     yVec.yz = VividUnpackHalf2(d1.z);
     float3 zVec = cross(xVec, yVec);
 
+    float3 invExtents = data.Shape == VIVID_LFV_SHAPE_BOX
+        ? max(asfloat(d3.xyz), 1e-5f)
+        : data.UniformScaleInv.xxx;
+
     data.PreTranslatedInvTransform = float3x3(
-        xVec * data.UniformScaleInv,
-        yVec * data.UniformScaleInv,
-        zVec * data.UniformScaleInv);
+        xVec * invExtents.x,
+        yVec * invExtents.y,
+        zVec * invExtents.z);
 
     float3 extAndFalloff = VividUnpackR11G11B10F(d2.x);
     data.RadialFogExtinction = extAndFalloff.x;
@@ -110,12 +157,14 @@ VividLocalFogVolumeGpuInstanceData VividGetLocalFogVolumeGpuInstanceData(
     return data;
 }
 
-// Verbatim analytical sphere + exponential height integral from UE 5.7.4 LocalFogVolumeCommon.ush:166-291.
+// Verbatim analytical sphere + exponential height integral from UE 5.7.4 LocalFogVolumeCommon.ush:166-291,
+// extended with exact oriented non-uniform unit-box evaluation.
 VividLocalFogData VividLocalFogVolumeEvaluateAnalyticalIntegral(
     VividLocalFogVolumeGpuInstanceData fogInstance,
     float3 rayStartU,
     float3 rayDirU,
-    float rayLengthU)
+    float rayLengthU,
+    float metersPerUnit)
 {
     VividLocalFogData fogData;
     float radialOpticalDepth = 0.0f;
@@ -123,28 +172,50 @@ VividLocalFogData VividLocalFogVolumeEvaluateAnalyticalIntegral(
 
     if (fogInstance.RadialFogExtinction > 0.0f)
     {
-        float3 volumeCenterToRayO = rayStartU;
-        float b = dot(rayDirU, volumeCenterToRayO);
-        float c = dot(volumeCenterToRayO, volumeCenterToRayO) - 1.0f;
-        float h = b * b - c;
-
-        if (h >= 0.0f)
+        if (fogInstance.Shape == VIVID_LFV_SHAPE_BOX)
         {
-            h = sqrt(h);
-            float length0 = max(-b - h, 0.0f);
-            float length1 = min(max(-b + h, 0.0f), rayLengthU);
+            if (fogInstance.BoxEdgeFade <= 1e-4f)
+            {
+                radialOpticalDepth = fogInstance.RadialFogExtinction * rayLengthU;
+            }
+            else
+            {
+                // 4-point midpoint quadrature matches MaterialSetupCS smoothstep border fade.
+                float fadeAccum = 0.0f;
+                [unroll]
+                for (uint q = 0u; q < 4u; ++q)
+                {
+                    float tq = ((float)q + 0.5f) * 0.25f * rayLengthU;
+                    fadeAccum += VividEvaluateUnitBoxFade(rayStartU + rayDirU * tq, fogInstance.BoxEdgeFade);
+                }
+                radialOpticalDepth = fogInstance.RadialFogExtinction * (fadeAccum * 0.25f) * rayLengthU;
+            }
+        }
+        else
+        {
+            float3 volumeCenterToRayO = rayStartU;
+            float b = dot(rayDirU, volumeCenterToRayO);
+            float c = dot(volumeCenterToRayO, volumeCenterToRayO) - 1.0f;
+            float h = b * b - c;
 
-            const float length0Sqr = length0 * length0;
-            const float length1Sqr = length1 * length1;
-            float integral0 = -(c * length0 + b * length0Sqr + length0Sqr * length0 / 3.0f);
-            float integral1 = -(c * length1 + b * length1Sqr + length1Sqr * length1 / 3.0f);
-            radialOpticalDepth = max(0.0f, fogInstance.RadialFogExtinction * (integral1 - integral0) * (3.0f / 4.0f));
+            if (h >= 0.0f)
+            {
+                h = sqrt(h);
+                float length0 = max(-b - h, 0.0f);
+                float length1 = min(max(-b + h, 0.0f), rayLengthU);
+
+                const float length0Sqr = length0 * length0;
+                const float length1Sqr = length1 * length1;
+                float integral0 = -(c * length0 + b * length0Sqr + length0Sqr * length0 / 3.0f);
+                float integral1 = -(c * length1 + b * length1Sqr + length1Sqr * length1 / 3.0f);
+                radialOpticalDepth = max(0.0f, fogInstance.RadialFogExtinction * (integral1 - integral0) * (3.0f / 4.0f));
+            }
         }
     }
 
     if (fogInstance.HeightFogExtinction > 0.0f)
     {
-        // Unity Y-up vertical axis in unit sphere space (UE uses .z).
+        // Unity Y-up vertical axis in unit volume space (UE uses .z).
         float startHeight = rayStartU.y - fogInstance.HeightFogOffset;
 
         const float safeDirThreshold = 0.0001f;
@@ -159,14 +230,14 @@ VividLocalFogData VividLocalFogVolumeEvaluateAnalyticalIntegral(
         heightOpticalDepth = max(0.0f, heightOpticalDepth);
     }
 
-    // Coverage multiplication for soft spherical edges (UE reference path).
+    // Coverage multiplication for soft edges (UE reference path).
     float tr = exp(-radialOpticalDepth);
     float th = exp(-heightOpticalDepth);
     float tCombined = max(1.0f - (1.0f - tr) * (1.0f - th), 1e-7f);
     float opticalDepth = -log(tCombined);
 
-    // UniformScale is already in Unity meters (UE multiplies cm by CENTIMETER_TO_METER).
-    float transmittance = exp(-opticalDepth * fogInstance.UniformScale);
+    // Convert unit-space optical depth to world meters along this ray direction.
+    float transmittance = exp(-opticalDepth * metersPerUnit);
 
     fogData.Coverage = 1.0f - transmittance;
     fogData.IntegratedLuminanceFactor = fogData.Coverage;
@@ -217,12 +288,17 @@ float4 VividGetLFVInstanceContribution(
     // Camera origin in camera-relative world space is (0, 0, 0).
     float3 depthBufferPosU = mul(fogInstance.PreTranslatedInvTransform, depthBufferRelWorldPos - fogInstance.TranslatedWorldPos);
     float3 rayPosU = mul(fogInstance.PreTranslatedInvTransform, -fogInstance.TranslatedWorldPos);
-    float3 rayDirU = normalize(mul(fogInstance.PreTranslatedInvTransform, camRayRelWorldDir));
+    float3 rayDirUUnnorm = mul(fogInstance.PreTranslatedInvTransform, camRayRelWorldDir);
+    float invMetersPerUnit = max(length(rayDirUUnnorm), 1e-6f);
+    float metersPerUnit = rcp(invMetersPerUnit);
+    float3 rayDirU = rayDirUUnnorm * metersPerUnit;
 
-    float2 tsU = VividRayIntersectSphere(rayPosU, rayDirU, float4(0.0f, 0.0f, 0.0f, 1.0f));
+    float2 tsU = fogInstance.Shape == VIVID_LFV_SHAPE_BOX
+        ? VividRayIntersectUnitBox(rayPosU, rayDirU)
+        : VividRayIntersectSphere(rayPosU, rayDirU, float4(0.0f, 0.0f, 0.0f, 1.0f));
 
     // Clamp to global LFV start distance.
-    tsU = max(_LfvBehaviorParams.zz * fogInstance.UniformScaleInv, tsU);
+    tsU = max(_LfvBehaviorParams.zz * invMetersPerUnit, tsU);
 
     // Clamp to scene depth buffer distance.
     float3 viewToDepthU = depthBufferPosU - rayPosU;
@@ -235,7 +311,7 @@ float4 VividGetLFVInstanceContribution(
         {
             float cosAngle = dot(camRayRelWorldDir, _FogCameraForwardWS.xyz);
             float invCosAngle = cosAngle > 0.0001f ? rcp(cosAngle) : 0.0f;
-            float excludeDistU = _VolFogInvGridSize.w * invCosAngle * fogInstance.UniformScaleInv;
+            float excludeDistU = _VolFogInvGridSize.w * invCosAngle * invMetersPerUnit;
             tsU = max(tsU, excludeDistU);
         }
 
@@ -246,7 +322,8 @@ float4 VividGetLFVInstanceContribution(
                 fogInstance,
                 rayPosU + rayDirU * tsU.x,
                 rayDirU,
-                rayTracedLengthU);
+                rayTracedLengthU,
+                metersPerUnit);
 
             float dirShadow = 1.0f;
         #if defined(VIVID_LFV_USE_VSM_SHADOW)
@@ -289,9 +366,13 @@ float4 VividGetLFVInstanceContribution(
                         float tU = tShadow0 + shadowSegLenU * fracT;
                         float3 samplePosU = rayPosU + rayDirU * tU;
 
-                        float radialW = fogInstance.RadialFogExtinction > 0.0f
-                            ? fogInstance.RadialFogExtinction * saturate(1.0f - dot(samplePosU, samplePosU))
-                            : 0.0f;
+                        float radialW = 0.0f;
+                        if (fogInstance.RadialFogExtinction > 0.0f)
+                        {
+                            radialW = fogInstance.Shape == VIVID_LFV_SHAPE_BOX
+                                ? fogInstance.RadialFogExtinction * VividEvaluateUnitBoxFade(samplePosU, fogInstance.BoxEdgeFade)
+                                : fogInstance.RadialFogExtinction * saturate(1.0f - dot(samplePosU, samplePosU));
+                        }
                         float heightW = fogInstance.HeightFogExtinction > 0.0f
                             ? fogInstance.HeightFogExtinction * exp(clamp(-fogInstance.HeightFogFalloff * (samplePosU.y - fogInstance.HeightFogOffset), -80.0f, 80.0f))
                             : 0.0f;
@@ -301,7 +382,7 @@ float4 VividGetLFVInstanceContribution(
 
                         if (sampleWeight > 1e-5f)
                         {
-                            float3 sampleWorldPos = _FogCameraPositionWS.xyz + camRayRelWorldDir * (tU * fogInstance.UniformScale);
+                            float3 sampleWorldPos = _FogCameraPositionWS.xyz + camRayRelWorldDir * (tU * metersPerUnit);
                             float vis = VividSampleDirectionalVSMWorldSpace(sampleWorldPos, _LfvDirLightDir.xyz, 0.0f, 0.0f);
                             shadowWeightedSum += vis * sampleWeight;
                             weightSum += sampleWeight;

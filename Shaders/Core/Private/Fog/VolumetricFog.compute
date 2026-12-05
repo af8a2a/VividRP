@@ -237,16 +237,27 @@ void MaterialSetupCS(uint3 dispatchThreadId : SV_DispatchThreadID)
                 VividLocalFogVolumeGpuInstanceData fogInst = VividGetLocalFogVolumeGpuInstanceData(_LocalFogVolumeInstances, instanceIndex);
 
                 float3 unitSpacePos = mul(fogInst.PreTranslatedInvTransform, relWorldPos - fogInst.TranslatedWorldPos);
-                float distToCenter = length(unitSpacePos);
-                float sphereFade = saturate(1.0f - distToCenter);
-                if (sphereFade <= 0.0f)
-                    continue;
+                float lfvExtRadial = 0.0f;
+                if (fogInst.Shape == VIVID_LFV_SHAPE_BOX)
+                {
+                    float boxFade = VividEvaluateUnitBoxFade(unitSpacePos, fogInst.BoxEdgeFade);
+                    if (boxFade <= 0.0f)
+                        continue;
+                    lfvExtRadial = fogInst.RadialFogExtinction * boxFade;
+                }
+                else
+                {
+                    float distToCenter = length(unitSpacePos);
+                    float sphereFade = saturate(1.0f - distToCenter);
+                    if (sphereFade <= 0.0f)
+                        continue;
+                    // Verbatim UE 5.7.4 exponent 0.82 to match analytical sphere density integral.
+                    lfvExtRadial = fogInst.RadialFogExtinction * pow(sphereFade, 0.82f);
+                }
 
-                // Unity +Y vertical axis in unit sphere space.
+                // Unity +Y vertical axis in unit volume space.
                 float heightExpArg = clamp(-fogInst.HeightFogFalloff * (unitSpacePos.y - fogInst.HeightFogOffset), -80.0f, 80.0f);
                 float lfvExtHeight = fogInst.HeightFogExtinction * exp(heightExpArg);
-                // Verbatim UE 5.7.4 exponent 0.82 to match analytical sphere density integral.
-                float lfvExtRadial = fogInst.RadialFogExtinction * pow(sphereFade, 0.82f);
 
                 // Coverage-multiplication combined extinction: Sigma_T = -log(A - A*B + B).
                 float factorA = exp(-lfvExtHeight);

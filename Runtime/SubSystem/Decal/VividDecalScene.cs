@@ -456,7 +456,7 @@ namespace VividRP.Runtime.SubSystem.Decal
             }
 
             if (!effectiveBindless)
-                m_TextureArrayPool?.FlushPendingMipGeneration();
+                m_TextureArrayPool?.SyncAndFlushUploads();
 
             EnsureGpuBuffersAllocated();
             FlushDirtyUploads();

@@ -25,29 +25,27 @@ namespace VividRP.Runtime.SubSystem.Decal
 
         private static readonly int CopySourceTexId = Shader.PropertyToID("_DecalCopySourceTex");
 
-        private readonly struct SliceEntry
+        private struct SliceSlot
         {
-            public readonly uint SliceIndex;
-            public readonly uint LastUpdateCount;
-            public readonly bool IsNormalMap;
-
-            public SliceEntry(uint sliceIndex, uint lastUpdateCount, bool isNormalMap)
-            {
-                SliceIndex = sliceIndex;
-                LastUpdateCount = lastUpdateCount;
-                IsNormalMap = isNormalMap;
-            }
+            public Texture2D Texture;
+            public uint LastUpdateCount;
+            public int LastLoadedMipmapLevel;
+            public bool IsNormalMap;
+            public bool PendingUpload;
         }
 
         private sealed class ArrayBucket : IDisposable
         {
             public readonly GraphicsFormat Format;
             public readonly int Resolution;
-            public readonly Dictionary<EntityId, SliceEntry> Entries = new();
+            public readonly Dictionary<EntityId, uint> EntityToSlice = new();
+            public readonly List<SliceSlot> Slots = new();
             public RenderTexture TextureArray;
-            public int AllocatedSlices;
             public int Capacity;
+            public int PendingUploadCount;
             public bool MipsDirty;
+
+            public int AllocatedSlices => Slots.Count;
 
             public ArrayBucket(GraphicsFormat format, int resolution)
             {
@@ -60,20 +58,41 @@ namespace VividRP.Runtime.SubSystem.Decal
                 if (TextureArray != null && TextureArray.IsCreated() && Capacity >= requiredSlices)
                     return;
 
+                bool hadValidBacking = TextureArray != null && TextureArray.IsCreated();
                 int nextCapacity = Capacity > 0 ? Capacity : InitialSliceCapacity;
                 while (nextCapacity < requiredSlices && nextCapacity < MaxSliceCapacity)
                     nextCapacity = Mathf.Min(nextCapacity * 2, MaxSliceCapacity);
                 nextCapacity = Mathf.Clamp(Mathf.Max(nextCapacity, requiredSlices), InitialSliceCapacity, MaxSliceCapacity);
 
                 var nextRt = CreateTextureArray(Resolution, nextCapacity, Format);
-                if (TextureArray != null && TextureArray.IsCreated())
+                if (hadValidBacking)
                 {
                     int copySlices = Mathf.Min(AllocatedSlices, nextCapacity);
                     for (int s = 0; s < copySlices; ++s)
                     {
-                        Graphics.CopyTexture(TextureArray, s, nextRt, s);
+                        Graphics.CopyTexture(TextureArray, s, 0, nextRt, s, 0);
                     }
                     ReleaseRenderTexture(ref TextureArray);
+                    if (copySlices > 0)
+                        MipsDirty = true;
+                }
+                else
+                {
+                    if (TextureArray != null)
+                        ReleaseRenderTexture(ref TextureArray);
+
+                    // Backing GPU texture was lost/recreated (e.g. Editor cold boot, device reset,
+                    // layout/DPI change). Mark all previously registered slices for re-upload.
+                    for (int s = 0; s < Slots.Count; ++s)
+                    {
+                        SliceSlot slot = Slots[s];
+                        if (!slot.PendingUpload && slot.Texture != null)
+                        {
+                            slot.PendingUpload = true;
+                            Slots[s] = slot;
+                            PendingUploadCount++;
+                        }
+                    }
                 }
 
                 TextureArray = nextRt;
@@ -83,9 +102,10 @@ namespace VividRP.Runtime.SubSystem.Decal
             public void Dispose()
             {
                 ReleaseRenderTexture(ref TextureArray);
-                Entries.Clear();
-                AllocatedSlices = 0;
+                EntityToSlice.Clear();
+                Slots.Clear();
                 Capacity = 0;
+                PendingUploadCount = 0;
                 MipsDirty = false;
             }
         }
@@ -95,6 +115,7 @@ namespace VividRP.Runtime.SubSystem.Decal
         private RenderTexture m_DummyColorArray;
         private RenderTexture m_DummyLinearArray;
         private Material m_CopyMaterial;
+        private MaterialPropertyBlock m_UploadPropertyBlock;
         private CommandBuffer m_UploadCmd;
         private bool m_Disposed;
 
@@ -141,25 +162,27 @@ namespace VividRP.Runtime.SubSystem.Decal
         }
 
         /// <summary>
+        /// Validates RenderTexture array backing (recovering automatically from GPU RT loss),
+        /// uploads any pending or updated texture slices (retrying safely if Editor async shader
+        /// compilation had not finished on startup), and regenerates mipmaps once per dirty bucket.
+        /// Zero managed allocation on steady-state frames.
+        /// </summary>
+        public void SyncAndFlushUploads()
+        {
+            if (m_Disposed)
+                return;
+
+            SyncBucketUploads(m_ColorBucket);
+            SyncBucketUploads(m_LinearBucket);
+        }
+
+        /// <summary>
         /// Regenerates mipmaps once for any bucket that received new or updated texture slices.
         /// Zero work on steady frames.
         /// </summary>
         public void FlushPendingMipGeneration()
         {
-            if (m_Disposed)
-                return;
-
-            if (m_ColorBucket.MipsDirty && m_ColorBucket.TextureArray != null && m_ColorBucket.TextureArray.IsCreated())
-            {
-                m_ColorBucket.TextureArray.GenerateMips();
-                m_ColorBucket.MipsDirty = false;
-            }
-
-            if (m_LinearBucket.MipsDirty && m_LinearBucket.TextureArray != null && m_LinearBucket.TextureArray.IsCreated())
-            {
-                m_LinearBucket.TextureArray.GenerateMips();
-                m_LinearBucket.MipsDirty = false;
-            }
+            SyncAndFlushUploads();
         }
 
         public void Dispose()
@@ -178,6 +201,8 @@ namespace VividRP.Runtime.SubSystem.Decal
                 m_CopyMaterial = null;
             }
 
+            m_UploadPropertyBlock = null;
+
             if (m_UploadCmd != null)
             {
                 m_UploadCmd.Dispose();
@@ -194,15 +219,30 @@ namespace VividRP.Runtime.SubSystem.Decal
 
             EntityId id = texture.GetEntityId();
             uint updateCount = texture.updateCount;
+            int loadedMip = texture.loadedMipmapLevel;
 
-            if (bucket.Entries.TryGetValue(id, out SliceEntry existing))
+            if (bucket.EntityToSlice.TryGetValue(id, out uint existingSlice))
             {
-                if (existing.LastUpdateCount == updateCount && existing.IsNormalMap == isNormalMap)
-                    return existing.SliceIndex;
+                int idx = (int)existingSlice;
+                SliceSlot slot = bucket.Slots[idx];
+                bool needsUpload = slot.PendingUpload
+                    || !ReferenceEquals(slot.Texture, texture)
+                    || slot.LastUpdateCount != updateCount
+                    || slot.LastLoadedMipmapLevel != loadedMip
+                    || slot.IsNormalMap != isNormalMap;
 
-                UploadSliceToGpu(bucket, texture, existing.SliceIndex, isNormalMap);
-                bucket.Entries[id] = new SliceEntry(existing.SliceIndex, updateCount, isNormalMap);
-                return existing.SliceIndex;
+                if (needsUpload)
+                {
+                    if (!slot.PendingUpload)
+                        bucket.PendingUploadCount++;
+
+                    slot.Texture = texture;
+                    slot.IsNormalMap = isNormalMap;
+                    slot.PendingUpload = true;
+                    bucket.Slots[idx] = slot;
+                }
+
+                return existingSlice;
             }
 
             if (bucket.AllocatedSlices >= MaxSliceCapacity)
@@ -212,40 +252,146 @@ namespace VividRP.Runtime.SubSystem.Decal
 
             uint newSlice = (uint)bucket.AllocatedSlices;
             bucket.EnsureCapacity(bucket.AllocatedSlices + 1);
-            bucket.AllocatedSlices++;
-
-            UploadSliceToGpu(bucket, texture, newSlice, isNormalMap);
-            bucket.Entries[id] = new SliceEntry(newSlice, updateCount, isNormalMap);
+            bucket.Slots.Add(new SliceSlot
+            {
+                Texture = texture,
+                LastUpdateCount = updateCount,
+                LastLoadedMipmapLevel = loadedMip,
+                IsNormalMap = isNormalMap,
+                PendingUpload = true,
+            });
+            bucket.PendingUploadCount++;
+            bucket.EntityToSlice[id] = newSlice;
             return newSlice;
         }
 
-        private void UploadSliceToGpu(ArrayBucket bucket, Texture2D source, uint sliceIndex, bool isNormalMap)
+        private void SyncBucketUploads(ArrayBucket bucket)
+        {
+            int count = bucket.AllocatedSlices;
+            if (count == 0)
+                return;
+
+            // Recover automatically if Unity released the backing RenderTexture (cold startup,
+            // graphics device reset, DPI/layout change, UnloadUnusedAssets).
+            if (bucket.TextureArray == null || !bucket.TextureArray.IsCreated())
+            {
+                bucket.EnsureCapacity(count);
+            }
+
+            // Detect source texture reimports or mip-streaming upgrades without requiring material version bumps.
+            for (int i = 0; i < count; ++i)
+            {
+                SliceSlot slot = bucket.Slots[i];
+                Texture2D tex = slot.Texture;
+                if (tex == null)
+                    continue;
+
+                if (!slot.PendingUpload
+                    && (tex.updateCount != slot.LastUpdateCount || tex.loadedMipmapLevel != slot.LastLoadedMipmapLevel))
+                {
+                    slot.PendingUpload = true;
+                    bucket.Slots[i] = slot;
+                    bucket.PendingUploadCount++;
+                }
+            }
+
+            if (bucket.PendingUploadCount > 0)
+            {
+                for (int i = 0; i < count; ++i)
+                {
+                    SliceSlot slot = bucket.Slots[i];
+                    if (!slot.PendingUpload)
+                        continue;
+
+                    Texture2D tex = slot.Texture;
+                    if (tex == null)
+                    {
+                        slot.PendingUpload = false;
+                        bucket.Slots[i] = slot;
+                        bucket.PendingUploadCount = Mathf.Max(0, bucket.PendingUploadCount - 1);
+                        continue;
+                    }
+
+                    if (UploadSliceToGpu(bucket, tex, (uint)i, slot.IsNormalMap))
+                    {
+                        slot.LastUpdateCount = tex.updateCount;
+                        slot.LastLoadedMipmapLevel = tex.loadedMipmapLevel;
+                        slot.PendingUpload = false;
+                        bucket.Slots[i] = slot;
+                        bucket.PendingUploadCount = Mathf.Max(0, bucket.PendingUploadCount - 1);
+                    }
+                }
+            }
+
+            if (bucket.MipsDirty && bucket.TextureArray != null && bucket.TextureArray.IsCreated())
+            {
+                bucket.TextureArray.GenerateMips();
+                bucket.MipsDirty = false;
+            }
+        }
+
+        private bool UploadSliceToGpu(ArrayBucket bucket, Texture2D source, uint sliceIndex, bool isNormalMap)
         {
             if (bucket.TextureArray == null || !bucket.TextureArray.IsCreated() || source == null)
-                return;
+                return false;
 
             Material copyMat = GetOrCreateCopyMaterial();
             if (copyMat == null)
-                return;
+                return false;
 
+            int passIndex = isNormalMap ? PassCopyNormal : PassCopyColorOrLinear;
+
+#if UNITY_EDITOR
+            // On cold Editor startup, EditorSettings.asyncShaderCompilation can cause DrawProcedural
+            // to skip or render an empty dummy pass into our persistent RenderTexture array.
+            // Force synchronous compilation of this tiny hidden copy shader and verify readiness
+            // before marking the slice as uploaded.
+            bool prevAsyncCompilation = UnityEditor.ShaderUtil.allowAsyncCompilation;
+            UnityEditor.ShaderUtil.allowAsyncCompilation = false;
+            try
+            {
+                if (!UnityEditor.ShaderUtil.IsPassCompiled(copyMat, passIndex))
+                    UnityEditor.ShaderUtil.CompilePass(copyMat, passIndex);
+
+                if (!UnityEditor.ShaderUtil.IsPassCompiled(copyMat, passIndex))
+                    return false;
+
+                ExecuteSliceBlit(bucket, source, sliceIndex, copyMat, passIndex);
+            }
+            finally
+            {
+                UnityEditor.ShaderUtil.allowAsyncCompilation = prevAsyncCompilation;
+            }
+#else
+            ExecuteSliceBlit(bucket, source, sliceIndex, copyMat, passIndex);
+#endif
+
+            bucket.MipsDirty = true;
+            return true;
+        }
+
+        private void ExecuteSliceBlit(ArrayBucket bucket, Texture2D source, uint sliceIndex, Material copyMat, int passIndex)
+        {
             m_UploadCmd ??= new CommandBuffer { name = "VividDecalTextureArrayUpload" };
+            m_UploadPropertyBlock ??= new MaterialPropertyBlock();
             m_UploadCmd.Clear();
+            m_UploadPropertyBlock.Clear();
+            m_UploadPropertyBlock.SetTexture(CopySourceTexId, source);
 
             RenderTexture prevActive = RenderTexture.active;
-            m_UploadCmd.SetGlobalTexture(CopySourceTexId, source);
             m_UploadCmd.SetRenderTarget(bucket.TextureArray, 0, CubemapFace.Unknown, (int)sliceIndex);
             m_UploadCmd.SetViewport(new Rect(0.0f, 0.0f, bucket.Resolution, bucket.Resolution));
             m_UploadCmd.DrawProcedural(
                 Matrix4x4.identity,
                 copyMat,
-                isNormalMap ? PassCopyNormal : PassCopyColorOrLinear,
+                passIndex,
                 MeshTopology.Triangles,
                 3,
-                1);
+                1,
+                m_UploadPropertyBlock);
 
             Graphics.ExecuteCommandBuffer(m_UploadCmd);
             RenderTexture.active = prevActive;
-            bucket.MipsDirty = true;
         }
 
         private Material GetOrCreateCopyMaterial()

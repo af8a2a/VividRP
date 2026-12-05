@@ -19,6 +19,11 @@ namespace VividRP.Editor
 
         private SerializedProperty m_BoundProxy;
         private SerializedProperty m_BlendDistance;
+        private SerializedProperty m_Material;
+        private SerializedProperty m_Opacity;
+        private SerializedProperty m_DepthFade;
+        private SerializedProperty m_OverrideLayerMask;
+        private SerializedProperty m_DecalLayerMask;
         private SerializedProperty m_VirtualTextureAsset;
         private SerializedProperty m_DrawOrder;
         private SerializedProperty m_BaseColorTexture;
@@ -30,11 +35,17 @@ namespace VividRP.Editor
         private SerializedProperty m_Roughness;
 
         private SerializedBoundProxyShape m_SerializedShape;
+        private bool m_ShowLegacyInlineMaterial;
 
         private void OnEnable()
         {
             m_BoundProxy = serializedObject.FindProperty("m_BoundProxy");
             m_BlendDistance = serializedObject.FindProperty("m_BlendDistance");
+            m_Material = serializedObject.FindProperty("m_Material");
+            m_Opacity = serializedObject.FindProperty("m_Opacity");
+            m_DepthFade = serializedObject.FindProperty("m_DepthFade");
+            m_OverrideLayerMask = serializedObject.FindProperty("m_OverrideLayerMask");
+            m_DecalLayerMask = serializedObject.FindProperty("m_DecalLayerMask");
             m_VirtualTextureAsset = serializedObject.FindProperty("m_VirtualTextureAsset");
             m_DrawOrder = serializedObject.FindProperty("m_DrawOrder");
             m_BaseColorTexture = serializedObject.FindProperty("m_BaseColorTexture");
@@ -46,6 +57,7 @@ namespace VividRP.Editor
             m_Roughness = serializedObject.FindProperty("m_Roughness");
 
             m_SerializedShape = new SerializedBoundProxyShape(m_BoundProxy);
+            m_ShowLegacyInlineMaterial = m_Material != null && m_Material.objectReferenceValue == null;
         }
 
         public override void OnInspectorGUI()
@@ -56,15 +68,46 @@ namespace VividRP.Editor
             BoundProxyEditorUtility.DrawInspector(m_SerializedShape, showCenter: false);
             EditorGUILayout.PropertyField(m_BlendDistance);
 
-            EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Material", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(m_Material);
             EditorGUILayout.PropertyField(m_DrawOrder);
-            EditorGUILayout.PropertyField(
-                m_VirtualTextureAsset,
-                new GUIContent(
-                    "Virtual Texture Asset",
-                    "Combined BaseColor, Normal, and packed Metallic/Occlusion/Smoothness VVT used by the Terrain Runtime Virtual Texture decal technique."));
-            DrawVirtualTextureAssetValidation();
+            EditorGUILayout.PropertyField(m_Opacity);
+            EditorGUILayout.PropertyField(m_DepthFade);
+            EditorGUILayout.PropertyField(m_OverrideLayerMask);
+            if (m_OverrideLayerMask.boolValue || m_OverrideLayerMask.hasMultipleDifferentValues)
+            {
+                using (new EditorGUI.IndentLevelScope())
+                {
+                    EditorGUILayout.PropertyField(m_DecalLayerMask);
+                }
+            }
+
+            EditorGUILayout.Space();
+            bool hasMaterialAsset = !m_Material.hasMultipleDifferentValues && m_Material.objectReferenceValue != null;
+            if (!hasMaterialAsset)
+            {
+                EditorGUILayout.LabelField("Legacy Inline Material (Fallback when Material is null)", EditorStyles.boldLabel);
+                DrawLegacyInlineFields();
+            }
+            else
+            {
+                m_ShowLegacyInlineMaterial = EditorGUILayout.Foldout(
+                    m_ShowLegacyInlineMaterial,
+                    "Legacy Inline Material (Fallback when Material is null)",
+                    true);
+                if (m_ShowLegacyInlineMaterial)
+                {
+                    using (new EditorGUI.IndentLevelScope())
+                    {
+                        DrawLegacyInlineFields();
+                    }
+                }
+            }
+
+            serializedObject.ApplyModifiedProperties();
+        }
+
+        private void DrawLegacyInlineFields()
+        {
             EditorGUILayout.PropertyField(m_BaseColor);
             EditorGUILayout.PropertyField(m_BaseColorTexture);
             EditorGUILayout.PropertyField(m_NormalTexture);
@@ -72,8 +115,15 @@ namespace VividRP.Editor
             EditorGUILayout.PropertyField(m_MetallicTexture);
             EditorGUILayout.PropertyField(m_Roughness);
             EditorGUILayout.PropertyField(m_RoughnessTexture);
-
-            serializedObject.ApplyModifiedProperties();
+            if (m_VirtualTextureAsset.objectReferenceValue != null || m_VirtualTextureAsset.hasMultipleDifferentValues)
+            {
+                EditorGUILayout.PropertyField(
+                    m_VirtualTextureAsset,
+                    new GUIContent(
+                        "Virtual Texture Asset (Deprecated)",
+                        "Deprecated Terrain RVT decal asset retained for backward compatibility."));
+                DrawVirtualTextureAssetValidation();
+            }
         }
 
         private void DrawVirtualTextureAssetValidation()

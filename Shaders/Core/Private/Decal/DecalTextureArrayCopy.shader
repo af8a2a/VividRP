@@ -2,7 +2,6 @@ Shader "Hidden/VividRP/DecalTextureArrayCopy"
 {
     SubShader
     {
-        Tags { "RenderPipeline" = "VividRenderPipeline" }
         Cull Off
         ZWrite Off
         ZTest Always

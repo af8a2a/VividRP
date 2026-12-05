@@ -3,7 +3,12 @@
 
 // Phase 3: Unified Local Light (Point + Spot) One-Pass Projection & UE 5.7.4 Verbatim Local SMRT.
 // Ported from ReferenceVSM/VirtualShadowMapProjectionSpot.ush & VirtualShadowMapSMRTTemplate.ush.
-// Output: 4-bit x 32 local lights/pixel + blue-noise dithering packed into R32G32B32A32_UInt.
+// Output: 4-bit x 32 local lights/pixel + blue-noise dither packed into R32G32B32A32_UInt.
+
+// Unity DX12/DXC defines UNITY_COMPILER_DXC / UNITY_HW_SUPPORTS_WAVE rather than PLATFORM_SUPPORTS_WAVE_INTRINSICS.
+#if defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS) || defined(UNITY_COMPILER_DXC) || defined(UNITY_HW_SUPPORTS_WAVE)
+#define VIVID_VSM_LOCAL_WAVE_INTRINSICS 1
+#endif
 
 RWTexture2D<uint4> _VSMLocalShadowMaskBitsRW;
 
@@ -113,9 +118,8 @@ float3x3 VSMLocalGetTangentBasis(float3 tangentZ)
 // Analytic tangent-plane depth slope d(z)/d(u,v) in shadow UV space.
 // Mathematically identical to UE ComputeDepthSlopeLocalUV using TranslatedWorldToShadowUVNormalMatrix
 // without adding a 64-byte matrix to the 256-byte VividVSMProjection ABI.
-float2 ComputeDepthSlopeLocalUV(uint vsmId, float3 positionWS, float3 worldNormal)
+float2 ComputeDepthSlopeLocalUVFromProjection(VividVSMProjection proj, float3 positionWS, float3 worldNormal)
 {
-    VividVSMProjection proj = _VSMProjections[vsmId];
     float4 c = mul(proj.worldToShadow, float4(positionWS, 1.0));
     if (abs(c.w) <= 1e-8)
         return float2(0.0, 0.0);
@@ -139,23 +143,68 @@ float2 ComputeDepthSlopeLocalUV(uint vsmId, float3 positionWS, float3 worldNorma
         (duvz1.x * duvz2.z - duvz1.z * duvz2.x) * invDet);
 }
 
-// UE ComputeOptimalSlopeBiasLocal verbatim (VirtualShadowMapProjectionSpot.ush:29-49).
-float ComputeOptimalSlopeBiasLocal(uint vsmId, float3 positionWS, float2 depthSlopeUV, uint minMipLevel)
+float2 ComputeDepthSlopeLocalUV(uint vsmId, float3 positionWS, float3 worldNormal)
 {
-    VividVSMProjection proj = _VSMProjections[vsmId];
+    return ComputeDepthSlopeLocalUVFromProjection(_VSMProjections[vsmId], positionWS, worldNormal);
+}
+
+// Page-table-only mip resolution query for slope bias (never touches _VSMPhysicalPagePool).
+float QueryVirtualShadowMapLocalMipRes(VividVSMProjection proj, float2 shadowUV, uint requestedMipLevel)
+{
+    if (any(shadowUV < 0.0) || any(shadowUV >= 1.0))
+        return 0.0;
+
+    uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
+    if (VividVSMProjectionIsSinglePage(proj))
+    {
+        uint pageIndex = proj.addressing.x;
+        if (pageIndex >= (uint)_VSMPrototypePageTableEntryCount)
+            return 0.0;
+        uint entry = _VSMPrototypePageTable[pageIndex];
+        return (entry & VIVID_VSM_PAGE_TABLE_VALID) != 0u ? (float)pageSize : 0.0;
+    }
+
+    uint maxMip = max(proj.addressing.w, 1u) - 1u;
+    uint minMip = min(proj.meta.z, maxMip);
+    uint queryMip = clamp(requestedMipLevel, minMip, maxMip);
+    uint queryPages = VividVSMMipPagesPerAxis(proj.addressing.z, queryMip);
+    uint2 queryPage = min((uint2)(shadowUV * (float)queryPages), queryPages - 1u);
+    uint pageIndex = VividVSMCalcProjectionPageIndex(proj, queryMip, queryPage);
+    if (pageIndex >= (uint)_VSMPrototypePageTableEntryCount)
+        return 0.0;
+
+    uint entry = _VSMPrototypePageTable[pageIndex];
+    if ((entry & VIVID_VSM_PAGE_TABLE_VALID) == 0u)
+        return 0.0;
+
+    uint lodOffset = VividVSMPageTableLOD(entry);
+    uint resolvedMip = min(queryMip + lodOffset, maxMip);
+    uint resolvedPages = VividVSMMipPagesPerAxis(proj.addressing.z, resolvedMip);
+    return (float)(resolvedPages * pageSize);
+}
+
+// UE ComputeOptimalSlopeBiasLocal verbatim (VirtualShadowMapProjectionSpot.ush:29-49),
+// querying only the page table without issuing a discarded physical-pool texture load.
+float ComputeOptimalSlopeBiasLocalFromProjection(VividVSMProjection proj, float3 positionWS, float2 depthSlopeUV, uint minMipLevel)
+{
     float4 shadowUVz = mul(proj.worldToShadow, float4(positionWS, 1.0));
     if (shadowUVz.w <= 1e-8)
         return 0.0;
-    shadowUVz.xyz /= shadowUVz.w;
+    float2 shadowUV = shadowUVz.xy / shadowUVz.w;
 
-    VSMLocalSampleResult page = SampleVirtualShadowMapLocal(vsmId, shadowUVz.xy, max(minMipLevel, proj.meta.z));
-    if (!page.bValid || page.MipLevelDim <= 0.0)
+    float mipRes = QueryVirtualShadowMapLocalMipRes(proj, shadowUV, max(minMipLevel, proj.meta.z));
+    if (mipRes <= 0.0)
         return 0.0;
 
-    float2 texelCenter = float2(page.VirtualTexelAddress) + 0.5;
-    float2 texelCenterOffset = texelCenter - page.VirtualTexelAddressFloat;
-    float2 texelCenterOffsetUV = texelCenterOffset / page.MipLevelDim;
+    float2 vTexelF = shadowUV * mipRes;
+    float2 vTexel = min(floor(vTexelF), mipRes - 1.0);
+    float2 texelCenterOffsetUV = (vTexel + 0.5 - vTexelF) / mipRes;
     return 2.0 * max(0.0, dot(depthSlopeUV, texelCenterOffsetUV));
+}
+
+float ComputeOptimalSlopeBiasLocal(uint vsmId, float3 positionWS, float2 depthSlopeUV, uint minMipLevel)
+{
+    return ComputeOptimalSlopeBiasLocalFromProjection(_VSMProjections[vsmId], positionWS, depthSlopeUV, minMipLevel);
 }
 
 // UE ComputeShadowResolutionScale adapted to VividRP metres (0.1 cm -> 0.001 m).
@@ -370,7 +419,7 @@ VSMSMRTResult VSMShadowRayCastPointLight(
     uint endFaceId   = baseVsmId + VividVSMGetCubeFace(rayEndWS - lightPositionWS);
 
     VSMSMRTResult result;
-#if defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS)
+#if defined(VIVID_VSM_LOCAL_WAVE_INTRINSICS)
     bool anyCrossFace = WaveActiveAnyTrue(startFaceId != endFaceId);
 #else
     bool anyCrossFace = (startFaceId != endFaceId);
@@ -426,7 +475,7 @@ float SampleLocalLightHardVSM(
     float depthBias = 0.0;
     if (maxDepthBias > 0.0 && smSample.MipLevelDim > 0.0)
     {
-        float2 depthSlopeUV = ComputeDepthSlopeLocalUV(vsmId, positionWS, worldNormal);
+        float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromProjection(proj, positionWS, worldNormal);
         float2 texelCenterOffsetUV = (float2(smSample.VirtualTexelAddress) + 0.5 - smSample.VirtualTexelAddressFloat) / smSample.MipLevelDim;
         depthBias = min(maxDepthBias, 2.0 * max(0.0, dot(depthSlopeUV, texelCenterOffsetUV)));
     }
@@ -467,11 +516,10 @@ float TraceLocalLightVSM(
 
     const uint maxRayCount = (uint)clamp((int)_VSMLocalSMRTParameters.x, 1, 16);
     uint samplesPerRay = (uint)clamp((int)_VSMLocalSMRTParameters.y, 0, 16);
-    if (coneSin <= 1e-5)
-        samplesPerRay = 0u;
 
-    // Single-Page distant lights or hard-shadow settings use single-tap O(1) lookup.
-    if (isSinglePage || (maxRayCount <= 1u && samplesPerRay == 0u))
+    // Single-Page distant lights, point-source lights (zero sourceRadius), or hard-shadow settings
+    // use single-tap O(1) lookup instead of running the multi-ray SMRT loop.
+    if (isSinglePage || coneSin <= 1e-5 || samplesPerRay == 0u)
     {
 #if defined(VIVID_VSM_LOCAL_RECEIVER_DEBUG)
         g_VSMLocalDebugRays += 1u;
@@ -480,7 +528,7 @@ float TraceLocalLightVSM(
         return SampleLocalLightHardVSM(offsetVsmId, positionWS, worldNormal, viewDepth, mipLevel);
     }
 
-    const float2 depthSlopeUV = ComputeDepthSlopeLocalUV(offsetVsmId, positionWS, worldNormal);
+    const float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromProjection(proj, positionWS, worldNormal);
     const float shadowResolutionScale = ComputeShadowResolutionScaleLocal(proj, viewDepth);
     // Rough scaling from world units -> post projection depth (radially symmetric across cube faces).
     const float shadowDepthFunctionScale = abs(proj.projectionScales.w / distSq);
@@ -529,7 +577,7 @@ float TraceLocalLightVSM(
         float depthBias = 0.0;
         if (maxDepthBias > 0.0)
         {
-            depthBias = min(maxDepthBias, ComputeOptimalSlopeBiasLocal(offsetVsmId, rayStart, depthSlopeUV, mipLevel));
+            depthBias = min(maxDepthBias, ComputeOptimalSlopeBiasLocalFromProjection(proj, rayStart, depthSlopeUV, mipLevel));
         }
 
         VSMSMRTResult smrtResult;
@@ -565,7 +613,7 @@ float TraceLocalLightVSM(
         if (!smrtResult.bValidHit)
             ++rayMissCount;
 
-#if defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS)
+#if defined(VIVID_VSM_LOCAL_WAVE_INTRINSICS)
         if (maxRayCount > 1u && adaptiveRayCount > 0u)
         {
             if (i == 0u)
@@ -626,10 +674,8 @@ float TraceAreaLightVSM(
     uint samplesPerRay = (uint)clamp((int)_VSMLocalSMRTParameters.y, 0, 16);
     bool isRect = clippedArea.lightType == VIVID_VSM_AREA_TYPE_RECTANGLE;
     float maxExtent = isRect ? max(clippedArea.width, clippedArea.height) : clippedArea.width;
-    if (maxExtent <= 1e-5)
-        samplesPerRay = 0u;
 
-    if (isSinglePage || (maxRayCount <= 1u && samplesPerRay == 0u))
+    if (isSinglePage || maxExtent <= 1e-5 || samplesPerRay == 0u)
     {
 #if defined(VIVID_VSM_LOCAL_RECEIVER_DEBUG)
         g_VSMLocalDebugRays += 1u;
@@ -638,7 +684,7 @@ float TraceAreaLightVSM(
         return SampleLocalLightHardVSM(offsetVsmId, positionWS, worldNormal, viewDepth, mipLevel);
     }
 
-    const float2 depthSlopeUV = ComputeDepthSlopeLocalUV(offsetVsmId, positionWS, worldNormal);
+    const float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromProjection(proj, positionWS, worldNormal);
     const float shadowResolutionScale = ComputeShadowResolutionScaleLocal(proj, viewDepth);
     const float shadowDepthFunctionScale = abs(proj.projectionScales.w / distSq);
 
@@ -692,7 +738,7 @@ float TraceAreaLightVSM(
 
         float depthBias = 0.0;
         if (maxDepthBias > 0.0)
-            depthBias = min(maxDepthBias, ComputeOptimalSlopeBiasLocal(offsetVsmId, rayStart, depthSlopeUV, mipLevel));
+            depthBias = min(maxDepthBias, ComputeOptimalSlopeBiasLocalFromProjection(proj, rayStart, depthSlopeUV, mipLevel));
 
         VSMLocalSMRTSingleRayState rayState;
         VSMSMRTResult smrtResult = VSMShadowRayCastPointLight(
@@ -710,7 +756,7 @@ float TraceAreaLightVSM(
         if (!smrtResult.bValidHit)
             ++rayMissCount;
 
-#if defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS)
+#if defined(VIVID_VSM_LOCAL_WAVE_INTRINSICS)
         if (maxRayCount > 1u && adaptiveRayCount > 0u)
         {
             if (i == 0u)

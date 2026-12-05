@@ -1252,6 +1252,100 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void CreateOrBindMaterialProxies_TwoMeshesInDifferentFoldersSharingMaterialAndTexture_CreatesSingleVgmatAndSingleSvtWithNoAssetStreams()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempM4DedupGuardTest_" + System.Guid.NewGuid().ToString("N");
+            GameObject goA = null;
+            GameObject goB = null;
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                AssetDatabase.CreateFolder(tempFolder, "Materials");
+                AssetDatabase.CreateFolder(tempFolder, "MeshesA");
+                AssetDatabase.CreateFolder(tempFolder, "MeshesB");
+
+                string texPath = $"{tempFolder}/Materials/SharedAlbedo.png";
+                WriteSolidTestPng(texPath, new Color32(180, 120, 90, 255));
+                AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+                var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(texPath);
+                Assert.That(tex, Is.Not.Null);
+
+                var mat = new Material(shader);
+                mat.SetTexture("_BaseMap", tex);
+                AssetDatabase.CreateAsset(mat, $"{tempFolder}/Materials/SharedBrick.mat");
+
+                var primA = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var meshA = Object.Instantiate(primA.GetComponent<MeshFilter>().sharedMesh);
+                Object.DestroyImmediate(primA);
+                meshA.name = "WallA";
+                AssetDatabase.CreateAsset(meshA, $"{tempFolder}/MeshesA/WallA.asset");
+
+                var primB = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var meshB = Object.Instantiate(primB.GetComponent<MeshFilter>().sharedMesh);
+                Object.DestroyImmediate(primB);
+                meshB.name = "WallB";
+                AssetDatabase.CreateAsset(meshB, $"{tempFolder}/MeshesB/WallB.asset");
+                AssetDatabase.SaveAssets();
+
+                VividStaticMesh staticA = VividStaticMeshImporter.CreateOrLoadForMesh(meshA, 1.0f);
+                VividStaticMesh staticB = VividStaticMeshImporter.CreateOrLoadForMesh(meshB, 1.0f);
+                Assert.That(staticA, Is.Not.Null);
+                Assert.That(staticB, Is.Not.Null);
+
+                goA = new GameObject("WallA_GO");
+                var rendererA = goA.AddComponent<MeshletRenderer>();
+                rendererA.SetStaticMesh(staticA, clearLegacyReferences: true);
+                rendererA.SetSourceMaterials(new[] { mat });
+
+                goB = new GameObject("WallB_GO");
+                var rendererB = goB.AddComponent<MeshletRenderer>();
+                rendererB.SetStaticMesh(staticB, clearLegacyReferences: true);
+                rendererB.SetSourceMaterials(new[] { mat });
+
+                GPUDrivenMaterialProxyBindingResult bindA = GPUDrivenMaterialProxyEditorUtility.CreateOrBindMaterialProxies(rendererA);
+                GPUDrivenMaterialProxyBindingResult bindB = GPUDrivenMaterialProxyEditorUtility.CreateOrBindMaterialProxies(rendererB);
+                Assert.That(bindA.Success, Is.True, bindA.ErrorMessage);
+                Assert.That(bindB.Success, Is.True, bindB.ErrorMessage);
+
+                GPUDrivenMaterialProxy proxyA = rendererA.GetMaterialProxy(0);
+                GPUDrivenMaterialProxy proxyB = rendererB.GetMaterialProxy(0);
+                Assert.That(proxyA, Is.Not.Null);
+                Assert.That(proxyB, Is.EqualTo(proxyA));
+                Assert.That(VividGPUDrivenMaterialImporter.IsDeclarativeProxy(proxyA, out string vgmatPath), Is.True);
+                Assert.That(vgmatPath, Does.StartWith($"{tempFolder}/Materials/GPUDrivenGenerated/MaterialProxy/"));
+
+                bool builtVt = GPUDrivenMaterialProxyEditorUtility.BuildOrRefreshStreamedVirtualTexture(
+                    proxyA,
+                    out _,
+                    out _,
+                    out string vtError,
+                    skipIfUpToDate: true);
+                Assert.That(builtVt, Is.True, vtError);
+
+                string[] vgmatFiles = System.IO.Directory.GetFiles(tempFolder, "*.vgmat", System.IO.SearchOption.AllDirectories);
+                string[] legacyProxyFiles = System.IO.Directory.GetFiles(tempFolder, "*_GPUDriven.asset", System.IO.SearchOption.AllDirectories);
+                string[] svtFiles = System.IO.Directory.GetFiles(tempFolder, "*.vividvt", System.IO.SearchOption.AllDirectories);
+                string[] streamFiles = System.IO.Directory.GetFiles(tempFolder, "*.vividvt.stream", System.IO.SearchOption.AllDirectories);
+
+                Assert.That(vgmatFiles.Length, Is.EqualTo(1));
+                Assert.That(legacyProxyFiles, Is.Empty);
+                Assert.That(svtFiles.Length, Is.EqualTo(1));
+                Assert.That(streamFiles, Is.Empty, "VT streams must live in Library/ DDC, never under Assets/.");
+            }
+            finally
+            {
+                if (goA != null)
+                    Object.DestroyImmediate(goA);
+                if (goB != null)
+                    Object.DestroyImmediate(goB);
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
         public void MeshSdfImporter_BakeScene_AutomaticallyCreatesSceneSurfaceCache()
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)

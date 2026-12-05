@@ -9,6 +9,8 @@ Enforces deterministic rules that were previously prose-only in AGENTS.md:
   - test-scope-policy: Ban *PassNodeTests.cs and shader source text-grep tests in Tests/Editor/.
   - doc-links: Local markdown links in agent/index docs must resolve and must not target Temp~/.
   - unity-meta-orphan: Every tracked .meta file must have a matching asset or directory.
+  - no-asset-vt-streams: Ban new .vividvt.stream binaries inside Packages/ (and optionally Assets/ via --check-project-assets).
+  - no-legacy-svt-path-hardcoding: Ban hardcoded legacy SVT/Bin folder paths and StreamedVirtualTextureBinaryFolderName regressions.
 """
 
 from __future__ import annotations
@@ -67,6 +69,20 @@ COMPILER_TEST_ALLOWLIST = frozenset({
     "Tests/Editor/SubSystem/GPUDriven/MaterialSurfaceHlslBackendTests.cs",
     "Tests/Editor/SubSystem/GPUDriven/VividSlabShaderImporterTests.cs",
 })
+
+LEGACY_VT_STREAM_BASELINE = frozenset({
+    "Samples/SurfaceCacheCornellBox/GPUDrivenGenerated/SVT/Bin/Layered Panel_79db4ea6c8f298443b256785b78709ac_0000000000200B20_GPUDriven_Surface.vividvt.stream",
+})
+
+LEGACY_SVT_PATH_TEST_ALLOWLIST = frozenset({
+    "Tests/Editor/SubSystem/VirtualTexture/VividVirtualTextureAssetBuilderTests.cs",
+})
+
+BANNED_LEGACY_SVT_PATH_TOKENS = (
+    "SVT/Bin",
+    "SVT\\\\Bin",
+    "StreamedVirtualTextureBinaryFolderName",
+)
 
 AGENT_DOC_GLOBS = (
     "AGENTS.md",
@@ -471,14 +487,101 @@ def check_unity_meta_orphans(root: Path) -> list[Finding]:
     return findings
 
 
+def check_no_asset_vt_streams(
+    root: Path,
+    strict_baseline: bool = False,
+    check_project_assets: bool = False,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    skip = frozenset({".git", "Temp~", "Library", "obj", "bin"})
+    for current, _, files in _walk_no_follow(root, skip):
+        for fn in files:
+            if not fn.lower().endswith(".vividvt.stream"):
+                continue
+            rel = _rel_posix(current / fn, root)
+            if not strict_baseline and rel in LEGACY_VT_STREAM_BASELINE:
+                continue
+            findings.append(
+                Finding(
+                    rule="no-asset-vt-streams",
+                    severity="error",
+                    path=rel,
+                    line=1,
+                    message="Generated .vividvt.stream binary must not live inside Packages/.",
+                    fix="Reimport the owning .vividvt so its stream is stored in Library/VividRP/VTCache/ DDC and delete this binary.",
+                )
+            )
+
+    if check_project_assets:
+        project_root = root.parent.parent
+        assets_dir = project_root / "Assets"
+        if assets_dir.is_dir():
+            for current, _, files in _walk_no_follow(assets_dir, skip):
+                for fn in files:
+                    if not fn.lower().endswith(".vividvt.stream"):
+                        continue
+                    rel = _rel_posix(current / fn, project_root)
+                    findings.append(
+                        Finding(
+                            rule="no-asset-vt-streams",
+                            severity="error",
+                            path=rel,
+                            line=1,
+                            message="Generated .vividvt.stream binary must not live inside Assets/.",
+                            fix="Run 'VividRP/GPUDriven/Audit & Clean Orphan Generated Assets' or reimport the owning .vividvt into Library/ DDC.",
+                        )
+                    )
+    return findings
+
+
+def check_no_legacy_svt_path_hardcoding(root: Path, strict_baseline: bool = False) -> list[Finding]:
+    findings: list[Finding] = []
+    for sub in ("Runtime", "Editor", "Tests"):
+        sub_root = root / sub
+        if not sub_root.is_dir():
+            continue
+        for current, _, files in _walk_no_follow(sub_root, frozenset({"bin", "obj"})):
+            for fn in files:
+                if not fn.endswith(".cs"):
+                    continue
+                fp = current / fn
+                rel = _rel_posix(fp, root)
+                if not strict_baseline and rel in LEGACY_SVT_PATH_TEST_ALLOWLIST:
+                    continue
+                text = fp.read_text(encoding="utf-8-sig", errors="replace")
+                for line_no, line_text in enumerate(text.splitlines(), 1):
+                    for token in BANNED_LEGACY_SVT_PATH_TOKENS:
+                        if token in line_text:
+                            findings.append(
+                                Finding(
+                                    rule="no-legacy-svt-path-hardcoding",
+                                    severity="error",
+                                    path=rel,
+                                    line=line_no,
+                                    message=f"Legacy SVT binary folder reference '{token}' is banned.",
+                                    fix="Store VT stream payloads in Library/VividRP/VTCache/ via VividVirtualTextureDdcCache instead of hardcoding SVT/Bin paths.",
+                                )
+                            )
+    return findings
+
+
 ALL_RULES = {
-    "no-reparse-points": lambda root, strict: check_no_reparse_points(root),
-    "hlsli-ban": lambda root, strict: check_hlsli_ban(root, strict_baseline=strict),
-    "gpu-struct-layout": lambda root, strict: check_gpu_struct_layout(root),
-    "package-path-canonical": lambda root, strict: check_package_paths(root, strict_baseline=strict),
-    "test-scope-policy": lambda root, strict: check_test_scope_policy(root),
-    "doc-links": lambda root, strict: check_doc_links(root),
-    "unity-meta-orphan": lambda root, strict: check_unity_meta_orphans(root),
+    "no-reparse-points": lambda root, strict, check_assets: check_no_reparse_points(root),
+    "hlsli-ban": lambda root, strict, check_assets: check_hlsli_ban(root, strict_baseline=strict),
+    "gpu-struct-layout": lambda root, strict, check_assets: check_gpu_struct_layout(root),
+    "package-path-canonical": lambda root, strict, check_assets: check_package_paths(root, strict_baseline=strict),
+    "test-scope-policy": lambda root, strict, check_assets: check_test_scope_policy(root),
+    "doc-links": lambda root, strict, check_assets: check_doc_links(root),
+    "unity-meta-orphan": lambda root, strict, check_assets: check_unity_meta_orphans(root),
+    "no-asset-vt-streams": lambda root, strict, check_assets: check_no_asset_vt_streams(
+        root,
+        strict_baseline=strict,
+        check_project_assets=check_assets,
+    ),
+    "no-legacy-svt-path-hardcoding": lambda root, strict, check_assets: check_no_legacy_svt_path_hardcoding(
+        root,
+        strict_baseline=strict,
+    ),
 }
 
 
@@ -486,11 +589,12 @@ def run_checks(
     root: Path,
     rules: Iterable[str] | None = None,
     strict_baseline: bool = False,
+    check_project_assets: bool = False,
 ) -> dict:
     selected = list(rules) if rules else list(ALL_RULES.keys())
     findings: list[Finding] = []
     for name in selected:
-        findings.extend(ALL_RULES[name](root, strict_baseline))
+        findings.extend(ALL_RULES[name](root, strict_baseline, check_project_assets))
     return {
         "ok": len(findings) == 0,
         "root": str(root),
@@ -520,12 +624,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Also report documented pre-existing legacy baseline items.",
     )
     parser.add_argument(
+        "--check-project-assets",
+        action="store_true",
+        help="Also scan the containing Unity project's Assets/ folder for forbidden .vividvt.stream binaries.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON report.",
     )
     args = parser.parse_args(argv)
-    report = run_checks(args.root.resolve(), rules=args.rule, strict_baseline=args.strict_baseline)
+    report = run_checks(
+        args.root.resolve(),
+        rules=args.rule,
+        strict_baseline=args.strict_baseline,
+        check_project_assets=args.check_project_assets,
+    )
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

@@ -11,16 +11,15 @@ namespace VividRP.Editor.GPUDriven
         internal const string MeshletAssetFolderName = "MeshletAsset";
         internal const string StaticMeshFolderName = "StaticMesh";
         internal const string StreamedVirtualTextureFolderName = "SVT";
-        internal const string StreamedVirtualTextureBinaryFolderName = "Bin";
 
         internal static string EnsureMaterialProxyFolder(string sourceFolder)
         {
-            return EnsureGeneratedTree(sourceFolder) + "/" + MaterialProxyFolderName;
+            return EnsureFolder(EnsureGeneratedRoot(sourceFolder), MaterialProxyFolderName);
         }
 
         internal static string EnsureMeshletAssetFolder(string sourceFolder)
         {
-            return EnsureGeneratedTree(sourceFolder) + "/" + MeshletAssetFolderName;
+            return EnsureFolder(EnsureGeneratedRoot(sourceFolder), MeshletAssetFolderName);
         }
 
         internal static string EnsureMeshSdfFolder(string sourceFolder)
@@ -48,13 +47,6 @@ namespace VividRP.Editor.GPUDriven
             }
 
             return proxyFolder;
-        }
-
-        private static string EnsureGeneratedTree(string sourceFolder)
-        {
-            string generatedRoot = EnsureGeneratedRoot(sourceFolder);
-            EnsureGeneratedTreeAtRoot(generatedRoot);
-            return generatedRoot;
         }
 
         private static string EnsureGeneratedRoot(string sourceFolder)
@@ -91,13 +83,6 @@ namespace VividRP.Editor.GPUDriven
             }
 
             return string.Empty;
-        }
-
-        private static void EnsureGeneratedTreeAtRoot(string generatedRoot)
-        {
-            EnsureFolder(generatedRoot, MaterialProxyFolderName);
-            EnsureFolder(generatedRoot, MeshletAssetFolderName);
-            EnsureFolder(generatedRoot, StreamedVirtualTextureFolderName);
         }
 
         private static string EnsureFolder(string parentFolder, string folderName)

@@ -101,19 +101,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             Debug.Log($"Building meshlets for {ctx.assetPath} took {timer.Elapsed.TotalMilliseconds:F3} ms.", meshletCollection);
         }
 
-        [MenuItem("Assets/Create/VividRP/Meshlet Collection")]
-        private static void CreateNewAsset(MenuCommand menuCommand)
-        {
-            string[] createdAssetPaths = CreateAssetsForSelection(Selection.objects);
-            if (createdAssetPaths.Length > 0)
-            {
-                Selection.activeObject = AssetDatabase.LoadAssetAtPath<VividMeshletCollectionAsset>(createdAssetPaths[^1]);
-                return;
-            }
-
-            ProjectWindowUtil.CreateAssetWithTextContent("New Meshlet Collection." + Extension, string.Empty);
-        }
-
+        // Legacy creation menu ("Assets/Create/VividRP/Meshlet Collection") retired in Milestone 4:
+        // unified VividStaticMesh (.vstaticmesh) is now the sole creation entry point.
         internal static string[] CreateAssetsForSelection(IEnumerable<Object> selection)
         {
             var createdAssetPaths = new List<string>();

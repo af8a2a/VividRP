@@ -273,13 +273,14 @@ namespace VividRP.Editor.GPUDriven
                     failed++;
             }
 
+            const string legacyStreamBinaryFolderName = "Bin";
             foreach (string dir in candidateEmptyDirs)
             {
                 if (!Directory.Exists(dir))
                     continue;
                 if (!string.Equals(
                         Path.GetFileName(dir),
-                        GPUDrivenGeneratedAssetPathUtility.StreamedVirtualTextureBinaryFolderName,
+                        legacyStreamBinaryFolderName,
                         StringComparison.OrdinalIgnoreCase))
                 {
                     continue;

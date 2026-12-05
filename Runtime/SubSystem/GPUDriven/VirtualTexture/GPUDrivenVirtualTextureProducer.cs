@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -34,9 +35,200 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         private static readonly int s_MaskFallbackId = Shader.PropertyToID("_VTMaskFallback");
         private static readonly int s_HeightFallbackId = Shader.PropertyToID("_VTHeightFallback");
 
+        private readonly struct SharedProducerKey : IEquatable<SharedProducerKey>
+        {
+            internal SharedProducerKey(VividVirtualTextureAsset asset)
+            {
+                AssetId = asset != null ? asset.GetEntityId() : EntityId.None;
+                ContentVersion = asset != null ? asset.ContentVersion : 0u;
+            }
+
+            private EntityId AssetId { get; }
+
+            private uint ContentVersion { get; }
+
+            public bool Equals(SharedProducerKey other)
+            {
+                return AssetId == other.AssetId && ContentVersion == other.ContentVersion;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is SharedProducerKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                return HashCode.Combine(AssetId, ContentVersion);
+            }
+        }
+
+        private sealed class SharedProducerSlot
+        {
+            internal readonly int SlotId;
+            internal readonly SharedProducerKey Key;
+            internal readonly VividVirtualTextureAsset Asset;
+            internal readonly VirtualTextureSpaceDesc LocalDesc;
+            internal readonly VividVirtualTextureAssetProducer Producer;
+            internal int EntryRefCount;
+            internal bool RetireBegun;
+
+            internal SharedProducerSlot(
+                int slotId,
+                SharedProducerKey key,
+                VividVirtualTextureAsset asset,
+                in VirtualTextureSpaceDesc localDesc,
+                VividVirtualTextureAssetProducer producer)
+            {
+                SlotId = slotId;
+                Key = key;
+                Asset = asset;
+                LocalDesc = localDesc;
+                Producer = producer;
+                EntryRefCount = 1;
+            }
+        }
+
+        private readonly struct EntryLayerRequestKey : IEquatable<EntryLayerRequestKey>
+        {
+            internal EntryLayerRequestKey(int entryId, int layerIndex, in VirtualTexturePageCoord localCoord)
+            {
+                EntryId = entryId;
+                LayerIndex = layerIndex;
+                LocalCoord = localCoord;
+            }
+
+            internal int EntryId { get; }
+
+            internal int LayerIndex { get; }
+
+            internal VirtualTexturePageCoord LocalCoord { get; }
+
+            public bool Equals(EntryLayerRequestKey other)
+            {
+                return EntryId == other.EntryId
+                       && LayerIndex == other.LayerIndex
+                       && LocalCoord.Equals(other.LocalCoord);
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is EntryLayerRequestKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                return HashCode.Combine(EntryId, LayerIndex, LocalCoord);
+            }
+        }
+
+        private readonly struct SlotCoordKey : IEquatable<SlotCoordKey>
+        {
+            internal SlotCoordKey(int slotId, in VirtualTexturePageCoord localCoord)
+            {
+                SlotId = slotId;
+                LocalCoord = localCoord;
+            }
+
+            private int SlotId { get; }
+
+            private VirtualTexturePageCoord LocalCoord { get; }
+
+            public bool Equals(SlotCoordKey other)
+            {
+                return SlotId == other.SlotId && LocalCoord.Equals(other.LocalCoord);
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is SlotCoordKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                return HashCode.Combine(SlotId, LocalCoord);
+            }
+        }
+
+        private sealed class CompositeEncodedPageFinalizer : IVTEncodedPageFinalizer
+        {
+            internal CompositeEncodedPageFinalizer NextFree;
+            private GPUDrivenVirtualTextureProducer m_Owner;
+            private IVTEncodedPageFinalizer m_Layer0;
+            private IVTEncodedPageFinalizer m_Layer1;
+            private IVTEncodedPageFinalizer m_Layer2;
+            private IVTEncodedPageFinalizer m_Layer3;
+            private VTConstantEncodedPageFinalizer m_Fallback;
+
+            internal void Initialize(
+                GPUDrivenVirtualTextureProducer owner,
+                IVTEncodedPageFinalizer layer0,
+                IVTEncodedPageFinalizer layer1,
+                IVTEncodedPageFinalizer layer2,
+                IVTEncodedPageFinalizer layer3,
+                VTConstantEncodedPageFinalizer fallback)
+            {
+                m_Owner = owner;
+                m_Layer0 = layer0;
+                m_Layer1 = layer1;
+                m_Layer2 = layer2;
+                m_Layer3 = layer3;
+                m_Fallback = fallback;
+            }
+
+            public int LayerCount => GPUDrivenVirtualTextureProducer.LayerCount;
+
+            public void FinalizeEncodedUploadLayer(Texture2DArray stagingTexture, int slice, int layerIndex)
+            {
+                if (stagingTexture == null)
+                    throw new ArgumentNullException(nameof(stagingTexture));
+
+                NativeArray<byte> destination = stagingTexture.GetPixelData<byte>(0, slice);
+                CopyEncodedUploadLayer(destination, 0, layerIndex);
+            }
+
+            public void CopyEncodedUploadLayer(NativeArray<byte> destination, int destinationByteOffset, int layerIndex)
+            {
+                IVTEncodedPageFinalizer layerFinalizer = layerIndex switch
+                {
+                    BaseColorLayerIndex => m_Layer0,
+                    NormalLayerIndex => m_Layer1,
+                    MaskLayerIndex => m_Layer2,
+                    ScalarMaskLayerIndex => m_Layer3,
+                    _ => throw new ArgumentOutOfRangeException(nameof(layerIndex)),
+                };
+
+                if (layerFinalizer != null)
+                {
+                    layerFinalizer.CopyEncodedUploadLayer(destination, destinationByteOffset, 0);
+                }
+                else
+                {
+                    m_Fallback.CopyEncodedUploadLayer(destination, destinationByteOffset, layerIndex);
+                }
+            }
+
+            public void Dispose()
+            {
+                m_Layer0?.Dispose();
+                m_Layer1?.Dispose();
+                m_Layer2?.Dispose();
+                m_Layer3?.Dispose();
+                m_Layer0 = null;
+                m_Layer1 = null;
+                m_Layer2 = null;
+                m_Layer3 = null;
+                m_Fallback = null;
+                GPUDrivenVirtualTextureProducer owner = m_Owner;
+                m_Owner = null;
+                owner?.ReturnCompositeFinalizer(this);
+            }
+        }
+
         private readonly struct AtlasEntry
         {
             internal AtlasEntry(
+                int entryId,
                 RectInt pageRegion,
                 int maxMip,
                 Texture2D baseColor,
@@ -45,6 +237,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 int pageSize,
                 bool repeat)
             {
+                EntryId = entryId;
                 PageRegion = pageRegion;
                 MaxMip = maxMip;
                 Repeat = repeat;
@@ -54,19 +247,26 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 BaseColorMipOffset = ComputeSourceMipOffset(baseColor, pageRegion.width, pageRegion.height, pageSize);
                 NormalMipOffset = ComputeSourceMipOffset(normal, pageRegion.width, pageRegion.height, pageSize);
                 MaskMipOffset = ComputeSourceMipOffset(mask, pageRegion.width, pageRegion.height, pageSize);
+                ScalarMaskMipOffset = 0;
                 PresenceMask = (baseColor != null ? 1 : 0)
                                | (normal != null ? 2 : 0)
                                | (mask != null ? 4 : 0);
                 LocalDesc = default;
                 StreamedProducer = null;
                 RuntimeLevel = null;
+                LayerSlot0 = null;
+                LayerSlot1 = null;
+                LayerSlot2 = null;
+                LayerSlot3 = null;
             }
 
             internal AtlasEntry(
+                int entryId,
                 RectInt pageRegion,
                 VividVirtualTextureAsset asset,
                 in VirtualTextureSpaceDesc localDesc)
             {
+                EntryId = entryId;
                 PageRegion = pageRegion;
                 MaxMip = asset.MipCount - 1;
                 Repeat = true;
@@ -76,16 +276,59 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 BaseColorMipOffset = 0;
                 NormalMipOffset = 0;
                 MaskMipOffset = 0;
+                ScalarMaskMipOffset = 0;
                 PresenceMask = asset.ContentLayerMask;
                 LocalDesc = localDesc;
                 StreamedProducer = new VividVirtualTextureAssetProducer(asset);
                 RuntimeLevel = null;
+                LayerSlot0 = null;
+                LayerSlot1 = null;
+                LayerSlot2 = null;
+                LayerSlot3 = null;
             }
 
             internal AtlasEntry(
+                int entryId,
+                RectInt pageRegion,
+                int maxMip,
+                SharedProducerSlot layerSlot0,
+                int layer0MipOffset,
+                SharedProducerSlot layerSlot1,
+                int layer1MipOffset,
+                SharedProducerSlot layerSlot2,
+                int layer2MipOffset,
+                SharedProducerSlot layerSlot3,
+                int layer3MipOffset)
+            {
+                EntryId = entryId;
+                PageRegion = pageRegion;
+                MaxMip = maxMip;
+                Repeat = true;
+                BaseColor = null;
+                Normal = null;
+                Mask = null;
+                BaseColorMipOffset = layer0MipOffset;
+                NormalMipOffset = layer1MipOffset;
+                MaskMipOffset = layer2MipOffset;
+                ScalarMaskMipOffset = layer3MipOffset;
+                PresenceMask = (layerSlot0 != null ? 1 : 0)
+                               | (layerSlot1 != null ? 2 : 0)
+                               | (layerSlot2 != null || layerSlot3 != null ? 4 : 0);
+                LocalDesc = default;
+                StreamedProducer = null;
+                RuntimeLevel = null;
+                LayerSlot0 = layerSlot0;
+                LayerSlot1 = layerSlot1;
+                LayerSlot2 = layerSlot2;
+                LayerSlot3 = layerSlot3;
+            }
+
+            internal AtlasEntry(
+                int entryId,
                 RectInt pageRegion,
                 TerrainRuntimeVirtualTextureClipmap.Level runtimeLevel)
             {
+                EntryId = entryId;
                 PageRegion = pageRegion;
                 MaxMip = 0;
                 Repeat = false;
@@ -95,11 +338,18 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 BaseColorMipOffset = 0;
                 NormalMipOffset = 0;
                 MaskMipOffset = 0;
+                ScalarMaskMipOffset = 0;
                 PresenceMask = 0;
                 LocalDesc = default;
                 StreamedProducer = null;
                 RuntimeLevel = runtimeLevel;
+                LayerSlot0 = null;
+                LayerSlot1 = null;
+                LayerSlot2 = null;
+                LayerSlot3 = null;
             }
+
+            internal int EntryId { get; }
 
             internal RectInt PageRegion { get; }
 
@@ -119,9 +369,14 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             internal int MaskMipOffset { get; }
 
+            internal int ScalarMaskMipOffset { get; }
+
             internal int PresenceMask { get; }
 
-            internal bool IsStreamed => StreamedProducer != null;
+            internal bool IsStackedStreamed =>
+                LayerSlot0 != null || LayerSlot1 != null || LayerSlot2 != null || LayerSlot3 != null;
+
+            internal bool IsStreamed => StreamedProducer != null || IsStackedStreamed;
 
             internal bool IsRuntime => RuntimeLevel != null;
 
@@ -130,6 +385,51 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             internal VividVirtualTextureAssetProducer StreamedProducer { get; }
 
             internal TerrainRuntimeVirtualTextureClipmap.Level RuntimeLevel { get; }
+
+            internal SharedProducerSlot LayerSlot0 { get; }
+
+            internal SharedProducerSlot LayerSlot1 { get; }
+
+            internal SharedProducerSlot LayerSlot2 { get; }
+
+            internal SharedProducerSlot LayerSlot3 { get; }
+
+            internal SharedProducerSlot GetLayerSlot(int layerIndex)
+            {
+                return layerIndex switch
+                {
+                    BaseColorLayerIndex => LayerSlot0,
+                    NormalLayerIndex => LayerSlot1,
+                    MaskLayerIndex => LayerSlot2,
+                    ScalarMaskLayerIndex => LayerSlot3,
+                    _ => null,
+                };
+            }
+
+            internal int GetLayerMipOffset(int layerIndex)
+            {
+                return layerIndex switch
+                {
+                    BaseColorLayerIndex => BaseColorMipOffset,
+                    NormalLayerIndex => NormalMipOffset,
+                    MaskLayerIndex => MaskMipOffset,
+                    ScalarMaskLayerIndex => ScalarMaskMipOffset,
+                    _ => 0,
+                };
+            }
+
+            internal bool HasPermanentFailure
+            {
+                get
+                {
+                    if (StreamedProducer != null && StreamedProducer.HasPermanentFailure)
+                        return true;
+                    return (LayerSlot0 != null && LayerSlot0.Producer.HasPermanentFailure)
+                           || (LayerSlot1 != null && LayerSlot1.Producer.HasPermanentFailure)
+                           || (LayerSlot2 != null && LayerSlot2.Producer.HasPermanentFailure)
+                           || (LayerSlot3 != null && LayerSlot3.Producer.HasPermanentFailure);
+                }
+            }
 
             public void Dispose()
             {
@@ -184,6 +484,17 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         private readonly ComputeShader m_ComputeShader;
         private readonly int m_Kernel;
         private readonly List<int> m_ActiveRetireEntryIndices = new(InitialEntryCapacity);
+        private readonly Dictionary<SharedProducerKey, SharedProducerSlot> m_SharedProducers = new(InitialEntryCapacity);
+        private readonly List<SharedProducerSlot> m_SharedProducerList = new(InitialEntryCapacity);
+        private readonly List<SharedProducerSlot> m_ActiveRetireSharedSlots = new(InitialEntryCapacity);
+        private readonly HashSet<EntryLayerRequestKey> m_TrackedStackedRequests = new();
+        private readonly HashSet<EntryLayerRequestKey> m_LiveStackedRequests = new();
+        private readonly List<EntryLayerRequestKey> m_RetiredStackedRequests = new();
+        private readonly Dictionary<SlotCoordKey, int> m_SharedCoordRefCounts = new();
+        private VTConstantEncodedPageFinalizer m_FallbackEncodedFinalizer;
+        private CompositeEncodedPageFinalizer m_FreeCompositeFinalizerHead;
+        private int m_NextEntryId = 1;
+        private int m_NextSharedSlotId = 1;
         private bool m_IsDisposed;
 
         internal GPUDrivenVirtualTextureProducer(
@@ -229,6 +540,8 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             }
         }
 
+        internal int SharedSingleLayerProducerCount => m_SharedProducerList.Count;
+
         internal int PendingStreamTaskCount
         {
             get
@@ -239,6 +552,11 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                     VividVirtualTextureAssetProducer producer = m_Entries[entryIndex].StreamedProducer;
                     if (producer != null)
                         count += producer.PendingStreamTaskCountForTesting;
+                }
+
+                for (int slotIndex = 0; slotIndex < m_SharedProducerList.Count; slotIndex++)
+                {
+                    count += m_SharedProducerList[slotIndex].Producer.PendingStreamTaskCountForTesting;
                 }
 
                 return count;
@@ -259,7 +577,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             int encodedEntryIndex = m_EntryIndicesByBasePage[pageRegion.yMin * m_BasePageWidth + pageRegion.xMin];
             return encodedEntryIndex > 0
                    && m_Entries[encodedEntryIndex - 1].PageRegion.Equals(pageRegion)
-                   && m_Entries[encodedEntryIndex - 1].StreamedProducer?.HasPermanentFailure == true;
+                   && m_Entries[encodedEntryIndex - 1].HasPermanentFailure;
         }
 
         internal void RegisterEntry(
@@ -275,6 +593,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             ValidateAndReservePageRegion(pageRegion);
 
             var entry = new AtlasEntry(
+                m_NextEntryId++,
                 pageRegion,
                 maxMip,
                 baseColor,
@@ -301,9 +620,71 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 cachePageCount: 2,
                 maxUploadsPerFrame: 1,
                 feedbackCapacity: 16);
-            var entry = new AtlasEntry(pageRegion, asset, localDesc);
+            var entry = new AtlasEntry(m_NextEntryId++, pageRegion, asset, localDesc);
             entry.StreamedProducer.PrepareUploads(m_SpaceDesc);
             StoreEntry(entry);
+        }
+
+        internal void RegisterStackedStreamedEntry(
+            RectInt pageRegion,
+            int maxMip,
+            VividVirtualTextureAsset baseColorAsset,
+            int baseColorMipOffset,
+            VividVirtualTextureAsset normalAsset,
+            int normalMipOffset,
+            VividVirtualTextureAsset maskAsset,
+            int maskMipOffset,
+            bool maskIsScalar)
+        {
+            if (baseColorAsset == null && normalAsset == null && maskAsset == null)
+                throw new ArgumentException("At least one single-layer streamed VT asset is required.");
+
+            ValidatePageRegion(pageRegion, maxMip);
+            ValidateStackedLayerAsset(baseColorAsset, pageRegion, maxMip, baseColorMipOffset);
+            ValidateStackedLayerAsset(normalAsset, pageRegion, maxMip, normalMipOffset);
+            ValidateStackedLayerAsset(maskAsset, pageRegion, maxMip, maskMipOffset);
+            ValidateAndReservePageRegion(pageRegion);
+
+            m_FallbackEncodedFinalizer ??= new VTConstantEncodedPageFinalizer(m_SpaceDesc.StackDesc);
+
+            SharedProducerSlot slot0 = null;
+            SharedProducerSlot slot1 = null;
+            SharedProducerSlot slot2 = null;
+            SharedProducerSlot slot3 = null;
+            try
+            {
+                slot0 = AcquireSharedProducerSlot(baseColorAsset);
+                slot1 = AcquireSharedProducerSlot(normalAsset);
+                if (maskAsset != null)
+                {
+                    if (maskIsScalar)
+                        slot3 = AcquireSharedProducerSlot(maskAsset);
+                    else
+                        slot2 = AcquireSharedProducerSlot(maskAsset);
+                }
+
+                var entry = new AtlasEntry(
+                    m_NextEntryId++,
+                    pageRegion,
+                    maxMip,
+                    slot0,
+                    baseColorMipOffset,
+                    slot1,
+                    normalMipOffset,
+                    slot2,
+                    maskIsScalar ? 0 : maskMipOffset,
+                    slot3,
+                    maskIsScalar ? maskMipOffset : 0);
+                StoreEntry(entry);
+            }
+            catch
+            {
+                ReleaseSharedProducerSlot(slot0);
+                ReleaseSharedProducerSlot(slot1);
+                ReleaseSharedProducerSlot(slot2);
+                ReleaseSharedProducerSlot(slot3);
+                throw;
+            }
         }
 
         internal void RegisterRuntimeEntry(
@@ -319,7 +700,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             }
 
             ValidateAndReservePageRegion(pageRegion);
-            StoreEntry(new AtlasEntry(pageRegion, runtimeLevel));
+            StoreEntry(new AtlasEntry(m_NextEntryId++, pageRegion, runtimeLevel));
         }
 
         internal bool UnregisterEntry(RectInt pageRegion)
@@ -368,6 +749,10 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             }
 
             m_Entries.RemoveAt(lastEntryIndex);
+            if (entry.IsStackedStreamed)
+            {
+                ReleaseStackedEntryResources(in entry);
+            }
             entry.Dispose();
             return true;
         }
@@ -403,6 +788,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             if (!entry.IsStreamed)
                 return VTPageRequestStatus.Available;
 
+            if (entry.IsStackedStreamed)
+                return RequestStackedPageData(in entry, request, priorityKey);
+
             VTRequest localRequest = TranslateRequest(entry, request);
             VTRequestPriorityKey localPriorityKey = VTRequestPriorityKey.FromRequest(
                 localRequest,
@@ -430,6 +818,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             if (!entry.IsStreamed)
                 return new Finalizer(this, entry, desc, request);
 
+            if (entry.IsStackedStreamed)
+                return ProduceStackedPageData(in entry, request);
+
             VTRequest localRequest = TranslateRequest(entry, request);
             return entry.StreamedProducer.ProducePageData(entry.LocalDesc, localRequest);
         }
@@ -441,6 +832,13 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 VividVirtualTextureAssetProducer streamedProducer = m_Entries[entryIndex].StreamedProducer;
                 if (streamedProducer != null && streamedProducer.HasActiveRequests)
                     streamedProducer.GatherTasks(tasks);
+            }
+
+            for (int slotIndex = 0; slotIndex < m_SharedProducerList.Count; slotIndex++)
+            {
+                VividVirtualTextureAssetProducer sharedProducer = m_SharedProducerList[slotIndex].Producer;
+                if (sharedProducer.HasActiveRequests)
+                    sharedProducer.GatherTasks(tasks);
             }
         }
 
@@ -459,6 +857,12 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             if (!entry.IsStreamed)
                 return;
 
+            if (entry.IsStackedStreamed)
+            {
+                CancelStackedRequest(in entry, request);
+                return;
+            }
+
             VTRequest localRequest = TranslateRequest(entry, request);
             entry.StreamedProducer.CancelRequest(entry.LocalDesc, localRequest);
         }
@@ -466,6 +870,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         public void RetireRequests(IReadOnlyList<VTRequest> liveRequests)
         {
             m_ActiveRetireEntryIndices.Clear();
+            m_ActiveRetireSharedSlots.Clear();
             for (int entryIndex = 0; entryIndex < m_Entries.Count; entryIndex++)
             {
                 AtlasEntry entry = m_Entries[entryIndex];
@@ -474,15 +879,30 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                     entry.RuntimeLevel.RetirePageUploadDependencies(liveRequests);
                     continue;
                 }
-                if (entry.IsStreamed && entry.StreamedProducer.HasActiveRequests)
+                if (entry.StreamedProducer != null && entry.StreamedProducer.HasActiveRequests)
                 {
                     entry.StreamedProducer.BeginRetireRequests();
                     m_ActiveRetireEntryIndices.Add(entryIndex);
                 }
             }
 
-            if (m_ActiveRetireEntryIndices.Count == 0)
+            for (int slotIndex = 0; slotIndex < m_SharedProducerList.Count; slotIndex++)
+            {
+                SharedProducerSlot slot = m_SharedProducerList[slotIndex];
+                if (slot.Producer.HasActiveRequests)
+                {
+                    slot.Producer.BeginRetireRequests();
+                    slot.RetireBegun = true;
+                    m_ActiveRetireSharedSlots.Add(slot);
+                }
+            }
+
+            if (m_ActiveRetireEntryIndices.Count == 0 && m_ActiveRetireSharedSlots.Count == 0)
                 return;
+
+            bool pruneStackedTracking = m_ActiveRetireSharedSlots.Count > 0 && m_TrackedStackedRequests.Count > 0;
+            if (pruneStackedTracking)
+                m_LiveStackedRequests.Clear();
 
             if (liveRequests != null)
             {
@@ -492,17 +912,64 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                     if (!TryFindEntry(coord, out AtlasEntry entry, out _))
                         continue;
 
-                    if (!entry.IsStreamed || !entry.StreamedProducer.HasActiveRequests)
-                        continue;
+                    if (entry.StreamedProducer != null && entry.StreamedProducer.HasActiveRequests)
+                    {
+                        entry.StreamedProducer.MarkRequestLive(TranslateCoord(in entry, coord));
+                    }
+                    else if (entry.IsStackedStreamed && m_ActiveRetireSharedSlots.Count > 0)
+                    {
+                        for (int layerIndex = 0; layerIndex < LayerCount; layerIndex++)
+                        {
+                            SharedProducerSlot slot = entry.GetLayerSlot(layerIndex);
+                            if (slot == null || !slot.RetireBegun)
+                                continue;
 
-                    entry.StreamedProducer.MarkRequestLive(TranslateCoord(in entry, coord));
+                            VirtualTexturePageCoord localCoord = TranslateLayerCoord(
+                                in entry,
+                                coord,
+                                entry.GetLayerMipOffset(layerIndex));
+                            slot.Producer.MarkRequestLive(localCoord);
+                            if (pruneStackedTracking)
+                                m_LiveStackedRequests.Add(new EntryLayerRequestKey(entry.EntryId, layerIndex, localCoord));
+                        }
+                    }
                 }
             }
 
             for (int activeIndex = 0; activeIndex < m_ActiveRetireEntryIndices.Count; activeIndex++)
                 m_Entries[m_ActiveRetireEntryIndices[activeIndex]].StreamedProducer.EndRetireRequests();
 
+            for (int activeIndex = 0; activeIndex < m_ActiveRetireSharedSlots.Count; activeIndex++)
+            {
+                SharedProducerSlot slot = m_ActiveRetireSharedSlots[activeIndex];
+                slot.Producer.EndRetireRequests();
+                slot.RetireBegun = false;
+            }
+
+            if (pruneStackedTracking)
+            {
+                m_RetiredStackedRequests.Clear();
+                foreach (EntryLayerRequestKey trackedKey in m_TrackedStackedRequests)
+                {
+                    if (!m_LiveStackedRequests.Contains(trackedKey))
+                        m_RetiredStackedRequests.Add(trackedKey);
+                }
+
+                for (int i = 0; i < m_RetiredStackedRequests.Count; i++)
+                {
+                    EntryLayerRequestKey retired = m_RetiredStackedRequests[i];
+                    if (m_TrackedStackedRequests.Remove(retired))
+                    {
+                        DecrementSharedCoordRefCountForEntry(retired.EntryId, retired.LayerIndex, retired.LocalCoord);
+                    }
+                }
+
+                m_RetiredStackedRequests.Clear();
+                m_LiveStackedRequests.Clear();
+            }
+
             m_ActiveRetireEntryIndices.Clear();
+            m_ActiveRetireSharedSlots.Clear();
         }
 
         public void Dispose()
@@ -513,10 +980,349 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             for (int entryIndex = 0; entryIndex < m_Entries.Count; entryIndex++)
                 m_Entries[entryIndex].Dispose();
 
+            for (int slotIndex = 0; slotIndex < m_SharedProducerList.Count; slotIndex++)
+                m_SharedProducerList[slotIndex].Producer.Dispose();
+
             m_Entries.Clear();
+            m_SharedProducers.Clear();
+            m_SharedProducerList.Clear();
+            m_ActiveRetireSharedSlots.Clear();
+            m_TrackedStackedRequests.Clear();
+            m_LiveStackedRequests.Clear();
+            m_RetiredStackedRequests.Clear();
+            m_SharedCoordRefCounts.Clear();
+            m_FreeCompositeFinalizerHead = null;
+            m_FallbackEncodedFinalizer = null;
             Array.Clear(m_EntryIndicesByBasePage, 0, m_EntryIndicesByBasePage.Length);
             m_ActiveRetireEntryIndices.Clear();
             m_IsDisposed = true;
+        }
+
+        private SharedProducerSlot AcquireSharedProducerSlot(VividVirtualTextureAsset asset)
+        {
+            if (asset == null)
+                return null;
+
+            var key = new SharedProducerKey(asset);
+            if (m_SharedProducers.TryGetValue(key, out SharedProducerSlot existing))
+            {
+                existing.EntryRefCount += 1;
+                return existing;
+            }
+
+            VirtualTextureSpaceDesc localDesc = asset.CreateSpaceDesc(
+                $"{Name}.Shared.{asset.name}",
+                cachePageCount: 2,
+                maxUploadsPerFrame: 1,
+                feedbackCapacity: 16);
+            var producer = new VividVirtualTextureAssetProducer(asset);
+            producer.PrepareUploads(m_SpaceDesc);
+            var slot = new SharedProducerSlot(m_NextSharedSlotId++, key, asset, localDesc, producer);
+            m_SharedProducers.Add(key, slot);
+            m_SharedProducerList.Add(slot);
+            return slot;
+        }
+
+        private void ReleaseSharedProducerSlot(SharedProducerSlot slot)
+        {
+            if (slot == null)
+                return;
+
+            slot.EntryRefCount -= 1;
+            if (slot.EntryRefCount > 0)
+                return;
+
+            m_SharedProducers.Remove(slot.Key);
+            m_SharedProducerList.Remove(slot);
+            slot.Producer.Dispose();
+        }
+
+        private void ReleaseStackedEntryResources(in AtlasEntry entry)
+        {
+            if (m_TrackedStackedRequests.Count > 0)
+            {
+                m_RetiredStackedRequests.Clear();
+                foreach (EntryLayerRequestKey key in m_TrackedStackedRequests)
+                {
+                    if (key.EntryId == entry.EntryId)
+                        m_RetiredStackedRequests.Add(key);
+                }
+
+                for (int i = 0; i < m_RetiredStackedRequests.Count; i++)
+                {
+                    EntryLayerRequestKey key = m_RetiredStackedRequests[i];
+                    m_TrackedStackedRequests.Remove(key);
+                    SharedProducerSlot slot = entry.GetLayerSlot(key.LayerIndex);
+                    if (slot != null && DecrementSharedCoordRefCount(slot.SlotId, key.LocalCoord) == 0)
+                    {
+                        var cancelReq = new VTRequest(0, key.LocalCoord, 0, 0, 0, 0);
+                        slot.Producer.CancelRequest(slot.LocalDesc, cancelReq);
+                    }
+                }
+
+                m_RetiredStackedRequests.Clear();
+            }
+
+            ReleaseSharedProducerSlot(entry.LayerSlot0);
+            ReleaseSharedProducerSlot(entry.LayerSlot1);
+            ReleaseSharedProducerSlot(entry.LayerSlot2);
+            ReleaseSharedProducerSlot(entry.LayerSlot3);
+        }
+
+        private VTPageRequestStatus RequestStackedPageData(
+            in AtlasEntry entry,
+            in VTRequest request,
+            in VTRequestPriorityKey priorityKey)
+        {
+            bool anyPending = false;
+            bool anySaturated = false;
+
+            for (int layerIndex = 0; layerIndex < LayerCount; layerIndex++)
+            {
+                SharedProducerSlot slot = entry.GetLayerSlot(layerIndex);
+                if (slot == null)
+                    continue;
+
+                VirtualTexturePageCoord localCoord = TranslateLayerCoord(
+                    in entry,
+                    request.PageCoord,
+                    entry.GetLayerMipOffset(layerIndex));
+                VTRequest localRequest = CreateLocalRequest(request, localCoord);
+                VTRequestPriorityKey localPriorityKey = VTRequestPriorityKey.FromRequest(
+                    localRequest,
+                    priorityKey.Locked,
+                    slot.Producer.ProducerDesc.ProducerPriority);
+                localPriorityKey = VTRequestPriorityUtility.SelectHigher(priorityKey, localPriorityKey);
+
+                VTPageRequestStatus status = slot.Producer.RequestPageData(
+                    slot.LocalDesc,
+                    localRequest,
+                    localPriorityKey);
+                if (status == VTPageRequestStatus.Invalid)
+                    return VTPageRequestStatus.Invalid;
+
+                if (status == VTPageRequestStatus.Saturated)
+                {
+                    anySaturated = true;
+                    continue;
+                }
+
+                TrackStackedRequest(entry.EntryId, layerIndex, slot.SlotId, localCoord);
+                if (status == VTPageRequestStatus.Pending)
+                    anyPending = true;
+            }
+
+            if (anySaturated)
+                return VTPageRequestStatus.Saturated;
+            return anyPending ? VTPageRequestStatus.Pending : VTPageRequestStatus.Available;
+        }
+
+        private IVTPageUploadFinalizer ProduceStackedPageData(
+            in AtlasEntry entry,
+            in VTRequest request)
+        {
+            IVTEncodedPageFinalizer layer0 = null;
+            IVTEncodedPageFinalizer layer1 = null;
+            IVTEncodedPageFinalizer layer2 = null;
+            IVTEncodedPageFinalizer layer3 = null;
+
+            for (int layerIndex = 0; layerIndex < LayerCount; layerIndex++)
+            {
+                SharedProducerSlot slot = entry.GetLayerSlot(layerIndex);
+                if (slot == null)
+                    continue;
+
+                VirtualTexturePageCoord localCoord = TranslateLayerCoord(
+                    in entry,
+                    request.PageCoord,
+                    entry.GetLayerMipOffset(layerIndex));
+                int remaining = UntrackStackedRequest(entry.EntryId, layerIndex, slot.SlotId, localCoord);
+                VTRequest localRequest = CreateLocalRequest(request, localCoord);
+                IVTEncodedPageFinalizer produced = slot.Producer.ProduceSharedEncodedPageData(
+                    slot.LocalDesc,
+                    localRequest,
+                    keepRequestActive: remaining > 0);
+                if (produced == null)
+                {
+                    layer0?.Dispose();
+                    layer1?.Dispose();
+                    layer2?.Dispose();
+                    layer3?.Dispose();
+                    return null;
+                }
+
+                switch (layerIndex)
+                {
+                    case BaseColorLayerIndex: layer0 = produced; break;
+                    case NormalLayerIndex: layer1 = produced; break;
+                    case MaskLayerIndex: layer2 = produced; break;
+                    case ScalarMaskLayerIndex: layer3 = produced; break;
+                }
+            }
+
+            CompositeEncodedPageFinalizer composite = RentCompositeFinalizer();
+            composite.Initialize(this, layer0, layer1, layer2, layer3, m_FallbackEncodedFinalizer);
+            return composite;
+        }
+
+        private void CancelStackedRequest(in AtlasEntry entry, in VTRequest request)
+        {
+            for (int layerIndex = 0; layerIndex < LayerCount; layerIndex++)
+            {
+                SharedProducerSlot slot = entry.GetLayerSlot(layerIndex);
+                if (slot == null)
+                    continue;
+
+                VirtualTexturePageCoord localCoord = TranslateLayerCoord(
+                    in entry,
+                    request.PageCoord,
+                    entry.GetLayerMipOffset(layerIndex));
+                var entryKey = new EntryLayerRequestKey(entry.EntryId, layerIndex, localCoord);
+                if (!m_TrackedStackedRequests.Remove(entryKey))
+                    continue;
+
+                if (DecrementSharedCoordRefCount(slot.SlotId, localCoord) == 0)
+                {
+                    VTRequest localRequest = CreateLocalRequest(request, localCoord);
+                    slot.Producer.CancelRequest(slot.LocalDesc, localRequest);
+                }
+            }
+        }
+
+        private void TrackStackedRequest(
+            int entryId,
+            int layerIndex,
+            int slotId,
+            in VirtualTexturePageCoord localCoord)
+        {
+            var entryKey = new EntryLayerRequestKey(entryId, layerIndex, localCoord);
+            if (!m_TrackedStackedRequests.Add(entryKey))
+                return;
+
+            var coordKey = new SlotCoordKey(slotId, localCoord);
+            m_SharedCoordRefCounts.TryGetValue(coordKey, out int count);
+            m_SharedCoordRefCounts[coordKey] = count + 1;
+        }
+
+        private int UntrackStackedRequest(
+            int entryId,
+            int layerIndex,
+            int slotId,
+            in VirtualTexturePageCoord localCoord)
+        {
+            var entryKey = new EntryLayerRequestKey(entryId, layerIndex, localCoord);
+            if (m_TrackedStackedRequests.Remove(entryKey))
+                return DecrementSharedCoordRefCount(slotId, localCoord);
+
+            var coordKey = new SlotCoordKey(slotId, localCoord);
+            m_SharedCoordRefCounts.TryGetValue(coordKey, out int current);
+            return current;
+        }
+
+        private int DecrementSharedCoordRefCount(int slotId, in VirtualTexturePageCoord localCoord)
+        {
+            var coordKey = new SlotCoordKey(slotId, localCoord);
+            if (!m_SharedCoordRefCounts.TryGetValue(coordKey, out int count))
+                return 0;
+
+            int remaining = count - 1;
+            if (remaining <= 0)
+            {
+                m_SharedCoordRefCounts.Remove(coordKey);
+                return 0;
+            }
+
+            m_SharedCoordRefCounts[coordKey] = remaining;
+            return remaining;
+        }
+
+        private void DecrementSharedCoordRefCountForEntry(
+            int entryId,
+            int layerIndex,
+            in VirtualTexturePageCoord localCoord)
+        {
+            for (int i = 0; i < m_Entries.Count; i++)
+            {
+                if (m_Entries[i].EntryId != entryId)
+                    continue;
+                SharedProducerSlot slot = m_Entries[i].GetLayerSlot(layerIndex);
+                if (slot != null)
+                    DecrementSharedCoordRefCount(slot.SlotId, localCoord);
+                return;
+            }
+        }
+
+        private CompositeEncodedPageFinalizer RentCompositeFinalizer()
+        {
+            CompositeEncodedPageFinalizer finalizer = m_FreeCompositeFinalizerHead;
+            if (finalizer != null)
+            {
+                m_FreeCompositeFinalizerHead = finalizer.NextFree;
+                finalizer.NextFree = null;
+                return finalizer;
+            }
+
+            return new CompositeEncodedPageFinalizer();
+        }
+
+        private void ReturnCompositeFinalizer(CompositeEncodedPageFinalizer finalizer)
+        {
+            if (m_IsDisposed || finalizer == null)
+                return;
+
+            finalizer.NextFree = m_FreeCompositeFinalizerHead;
+            m_FreeCompositeFinalizerHead = finalizer;
+        }
+
+        private static void ValidateStackedLayerAsset(
+            VividVirtualTextureAsset asset,
+            RectInt pageRegion,
+            int maxMip,
+            int mipOffset)
+        {
+            if (asset == null)
+                return;
+            if (mipOffset < 0)
+                throw new ArgumentOutOfRangeException(nameof(mipOffset));
+            if ((pageRegion.width << mipOffset) != asset.VirtualPageCountX
+                || (pageRegion.height << mipOffset) != asset.VirtualPageCountY)
+            {
+                throw new ArgumentException(
+                    $"Single-layer VT '{asset.name}' dimensions ({asset.VirtualPageCountX}x{asset.VirtualPageCountY}) "
+                    + $"do not match atlas region ({pageRegion.width}x{pageRegion.height}) with mipOffset={mipOffset}.",
+                    nameof(asset));
+            }
+            if (maxMip + mipOffset >= asset.MipCount)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(mipOffset),
+                    $"Single-layer VT '{asset.name}' has {asset.MipCount} mip(s), insufficient for maxMip={maxMip} + mipOffset={mipOffset}.");
+            }
+        }
+
+        private static VirtualTexturePageCoord TranslateLayerCoord(
+            in AtlasEntry entry,
+            in VirtualTexturePageCoord coord,
+            int mipOffset)
+        {
+            int mip = coord.Mip;
+            return new VirtualTexturePageCoord(
+                coord.X - (entry.PageRegion.x >> mip),
+                coord.Y - (entry.PageRegion.y >> mip),
+                mip + mipOffset);
+        }
+
+        private static VTRequest CreateLocalRequest(in VTRequest request, in VirtualTexturePageCoord localCoord)
+        {
+            return new VTRequest(
+                request.SpaceId,
+                localCoord,
+                request.PhysicalPageId,
+                request.Generation,
+                request.Priority,
+                request.RequestFrame,
+                request.CameraPriority,
+                request.IsActiveView);
         }
 
         internal static int ComputeSourceMipOffset(

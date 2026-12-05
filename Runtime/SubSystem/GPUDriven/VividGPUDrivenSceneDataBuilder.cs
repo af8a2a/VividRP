@@ -2847,6 +2847,15 @@ namespace VividRP.Runtime.GPUDriven
         {
             if (UsesVirtualTexturePayload(materialProxy, textureBackend))
             {
+                if (materialProxy.HasPerLayerVirtualTextures)
+                {
+                    return new GPUDrivenSurfaceTextureSet(
+                        materialProxy.BaseVirtualTexture,
+                        materialProxy.NormalVirtualTexture,
+                        materialProxy.MaskVirtualTexture,
+                        materialProxy.MaskMode);
+                }
+
                 return new GPUDrivenSurfaceTextureSet(
                     materialProxy.StreamedVirtualTexture,
                     null,
@@ -2909,6 +2918,18 @@ namespace VividRP.Runtime.GPUDriven
                     VividVirtualTextureAsset asset = materialProxy.StreamedVirtualTexture;
                     hash = (hash ^ GetObjectRevisionId(asset)) * 16777619u;
                     hash = (hash ^ (asset != null ? asset.ContentVersion : 0u)) * 16777619u;
+
+                    VividVirtualTextureAsset baseVt = materialProxy.BaseVirtualTexture;
+                    hash = (hash ^ GetObjectRevisionId(baseVt)) * 16777619u;
+                    hash = (hash ^ (baseVt != null ? baseVt.ContentVersion : 0u)) * 16777619u;
+
+                    VividVirtualTextureAsset normalVt = materialProxy.NormalVirtualTexture;
+                    hash = (hash ^ GetObjectRevisionId(normalVt)) * 16777619u;
+                    hash = (hash ^ (normalVt != null ? normalVt.ContentVersion : 0u)) * 16777619u;
+
+                    VividVirtualTextureAsset maskVt = materialProxy.MaskVirtualTexture;
+                    hash = (hash ^ GetObjectRevisionId(maskVt)) * 16777619u;
+                    hash = (hash ^ (maskVt != null ? maskVt.ContentVersion : 0u)) * 16777619u;
                 }
                 else if (materialProxy.TextureMode == GPUDrivenMaterialProxyTextureMode.VirtualTexture)
                 {
@@ -2954,9 +2975,21 @@ namespace VividRP.Runtime.GPUDriven
             if (textureBackend is IGPUDrivenVirtualTextureBackend)
                 return true;
 
-            return materialProxy != null
-                   && materialProxy.StreamedVirtualTexture != null
-                   && textureBackend.CanUseStreamedVirtualTexture(materialProxy.StreamedVirtualTexture);
+            if (materialProxy == null)
+                return false;
+
+            if (materialProxy.StreamedVirtualTexture != null
+                && textureBackend.CanUseStreamedVirtualTexture(materialProxy.StreamedVirtualTexture))
+            {
+                return true;
+            }
+
+            return (materialProxy.BaseVirtualTexture != null
+                    && textureBackend.CanUseStreamedVirtualTexture(materialProxy.BaseVirtualTexture))
+                   || (materialProxy.NormalVirtualTexture != null
+                       && textureBackend.CanUseStreamedVirtualTexture(materialProxy.NormalVirtualTexture))
+                   || (materialProxy.MaskVirtualTexture != null
+                       && textureBackend.CanUseStreamedVirtualTexture(materialProxy.MaskVirtualTexture));
         }
 
         private static GPUDrivenSurfaceTextureSet ExtractSurfaceTextures(Material material)

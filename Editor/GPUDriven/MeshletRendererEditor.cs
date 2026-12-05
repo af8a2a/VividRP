@@ -779,16 +779,40 @@ namespace VividRP.Editor.GPUDriven
             {
                 if (GUILayout.Button("Generate Missing Assets"))
                 {
-                    string[] createdAssets = MeshletRendererEditorUtility.GenerateMissingMeshletCollections(meshletRenderer.sourceMesh);
-                    AssignMeshletCollections(
-                        meshletRenderer,
-                        MeshletRendererEditorUtility.CollectMeshletCollections(meshletRenderer.sourceMesh),
-                        "Generate Meshlet Assets"
-                    );
-
-                    if (createdAssets.Length > 0)
+                    if (!meshletRenderer.sourceWasSkinned
+                        && meshletRenderer.staticMesh == null
+                        && MeshletRendererEditorUtility.IsPersistentMesh(meshletRenderer.sourceMesh))
                     {
-                        Selection.activeObject = AssetDatabase.LoadAssetAtPath<VividMeshletCollectionAsset>(createdAssets[^1]);
+                        Vector3 lossy = meshletRenderer.transform.lossyScale;
+                        float worldScale = Mathf.Max(
+                            Mathf.Abs(lossy.x),
+                            Mathf.Max(Mathf.Abs(lossy.y), Mathf.Abs(lossy.z)));
+                        VividStaticMesh staticMeshAsset = VividStaticMeshImporter.CreateOrLoadForMesh(
+                            meshletRenderer.sourceMesh,
+                            Mathf.Max(worldScale, 1e-4f));
+                        if (staticMeshAsset != null)
+                        {
+                            Undo.RecordObject(meshletRenderer, "Bind VividStaticMesh");
+                            meshletRenderer.SetStaticMesh(staticMeshAsset, clearLegacyReferences: true);
+                            EditorUtility.SetDirty(meshletRenderer);
+                            VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+                            serializedObject.Update();
+                            Selection.activeObject = staticMeshAsset;
+                        }
+                    }
+                    else
+                    {
+                        string[] createdAssets = MeshletRendererEditorUtility.GenerateMissingMeshletCollections(meshletRenderer.sourceMesh);
+                        AssignMeshletCollections(
+                            meshletRenderer,
+                            MeshletRendererEditorUtility.CollectMeshletCollections(meshletRenderer.sourceMesh),
+                            "Generate Meshlet Assets"
+                        );
+
+                        if (createdAssets.Length > 0)
+                        {
+                            Selection.activeObject = AssetDatabase.LoadAssetAtPath<VividMeshletCollectionAsset>(createdAssets[^1]);
+                        }
                     }
                 }
             }
@@ -872,12 +896,13 @@ namespace VividRP.Editor.GPUDriven
     {
         internal static MeshletRendererTakeOverRepairResult RepairTakeOverBindings(MeshletRenderer meshletRenderer)
         {
-            return RepairTakeOverBindings(meshletRenderer, null, false);
+            return RepairTakeOverBindings(meshletRenderer, null, null, false);
         }
 
         private static MeshletRendererTakeOverRepairResult RepairTakeOverBindings(
             MeshletRenderer meshletRenderer,
             Dictionary<Mesh, VividMeshletCollectionAsset[]> meshletCollectionCache,
+            Dictionary<Mesh, VividStaticMesh> staticMeshCache,
             bool skipStreamedVirtualTextureRebuildIfUpToDate
         )
         {
@@ -909,45 +934,92 @@ namespace VividRP.Editor.GPUDriven
                 resolvedMeshletCollections[subMeshIndex] = meshletRenderer.GetMeshletCollection(subMeshIndex);
             }
 
-            if (HasMissingEntries(resolvedMeshletCollections))
+            bool boundUnifiedStaticMesh = meshletRenderer.staticMesh != null;
+            if (!boundUnifiedStaticMesh
+                && HasMissingEntries(resolvedMeshletCollections)
+                && !meshletRenderer.sourceWasSkinned
+                && IsPersistentMesh(sourceMesh))
             {
-                VividMeshletCollectionAsset[] collectedMeshletCollections = CollectMeshletCollections(
-                    sourceMesh,
-                    meshletCollectionCache);
-                FillMissingMeshletCollections(collectedMeshletCollections, resolvedMeshletCollections);
-
-                if (HasMissingEntries(resolvedMeshletCollections))
+                VividStaticMesh staticMesh = null;
+                bool hadCachedStaticMesh = staticMeshCache != null
+                    && staticMeshCache.TryGetValue(sourceMesh, out staticMesh)
+                    && staticMesh != null;
+                if (!hadCachedStaticMesh)
                 {
-                    if (IsPersistentMesh(sourceMesh))
+                    Vector3 lossy = meshletRenderer.transform.lossyScale;
+                    float worldScale = Mathf.Max(
+                        Mathf.Abs(lossy.x),
+                        Mathf.Max(Mathf.Abs(lossy.y), Mathf.Abs(lossy.z)));
+                    staticMesh = VividStaticMeshImporter.CreateOrLoadForMesh(
+                        sourceMesh,
+                        Mathf.Max(worldScale, 1e-4f));
+                    if (staticMesh != null && staticMeshCache != null)
                     {
-                        string[] generatedAssetPaths = GenerateMissingMeshletCollections(
-                            sourceMesh,
-                            collectedMeshletCollections);
-                        if (generatedAssetPaths.Length > 0)
-                        {
-                            createdMeshletAssetPaths.AddRange(generatedAssetPaths);
-                            changed = true;
-                            collectedMeshletCollections = CollectMeshletCollections(sourceMesh);
-                            if (meshletCollectionCache != null)
-                            {
-                                meshletCollectionCache[sourceMesh] = collectedMeshletCollections;
-                            }
-                        }
+                        staticMeshCache[sourceMesh] = staticMesh;
+                    }
+                }
 
-                        FillMissingMeshletCollections(collectedMeshletCollections, resolvedMeshletCollections);
-                    }
-                    else
+                if (staticMesh != null)
+                {
+                    string staticMeshPath = AssetDatabase.GetAssetPath(staticMesh);
+                    if (!hadCachedStaticMesh && !string.IsNullOrEmpty(staticMeshPath))
                     {
-                        warnings.Add("Source Mesh is not stored as an asset, so missing meshlet assets cannot be generated automatically.");
+                        createdMeshletAssetPaths.Add(staticMeshPath);
                     }
+
+                    Undo.RecordObject(meshletRenderer, "Bind VividStaticMesh");
+                    if (meshletRenderer.SetStaticMesh(staticMesh, clearLegacyReferences: true))
+                    {
+                        changed = true;
+                        EditorUtility.SetDirty(meshletRenderer);
+                    }
+
+                    boundUnifiedStaticMesh = true;
                 }
             }
 
-            Undo.RecordObject(meshletRenderer, "Repair Meshlet Renderer Takeover Bindings");
-            if (meshletRenderer.SetMeshletCollections(resolvedMeshletCollections))
+            if (!boundUnifiedStaticMesh)
             {
-                changed = true;
-                EditorUtility.SetDirty(meshletRenderer);
+                if (HasMissingEntries(resolvedMeshletCollections))
+                {
+                    VividMeshletCollectionAsset[] collectedMeshletCollections = CollectMeshletCollections(
+                        sourceMesh,
+                        meshletCollectionCache);
+                    FillMissingMeshletCollections(collectedMeshletCollections, resolvedMeshletCollections);
+
+                    if (HasMissingEntries(resolvedMeshletCollections))
+                    {
+                        if (IsPersistentMesh(sourceMesh))
+                        {
+                            string[] generatedAssetPaths = GenerateMissingMeshletCollections(
+                                sourceMesh,
+                                collectedMeshletCollections);
+                            if (generatedAssetPaths.Length > 0)
+                            {
+                                createdMeshletAssetPaths.AddRange(generatedAssetPaths);
+                                changed = true;
+                                collectedMeshletCollections = CollectMeshletCollections(sourceMesh);
+                                if (meshletCollectionCache != null)
+                                {
+                                    meshletCollectionCache[sourceMesh] = collectedMeshletCollections;
+                                }
+                            }
+
+                            FillMissingMeshletCollections(collectedMeshletCollections, resolvedMeshletCollections);
+                        }
+                        else
+                        {
+                            warnings.Add("Source Mesh is not stored as an asset, so missing meshlet assets cannot be generated automatically.");
+                        }
+                    }
+                }
+
+                Undo.RecordObject(meshletRenderer, "Repair Meshlet Renderer Takeover Bindings");
+                if (meshletRenderer.SetMeshletCollections(resolvedMeshletCollections))
+                {
+                    changed = true;
+                    EditorUtility.SetDirty(meshletRenderer);
+                }
             }
 
             GPUDrivenMaterialProxyBindingResult bindingResult =
@@ -1000,12 +1072,13 @@ namespace VividRP.Editor.GPUDriven
 
         internal static MeshletRendererSourceRendererDetachResult TakeOverAndRemoveSourceMeshRenderer(MeshletRenderer meshletRenderer)
         {
-            return TakeOverAndRemoveSourceMeshRenderer(meshletRenderer, null, false);
+            return TakeOverAndRemoveSourceMeshRenderer(meshletRenderer, null, null, false);
         }
 
         private static MeshletRendererSourceRendererDetachResult TakeOverAndRemoveSourceMeshRenderer(
             MeshletRenderer meshletRenderer,
             Dictionary<Mesh, VividMeshletCollectionAsset[]> meshletCollectionCache,
+            Dictionary<Mesh, VividStaticMesh> staticMeshCache,
             bool skipStreamedVirtualTextureRebuildIfUpToDate
         )
         {
@@ -1037,6 +1110,7 @@ namespace VividRP.Editor.GPUDriven
             MeshletRendererTakeOverRepairResult repairResult = RepairTakeOverBindings(
                 meshletRenderer,
                 meshletCollectionCache,
+                staticMeshCache,
                 skipStreamedVirtualTextureRebuildIfUpToDate);
             if (!repairResult.Success)
             {
@@ -1098,6 +1172,20 @@ namespace VividRP.Editor.GPUDriven
         internal static MeshletRendererRecursiveConversionResult TakeOverAndRemoveSourceMeshRenderersRecursively(
             GameObject root,
             Dictionary<Mesh, VividMeshletCollectionAsset[]> meshletCollectionCache,
+            MeshletRendererConversionOptions options
+        )
+        {
+            return TakeOverAndRemoveSourceMeshRenderersRecursively(
+                root,
+                meshletCollectionCache,
+                new Dictionary<Mesh, VividStaticMesh>(),
+                options);
+        }
+
+        internal static MeshletRendererRecursiveConversionResult TakeOverAndRemoveSourceMeshRenderersRecursively(
+            GameObject root,
+            Dictionary<Mesh, VividMeshletCollectionAsset[]> meshletCollectionCache,
+            Dictionary<Mesh, VividStaticMesh> staticMeshCache,
             MeshletRendererConversionOptions options
         )
         {
@@ -1169,6 +1257,7 @@ namespace VividRP.Editor.GPUDriven
                 MeshletRendererSourceRendererDetachResult detachResult = TakeOverAndRemoveSourceMeshRenderer(
                     meshletRenderer,
                     meshletCollectionCache,
+                    staticMeshCache,
                     true);
                 createdMeshletAssetPaths.AddRange(detachResult.CreatedMeshletAssetPaths);
                 createdMaterialProxyAssetPaths.AddRange(detachResult.CreatedMaterialProxyAssetPaths);

@@ -11,6 +11,7 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
+using VividRP.Editor.GPUDriven;
 using VividRP.Editor.GPUDriven.Meshlets;
 using VividRP.Editor.MeshShader;
 using VividRP.Runtime;
@@ -848,6 +849,92 @@ namespace VividRP.Editor.Tests
                 Assert.That(autoCards[0].Face, Is.EqualTo(staticMesh.LocalCards[0].Face));
                 Assert.That(autoCards[0].Bounds.center, Is.EqualTo(staticMesh.LocalCards[0].Bounds.center));
                 Assert.That(autoCards[0].Bounds.size, Is.EqualTo(staticMesh.LocalCards[0].Bounds.size));
+            }
+            finally
+            {
+                if (go != null)
+                    Object.DestroyImmediate(go);
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
+        public void ResolveProxyAssetPath_StandaloneMaterialSharedAcrossMeshes_ReturnsSingleMaterialFolderPath()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempSharedProxyTest_" + System.Guid.NewGuid().ToString("N");
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                AssetDatabase.CreateFolder(tempFolder, "Materials");
+                AssetDatabase.CreateFolder(tempFolder, "MeshesA");
+                AssetDatabase.CreateFolder(tempFolder, "MeshesB");
+
+                var mat = new Material(shader);
+                AssetDatabase.CreateAsset(mat, $"{tempFolder}/Materials/SharedBrick.mat");
+
+                var meshA = new Mesh { name = "WallA" };
+                var meshB = new Mesh { name = "WallB" };
+                AssetDatabase.CreateAsset(meshA, $"{tempFolder}/MeshesA/WallA.asset");
+                AssetDatabase.CreateAsset(meshB, $"{tempFolder}/MeshesB/WallB.asset");
+                AssetDatabase.SaveAssets();
+
+                string pathA = GPUDrivenMaterialProxyEditorUtility.ResolveProxyAssetPath(mat, meshA, 0);
+                string pathB = GPUDrivenMaterialProxyEditorUtility.ResolveProxyAssetPath(mat, meshB, 0);
+
+                Assert.That(pathA, Is.Not.Empty);
+                Assert.That(pathB, Is.EqualTo(pathA));
+                Assert.That(pathA, Does.StartWith($"{tempFolder}/Materials/GPUDrivenGenerated/MaterialProxy/"));
+            }
+            finally
+            {
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
+        public void TakeOverAndRemoveSourceMeshRenderer_DefaultsToUnifiedVividStaticMesh()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempTakeOverStaticMeshTest_" + System.Guid.NewGuid().ToString("N");
+            GameObject go = null;
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                var primitive = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var mesh = Object.Instantiate(primitive.GetComponent<MeshFilter>().sharedMesh);
+                Object.DestroyImmediate(primitive);
+                mesh.name = "TakeOverCube";
+                AssetDatabase.CreateAsset(mesh, $"{tempFolder}/TakeOverCube.asset");
+
+                var mat = new Material(shader);
+                mat.SetFloat("_Surface", 0f);
+                AssetDatabase.CreateAsset(mat, $"{tempFolder}/TakeOverMat.mat");
+                AssetDatabase.SaveAssets();
+
+                go = new GameObject("TakeOverTarget");
+                go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                go.AddComponent<MeshRenderer>().sharedMaterial = mat;
+                var meshletRenderer = go.AddComponent<MeshletRenderer>();
+
+                MeshletRendererSourceRendererDetachResult result =
+                    MeshletRendererEditorUtility.TakeOverAndRemoveSourceMeshRenderer(meshletRenderer);
+
+                Assert.That(result.Success, Is.True, result.ErrorMessage);
+                Assert.That(go.GetComponent<MeshRenderer>(), Is.Null);
+                Assert.That(meshletRenderer.staticMesh, Is.Not.Null);
+                Assert.That(meshletRenderer.meshSdf, Is.Not.Null);
+                Assert.That(meshletRenderer.HasValidGeometryBindings(), Is.True);
+                Assert.That(
+                    System.IO.Directory.GetFiles(tempFolder, "*.vmeshletcollection", System.IO.SearchOption.AllDirectories),
+                    Is.Empty);
+                Assert.That(
+                    System.IO.Directory.GetFiles(tempFolder, "*.vstaticmesh", System.IO.SearchOption.AllDirectories).Length,
+                    Is.EqualTo(1));
             }
             finally
             {

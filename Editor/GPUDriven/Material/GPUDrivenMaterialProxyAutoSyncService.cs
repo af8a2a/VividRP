@@ -284,7 +284,9 @@ namespace VividRP.Editor.GPUDriven
                 if (textureMode == GPUDrivenMaterialProxyTextureMode.VirtualTexture
                     && (sourceTexturesChanged
                         || previousTextureMode != GPUDrivenMaterialProxyTextureMode.VirtualTexture
-                        || (currentTextureSignature.HasAnyTexture && materialProxy.StreamedVirtualTexture == null)))
+                        || (currentTextureSignature.HasAnyTexture
+                            && materialProxy.StreamedVirtualTexture == null
+                            && !materialProxy.HasPerLayerVirtualTextures)))
                 {
                     ScheduleVirtualTextureRefresh(materialProxy);
                 }

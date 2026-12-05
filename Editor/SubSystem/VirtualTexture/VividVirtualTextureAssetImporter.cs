@@ -29,6 +29,8 @@ namespace VividRP.Editor
 
         public VividVirtualTextureBuildProfile BuildProfile;
 
+        public VividVirtualTextureSingleLayerSemantic SingleLayerSemantic = VividVirtualTextureSingleLayerSemantic.BaseColor;
+
         public VividVirtualTextureAddressMode AddressMode = VividVirtualTextureAddressMode.Clamp;
 
         public VividVirtualTextureStorageProfile StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn;
@@ -100,6 +102,7 @@ namespace VividRP.Editor
             var timer = Stopwatch.StartNew();
             string virtualTextureGUID = AssetDatabase.AssetPathToGUID(ctx.assetPath);
             bool useVersion3Defaults = BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                                       || BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer
                                        || m_StorageSettingsInitialized
                                        || HasVersion3Marker(ctx.assetPath);
             int buildBorderSize = ResolveBuildBorderSize(ctx);
@@ -141,10 +144,10 @@ namespace VividRP.Editor
                     FallbackColor = (Color32)FallbackColor,
                     NormalFallbackColor = (Color32)NormalFallbackColor,
                     MaskFallbackColor = (Color32)MaskFallbackColor,
-                    StreamDataPath = GPUDrivenGeneratedAssetPathUtility.ResolveStreamDataPath(
-                        ctx.assetPath),
+                    UseDdcCache = true,
                     LogErrorHandler = message => ctx.LogImportError(message),
                     BuildProfile = BuildProfile,
+                    SingleLayerSemantic = SingleLayerSemantic,
                     AddressMode = AddressMode,
                     RuntimeStreamDataPath = GetRuntimeStreamDataPath(virtualTextureGUID),
                     StorageProfile = useVersion3Defaults
@@ -175,7 +178,8 @@ namespace VividRP.Editor
 
         private int ResolveBuildBorderSize(AssetImportContext ctx)
         {
-            if (BuildProfile != VividVirtualTextureBuildProfile.GPUDrivenSurface)
+            if (BuildProfile != VividVirtualTextureBuildProfile.GPUDrivenSurface
+                && BuildProfile != VividVirtualTextureBuildProfile.SingleTextureLayer)
                 return BorderSize;
 
             ctx.DependsOnCustomDependency(GPUDrivenVirtualTextureBorderDependency.Name);
@@ -473,11 +477,111 @@ namespace VividRP.Editor
             if (buildPlayerContext == null)
                 throw new ArgumentNullException(nameof(buildPlayerContext));
 
-            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-            string[] assetGUIDs = AssetDatabase.FindAssets($"t:{nameof(VividVirtualTextureAsset)}");
-            for (int assetIndex = 0; assetIndex < assetGUIDs.Length; assetIndex++)
+            List<string> roots = CollectDefaultBuildRootAssetPaths();
+            PrepareStreamsForRoots(roots, buildPlayerContext.AddAdditionalPathToStreamingAssets);
+        }
+
+        internal static List<string> CollectDefaultBuildRootAssetPaths()
+        {
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            EditorBuildSettingsScene[] scenes = EditorBuildSettings.scenes;
+            for (int i = 0; i < scenes.Length; i++)
             {
-                string assetPath = AssetDatabase.GUIDToAssetPath(assetGUIDs[assetIndex]);
+                if (scenes[i] != null && scenes[i].enabled && !string.IsNullOrWhiteSpace(scenes[i].path))
+                    roots.Add(scenes[i].path.Replace('\\', '/'));
+            }
+
+            Object[] preloaded = PlayerSettings.GetPreloadedAssets();
+            if (preloaded != null)
+            {
+                for (int i = 0; i < preloaded.Length; i++)
+                    AddAssetPathIfValid(roots, preloaded[i]);
+            }
+
+            AddAssetPathIfValid(roots, UnityEngine.Rendering.GraphicsSettings.defaultRenderPipeline);
+            AddAssetPathIfValid(roots, QualitySettings.renderPipeline);
+            int qualityCount = QualitySettings.names != null ? QualitySettings.names.Length : 0;
+            for (int q = 0; q < qualityCount; q++)
+                AddAssetPathIfValid(roots, QualitySettings.GetRenderPipelineAssetAt(q));
+
+            if (AssetDatabase.IsValidFolder("Assets"))
+            {
+                string[] allAssetGuids = AssetDatabase.FindAssets(string.Empty, new[] { "Assets" });
+                for (int i = 0; i < allAssetGuids.Length; i++)
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(allAssetGuids[i]);
+                    if (!string.IsNullOrEmpty(path)
+                        && path.IndexOf("/Resources/", StringComparison.OrdinalIgnoreCase) >= 0
+                        && !AssetDatabase.IsValidFolder(path))
+                    {
+                        roots.Add(path.Replace('\\', '/'));
+                    }
+                }
+            }
+
+            var result = new List<string>(roots);
+            result.Sort(StringComparer.Ordinal);
+            return result;
+        }
+
+        internal static List<string> CollectReachableVirtualTextureAssetPaths(IEnumerable<string> rootAssetPaths)
+        {
+            var reachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (rootAssetPaths == null)
+                return new List<string>();
+
+            var validRoots = new List<string>();
+            foreach (string root in rootAssetPaths)
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                    continue;
+                string normalized = root.Replace('\\', '/');
+                validRoots.Add(normalized);
+                if (string.Equals(
+                        Path.GetExtension(normalized),
+                        "." + VividVirtualTextureAssetImporter.Extension,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    reachable.Add(normalized);
+                }
+            }
+
+            if (validRoots.Count == 0)
+                return new List<string>();
+
+            string[] dependencies = AssetDatabase.GetDependencies(validRoots.ToArray(), recursive: true);
+            for (int i = 0; i < dependencies.Length; i++)
+            {
+                string dep = dependencies[i];
+                if (!string.IsNullOrWhiteSpace(dep)
+                    && string.Equals(
+                        Path.GetExtension(dep),
+                        "." + VividVirtualTextureAssetImporter.Extension,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    reachable.Add(dep.Replace('\\', '/'));
+                }
+            }
+
+            var sorted = new List<string>(reachable);
+            sorted.Sort(StringComparer.Ordinal);
+            return sorted;
+        }
+
+        internal static int PrepareStreamsForRoots(
+            IEnumerable<string> rootAssetPaths,
+            Action<string, string> addStreamingAsset)
+        {
+            if (addStreamingAsset == null)
+                throw new ArgumentNullException(nameof(addStreamingAsset));
+
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            List<string> reachablePaths = CollectReachableVirtualTextureAssetPaths(rootAssetPaths);
+            int packagedCount = 0;
+            for (int i = 0; i < reachablePaths.Count; i++)
+            {
+                string assetPath = reachablePaths[i];
                 VividVirtualTextureAsset asset = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(assetPath);
                 VividVirtualTextureBuiltData builtData = asset != null ? asset.BuiltData : null;
                 if (builtData == null || !builtData.HasStreamData)
@@ -486,15 +590,33 @@ namespace VividRP.Editor
                 string sourcePath = ResolveSourcePath(projectRoot, builtData.StreamDataPath);
                 if (!File.Exists(sourcePath))
                 {
+                    VividVirtualTextureDdcCache.TryEnsureStreamExistsFromSharedDdc(sourcePath);
+                }
+
+                if (!File.Exists(sourcePath))
+                {
                     throw new BuildFailedException(
                         $"Virtual texture asset '{assetPath}' is missing stream data '{sourcePath}'. Reimport the asset before building the Player.");
                 }
 
+                string assetGuid = AssetDatabase.AssetPathToGUID(assetPath);
                 string runtimePath = !string.IsNullOrWhiteSpace(builtData.RuntimeStreamDataPath)
                     ? builtData.RuntimeStreamDataPath
-                    : VividVirtualTextureAssetImporter.GetRuntimeStreamDataPath(assetGUIDs[assetIndex]);
-                buildPlayerContext.AddAdditionalPathToStreamingAssets(sourcePath, runtimePath);
+                    : VividVirtualTextureAssetImporter.GetRuntimeStreamDataPath(assetGuid);
+                addStreamingAsset(sourcePath, runtimePath);
+                packagedCount++;
             }
+
+            return packagedCount;
+        }
+
+        private static void AddAssetPathIfValid(HashSet<string> target, Object asset)
+        {
+            if (asset == null)
+                return;
+            string path = AssetDatabase.GetAssetPath(asset);
+            if (!string.IsNullOrWhiteSpace(path))
+                target.Add(path.Replace('\\', '/'));
         }
 
         private static string ResolveSourcePath(string projectRoot, string streamDataPath)

@@ -33,47 +33,21 @@ namespace VividRP.Editor.GPUDriven
             return EnsureFolder(EnsureGeneratedRoot(sourceFolder), StaticMeshFolderName);
         }
 
+        internal static string EnsureStreamedVirtualTextureFolder(string sourceFolder)
+        {
+            return EnsureFolder(EnsureGeneratedRoot(sourceFolder), StreamedVirtualTextureFolderName);
+        }
+
         internal static string ResolveStreamedVirtualTextureFolderForProxy(string proxyAssetPath)
         {
             string proxyFolder = NormalizeAssetPath(Path.GetDirectoryName(proxyAssetPath));
-            string generatedRoot = NormalizeAssetPath(Path.GetDirectoryName(proxyFolder));
-            if (string.Equals(
-                    Path.GetFileName(proxyFolder),
-                    MaterialProxyFolderName,
-                    StringComparison.OrdinalIgnoreCase)
-                && string.Equals(
-                    Path.GetFileName(generatedRoot),
-                    RootFolderName,
-                    StringComparison.OrdinalIgnoreCase))
+            string generatedRoot = FindGeneratedRoot(proxyFolder);
+            if (!string.IsNullOrEmpty(generatedRoot))
             {
-                EnsureGeneratedTreeAtRoot(generatedRoot);
-                return generatedRoot + "/" + StreamedVirtualTextureFolderName;
+                return EnsureFolder(generatedRoot, StreamedVirtualTextureFolderName);
             }
 
             return proxyFolder;
-        }
-
-        internal static string ResolveStreamDataPath(string virtualTextureAssetPath)
-        {
-            string normalizedAssetPath = NormalizeAssetPath(virtualTextureAssetPath);
-            string assetFolder = NormalizeAssetPath(Path.GetDirectoryName(normalizedAssetPath));
-            string generatedRoot = NormalizeAssetPath(Path.GetDirectoryName(assetFolder));
-            if (string.Equals(
-                    Path.GetFileName(assetFolder),
-                    StreamedVirtualTextureFolderName,
-                    StringComparison.OrdinalIgnoreCase)
-                && string.Equals(
-                    Path.GetFileName(generatedRoot),
-                    RootFolderName,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                return NormalizeAssetPath(Path.Combine(
-                    assetFolder,
-                    StreamedVirtualTextureBinaryFolderName,
-                    Path.GetFileName(normalizedAssetPath) + ".stream"));
-            }
-
-            return normalizedAssetPath + ".stream";
         }
 
         private static string EnsureGeneratedTree(string sourceFolder)
@@ -123,10 +97,7 @@ namespace VividRP.Editor.GPUDriven
         {
             EnsureFolder(generatedRoot, MaterialProxyFolderName);
             EnsureFolder(generatedRoot, MeshletAssetFolderName);
-            string streamedVirtualTextureFolder = EnsureFolder(
-                generatedRoot,
-                StreamedVirtualTextureFolderName);
-            EnsureFolder(streamedVirtualTextureFolder, StreamedVirtualTextureBinaryFolderName);
+            EnsureFolder(generatedRoot, StreamedVirtualTextureFolderName);
         }
 
         private static string EnsureFolder(string parentFolder, string folderName)

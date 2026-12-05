@@ -59,10 +59,16 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 return;
             }
 
+            string sourceMeshPath = AssetDatabase.GetAssetPath(Mesh);
+            if (!string.IsNullOrEmpty(sourceMeshPath))
+            {
+                ctx.DependsOnArtifact(sourceMeshPath);
+            }
+
             var timer = Stopwatch.StartNew();
 
             int clampedSubMeshIndex = Mathf.Clamp(SubMeshIndex, 0, Mathf.Max(0, Mesh.subMeshCount - 1));
-            string sourceMeshGuid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(Mesh));
+            string sourceMeshGuid = AssetDatabase.AssetPathToGUID(sourceMeshPath);
             long sourceMeshLocalFileId = 0L;
             if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(Mesh, out string resolvedGuid, out long resolvedLocalFileId))
             {

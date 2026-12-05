@@ -42,6 +42,9 @@ namespace VividRP.Editor.GPUDriven
                     "m_Script",
                     "m_TextureMode",
                     "m_StreamedVirtualTexture",
+                    "m_BaseVirtualTexture",
+                    "m_NormalVirtualTexture",
+                    "m_MaskVirtualTexture",
                     "m_ParameterOverrides",
                     "m_TextureOverrides",
                     "m_Revision");
@@ -102,7 +105,8 @@ namespace VividRP.Editor.GPUDriven
             using (new EditorGUI.DisabledScope(
                        EditorApplication.isCompiling
                        || (!AssetDatabase.Contains(materialProxy)
-                           && materialProxy.StreamedVirtualTexture == null)))
+                           && materialProxy.StreamedVirtualTexture == null
+                           && !materialProxy.HasPerLayerVirtualTextures)))
             {
                 if (GUILayout.Button("Build / Refresh Streamed VT Asset"))
                 {

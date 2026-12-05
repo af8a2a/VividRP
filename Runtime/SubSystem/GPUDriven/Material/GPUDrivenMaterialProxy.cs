@@ -168,6 +168,15 @@ namespace VividRP.Runtime.GPUDriven
         private VividVirtualTextureAsset m_StreamedVirtualTexture;
 
         [SerializeField]
+        private VividVirtualTextureAsset m_BaseVirtualTexture;
+
+        [SerializeField]
+        private VividVirtualTextureAsset m_NormalVirtualTexture;
+
+        [SerializeField]
+        private VividVirtualTextureAsset m_MaskVirtualTexture;
+
+        [SerializeField]
         private GPUDrivenMaterialMaskMode m_MaskMode =
             GPUDrivenMaterialMaskMode.PackedMetallicOcclusionSmoothness;
 
@@ -396,6 +405,51 @@ namespace VividRP.Runtime.GPUDriven
                 SetValue(ref m_StreamedVirtualTexture, value);
             }
         }
+
+        public VividVirtualTextureAsset BaseVirtualTexture
+        {
+            get => m_BaseVirtualTexture;
+            set
+            {
+                if (value != null)
+                {
+                    SetTextureMode(GPUDrivenMaterialProxyTextureMode.VirtualTexture);
+                }
+
+                SetValue(ref m_BaseVirtualTexture, value);
+            }
+        }
+
+        public VividVirtualTextureAsset NormalVirtualTexture
+        {
+            get => m_NormalVirtualTexture;
+            set
+            {
+                if (value != null)
+                {
+                    SetTextureMode(GPUDrivenMaterialProxyTextureMode.VirtualTexture);
+                }
+
+                SetValue(ref m_NormalVirtualTexture, value);
+            }
+        }
+
+        public VividVirtualTextureAsset MaskVirtualTexture
+        {
+            get => m_MaskVirtualTexture;
+            set
+            {
+                if (value != null)
+                {
+                    SetTextureMode(GPUDrivenMaterialProxyTextureMode.VirtualTexture);
+                }
+
+                SetValue(ref m_MaskVirtualTexture, value);
+            }
+        }
+
+        public bool HasPerLayerVirtualTextures =>
+            m_BaseVirtualTexture != null || m_NormalVirtualTexture != null || m_MaskVirtualTexture != null;
 
         public GPUDrivenMaterialMaskMode MaskMode
         {
@@ -799,6 +853,9 @@ namespace VividRP.Runtime.GPUDriven
             else
             {
                 changed |= ClearValue(ref m_StreamedVirtualTexture);
+                changed |= ClearValue(ref m_BaseVirtualTexture);
+                changed |= ClearValue(ref m_NormalVirtualTexture);
+                changed |= ClearValue(ref m_MaskVirtualTexture);
             }
 
             return changed;

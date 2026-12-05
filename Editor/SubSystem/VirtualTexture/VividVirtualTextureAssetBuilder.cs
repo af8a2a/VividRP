@@ -45,6 +45,8 @@ namespace VividRP.Editor
             public int ZstdLevel;
             public int ChunkTargetKiB;
             public Action<string> LogWarningHandler;
+            public bool UseDdcCache;
+            public VividVirtualTextureSingleLayerSemantic SingleLayerSemantic;
         }
 
         internal static void Generate(
@@ -68,7 +70,8 @@ namespace VividRP.Editor
                 return;
             }
 
-            bool gpuDrivenSurface = parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface;
+            bool gpuDrivenSurface = parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                                    || parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer;
             int pageSize = gpuDrivenSurface ? GPUDrivenPageSize : Mathf.Max(1, parameters.PageSize);
             int borderSize = gpuDrivenSurface
                 ? ResolveGPUDrivenBorderSize(parameters.BorderSize)
@@ -103,7 +106,29 @@ namespace VividRP.Editor
             int totalTileCount = VirtualTextureSpaceUtility.GetTotalPageCount(virtualPageCountX, virtualPageCountY, mipCount);
             var tiles = new List<VividVirtualTextureTileDescriptor>(totalTileCount);
             var chunks = new List<VividVirtualTextureChunkDescriptor>(mipCount);
-            bool writeStreamData = !string.IsNullOrWhiteSpace(parameters.StreamDataPath);
+            string streamDataPath = !string.IsNullOrWhiteSpace(parameters.StreamDataPath)
+                ? parameters.StreamDataPath.Replace('\\', '/')
+                : parameters.UseDdcCache
+                    ? VividVirtualTextureDdcCache.GetLocalStreamRelativePath(
+                        VividVirtualTextureDdcCache.ComputeContentHashHex(
+                            parameters,
+                            DesktopContentEncodingVersion,
+                            s_GpuStorageEncoder?.Version,
+                            pageSize,
+                            borderSize,
+                            virtualPageCountX,
+                            virtualPageCountY,
+                            mipCount,
+                            layers),
+                        legacyRgba32: true)
+                    : string.Empty;
+            bool writeStreamData = !string.IsNullOrWhiteSpace(streamDataPath);
+            string absoluteStreamPath = writeStreamData
+                ? VividVirtualTextureDdcCache.ResolveAbsolutePath(streamDataPath)
+                : string.Empty;
+            string writeStreamPath = writeStreamData && parameters.UseDdcCache
+                ? $"{absoluteStreamPath}.{Guid.NewGuid():N}.tmp"
+                : absoluteStreamPath;
             var rawData = writeStreamData
                 ? null
                 : new List<byte>(totalTileCount * desc.PhysicalPageSize * desc.PhysicalPageSize * 4 * layers.Length);
@@ -117,20 +142,17 @@ namespace VividRP.Editor
                 virtualPageCountX,
                 virtualPageCountY,
                 pageSize);
-            string streamDataPath = writeStreamData
-                ? parameters.StreamDataPath.Replace('\\', '/')
-                : string.Empty;
             FileStream stream = null;
 
             try
             {
                 if (writeStreamData)
                 {
-                    string directory = Path.GetDirectoryName(streamDataPath);
+                    string directory = Path.GetDirectoryName(writeStreamPath);
                     if (!string.IsNullOrWhiteSpace(directory))
                         Directory.CreateDirectory(directory);
                     stream = new FileStream(
-                        streamDataPath,
+                        writeStreamPath,
                         FileMode.Create,
                         FileAccess.Write,
                         FileShare.Read,
@@ -207,9 +229,14 @@ namespace VividRP.Editor
                 stream?.Dispose();
             }
 
+            if (writeStreamData && parameters.UseDdcCache)
+            {
+                VividVirtualTextureDdcCache.MoveTempFileIntoPlace(writeStreamPath, absoluteStreamPath);
+            }
+
             byte[] inlineRawData = rawData != null ? rawData.ToArray() : Array.Empty<byte>();
             int streamDataByteSize = writeStreamData
-                ? checked((int) new FileInfo(streamDataPath).Length)
+                ? checked((int) new FileInfo(absoluteStreamPath).Length)
                 : 0;
 
             builtData.Initialize(
@@ -282,14 +309,15 @@ namespace VividRP.Editor
             VividVirtualTextureBuiltData builtData,
             in Parameters parameters)
         {
-            if (string.IsNullOrWhiteSpace(parameters.StreamDataPath))
+            if (string.IsNullOrWhiteSpace(parameters.StreamDataPath) && !parameters.UseDdcCache)
             {
                 throw new ArgumentException(
-                    "DesktopBCn virtual textures require an external stream data path.",
+                    "DesktopBCn virtual textures require an external stream data path or DDC cache enabled.",
                     nameof(parameters));
             }
 
-            bool gpuDrivenSurface = parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface;
+            bool gpuDrivenSurface = parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                                    || parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer;
             int pageSize = gpuDrivenSurface ? GPUDrivenPageSize : Mathf.Max(1, parameters.PageSize);
             int borderSize = gpuDrivenSurface
                 ? ResolveGPUDrivenBorderSize(parameters.BorderSize)
@@ -360,15 +388,82 @@ namespace VividRP.Editor
                 virtualPageCountX,
                 virtualPageCountY,
                 mipCount);
+            bool useDdcCache = parameters.UseDdcCache && string.IsNullOrWhiteSpace(parameters.StreamDataPath);
+            string streamDataPath = useDdcCache
+                ? VividVirtualTextureDdcCache.GetLocalStreamRelativePath(
+                    VividVirtualTextureDdcCache.ComputeContentHashHex(
+                        parameters,
+                        DesktopContentEncodingVersion,
+                        s_GpuStorageEncoder?.Version,
+                        pageSize,
+                        borderSize,
+                        virtualPageCountX,
+                        virtualPageCountY,
+                        mipCount,
+                        layers))
+                : parameters.StreamDataPath.Replace('\\', '/');
+
+            VividVirtualTextureMaskStorage effectiveMaskStorage =
+                parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer
+                    ? parameters.SingleLayerSemantic == VividVirtualTextureSingleLayerSemantic.ScalarMask
+                        ? VividVirtualTextureMaskStorage.SingleChannelR
+                        : VividVirtualTextureMaskStorage.PackedRGBA
+                    : parameters.MaskStorage;
+
+            if (useDdcCache
+                && VividVirtualTextureDdcCache.TryReadCachedDesktopMetadata(
+                    streamDataPath,
+                    contentVersion,
+                    chunkPlans.Count,
+                    totalTileCount,
+                    out VividVirtualTextureChunkDescriptor[] cachedChunks,
+                    out VividVirtualTextureTileDescriptor[] cachedTiles,
+                    out long cachedStreamByteSize64))
+            {
+                int cachedStreamByteSize = cachedStreamByteSize64 >= int.MaxValue
+                    ? int.MaxValue
+                    : (int)cachedStreamByteSize64;
+                builtData.Initialize(
+                    parameters.SourceTextureGUID,
+                    parameters.SourceTexturePath,
+                    pageSize,
+                    borderSize,
+                    virtualPageCountX,
+                    virtualPageCountY,
+                    mipCount,
+                    layers,
+                    cachedChunks,
+                    cachedTiles,
+                    mipTileOffsets,
+                    Array.Empty<byte>(),
+                    streamDataPath,
+                    cachedStreamByteSize,
+                    parameters.BuildProfile,
+                    ComputeContentLayerMask(parameters),
+                    contentVersion,
+                    parameters.AddressMode,
+                    parameters.RuntimeStreamDataPath,
+                    VividVirtualTextureBuiltData.CurrentContainerSchemaVersion,
+                    VividVirtualTextureStorageProfile.DesktopBCn,
+                    tileLookup,
+                    cachedStreamByteSize64,
+                    effectiveMaskStorage);
+                asset.Initialize(builtData);
+                return;
+            }
+
             var tiles = new VividVirtualTextureTileDescriptor[totalTileCount];
             var chunks = new VividVirtualTextureChunkDescriptor[chunkPlans.Count];
-            string streamDataPath = parameters.StreamDataPath.Replace('\\', '/');
-            string directory = Path.GetDirectoryName(streamDataPath);
+            string absoluteStreamPath = VividVirtualTextureDdcCache.ResolveAbsolutePath(streamDataPath);
+            string writeStreamPath = useDdcCache
+                ? $"{absoluteStreamPath}.{Guid.NewGuid():N}.tmp"
+                : absoluteStreamPath;
+            string directory = Path.GetDirectoryName(writeStreamPath);
             if (!string.IsNullOrWhiteSpace(directory))
                 Directory.CreateDirectory(directory);
 
             using (var stream = new FileStream(
-                       streamDataPath,
+                       writeStreamPath,
                        FileMode.Create,
                        FileAccess.Write,
                        FileShare.Read,
@@ -460,7 +555,21 @@ namespace VividRP.Editor
                 }
             }
 
-            long streamDataByteSize64 = new FileInfo(streamDataPath).Length;
+            if (useDdcCache)
+            {
+                VividVirtualTextureDdcCache.MoveTempFileIntoPlace(writeStreamPath, absoluteStreamPath);
+            }
+
+            long streamDataByteSize64 = new FileInfo(absoluteStreamPath).Length;
+            if (useDdcCache)
+            {
+                VividVirtualTextureDdcCache.WriteDesktopMetadataAtomic(
+                    absoluteStreamPath,
+                    contentVersion,
+                    streamDataByteSize64,
+                    chunks,
+                    tiles);
+            }
             int streamDataByteSize = streamDataByteSize64 >= int.MaxValue
                 ? int.MaxValue
                 : (int)streamDataByteSize64;
@@ -488,7 +597,7 @@ namespace VividRP.Editor
                 VividVirtualTextureStorageProfile.DesktopBCn,
                 tileLookup,
                 streamDataByteSize64,
-                parameters.MaskStorage);
+                effectiveMaskStorage);
             asset.Initialize(builtData);
         }
 
@@ -632,7 +741,8 @@ namespace VividRP.Editor
                             generation: 0,
                             priority: 0,
                             requestFrame: 0);
-                        bool repeat = parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                        bool repeat = (parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                                       || parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
                                       && parameters.AddressMode == VividVirtualTextureAddressMode.Repeat;
                         producers[layerIndex].WritePage(
                             desc,
@@ -640,7 +750,8 @@ namespace VividRP.Editor
                             pixels,
                             repeat,
                             sourceMipOffsets[layerIndex]);
-                        if (parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                        if ((parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                             || parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
                             && layers[layerIndex].Semantic == VTLayerSemantic.BaseColor)
                             EncodeBaseColorForSRGB(pixels,
                                 GraphicsFormatUtility.IsSRGBFormat(producers[layerIndex].SourceTexture.graphicsFormat));
@@ -795,6 +906,11 @@ namespace VividRP.Editor
 
         private static VividVirtualTextureLayerDescriptor[] CreateDesktopLayerDescriptors(in Parameters parameters)
         {
+            if (parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+            {
+                return new[] { CreateSingleLayerDesktopDescriptor(parameters) };
+            }
+
             bool gpuDrivenSurface = parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface;
             var layers = new List<VividVirtualTextureLayerDescriptor>();
             if (gpuDrivenSurface)
@@ -867,8 +983,48 @@ namespace VividRP.Editor
             return layers.ToArray();
         }
 
+        private static VividVirtualTextureLayerDescriptor CreateSingleLayerDesktopDescriptor(in Parameters parameters)
+        {
+            return parameters.SingleLayerSemantic switch
+            {
+                VividVirtualTextureSingleLayerSemantic.Normal => new VividVirtualTextureLayerDescriptor(
+                    VTLayerSemantic.Normal,
+                    GraphicsFormat.RG_BC5_UNorm,
+                    sRGB: false,
+                    new Color32(128, 128, 255, 128),
+                    physicalGroup: 0,
+                    VTLayerDataEncoding.NormalRG),
+                VividVirtualTextureSingleLayerSemantic.Mask => new VividVirtualTextureLayerDescriptor(
+                    VTLayerSemantic.Mask,
+                    GraphicsFormat.RGBA_BC7_UNorm,
+                    sRGB: false,
+                    new Color32(255, 255, 255, 255),
+                    physicalGroup: 0,
+                    VTLayerDataEncoding.RGBA),
+                VividVirtualTextureSingleLayerSemantic.ScalarMask => new VividVirtualTextureLayerDescriptor(
+                    VTLayerSemantic.Height,
+                    GraphicsFormat.R_BC4_UNorm,
+                    sRGB: false,
+                    new Color32(255, 255, 255, 255),
+                    physicalGroup: 0,
+                    VTLayerDataEncoding.SingleChannelR),
+                _ => new VividVirtualTextureLayerDescriptor(
+                    VTLayerSemantic.BaseColor,
+                    GraphicsFormat.RGBA_BC7_SRGB,
+                    sRGB: true,
+                    new Color32(255, 255, 255, 255),
+                    physicalGroup: 0,
+                    VTLayerDataEncoding.RGBA),
+            };
+        }
+
         private static VTTexture2DPageProducer[] CreateDesktopLayerProducers(in Parameters parameters)
         {
+            if (parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+            {
+                return new[] { CreateProducer(ResolvePrimaryTexture(parameters)) };
+            }
+
             if (parameters.BuildProfile != VividVirtualTextureBuildProfile.GPUDrivenSurface)
                 return CreateLayerProducers(parameters);
 
@@ -1048,7 +1204,8 @@ namespace VividRP.Editor
             out int pageCountX,
             out int pageCountY)
         {
-            if (parameters.BuildProfile != VividVirtualTextureBuildProfile.GPUDrivenSurface)
+            if (parameters.BuildProfile != VividVirtualTextureBuildProfile.GPUDrivenSurface
+                && parameters.BuildProfile != VividVirtualTextureBuildProfile.SingleTextureLayer)
             {
                 pageCountX = Mathf.Max(1, Mathf.CeilToInt(primaryTexture.width / (float) pageSize));
                 pageCountY = Mathf.Max(1, Mathf.CeilToInt(primaryTexture.height / (float) pageSize));
@@ -1057,9 +1214,16 @@ namespace VividRP.Editor
 
             int maxWidth = 1;
             int maxHeight = 1;
-            ResolveMaxDimensions(parameters.SourceTexture, ref maxWidth, ref maxHeight);
-            ResolveMaxDimensions(parameters.NormalTexture, ref maxWidth, ref maxHeight);
-            ResolveMaxDimensions(parameters.MaskTexture, ref maxWidth, ref maxHeight);
+            if (parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+            {
+                ResolveMaxDimensions(primaryTexture, ref maxWidth, ref maxHeight);
+            }
+            else
+            {
+                ResolveMaxDimensions(parameters.SourceTexture, ref maxWidth, ref maxHeight);
+                ResolveMaxDimensions(parameters.NormalTexture, ref maxWidth, ref maxHeight);
+                ResolveMaxDimensions(parameters.MaskTexture, ref maxWidth, ref maxHeight);
+            }
             int requiredPageCountX = Mathf.Max(1, Mathf.CeilToInt(maxWidth / (float) pageSize));
             int requiredPageCountY = Mathf.Max(1, Mathf.CeilToInt(maxHeight / (float) pageSize));
             pageCountX = Mathf.Min(GPUDrivenMaxPageCount, Mathf.NextPowerOfTwo(requiredPageCountX));
@@ -1080,6 +1244,17 @@ namespace VividRP.Editor
 
         private static int ComputeContentLayerMask(in Parameters parameters)
         {
+            if (parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+            {
+                return parameters.SingleLayerSemantic switch
+                {
+                    VividVirtualTextureSingleLayerSemantic.Normal => 2,
+                    VividVirtualTextureSingleLayerSemantic.Mask => 4,
+                    VividVirtualTextureSingleLayerSemantic.ScalarMask => 4,
+                    _ => 1,
+                };
+            }
+
             return (parameters.SourceTexture != null ? 1 : 0)
                    | (parameters.NormalTexture != null ? 2 : 0)
                    | (parameters.MaskTexture != null ? 4 : 0);
@@ -1097,8 +1272,11 @@ namespace VividRP.Editor
             {
                 uint hash = 2166136261u;
                 hash = AppendHash(hash, (int) parameters.BuildProfile);
-                if (parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface)
+                if (parameters.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                    || parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
                     hash = AppendStringHash(hash, "LinearBaseColorToSRGB-v1");
+                if (parameters.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+                    hash = AppendHash(hash, (int) parameters.SingleLayerSemantic);
                 hash = AppendHash(hash, pageSize);
                 hash = AppendHash(hash, borderSize);
                 hash = AppendHash(hash, pageCountX);

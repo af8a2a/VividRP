@@ -647,6 +647,52 @@ namespace VividRP.Runtime
             return chunkRequest;
         }
 
+        internal IVTEncodedPageFinalizer ProduceSharedEncodedPageData(
+            in VirtualTextureSpaceDesc desc,
+            in VTRequest request,
+            bool keepRequestActive)
+        {
+            if (!m_BuiltData.Matches(desc)
+                || !UsesSharedChunkManager
+                || m_BuiltData.StorageProfile != VividVirtualTextureStorageProfile.DesktopBCn)
+            {
+                return null;
+            }
+
+            TileKey key = new(request.PageCoord);
+            if (!m_ChunkRequests.TryGetValue(key, out ChunkTileRequest chunkRequest)
+                || chunkRequest.State != VTStreamChunkState.Ready
+                || !chunkRequest.TryGetPayload(out VividVirtualTextureTilePayload payload))
+            {
+                return null;
+            }
+
+            if (!keepRequestActive)
+            {
+                m_ChunkRequests.Remove(key);
+                chunkRequest.InitializeUpload(payload, desc.StackDesc.Layers, desc.PhysicalPageSize);
+                return chunkRequest;
+            }
+
+            VTChunkLease sharedLease = VTStreamChunkManager.Shared.Acquire(
+                m_ResolvedStreamDataPath,
+                m_BuiltData.ContentVersion,
+                chunkRequest.Location,
+                default);
+            if (sharedLease == null)
+                return null;
+
+            ChunkTileRequest sharedRequest = RentChunkRequest(sharedLease, chunkRequest.Location);
+            if (!sharedRequest.TryGetPayload(out VividVirtualTextureTilePayload sharedPayload))
+            {
+                sharedRequest.Dispose();
+                return null;
+            }
+
+            sharedRequest.InitializeUpload(sharedPayload, desc.StackDesc.Layers, desc.PhysicalPageSize);
+            return sharedRequest;
+        }
+
         public void GatherTasks(List<IVTPageProducerTask> tasks)
         {
             if (tasks == null)

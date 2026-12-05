@@ -1,8 +1,11 @@
+using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using NUnit.Framework;
+using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
@@ -1287,6 +1290,219 @@ namespace VividRP.Editor.Tests
                 Destroy(matchingResolution);
                 Destroy(doubleResolution);
             }
+        }
+
+        [Test]
+        public void SingleLayerStackedProducer_SharesProducer_ProtectsRefCountedCancel_AndAllocatesZeroBytes()
+        {
+            int activeBorder = VirtualTextureGPUDrivenTextureBackend
+                .ResolveDescriptorProfile(VirtualTextureGPUDrivenTextureBackend.ResolveActivePhysicalPoolQuality())
+                .BorderSize;
+            var spaceDesc = VirtualTextureGPUDrivenTextureBackend.CreateSpaceDesc(
+                new GPUDrivenVirtualTextureDescriptorProfile(256, activeBorder));
+
+            Texture2D texBaseA = new Texture2D(128, 128, TextureFormat.RGBA32, true);
+            Texture2D texBaseB = new Texture2D(128, 128, TextureFormat.RGBA32, true);
+            Texture2D texSharedNormal = new Texture2D(128, 128, TextureFormat.RGBA32, true);
+            var assetBaseA = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            var builtBaseA = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            var assetBaseB = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            var builtBaseB = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            var assetNormal = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            var builtNormal = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            string pathBaseA = Path.Combine(Path.GetTempPath(), $"VTStackBaseA_{Guid.NewGuid():N}.stream");
+            string pathBaseB = Path.Combine(Path.GetTempPath(), $"VTStackBaseB_{Guid.NewGuid():N}.stream");
+            string pathNormal = Path.Combine(Path.GetTempPath(), $"VTStackNormal_{Guid.NewGuid():N}.stream");
+
+            try
+            {
+                texBaseA.SetPixel(0, 0, Color.red);
+                texBaseA.Apply(true, false);
+                texBaseB.SetPixel(0, 0, Color.green);
+                texBaseB.Apply(true, false);
+                texSharedNormal.SetPixel(0, 0, new Color(0.5f, 0.5f, 1.0f, 1.0f));
+                texSharedNormal.Apply(true, false);
+
+                BuildSingleLayerVtForTest(assetBaseA, builtBaseA, texBaseA, VividVirtualTextureSingleLayerSemantic.BaseColor, pathBaseA, activeBorder);
+                BuildSingleLayerVtForTest(assetBaseB, builtBaseB, texBaseB, VividVirtualTextureSingleLayerSemantic.BaseColor, pathBaseB, activeBorder);
+                BuildSingleLayerVtForTest(assetNormal, builtNormal, texSharedNormal, VividVirtualTextureSingleLayerSemantic.Normal, pathNormal, activeBorder);
+
+                using var producer = new GPUDrivenVirtualTextureProducer("StackedTest", spaceDesc, GetPageProducerCompute());
+                var regionA = new RectInt(0, 0, 1, 1);
+                var regionB = new RectInt(1, 0, 1, 1);
+
+                producer.RegisterStackedStreamedEntry(regionA, 0, assetBaseA, 0, assetNormal, 0, null, 0, false);
+                producer.RegisterStackedStreamedEntry(regionB, 0, assetBaseB, 0, assetNormal, 0, null, 0, false);
+
+                // Two materials sharing assetNormal must only instantiate 3 shared single-layer producers, not 4.
+                Assert.That(producer.SharedSingleLayerProducerCount, Is.EqualTo(3));
+
+                var reqA = new VTRequest(1, new VirtualTexturePageCoord(0, 0, 0), 0, 1, 1, 1);
+                var reqB = new VTRequest(1, new VirtualTexturePageCoord(1, 0, 0), 1, 1, 1, 1);
+
+                WaitForStackedRequestAvailable(producer, spaceDesc, reqA);
+                WaitForStackedRequestAvailable(producer, spaceDesc, reqB);
+
+                // Cancelling Material A must NOT cancel Material B's request on the shared Normal producer.
+                producer.CancelRequest(spaceDesc, reqA);
+
+                int physicalPageSize = spaceDesc.PhysicalPageSize;
+                int bc7Bytes = (physicalPageSize / 4) * (physicalPageSize / 4) * 16;
+                int bc4Bytes = (physicalPageSize / 4) * (physicalPageSize / 4) * 8;
+                using var dest16 = new NativeArray<byte>(bc7Bytes, Allocator.Temp);
+                using var dest8 = new NativeArray<byte>(bc4Bytes, Allocator.Temp);
+
+                using (IVTPageUploadFinalizer finalizerB = producer.ProducePageData(spaceDesc, reqB))
+                {
+                    Assert.That(finalizerB, Is.InstanceOf<IVTEncodedPageFinalizer>());
+                    var encodedB = (IVTEncodedPageFinalizer)finalizerB;
+                    Assert.That(encodedB.LayerCount, Is.EqualTo(GPUDrivenVirtualTextureProducer.LayerCount));
+                    encodedB.CopyEncodedUploadLayer(dest16, 0, GPUDrivenVirtualTextureProducer.BaseColorLayerIndex);
+                    encodedB.CopyEncodedUploadLayer(dest16, 0, GPUDrivenVirtualTextureProducer.NormalLayerIndex);
+                    encodedB.CopyEncodedUploadLayer(dest16, 0, GPUDrivenVirtualTextureProducer.MaskLayerIndex);
+                    encodedB.CopyEncodedUploadLayer(dest8, 0, GPUDrivenVirtualTextureProducer.ScalarMaskLayerIndex);
+                }
+
+                // Warmup and assert 0 B steady-state managed allocation for stacked Request + Produce + Copy + Dispose.
+                for (int i = 0; i < 4; i++)
+                {
+                    Assert.That(producer.RequestPageData(spaceDesc, reqB), Is.EqualTo(VTPageRequestStatus.Available));
+                    using var f = (IVTEncodedPageFinalizer)producer.ProducePageData(spaceDesc, reqB);
+                    f.CopyEncodedUploadLayer(dest16, 0, 0);
+                    f.CopyEncodedUploadLayer(dest16, 0, 1);
+                    f.CopyEncodedUploadLayer(dest16, 0, 2);
+                    f.CopyEncodedUploadLayer(dest8, 0, 3);
+                }
+
+                bool allAvailable = true;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 16; i++)
+                {
+                    if (producer.RequestPageData(spaceDesc, reqB) != VTPageRequestStatus.Available)
+                        allAvailable = false;
+                    using var f = (IVTEncodedPageFinalizer)producer.ProducePageData(spaceDesc, reqB);
+                    f.CopyEncodedUploadLayer(dest16, 0, 0);
+                    f.CopyEncodedUploadLayer(dest16, 0, 1);
+                    f.CopyEncodedUploadLayer(dest16, 0, 2);
+                    f.CopyEncodedUploadLayer(dest8, 0, 3);
+                }
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allAvailable, Is.True);
+                Assert.That(allocated, Is.Zero);
+
+                Assert.That(producer.UnregisterEntry(regionA), Is.True);
+                Assert.That(producer.SharedSingleLayerProducerCount, Is.EqualTo(2));
+                Assert.That(producer.UnregisterEntry(regionB), Is.True);
+                Assert.That(producer.SharedSingleLayerProducerCount, Is.Zero);
+            }
+            finally
+            {
+                Destroy(texBaseA);
+                Destroy(texBaseB);
+                Destroy(texSharedNormal);
+                Destroy(assetBaseA);
+                Destroy(builtBaseA);
+                Destroy(assetBaseB);
+                Destroy(builtBaseB);
+                Destroy(assetNormal);
+                Destroy(builtNormal);
+                VTStreamChunkManager.Shared.Dispose();
+                if (File.Exists(pathBaseA)) File.Delete(pathBaseA);
+                if (File.Exists(pathBaseB)) File.Delete(pathBaseB);
+                if (File.Exists(pathNormal)) File.Delete(pathNormal);
+            }
+        }
+
+        [Test]
+        public void SingleLayerStackedBackend_MismatchedResolutionLayers_AlignsViaMipOffset()
+        {
+            Texture2D texBase256 = new Texture2D(256, 256, TextureFormat.RGBA32, true);
+            Texture2D texNormal128 = new Texture2D(128, 128, TextureFormat.RGBA32, true);
+            var assetBase = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            var builtBase = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            var assetNormal = ScriptableObject.CreateInstance<VividVirtualTextureAsset>();
+            var builtNormal = ScriptableObject.CreateInstance<VividVirtualTextureBuiltData>();
+            string pathBase = Path.Combine(Path.GetTempPath(), $"VTMismatchBase_{Guid.NewGuid():N}.stream");
+            string pathNormal = Path.Combine(Path.GetTempPath(), $"VTMismatchNormal_{Guid.NewGuid():N}.stream");
+
+            try
+            {
+                using var backend = new VirtualTextureGPUDrivenTextureBackend();
+                int backendBorder = backend.VirtualTextureSpaceDesc.StackDesc.BorderSize;
+
+                texBase256.Apply(true, false);
+                texNormal128.Apply(true, false);
+                BuildSingleLayerVtForTest(assetBase, builtBase, texBase256, VividVirtualTextureSingleLayerSemantic.BaseColor, pathBase, backendBorder);
+                BuildSingleLayerVtForTest(assetNormal, builtNormal, texNormal128, VividVirtualTextureSingleLayerSemantic.Normal, pathNormal, backendBorder);
+
+                Assert.That(assetBase.VirtualPageCountX, Is.EqualTo(2));
+                Assert.That(assetNormal.VirtualPageCountX, Is.EqualTo(1));
+
+                backend.BeginSurfaceBindingUpdate();
+                VividSurfaceBindingData binding = backend.CreateSurfaceBinding(
+                    new GPUDrivenSurfaceTextureSet(
+                        assetBase,
+                        assetNormal,
+                        null,
+                        GPUDrivenMaterialMaskMode.None));
+                backend.EndSurfaceBindingUpdate();
+
+                Assert.That(binding.Flags, Is.EqualTo(VividSurfaceBindingFlags.BaseColor | VividSurfaceBindingFlags.Normal));
+                // Aligned to min resolution (1x1) via baseMipOffset=1, normalMipOffset=0 with zero recompression.
+                Assert.That(backend.AllocatedPageCount, Is.EqualTo(1));
+            }
+            finally
+            {
+                Destroy(texBase256);
+                Destroy(texNormal128);
+                Destroy(assetBase);
+                Destroy(builtBase);
+                Destroy(assetNormal);
+                Destroy(builtNormal);
+                VTStreamChunkManager.Shared.Dispose();
+                if (File.Exists(pathBase)) File.Delete(pathBase);
+                if (File.Exists(pathNormal)) File.Delete(pathNormal);
+            }
+        }
+
+        private static void BuildSingleLayerVtForTest(
+            VividVirtualTextureAsset asset,
+            VividVirtualTextureBuiltData builtData,
+            Texture2D source,
+            VividVirtualTextureSingleLayerSemantic semantic,
+            string streamPath,
+            int borderSize)
+        {
+            VividVirtualTextureAssetBuilder.Generate(asset, builtData, new VividVirtualTextureAssetBuilder.Parameters
+            {
+                SourceTexture = source,
+                StreamDataPath = streamPath,
+                BuildProfile = VividVirtualTextureBuildProfile.SingleTextureLayer,
+                SingleLayerSemantic = semantic,
+                AddressMode = VividVirtualTextureAddressMode.Repeat,
+                StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn,
+                StreamCompression = VividVirtualTextureStreamCompression.None,
+                PageSize = 128,
+                BorderSize = borderSize,
+            });
+        }
+
+        private static void WaitForStackedRequestAvailable(
+            GPUDrivenVirtualTextureProducer producer,
+            in VirtualTextureSpaceDesc desc,
+            in VTRequest request)
+        {
+            for (int attempt = 0; attempt < 200; attempt++)
+            {
+                VTPageRequestStatus status = producer.RequestPageData(desc, request);
+                if (status == VTPageRequestStatus.Available)
+                    return;
+                Assert.That(status, Is.Not.EqualTo(VTPageRequestStatus.Invalid));
+                VTStreamChunkManager.Shared.SubmitPendingReads();
+                VTStreamChunkManager.Shared.PollProgress();
+                Thread.Sleep(5);
+            }
+            Assert.Fail($"Timed out waiting for stacked VT page {request.PageCoord} to become available.");
         }
 
         private static ComputeShader GetPageProducerCompute()

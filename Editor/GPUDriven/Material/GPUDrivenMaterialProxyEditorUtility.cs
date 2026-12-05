@@ -474,6 +474,7 @@ namespace VividRP.Editor.GPUDriven
             {
                 if (materialProxy.TextureMode != GPUDrivenMaterialProxyTextureMode.VirtualTexture
                     || materialProxy.StreamedVirtualTexture != null
+                    || materialProxy.HasPerLayerVirtualTextures
                     || materialProxy.BaseMap != null
                     || materialProxy.BumpMap != null
                     || materialProxy.MaskMap != null)
@@ -481,11 +482,35 @@ namespace VividRP.Editor.GPUDriven
                     Undo.RecordObject(materialProxy, "Use GPUDriven Virtual Texture Payload");
                     materialProxy.TextureMode = GPUDrivenMaterialProxyTextureMode.VirtualTexture;
                     materialProxy.StreamedVirtualTexture = null;
+                    materialProxy.BaseVirtualTexture = null;
+                    materialProxy.NormalVirtualTexture = null;
+                    materialProxy.MaskVirtualTexture = null;
                     EditorUtility.SetDirty(materialProxy);
                     AssetDatabase.SaveAssetIfDirty(materialProxy);
                 }
 
                 return true;
+            }
+
+            if (skipIfUpToDate
+                && materialProxy.StreamedVirtualTexture != null
+                && !materialProxy.HasPerLayerVirtualTextures
+                && IsExistingLegacyCompositeUpToDate(materialProxy, sourceTextures, addressMode))
+            {
+                assetPath = AssetDatabase.GetAssetPath(materialProxy.StreamedVirtualTexture);
+                return true;
+            }
+
+            if (CanUseSingleLayerPerTextureVirtualTextures(sourceTextures))
+            {
+                return BuildOrRefreshPerLayerVirtualTextures(
+                    materialProxy,
+                    sourceTextures,
+                    addressMode,
+                    out assetPath,
+                    out wasCreated,
+                    out errorMessage,
+                    skipIfUpToDate);
             }
 
             string proxyAssetPath = AssetDatabase.GetAssetPath(materialProxy);
@@ -516,15 +541,306 @@ namespace VividRP.Editor.GPUDriven
             }
 
             if (materialProxy.StreamedVirtualTexture != streamedAsset
+                || materialProxy.HasPerLayerVirtualTextures
                 || materialProxy.TextureMode != GPUDrivenMaterialProxyTextureMode.VirtualTexture)
             {
                 Undo.RecordObject(materialProxy, "Bind GPUDriven Streamed VT Asset");
+                materialProxy.BaseVirtualTexture = null;
+                materialProxy.NormalVirtualTexture = null;
+                materialProxy.MaskVirtualTexture = null;
                 materialProxy.StreamedVirtualTexture = streamedAsset;
                 EditorUtility.SetDirty(materialProxy);
                 AssetDatabase.SaveAssetIfDirty(materialProxy);
             }
 
             return true;
+        }
+
+        private static bool IsExistingLegacyCompositeUpToDate(
+            GPUDrivenMaterialProxy materialProxy,
+            in GPUDrivenMaterialProxySourceTextures sourceTextures,
+            VividVirtualTextureAddressMode addressMode)
+        {
+            VividVirtualTextureAsset legacyAsset = materialProxy.StreamedVirtualTexture;
+            if (legacyAsset == null || !IsReusableStreamedVirtualTexture(legacyAsset))
+                return false;
+
+            string legacyPath = AssetDatabase.GetAssetPath(legacyAsset);
+            if (string.IsNullOrWhiteSpace(legacyPath)
+                || AssetImporter.GetAtPath(legacyPath) is not VividVirtualTextureAssetImporter importer)
+            {
+                return false;
+            }
+
+            VividVirtualTextureMaskStorage maskStorage = materialProxy.MaskMode == GPUDrivenMaterialMaskMode.Roughness
+                ? VividVirtualTextureMaskStorage.SingleChannelR
+                : VividVirtualTextureMaskStorage.PackedRGBA;
+            return importer.SourceTexture == sourceTextures.BaseMap
+                   && importer.NormalTexture == sourceTextures.BumpMap
+                   && importer.MaskTexture == sourceTextures.MaskMap
+                   && importer.BuildProfile == VividVirtualTextureBuildProfile.GPUDrivenSurface
+                   && importer.AddressMode == addressMode
+                   && importer.MaskStorage == maskStorage
+                   && !EditorUtility.IsDirty(importer)
+                   && IsReusableSourceTexture(sourceTextures.BaseMap)
+                   && IsReusableSourceTexture(sourceTextures.BumpMap)
+                   && IsReusableSourceTexture(sourceTextures.MaskMap);
+        }
+
+        private static bool CanUseSingleLayerPerTextureVirtualTextures(in GPUDrivenMaterialProxySourceTextures textures)
+        {
+            return (textures.BaseMap == null || HasPersistentAssetPath(textures.BaseMap))
+                   && (textures.BumpMap == null || HasPersistentAssetPath(textures.BumpMap))
+                   && (textures.MaskMap == null || HasPersistentAssetPath(textures.MaskMap));
+        }
+
+        private static bool HasPersistentAssetPath(Texture2D texture)
+        {
+            return texture != null && !string.IsNullOrWhiteSpace(AssetDatabase.GetAssetPath(texture));
+        }
+
+        internal static string ResolveSingleLayerVirtualTextureAssetPath(
+            Texture2D texture,
+            VividVirtualTextureSingleLayerSemantic semantic,
+            VividVirtualTextureAddressMode addressMode)
+        {
+            if (texture == null)
+                return string.Empty;
+
+            string sourcePath = AssetDatabase.GetAssetPath(texture);
+            if (string.IsNullOrWhiteSpace(sourcePath))
+                return string.Empty;
+
+            string sourceFolder = sourcePath.StartsWith("Assets/", StringComparison.Ordinal)
+                ? Path.GetDirectoryName(sourcePath)?.Replace('\\', '/') ?? "Assets"
+                : "Assets";
+            string svtFolder = GPUDrivenGeneratedAssetPathUtility.EnsureStreamedVirtualTextureFolder(sourceFolder);
+            string guid = AssetDatabase.AssetPathToGUID(sourcePath);
+            string safeName = SanitizeAssetFileName(texture.name);
+            return $"{svtFolder}/{safeName}_{guid}_{semantic}_{addressMode}.{VividVirtualTextureAssetImporter.Extension}";
+        }
+
+        internal static bool BuildOrRefreshPerLayerVirtualTextures(
+            GPUDrivenMaterialProxy materialProxy,
+            in GPUDrivenMaterialProxySourceTextures sourceTextures,
+            VividVirtualTextureAddressMode addressMode,
+            out string primaryAssetPath,
+            out bool anyCreated,
+            out string errorMessage,
+            bool skipIfUpToDate = false)
+        {
+            primaryAssetPath = string.Empty;
+            anyCreated = false;
+            errorMessage = string.Empty;
+
+            VividVirtualTextureAsset baseVt = null;
+            VividVirtualTextureAsset normalVt = null;
+            VividVirtualTextureAsset maskVt = null;
+
+            if (sourceTextures.BaseMap != null)
+            {
+                if (!BuildOrRefreshSingleLayerVirtualTexture(
+                        sourceTextures.BaseMap,
+                        VividVirtualTextureSingleLayerSemantic.BaseColor,
+                        addressMode,
+                        out baseVt,
+                        out string basePath,
+                        out bool created,
+                        out errorMessage,
+                        skipIfUpToDate))
+                {
+                    return false;
+                }
+                primaryAssetPath = basePath;
+                anyCreated |= created;
+            }
+
+            if (sourceTextures.BumpMap != null)
+            {
+                if (!BuildOrRefreshSingleLayerVirtualTexture(
+                        sourceTextures.BumpMap,
+                        VividVirtualTextureSingleLayerSemantic.Normal,
+                        addressMode,
+                        out normalVt,
+                        out string normalPath,
+                        out bool created,
+                        out errorMessage,
+                        skipIfUpToDate))
+                {
+                    return false;
+                }
+                if (string.IsNullOrEmpty(primaryAssetPath))
+                    primaryAssetPath = normalPath;
+                anyCreated |= created;
+            }
+
+            if (sourceTextures.MaskMap != null)
+            {
+                VividVirtualTextureSingleLayerSemantic maskSemantic =
+                    materialProxy.MaskMode == GPUDrivenMaterialMaskMode.Roughness
+                        ? VividVirtualTextureSingleLayerSemantic.ScalarMask
+                        : VividVirtualTextureSingleLayerSemantic.Mask;
+                if (!BuildOrRefreshSingleLayerVirtualTexture(
+                        sourceTextures.MaskMap,
+                        maskSemantic,
+                        addressMode,
+                        out maskVt,
+                        out string maskPath,
+                        out bool created,
+                        out errorMessage,
+                        skipIfUpToDate))
+                {
+                    return false;
+                }
+                if (string.IsNullOrEmpty(primaryAssetPath))
+                    primaryAssetPath = maskPath;
+                anyCreated |= created;
+            }
+
+            if (materialProxy.BaseVirtualTexture != baseVt
+                || materialProxy.NormalVirtualTexture != normalVt
+                || materialProxy.MaskVirtualTexture != maskVt
+                || materialProxy.StreamedVirtualTexture != null
+                || materialProxy.TextureMode != GPUDrivenMaterialProxyTextureMode.VirtualTexture)
+            {
+                Undo.RecordObject(materialProxy, "Bind GPUDriven Per-Layer Streamed VT Assets");
+                materialProxy.StreamedVirtualTexture = null;
+                materialProxy.BaseVirtualTexture = baseVt;
+                materialProxy.NormalVirtualTexture = normalVt;
+                materialProxy.MaskVirtualTexture = maskVt;
+                EditorUtility.SetDirty(materialProxy);
+                AssetDatabase.SaveAssetIfDirty(materialProxy);
+            }
+
+            return true;
+        }
+
+        internal static bool BuildOrRefreshSingleLayerVirtualTexture(
+            Texture2D sourceTexture,
+            VividVirtualTextureSingleLayerSemantic semantic,
+            VividVirtualTextureAddressMode addressMode,
+            out VividVirtualTextureAsset streamedAsset,
+            out string assetPath,
+            out bool wasCreated,
+            out string errorMessage,
+            bool skipIfUpToDate = false)
+        {
+            streamedAsset = null;
+            assetPath = string.Empty;
+            wasCreated = false;
+            errorMessage = string.Empty;
+
+            if (sourceTexture == null)
+            {
+                errorMessage = "A source texture is required for single-layer VT generation.";
+                return false;
+            }
+
+            assetPath = ResolveSingleLayerVirtualTextureAssetPath(sourceTexture, semantic, addressMode);
+            if (string.IsNullOrWhiteSpace(assetPath))
+            {
+                errorMessage = $"Could not resolve single-layer VT path for texture '{sourceTexture.name}'.";
+                return false;
+            }
+
+            try
+            {
+                if (AssetDatabase.LoadMainAssetAtPath(assetPath) == null)
+                {
+                    File.WriteAllText(assetPath, VividVirtualTextureAssetImporter.Version3Marker);
+                    AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+                    wasCreated = true;
+                }
+
+                if (AssetImporter.GetAtPath(assetPath) is not VividVirtualTextureAssetImporter importer)
+                {
+                    errorMessage = $"'{assetPath}' is not a Vivid virtual texture asset.";
+                    return false;
+                }
+
+                VividVirtualTextureMaskStorage maskStorage = semantic == VividVirtualTextureSingleLayerSemantic.ScalarMask
+                    ? VividVirtualTextureMaskStorage.SingleChannelR
+                    : VividVirtualTextureMaskStorage.PackedRGBA;
+                GPUDrivenVirtualTexturePhysicalPoolQuality poolQuality =
+                    VirtualTextureGPUDrivenTextureBackend.ResolveActivePhysicalPoolQuality();
+                int borderSize = VirtualTextureGPUDrivenTextureBackend
+                    .ResolveDescriptorProfile(poolQuality)
+                    .BorderSize;
+                bool importerChanged = importer.SourceTexture != sourceTexture
+                                       || importer.NormalTexture != null
+                                       || importer.MaskTexture != null
+                                       || importer.BuildProfile != VividVirtualTextureBuildProfile.SingleTextureLayer
+                                       || importer.SingleLayerSemantic != semantic
+                                       || importer.AddressMode != addressMode
+                                       || importer.StorageProfile != VividVirtualTextureStorageProfile.DesktopBCn
+                                       || importer.StreamCompression != VividVirtualTextureStreamCompression.Zstd
+                                       || importer.MaskStorage != maskStorage
+                                       || importer.BCQuality != VividVirtualTextureBCQuality.Normal
+                                       || importer.ZstdLevel != 3
+                                       || importer.ChunkTargetKiB != 256
+                                       || importer.PageSize != 128
+                                       || importer.BorderSize != borderSize
+                                       || importer.MipCount != 0;
+
+                streamedAsset = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(assetPath);
+                if (skipIfUpToDate
+                    && !importerChanged
+                    && !EditorUtility.IsDirty(importer)
+                    && IsReusableSourceTexture(sourceTexture)
+                    && IsReusableStreamedVirtualTexture(streamedAsset))
+                {
+                    return true;
+                }
+
+                if (importerChanged)
+                {
+                    Undo.RecordObject(importer, "Build Single-Layer Streamed VT Asset");
+                    importer.SourceTexture = sourceTexture;
+                    importer.NormalTexture = null;
+                    importer.MaskTexture = null;
+                    importer.BuildProfile = VividVirtualTextureBuildProfile.SingleTextureLayer;
+                    importer.SingleLayerSemantic = semantic;
+                    importer.AddressMode = addressMode;
+                    importer.StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn;
+                    importer.StreamCompression = VividVirtualTextureStreamCompression.Zstd;
+                    importer.MaskStorage = maskStorage;
+                    importer.BCQuality = VividVirtualTextureBCQuality.Normal;
+                    importer.ZstdLevel = 3;
+                    importer.ChunkTargetKiB = 256;
+                    importer.PageSize = 128;
+                    importer.BorderSize = borderSize;
+                    importer.MipCount = 0;
+                    EditorUtility.SetDirty(importer);
+                }
+
+                importer.SaveAndReimport();
+
+                streamedAsset = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(assetPath);
+                if (streamedAsset == null || streamedAsset.BuiltData == null)
+                {
+                    errorMessage = $"Failed to import single-layer streamed VT asset '{assetPath}'.";
+                    return false;
+                }
+
+                VTStackDesc activeStack = VirtualTextureGPUDrivenTextureBackend
+                    .CreateSpaceDesc(VirtualTextureGPUDrivenTextureBackend.ResolveDescriptorProfile(poolQuality))
+                    .StackDesc;
+                if (!VirtualTextureGPUDrivenTextureBackend.IsCompatibleSingleLayerStreamedAsset(
+                        streamedAsset,
+                        activeStack,
+                        out string validationMessage))
+                {
+                    errorMessage = validationMessage;
+                    return false;
+                }
+
+                return true;
+            }
+            catch (Exception exception)
+            {
+                errorMessage = $"Failed to build single-layer streamed VT asset '{assetPath}': {exception.Message}";
+                return false;
+            }
         }
 
         internal static bool BuildOrRefreshStreamedVirtualTexture(
@@ -719,10 +1035,24 @@ namespace VividRP.Editor.GPUDriven
 
         private static bool IsReusableStreamedVirtualTexture(VividVirtualTextureAsset streamedAsset)
         {
-            if (!VirtualTextureGPUDrivenTextureBackend.IsCompatibleStreamedAsset(
+            if (streamedAsset == null)
+            {
+                return false;
+            }
+
+            GPUDrivenVirtualTexturePhysicalPoolQuality quality =
+                VirtualTextureGPUDrivenTextureBackend.ResolveActivePhysicalPoolQuality();
+            bool compatible = streamedAsset.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer
+                ? VirtualTextureGPUDrivenTextureBackend.IsCompatibleSingleLayerStreamedAsset(
                     streamedAsset,
-                    VirtualTextureGPUDrivenTextureBackend.ResolveActivePhysicalPoolQuality(),
-                    out _))
+                    VirtualTextureGPUDrivenTextureBackend.CreateSpaceDesc(
+                        VirtualTextureGPUDrivenTextureBackend.ResolveDescriptorProfile(quality)).StackDesc,
+                    out _)
+                : VirtualTextureGPUDrivenTextureBackend.IsCompatibleStreamedAsset(
+                    streamedAsset,
+                    quality,
+                    out _);
+            if (!compatible)
             {
                 return false;
             }
@@ -731,14 +1061,19 @@ namespace VividRP.Editor.GPUDriven
             if (builtData == null
                 || !builtData.HasStreamData
                 || builtData.ContainerSchemaVersion != VividVirtualTextureBuiltData.CurrentContainerSchemaVersion
-                || string.IsNullOrWhiteSpace(builtData.StreamDataPath)
-                || !File.Exists(builtData.StreamDataPath))
+                || string.IsNullOrWhiteSpace(builtData.StreamDataPath))
+            {
+                return false;
+            }
+
+            string resolvedStreamPath = VividVirtualTextureDdcCache.ResolveAbsolutePath(builtData.StreamDataPath);
+            if (!VividVirtualTextureDdcCache.TryEnsureStreamExistsFromSharedDdc(resolvedStreamPath))
             {
                 return false;
             }
 
             return VividVirtualTextureAssetProducer.ValidateContainerHeader(
-                builtData.StreamDataPath,
+                resolvedStreamPath,
                 builtData);
         }
 
@@ -770,6 +1105,14 @@ namespace VividRP.Editor.GPUDriven
                                                  Path.GetExtension(materialPath),
                                                  ".mat",
                                                  StringComparison.OrdinalIgnoreCase);
+            if (hasStandaloneMaterialFile)
+            {
+                string directory = Path.GetDirectoryName(materialPath)?.Replace('\\', '/') ?? "Assets";
+                string generatedFolder = GPUDrivenGeneratedAssetPathUtility
+                    .EnsureMaterialProxyFolder(directory);
+                return $"{generatedFolder}/{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}_GPUDriven.asset";
+            }
+
             string meshPath = sourceMesh != null ? AssetDatabase.GetAssetPath(sourceMesh) : string.Empty;
             if (!string.IsNullOrEmpty(meshPath))
             {
@@ -780,14 +1123,6 @@ namespace VividRP.Editor.GPUDriven
                     ? $"{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}"
                     : $"{SanitizeAssetFileName(sourceMesh.name)}_{GetStableAssetIdentifier(sourceMesh, meshPath)}_SubMesh{subMeshIndex}";
                 return $"{generatedFolder}/{assetName}_GPUDriven.asset";
-            }
-
-            if (hasStandaloneMaterialFile)
-            {
-                string directory = Path.GetDirectoryName(materialPath)?.Replace('\\', '/') ?? "Assets";
-                string generatedFolder = GPUDrivenGeneratedAssetPathUtility
-                    .EnsureMaterialProxyFolder(directory);
-                return $"{generatedFolder}/{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}_GPUDriven.asset";
             }
 
             return string.Empty;

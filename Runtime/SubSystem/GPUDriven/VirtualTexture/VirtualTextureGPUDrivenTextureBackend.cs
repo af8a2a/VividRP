@@ -132,12 +132,36 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 Texture2D mask,
                 GPUDrivenSurfaceAddressMode addressMode,
                 GPUDrivenMaterialMaskMode maskMode)
+                : this(streamedAsset, null, null, null, baseColor, normal, mask, addressMode, maskMode)
             {
+            }
+
+            internal TextureSetKey(
+                VividVirtualTextureAsset streamedAsset,
+                VividVirtualTextureAsset baseVirtualTexture,
+                VividVirtualTextureAsset normalVirtualTexture,
+                VividVirtualTextureAsset maskVirtualTexture,
+                Texture2D baseColor,
+                Texture2D normal,
+                Texture2D mask,
+                GPUDrivenSurfaceAddressMode addressMode,
+                GPUDrivenMaterialMaskMode maskMode)
+            {
+                bool hasAnyStreamed = streamedAsset != null
+                                      || baseVirtualTexture != null
+                                      || normalVirtualTexture != null
+                                      || maskVirtualTexture != null;
                 StreamedAssetId = streamedAsset != null ? streamedAsset.GetEntityId() : EntityId.None;
                 ContentVersion = streamedAsset != null ? streamedAsset.ContentVersion : 0u;
-                BaseColorId = streamedAsset == null && baseColor != null ? baseColor.GetEntityId() : EntityId.None;
-                NormalId = streamedAsset == null && normal != null ? normal.GetEntityId() : EntityId.None;
-                MaskId = streamedAsset == null && mask != null ? mask.GetEntityId() : EntityId.None;
+                BaseVirtualTextureId = baseVirtualTexture != null ? baseVirtualTexture.GetEntityId() : EntityId.None;
+                BaseVirtualTextureVersion = baseVirtualTexture != null ? baseVirtualTexture.ContentVersion : 0u;
+                NormalVirtualTextureId = normalVirtualTexture != null ? normalVirtualTexture.GetEntityId() : EntityId.None;
+                NormalVirtualTextureVersion = normalVirtualTexture != null ? normalVirtualTexture.ContentVersion : 0u;
+                MaskVirtualTextureId = maskVirtualTexture != null ? maskVirtualTexture.GetEntityId() : EntityId.None;
+                MaskVirtualTextureVersion = maskVirtualTexture != null ? maskVirtualTexture.ContentVersion : 0u;
+                BaseColorId = !hasAnyStreamed && baseColor != null ? baseColor.GetEntityId() : EntityId.None;
+                NormalId = !hasAnyStreamed && normal != null ? normal.GetEntityId() : EntityId.None;
+                MaskId = !hasAnyStreamed && mask != null ? mask.GetEntityId() : EntityId.None;
                 AddressMode = addressMode;
                 MaskMode = maskMode;
             }
@@ -145,6 +169,18 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             private EntityId StreamedAssetId { get; }
 
             private uint ContentVersion { get; }
+
+            private EntityId BaseVirtualTextureId { get; }
+
+            private uint BaseVirtualTextureVersion { get; }
+
+            private EntityId NormalVirtualTextureId { get; }
+
+            private uint NormalVirtualTextureVersion { get; }
+
+            private EntityId MaskVirtualTextureId { get; }
+
+            private uint MaskVirtualTextureVersion { get; }
 
             private EntityId BaseColorId { get; }
 
@@ -160,6 +196,12 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             {
                 return StreamedAssetId == other.StreamedAssetId
                        && ContentVersion == other.ContentVersion
+                       && BaseVirtualTextureId == other.BaseVirtualTextureId
+                       && BaseVirtualTextureVersion == other.BaseVirtualTextureVersion
+                       && NormalVirtualTextureId == other.NormalVirtualTextureId
+                       && NormalVirtualTextureVersion == other.NormalVirtualTextureVersion
+                       && MaskVirtualTextureId == other.MaskVirtualTextureId
+                       && MaskVirtualTextureVersion == other.MaskVirtualTextureVersion
                        && BaseColorId == other.BaseColorId
                        && NormalId == other.NormalId
                        && MaskId == other.MaskId
@@ -174,14 +216,21 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             public override int GetHashCode()
             {
-                return HashCode.Combine(
-                    StreamedAssetId,
-                    ContentVersion,
-                    BaseColorId,
-                    NormalId,
-                    MaskId,
-                    AddressMode,
-                    MaskMode);
+                var hash = new HashCode();
+                hash.Add(StreamedAssetId);
+                hash.Add(ContentVersion);
+                hash.Add(BaseVirtualTextureId);
+                hash.Add(BaseVirtualTextureVersion);
+                hash.Add(NormalVirtualTextureId);
+                hash.Add(NormalVirtualTextureVersion);
+                hash.Add(MaskVirtualTextureId);
+                hash.Add(MaskVirtualTextureVersion);
+                hash.Add(BaseColorId);
+                hash.Add(NormalId);
+                hash.Add(MaskId);
+                hash.Add(AddressMode);
+                hash.Add(MaskMode);
+                return hash.ToHashCode();
             }
         }
 
@@ -192,6 +241,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             internal Texture2D Normal;
             internal Texture2D Mask;
             internal VividVirtualTextureAsset StreamedAsset;
+            internal VividVirtualTextureAsset BaseVirtualTexture;
+            internal VividVirtualTextureAsset NormalVirtualTexture;
+            internal VividVirtualTextureAsset MaskVirtualTexture;
             internal RectInt PageRegion;
             internal GPUDrivenVirtualTextureAtlasAllocator.Allocation AtlasAllocation;
             internal RectInt MipTailRegion;
@@ -528,6 +580,21 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                     {
                         m_PermanentlyFailedStreamedAssets[bindingEntry.StreamedAsset.GetEntityId()] =
                             bindingEntry.StreamedAsset.ContentVersion;
+                    }
+                    if (bindingEntry.BaseVirtualTexture != null)
+                    {
+                        m_PermanentlyFailedStreamedAssets[bindingEntry.BaseVirtualTexture.GetEntityId()] =
+                            bindingEntry.BaseVirtualTexture.ContentVersion;
+                    }
+                    if (bindingEntry.NormalVirtualTexture != null)
+                    {
+                        m_PermanentlyFailedStreamedAssets[bindingEntry.NormalVirtualTexture.GetEntityId()] =
+                            bindingEntry.NormalVirtualTexture.ContentVersion;
+                    }
+                    if (bindingEntry.MaskVirtualTexture != null)
+                    {
+                        m_PermanentlyFailedStreamedAssets[bindingEntry.MaskVirtualTexture.GetEntityId()] =
+                            bindingEntry.MaskVirtualTexture.ContentVersion;
                     }
                     m_ReleaseEntries.Add(bindingKey);
                     m_RetrySurfaceBindingUpdate = true;
@@ -889,20 +956,65 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             if (!IsAvailable || m_Producer == null)
                 return CreateEmptyBinding();
 
-            VividVirtualTextureAsset streamedAsset = ResolveStreamedAsset(textures.StreamedVirtualTexture);
-            Texture2D baseColor = streamedAsset == null ? ResolveTexture2D(textures.BaseColor) : null;
-            Texture2D normal = streamedAsset == null ? ResolveTexture2D(textures.Normal) : null;
-            Texture2D mask = streamedAsset == null ? ResolveTexture2D(textures.Mask) : null;
-            GPUDrivenSurfaceAddressMode addressMode = streamedAsset != null
-                ? streamedAsset.AddressMode == VividVirtualTextureAddressMode.Clamp
+            VividVirtualTextureAsset baseVt = ResolveSingleLayerStreamedAsset(
+                textures.BaseVirtualTexture,
+                VTLayerSemantic.BaseColor,
+                scalarMask: false);
+            VividVirtualTextureAsset normalVt = ResolveSingleLayerStreamedAsset(
+                textures.NormalVirtualTexture,
+                VTLayerSemantic.Normal,
+                scalarMask: false);
+            VividVirtualTextureAsset maskVt = ResolveSingleLayerMaskStreamedAsset(
+                textures.MaskVirtualTexture,
+                textures.MaskMode,
+                out bool stackedMaskIsScalar);
+            bool hasPerLayerStreamed = baseVt != null || normalVt != null || maskVt != null;
+            VividVirtualTextureAsset streamedAsset = hasPerLayerStreamed
+                ? null
+                : ResolveStreamedAsset(textures.StreamedVirtualTexture);
+            bool hasAnyStreamed = hasPerLayerStreamed || streamedAsset != null;
+            Texture2D baseColor = !hasAnyStreamed ? ResolveTexture2D(textures.BaseColor) : null;
+            Texture2D normal = !hasAnyStreamed ? ResolveTexture2D(textures.Normal) : null;
+            Texture2D mask = !hasAnyStreamed ? ResolveTexture2D(textures.Mask) : null;
+
+            int baseMipOffset = 0;
+            int normalMipOffset = 0;
+            int maskMipOffset = 0;
+            Vector2Int stackedPageCounts = default;
+            if (hasPerLayerStreamed)
+            {
+                ResolveStackedLayerLayout(
+                    ref baseVt,
+                    ref normalVt,
+                    ref maskVt,
+                    out stackedPageCounts,
+                    out baseMipOffset,
+                    out normalMipOffset,
+                    out maskMipOffset);
+                hasPerLayerStreamed = baseVt != null || normalVt != null || maskVt != null;
+                hasAnyStreamed = hasPerLayerStreamed;
+            }
+
+            VividVirtualTextureAsset primaryStreamed = streamedAsset ?? baseVt ?? normalVt ?? maskVt;
+            GPUDrivenSurfaceAddressMode addressMode = primaryStreamed != null
+                ? primaryStreamed.AddressMode == VividVirtualTextureAddressMode.Clamp
                     ? GPUDrivenSurfaceAddressMode.Clamp
                     : GPUDrivenSurfaceAddressMode.Repeat
                 : textures.AddressMode;
-            var key = new TextureSetKey(streamedAsset, baseColor, normal, mask, addressMode, textures.MaskMode);
+            var key = new TextureSetKey(
+                streamedAsset,
+                baseVt,
+                normalVt,
+                maskVt,
+                baseColor,
+                normal,
+                mask,
+                addressMode,
+                textures.MaskMode);
             if (m_Bindings.TryGetValue(key, out BindingEntry existingEntry))
             {
                 if (allowRuntimeTextureProducer
-                    && streamedAsset == null
+                    && !hasAnyStreamed
                     && !existingEntry.HasAllocation
                     && (baseColor != null || normal != null || mask != null))
                 {
@@ -916,7 +1028,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 }
             }
 
-            if (streamedAsset == null && baseColor == null && normal == null && mask == null)
+            if (!hasAnyStreamed && baseColor == null && normal == null && mask == null)
             {
                 var emptyEntry = new BindingEntry
                 {
@@ -927,7 +1039,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 return emptyEntry.Binding;
             }
 
-            if (streamedAsset == null
+            if (!hasAnyStreamed
                 && !allowRuntimeTextureProducer
                 && (baseColor != null || normal != null || mask != null))
             {
@@ -941,9 +1053,11 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 return fallbackEntry.Binding;
             }
 
-            Vector2Int allocationPageCounts = streamedAsset != null
-                ? new Vector2Int(streamedAsset.VirtualPageCountX, streamedAsset.VirtualPageCountY)
-                : ResolveAllocationPageCounts(baseColor, normal, mask);
+            Vector2Int allocationPageCounts = hasPerLayerStreamed
+                ? stackedPageCounts
+                : streamedAsset != null
+                    ? new Vector2Int(streamedAsset.VirtualPageCountX, streamedAsset.VirtualPageCountY)
+                    : ResolveAllocationPageCounts(baseColor, normal, mask);
             if (!m_AtlasAllocator.TryAllocate(
                     allocationPageCounts.x,
                     allocationPageCounts.y,
@@ -963,11 +1077,24 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             RectInt pageRegion = atlasAllocation.PageRegion;
             int maxMip = atlasAllocation.MaxMip;
             bool repeat = addressMode == GPUDrivenSurfaceAddressMode.Repeat;
-            if (streamedAsset == null)
+            if (!hasAnyStreamed)
                 WarnAddressModeFallback(textures, baseColor, normal, mask);
             try
             {
-                if (streamedAsset != null)
+                if (hasPerLayerStreamed)
+                {
+                    m_Producer.RegisterStackedStreamedEntry(
+                        pageRegion,
+                        maxMip,
+                        baseVt,
+                        baseMipOffset,
+                        normalVt,
+                        normalMipOffset,
+                        maskVt,
+                        maskMipOffset,
+                        stackedMaskIsScalar);
+                }
+                else if (streamedAsset != null)
                     m_Producer.RegisterStreamedEntry(pageRegion, streamedAsset);
                 else
                     m_Producer.RegisterEntry(pageRegion, maxMip, baseColor, normal, mask, PageSize, repeat);
@@ -1025,9 +1152,16 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             }
 
             VividSurfaceBindingFlags flags = VividSurfaceBindingFlags.None;
-            int contentLayerMask = streamedAsset != null ? streamedAsset.ContentLayerMask : 0;
+            int contentLayerMask = hasPerLayerStreamed
+                ? (baseVt != null ? 1 : 0) | (normalVt != null ? 2 : 0) | (maskVt != null ? 4 : 0)
+                : streamedAsset != null
+                    ? streamedAsset.ContentLayerMask
+                    : 0;
+            bool useScalarMaskLayer = hasPerLayerStreamed
+                ? stackedMaskIsScalar
+                : streamedAsset != null && IsSingleChannelMask(streamedAsset);
             if (streamedAsset != null
-                && IsSingleChannelMask(streamedAsset)
+                && useScalarMaskLayer
                 && textures.MaskMode != GPUDrivenMaterialMaskMode.Roughness)
             {
                 contentLayerMask &= ~4;
@@ -1040,17 +1174,17 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                         streamedAsset);
                 }
             }
-            uint baseColorResource = streamedAsset != null
+            uint baseColorResource = hasAnyStreamed
                 ? CreateStreamedResource(contentLayerMask, 1, GPUDrivenVirtualTextureProducer.BaseColorLayerIndex, maxMip, VividSurfaceBindingFlags.BaseColor, ref flags)
                 : CreateResource(baseColor, GPUDrivenVirtualTextureProducer.BaseColorLayerIndex, maxMip, VividSurfaceBindingFlags.BaseColor, ref flags);
-            uint normalResource = streamedAsset != null
+            uint normalResource = hasAnyStreamed
                 ? CreateStreamedResource(contentLayerMask, 2, GPUDrivenVirtualTextureProducer.NormalLayerIndex, maxMip, VividSurfaceBindingFlags.Normal, ref flags)
                 : CreateResource(normal, GPUDrivenVirtualTextureProducer.NormalLayerIndex, maxMip, VividSurfaceBindingFlags.Normal, ref flags);
-            uint maskResource = streamedAsset != null
+            uint maskResource = hasAnyStreamed
                 ? CreateStreamedResource(
                     contentLayerMask,
                     4,
-                    IsSingleChannelMask(streamedAsset)
+                    useScalarMaskLayer
                         ? GPUDrivenVirtualTextureProducer.ScalarMaskLayerIndex
                         : GPUDrivenVirtualTextureProducer.MaskLayerIndex,
                     maxMip,
@@ -1059,6 +1193,12 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 : CreateResource(mask, GPUDrivenVirtualTextureProducer.MaskLayerIndex, maxMip, VividSurfaceBindingFlags.Mask, ref flags);
             if (streamedAsset != null)
                 m_RegisteredTextureIds.Add(streamedAsset.GetEntityId());
+            if (baseVt != null)
+                m_RegisteredTextureIds.Add(baseVt.GetEntityId());
+            if (normalVt != null)
+                m_RegisteredTextureIds.Add(normalVt.GetEntityId());
+            if (maskVt != null)
+                m_RegisteredTextureIds.Add(maskVt.GetEntityId());
             float inverseAtlasPageCount = 1.0f / AtlasPageCount;
             float addressScaleSign = repeat ? 1.0f : -1.0f;
 
@@ -1078,10 +1218,13 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             var bindingEntry = new BindingEntry
             {
                 Binding = binding,
-                BaseColor = streamedAsset == null ? baseColor : null,
-                Normal = streamedAsset == null ? normal : null,
-                Mask = streamedAsset == null ? mask : null,
+                BaseColor = !hasAnyStreamed ? baseColor : null,
+                Normal = !hasAnyStreamed ? normal : null,
+                Mask = !hasAnyStreamed ? mask : null,
                 StreamedAsset = streamedAsset,
+                BaseVirtualTexture = baseVt,
+                NormalVirtualTexture = normalVt,
+                MaskVirtualTexture = maskVt,
                 PageRegion = pageRegion,
                 AtlasAllocation = atlasAllocation,
                 MipTailRegion = mipTailRegion,
@@ -1109,6 +1252,39 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 reason = UnavailableReason;
                 return false;
             }
+
+            if (asset != null && asset.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+            {
+                if (!IsCompatibleSingleLayerStreamedAsset(asset, VirtualTextureSpaceDesc.StackDesc, out reason))
+                    return false;
+
+                VividVirtualTextureLayerDescriptor singleLayer = asset.BuiltData.Layers[0];
+                GPUDrivenSurfaceTextureSet singleTextures = singleLayer.Semantic switch
+                {
+                    VTLayerSemantic.Normal => new GPUDrivenSurfaceTextureSet(
+                        null,
+                        asset,
+                        null,
+                        GPUDrivenMaterialMaskMode.None),
+                    VTLayerSemantic.Mask => new GPUDrivenSurfaceTextureSet(
+                        null,
+                        null,
+                        asset,
+                        GPUDrivenMaterialMaskMode.PackedMetallicOcclusionSmoothness),
+                    VTLayerSemantic.Height => new GPUDrivenSurfaceTextureSet(
+                        null,
+                        null,
+                        asset,
+                        GPUDrivenMaterialMaskMode.Roughness),
+                    _ => new GPUDrivenSurfaceTextureSet(
+                        asset,
+                        null,
+                        null,
+                        GPUDrivenMaterialMaskMode.None),
+                };
+                return TryAcquireExternalSurfaceBinding(singleTextures, out lease, out reason);
+            }
+
             if (!IsCompatibleStreamedAsset(asset, VirtualTextureSpaceDesc.StackDesc, out reason))
                 return false;
 
@@ -1166,29 +1342,62 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 return false;
             }
 
-            VividVirtualTextureAsset streamedAsset = ResolveStreamedAsset(textures.StreamedVirtualTexture);
-            Texture2D baseColor = streamedAsset == null ? ResolveTexture2D(textures.BaseColor) : null;
-            Texture2D normal = streamedAsset == null ? ResolveTexture2D(textures.Normal) : null;
-            Texture2D mask = streamedAsset == null ? ResolveTexture2D(textures.Mask) : null;
-            if (streamedAsset == null && baseColor == null && normal == null && mask == null)
+            VividVirtualTextureAsset baseVt = ResolveSingleLayerStreamedAsset(
+                textures.BaseVirtualTexture,
+                VTLayerSemantic.BaseColor,
+                scalarMask: false);
+            VividVirtualTextureAsset normalVt = ResolveSingleLayerStreamedAsset(
+                textures.NormalVirtualTexture,
+                VTLayerSemantic.Normal,
+                scalarMask: false);
+            VividVirtualTextureAsset maskVt = ResolveSingleLayerMaskStreamedAsset(
+                textures.MaskVirtualTexture,
+                textures.MaskMode,
+                out _);
+            bool hasPerLayerStreamed = baseVt != null || normalVt != null || maskVt != null;
+            if (hasPerLayerStreamed)
+            {
+                ResolveStackedLayerLayout(
+                    ref baseVt,
+                    ref normalVt,
+                    ref maskVt,
+                    out _,
+                    out _,
+                    out _,
+                    out _);
+                hasPerLayerStreamed = baseVt != null || normalVt != null || maskVt != null;
+            }
+
+            VividVirtualTextureAsset streamedAsset = hasPerLayerStreamed
+                ? null
+                : ResolveStreamedAsset(textures.StreamedVirtualTexture);
+            bool hasAnyStreamed = hasPerLayerStreamed || streamedAsset != null;
+            Texture2D baseColor = !hasAnyStreamed ? ResolveTexture2D(textures.BaseColor) : null;
+            Texture2D normal = !hasAnyStreamed ? ResolveTexture2D(textures.Normal) : null;
+            Texture2D mask = !hasAnyStreamed ? ResolveTexture2D(textures.Mask) : null;
+            if (!hasAnyStreamed && baseColor == null && normal == null && mask == null)
             {
                 reason = "The external VT texture set does not contain a supported Texture2D.";
                 return false;
             }
 
-            GPUDrivenSurfaceAddressMode addressMode = streamedAsset != null
-                ? streamedAsset.AddressMode == VividVirtualTextureAddressMode.Clamp
+            VividVirtualTextureAsset primaryStreamed = streamedAsset ?? baseVt ?? normalVt ?? maskVt;
+            GPUDrivenSurfaceAddressMode addressMode = primaryStreamed != null
+                ? primaryStreamed.AddressMode == VividVirtualTextureAddressMode.Clamp
                     ? GPUDrivenSurfaceAddressMode.Clamp
                     : GPUDrivenSurfaceAddressMode.Repeat
                 : textures.AddressMode;
             var key = new TextureSetKey(
                 streamedAsset,
+                baseVt,
+                normalVt,
+                maskVt,
                 baseColor,
                 normal,
                 mask,
                 addressMode,
                 textures.MaskMode);
-            if (streamedAsset == null && !VTRuntimeBlockCompressor.IsAvailable(out reason))
+            if (!hasAnyStreamed && !VTRuntimeBlockCompressor.IsAvailable(out reason))
                 return false;
 
             VividSurfaceBindingData binding = CreateSurfaceBinding(
@@ -1330,7 +1539,75 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
         public bool CanUseStreamedVirtualTexture(VividVirtualTextureAsset asset)
         {
+            if (asset == null)
+                return false;
+            if (asset.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer)
+                return IsCompatibleSingleLayerStreamedAsset(asset, VirtualTextureSpaceDesc.StackDesc, out _);
             return IsCompatibleStreamedAsset(asset, VirtualTextureSpaceDesc.StackDesc, out _);
+        }
+
+        internal static bool IsCompatibleSingleLayerStreamedAsset(
+            VividVirtualTextureAsset asset,
+            VTStackDesc expectedStackDesc,
+            out string validationMessage)
+        {
+            if (asset == null)
+            {
+                validationMessage = "Assign a single-layer streamed virtual texture asset.";
+                return false;
+            }
+
+            VividVirtualTextureBuiltData builtData = asset.BuiltData;
+            if (builtData == null)
+            {
+                validationMessage = $"Single-layer VT asset '{asset.name}' has no built data.";
+                return false;
+            }
+
+            bool shapeValid = builtData.BuildProfile == VividVirtualTextureBuildProfile.SingleTextureLayer
+                              && builtData.StorageProfile == VividVirtualTextureStorageProfile.DesktopBCn
+                              && builtData.PageSize == PageSize
+                              && builtData.BorderSize == expectedStackDesc.BorderSize
+                              && builtData.VirtualPageCountX > 0
+                              && builtData.VirtualPageCountY > 0
+                              && builtData.VirtualPageCountX <= MaxAllocationPageCount
+                              && builtData.VirtualPageCountY <= MaxAllocationPageCount
+                              && Mathf.IsPowerOfTwo(builtData.VirtualPageCountX)
+                              && Mathf.IsPowerOfTwo(builtData.VirtualPageCountY)
+                              && builtData.MipCount == ComputeMaxMip(
+                                  builtData.VirtualPageCountX,
+                                  builtData.VirtualPageCountY) + 1
+                              && builtData.LayerCount == 1
+                              && (builtData.HasInlineRawData || builtData.HasStreamData);
+            if (shapeValid)
+            {
+                VividVirtualTextureLayerDescriptor layer = builtData.Layers[0];
+                int targetLayerIndex = layer.Semantic switch
+                {
+                    VTLayerSemantic.BaseColor => GPUDrivenVirtualTextureProducer.BaseColorLayerIndex,
+                    VTLayerSemantic.Normal => GPUDrivenVirtualTextureProducer.NormalLayerIndex,
+                    VTLayerSemantic.Mask => GPUDrivenVirtualTextureProducer.MaskLayerIndex,
+                    VTLayerSemantic.Height => GPUDrivenVirtualTextureProducer.ScalarMaskLayerIndex,
+                    _ => -1,
+                };
+                if (targetLayerIndex >= 0 && targetLayerIndex < expectedStackDesc.LayerCount)
+                {
+                    VTLayerDesc expectedLayer = expectedStackDesc.GetLayer(targetLayerIndex);
+                    if (layer.Format == expectedLayer.GraphicsFormat
+                        && layer.SRGB == expectedLayer.SRGB
+                        && (layer.PhysicalGroup == 0 || layer.PhysicalGroup == expectedLayer.PhysicalGroup)
+                        && layer.Encoding == expectedLayer.Encoding)
+                    {
+                        validationMessage = string.Empty;
+                        return true;
+                    }
+                }
+            }
+
+            validationMessage =
+                $"Single-layer VT asset '{asset.name}' is not compatible with the active GPUDriven VT physical pool "
+                + $"(expected DesktopBCn, 128px pages, border={expectedStackDesc.BorderSize}).";
+            return false;
         }
 
         private static bool IsCompatibleStreamedAsset(
@@ -1459,7 +1736,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             return profile.CachePageCount <= maxPageCount;
         }
 
-        private static VirtualTextureSpaceDesc CreateSpaceDesc(
+        internal static VirtualTextureSpaceDesc CreateSpaceDesc(
             in GPUDrivenVirtualTextureDescriptorProfile descriptorProfile)
         {
             var layers = new[]
@@ -1869,6 +2146,149 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 texture);
         }
 
+        private VividVirtualTextureAsset ResolveSingleLayerStreamedAsset(
+            VividVirtualTextureAsset asset,
+            VTLayerSemantic expectedSemantic,
+            bool scalarMask)
+        {
+            if (asset == null)
+                return null;
+
+            EntityId assetId = asset.GetEntityId();
+            if (m_PermanentlyFailedStreamedAssets.TryGetValue(assetId, out uint failedContentVersion))
+            {
+                if (failedContentVersion == asset.ContentVersion)
+                    return null;
+                m_PermanentlyFailedStreamedAssets.Remove(assetId);
+            }
+
+            if (IsCompatibleSingleLayerStreamedAsset(asset, VirtualTextureSpaceDesc.StackDesc, out _))
+            {
+                VividVirtualTextureLayerDescriptor layer = asset.BuiltData.Layers[0];
+                VTLayerSemantic requiredSemantic = scalarMask ? VTLayerSemantic.Height : expectedSemantic;
+                if (layer.Semantic == requiredSemantic)
+                    return asset;
+            }
+
+            if (m_InvalidStreamedAssetWarningIds.Add(assetId))
+            {
+                Debug.LogWarning(
+                    $"[VividRP] Single-layer VT asset '{asset.name}' is not compatible with layer {expectedSemantic} "
+                    + "for the active GPUDriven VT physical pool.",
+                    asset);
+            }
+
+            return null;
+        }
+
+        private VividVirtualTextureAsset ResolveSingleLayerMaskStreamedAsset(
+            VividVirtualTextureAsset asset,
+            GPUDrivenMaterialMaskMode maskMode,
+            out bool isScalarMask)
+        {
+            isScalarMask = false;
+            if (asset == null)
+                return null;
+
+            if (IsSingleChannelMask(asset))
+            {
+                if (maskMode != GPUDrivenMaterialMaskMode.Roughness)
+                {
+                    EntityId assetId = asset.GetEntityId();
+                    if (m_IncompatibleScalarMaskWarningIds.Add(assetId))
+                    {
+                        Debug.LogWarning(
+                            $"[VividRP] Single-layer VT '{asset.name}' stores its mask as BC4 SingleChannelR, "
+                            + $"but material mask mode is {maskMode}. The mask resource is disabled.",
+                            asset);
+                    }
+                    return null;
+                }
+
+                isScalarMask = true;
+                return ResolveSingleLayerStreamedAsset(asset, VTLayerSemantic.Height, scalarMask: true);
+            }
+
+            return ResolveSingleLayerStreamedAsset(asset, VTLayerSemantic.Mask, scalarMask: false);
+        }
+
+        private void ResolveStackedLayerLayout(
+            ref VividVirtualTextureAsset baseVt,
+            ref VividVirtualTextureAsset normalVt,
+            ref VividVirtualTextureAsset maskVt,
+            out Vector2Int pageCounts,
+            out int baseMipOffset,
+            out int normalMipOffset,
+            out int maskMipOffset)
+        {
+            VividVirtualTextureAsset anchor = baseVt ?? normalVt ?? maskVt;
+            if (anchor == null)
+            {
+                pageCounts = default;
+                baseMipOffset = 0;
+                normalMipOffset = 0;
+                maskMipOffset = 0;
+                return;
+            }
+
+            // Ensure all bound layers share the anchor's aspect ratio so power-of-two mip offsets stay 1:1 exact.
+            if (normalVt != null && !HasSameAspectRatio(anchor, normalVt))
+            {
+                if (m_InvalidStreamedAssetWarningIds.Add(normalVt.GetEntityId()))
+                {
+                    Debug.LogWarning(
+                        $"[VividRP] Normal single-layer VT '{normalVt.name}' ({normalVt.VirtualPageCountX}x{normalVt.VirtualPageCountY}) "
+                        + $"has a different aspect ratio than '{anchor.name}' ({anchor.VirtualPageCountX}x{anchor.VirtualPageCountY}) and was skipped.",
+                        normalVt);
+                }
+                normalVt = null;
+            }
+
+            if (maskVt != null && !HasSameAspectRatio(anchor, maskVt))
+            {
+                if (m_InvalidStreamedAssetWarningIds.Add(maskVt.GetEntityId()))
+                {
+                    Debug.LogWarning(
+                        $"[VividRP] Mask single-layer VT '{maskVt.name}' ({maskVt.VirtualPageCountX}x{maskVt.VirtualPageCountY}) "
+                        + $"has a different aspect ratio than '{anchor.name}' ({anchor.VirtualPageCountX}x{anchor.VirtualPageCountY}) and was skipped.",
+                        maskVt);
+                }
+                maskVt = null;
+            }
+
+            int minX = anchor.VirtualPageCountX;
+            int minY = anchor.VirtualPageCountY;
+            if (normalVt != null && normalVt.VirtualPageCountX < minX)
+            {
+                minX = normalVt.VirtualPageCountX;
+                minY = normalVt.VirtualPageCountY;
+            }
+            if (maskVt != null && maskVt.VirtualPageCountX < minX)
+            {
+                minX = maskVt.VirtualPageCountX;
+                minY = maskVt.VirtualPageCountY;
+            }
+
+            pageCounts = new Vector2Int(minX, minY);
+            baseMipOffset = baseVt != null ? ComputePowerOfTwoMipDelta(baseVt.VirtualPageCountX, minX) : 0;
+            normalMipOffset = normalVt != null ? ComputePowerOfTwoMipDelta(normalVt.VirtualPageCountX, minX) : 0;
+            maskMipOffset = maskVt != null ? ComputePowerOfTwoMipDelta(maskVt.VirtualPageCountX, minX) : 0;
+        }
+
+        private static bool HasSameAspectRatio(VividVirtualTextureAsset a, VividVirtualTextureAsset b)
+        {
+            return (long)a.VirtualPageCountX * b.VirtualPageCountY == (long)b.VirtualPageCountX * a.VirtualPageCountY;
+        }
+
+        private static int ComputePowerOfTwoMipDelta(int layerPageCount, int targetPageCount)
+        {
+            int ratio = Mathf.Max(1, layerPageCount / Mathf.Max(1, targetPageCount));
+            int delta = 0;
+            while ((ratio >>= 1) > 0)
+                delta += 1;
+            return delta;
+        }
+
         private VividVirtualTextureAsset ResolveStreamedAsset(VividVirtualTextureAsset asset)
         {
             if (asset == null)
@@ -2014,6 +2434,12 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 RegisterTextureId(bindingEntry.Mask);
                 if (bindingEntry.StreamedAsset != null)
                     m_RegisteredTextureIds.Add(bindingEntry.StreamedAsset.GetEntityId());
+                if (bindingEntry.BaseVirtualTexture != null)
+                    m_RegisteredTextureIds.Add(bindingEntry.BaseVirtualTexture.GetEntityId());
+                if (bindingEntry.NormalVirtualTexture != null)
+                    m_RegisteredTextureIds.Add(bindingEntry.NormalVirtualTexture.GetEntityId());
+                if (bindingEntry.MaskVirtualTexture != null)
+                    m_RegisteredTextureIds.Add(bindingEntry.MaskVirtualTexture.GetEntityId());
             }
         }
 

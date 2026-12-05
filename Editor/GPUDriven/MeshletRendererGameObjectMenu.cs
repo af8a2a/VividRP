@@ -79,6 +79,7 @@ namespace VividRP.Editor.GPUDriven
             int skippedRendererCount = 0;
             var warnings = new List<string>();
             var meshletCollectionCache = new Dictionary<Mesh, VividMeshletCollectionAsset[]>();
+            var staticMeshCache = new Dictionary<Mesh, VividStaticMesh>();
 
             try
             {
@@ -88,6 +89,7 @@ namespace VividRP.Editor.GPUDriven
                         MeshletRendererEditorUtility.TakeOverAndRemoveSourceMeshRenderersRecursively(
                             roots[rootIndex],
                             meshletCollectionCache,
+                            staticMeshCache,
                             options);
 
                     convertedRendererCount += result.ConvertedRendererCount;

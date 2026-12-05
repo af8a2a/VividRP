@@ -8,6 +8,15 @@ namespace VividRP.Runtime
     {
         Generic = 0,
         GPUDrivenSurface = 1,
+        SingleTextureLayer = 2,
+    }
+
+    public enum VividVirtualTextureSingleLayerSemantic
+    {
+        BaseColor = 0,
+        Normal = 1,
+        Mask = 2,
+        ScalarMask = 3,
     }
 
     public enum VividVirtualTextureAddressMode

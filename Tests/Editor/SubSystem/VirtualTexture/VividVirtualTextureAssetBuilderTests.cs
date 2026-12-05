@@ -5,10 +5,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using VividRP.Editor;
+using VividRP.Editor.GPUDriven;
+using VividRP.Editor.GPUDriven.Meshlets;
 using VividRP.Runtime;
+using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.VirtualTexture;
 using Object = UnityEngine.Object;
 
@@ -968,26 +972,301 @@ namespace VividRP.Editor.Tests
                 var vt = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtPath);
                 Assert.That(vt.BuiltData.HasStreamData, Is.True);
                 string streamPath = vt.BuiltData.StreamDataPath;
+                Assert.That(streamPath, Does.StartWith(VividVirtualTextureDdcCache.LocalCacheRelativeFolder + "/"));
+                string resolvedStreamPath = VividVirtualTextureDdcCache.ResolveAbsolutePath(streamPath);
                 var sentinel = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                File.SetLastWriteTimeUtc(streamPath, sentinel);
+                File.SetLastWriteTimeUtc(resolvedStreamPath, sentinel);
 
                 pipeline.EnableGPUDrivenOcclusionCulling = !pipeline.EnableGPUDrivenOcclusionCulling;
                 EditorUtility.SetDirty(pipeline);
                 AssetDatabase.SaveAssetIfDirty(pipeline);
                 AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
-                Assert.That(File.GetLastWriteTimeUtc(streamPath), Is.EqualTo(sentinel));
+                var vtAfterPipeline = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtPath);
+                Assert.That(vtAfterPipeline.BuiltData.StreamDataPath, Is.EqualTo(streamPath));
+                Assert.That(File.GetLastWriteTimeUtc(resolvedStreamPath), Is.EqualTo(sentinel));
 
                 texture.SetPixel(0, 0, Color.magenta);
                 texture.Apply();
                 EditorUtility.SetDirty(texture);
                 AssetDatabase.SaveAssetIfDirty(texture);
                 AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
-                Assert.That(File.GetLastWriteTimeUtc(streamPath), Is.Not.EqualTo(sentinel));
+                var vtAfterTexture = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtPath);
+                string updatedStreamPath = vtAfterTexture.BuiltData.StreamDataPath;
+                string resolvedUpdatedStreamPath = VividVirtualTextureDdcCache.ResolveAbsolutePath(updatedStreamPath);
+                Assert.That(File.Exists(resolvedUpdatedStreamPath), Is.True);
+                bool contentUpdated = !string.Equals(updatedStreamPath, streamPath, StringComparison.OrdinalIgnoreCase)
+                                      || File.GetLastWriteTimeUtc(resolvedUpdatedStreamPath) != sentinel;
+                Assert.That(contentUpdated, Is.True);
             }
             finally
             {
                 QualitySettings.renderPipeline = previousQualityPipeline;
             }
+        }
+
+        [Test]
+        public void Importer_DdcCache_StoresStreamInLibrary_ReusesCacheAndSurvivesAssetMove()
+        {
+            Directory.CreateDirectory(TempFolder);
+            string texturePath = $"{TempFolder}/DdcSource.png";
+            Texture2D sourceTexture = CreateSourceTexture(128, 128, readable: true);
+            File.WriteAllBytes(texturePath, sourceTexture.EncodeToPNG());
+            Object.DestroyImmediate(sourceTexture);
+            AssetDatabase.ImportAsset(texturePath, ImportAssetOptions.ForceSynchronousImport);
+            Texture2D importedTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(texturePath);
+            Assert.That(importedTexture, Is.Not.Null);
+
+            string vtPathA = $"{TempFolder}/First.vividvt";
+            File.WriteAllText(vtPathA, VividVirtualTextureAssetImporter.Version3Marker);
+            AssetDatabase.ImportAsset(vtPathA, ImportAssetOptions.ForceSynchronousImport);
+            var importerA = (VividVirtualTextureAssetImporter)AssetImporter.GetAtPath(vtPathA);
+            importerA.SourceTexture = importedTexture;
+            importerA.BuildProfile = VividVirtualTextureBuildProfile.GPUDrivenSurface;
+            importerA.StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn;
+            importerA.StreamCompression = VividVirtualTextureStreamCompression.None;
+            EditorUtility.SetDirty(importerA);
+            importerA.SaveAndReimport();
+
+            var vtA = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtPathA);
+            Assert.That(vtA, Is.Not.Null);
+            Assert.That(vtA.BuiltData.StreamDataPath, Does.StartWith(VividVirtualTextureDdcCache.LocalCacheRelativeFolder + "/"));
+            Assert.That(Directory.GetFiles(TempFolder, "*.stream", SearchOption.AllDirectories), Is.Empty);
+
+            string absStreamA = VividVirtualTextureDdcCache.ResolveAbsolutePath(vtA.BuiltData.StreamDataPath);
+            Assert.That(File.Exists(absStreamA), Is.True);
+            var sentinel = new DateTime(2005, 5, 5, 0, 0, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(absStreamA, sentinel);
+
+            // Second identical VT must hit the content-addressed DDC without rewriting the .stream file.
+            string vtPathB = $"{TempFolder}/Duplicate.vividvt";
+            File.WriteAllText(vtPathB, VividVirtualTextureAssetImporter.Version3Marker);
+            AssetDatabase.ImportAsset(vtPathB, ImportAssetOptions.ForceSynchronousImport);
+            var importerB = (VividVirtualTextureAssetImporter)AssetImporter.GetAtPath(vtPathB);
+            importerB.SourceTexture = importedTexture;
+            importerB.BuildProfile = VividVirtualTextureBuildProfile.GPUDrivenSurface;
+            importerB.StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn;
+            importerB.StreamCompression = VividVirtualTextureStreamCompression.None;
+            EditorUtility.SetDirty(importerB);
+            importerB.SaveAndReimport();
+
+            var vtB = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtPathB);
+            Assert.That(vtB.BuiltData.StreamDataPath, Is.EqualTo(vtA.BuiltData.StreamDataPath));
+            Assert.That(File.GetLastWriteTimeUtc(absStreamA), Is.EqualTo(sentinel));
+
+            // Moving/renaming the .vividvt asset must not break its stream path or container validation.
+            AssetDatabase.CreateFolder(TempFolder, "MovedSubfolder");
+            string movedPath = $"{TempFolder}/MovedSubfolder/Renamed.vividvt";
+            Assert.That(AssetDatabase.MoveAsset(vtPathA, movedPath), Is.Empty);
+            var vtMoved = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(movedPath);
+            Assert.That(vtMoved, Is.Not.Null);
+            Assert.That(vtMoved.BuiltData.StreamDataPath, Is.EqualTo(vtB.BuiltData.StreamDataPath));
+            Assert.That(VividVirtualTextureAssetProducer.ValidateContainerHeader(absStreamA, vtMoved.BuiltData), Is.True);
+        }
+
+        [Test]
+        public void BuildPlayerProcessor_Reachability_PackagesReferencedOnlyAndIgnoresUnreferencedBrokenVt()
+        {
+            Directory.CreateDirectory(TempFolder);
+            string texRefPath = $"{TempFolder}/ReachableTex.png";
+            string texBrokenPath = $"{TempFolder}/BrokenTex.png";
+
+            Texture2D refTex = CreateSourceTexture(128, 128, readable: true);
+            File.WriteAllBytes(texRefPath, refTex.EncodeToPNG());
+            Object.DestroyImmediate(refTex);
+
+            Texture2D brokenTex = CreateSourceTexture(128, 128, readable: true);
+            brokenTex.SetPixel(0, 0, Color.cyan);
+            brokenTex.Apply();
+            File.WriteAllBytes(texBrokenPath, brokenTex.EncodeToPNG());
+            Object.DestroyImmediate(brokenTex);
+
+            AssetDatabase.ImportAsset(texRefPath, ImportAssetOptions.ForceSynchronousImport);
+            AssetDatabase.ImportAsset(texBrokenPath, ImportAssetOptions.ForceSynchronousImport);
+
+            string vtRefPath = $"{TempFolder}/Reachable.vividvt";
+            File.WriteAllText(vtRefPath, VividVirtualTextureAssetImporter.Version3Marker);
+            AssetDatabase.ImportAsset(vtRefPath, ImportAssetOptions.ForceSynchronousImport);
+            var impRef = (VividVirtualTextureAssetImporter)AssetImporter.GetAtPath(vtRefPath);
+            impRef.SourceTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(texRefPath);
+            impRef.BuildProfile = VividVirtualTextureBuildProfile.GPUDrivenSurface;
+            impRef.StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn;
+            impRef.StreamCompression = VividVirtualTextureStreamCompression.None;
+            EditorUtility.SetDirty(impRef);
+            impRef.SaveAndReimport();
+
+            string vtBrokenPath = $"{TempFolder}/UnreferencedBroken.vividvt";
+            File.WriteAllText(vtBrokenPath, VividVirtualTextureAssetImporter.Version3Marker);
+            AssetDatabase.ImportAsset(vtBrokenPath, ImportAssetOptions.ForceSynchronousImport);
+            var impBroken = (VividVirtualTextureAssetImporter)AssetImporter.GetAtPath(vtBrokenPath);
+            impBroken.SourceTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(texBrokenPath);
+            impBroken.BuildProfile = VividVirtualTextureBuildProfile.GPUDrivenSurface;
+            impBroken.StorageProfile = VividVirtualTextureStorageProfile.DesktopBCn;
+            impBroken.StreamCompression = VividVirtualTextureStreamCompression.None;
+            EditorUtility.SetDirty(impBroken);
+            impBroken.SaveAndReimport();
+
+            var vtRef = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtRefPath);
+            var vtBroken = AssetDatabase.LoadAssetAtPath<VividVirtualTextureAsset>(vtBrokenPath);
+            Assert.That(vtRef.BuiltData.StreamDataPath, Is.Not.EqualTo(vtBroken.BuiltData.StreamDataPath));
+
+            // Delete the unreferenced VT's stream binary to simulate a broken orphan asset.
+            string brokenAbsStream = VividVirtualTextureDdcCache.ResolveAbsolutePath(vtBroken.BuiltData.StreamDataPath);
+            if (File.Exists(brokenAbsStream))
+                File.Delete(brokenAbsStream);
+
+            // Create a MaterialProxy referencing ONLY the reachable VT.
+            string proxyPath = $"{TempFolder}/RootProxy.asset";
+            var proxy = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+            proxy.StreamedVirtualTexture = vtRef;
+            AssetDatabase.CreateAsset(proxy, proxyPath);
+            AssetDatabase.SaveAssets();
+
+            var packaged = new List<(string src, string dst)>();
+            int count = VividVirtualTextureBuildPlayerProcessor.PrepareStreamsForRoots(
+                new[] { proxyPath },
+                (src, dst) => packaged.Add((src, dst)));
+
+            Assert.That(count, Is.EqualTo(1));
+            Assert.That(packaged.Count, Is.EqualTo(1));
+            Assert.That(
+                packaged[0].src,
+                Is.EqualTo(VividVirtualTextureDdcCache.ResolveAbsolutePath(vtRef.BuiltData.StreamDataPath)));
+
+            // If the broken VT IS reachable, PrepareStreamsForRoots must fail the build.
+            Assert.Throws<BuildFailedException>(() =>
+                VividVirtualTextureBuildPlayerProcessor.PrepareStreamsForRoots(
+                    new[] { vtBrokenPath },
+                    (_, _) => { }));
+        }
+
+        [Test]
+        public void OrphanAuditUtility_DetectsAndCleansUnreferencedGeneratedAssetsAndLegacyStreams()
+        {
+            Directory.CreateDirectory(TempFolder);
+            string genRoot = $"{TempFolder}/GPUDrivenGenerated";
+            string meshletDir = $"{genRoot}/MeshletAsset";
+            string proxyDir = $"{genRoot}/MaterialProxy";
+            string legacyBinDir = $"{genRoot}/SVT/Bin";
+            Directory.CreateDirectory(meshletDir);
+            Directory.CreateDirectory(proxyDir);
+            Directory.CreateDirectory(legacyBinDir);
+
+            string keepMeshletPath = $"{meshletDir}/Keep.vmeshletcollection";
+            string orphanMeshletPath = $"{meshletDir}/Orphan.vmeshletcollection";
+            File.WriteAllText(keepMeshletPath, string.Empty);
+            File.WriteAllText(orphanMeshletPath, string.Empty);
+
+            string legacyStreamPath = $"{legacyBinDir}/Old.vividvt.stream";
+            File.WriteAllBytes(legacyStreamPath, new byte[64]);
+            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+            string orphanProxyPath = $"{proxyDir}/Orphan_GPUDriven.asset";
+            var orphanProxy = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+            AssetDatabase.CreateAsset(orphanProxy, orphanProxyPath);
+            AssetDatabase.SaveAssets();
+
+            GPUDrivenOrphanAuditReport report = GPUDrivenOrphanAssetAuditUtility.Audit(
+                new[] { keepMeshletPath },
+                TempFolder);
+
+            Assert.That(report.OrphanMeshletCollections, Does.Contain(orphanMeshletPath));
+            Assert.That(report.OrphanMeshletCollections, Does.Not.Contain(keepMeshletPath));
+            Assert.That(report.OrphanMaterialProxies, Does.Contain(orphanProxyPath));
+            Assert.That(report.LegacyAssetStreamFiles, Does.Contain(legacyStreamPath));
+            Assert.That(report.ReclaimableBytes, Is.GreaterThanOrEqualTo(64L));
+
+            GPUDrivenOrphanCleanupResult cleanup = GPUDrivenOrphanAssetAuditUtility.Clean(report);
+            Assert.That(cleanup.FailedCount, Is.EqualTo(0));
+            Assert.That(File.Exists(keepMeshletPath), Is.True);
+            Assert.That(File.Exists(orphanMeshletPath), Is.False);
+            Assert.That(File.Exists(orphanProxyPath), Is.False);
+            Assert.That(File.Exists(legacyStreamPath), Is.False);
+            Assert.That(Directory.Exists(legacyBinDir), Is.False);
+        }
+
+        [Test]
+        public void PerLayerVirtualTextureBuilder_TwoMaterialsSharingTexture_CreateSingleDeduplicatedSvtAsset()
+        {
+            Directory.CreateDirectory(TempFolder);
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+
+            string baseAPath = $"{TempFolder}/BaseA.png";
+            string baseBPath = $"{TempFolder}/BaseB.png";
+            string normalPath = $"{TempFolder}/SharedNormal.png";
+
+            Texture2D texA = CreateSourceTexture(128, 128, readable: true);
+            texA.SetPixel(0, 0, Color.red);
+            texA.Apply();
+            File.WriteAllBytes(baseAPath, texA.EncodeToPNG());
+            Object.DestroyImmediate(texA);
+
+            Texture2D texB = CreateSourceTexture(128, 128, readable: true);
+            texB.SetPixel(0, 0, Color.blue);
+            texB.Apply();
+            File.WriteAllBytes(baseBPath, texB.EncodeToPNG());
+            Object.DestroyImmediate(texB);
+
+            Texture2D texN = CreateSourceTexture(128, 128, readable: true);
+            texN.SetPixel(0, 0, new Color(0.5f, 0.5f, 1.0f, 1.0f));
+            texN.Apply();
+            File.WriteAllBytes(normalPath, texN.EncodeToPNG());
+            Object.DestroyImmediate(texN);
+
+            AssetDatabase.ImportAsset(baseAPath, ImportAssetOptions.ForceSynchronousImport);
+            AssetDatabase.ImportAsset(baseBPath, ImportAssetOptions.ForceSynchronousImport);
+            AssetDatabase.ImportAsset(normalPath, ImportAssetOptions.ForceSynchronousImport);
+
+            var importedBaseA = AssetDatabase.LoadAssetAtPath<Texture2D>(baseAPath);
+            var importedBaseB = AssetDatabase.LoadAssetAtPath<Texture2D>(baseBPath);
+            var importedNormal = AssetDatabase.LoadAssetAtPath<Texture2D>(normalPath);
+
+            var matA = new Material(shader);
+            matA.SetTexture("_BaseMap", importedBaseA);
+            matA.SetTexture("_BumpMap", importedNormal);
+            AssetDatabase.CreateAsset(matA, $"{TempFolder}/MatA.mat");
+
+            var matB = new Material(shader);
+            matB.SetTexture("_BaseMap", importedBaseB);
+            matB.SetTexture("_BumpMap", importedNormal);
+            AssetDatabase.CreateAsset(matB, $"{TempFolder}/MatB.mat");
+
+            var proxyA = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+            proxyA.SyncFromSourceMaterial(matA, GPUDrivenMaterialProxyTextureMode.VirtualTexture);
+            AssetDatabase.CreateAsset(proxyA, $"{TempFolder}/MatA_GPUDriven.asset");
+
+            var proxyB = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+            proxyB.SyncFromSourceMaterial(matB, GPUDrivenMaterialProxyTextureMode.VirtualTexture);
+            AssetDatabase.CreateAsset(proxyB, $"{TempFolder}/MatB_GPUDriven.asset");
+            AssetDatabase.SaveAssets();
+
+            Assert.That(
+                GPUDrivenMaterialProxyEditorUtility.BuildOrRefreshStreamedVirtualTexture(
+                    proxyA,
+                    out _,
+                    out _,
+                    out string errA),
+                Is.True,
+                errA);
+            Assert.That(
+                GPUDrivenMaterialProxyEditorUtility.BuildOrRefreshStreamedVirtualTexture(
+                    proxyB,
+                    out _,
+                    out _,
+                    out string errB),
+                Is.True,
+                errB);
+
+            Assert.That(proxyA.StreamedVirtualTexture, Is.Null);
+            Assert.That(proxyB.StreamedVirtualTexture, Is.Null);
+            Assert.That(proxyA.BaseVirtualTexture, Is.Not.Null);
+            Assert.That(proxyB.BaseVirtualTexture, Is.Not.Null);
+            Assert.That(proxyA.BaseVirtualTexture, Is.Not.SameAs(proxyB.BaseVirtualTexture));
+            Assert.That(proxyA.NormalVirtualTexture, Is.Not.Null);
+            Assert.That(proxyA.NormalVirtualTexture, Is.SameAs(proxyB.NormalVirtualTexture));
+            Assert.That(proxyA.NormalVirtualTexture.BuildProfile, Is.EqualTo(VividVirtualTextureBuildProfile.SingleTextureLayer));
+            Assert.That(proxyA.NormalVirtualTexture.BuiltData.LayerCount, Is.EqualTo(1));
+            Assert.That(proxyA.NormalVirtualTexture.BuiltData.StreamDataPath, Does.StartWith(VividVirtualTextureDdcCache.LocalCacheRelativeFolder + "/"));
         }
 
         private static Texture2D CreateSourceTexture(int width, int height, bool readable)

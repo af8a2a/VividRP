@@ -37,6 +37,9 @@ namespace VividRP.Runtime.GPUDriven
             GPUDrivenMaterialMaskMode maskMode = GPUDrivenMaterialMaskMode.None)
         {
             StreamedVirtualTexture = streamedVirtualTexture;
+            BaseVirtualTexture = null;
+            NormalVirtualTexture = null;
+            MaskVirtualTexture = null;
             BaseColor = baseColor;
             Normal = normal;
             Mask = mask;
@@ -49,9 +52,40 @@ namespace VividRP.Runtime.GPUDriven
             HasUnsupportedAddressMode = unsupportedAddressMode;
         }
 
+        internal GPUDrivenSurfaceTextureSet(
+            VividVirtualTextureAsset baseVirtualTexture,
+            VividVirtualTextureAsset normalVirtualTexture,
+            VividVirtualTextureAsset maskVirtualTexture,
+            GPUDrivenMaterialMaskMode maskMode = GPUDrivenMaterialMaskMode.None)
+        {
+            StreamedVirtualTexture = null;
+            BaseVirtualTexture = baseVirtualTexture;
+            NormalVirtualTexture = normalVirtualTexture;
+            MaskVirtualTexture = maskVirtualTexture;
+            BaseColor = null;
+            Normal = null;
+            Mask = null;
+            MaskMode = maskMode;
+            VividVirtualTextureAsset primaryVt = baseVirtualTexture ?? normalVirtualTexture ?? maskVirtualTexture;
+            AddressMode = primaryVt != null && primaryVt.AddressMode == VividVirtualTextureAddressMode.Clamp
+                ? GPUDrivenSurfaceAddressMode.Clamp
+                : GPUDrivenSurfaceAddressMode.Repeat;
+            HasMixedAddressModes = false;
+            HasUnsupportedAddressMode = false;
+        }
+
         internal Texture BaseColor { get; }
 
         internal VividVirtualTextureAsset StreamedVirtualTexture { get; }
+
+        internal VividVirtualTextureAsset BaseVirtualTexture { get; }
+
+        internal VividVirtualTextureAsset NormalVirtualTexture { get; }
+
+        internal VividVirtualTextureAsset MaskVirtualTexture { get; }
+
+        internal bool HasPerLayerVirtualTextures =>
+            BaseVirtualTexture != null || NormalVirtualTexture != null || MaskVirtualTexture != null;
 
         internal Texture Normal { get; }
 

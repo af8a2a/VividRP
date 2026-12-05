@@ -7,9 +7,11 @@
 #pragma kernel ApplyLocalExposure
 #pragma kernel FusionSetup
 #pragma kernel FusionDownsample
+#pragma kernel FusionSpdDownsample
+#pragma kernel FusionTailCollapse
 #pragma kernel FusionBlendBase
 #pragma kernel FusionBlendLaplacian
-#pragma kernel ApplyFusionLocalExposure
+#pragma kernel FusionBlendLaplacianAndApply
 #pragma kernel Copy
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
@@ -31,9 +33,8 @@ Texture2D<float> _LocalExposureBlurredLogLuminanceTexture;
 Texture3D<float2> _LocalExposureBilateralGridTexture;
 Texture2D<float4> _LocalExposureHighlightContrastCurve;
 Texture2D<float4> _LocalExposureShadowContrastCurve;
-Texture2D<float4> _LocalExposureFusionLumInput;
-Texture2D<float4> _LocalExposureFusionWeightInput;
-Texture2D<float4> _LocalExposureFusionCoarserLumInput;
+Texture2DArray<float4> _LocalExposureFusionPyramidInput;
+Texture2DArray<float4> _LocalExposureFusionCoarserPyramidInput;
 Texture2D<float> _LocalExposureFusionPrevResultInput;
 
 RWTexture2D<float4> _LocalExposureOutputTexture;
@@ -41,9 +42,14 @@ RWTexture3D<float2> _LocalExposureBilateralGrid;
 RWTexture2D<float> _LocalExposureLogLuminance;
 RWTexture2D<float> _LocalExposureBlurTemp;
 RWTexture2D<float> _LocalExposureBlurredLogLuminance;
-RWTexture2D<float4> _LocalExposureFusionLumOutput;
-RWTexture2D<float4> _LocalExposureFusionWeightOutput;
+RWTexture2DArray<float4> _LocalExposureFusionPyramidOutput;
 RWTexture2D<float> _LocalExposureFusionResultOutput;
+RWTexture2DArray<float4> _LocalExposureSpdDst0;
+RWTexture2DArray<float4> _LocalExposureSpdDst1;
+RWTexture2DArray<float4> _LocalExposureSpdDst2;
+RWTexture2DArray<float4> _LocalExposureSpdDst3;
+RWTexture2DArray<float4> _LocalExposureSpdDst4;
+RWTexture2DArray<float4> _LocalExposureSpdDst5;
 
 StructuredBuffer<float4> _LocalExposureExposureBuffer;
 StructuredBuffer<float4> _LocalExposurePreExposureBuffer;
@@ -57,13 +63,19 @@ float4 _LocalExposureBlurSize;      // xy: 1/32 blur texture size, zw: valid uv 
 float4 _LocalExposureBlurParams;    // x: integer radius, y: kernel radius (UE Sigma), z: inv blur width, w: inv blur height
 float4 _LocalExposureHighlightCurveParams; // x: min EV100, y: inv range, z: enabled
 float4 _LocalExposureShadowCurveParams;    // x: min EV100, y: inv range, z: enabled
-float4 _LocalExposureFusionParams;         // x: target luminance (UE default 0.5)
+float4 _LocalExposureFusionParams;         // x: target luminance (UE default 0.5), y: has coarser mip (0 or 1)
 float4 _LocalExposureFusionSrcSize;        // xy: source/coarser mip size, zw: inv size
 float4 _LocalExposureFusionDstSize;        // xy: dest/current mip size, zw: inv size
+float4 _LocalExposureSpdParams;            // x: spd mip count (1..6) or tail level count (2..6)
 
 groupshared uint s_SliceWeights[LOCAL_EXPOSURE_GRID_DEPTH];
 groupshared int s_SliceLogLuminanceSums[LOCAL_EXPOSURE_GRID_DEPTH];
 groupshared float4 s_DownsampleColorWeight[LOCAL_EXPOSURE_GROUP_SIZE * LOCAL_EXPOSURE_GROUP_SIZE];
+groupshared uint2 s_SpdA[16][16];
+groupshared uint2 s_SpdB[8][8];
+groupshared uint2 s_TailLum[1365];
+groupshared uint2 s_TailWeight[1365];
+groupshared float s_TailResult[2][256];
 
 static const float3 kLuminanceWeights = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
 static const float kMiddleGrey = 0.18;
@@ -509,25 +521,109 @@ float ExposureWeight(float value, float target)
     return exp2(-a * a / b);
 }
 
-// Verbatim port of UE 5 PostProcessDownsample.usf DownsampleCommon(DOWNSAMPLE_QUALITY_HIGH).
-float4 DownsampleHigh4Tap(Texture2D<float4> srcTex, float2 uv, float2 srcExtentInverse, float2 uvMin, float2 uvMax)
+uint2 PackHalf3(float3 value)
 {
+    return uint2(
+        f32tof16(value.x) | (f32tof16(value.y) << 16u),
+        f32tof16(value.z));
+}
+
+float3 UnpackHalf3(uint2 packedValue)
+{
+    return float3(
+        f16tof32(packedValue.x & 0xFFFFu),
+        f16tof32(packedValue.x >> 16u),
+        f16tof32(packedValue.y & 0xFFFFu));
+}
+
+// Verbatim port of UE 5 PostProcessDownsample.usf DownsampleCommon(DOWNSAMPLE_QUALITY_HIGH)
+// operating on a 2-slice Texture2DArray (slice 0 = Lum, slice 1 = Weight).
+float3 DownsampleHigh4TapArray(Texture2DArray<float4> srcTex, float2 uv, uint slice, float2 srcExtentInverse, float2 uvMin, float2 uvMax)
+{
+    float sliceF = (float)slice;
     float2 uv0 = clamp(uv + srcExtentInverse * float2(-1.0, -1.0), uvMin, uvMax);
     float2 uv1 = clamp(uv + srcExtentInverse * float2( 1.0, -1.0), uvMin, uvMax);
     float2 uv2 = clamp(uv + srcExtentInverse * float2(-1.0,  1.0), uvMin, uvMax);
     float2 uv3 = clamp(uv + srcExtentInverse * float2( 1.0,  1.0), uvMin, uvMax);
 
-    float4 sample0 = srcTex.SampleLevel(sampler_LinearClamp, uv0, 0.0);
-    float4 sample1 = srcTex.SampleLevel(sampler_LinearClamp, uv1, 0.0);
-    float4 sample2 = srcTex.SampleLevel(sampler_LinearClamp, uv2, 0.0);
-    float4 sample3 = srcTex.SampleLevel(sampler_LinearClamp, uv3, 0.0);
+    float3 sample0 = srcTex.SampleLevel(sampler_LinearClamp, float3(uv0, sliceF), 0.0).rgb;
+    float3 sample1 = srcTex.SampleLevel(sampler_LinearClamp, float3(uv1, sliceF), 0.0).rgb;
+    float3 sample2 = srcTex.SampleLevel(sampler_LinearClamp, float3(uv2, sliceF), 0.0).rgb;
+    float3 sample3 = srcTex.SampleLevel(sampler_LinearClamp, float3(uv3, sliceF), 0.0).rgb;
 
-    float4 outColor = (sample0 + sample1 + sample2 + sample3) * 0.25;
-    outColor.rgb = max(float3(0.0, 0.0, 0.0), outColor.rgb);
-    return outColor;
+    return max(0.0, (sample0 + sample1 + sample2 + sample3) * 0.25);
+}
+
+void SampleTailPairBilinear(uint baseOffset, uint2 size, float2 uv, out float3 outLum, out float3 outWeight)
+{
+    float2 pos = uv * float2(size) - 0.5;
+    float2 baseF = floor(pos);
+    float2 f = saturate(pos - baseF);
+    int2 maxCoord = int2(size) - 1;
+    int2 i0 = int2(baseF);
+    int2 p0 = clamp(i0, int2(0, 0), maxCoord);
+    int2 p1 = clamp(i0 + 1, int2(0, 0), maxCoord);
+
+    uint row0 = baseOffset + (uint)p0.y * size.x;
+    uint row1 = baseOffset + (uint)p1.y * size.x;
+    uint idx00 = row0 + (uint)p0.x;
+    uint idx10 = row0 + (uint)p1.x;
+    uint idx01 = row1 + (uint)p0.x;
+    uint idx11 = row1 + (uint)p1.x;
+
+    float3 l00 = UnpackHalf3(s_TailLum[idx00]);
+    float3 l10 = UnpackHalf3(s_TailLum[idx10]);
+    float3 l01 = UnpackHalf3(s_TailLum[idx01]);
+    float3 l11 = UnpackHalf3(s_TailLum[idx11]);
+    outLum = lerp(lerp(l00, l10, f.x), lerp(l01, l11, f.x), f.y);
+
+    float3 w00 = UnpackHalf3(s_TailWeight[idx00]);
+    float3 w10 = UnpackHalf3(s_TailWeight[idx10]);
+    float3 w01 = UnpackHalf3(s_TailWeight[idx01]);
+    float3 w11 = UnpackHalf3(s_TailWeight[idx11]);
+    outWeight = lerp(lerp(w00, w10, f.x), lerp(w01, w11, f.x), f.y);
+}
+
+float3 SampleTailLumBilinear(uint baseOffset, uint2 size, float2 uv)
+{
+    float2 pos = uv * float2(size) - 0.5;
+    float2 baseF = floor(pos);
+    float2 f = saturate(pos - baseF);
+    int2 maxCoord = int2(size) - 1;
+    int2 i0 = int2(baseF);
+    int2 p0 = clamp(i0, int2(0, 0), maxCoord);
+    int2 p1 = clamp(i0 + 1, int2(0, 0), maxCoord);
+
+    uint row0 = baseOffset + (uint)p0.y * size.x;
+    uint row1 = baseOffset + (uint)p1.y * size.x;
+    float3 l00 = UnpackHalf3(s_TailLum[row0 + (uint)p0.x]);
+    float3 l10 = UnpackHalf3(s_TailLum[row0 + (uint)p1.x]);
+    float3 l01 = UnpackHalf3(s_TailLum[row1 + (uint)p0.x]);
+    float3 l11 = UnpackHalf3(s_TailLum[row1 + (uint)p1.x]);
+    return lerp(lerp(l00, l10, f.x), lerp(l01, l11, f.x), f.y);
+}
+
+float SampleTailResultBilinear(uint bufIndex, uint2 size, float2 uv)
+{
+    float2 pos = uv * float2(size) - 0.5;
+    float2 baseF = floor(pos);
+    float2 f = saturate(pos - baseF);
+    int2 maxCoord = int2(size) - 1;
+    int2 i0 = int2(baseF);
+    int2 p0 = clamp(i0, int2(0, 0), maxCoord);
+    int2 p1 = clamp(i0 + 1, int2(0, 0), maxCoord);
+
+    uint row0 = (uint)p0.y * size.x;
+    uint row1 = (uint)p1.y * size.x;
+    float r00 = s_TailResult[bufIndex][row0 + (uint)p0.x];
+    float r10 = s_TailResult[bufIndex][row0 + (uint)p1.x];
+    float r01 = s_TailResult[bufIndex][row1 + (uint)p0.x];
+    float r11 = s_TailResult[bufIndex][row1 + (uint)p1.x];
+    return lerp(lerp(r00, r10, f.x), lerp(r01, r11, f.x), f.y);
 }
 
 // Verbatim port of UE 5 PostProcessLocalExposure.usf FusionSetupCS().
+// Writes slice 0 = tonemapped 3-bracket luminance, slice 1 = normalized Gaussian weights.
 [numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
 void FusionSetup(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -567,20 +663,21 @@ void FusionSetup(uint3 dispatchThreadId : SV_DispatchThreadID)
         ExposureWeight(shadowLuminanceValTonemapped, targetLuminance));
     weights /= max(dot(weights, 1.0), 1e-6);
 
-    _LocalExposureFusionLumOutput[dispatchThreadId.xy] = float4(
+    _LocalExposureFusionPyramidOutput[uint3(dispatchThreadId.xy, 0u)] = float4(
         luminanceValTonemapped,
         highlightLuminanceValTonemapped,
         shadowLuminanceValTonemapped,
         0.0);
-    _LocalExposureFusionWeightOutput[dispatchThreadId.xy] = float4(weights, 0.0);
+    _LocalExposureFusionPyramidOutput[uint3(dispatchThreadId.xy, 1u)] = float4(weights, 0.0);
 }
 
-// Jointly downsamples Lum and Weight pyramids using UE 5's EDownsampleQuality::High 4-tap filter.
+// Single-level 4-tap High downsample operating across both slices (Z = 0: Lum, Z = 1: Weight).
 [numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
 void FusionDownsample(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
     uint2 dstSize = (uint2)_LocalExposureFusionDstSize.xy;
-    if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y)
+    uint slice = dispatchThreadId.z;
+    if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y || slice >= 2u)
         return;
 
     float2 uv = (dispatchThreadId.xy + 0.5) * _LocalExposureFusionDstSize.zw;
@@ -588,10 +685,293 @@ void FusionDownsample(uint3 dispatchThreadId : SV_DispatchThreadID)
     float2 uvMin = 0.5 * srcInv;
     float2 uvMax = 1.0 - 0.5 * srcInv;
 
-    _LocalExposureFusionLumOutput[dispatchThreadId.xy] = DownsampleHigh4Tap(
-        _LocalExposureFusionLumInput, uv, srcInv, uvMin, uvMax);
-    _LocalExposureFusionWeightOutput[dispatchThreadId.xy] = DownsampleHigh4Tap(
-        _LocalExposureFusionWeightInput, uv, srcInv, uvMin, uvMax);
+    float3 filtered = DownsampleHigh4TapArray(
+        _LocalExposureFusionPyramidInput, uv, slice, srcInv, uvMin, uvMax);
+    _LocalExposureFusionPyramidOutput[uint3(dispatchThreadId.xy, slice)] = float4(filtered, 0.0);
+}
+
+// Atomic-free single-pass downsampler generating 1..6 mip levels for both Lum (slice 0) and
+// Weight (slice 1) in a single dispatch (<= 6 UAVs, zero global atomic counter / L2 flush).
+// Stage 0 (dst0) uses UE 5's overlapping 4-tap High filter; stages 1..5 reduce 2x2 in registers/LDS.
+[numthreads(16, 16, 1)]
+void FusionSpdDownsample(
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID)
+{
+    const uint slice = groupId.z;
+    const uint spdMipCount = (uint)_LocalExposureSpdParams.x;
+    const uint2 dst0Size = (uint2)_LocalExposureFusionDstSize.xy;
+    const float2 dst0Inv = _LocalExposureFusionDstSize.zw;
+    const float2 srcInv = _LocalExposureFusionSrcSize.zw;
+    const float2 uvMin = 0.5 * srcInv;
+    const float2 uvMax = 1.0 - 0.5 * srcInv;
+
+    const uint lx = groupThreadId.x;
+    const uint ly = groupThreadId.y;
+    const uint2 dst0Origin = groupId.xy * 32u;
+    const uint2 quadBase = dst0Origin + uint2(lx * 2u, ly * 2u);
+    const uint2 dst0Max = max(dst0Size, 1u) - 1u;
+
+    uint2 q00 = quadBase;
+    uint2 q10 = quadBase + uint2(1u, 0u);
+    uint2 q01 = quadBase + uint2(0u, 1u);
+    uint2 q11 = quadBase + uint2(1u, 1u);
+
+    float3 v00 = DownsampleHigh4TapArray(_LocalExposureFusionPyramidInput, (float2(min(q00, dst0Max)) + 0.5) * dst0Inv, slice, srcInv, uvMin, uvMax);
+    float3 v10 = DownsampleHigh4TapArray(_LocalExposureFusionPyramidInput, (float2(min(q10, dst0Max)) + 0.5) * dst0Inv, slice, srcInv, uvMin, uvMax);
+    float3 v01 = DownsampleHigh4TapArray(_LocalExposureFusionPyramidInput, (float2(min(q01, dst0Max)) + 0.5) * dst0Inv, slice, srcInv, uvMin, uvMax);
+    float3 v11 = DownsampleHigh4TapArray(_LocalExposureFusionPyramidInput, (float2(min(q11, dst0Max)) + 0.5) * dst0Inv, slice, srcInv, uvMin, uvMax);
+
+    if (q00.x < dst0Size.x && q00.y < dst0Size.y) _LocalExposureSpdDst0[uint3(q00, slice)] = float4(v00, 0.0);
+    if (q10.x < dst0Size.x && q10.y < dst0Size.y) _LocalExposureSpdDst0[uint3(q10, slice)] = float4(v10, 0.0);
+    if (q01.x < dst0Size.x && q01.y < dst0Size.y) _LocalExposureSpdDst0[uint3(q01, slice)] = float4(v01, 0.0);
+    if (q11.x < dst0Size.x && q11.y < dst0Size.y) _LocalExposureSpdDst0[uint3(q11, slice)] = float4(v11, 0.0);
+
+    if (spdMipCount <= 1u)
+        return;
+
+    // Stage 1 (16x16 per group): register-only 2x2 reduction with zero barriers.
+    const uint2 dst1Size = max(1u, (dst0Size + 1u) >> 1u);
+    float3 v1 = (v00 + v10 + v01 + v11) * 0.25;
+    uint2 p1 = groupId.xy * 16u + uint2(lx, ly);
+    if (p1.x < dst1Size.x && p1.y < dst1Size.y)
+        _LocalExposureSpdDst1[uint3(p1, slice)] = float4(v1, 0.0);
+
+    if (spdMipCount <= 2u)
+        return;
+
+    s_SpdA[ly][lx] = PackHalf3(v1);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage 2 (8x8 per group)
+    const uint2 dst2Size = max(1u, (dst1Size + 1u) >> 1u);
+    if (lx < 8u && ly < 8u)
+    {
+        float3 v2 = (
+            UnpackHalf3(s_SpdA[ly * 2u + 0u][lx * 2u + 0u]) +
+            UnpackHalf3(s_SpdA[ly * 2u + 0u][lx * 2u + 1u]) +
+            UnpackHalf3(s_SpdA[ly * 2u + 1u][lx * 2u + 0u]) +
+            UnpackHalf3(s_SpdA[ly * 2u + 1u][lx * 2u + 1u])) * 0.25;
+        uint2 p2 = groupId.xy * 8u + uint2(lx, ly);
+        if (p2.x < dst2Size.x && p2.y < dst2Size.y)
+            _LocalExposureSpdDst2[uint3(p2, slice)] = float4(v2, 0.0);
+        s_SpdB[ly][lx] = PackHalf3(v2);
+    }
+
+    if (spdMipCount <= 3u)
+        return;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage 3 (4x4 per group)
+    const uint2 dst3Size = max(1u, (dst2Size + 1u) >> 1u);
+    if (lx < 4u && ly < 4u)
+    {
+        float3 v3 = (
+            UnpackHalf3(s_SpdB[ly * 2u + 0u][lx * 2u + 0u]) +
+            UnpackHalf3(s_SpdB[ly * 2u + 0u][lx * 2u + 1u]) +
+            UnpackHalf3(s_SpdB[ly * 2u + 1u][lx * 2u + 0u]) +
+            UnpackHalf3(s_SpdB[ly * 2u + 1u][lx * 2u + 1u])) * 0.25;
+        uint2 p3 = groupId.xy * 4u + uint2(lx, ly);
+        if (p3.x < dst3Size.x && p3.y < dst3Size.y)
+            _LocalExposureSpdDst3[uint3(p3, slice)] = float4(v3, 0.0);
+        s_SpdA[ly][lx] = PackHalf3(v3);
+    }
+
+    if (spdMipCount <= 4u)
+        return;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage 4 (2x2 per group)
+    const uint2 dst4Size = max(1u, (dst3Size + 1u) >> 1u);
+    if (lx < 2u && ly < 2u)
+    {
+        float3 v4 = (
+            UnpackHalf3(s_SpdA[ly * 2u + 0u][lx * 2u + 0u]) +
+            UnpackHalf3(s_SpdA[ly * 2u + 0u][lx * 2u + 1u]) +
+            UnpackHalf3(s_SpdA[ly * 2u + 1u][lx * 2u + 0u]) +
+            UnpackHalf3(s_SpdA[ly * 2u + 1u][lx * 2u + 1u])) * 0.25;
+        uint2 p4 = groupId.xy * 2u + uint2(lx, ly);
+        if (p4.x < dst4Size.x && p4.y < dst4Size.y)
+            _LocalExposureSpdDst4[uint3(p4, slice)] = float4(v4, 0.0);
+        s_SpdB[ly][lx] = PackHalf3(v4);
+    }
+
+    if (spdMipCount <= 5u)
+        return;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage 5 (1x1 per group)
+    const uint2 dst5Size = max(1u, (dst4Size + 1u) >> 1u);
+    if (lx == 0u && ly == 0u)
+    {
+        float3 v5 = (
+            UnpackHalf3(s_SpdB[0u][0u]) +
+            UnpackHalf3(s_SpdB[0u][1u]) +
+            UnpackHalf3(s_SpdB[1u][0u]) +
+            UnpackHalf3(s_SpdB[1u][1u])) * 0.25;
+        uint2 p5 = groupId.xy;
+        if (p5.x < dst5Size.x && p5.y < dst5Size.y)
+            _LocalExposureSpdDst5[uint3(p5, slice)] = float4(v5, 0.0);
+    }
+}
+
+// Single-workgroup LDS tail pyramid downsample (exact UE 4-tap High) + base blend +
+// coarse-to-fine Laplacian collapse for tailMip (<= 32x32) down to coarsestMip and back.
+[numthreads(16, 16, 1)]
+void FusionTailCollapse(uint3 groupThreadId : SV_GroupThreadID)
+{
+    static const uint kTailLevelOffsets[6] = { 0u, 1024u, 1280u, 1344u, 1360u, 1364u };
+
+    const uint2 tid = groupThreadId.xy;
+    const uint levelCount = clamp((uint)_LocalExposureSpdParams.x, 2u, 6u);
+
+    uint2 levelSizes[6];
+    levelSizes[0] = (uint2)_LocalExposureFusionDstSize.xy;
+    [unroll]
+    for (uint s = 1u; s < 6u; ++s)
+    {
+        levelSizes[s] = max(1u, (levelSizes[s - 1u] + 1u) >> 1u);
+    }
+
+    // 1. Load tailMip (level 0, <= 32x32) into LDS.
+    const uint2 size0 = levelSizes[0];
+    [unroll]
+    for (uint oy = 0u; oy < 32u; oy += 16u)
+    {
+        [unroll]
+        for (uint ox = 0u; ox < 32u; ox += 16u)
+        {
+            uint2 px = tid + uint2(ox, oy);
+            if (px.x < size0.x && px.y < size0.y)
+            {
+                uint idx = px.y * size0.x + px.x;
+                s_TailLum[idx] = PackHalf3(_LocalExposureFusionPyramidInput.Load(int4(px, 0, 0)).rgb);
+                s_TailWeight[idx] = PackHalf3(_LocalExposureFusionPyramidInput.Load(int4(px, 1, 0)).rgb);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. Build coarser Gaussian pyramid levels (1 .. levelCount - 1) via exact 4-tap High filter.
+    [loop]
+    for (uint lv = 1u; lv < levelCount; ++lv)
+    {
+        uint2 srcSize = levelSizes[lv - 1u];
+        uint2 dstSize = levelSizes[lv];
+        if (tid.x < dstSize.x && tid.y < dstSize.y)
+        {
+            float2 uv = (float2(tid) + 0.5) * rcp(float2(dstSize));
+            float2 srcInv = rcp(float2(srcSize));
+            float2 uvMin = 0.5 * srcInv;
+            float2 uvMax = 1.0 - 0.5 * srcInv;
+
+            float3 lumSum = 0.0;
+            float3 weightSum = 0.0;
+            float3 tapLum;
+            float3 tapWeight;
+
+            SampleTailPairBilinear(kTailLevelOffsets[lv - 1u], srcSize, clamp(uv + srcInv * float2(-1.0, -1.0), uvMin, uvMax), tapLum, tapWeight);
+            lumSum += tapLum;
+            weightSum += tapWeight;
+
+            SampleTailPairBilinear(kTailLevelOffsets[lv - 1u], srcSize, clamp(uv + srcInv * float2( 1.0, -1.0), uvMin, uvMax), tapLum, tapWeight);
+            lumSum += tapLum;
+            weightSum += tapWeight;
+
+            SampleTailPairBilinear(kTailLevelOffsets[lv - 1u], srcSize, clamp(uv + srcInv * float2(-1.0,  1.0), uvMin, uvMax), tapLum, tapWeight);
+            lumSum += tapLum;
+            weightSum += tapWeight;
+
+            SampleTailPairBilinear(kTailLevelOffsets[lv - 1u], srcSize, clamp(uv + srcInv * float2( 1.0,  1.0), uvMin, uvMax), tapLum, tapWeight);
+            lumSum += tapLum;
+            weightSum += tapWeight;
+
+            uint dstIdx = kTailLevelOffsets[lv] + tid.y * dstSize.x + tid.x;
+            s_TailLum[dstIdx] = PackHalf3(max(0.0, lumSum * 0.25));
+            s_TailWeight[dstIdx] = PackHalf3(max(0.0, weightSum * 0.25));
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // 3. Base blend at coarsest level (levelCount - 1).
+    uint curBuf = 0u;
+    {
+        uint coarsest = levelCount - 1u;
+        uint2 coarsestSize = levelSizes[coarsest];
+        if (tid.x < coarsestSize.x && tid.y < coarsestSize.y)
+        {
+            uint idx = kTailLevelOffsets[coarsest] + tid.y * coarsestSize.x + tid.x;
+            float3 lums = UnpackHalf3(s_TailLum[idx]);
+            float3 weights = UnpackHalf3(s_TailWeight[idx]);
+            weights /= max(dot(weights, 1.0), 1e-6);
+            s_TailResult[curBuf][tid.y * coarsestSize.x + tid.x] = dot(lums, weights);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 4. Coarse-to-fine Laplacian collapse for levels (levelCount - 2) down to 1.
+    [loop]
+    for (int lv = (int)levelCount - 2; lv >= 1; --lv)
+    {
+        uint prevBuf = curBuf;
+        curBuf = 1u - curBuf;
+
+        uint2 coarserSize = levelSizes[lv + 1];
+        uint2 dstSize = levelSizes[lv];
+        if (tid.x < dstSize.x && tid.y < dstSize.y)
+        {
+            uint idx = kTailLevelOffsets[lv] + tid.y * dstSize.x + tid.x;
+            float3 lums = UnpackHalf3(s_TailLum[idx]);
+            float3 weights = UnpackHalf3(s_TailWeight[idx]);
+            weights /= max(dot(weights, 1.0), 1e-6);
+
+            float2 coarserInv = rcp(float2(coarserSize));
+            float2 coarserUv = clamp(
+                (float2(tid) + 0.5) * rcp(float2(dstSize)),
+                0.5 * coarserInv,
+                1.0 - 0.5 * coarserInv);
+
+            float3 coarserLum = SampleTailLumBilinear(kTailLevelOffsets[lv + 1], coarserSize, coarserUv);
+            float prevResult = SampleTailResultBilinear(prevBuf, coarserSize, coarserUv);
+            s_TailResult[curBuf][tid.y * dstSize.x + tid.x] = prevResult + dot(lums - coarserLum, weights);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // 5. Collapse level 0 (tailMip) and write directly to Result[tailMip].
+    {
+        uint2 coarserSize = levelSizes[1];
+        float2 coarserInv = rcp(float2(coarserSize));
+        float2 dstInv = _LocalExposureFusionDstSize.zw;
+        [unroll]
+        for (uint oy = 0u; oy < 32u; oy += 16u)
+        {
+            [unroll]
+            for (uint ox = 0u; ox < 32u; ox += 16u)
+            {
+                uint2 px = tid + uint2(ox, oy);
+                if (px.x < size0.x && px.y < size0.y)
+                {
+                    uint idx = px.y * size0.x + px.x;
+                    float3 lums = UnpackHalf3(s_TailLum[idx]);
+                    float3 weights = UnpackHalf3(s_TailWeight[idx]);
+                    weights /= max(dot(weights, 1.0), 1e-6);
+
+                    float2 coarserUv = clamp(
+                        (float2(px) + 0.5) * dstInv,
+                        0.5 * coarserInv,
+                        1.0 - 0.5 * coarserInv);
+
+                    float3 coarserLum = SampleTailLumBilinear(kTailLevelOffsets[1], coarserSize, coarserUv);
+                    float prevResult = SampleTailResultBilinear(curBuf, coarserSize, coarserUv);
+                    _LocalExposureFusionResultOutput[px] = prevResult + dot(lums - coarserLum, weights);
+                }
+            }
+        }
+    }
 }
 
 // Verbatim port of UE 5 PostProcessLocalExposure.usf FusionBlendCS() with LAPLACIAN = 0.
@@ -602,10 +982,10 @@ void FusionBlendBase(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y)
         return;
 
-    float3 weights = _LocalExposureFusionWeightInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    float3 weights = _LocalExposureFusionPyramidInput.Load(int4(dispatchThreadId.xy, 1, 0)).rgb;
     weights /= max(dot(weights, 1.0), 1e-6);
 
-    float3 lums = _LocalExposureFusionLumInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    float3 lums = _LocalExposureFusionPyramidInput.Load(int4(dispatchThreadId.xy, 0, 0)).rgb;
     _LocalExposureFusionResultOutput[dispatchThreadId.xy] = dot(lums, weights);
 }
 
@@ -617,10 +997,10 @@ void FusionBlendLaplacian(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (dispatchThreadId.x >= dstSize.x || dispatchThreadId.y >= dstSize.y)
         return;
 
-    float3 weights = _LocalExposureFusionWeightInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    float3 weights = _LocalExposureFusionPyramidInput.Load(int4(dispatchThreadId.xy, 1, 0)).rgb;
     weights /= max(dot(weights, 1.0), 1e-6);
 
-    float3 lums = _LocalExposureFusionLumInput.Load(int3(dispatchThreadId.xy, 0)).rgb;
+    float3 lums = _LocalExposureFusionPyramidInput.Load(int4(dispatchThreadId.xy, 0, 0)).rgb;
 
     float2 coarserInv = _LocalExposureFusionSrcSize.zw;
     float2 coarserUv = clamp(
@@ -628,24 +1008,47 @@ void FusionBlendLaplacian(uint3 dispatchThreadId : SV_DispatchThreadID)
         0.5 * coarserInv,
         1.0 - 0.5 * coarserInv);
 
-    lums -= _LocalExposureFusionCoarserLumInput.SampleLevel(sampler_LinearClamp, coarserUv, 0.0).rgb;
+    lums -= _LocalExposureFusionCoarserPyramidInput.SampleLevel(sampler_LinearClamp, float3(coarserUv, 0.0), 0.0).rgb;
     float prevResultVal = _LocalExposureFusionPrevResultInput.SampleLevel(sampler_LinearClamp, coarserUv, 0.0).r;
 
     _LocalExposureFusionResultOutput[dispatchThreadId.xy] = prevResultVal + dot(lums, weights);
 }
 
-// Verbatim port of UE 5 PostProcessTonemap.usf LOCAL_EXPOSURE_MODE_FUSION application.
+// Fused mip-0 Laplacian collapse + UE 5 PostProcessTonemap.usf LOCAL_EXPOSURE_MODE_FUSION apply.
+// Eliminates the full-resolution FusionResultMip0 allocation and extra full-res dispatch.
 [numthreads(LOCAL_EXPOSURE_GROUP_SIZE, LOCAL_EXPOSURE_GROUP_SIZE, 1)]
-void ApplyFusionLocalExposure(uint3 dispatchThreadId : SV_DispatchThreadID)
+void FusionBlendLaplacianAndApply(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
     if (dispatchThreadId.x >= (uint)_LocalExposureScreenSize.x || dispatchThreadId.y >= (uint)_LocalExposureScreenSize.y)
         return;
+
+    float3 weights = _LocalExposureFusionPyramidInput.Load(int4(dispatchThreadId.xy, 1, 0)).rgb;
+    weights /= max(dot(weights, 1.0), 1e-6);
+
+    float3 lums = _LocalExposureFusionPyramidInput.Load(int4(dispatchThreadId.xy, 0, 0)).rgb;
+
+    float fusionVal;
+    if (_LocalExposureFusionParams.y > 0.5)
+    {
+        float2 coarserInv = _LocalExposureFusionSrcSize.zw;
+        float2 coarserUv = clamp(
+            (dispatchThreadId.xy + 0.5) * _LocalExposureScreenSize.zw,
+            0.5 * coarserInv,
+            1.0 - 0.5 * coarserInv);
+
+        lums -= _LocalExposureFusionCoarserPyramidInput.SampleLevel(sampler_LinearClamp, float3(coarserUv, 0.0), 0.0).rgb;
+        float prevResultVal = _LocalExposureFusionPrevResultInput.SampleLevel(sampler_LinearClamp, coarserUv, 0.0).r;
+        fusionVal = prevResultVal + dot(lums, weights);
+    }
+    else
+    {
+        fusionVal = dot(lums, weights);
+    }
 
     float4 sourceColor = _LocalExposureInputTexture.Load(int3(dispatchThreadId.xy, 0));
     const float oneOverPreExposure = rcp(max(_LocalExposurePreExposureBuffer[0].x, kEpsilon));
     const float exposureScale = max(_LocalExposureExposureBuffer[0].x, kEpsilon);
     const float luminanceVal = GetSafeLuminance(sourceColor.rgb * oneOverPreExposure * exposureScale);
-    const float fusionVal = _LocalExposureFusionPrevResultInput.Load(int3(dispatchThreadId.xy, 0)).r;
 
     const float localExposure = CalculateFusionLocalExposure(luminanceVal, fusionVal);
     _LocalExposureOutputTexture[dispatchThreadId.xy] = float4(sourceColor.rgb * localExposure, sourceColor.a);

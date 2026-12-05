@@ -14,6 +14,10 @@ namespace VividRP.Runtime.RenderPass.Core
         internal const int BlurDownsampleFactor = 32;
         internal const int MaxBlurRadius = 64;
         internal const int MaxFusionLevels = LocalExposureSettingsData.DefaultFusionNumLevels;
+        internal const int FusionTailMaxDim = 32;
+        internal const int FusionMaxTailLevels = 6;
+        internal const int FusionMaxSpdMipsPerDispatch = 6;
+        private const int FusionSpdTileSize = 32;
 
         private const string BuildBilateralGridKernelName = "BuildBilateralGrid";
         private const string SetupLogLuminanceKernelName = "SetupLogLuminance";
@@ -22,14 +26,34 @@ namespace VividRP.Runtime.RenderPass.Core
         private const string ApplyLocalExposureKernelName = "ApplyLocalExposure";
         private const string FusionSetupKernelName = "FusionSetup";
         private const string FusionDownsampleKernelName = "FusionDownsample";
+        private const string FusionSpdDownsampleKernelName = "FusionSpdDownsample";
+        private const string FusionTailCollapseKernelName = "FusionTailCollapse";
         private const string FusionBlendBaseKernelName = "FusionBlendBase";
         private const string FusionBlendLaplacianKernelName = "FusionBlendLaplacian";
-        private const string ApplyFusionLocalExposureKernelName = "ApplyFusionLocalExposure";
+        private const string FusionBlendLaplacianAndApplyKernelName = "FusionBlendLaplacianAndApply";
         private const string CopyKernelName = "Copy";
 
-        private static readonly string[] s_FusionLumMipNames = CreateFusionMipNames("LocalExposureFusionLumMip");
-        private static readonly string[] s_FusionWeightMipNames = CreateFusionMipNames("LocalExposureFusionWeightMip");
+        private static readonly string[] s_FusionPyramidMipNames = CreateFusionMipNames("LocalExposureFusionPyramidMip");
         private static readonly string[] s_FusionResultMipNames = CreateFusionMipNames("LocalExposureFusionResultMip");
+        private static readonly int[] s_FusionSpdDstIds =
+        {
+            Shader.PropertyToID("_LocalExposureSpdDst0"),
+            Shader.PropertyToID("_LocalExposureSpdDst1"),
+            Shader.PropertyToID("_LocalExposureSpdDst2"),
+            Shader.PropertyToID("_LocalExposureSpdDst3"),
+            Shader.PropertyToID("_LocalExposureSpdDst4"),
+            Shader.PropertyToID("_LocalExposureSpdDst5"),
+        };
+        private static readonly Vector4[] s_SpdCountVectors =
+        {
+            new(0f, 0f, 0f, 0f),
+            new(1f, 0f, 0f, 0f),
+            new(2f, 0f, 0f, 0f),
+            new(3f, 0f, 0f, 0f),
+            new(4f, 0f, 0f, 0f),
+            new(5f, 0f, 0f, 0f),
+            new(6f, 0f, 0f, 0f),
+        };
 
         private static readonly int InputTextureId = Shader.PropertyToID("_LocalExposureInputTexture");
         private static readonly int OutputTextureId = Shader.PropertyToID("_LocalExposureOutputTexture");
@@ -41,12 +65,10 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int BlurTempTextureId = Shader.PropertyToID("_LocalExposureBlurTempTexture");
         private static readonly int BlurredLogLuminanceId = Shader.PropertyToID("_LocalExposureBlurredLogLuminance");
         private static readonly int BlurredLogLuminanceTextureId = Shader.PropertyToID("_LocalExposureBlurredLogLuminanceTexture");
-        private static readonly int FusionLumInputId = Shader.PropertyToID("_LocalExposureFusionLumInput");
-        private static readonly int FusionWeightInputId = Shader.PropertyToID("_LocalExposureFusionWeightInput");
-        private static readonly int FusionCoarserLumInputId = Shader.PropertyToID("_LocalExposureFusionCoarserLumInput");
+        private static readonly int FusionPyramidInputId = Shader.PropertyToID("_LocalExposureFusionPyramidInput");
+        private static readonly int FusionCoarserPyramidInputId = Shader.PropertyToID("_LocalExposureFusionCoarserPyramidInput");
         private static readonly int FusionPrevResultInputId = Shader.PropertyToID("_LocalExposureFusionPrevResultInput");
-        private static readonly int FusionLumOutputId = Shader.PropertyToID("_LocalExposureFusionLumOutput");
-        private static readonly int FusionWeightOutputId = Shader.PropertyToID("_LocalExposureFusionWeightOutput");
+        private static readonly int FusionPyramidOutputId = Shader.PropertyToID("_LocalExposureFusionPyramidOutput");
         private static readonly int FusionResultOutputId = Shader.PropertyToID("_LocalExposureFusionResultOutput");
         private static readonly int ExposureBufferId = Shader.PropertyToID("_LocalExposureExposureBuffer");
         private static readonly int PreExposureBufferId = Shader.PropertyToID("_LocalExposurePreExposureBuffer");
@@ -64,6 +86,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int FusionParamsId = Shader.PropertyToID("_LocalExposureFusionParams");
         private static readonly int FusionSrcSizeId = Shader.PropertyToID("_LocalExposureFusionSrcSize");
         private static readonly int FusionDstSizeId = Shader.PropertyToID("_LocalExposureFusionDstSize");
+        private static readonly int SpdParamsId = Shader.PropertyToID("_LocalExposureSpdParams");
 
         [RenderGraphResource(Access = AccessFlags.Read)]
         private RenderGraphTexture source = new();
@@ -101,19 +124,26 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_ApplyLocalExposureKernel = -1;
         private int m_FusionSetupKernel = -1;
         private int m_FusionDownsampleKernel = -1;
+        private int m_FusionSpdDownsampleKernel = -1;
+        private int m_FusionTailCollapseKernel = -1;
         private int m_FusionBlendBaseKernel = -1;
         private int m_FusionBlendLaplacianKernel = -1;
-        private int m_ApplyFusionLocalExposureKernel = -1;
+        private int m_FusionBlendLaplacianAndApplyKernel = -1;
         private int m_CopyKernel = -1;
-        private readonly RenderTexture[] m_FusionLumMips = new RenderTexture[MaxFusionLevels];
-        private readonly RenderTexture[] m_FusionWeightMips = new RenderTexture[MaxFusionLevels];
+        private readonly RenderTexture[] m_FusionPyramidMips = new RenderTexture[MaxFusionLevels];
         private readonly RenderTexture[] m_FusionResultMips = new RenderTexture[MaxFusionLevels];
+        private readonly RenderTargetIdentifier[] m_FusionPyramidIds = new RenderTargetIdentifier[MaxFusionLevels];
+        private readonly RenderTargetIdentifier[] m_FusionResultIds = new RenderTargetIdentifier[MaxFusionLevels];
         private readonly int[] m_FusionMipWidths = new int[MaxFusionLevels];
         private readonly int[] m_FusionMipHeights = new int[MaxFusionLevels];
+        private readonly Vector4[] m_FusionMipSizeVectors = new Vector4[MaxFusionLevels];
         private int m_FusionMipCount = 1;
+        private int m_FusionTailMip;
+        private bool m_FusionUseTailCollapse;
         private int m_FusionAllocatedWidth;
         private int m_FusionAllocatedHeight;
-        private int m_FusionAllocatedLevels;
+        private int m_FusionAllocatedPyramidCount;
+        private bool m_FusionResourcesReady;
         private int m_Width = 1;
         private int m_Height = 1;
         private int m_GridWidth = 1;
@@ -231,10 +261,18 @@ namespace VividRP.Runtime.RenderPass.Core
             m_BlurKernelRadius = ResolveBlurKernelRadius(m_Settings, m_BlurWidth);
             m_BlurRadius = ResolveBlurIntegerRadius(m_BlurKernelRadius);
             m_FusionMipCount = ResolveFusionMipCount(m_Width, m_Height);
-            ResolveFusionMipDimensions(m_Width, m_Height, m_FusionMipCount, m_FusionMipWidths, m_FusionMipHeights);
+            ResolveFusionMipDimensions(m_Width, m_Height, m_FusionMipCount, m_FusionMipWidths, m_FusionMipHeights, m_FusionMipSizeVectors);
+            ResolveFusionTopology(
+                m_FusionMipCount,
+                m_FusionMipWidths,
+                m_FusionMipHeights,
+                out m_FusionTailMip,
+                out m_FusionUseTailCollapse,
+                out var requiredPyramidCount);
 
+            m_FusionResourcesReady = false;
             if (m_Settings.enabled && m_Settings.method == LocalExposureMethod.Fusion)
-                EnsureFusionPyramidResources();
+                m_FusionResourcesReady = EnsureFusionPyramidResources(requiredPyramidCount);
 
             ConfigureSceneColorTexture(m_OutputTexture, sourceDescriptor, "LocalExposureOutput", m_Width, m_Height);
             ConfigureGridTexture(m_BilateralGrid, m_GridWidth, m_GridHeight);
@@ -278,9 +316,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ApplyLocalExposureKernel = -1;
             m_FusionSetupKernel = -1;
             m_FusionDownsampleKernel = -1;
+            m_FusionSpdDownsampleKernel = -1;
+            m_FusionTailCollapseKernel = -1;
             m_FusionBlendBaseKernel = -1;
             m_FusionBlendLaplacianKernel = -1;
-            m_ApplyFusionLocalExposureKernel = -1;
+            m_FusionBlendLaplacianAndApplyKernel = -1;
             m_CopyKernel = -1;
             LocalExposureCurveUtility.Dispose();
             m_IsPassResourceLayoutDirty = false;
@@ -300,9 +340,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ApplyLocalExposureKernel = FindKernel(m_Compute, ApplyLocalExposureKernelName);
             m_FusionSetupKernel = FindKernel(m_Compute, FusionSetupKernelName);
             m_FusionDownsampleKernel = FindKernel(m_Compute, FusionDownsampleKernelName);
+            m_FusionSpdDownsampleKernel = FindKernel(m_Compute, FusionSpdDownsampleKernelName);
+            m_FusionTailCollapseKernel = FindKernel(m_Compute, FusionTailCollapseKernelName);
             m_FusionBlendBaseKernel = FindKernel(m_Compute, FusionBlendBaseKernelName);
             m_FusionBlendLaplacianKernel = FindKernel(m_Compute, FusionBlendLaplacianKernelName);
-            m_ApplyFusionLocalExposureKernel = FindKernel(m_Compute, ApplyFusionLocalExposureKernelName);
+            m_FusionBlendLaplacianAndApplyKernel = FindKernel(m_Compute, FusionBlendLaplacianAndApplyKernelName);
             m_CopyKernel = FindKernel(m_Compute, CopyKernelName);
         }
 
@@ -332,11 +374,13 @@ namespace VividRP.Runtime.RenderPass.Core
             return m_Compute != null
                 && m_FusionSetupKernel >= 0
                 && m_FusionDownsampleKernel >= 0
+                && m_FusionSpdDownsampleKernel >= 0
+                && m_FusionTailCollapseKernel >= 0
                 && m_FusionBlendBaseKernel >= 0
                 && m_FusionBlendLaplacianKernel >= 0
-                && m_ApplyFusionLocalExposureKernel >= 0
+                && m_FusionBlendLaplacianAndApplyKernel >= 0
                 && m_FusionMipCount > 0
-                && AreFusionPyramidResourcesValid(m_FusionMipCount);
+                && m_FusionResourcesReady;
         }
 
         private void ExecuteLocalExposure(CommandBuffer cmd)
@@ -390,7 +434,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private void ExecuteFusionLocalExposure(CommandBuffer cmd, GraphicsBuffer exposureBuffer, GraphicsBuffer preExposureBuffer)
         {
-            var screenSize = new Vector4(m_Width, m_Height, 1f / m_Width, 1f / m_Height);
+            var hasCoarser = m_FusionMipCount > 1;
+            var screenSize = m_FusionMipSizeVectors[0];
             var params0 = new Vector4(
                 m_Settings.highlightContrastScale,
                 m_Settings.shadowContrastScale,
@@ -403,7 +448,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_AutoExposureSettings.luminanceMin);
             var fusionParams = new Vector4(
                 LocalExposureSettingsData.DefaultFusionTargetLuminance,
-                0f,
+                hasCoarser ? 1f : 0f,
                 0f,
                 0f);
 
@@ -435,68 +480,129 @@ namespace VividRP.Runtime.RenderPass.Core
                 ? m_Settings.shadowContrastCurveTexture
                 : Texture2D.blackTexture;
 
-            // Pass 1: Full-resolution 3-bracket tonemapped luminance and Gaussian weights (UE FusionSetupCS).
+            // Pass 1: Full-resolution 3-bracket tonemapped luminance (slice 0) and Gaussian weights (slice 1).
             cmd.SetComputeBufferParam(m_Compute, m_FusionSetupKernel, ExposureBufferId, exposureBuffer);
             cmd.SetComputeBufferParam(m_Compute, m_FusionSetupKernel, PreExposureBufferId, preExposureBuffer);
             cmd.SetComputeTextureParam(m_Compute, m_FusionSetupKernel, HighlightContrastCurveId, highlightCurveTex);
             cmd.SetComputeTextureParam(m_Compute, m_FusionSetupKernel, ShadowContrastCurveId, shadowCurveTex);
             cmd.SetComputeTextureParam(m_Compute, m_FusionSetupKernel, InputTextureId, source.innerHandle);
-            cmd.SetComputeTextureParam(m_Compute, m_FusionSetupKernel, FusionLumOutputId, m_FusionLumMips[0]);
-            cmd.SetComputeTextureParam(m_Compute, m_FusionSetupKernel, FusionWeightOutputId, m_FusionWeightMips[0]);
+            cmd.SetComputeTextureParam(m_Compute, m_FusionSetupKernel, FusionPyramidOutputId, m_FusionPyramidIds[0]);
             cmd.DispatchCompute(m_Compute, m_FusionSetupKernel, DivUp(m_Width, ThreadGroupSize), DivUp(m_Height, ThreadGroupSize), 1);
 
-            // Pass 2: Build Gaussian pyramids for Lum and Weight chains using UE 4-tap High downsample.
-            for (var mip = 1; mip < m_FusionMipCount; mip++)
+            if (hasCoarser)
             {
-                var srcW = m_FusionMipWidths[mip - 1];
-                var srcH = m_FusionMipHeights[mip - 1];
-                var dstW = m_FusionMipWidths[mip];
-                var dstH = m_FusionMipHeights[mip];
+                // Pass 2a: Preserve UE 4-tap High overlapping filter on mip 0 -> mip 1.
+                DispatchFusionDownsampleSingleLevel(cmd, 0, 1);
 
-                cmd.SetComputeVectorParam(m_Compute, FusionSrcSizeId, new Vector4(srcW, srcH, 1f / srcW, 1f / srcH));
-                cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, new Vector4(dstW, dstH, 1f / dstW, 1f / dstH));
-                cmd.SetComputeTextureParam(m_Compute, m_FusionDownsampleKernel, FusionLumInputId, m_FusionLumMips[mip - 1]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionDownsampleKernel, FusionWeightInputId, m_FusionWeightMips[mip - 1]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionDownsampleKernel, FusionLumOutputId, m_FusionLumMips[mip]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionDownsampleKernel, FusionWeightOutputId, m_FusionWeightMips[mip]);
-                cmd.DispatchCompute(m_Compute, m_FusionDownsampleKernel, DivUp(dstW, ThreadGroupSize), DivUp(dstH, ThreadGroupSize), 1);
+                // Pass 2b: Atomic-free 2-slice SPD for mip 1 -> tailMip (up to 6 mips per dispatch,
+                // stage 0 also uses UE 4-tap High; stages 1..5 reduce 2x2 in registers/LDS).
+                var currentMip = 1;
+                while (currentMip < m_FusionTailMip)
+                {
+                    var stepMips = Mathf.Min(FusionMaxSpdMipsPerDispatch, m_FusionTailMip - currentMip);
+                    if (stepMips == 1)
+                    {
+                        DispatchFusionDownsampleSingleLevel(cmd, currentMip, currentMip + 1);
+                    }
+                    else
+                    {
+                        var dst0Mip = currentMip + 1;
+                        cmd.SetComputeVectorParam(m_Compute, FusionSrcSizeId, m_FusionMipSizeVectors[currentMip]);
+                        cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, m_FusionMipSizeVectors[dst0Mip]);
+                        cmd.SetComputeVectorParam(m_Compute, SpdParamsId, s_SpdCountVectors[stepMips]);
+                        cmd.SetComputeTextureParam(m_Compute, m_FusionSpdDownsampleKernel, FusionPyramidInputId, m_FusionPyramidIds[currentMip]);
+                        for (var i = 0; i < FusionMaxSpdMipsPerDispatch; i++)
+                        {
+                            var boundMip = currentMip + Mathf.Min(i + 1, stepMips);
+                            cmd.SetComputeTextureParam(m_Compute, m_FusionSpdDownsampleKernel, s_FusionSpdDstIds[i], m_FusionPyramidIds[boundMip]);
+                        }
+
+                        cmd.DispatchCompute(
+                            m_Compute,
+                            m_FusionSpdDownsampleKernel,
+                            DivUp(m_FusionMipWidths[dst0Mip], FusionSpdTileSize),
+                            DivUp(m_FusionMipHeights[dst0Mip], FusionSpdTileSize),
+                            2);
+                    }
+
+                    currentMip += stepMips;
+                }
+
+                // Pass 3: Single-workgroup LDS tail downsample (exact 4-tap High) + base blend +
+                // coarse-to-fine Laplacian collapse back to tailMip (or direct base blend fallback).
+                if (m_FusionUseTailCollapse)
+                {
+                    var tailLevelCount = Mathf.Clamp(m_FusionMipCount - m_FusionTailMip, 2, FusionMaxTailLevels);
+                    cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, m_FusionMipSizeVectors[m_FusionTailMip]);
+                    cmd.SetComputeVectorParam(m_Compute, SpdParamsId, s_SpdCountVectors[tailLevelCount]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionTailCollapseKernel, FusionPyramidInputId, m_FusionPyramidIds[m_FusionTailMip]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionTailCollapseKernel, FusionResultOutputId, m_FusionResultIds[m_FusionTailMip]);
+                    cmd.DispatchCompute(m_Compute, m_FusionTailCollapseKernel, 1, 1, 1);
+                }
+                else
+                {
+                    cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, m_FusionMipSizeVectors[m_FusionTailMip]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionBlendBaseKernel, FusionPyramidInputId, m_FusionPyramidIds[m_FusionTailMip]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionBlendBaseKernel, FusionResultOutputId, m_FusionResultIds[m_FusionTailMip]);
+                    cmd.DispatchCompute(
+                        m_Compute,
+                        m_FusionBlendBaseKernel,
+                        DivUp(m_FusionMipWidths[m_FusionTailMip], ThreadGroupSize),
+                        DivUp(m_FusionMipHeights[m_FusionTailMip], ThreadGroupSize),
+                        1);
+                }
+
+                // Pass 4: Coarse-to-fine Laplacian pyramid collapse for mip (tailMip - 1) down to 1.
+                for (var mip = m_FusionTailMip - 1; mip >= 1; mip--)
+                {
+                    cmd.SetComputeVectorParam(m_Compute, FusionSrcSizeId, m_FusionMipSizeVectors[mip + 1]);
+                    cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, m_FusionMipSizeVectors[mip]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionPyramidInputId, m_FusionPyramidIds[mip]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionCoarserPyramidInputId, m_FusionPyramidIds[mip + 1]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionPrevResultInputId, m_FusionResultIds[mip + 1]);
+                    cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionResultOutputId, m_FusionResultIds[mip]);
+                    cmd.DispatchCompute(
+                        m_Compute,
+                        m_FusionBlendLaplacianKernel,
+                        DivUp(m_FusionMipWidths[mip], ThreadGroupSize),
+                        DivUp(m_FusionMipHeights[mip], ThreadGroupSize),
+                        1);
+                }
             }
 
-            // Pass 3: Coarsest pyramid level base blend (UE FusionBlendCS with LAPLACIAN = 0).
-            var coarsestMip = m_FusionMipCount - 1;
-            var coarsestW = m_FusionMipWidths[coarsestMip];
-            var coarsestH = m_FusionMipHeights[coarsestMip];
-            cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, new Vector4(coarsestW, coarsestH, 1f / coarsestW, 1f / coarsestH));
-            cmd.SetComputeTextureParam(m_Compute, m_FusionBlendBaseKernel, FusionLumInputId, m_FusionLumMips[coarsestMip]);
-            cmd.SetComputeTextureParam(m_Compute, m_FusionBlendBaseKernel, FusionWeightInputId, m_FusionWeightMips[coarsestMip]);
-            cmd.SetComputeTextureParam(m_Compute, m_FusionBlendBaseKernel, FusionResultOutputId, m_FusionResultMips[coarsestMip]);
-            cmd.DispatchCompute(m_Compute, m_FusionBlendBaseKernel, DivUp(coarsestW, ThreadGroupSize), DivUp(coarsestH, ThreadGroupSize), 1);
+            // Pass 5: Fused mip-0 Laplacian collapse + inverse-tonemapped fusion local exposure apply.
+            if (hasCoarser)
+                cmd.SetComputeVectorParam(m_Compute, FusionSrcSizeId, m_FusionMipSizeVectors[1]);
+            cmd.SetComputeBufferParam(m_Compute, m_FusionBlendLaplacianAndApplyKernel, ExposureBufferId, exposureBuffer);
+            cmd.SetComputeBufferParam(m_Compute, m_FusionBlendLaplacianAndApplyKernel, PreExposureBufferId, preExposureBuffer);
+            cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianAndApplyKernel, InputTextureId, source.innerHandle);
+            cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianAndApplyKernel, FusionPyramidInputId, m_FusionPyramidIds[0]);
+            cmd.SetComputeTextureParam(
+                m_Compute,
+                m_FusionBlendLaplacianAndApplyKernel,
+                FusionCoarserPyramidInputId,
+                hasCoarser ? m_FusionPyramidIds[1] : m_FusionPyramidIds[0]);
+            cmd.SetComputeTextureParam(
+                m_Compute,
+                m_FusionBlendLaplacianAndApplyKernel,
+                FusionPrevResultInputId,
+                hasCoarser ? m_FusionResultIds[1] : new RenderTargetIdentifier(Texture2D.blackTexture));
+            cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianAndApplyKernel, OutputTextureId, m_OutputTexture.innerHandle);
+            cmd.DispatchCompute(m_Compute, m_FusionBlendLaplacianAndApplyKernel, DivUp(m_Width, ThreadGroupSize), DivUp(m_Height, ThreadGroupSize), 1);
+        }
 
-            // Pass 4: Coarse-to-fine Laplacian pyramid collapse (UE FusionBlendCS with LAPLACIAN = 1).
-            for (var mip = coarsestMip - 1; mip >= 0; mip--)
-            {
-                var coarserW = m_FusionMipWidths[mip + 1];
-                var coarserH = m_FusionMipHeights[mip + 1];
-                var dstW = m_FusionMipWidths[mip];
-                var dstH = m_FusionMipHeights[mip];
-
-                cmd.SetComputeVectorParam(m_Compute, FusionSrcSizeId, new Vector4(coarserW, coarserH, 1f / coarserW, 1f / coarserH));
-                cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, new Vector4(dstW, dstH, 1f / dstW, 1f / dstH));
-                cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionLumInputId, m_FusionLumMips[mip]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionWeightInputId, m_FusionWeightMips[mip]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionCoarserLumInputId, m_FusionLumMips[mip + 1]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionPrevResultInputId, m_FusionResultMips[mip + 1]);
-                cmd.SetComputeTextureParam(m_Compute, m_FusionBlendLaplacianKernel, FusionResultOutputId, m_FusionResultMips[mip]);
-                cmd.DispatchCompute(m_Compute, m_FusionBlendLaplacianKernel, DivUp(dstW, ThreadGroupSize), DivUp(dstH, ThreadGroupSize), 1);
-            }
-
-            // Pass 5: Apply inverse-tonemapped fusion local exposure ratio onto HDR scene color.
-            cmd.SetComputeBufferParam(m_Compute, m_ApplyFusionLocalExposureKernel, ExposureBufferId, exposureBuffer);
-            cmd.SetComputeBufferParam(m_Compute, m_ApplyFusionLocalExposureKernel, PreExposureBufferId, preExposureBuffer);
-            cmd.SetComputeTextureParam(m_Compute, m_ApplyFusionLocalExposureKernel, InputTextureId, source.innerHandle);
-            cmd.SetComputeTextureParam(m_Compute, m_ApplyFusionLocalExposureKernel, FusionPrevResultInputId, m_FusionResultMips[0]);
-            cmd.SetComputeTextureParam(m_Compute, m_ApplyFusionLocalExposureKernel, OutputTextureId, m_OutputTexture.innerHandle);
-            cmd.DispatchCompute(m_Compute, m_ApplyFusionLocalExposureKernel, DivUp(m_Width, ThreadGroupSize), DivUp(m_Height, ThreadGroupSize), 1);
+        private void DispatchFusionDownsampleSingleLevel(CommandBuffer cmd, int srcMip, int dstMip)
+        {
+            cmd.SetComputeVectorParam(m_Compute, FusionSrcSizeId, m_FusionMipSizeVectors[srcMip]);
+            cmd.SetComputeVectorParam(m_Compute, FusionDstSizeId, m_FusionMipSizeVectors[dstMip]);
+            cmd.SetComputeTextureParam(m_Compute, m_FusionDownsampleKernel, FusionPyramidInputId, m_FusionPyramidIds[srcMip]);
+            cmd.SetComputeTextureParam(m_Compute, m_FusionDownsampleKernel, FusionPyramidOutputId, m_FusionPyramidIds[dstMip]);
+            cmd.DispatchCompute(
+                m_Compute,
+                m_FusionDownsampleKernel,
+                DivUp(m_FusionMipWidths[dstMip], ThreadGroupSize),
+                DivUp(m_FusionMipHeights[dstMip], ThreadGroupSize),
+                2);
         }
 
         private void BindCommonParameters(CommandBuffer cmd, GraphicsBuffer exposureBuffer, GraphicsBuffer preExposureBuffer)
@@ -723,7 +829,13 @@ namespace VividRP.Runtime.RenderPass.Core
         }
 
         // Matches UE 5 ScreenPass.inl GetDownscaledExtent(Extent, 2): DivideAndRoundUp(Extent, 2).
-        internal static void ResolveFusionMipDimensions(int width, int height, int mipCount, int[] outWidths, int[] outHeights)
+        internal static void ResolveFusionMipDimensions(
+            int width,
+            int height,
+            int mipCount,
+            int[] outWidths,
+            int[] outHeights,
+            Vector4[] outSizeVectors = null)
         {
             var currentWidth = Mathf.Max(1, width);
             var currentHeight = Mathf.Max(1, height);
@@ -731,9 +843,45 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 outWidths[mip] = currentWidth;
                 outHeights[mip] = currentHeight;
+                if (outSizeVectors != null)
+                    outSizeVectors[mip] = new Vector4(currentWidth, currentHeight, 1f / currentWidth, 1f / currentHeight);
                 currentWidth = Mathf.Max(1, (currentWidth + 1) / 2);
                 currentHeight = Mathf.Max(1, (currentHeight + 1) / 2);
             }
+        }
+
+        // Selects the finest mip >= 1 fitting inside the 32x32 single-workgroup LDS tail collapse.
+        internal static void ResolveFusionTopology(
+            int mipCount,
+            int[] widths,
+            int[] heights,
+            out int tailMip,
+            out bool useTailCollapse,
+            out int allocatedPyramidCount)
+        {
+            if (mipCount <= 1)
+            {
+                tailMip = 0;
+                useTailCollapse = false;
+                allocatedPyramidCount = 1;
+                return;
+            }
+
+            var coarsestMip = mipCount - 1;
+            for (var mip = 1; mip < coarsestMip; mip++)
+            {
+                if (widths[mip] <= FusionTailMaxDim && heights[mip] <= FusionTailMaxDim)
+                {
+                    tailMip = mip;
+                    useTailCollapse = true;
+                    allocatedPyramidCount = mip + 1;
+                    return;
+                }
+            }
+
+            tailMip = coarsestMip;
+            useTailCollapse = false;
+            allocatedPyramidCount = mipCount;
         }
 
         // Matches UE 5 PostProcessLocalExposure.cpp GetLocalExposureParameters() Fusion EV remap.
@@ -743,45 +891,68 @@ namespace VividRP.Runtime.RenderPass.Core
             return Mathf.Pow(2f, isHighlight ? -ev : ev);
         }
 
-        private void EnsureFusionPyramidResources()
+        private bool EnsureFusionPyramidResources(int requiredPyramidCount)
         {
             if (m_FusionAllocatedWidth == m_Width
                 && m_FusionAllocatedHeight == m_Height
-                && m_FusionAllocatedLevels == m_FusionMipCount
-                && AreFusionPyramidResourcesValid(m_FusionMipCount))
+                && m_FusionAllocatedPyramidCount == requiredPyramidCount
+                && AreFusionPyramidResourcesValid(requiredPyramidCount))
             {
-                return;
+                return true;
             }
 
             ReleaseFusionPyramidResources();
 
-            for (var mip = 0; mip < m_FusionMipCount; mip++)
+            for (var mip = 0; mip < requiredPyramidCount; mip++)
             {
                 var w = m_FusionMipWidths[mip];
                 var h = m_FusionMipHeights[mip];
-                m_FusionLumMips[mip] = CreateFusionRenderTexture(s_FusionLumMipNames[mip], w, h, GraphicsFormat.R16G16B16A16_SFloat);
-                m_FusionWeightMips[mip] = CreateFusionRenderTexture(s_FusionWeightMipNames[mip], w, h, GraphicsFormat.R16G16B16A16_SFloat);
-                m_FusionResultMips[mip] = CreateFusionRenderTexture(s_FusionResultMipNames[mip], w, h, GraphicsFormat.R32_SFloat);
+                var pyramidRt = CreateFusionRenderTexture(
+                    s_FusionPyramidMipNames[mip],
+                    w,
+                    h,
+                    GraphicsFormat.R16G16B16A16_SFloat,
+                    TextureDimension.Tex2DArray,
+                    2);
+                m_FusionPyramidMips[mip] = pyramidRt;
+                m_FusionPyramidIds[mip] = new RenderTargetIdentifier(
+                    pyramidRt,
+                    0,
+                    CubemapFace.Unknown,
+                    RenderTargetIdentifier.AllDepthSlices);
+
+                if (mip >= 1)
+                {
+                    var resultRt = CreateFusionRenderTexture(
+                        s_FusionResultMipNames[mip],
+                        w,
+                        h,
+                        GraphicsFormat.R32_SFloat,
+                        TextureDimension.Tex2D,
+                        1);
+                    m_FusionResultMips[mip] = resultRt;
+                    m_FusionResultIds[mip] = new RenderTargetIdentifier(resultRt);
+                }
             }
 
             m_FusionAllocatedWidth = m_Width;
             m_FusionAllocatedHeight = m_Height;
-            m_FusionAllocatedLevels = m_FusionMipCount;
+            m_FusionAllocatedPyramidCount = requiredPyramidCount;
+            return AreFusionPyramidResourcesValid(requiredPyramidCount);
         }
 
-        private bool AreFusionPyramidResourcesValid(int mipCount)
+        private bool AreFusionPyramidResourcesValid(int pyramidCount)
         {
-            if (mipCount <= 0 || mipCount > MaxFusionLevels)
+            if (pyramidCount <= 0 || pyramidCount > MaxFusionLevels)
                 return false;
 
-            for (var mip = 0; mip < mipCount; mip++)
+            for (var mip = 0; mip < pyramidCount; mip++)
             {
-                if (m_FusionLumMips[mip] == null || !m_FusionLumMips[mip].IsCreated()
-                    || m_FusionWeightMips[mip] == null || !m_FusionWeightMips[mip].IsCreated()
-                    || m_FusionResultMips[mip] == null || !m_FusionResultMips[mip].IsCreated())
-                {
+                if (m_FusionPyramidMips[mip] == null || !m_FusionPyramidMips[mip].IsCreated())
                     return false;
-                }
+
+                if (mip >= 1 && (m_FusionResultMips[mip] == null || !m_FusionResultMips[mip].IsCreated()))
+                    return false;
             }
 
             return true;
@@ -791,17 +962,25 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             for (var mip = 0; mip < MaxFusionLevels; mip++)
             {
-                ReleaseFusionRenderTexture(ref m_FusionLumMips[mip]);
-                ReleaseFusionRenderTexture(ref m_FusionWeightMips[mip]);
+                ReleaseFusionRenderTexture(ref m_FusionPyramidMips[mip]);
                 ReleaseFusionRenderTexture(ref m_FusionResultMips[mip]);
+                m_FusionPyramidIds[mip] = default;
+                m_FusionResultIds[mip] = default;
             }
 
             m_FusionAllocatedWidth = 0;
             m_FusionAllocatedHeight = 0;
-            m_FusionAllocatedLevels = 0;
+            m_FusionAllocatedPyramidCount = 0;
+            m_FusionResourcesReady = false;
         }
 
-        private static RenderTexture CreateFusionRenderTexture(string name, int width, int height, GraphicsFormat format)
+        private static RenderTexture CreateFusionRenderTexture(
+            string name,
+            int width,
+            int height,
+            GraphicsFormat format,
+            TextureDimension dimension,
+            int volumeDepth)
         {
             var desc = new RenderTextureDescriptor(Mathf.Max(1, width), Mathf.Max(1, height))
             {
@@ -811,8 +990,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 useMipMap = false,
                 autoGenerateMips = false,
                 enableRandomWrite = true,
-                dimension = TextureDimension.Tex2D,
-                volumeDepth = 1
+                dimension = dimension,
+                volumeDepth = volumeDepth
             };
 
             var rt = new RenderTexture(desc)

@@ -64,7 +64,7 @@ def pix_command_line(arguments):
     return " ".join(tokens)
 
 
-def run_json(arguments, timeout):
+def run_json(arguments, timeout, require_success=True):
     try:
         result = subprocess.run(arguments, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -73,9 +73,27 @@ def run_json(arguments, timeout):
         raise Failure("command_timeout", "Command deadline exceeded: " + arguments[0]) from e
     except (OSError, ValueError) as e:
         raise Failure("invalid_command_result", str(e)) from e
-    if result.returncode or data.get("success") is not True:
+    if result.returncode:
         raise Failure("command_failed", json.dumps(data.get("errors", data), ensure_ascii=False)[:4096])
+    # Wrapped unity-cli envelope has "data" and/or "errors"; unwrapped GpuDebuggerBridge returns
+    # schemaVersion/state/pending directly where pending captures have success=false, pending=true.
+    if isinstance(data, dict) and "data" in data:
+        if require_success and data.get("success") is not True:
+            raise Failure("command_failed", json.dumps(data.get("errors", data), ensure_ascii=False)[:4096])
+    elif isinstance(data, dict) and data.get("errors"):
+        raise Failure("command_failed", json.dumps(data.get("errors"), ensure_ascii=False)[:4096])
     return data
+
+
+def unwrap_unity_result(payload):
+    if isinstance(payload, dict) and "data" in payload and isinstance(payload["data"], dict):
+        inner = payload["data"]
+        if inner.get("success") is False:
+            raise Failure("editor_command_failed", str(inner)[:4096])
+        if "result" in inner:
+            return inner["result"]
+        return inner
+    return payload
 
 
 def unity(args, action, _timeout=None, **parameters):
@@ -85,9 +103,7 @@ def unity(args, action, _timeout=None, **parameters):
         if value is not None:
             command += ["--" + key, str(value)]
     result = run_json(command, min(45, args.timeout, _timeout if _timeout is not None else args.timeout))
-    if result.get("data", {}).get("success") is False:
-        raise Failure("editor_command_failed", str(result["data"])[:4096])
-    return result["data"]["result"]
+    return unwrap_unity_result(result)
 
 
 def validate_preflight(context, pix):
@@ -196,7 +212,7 @@ class Workflow:
                    "--level", "error", "--tail", "32", "--format", "json"]
         if cursor:
             command += ["--since", str(cursor["cursor"]), "--since-session", cursor["session"]]
-        value = run_json(command, self.budget())["data"]["result"]
+        value = unwrap_unity_result(run_json(command, self.budget(), require_success=False))
         save(self.directory / name, value)
         return value
 

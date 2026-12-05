@@ -1,13 +1,18 @@
 #pragma use_dxc
+#pragma require native16bit
+#pragma require wavebasic waveballot wavemath
 
-#pragma kernel ClearProbeGridCounter
+#pragma kernel PrepareProbeViewProxies
 #pragma kernel BuildProbeCluster32
 #pragma kernel BuildProbeCluster64
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
 
-// Matches Lighting.hlsl::ReflectionProbeData (224 bytes)
+// Padded stride = 18 uint16_t = 36 bytes = 9 x 4B (coprime to 32-bank LDS -> zero bank conflicts!)
+#define VIVID_PROBE_CLUSTER_LDS_STRIDE 18u
+
+// Matches Lighting.hlsl::ReflectionProbeData (240 bytes)
 struct VividClusterReflectionProbeInput
 {
     float3 positionWS;
@@ -39,13 +44,30 @@ struct VividClusterReflectionProbeInput
     float  padding4;
 };
 
+// Compact 48-byte view-space culling proxy built once per probe (5x smaller than 240B input, zero per-tile matrix math!)
+struct VividViewProbeCullProxy
+{
+    float3      centerVS;   // 0..11  (12B) FP32
+    uint        probeIndex; // 12..15 ( 4B)
+    float3      extents;    // 16..27 (12B) FP32 (conservative +eps)
+    float       pad0;       // 28..31 ( 4B)
+    float16_t4  axisX;      // 32..39 ( 8B) xyz = unit rightVS [-1,1]
+    float16_t4  axisY;      // 40..47 ( 8B) xyz = unit upVS [-1,1] (axisZ = cross(axisX, axisY))
+};
+
 StructuredBuffer<VividClusterReflectionProbeInput> _ReflectionProbes;
+
+RWStructuredBuffer<VividViewProbeCullProxy> _ViewProbeCullProxiesRW;
+RWStructuredBuffer<uint4> _ViewProbeTileBoundsRW; // x=(minTX|maxTX<<16), y=(minTY|maxTY<<16), z=(minS|maxS<<16), w=probeIdx
+StructuredBuffer<VividViewProbeCullProxy> _ViewProbeCullProxies;
+StructuredBuffer<uint4> _ViewProbeTileBounds;
 
 RWStructuredBuffer<uint> _CulledProbeListCounterRW;
 RWStructuredBuffer<uint> _NumCulledProbesGridRW; // offset (24b) | (count << 24)
 RWStructuredBuffer<uint> _CulledProbeDataGridRW;
 
 float4x4 _ProbeGridWorldToView;
+float4x4 _ProbeGridProjection;
 float4x4 _ProbeGridInvProjection;
 float4   _ProbeGridZParams;
 float4   _ProbeGridScreenSize;
@@ -84,6 +106,63 @@ float3 ReconstructPosVS(float2 pixelCoord, float viewZ)
     return float3((dir.x / negZ) * viewZ, (dir.y / negZ) * viewZ, viewZ);
 }
 
+void ComputeProbeSphereNdcBounds(float3 centerVS, float radius, out float2 ndcMin, out float2 ndcMax)
+{
+    float nearClip = max(_ProbeGridClipParams.x, 1e-4f);
+    if (_ProbeGridClipParams.w != 0.0f)
+    {
+        float projX = abs(_ProbeGridProjection._m00);
+        float projY = abs(_ProbeGridProjection._m11);
+        float cx = centerVS.x * projX + _ProbeGridProjection._m03;
+        float cy = centerVS.y * projY + _ProbeGridProjection._m13;
+        float rx = radius * projX;
+        float ry = radius * projY;
+        ndcMin = clamp(float2(cx - rx, cy - ry), -1.0f, 1.0f);
+        ndcMax = clamp(float2(cx + rx, cy + ry), -1.0f, 1.0f);
+        return;
+    }
+
+    if (centerVS.z - radius <= nearClip)
+    {
+        ndcMin = float2(-1.0f, -1.0f);
+        ndcMax = float2(1.0f, 1.0f);
+        return;
+    }
+
+    float P00 = abs(_ProbeGridProjection._m00);
+    float P11 = abs(_ProbeGridProjection._m11);
+    float rSq = radius * radius;
+
+    float xzSq = centerVS.x * centerVS.x + centerVS.z * centerVS.z;
+    float2 xBounds = float2(-1.0f, 1.0f);
+    if (xzSq > rSq)
+    {
+        float d = sqrt(xzSq - rSq);
+        float invLen = rcp(xzSq);
+        float2 t0 = float2(centerVS.x * d - centerVS.z * radius, centerVS.z * d + centerVS.x * radius) * invLen;
+        float2 t1 = float2(centerVS.x * d + centerVS.z * radius, centerVS.z * d - centerVS.x * radius) * invLen;
+        float x0 = (t0.y > 1e-5f) ? (t0.x / t0.y) * P00 : -1.0f;
+        float x1 = (t1.y > 1e-5f) ? (t1.x / t1.y) * P00 : 1.0f;
+        xBounds = float2(min(x0, x1), max(x0, x1));
+    }
+
+    float yzSq = centerVS.y * centerVS.y + centerVS.z * centerVS.z;
+    float2 yBounds = float2(-1.0f, 1.0f);
+    if (yzSq > rSq)
+    {
+        float d = sqrt(yzSq - rSq);
+        float invLen = rcp(yzSq);
+        float2 t0 = float2(centerVS.y * d - centerVS.z * radius, centerVS.z * d + centerVS.y * radius) * invLen;
+        float2 t1 = float2(centerVS.y * d + centerVS.z * radius, centerVS.z * d - centerVS.y * radius) * invLen;
+        float y0 = (t0.y > 1e-5f) ? (t0.x / t0.y) * P11 : -1.0f;
+        float y1 = (t1.y > 1e-5f) ? (t1.x / t1.y) * P11 : 1.0f;
+        yBounds = float2(min(y0, y1), max(y0, y1));
+    }
+
+    ndcMin = clamp(float2(xBounds.x, yBounds.x), -1.0f, 1.0f);
+    ndcMax = clamp(float2(xBounds.y, yBounds.y), -1.0f, 1.0f);
+}
+
 bool TestProbeObbIntersectsAabb(
     float3 obbCenter,
     float3 axisX,
@@ -95,16 +174,15 @@ bool TestProbeObbIntersectsAabb(
 {
     float3 d = aabbCenter - obbCenter;
 
-    float projX = abs(axisX.x) * aabbHalfExtents.x + abs(axisX.y) * aabbHalfExtents.y + abs(axisX.z) * aabbHalfExtents.z;
+    float projX = dot(abs(axisX), aabbHalfExtents);
     if (abs(dot(d, axisX)) > obbHalfExtents.x + projX) return false;
 
-    float projY = abs(axisY.x) * aabbHalfExtents.x + abs(axisY.y) * aabbHalfExtents.y + abs(axisY.z) * aabbHalfExtents.z;
+    float projY = dot(abs(axisY), aabbHalfExtents);
     if (abs(dot(d, axisY)) > obbHalfExtents.y + projY) return false;
 
-    float projZ = abs(axisZ.x) * aabbHalfExtents.x + abs(axisZ.y) * aabbHalfExtents.y + abs(axisZ.z) * aabbHalfExtents.z;
+    float projZ = dot(abs(axisZ), aabbHalfExtents);
     if (abs(dot(d, axisZ)) > obbHalfExtents.z + projZ) return false;
 
-    // Also test AABB's 3 cardinal axes against OBB
     float obbProjX = abs(axisX.x) * obbHalfExtents.x + abs(axisY.x) * obbHalfExtents.y + abs(axisZ.x) * obbHalfExtents.z;
     if (abs(d.x) > aabbHalfExtents.x + obbProjX) return false;
 
@@ -117,104 +195,212 @@ bool TestProbeObbIntersectsAabb(
     return true;
 }
 
-[numthreads(1, 1, 1)]
-void ClearProbeGridCounter(uint3 id : SV_DispatchThreadID)
+void BuildProbeClusterBounds(
+    uint tileX,
+    uint tileY,
+    uint sliceIdx,
+    uint sliceCount,
+    out float3 clusterCenterVS,
+    out float3 clusterHalfExtentsVS)
 {
-    _CulledProbeListCounterRW[0] = 0u;
+    float nearClip = _ProbeGridClipParams.x;
+    float farClip = _ProbeGridClipParams.y;
+    float tileSize = _ProbeGridClipParams.z;
+    uint isOrtho = (_ProbeGridClipParams.w != 0.0f) ? 1u : 0u;
+
+    float z0 = VividComputeLightGridSliceZ(sliceIdx,      _ProbeGridZParams, nearClip, farClip, sliceCount, isOrtho);
+    float z1 = VividComputeLightGridSliceZ(sliceIdx + 1u, _ProbeGridZParams, nearClip, farClip, sliceCount, isOrtho);
+
+    float2 px0 = float2(tileX, tileY) * tileSize;
+    float2 px1 = min(px0 + tileSize, _ProbeGridScreenSize.xy);
+
+    float3 c000 = ReconstructPosVS(float2(px0.x, px0.y), z0);
+    float3 c100 = ReconstructPosVS(float2(px1.x, px0.y), z0);
+    float3 c010 = ReconstructPosVS(float2(px0.x, px1.y), z0);
+    float3 c110 = ReconstructPosVS(float2(px1.x, px1.y), z0);
+    float3 c001 = ReconstructPosVS(float2(px0.x, px0.y), z1);
+    float3 c101 = ReconstructPosVS(float2(px1.x, px0.y), z1);
+    float3 c011 = ReconstructPosVS(float2(px0.x, px1.y), z1);
+    float3 c111 = ReconstructPosVS(float2(px1.x, px1.y), z1);
+
+    float3 minVS = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
+    float3 maxVS = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
+    clusterCenterVS = 0.5f * (minVS + maxVS);
+    clusterHalfExtentsVS = 0.5f * (maxVS - minVS);
 }
 
-groupshared uint s_ProbeCellIndices[64][VIVID_LIGHT_GRID_MAX_PROBES_PER_CELL];
-groupshared uint s_ProbeSliceCounts[64];
-groupshared uint s_ProbeSliceOffsets[64];
-groupshared uint s_ProbeTileGlobalBase;
+// ============================================================================
+// Kernel 0: PrepareProbeViewProxies (replaces ClearProbeGridCounter + hoists
+// all 240B loads & World->View matrix math out of the 65k-thread cluster pass!)
+// ============================================================================
+[numthreads(64, 1, 1)]
+void PrepareProbeViewProxies(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x == 0u)
+    {
+        _CulledProbeListCounterRW[0] = 0u;
+    }
 
-void ExecuteProbeCluster(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
+    uint p = id.x;
+    if (p >= _ProbeGridDims.w)
+        return;
+
+    VividClusterReflectionProbeInput probe = _ReflectionProbes[p];
+    float3 centerVS = TransformPointWStoPosVS(probe.positionWS);
+    float3 axisX = TransformDirWStoPosVS(probe.rightWS);
+    float3 axisY = TransformDirWStoPosVS(probe.upWS);
+    // Conservative extent margin absorbs FP16 axis quantization.
+    float3 extents = max(probe.extents, 1e-4f.xxx) * 1.003f + 0.002f;
+
+    VividViewProbeCullProxy proxy;
+    proxy.centerVS = centerVS;
+    proxy.probeIndex = p;
+    proxy.extents = extents;
+    proxy.pad0 = 0.0f;
+    proxy.axisX = float16_t4((float16_t3)axisX, (float16_t)0.0h);
+    proxy.axisY = float16_t4((float16_t3)axisY, (float16_t)0.0h);
+    _ViewProbeCullProxiesRW[p] = proxy;
+
+    float boundingRadius = length(extents);
+    float2 ndcMin, ndcMax;
+    ComputeProbeSphereNdcBounds(centerVS, boundingRadius, ndcMin, ndcMax);
+
+    float2 pxMin = (ndcMin * 0.5f + 0.5f) * _ProbeGridScreenSize.xy;
+    float2 pxMax = (ndcMax * 0.5f + 0.5f) * _ProbeGridScreenSize.xy;
+    float invTileSize = rcp(max(_ProbeGridClipParams.z, 1.0f));
+
+    uint maxTileXBound = max(_ProbeGridDims.x, 1u) - 1u;
+    uint maxTileYBound = max(_ProbeGridDims.y, 1u) - 1u;
+    uint minTileX = min((uint)max((int)floor(pxMin.x * invTileSize), 0), maxTileXBound);
+    uint minTileY = min((uint)max((int)floor(pxMin.y * invTileSize), 0), maxTileYBound);
+    uint maxTileX = min((uint)max((int)floor(pxMax.x * invTileSize), 0), maxTileXBound);
+    uint maxTileY = min((uint)max((int)floor(pxMax.y * invTileSize), 0), maxTileYBound);
+
+    float nearClip = _ProbeGridClipParams.x;
+    float farClip = _ProbeGridClipParams.y;
+    uint sliceCount = _ProbeGridDims.z;
+    uint isOrtho = (_ProbeGridClipParams.w != 0.0f) ? 1u : 0u;
+
+    float3 axisZ = cross(axisX, axisY);
+    float zHalfExtent = abs(axisX.z) * extents.x + abs(axisY.z) * extents.y + abs(axisZ.z) * extents.z;
+    float minZ = centerVS.z - zHalfExtent;
+    float maxZ = centerVS.z + zHalfExtent;
+
+    uint minSlice = VividComputeLightGridZSlice(minZ, _ProbeGridZParams, nearClip, farClip, sliceCount, isOrtho);
+    uint maxSlice = VividComputeLightGridZSlice(maxZ, _ProbeGridZParams, nearClip, farClip, sliceCount, isOrtho);
+    if (maxZ < nearClip || minZ > farClip)
+    {
+        minSlice = sliceCount;
+        maxSlice = 0u;
+    }
+
+    _ViewProbeTileBoundsRW[p] = uint4(
+        (minTileX & 0xFFFFu) | ((maxTileX & 0xFFFFu) << 16u),
+        (minTileY & 0xFFFFu) | ((maxTileY & 0xFFFFu) << 16u),
+        (minSlice & 0xFFFFu) | ((maxSlice & 0xFFFFu) << 16u),
+        p);
+}
+
+// ============================================================================
+// Kernel 1A: BuildProbeCluster32 (1.15 KB Bank-Conflict-Free uint16 LDS,
+// Zero Barriers on Wave32/Wave64, 48B View Proxy + 16B Tile Bounds!)
+// ============================================================================
+groupshared uint16_t s_ProbeCellIndices32[32][VIVID_PROBE_CLUSTER_LDS_STRIDE];
+groupshared uint     s_ProbeWaveTotals32[4];
+groupshared uint     s_ProbeWaveOffsets32[4];
+groupshared uint     s_ProbeTileGlobalBase32;
+
+[numthreads(1, 1, 32)]
+void BuildProbeCluster32(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
     uint tileX = groupId.x;
     uint tileY = groupId.y;
     if (tileX >= _ProbeGridDims.x || tileY >= _ProbeGridDims.y)
         return;
 
+    uint sliceIdx = groupThreadId.z;
     uint sliceCount = _ProbeGridDims.z;
     bool validSlice = sliceIdx < sliceCount;
 
-    float nearClip = _ProbeGridClipParams.x;
-    float farClip = _ProbeGridClipParams.y;
-    float tileSize = _ProbeGridClipParams.z;
-    uint isOrtho = (_ProbeGridClipParams.w != 0.0f) ? 1u : 0u;
-
     float3 clusterCenterVS = 0.0f.xxx;
     float3 clusterHalfExtentsVS = 0.0f.xxx;
-
     if (validSlice)
-    {
-        float z0 = VividComputeLightGridSliceZ(sliceIdx,      _ProbeGridZParams, nearClip, farClip, sliceCount, isOrtho);
-        float z1 = VividComputeLightGridSliceZ(sliceIdx + 1u, _ProbeGridZParams, nearClip, farClip, sliceCount, isOrtho);
-
-        float2 px0 = float2(tileX, tileY) * tileSize;
-        float2 px1 = min(px0 + tileSize, _ProbeGridScreenSize.xy);
-
-        float3 c000 = ReconstructPosVS(float2(px0.x, px0.y), z0);
-        float3 c100 = ReconstructPosVS(float2(px1.x, px0.y), z0);
-        float3 c010 = ReconstructPosVS(float2(px0.x, px1.y), z0);
-        float3 c110 = ReconstructPosVS(float2(px1.x, px1.y), z0);
-        float3 c001 = ReconstructPosVS(float2(px0.x, px0.y), z1);
-        float3 c101 = ReconstructPosVS(float2(px1.x, px0.y), z1);
-        float3 c011 = ReconstructPosVS(float2(px0.x, px1.y), z1);
-        float3 c111 = ReconstructPosVS(float2(px1.x, px1.y), z1);
-
-        float3 minVS = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
-        float3 maxVS = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
-        clusterCenterVS = 0.5f * (minVS + maxVS);
-        clusterHalfExtentsVS = 0.5f * (maxVS - minVS);
-    }
+        BuildProbeClusterBounds(tileX, tileY, sliceIdx, sliceCount, clusterCenterVS, clusterHalfExtentsVS);
 
     uint probeCount = _ProbeGridDims.w;
     uint count = 0u;
 
-    if (validSlice)
+    [loop]
+    for (uint p = 0u; p < probeCount; p++)
     {
-        [loop]
-        for (uint p = 0u; p < probeCount && count < VIVID_LIGHT_GRID_MAX_PROBES_PER_CELL; p++)
-        {
-            VividClusterReflectionProbeInput probe = _ReflectionProbes[p];
-            float3 centerVS = TransformPointWStoPosVS(probe.positionWS);
-            float3 axisX = TransformDirWStoPosVS(probe.rightWS);
-            float3 axisY = TransformDirWStoPosVS(probe.upWS);
-            float3 axisZ = TransformDirWStoPosVS(probe.forwardWS);
-            float3 extents = max(probe.extents, 1e-4f.xxx);
+        uint4 tb = _ViewProbeTileBounds[p];
+        uint minTX = tb.x & 0xFFFFu;
+        uint maxTX = tb.x >> 16u;
+        uint minTY = tb.y & 0xFFFFu;
+        uint maxTY = tb.y >> 16u;
+        if (tileX < minTX || tileX > maxTX || tileY < minTY || tileY > maxTY)
+            continue;
 
-            if (TestProbeObbIntersectsAabb(centerVS, axisX, axisY, axisZ, extents, clusterCenterVS, clusterHalfExtentsVS))
+        if (!validSlice || count >= VIVID_LIGHT_GRID_MAX_PROBES_PER_CELL)
+            continue;
+
+        uint minS = tb.z & 0xFFFFu;
+        uint maxS = tb.z >> 16u;
+        if (sliceIdx < minS || sliceIdx > maxS)
+            continue;
+
+        VividViewProbeCullProxy proxy = _ViewProbeCullProxies[p];
+        float3 axisX = (float3)proxy.axisX.xyz;
+        float3 axisY = (float3)proxy.axisY.xyz;
+        float3 axisZ = cross(axisX, axisY);
+
+        if (TestProbeObbIntersectsAabb(proxy.centerVS, axisX, axisY, axisZ, proxy.extents, clusterCenterVS, clusterHalfExtentsVS))
+        {
+            s_ProbeCellIndices32[sliceIdx][count++] = (uint16_t)proxy.probeIndex;
+        }
+    }
+
+    uint sliceTotal = validSlice ? count : 0u;
+    uint waveTotal = WaveActiveSum(sliceTotal);
+    uint wavePrefix = WavePrefixSum(sliceTotal);
+    uint laneCount = WaveGetLaneCount();
+    uint cellOffset = 0u;
+
+    if (laneCount >= 32u)
+    {
+        uint tileBase = 0u;
+        if (WaveIsFirstLane() && waveTotal > 0u)
+            InterlockedAdd(_CulledProbeListCounterRW[0], waveTotal, tileBase);
+        cellOffset = WaveReadLaneFirst(tileBase) + wavePrefix;
+    }
+    else
+    {
+        uint waveIdx = sliceIdx / laneCount;
+        uint numWaves = (32u + laneCount - 1u) / laneCount;
+        if (WaveIsFirstLane())
+            s_ProbeWaveTotals32[waveIdx] = waveTotal;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (sliceIdx == 0u)
+        {
+            uint running = 0u;
+            for (uint w = 0u; w < numWaves; w++)
             {
-                s_ProbeCellIndices[sliceIdx][count++] = p;
+                s_ProbeWaveOffsets32[w] = running;
+                running += s_ProbeWaveTotals32[w];
             }
+            uint tileBase = 0u;
+            if (running > 0u)
+                InterlockedAdd(_CulledProbeListCounterRW[0], running, tileBase);
+            s_ProbeTileGlobalBase32 = tileBase;
         }
+        GroupMemoryBarrierWithGroupSync();
+        cellOffset = s_ProbeTileGlobalBase32 + s_ProbeWaveOffsets32[waveIdx] + wavePrefix;
     }
-
-    s_ProbeSliceCounts[sliceIdx] = validSlice ? count : 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    if (sliceIdx == 0u)
-    {
-        uint running = 0u;
-        [loop]
-        for (uint z = 0u; z < sliceGroupSize; z++)
-        {
-            s_ProbeSliceOffsets[z] = running;
-            running += s_ProbeSliceCounts[z];
-        }
-
-        uint baseOff = 0u;
-        if (running > 0u)
-            InterlockedAdd(_CulledProbeListCounterRW[0], running, baseOff);
-        s_ProbeTileGlobalBase = baseOff;
-    }
-    GroupMemoryBarrierWithGroupSync();
 
     if (!validSlice)
         return;
 
-    uint cellOffset = s_ProbeTileGlobalBase + s_ProbeSliceOffsets[sliceIdx];
     uint writable = (cellOffset < _ProbeGridMaxDataEntries)
         ? min(count, _ProbeGridMaxDataEntries - cellOffset)
         : 0u;
@@ -222,7 +408,7 @@ void ExecuteProbeCluster(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
     [loop]
     for (uint k = 0u; k < writable; k++)
     {
-        _CulledProbeDataGridRW[cellOffset + k] = s_ProbeCellIndices[sliceIdx][k];
+        _CulledProbeDataGridRW[cellOffset + k] = (uint)s_ProbeCellIndices32[sliceIdx][k];
     }
 
     uint flatIdx = VividFlattenLightGridCellIndex(uint2(tileX, tileY), sliceIdx, _ProbeGridDims.x, _ProbeGridDims.y);
@@ -230,14 +416,116 @@ void ExecuteProbeCluster(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
     _NumCulledProbesGridRW[flatIdx] = packed;
 }
 
-[numthreads(1, 1, 32)]
-void BuildProbeCluster32(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
-{
-    ExecuteProbeCluster(groupId, groupThreadId.z, 32u);
-}
+// ============================================================================
+// Kernel 1B: BuildProbeCluster64 (2.3 KB Bank-Conflict-Free uint16 LDS)
+// ============================================================================
+groupshared uint16_t s_ProbeCellIndices64[64][VIVID_PROBE_CLUSTER_LDS_STRIDE];
+groupshared uint     s_ProbeWaveTotals64[4];
+groupshared uint     s_ProbeWaveOffsets64[4];
+groupshared uint     s_ProbeTileGlobalBase64;
 
 [numthreads(1, 1, 64)]
 void BuildProbeCluster64(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    ExecuteProbeCluster(groupId, groupThreadId.z, 64u);
+    uint tileX = groupId.x;
+    uint tileY = groupId.y;
+    if (tileX >= _ProbeGridDims.x || tileY >= _ProbeGridDims.y)
+        return;
+
+    uint sliceIdx = groupThreadId.z;
+    uint sliceCount = _ProbeGridDims.z;
+    bool validSlice = sliceIdx < sliceCount;
+
+    float3 clusterCenterVS = 0.0f.xxx;
+    float3 clusterHalfExtentsVS = 0.0f.xxx;
+    if (validSlice)
+        BuildProbeClusterBounds(tileX, tileY, sliceIdx, sliceCount, clusterCenterVS, clusterHalfExtentsVS);
+
+    uint probeCount = _ProbeGridDims.w;
+    uint count = 0u;
+
+    [loop]
+    for (uint p = 0u; p < probeCount; p++)
+    {
+        uint4 tb = _ViewProbeTileBounds[p];
+        uint minTX = tb.x & 0xFFFFu;
+        uint maxTX = tb.x >> 16u;
+        uint minTY = tb.y & 0xFFFFu;
+        uint maxTY = tb.y >> 16u;
+        if (tileX < minTX || tileX > maxTX || tileY < minTY || tileY > maxTY)
+            continue;
+
+        if (!validSlice || count >= VIVID_LIGHT_GRID_MAX_PROBES_PER_CELL)
+            continue;
+
+        uint minS = tb.z & 0xFFFFu;
+        uint maxS = tb.z >> 16u;
+        if (sliceIdx < minS || sliceIdx > maxS)
+            continue;
+
+        VividViewProbeCullProxy proxy = _ViewProbeCullProxies[p];
+        float3 axisX = (float3)proxy.axisX.xyz;
+        float3 axisY = (float3)proxy.axisY.xyz;
+        float3 axisZ = cross(axisX, axisY);
+
+        if (TestProbeObbIntersectsAabb(proxy.centerVS, axisX, axisY, axisZ, proxy.extents, clusterCenterVS, clusterHalfExtentsVS))
+        {
+            s_ProbeCellIndices64[sliceIdx][count++] = (uint16_t)proxy.probeIndex;
+        }
+    }
+
+    uint sliceTotal = validSlice ? count : 0u;
+    uint waveTotal = WaveActiveSum(sliceTotal);
+    uint wavePrefix = WavePrefixSum(sliceTotal);
+    uint laneCount = WaveGetLaneCount();
+    uint cellOffset = 0u;
+
+    if (laneCount >= 64u)
+    {
+        uint tileBase = 0u;
+        if (WaveIsFirstLane() && waveTotal > 0u)
+            InterlockedAdd(_CulledProbeListCounterRW[0], waveTotal, tileBase);
+        cellOffset = WaveReadLaneFirst(tileBase) + wavePrefix;
+    }
+    else
+    {
+        uint waveIdx = sliceIdx / laneCount;
+        uint numWaves = (64u + laneCount - 1u) / laneCount;
+        if (WaveIsFirstLane())
+            s_ProbeWaveTotals64[waveIdx] = waveTotal;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (sliceIdx == 0u)
+        {
+            uint running = 0u;
+            for (uint w = 0u; w < numWaves; w++)
+            {
+                s_ProbeWaveOffsets64[w] = running;
+                running += s_ProbeWaveTotals64[w];
+            }
+            uint tileBase = 0u;
+            if (running > 0u)
+                InterlockedAdd(_CulledProbeListCounterRW[0], running, tileBase);
+            s_ProbeTileGlobalBase64 = tileBase;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        cellOffset = s_ProbeTileGlobalBase64 + s_ProbeWaveOffsets64[waveIdx] + wavePrefix;
+    }
+
+    if (!validSlice)
+        return;
+
+    uint writable = (cellOffset < _ProbeGridMaxDataEntries)
+        ? min(count, _ProbeGridMaxDataEntries - cellOffset)
+        : 0u;
+
+    [loop]
+    for (uint k = 0u; k < writable; k++)
+    {
+        _CulledProbeDataGridRW[cellOffset + k] = (uint)s_ProbeCellIndices64[sliceIdx][k];
+    }
+
+    uint flatIdx = VividFlattenLightGridCellIndex(uint2(tileX, tileY), sliceIdx, _ProbeGridDims.x, _ProbeGridDims.y);
+    uint packed = (writable > 0u ? (cellOffset & 0x00FFFFFFu) : 0u) | ((writable & 0xFFu) << 24u);
+    _NumCulledProbesGridRW[flatIdx] = packed;
 }

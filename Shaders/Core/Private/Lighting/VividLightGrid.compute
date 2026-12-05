@@ -1,4 +1,6 @@
 #pragma use_dxc
+#pragma require native16bit
+#pragma require wavebasic waveballot wavemath
 
 #pragma kernel ClearLightGridArgs
 #pragma kernel LightGridViewTransformAndBounds
@@ -9,28 +11,26 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
 
-// Transient GPU-only view-space culling proxy produced per visible light (positive-Z forward view space).
+// Padded stride = 66 uint16_t = 132 bytes = 33 x 4B (coprime to 32-bank LDS -> zero bank conflicts!)
+#define VIVID_LIGHT_GRID_LDS_SLOT_STRIDE 66u
+
+// Compact 64-byte (exact 1 cache line) view-space culling proxy produced per visible light.
+// World/view positions & radii stay FP32; strictly bounded unit axes [-1,1], cone cos/sin [0,1],
+// and conservative local shape half-extents use native FP16 (float16_t4) with zero false-negative bias.
 struct VividViewLightCullProxy
 {
-    float3 positionVS;
-    float  range;
+    float3      cullingCenterVS; // 0..11  (12B) FP32
+    float       cullingRadius;   // 12..15 ( 4B) FP32
 
-    float3 cullingCenterVS;
-    float  cullingRadius;
+    float3      positionVS;      // 16..27 (12B) FP32
+    float       range;           // 28..31 ( 4B) FP32
 
-    float3 directionVS;
-    uint   localLightSlot;
+    uint        localLightSlot;  // 32..35 ( 4B)
+    uint        typeAndFlags;    // 36..39 ( 4B) encodes lightKind & bucketId
+    float16_t4  dirAndCos;       // 40..47 ( 8B) xyz = unit directionVS, w = conservative Spot cosOuter
 
-    float3 rightVS;
-    float  shapeParam0; // Spot: cosOuter; Box/Rect/Tube: halfW
-
-    float3 upVS;
-    float  shapeParam1; // Spot: sinOuter; Box/Rect: halfH; Tube: range
-
-    uint   lightKind;
-    uint   bucketId;
-    uint   typeAndFlags;
-    float  shapeParam2; // Box: halfZ; Rect: range; Tube: range
+    float16_t4  rightAndSin;     // 48..55 ( 8B) xyz = unit rightVS,     w = conservative Spot sinOuter
+    float16_t4  shapeParams;     // 56..63 ( 8B) xyz = conservative half-extents (Box/Rect/Tube), w = unused
 };
 
 // Resident World-Space local light pool & per-camera compact visible indices
@@ -195,39 +195,46 @@ void LightGridViewTransformAndBounds(uint3 id : SV_DispatchThreadID)
     float3 cullingCenterVS = TransformPointWorldToPositiveVS(src.cullingCenterWS);
     float3 directionVS = TransformDirWorldToPositiveVS(forwardWS);
     float3 rightVS = TransformDirWorldToPositiveVS(rightWS);
-    float3 upVS = TransformDirWorldToPositiveVS(upWS);
 
-    uint lightKind = VividGetLocalLightKind(src.typeAndFlags);
-    uint bucketId = VividGetLocalLightBucket(src.typeAndFlags);
+    uint lightKind = src.GetKind();
 
-    float p0 = src.shapeParams.x;
-    float p1 = src.shapeParams.y;
-    float p2 = src.shapeParams.z;
+    float cosOuter = 0.0f;
+    float sinOuter = 1.0f;
+    float3 packedShape = src.shapeParams;
     if (lightKind == VIVID_LOCAL_LIGHT_KIND_SPOT)
     {
-        // Store (cosOuter, sinOuter, tanOuter) for fast cone-vs-sphere test
-        float cosOuter = clamp(src.shapeParams.x, 0.0f, 0.999999f);
-        float sinOuter = sqrt(max(1.0f - cosOuter * cosOuter, 0.0f));
-        p0 = cosOuter;
-        p1 = sinOuter;
-        p2 = src.shapeParams.y;
+        float rawCos = clamp(src.shapeParams.x, 0.0f, 0.999999f);
+        float rawSin = sqrt(max(1.0f - rawCos * rawCos, 0.0f));
+        // Conservative widening to absorb FP16 quantization of cone axes and trig terms.
+        cosOuter = max(rawCos - 0.002f, 0.0f);
+        sinOuter = min(rawSin + 0.002f, 1.0f);
+        packedShape = 0.0f.xxx;
+    }
+    else if (lightKind == VIVID_LOCAL_LIGHT_KIND_BOX)
+    {
+        packedShape = min(abs(src.shapeParams) * 1.004f + 0.002f, 65000.0f.xxx);
+    }
+    else if (lightKind == VIVID_LOCAL_LIGHT_KIND_RECT)
+    {
+        float3 rectHalf = float3(src.shapeParams.x + src.range, src.shapeParams.y + src.range, 0.5f * src.range);
+        packedShape = min(abs(rectHalf) * 1.004f + 0.002f, 65000.0f.xxx);
+    }
+    else if (lightKind == VIVID_LOCAL_LIGHT_KIND_TUBE)
+    {
+        float3 tubeHalf = float3(src.shapeParams.x + src.range, src.range, src.range);
+        packedShape = min(abs(tubeHalf) * 1.004f + 0.002f, 65000.0f.xxx);
     }
 
     VividViewLightCullProxy proxy;
-    proxy.positionVS = positionVS;
-    proxy.range = src.range;
     proxy.cullingCenterVS = cullingCenterVS;
     proxy.cullingRadius = src.cullingRadius;
-    proxy.directionVS = directionVS;
+    proxy.positionVS = positionVS;
+    proxy.range = src.range;
     proxy.localLightSlot = slot;
-    proxy.rightVS = rightVS;
-    proxy.shapeParam0 = p0;
-    proxy.upVS = upVS;
-    proxy.shapeParam1 = p1;
-    proxy.lightKind = lightKind;
-    proxy.bucketId = bucketId;
     proxy.typeAndFlags = src.typeAndFlags;
-    proxy.shapeParam2 = p2;
+    proxy.dirAndCos = float16_t4((float16_t3)directionVS, (float16_t)cosOuter);
+    proxy.rightAndSin = float16_t4((float16_t3)rightVS, (float16_t)sinOuter);
+    proxy.shapeParams = float16_t4((float16_t3)packedShape, (float16_t)0.0h);
     _ViewLightCullProxiesRW[visibleIdx] = proxy;
 
     // Compute conservative 32x32 tile AABB & analytical Z-slice range
@@ -257,7 +264,6 @@ void LightGridViewTransformAndBounds(uint3 id : SV_DispatchThreadID)
     uint maxSlice = VividComputeLightGridZSlice(maxZ, _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
     if (maxZ < nearClip || minZ > farClip)
     {
-        // Mark out-of-Z-range so tile/slice tests immediately reject
         minSlice = sliceCount;
         maxSlice = 0u;
     }
@@ -270,12 +276,12 @@ void LightGridViewTransformAndBounds(uint3 id : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Kernel 2: LightGridCoarseTileBinning (Adaptive: 64x64 Coarse Tiles, Order-Preserving)
-// 1 ThreadGroup (64 threads) = 1 Coarse Tile (covers 2x2 of 32x32 fine tiles).
-// Strictly preserves ascending visibleIdx order ([SP | SA | UP | UA]) without sorting!
+// Kernel 2: LightGridCoarseTileBinning (SM6 Wave-Compacted Order-Preserving)
+// 1 ThreadGroup (64 threads) = 1 64x64 Coarse Tile (2x2 of 32x32 fine tiles).
+// Strictly preserves ascending visibleIdx order ([SP | SA | UP | UA]) using
+// hardware WavePrefixCountBits with <= 1 barrier per 64-light chunk!
 // ============================================================================
-groupshared uint s_CoarseChunkFlags[64];
-groupshared uint s_CoarseWriteCursor;
+groupshared uint s_CoarseWaveCounts[4]; // Supports Wave16 (4 waves), Wave32 (2 waves), Wave64 (1 wave)
 
 [numthreads(64, 1, 1)]
 void LightGridCoarseTileBinning(
@@ -288,9 +294,9 @@ void LightGridCoarseTileBinning(
         return;
 
     uint lane = groupThreadId.x;
-    if (lane == 0u)
-        s_CoarseWriteCursor = 0u;
-    GroupMemoryBarrierWithGroupSync();
+    uint laneCount = WaveGetLaneCount();
+    uint waveIdx = lane / laneCount;
+    uint numWaves = (64u + laneCount - 1u) / laneCount;
 
     uint fineMinX = coarseX * 2u;
     uint fineMaxX = min(fineMinX + 1u, max(_LightGridDims.x, 1u) - 1u);
@@ -300,12 +306,13 @@ void LightGridCoarseTileBinning(
     uint coarseTileIdx = coarseY * _LightGridCoarseDims.x + coarseX;
     uint coarseBase = coarseTileIdx * VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS;
     uint totalVisible = _LightGridDims.w;
+    uint writeCursor = 0u;
 
     [loop]
     for (uint chunkBase = 0u; chunkBase < totalVisible; chunkBase += 64u)
     {
         uint visibleIdx = chunkBase + lane;
-        uint pass = 0u;
+        bool pass = false;
         if (visibleIdx < totalVisible)
         {
             uint4 tb = _ViewLightTileBounds[visibleIdx];
@@ -315,45 +322,49 @@ void LightGridCoarseTileBinning(
             uint maxTY = tb.y >> 16u;
             uint minS  = tb.z & 0xFFFFu;
             uint maxS  = tb.z >> 16u;
-            if (minS <= maxS && maxTX >= fineMinX && minTX <= fineMaxX && maxTY >= fineMinY && minTY <= fineMaxY)
-                pass = 1u;
+            pass = (minS <= maxS && maxTX >= fineMinX && minTX <= fineMaxX && maxTY >= fineMinY && minTY <= fineMaxY);
         }
 
-        s_CoarseChunkFlags[lane] = pass;
-        GroupMemoryBarrierWithGroupSync();
+        uint rankInWave = WavePrefixCountBits(pass);
+        uint waveTotal = WaveActiveCountBits(pass);
 
-        if (pass != 0u)
+        uint chunkTotal = waveTotal;
+        uint wavePrefix = 0u;
+
+        if (numWaves > 1u)
         {
-            uint localRank = 0u;
-            [unroll]
-            for (uint k = 0u; k < 64u; k++)
-            {
-                if (k < lane)
-                    localRank += s_CoarseChunkFlags[k];
-            }
+            if (WaveIsFirstLane())
+                s_CoarseWaveCounts[waveIdx] = waveTotal;
+            GroupMemoryBarrierWithGroupSync();
 
-            uint dstIdx = s_CoarseWriteCursor + localRank;
+            chunkTotal = 0u;
+            for (uint w = 0u; w < numWaves; w++)
+            {
+                uint wc = s_CoarseWaveCounts[w];
+                if (w < waveIdx)
+                    wavePrefix += wc;
+                chunkTotal += wc;
+            }
+        }
+
+        if (pass)
+        {
+            uint dstIdx = writeCursor + wavePrefix + rankInWave;
             if (dstIdx < VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS)
                 _CoarseTileLightIndicesRW[coarseBase + dstIdx] = visibleIdx;
         }
 
-        GroupMemoryBarrierWithGroupSync();
-        if (lane == 0u)
-        {
-            uint chunkTotal = 0u;
-            [unroll]
-            for (uint k = 0u; k < 64u; k++)
-                chunkTotal += s_CoarseChunkFlags[k];
-            s_CoarseWriteCursor = min(s_CoarseWriteCursor + chunkTotal, VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS);
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        if (s_CoarseWriteCursor >= VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS)
+        writeCursor = min(writeCursor + chunkTotal, VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS);
+        if (writeCursor >= VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS)
             break;
+
+        // Ensure next chunk's s_CoarseWaveCounts writes do not race with reads on multi-wave GPUs.
+        if (numWaves > 1u)
+            GroupMemoryBarrierWithGroupSync();
     }
 
     if (lane == 0u)
-        _CoarseTileLightCountsRW[coarseTileIdx] = s_CoarseWriteCursor;
+        _CoarseTileLightCountsRW[coarseTileIdx] = writeCursor;
 }
 
 // ============================================================================
@@ -367,6 +378,7 @@ bool TestSphereIntersectsAabb(float3 center, float radius, float3 aabbMin, float
 }
 
 // Tight cone vs bounding sphere test (Bart Wronski / UE5 ForwardLighting).
+// All distance/squared quantities remain FP32 to prevent FP16 >65504 overflow.
 bool TestSpotConeIntersectsSphere(
     float3 coneOrigin,
     float3 coneDir,
@@ -386,7 +398,7 @@ bool TestSpotConeIntersectsSphere(
     return !(angleCull || frontCull || backCull);
 }
 
-// Conservative OBB vs AABB test via transforming AABB center & projected half-extents into light local axes.
+// Conservative OBB vs AABB test: d stays FP32; unit axes unpacked from FP16 with conservative margin.
 bool TestObbIntersectsAabb(
     float3 obbCenter,
     float3 axisX,
@@ -398,21 +410,15 @@ bool TestObbIntersectsAabb(
 {
     float3 d = aabbCenter - obbCenter;
 
-    float projX = abs(dot(axisX, float3(aabbHalfExtents.x, 0.0f, 0.0f)))
-                + abs(dot(axisX, float3(0.0f, aabbHalfExtents.y, 0.0f)))
-                + abs(dot(axisX, float3(0.0f, 0.0f, aabbHalfExtents.z)));
+    float projX = dot(abs(axisX), aabbHalfExtents);
     if (abs(dot(d, axisX)) > obbHalfExtents.x + projX)
         return false;
 
-    float projY = abs(dot(axisY, float3(aabbHalfExtents.x, 0.0f, 0.0f)))
-                + abs(dot(axisY, float3(0.0f, aabbHalfExtents.y, 0.0f)))
-                + abs(dot(axisY, float3(0.0f, 0.0f, aabbHalfExtents.z)));
+    float projY = dot(abs(axisY), aabbHalfExtents);
     if (abs(dot(d, axisY)) > obbHalfExtents.y + projY)
         return false;
 
-    float projZ = abs(dot(axisZ, float3(aabbHalfExtents.x, 0.0f, 0.0f)))
-                + abs(dot(axisZ, float3(0.0f, aabbHalfExtents.y, 0.0f)))
-                + abs(dot(axisZ, float3(0.0f, 0.0f, aabbHalfExtents.z)));
+    float projZ = dot(abs(axisZ), aabbHalfExtents);
     if (abs(dot(d, axisZ)) > obbHalfExtents.z + projZ)
         return false;
 
@@ -430,87 +436,97 @@ bool TestViewLightIntersectsCluster(
     if (!TestSphereIntersectsAabb(light.cullingCenterVS, light.cullingRadius, clusterMinVS, clusterMaxVS))
         return false;
 
-    if (light.lightKind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+    uint lightKind = VividGetLocalLightKind(light.typeAndFlags);
+    if (lightKind == VIVID_LOCAL_LIGHT_KIND_POINT)
+        return true;
+
+    float3 dirVS = (float3)light.dirAndCos.xyz;
+    if (lightKind == VIVID_LOCAL_LIGHT_KIND_SPOT)
     {
         return TestSpotConeIntersectsSphere(
             light.positionVS,
-            light.directionVS,
+            dirVS,
             light.range,
-            light.shapeParam0,
-            light.shapeParam1,
+            (float)light.dirAndCos.w,
+            (float)light.rightAndSin.w,
             clusterCenterVS,
             clusterBoundingRadius);
     }
 
-    if (light.lightKind == VIVID_LOCAL_LIGHT_KIND_BOX)
-    {
-        float3 halfExtents = float3(light.shapeParam0, light.shapeParam1, light.shapeParam2);
-        return TestObbIntersectsAabb(
-            light.cullingCenterVS,
-            light.rightVS,
-            light.upVS,
-            light.directionVS,
-            halfExtents,
-            clusterCenterVS,
-            clusterHalfExtentsVS);
-    }
+    // Box / Rect / Tube: reconstruct orthogonal third axis via cross (TestObbIntersectsAabb uses abs(dot), sign-invariant).
+    float3 rightVS = (float3)light.rightAndSin.xyz;
+    float3 upVS = cross(dirVS, rightVS);
+    float3 halfExtents = (float3)light.shapeParams.xyz;
+    return TestObbIntersectsAabb(
+        light.cullingCenterVS,
+        rightVS,
+        upVS,
+        dirVS,
+        halfExtents,
+        clusterCenterVS,
+        clusterHalfExtentsVS);
+}
 
-    if (light.lightKind == VIVID_LOCAL_LIGHT_KIND_RECT)
-    {
-        // One-sided influence box: [halfW + range, halfH + range, 0.5 * range] centered at positionVS + 0.5*range*dir
-        float3 halfExtents = float3(light.shapeParam0 + light.range, light.shapeParam1 + light.range, 0.5f * light.range);
-        return TestObbIntersectsAabb(
-            light.cullingCenterVS,
-            light.rightVS,
-            light.upVS,
-            light.directionVS,
-            halfExtents,
-            clusterCenterVS,
-            clusterHalfExtentsVS);
-    }
+void BuildClusterFrustumBounds(
+    uint tileX,
+    uint tileY,
+    uint sliceIdx,
+    uint sliceCount,
+    out float3 clusterMinVS,
+    out float3 clusterMaxVS,
+    out float3 clusterCenterVS,
+    out float3 clusterHalfExtentsVS,
+    out float  clusterBoundingRadius)
+{
+    float nearClip = _LightGridClipParams.x;
+    float farClip = _LightGridClipParams.y;
+    float tileSize = _LightGridClipParams.z;
+    uint isOrtho = (_LightGridClipParams.w != 0.0f) ? 1u : 0u;
 
-    if (light.lightKind == VIVID_LOCAL_LIGHT_KIND_TUBE)
-    {
-        float3 halfExtents = float3(light.shapeParam0 + light.range, light.range, light.range);
-        return TestObbIntersectsAabb(
-            light.cullingCenterVS,
-            light.rightVS,
-            light.upVS,
-            light.directionVS,
-            halfExtents,
-            clusterCenterVS,
-            clusterHalfExtentsVS);
-    }
+    float z0 = VividComputeLightGridSliceZ(sliceIdx,      _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
+    float z1 = VividComputeLightGridSliceZ(sliceIdx + 1u, _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
 
-    return true; // Point light already passed exact sphere vs AABB test.
+    float2 px0 = float2(tileX, tileY) * tileSize;
+    float2 px1 = min(px0 + tileSize, _LightGridScreenSize.xy);
+
+    float3 c000 = ReconstructPositiveVSFromPixel(float2(px0.x, px0.y), z0);
+    float3 c100 = ReconstructPositiveVSFromPixel(float2(px1.x, px0.y), z0);
+    float3 c010 = ReconstructPositiveVSFromPixel(float2(px0.x, px1.y), z0);
+    float3 c110 = ReconstructPositiveVSFromPixel(float2(px1.x, px1.y), z0);
+
+    float3 c001 = ReconstructPositiveVSFromPixel(float2(px0.x, px0.y), z1);
+    float3 c101 = ReconstructPositiveVSFromPixel(float2(px1.x, px0.y), z1);
+    float3 c011 = ReconstructPositiveVSFromPixel(float2(px0.x, px1.y), z1);
+    float3 c111 = ReconstructPositiveVSFromPixel(float2(px1.x, px1.y), z1);
+
+    clusterMinVS = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
+    clusterMaxVS = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
+    clusterCenterVS = 0.5f * (clusterMinVS + clusterMaxVS);
+    clusterHalfExtentsVS = 0.5f * (clusterMaxVS - clusterMinVS);
+    clusterBoundingRadius = length(clusterHalfExtentsVS);
 }
 
 // ============================================================================
-// Kernel 3A & 3B: Tile-Wave Single-Pass LDS Compaction (32 Z-Slices & 64 Z-Slices)
-// 1 ThreadGroup = 1 32x32 XY Tile across all Z slices -> 100% scalar candidate reads,
-// 1 single global InterlockedAdd per tile, zero CulledLightLinks scratch buffer!
+// Kernel 3A: Tile-Wave Inject 32 Z-Slices (4.2 KB Bank-Conflict-Free uint16 LDS,
+// Zero Barriers on Wave32/Wave64 GPUs, 1 Global InterlockedAdd per 32x32 Tile!)
 // ============================================================================
-groupshared uint s_TileCellSlots[64][VIVID_LIGHT_GRID_MAX_LIGHTS_PER_CELL];
-groupshared uint s_SliceCounts[64];
-groupshared uint s_SliceOffsets[64];
-groupshared uint s_TileGlobalBaseOffset;
+groupshared uint16_t s_TileCellSlots32[32][VIVID_LIGHT_GRID_LDS_SLOT_STRIDE];
+groupshared uint     s_WaveTotals32[4];
+groupshared uint     s_WaveOffsets32[4];
+groupshared uint     s_TileGlobalBase32;
 
-void ExecuteTileWaveInject(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
+[numthreads(1, 1, 32)]
+void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
     uint tileX = groupId.x;
     uint tileY = groupId.y;
     if (tileX >= _LightGridDims.x || tileY >= _LightGridDims.y)
         return;
 
+    uint sliceIdx = groupThreadId.z;
     uint sliceCount = _LightGridDims.z;
     bool validSlice = sliceIdx < sliceCount;
 
-    float nearClip = _LightGridClipParams.x;
-    float farClip = _LightGridClipParams.y;
-    float tileSize = _LightGridClipParams.z;
-    uint isOrtho = (_LightGridClipParams.w != 0.0f) ? 1u : 0u;
-
-    // Build conservative View-Space AABB for this (tileX, tileY, sliceIdx) frustum cell
     float3 clusterMinVS = 0.0f.xxx;
     float3 clusterMaxVS = 0.0f.xxx;
     float3 clusterCenterVS = 0.0f.xxx;
@@ -519,30 +535,11 @@ void ExecuteTileWaveInject(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
 
     if (validSlice)
     {
-        float z0 = VividComputeLightGridSliceZ(sliceIdx,      _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
-        float z1 = VividComputeLightGridSliceZ(sliceIdx + 1u, _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
-
-        float2 px0 = float2(tileX, tileY) * tileSize;
-        float2 px1 = min(px0 + tileSize, _LightGridScreenSize.xy);
-
-        float3 c000 = ReconstructPositiveVSFromPixel(float2(px0.x, px0.y), z0);
-        float3 c100 = ReconstructPositiveVSFromPixel(float2(px1.x, px0.y), z0);
-        float3 c010 = ReconstructPositiveVSFromPixel(float2(px0.x, px1.y), z0);
-        float3 c110 = ReconstructPositiveVSFromPixel(float2(px1.x, px1.y), z0);
-
-        float3 c001 = ReconstructPositiveVSFromPixel(float2(px0.x, px0.y), z1);
-        float3 c101 = ReconstructPositiveVSFromPixel(float2(px1.x, px0.y), z1);
-        float3 c011 = ReconstructPositiveVSFromPixel(float2(px0.x, px1.y), z1);
-        float3 c111 = ReconstructPositiveVSFromPixel(float2(px1.x, px1.y), z1);
-
-        clusterMinVS = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
-        clusterMaxVS = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
-        clusterCenterVS = 0.5f * (clusterMinVS + clusterMaxVS);
-        clusterHalfExtentsVS = 0.5f * (clusterMaxVS - clusterMinVS);
-        clusterBoundingRadius = length(clusterHalfExtentsVS);
+        BuildClusterFrustumBounds(
+            tileX, tileY, sliceIdx, sliceCount,
+            clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius);
     }
 
-    // Scalar candidate source (all threads in this group share the exact same XY tile!)
     uint useCoarse = _LightGridCoarseDims.z;
     uint coarseTileIdx = (tileY >> 1u) * _LightGridCoarseDims.x + (tileX >> 1u);
     uint coarseBase = coarseTileIdx * VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS;
@@ -561,7 +558,6 @@ void ExecuteTileWaveInject(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
     {
         uint visibleIdx = (useCoarse != 0u) ? _CoarseTileLightIndices[coarseBase + c] : c;
 
-        // Uniform 2D XY tile reject (16B load, identical across all lanes in the tile group!)
         uint4 tb = _ViewLightTileBounds[visibleIdx];
         uint minTX = tb.x & 0xFFFFu;
         uint maxTX = tb.x >> 16u;
@@ -580,58 +576,70 @@ void ExecuteTileWaveInject(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
 
         VividViewLightCullProxy light = _ViewLightCullProxies[visibleIdx];
         if (!TestViewLightIntersectsCluster(
-                light,
-                clusterMinVS,
-                clusterMaxVS,
-                clusterCenterVS,
-                clusterHalfExtentsVS,
-                clusterBoundingRadius))
+                light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius))
         {
             continue;
         }
 
-        s_TileCellSlots[sliceIdx][total++] = light.localLightSlot;
-        if (light.bucketId == VIVID_LIGHT_BUCKET_SHADOWED_PUNCTUAL)
+        s_TileCellSlots32[sliceIdx][total++] = (uint16_t)light.localLightSlot;
+        uint bucketId = VividGetLocalLightBucket(light.typeAndFlags);
+        if (bucketId == VIVID_LIGHT_BUCKET_SHADOWED_PUNCTUAL)
             sp++;
-        else if (light.bucketId == VIVID_LIGHT_BUCKET_SHADOWED_AREA)
+        else if (bucketId == VIVID_LIGHT_BUCKET_SHADOWED_AREA)
             sa++;
-        else if (light.bucketId == VIVID_LIGHT_BUCKET_UNSHADOWED_PUNCTUAL)
+        else if (bucketId == VIVID_LIGHT_BUCKET_UNSHADOWED_PUNCTUAL)
             up++;
         else
             ua++;
     }
 
-    s_SliceCounts[sliceIdx] = validSlice ? total : 0u;
-    GroupMemoryBarrierWithGroupSync();
+    uint sliceTotal = validSlice ? total : 0u;
+    uint waveTotal = WaveActiveSum(sliceTotal);
+    uint wavePrefix = WavePrefixSum(sliceTotal);
+    uint laneCount = WaveGetLaneCount();
+    uint cellBaseOffset = 0u;
 
-    // Single tile-wide prefix sum + ONE global InterlockedAdd per 32x32 XY tile!
-    if (sliceIdx == 0u)
+    if (laneCount >= 32u)
     {
-        uint runningOffset = 0u;
-        [loop]
-        for (uint z = 0u; z < sliceGroupSize; z++)
-        {
-            s_SliceOffsets[z] = runningOffset;
-            runningOffset += s_SliceCounts[z];
-        }
-
-        uint tileGlobalBase = 0u;
-        if (runningOffset > 0u)
-            InterlockedAdd(_CulledLightListCounterRW[0], runningOffset, tileGlobalBase);
-        s_TileGlobalBaseOffset = tileGlobalBase;
+        // Single-wave path (NVIDIA Wave32, AMD Wave32/64): zero LDS reduction, zero barriers!
+        uint tileBase = 0u;
+        if (WaveIsFirstLane() && waveTotal > 0u)
+            InterlockedAdd(_CulledLightListCounterRW[0], waveTotal, tileBase);
+        cellBaseOffset = WaveReadLaneFirst(tileBase) + wavePrefix;
     }
-    GroupMemoryBarrierWithGroupSync();
+    else
+    {
+        uint waveIdx = sliceIdx / laneCount;
+        uint numWaves = (32u + laneCount - 1u) / laneCount;
+        if (WaveIsFirstLane())
+            s_WaveTotals32[waveIdx] = waveTotal;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (sliceIdx == 0u)
+        {
+            uint running = 0u;
+            for (uint w = 0u; w < numWaves; w++)
+            {
+                s_WaveOffsets32[w] = running;
+                running += s_WaveTotals32[w];
+            }
+            uint tileBase = 0u;
+            if (running > 0u)
+                InterlockedAdd(_CulledLightListCounterRW[0], running, tileBase);
+            s_TileGlobalBase32 = tileBase;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        cellBaseOffset = s_TileGlobalBase32 + s_WaveOffsets32[waveIdx] + wavePrefix;
+    }
 
     if (!validSlice)
         return;
 
     uint maxEntries = _LightGridCoarseDims.w;
-    uint cellBaseOffset = s_TileGlobalBaseOffset + s_SliceOffsets[sliceIdx];
     uint writableCount = (cellBaseOffset < maxEntries)
         ? min(total, maxEntries - cellBaseOffset)
         : 0u;
 
-    // Preserve bucket invariants if global list ever hits hard capacity cap
     if (writableCount < total)
     {
         uint rem = writableCount;
@@ -644,7 +652,7 @@ void ExecuteTileWaveInject(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
     [loop]
     for (uint k = 0u; k < writableCount; k++)
     {
-        _CulledLightDataGridRW[cellBaseOffset + k] = s_TileCellSlots[sliceIdx][k];
+        _CulledLightDataGridRW[cellBaseOffset + k] = (uint)s_TileCellSlots32[sliceIdx][k];
     }
 
     uint flatCellIdx = VividFlattenLightGridCellIndex(uint2(tileX, tileY), sliceIdx, _LightGridDims.x, _LightGridDims.y);
@@ -653,14 +661,156 @@ void ExecuteTileWaveInject(uint3 groupId, uint sliceIdx, uint sliceGroupSize)
         VividPackLightCellCounts(sp, sa, up, ua));
 }
 
-[numthreads(1, 1, 32)]
-void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
-{
-    ExecuteTileWaveInject(groupId, groupThreadId.z, 32u);
-}
+// ============================================================================
+// Kernel 3B: Tile-Wave Inject 64 Z-Slices (8.4 KB Bank-Conflict-Free uint16 LDS,
+// Wave-Reduced Prefix Sum, 1 Global InterlockedAdd per 32x32 Tile!)
+// ============================================================================
+groupshared uint16_t s_TileCellSlots64[64][VIVID_LIGHT_GRID_LDS_SLOT_STRIDE];
+groupshared uint     s_WaveTotals64[4];
+groupshared uint     s_WaveOffsets64[4];
+groupshared uint     s_TileGlobalBase64;
 
 [numthreads(1, 1, 64)]
 void LightGridTileWaveInject64(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    ExecuteTileWaveInject(groupId, groupThreadId.z, 64u);
+    uint tileX = groupId.x;
+    uint tileY = groupId.y;
+    if (tileX >= _LightGridDims.x || tileY >= _LightGridDims.y)
+        return;
+
+    uint sliceIdx = groupThreadId.z;
+    uint sliceCount = _LightGridDims.z;
+    bool validSlice = sliceIdx < sliceCount;
+
+    float3 clusterMinVS = 0.0f.xxx;
+    float3 clusterMaxVS = 0.0f.xxx;
+    float3 clusterCenterVS = 0.0f.xxx;
+    float3 clusterHalfExtentsVS = 0.0f.xxx;
+    float clusterBoundingRadius = 0.0f;
+
+    if (validSlice)
+    {
+        BuildClusterFrustumBounds(
+            tileX, tileY, sliceIdx, sliceCount,
+            clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius);
+    }
+
+    uint useCoarse = _LightGridCoarseDims.z;
+    uint coarseTileIdx = (tileY >> 1u) * _LightGridCoarseDims.x + (tileX >> 1u);
+    uint coarseBase = coarseTileIdx * VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS;
+    uint candidateCount = (useCoarse != 0u)
+        ? min(_CoarseTileLightCounts[coarseTileIdx], VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS)
+        : _LightGridDims.w;
+
+    uint sp = 0u;
+    uint sa = 0u;
+    uint up = 0u;
+    uint ua = 0u;
+    uint total = 0u;
+
+    [loop]
+    for (uint c = 0u; c < candidateCount; c++)
+    {
+        uint visibleIdx = (useCoarse != 0u) ? _CoarseTileLightIndices[coarseBase + c] : c;
+
+        uint4 tb = _ViewLightTileBounds[visibleIdx];
+        uint minTX = tb.x & 0xFFFFu;
+        uint maxTX = tb.x >> 16u;
+        uint minTY = tb.y & 0xFFFFu;
+        uint maxTY = tb.y >> 16u;
+        if (tileX < minTX || tileX > maxTX || tileY < minTY || tileY > maxTY)
+            continue;
+
+        if (!validSlice || total >= VIVID_LIGHT_GRID_MAX_LIGHTS_PER_CELL)
+            continue;
+
+        uint minS = tb.z & 0xFFFFu;
+        uint maxS = tb.z >> 16u;
+        if (sliceIdx < minS || sliceIdx > maxS)
+            continue;
+
+        VividViewLightCullProxy light = _ViewLightCullProxies[visibleIdx];
+        if (!TestViewLightIntersectsCluster(
+                light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius))
+        {
+            continue;
+        }
+
+        s_TileCellSlots64[sliceIdx][total++] = (uint16_t)light.localLightSlot;
+        uint bucketId = VividGetLocalLightBucket(light.typeAndFlags);
+        if (bucketId == VIVID_LIGHT_BUCKET_SHADOWED_PUNCTUAL)
+            sp++;
+        else if (bucketId == VIVID_LIGHT_BUCKET_SHADOWED_AREA)
+            sa++;
+        else if (bucketId == VIVID_LIGHT_BUCKET_UNSHADOWED_PUNCTUAL)
+            up++;
+        else
+            ua++;
+    }
+
+    uint sliceTotal = validSlice ? total : 0u;
+    uint waveTotal = WaveActiveSum(sliceTotal);
+    uint wavePrefix = WavePrefixSum(sliceTotal);
+    uint laneCount = WaveGetLaneCount();
+    uint cellBaseOffset = 0u;
+
+    if (laneCount >= 64u)
+    {
+        uint tileBase = 0u;
+        if (WaveIsFirstLane() && waveTotal > 0u)
+            InterlockedAdd(_CulledLightListCounterRW[0], waveTotal, tileBase);
+        cellBaseOffset = WaveReadLaneFirst(tileBase) + wavePrefix;
+    }
+    else
+    {
+        uint waveIdx = sliceIdx / laneCount;
+        uint numWaves = (64u + laneCount - 1u) / laneCount;
+        if (WaveIsFirstLane())
+            s_WaveTotals64[waveIdx] = waveTotal;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (sliceIdx == 0u)
+        {
+            uint running = 0u;
+            for (uint w = 0u; w < numWaves; w++)
+            {
+                s_WaveOffsets64[w] = running;
+                running += s_WaveTotals64[w];
+            }
+            uint tileBase = 0u;
+            if (running > 0u)
+                InterlockedAdd(_CulledLightListCounterRW[0], running, tileBase);
+            s_TileGlobalBase64 = tileBase;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        cellBaseOffset = s_TileGlobalBase64 + s_WaveOffsets64[waveIdx] + wavePrefix;
+    }
+
+    if (!validSlice)
+        return;
+
+    uint maxEntries = _LightGridCoarseDims.w;
+    uint writableCount = (cellBaseOffset < maxEntries)
+        ? min(total, maxEntries - cellBaseOffset)
+        : 0u;
+
+    if (writableCount < total)
+    {
+        uint rem = writableCount;
+        sp = min(sp, rem); rem -= sp;
+        sa = min(sa, rem); rem -= sa;
+        up = min(up, rem); rem -= up;
+        ua = min(ua, rem);
+    }
+
+    [loop]
+    for (uint k = 0u; k < writableCount; k++)
+    {
+        _CulledLightDataGridRW[cellBaseOffset + k] = (uint)s_TileCellSlots64[sliceIdx][k];
+    }
+
+    uint flatCellIdx = VividFlattenLightGridCellIndex(uint2(tileX, tileY), sliceIdx, _LightGridDims.x, _LightGridDims.y);
+    _NumCulledLightsGridRW[flatCellIdx] = uint2(
+        writableCount > 0u ? cellBaseOffset : 0u,
+        VividPackLightCellCounts(sp, sa, up, ua));
 }

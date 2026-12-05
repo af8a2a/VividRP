@@ -11,7 +11,7 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
 {
     public sealed class VividLightGridGpuTests
     {
-        private const int ViewLightCullProxyStride = 96; // 6 x float4 in VividLightGrid.compute
+        private const int ViewLightCullProxyStride = 64; // Exact 64B VividViewLightCullProxy (FP16 axes) in VividLightGrid.compute
         private const int CoarseTileMaxLights = 512;
 
         [Test]

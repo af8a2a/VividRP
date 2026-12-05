@@ -36,7 +36,8 @@ namespace VividRP.Runtime
         internal const int MaxLightsPerCoarseTile = 512;
         private const int AvgLightsPerClusterCapacity = 16;
         private const int AvgProbesPerClusterCapacity = 4;
-        private const int ViewLightCullProxyStride = 96; // Exact sizeof(VividViewLightCullProxy) in VividLightGrid.compute
+        private const int ViewLightCullProxyStride = 64; // Exact sizeof(VividViewLightCullProxy) in VividLightGrid.compute (FP16 axes)
+        private const int ViewProbeCullProxyStride = 48; // Exact sizeof(VividViewProbeCullProxy) in VividReflectionProbeCluster.compute (FP16 axes)
         private const int ThreadGroupSize64 = 64;
 
         private static readonly int LocalLightCullDataId = Shader.PropertyToID("_VividLocalLightCullData");
@@ -63,10 +64,15 @@ namespace VividRP.Runtime
         private static readonly int LightGridCoarseDimsId = Shader.PropertyToID("_LightGridCoarseDims");
 
         private static readonly int ReflectionProbesId = Shader.PropertyToID("_ReflectionProbes");
+        private static readonly int ViewProbeCullProxiesRWId = Shader.PropertyToID("_ViewProbeCullProxiesRW");
+        private static readonly int ViewProbeTileBoundsRWId = Shader.PropertyToID("_ViewProbeTileBoundsRW");
+        private static readonly int ViewProbeCullProxiesId = Shader.PropertyToID("_ViewProbeCullProxies");
+        private static readonly int ViewProbeTileBoundsId = Shader.PropertyToID("_ViewProbeTileBounds");
         private static readonly int CulledProbeListCounterRWId = Shader.PropertyToID("_CulledProbeListCounterRW");
         private static readonly int NumCulledProbesGridRWId = Shader.PropertyToID("_NumCulledProbesGridRW");
         private static readonly int CulledProbeDataGridRWId = Shader.PropertyToID("_CulledProbeDataGridRW");
         private static readonly int ProbeGridWorldToViewId = Shader.PropertyToID("_ProbeGridWorldToView");
+        private static readonly int ProbeGridProjectionId = Shader.PropertyToID("_ProbeGridProjection");
         private static readonly int ProbeGridInvProjectionId = Shader.PropertyToID("_ProbeGridInvProjection");
         private static readonly int ProbeGridZParamsId = Shader.PropertyToID("_ProbeGridZParams");
         private static readonly int ProbeGridScreenSizeId = Shader.PropertyToID("_ProbeGridScreenSize");
@@ -148,7 +154,7 @@ namespace VividRP.Runtime
         private int m_CoarseTileKernel = -1;
         private int m_Inject32Kernel = -1;
         private int m_Inject64Kernel = -1;
-        private int m_ClearProbeCounterKernel = -1;
+        private int m_PrepareProbeProxiesKernel = -1;
         private int m_ProbeCluster32Kernel = -1;
         private int m_ProbeCluster64Kernel = -1;
 
@@ -157,6 +163,8 @@ namespace VividRP.Runtime
         private GraphicsBuffer m_ViewLightTileBoundsBuffer;
         private GraphicsBuffer m_CoarseTileCountsBuffer;
         private GraphicsBuffer m_CoarseTileIndicesBuffer;
+        private GraphicsBuffer m_ViewProbeCullProxiesBuffer;
+        private GraphicsBuffer m_ViewProbeTileBoundsBuffer;
         private GraphicsBuffer m_ProbeListCounterBuffer;
         private GraphicsBuffer m_NumCulledProbesGridBuffer;
         private GraphicsBuffer m_CulledProbeDataGridBuffer;
@@ -252,7 +260,7 @@ namespace VividRP.Runtime
             m_CoarseTileKernel = -1;
             m_Inject32Kernel = -1;
             m_Inject64Kernel = -1;
-            m_ClearProbeCounterKernel = -1;
+            m_PrepareProbeProxiesKernel = -1;
             m_ProbeCluster32Kernel = -1;
             m_ProbeCluster64Kernel = -1;
 
@@ -277,7 +285,7 @@ namespace VividRP.Runtime
             {
                 try
                 {
-                    m_ClearProbeCounterKernel = m_ProbeClusterCompute.FindKernel("ClearProbeGridCounter");
+                    m_PrepareProbeProxiesKernel = m_ProbeClusterCompute.FindKernel("PrepareProbeViewProxies");
                     m_ProbeCluster32Kernel = m_ProbeClusterCompute.FindKernel("BuildProbeCluster32");
                     m_ProbeCluster64Kernel = m_ProbeClusterCompute.FindKernel("BuildProbeCluster64");
                 }
@@ -447,6 +455,8 @@ namespace VividRP.Runtime
             DisposeBuffer(ref m_ViewLightTileBoundsBuffer);
             DisposeBuffer(ref m_CoarseTileCountsBuffer);
             DisposeBuffer(ref m_CoarseTileIndicesBuffer);
+            DisposeBuffer(ref m_ViewProbeCullProxiesBuffer);
+            DisposeBuffer(ref m_ViewProbeTileBoundsBuffer);
             DisposeBuffer(ref m_ProbeListCounterBuffer);
             DisposeBuffer(ref m_NumCulledProbesGridBuffer);
             DisposeBuffer(ref m_CulledProbeDataGridBuffer);
@@ -533,6 +543,7 @@ namespace VividRP.Runtime
             m_ProbeGridDimsInt4[3] = m_ReflectionProbeCount;
 
             cmd.SetComputeMatrixParam(m_ProbeClusterCompute, ProbeGridWorldToViewId, m_WorldToViewMatrix);
+            cmd.SetComputeMatrixParam(m_ProbeClusterCompute, ProbeGridProjectionId, m_NonJitteredProjectionMatrix);
             cmd.SetComputeMatrixParam(m_ProbeClusterCompute, ProbeGridInvProjectionId, m_InvNonJitteredProjectionMatrix);
             cmd.SetComputeVectorParam(m_ProbeClusterCompute, ProbeGridZParamsId, m_ClusterZParams);
             cmd.SetComputeVectorParam(
@@ -546,11 +557,18 @@ namespace VividRP.Runtime
             cmd.SetComputeIntParams(m_ProbeClusterCompute, ProbeGridDimsId, m_ProbeGridDimsInt4);
             cmd.SetComputeIntParam(m_ProbeClusterCompute, ProbeGridMaxDataEntriesId, m_CulledProbeDataCapacity);
 
-            cmd.SetComputeBufferParam(m_ProbeClusterCompute, m_ClearProbeCounterKernel, CulledProbeListCounterRWId, m_ProbeListCounterBuffer);
-            cmd.DispatchCompute(m_ProbeClusterCompute, m_ClearProbeCounterKernel, 1, 1, 1);
+            // 1. Clear atomic counter + build 48B view-space FP16-axis probe proxies & 2D tile/Z bounds once per probe
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, m_PrepareProbeProxiesKernel, ReflectionProbesId, m_ReflectionProbeBuffer.innerHandle);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, m_PrepareProbeProxiesKernel, CulledProbeListCounterRWId, m_ProbeListCounterBuffer);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, m_PrepareProbeProxiesKernel, ViewProbeCullProxiesRWId, m_ViewProbeCullProxiesBuffer);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, m_PrepareProbeProxiesKernel, ViewProbeTileBoundsRWId, m_ViewProbeTileBoundsBuffer);
+            int prepareProbeGroups = CoreUtils.DivRoundUp(Mathf.Max(1, m_ReflectionProbeCount), ThreadGroupSize64);
+            cmd.DispatchCompute(m_ProbeClusterCompute, m_PrepareProbeProxiesKernel, prepareProbeGroups, 1, 1);
 
+            // 2. SM6 Tile-Wave probe cluster injection reading compact 48B proxies + 16B tile bounds
             int probeKernel = m_Use64DepthSlices ? m_ProbeCluster64Kernel : m_ProbeCluster32Kernel;
-            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, ReflectionProbesId, m_ReflectionProbeBuffer.innerHandle);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, ViewProbeCullProxiesId, m_ViewProbeCullProxiesBuffer);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, ViewProbeTileBoundsId, m_ViewProbeTileBoundsBuffer);
             cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, CulledProbeListCounterRWId, m_ProbeListCounterBuffer);
             cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, NumCulledProbesGridRWId, m_NumCulledProbesGridBuffer);
             cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, CulledProbeDataGridRWId, m_CulledProbeDataGridBuffer);
@@ -698,6 +716,9 @@ namespace VividRP.Runtime
                 : 1;
             EnsureStructuredBuffer(ref m_CoarseTileIndicesBuffer, coarseIndicesCap, sizeof(uint), "VividLightGrid_CoarseIndices");
 
+            int probeCap = Mathf.NextPowerOfTwo(Mathf.Max(16, m_ReflectionProbeCount));
+            EnsureStructuredBuffer(ref m_ViewProbeCullProxiesBuffer, probeCap, ViewProbeCullProxyStride, "VividProbeCluster_ViewProxies");
+            EnsureStructuredBuffer(ref m_ViewProbeTileBoundsBuffer, probeCap, sizeof(uint) * 4, "VividProbeCluster_ViewTileBounds");
             EnsureStructuredBuffer(ref m_ProbeListCounterBuffer, 1, sizeof(uint), "VividProbeCluster_Counter");
             EnsureStructuredBuffer(ref m_NumCulledProbesGridBuffer, m_ClusterCount, sizeof(uint), "VividProbeCluster_NumCulled");
             EnsureStructuredBuffer(ref m_CulledProbeDataGridBuffer, m_CulledProbeDataCapacity, sizeof(uint), "VividProbeCluster_Data");
@@ -747,7 +768,7 @@ namespace VividRP.Runtime
         private bool HasValidProbeClusterKernels()
         {
             return m_ProbeClusterCompute != null
-                && m_ClearProbeCounterKernel >= 0
+                && m_PrepareProbeProxiesKernel >= 0
                 && (m_Use64DepthSlices ? m_ProbeCluster64Kernel >= 0 : m_ProbeCluster32Kernel >= 0);
         }
 

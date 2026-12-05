@@ -14,6 +14,8 @@ namespace VividRP.Runtime
         private static readonly VividSkyData s_CachedSkyData = new();
         private static readonly SkyAmbientProbeConvolution s_AmbientProbeConvolution = new();
         private static readonly SkySpecularCache s_SpecularCache = new();
+        private static readonly VividSkyAtmosphereSystem s_SkyAtmosphereSystem = new();
+        private static readonly VividFogSystem s_FogSystem = new();
         private const bool ForceAmbientProbeConvolutionEveryFrame = true;
 
         private static bool s_UpdateRequested;
@@ -23,14 +25,24 @@ namespace VividRP.Runtime
         private static Camera s_PendingSkyCamera;
         private static int s_SkyUpdateVersion;
         private static int s_PendingSkyUpdateVersion = -1;
+        private static bool s_UsingUeSkyEnvironment;
+        private static int s_LastManualCaptureVersion = -1;
+        private static int s_LastManualCaptureHash;
+        private static VividSkyAtmosphereFrameData s_PendingUeAtmosData;
+        private static RenderGraphTexture s_PendingUeAtmosDepth;
+        private static Rect s_PendingUeAtmosViewport;
+
+        internal static bool IsUsingUeSkyEnvironment => s_UsingUeSkyEnvironment;
+        internal static bool PendingSkyInjectionUsesColorOnlyTarget => s_PendingUeAtmosData != null;
 
         protected override void OnInitialize()
         {
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
             RegisterRenderer(new HDRISkyRenderer(), resources);
-            RegisterRenderer(new PhysicallyBasedSkyRenderer(), resources);
             s_AmbientProbeConvolution.Build(resources);
             s_SpecularCache.Build(resources);
+            s_SkyAtmosphereSystem.Build(resources);
+            s_FogSystem.Build(resources);
             s_CachedSkyData.Reset();
             s_LastUpdateTime = float.NegativeInfinity;
             s_UpdateRequested = false;
@@ -39,6 +51,12 @@ namespace VividRP.Runtime
             s_PendingSkyCamera = null;
             s_SkyUpdateVersion = 0;
             s_PendingSkyUpdateVersion = -1;
+            s_UsingUeSkyEnvironment = false;
+            s_LastManualCaptureVersion = -1;
+            s_LastManualCaptureHash = 0;
+            s_PendingUeAtmosData = null;
+            s_PendingUeAtmosDepth = null;
+            s_PendingUeAtmosViewport = default;
         }
 
         protected override void OnDeinitialize()
@@ -48,6 +66,8 @@ namespace VividRP.Runtime
 
             s_AmbientProbeConvolution.Cleanup();
             s_SpecularCache.Dispose();
+            s_SkyAtmosphereSystem.Dispose();
+            s_FogSystem.Dispose();
             s_Renderers.Clear();
             s_CachedSkyData.Reset();
             s_LastUpdateTime = float.NegativeInfinity;
@@ -57,6 +77,101 @@ namespace VividRP.Runtime
             s_PendingSkyCamera = null;
             s_SkyUpdateVersion = 0;
             s_PendingSkyUpdateVersion = -1;
+            s_UsingUeSkyEnvironment = false;
+            s_LastManualCaptureVersion = -1;
+            s_LastManualCaptureHash = 0;
+            s_PendingUeAtmosData = null;
+            s_PendingUeAtmosDepth = null;
+            s_PendingUeAtmosViewport = default;
+        }
+
+        internal static bool UpdateSkyAtmosphereLuts(ContextContainer frameData, CommandBuffer cmd, bool forceStaticLutRebuild = false)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            return s_SkyAtmosphereSystem.UpdateFrame(frameData, cmd, forceStaticLutRebuild);
+        }
+
+        internal static void RecordSkyAtmosphereComposite(
+            RasterCommandBuffer cmd,
+            VividSkyAtmosphereFrameData atmosData,
+            Texture depthTexture,
+            MaterialPropertyBlock tempMpb,
+            bool skyOnly = false)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_SkyAtmosphereSystem.RecordComposite(cmd, atmosData, depthTexture, tempMpb, skyOnly);
+        }
+
+        internal static void RecordSkyAtmosphereComposite(
+            CommandBuffer cmd,
+            VividSkyAtmosphereFrameData atmosData,
+            Texture depthTexture,
+            bool skyOnly = false)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_SkyAtmosphereSystem.RecordComposite(cmd, atmosData, depthTexture, skyOnly);
+        }
+
+        internal static bool PrepareFogFrame(ContextContainer frameData)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            return s_FogSystem.PrepareFrame(frameData);
+        }
+
+        internal static void DispatchLocalFogVolumeCulling(
+            CommandBuffer cmd,
+            VividFogFrameData fogData,
+            Texture hzbTexture = null)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_FogSystem.DispatchLocalFogVolumeCulling(cmd, fogData, hzbTexture);
+        }
+
+        internal static void DispatchVolumetricFog(
+            CommandBuffer cmd,
+            ContextContainer frameData,
+            VividFogFrameData fogData,
+            Texture cameraDepthTexture = null)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_FogSystem.DispatchVolumetricFog(cmd, frameData, fogData, cameraDepthTexture);
+        }
+
+        internal static void RecordHeightFogComposite(
+            RasterCommandBuffer cmd,
+            VividFogFrameData fogData,
+            Texture depthTexture,
+            MaterialPropertyBlock tempMpb)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_FogSystem.RecordComposite(cmd, fogData, depthTexture, tempMpb);
+        }
+
+        internal static void RecordHeightFogCompositeCopy(
+            RasterCommandBuffer cmd,
+            VividFogFrameData fogData,
+            Texture inputColor,
+            Texture depthTexture,
+            MaterialPropertyBlock tempMpb)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_FogSystem.RecordCompositeCopy(cmd, fogData, inputColor, depthTexture, tempMpb);
         }
 
         internal static void RequestUpdate()
@@ -92,6 +207,9 @@ namespace VividRP.Runtime
                 s_PendingSkyRenderer = null;
                 s_PendingSkyCamera = null;
                 s_PendingSkyUpdateVersion = -1;
+                s_PendingUeAtmosData = null;
+                s_PendingUeAtmosDepth = null;
+                s_PendingUeAtmosViewport = default;
             }
 
             if (!ShouldUpdateGlobalSkyEnvironment(cameraData))
@@ -103,67 +221,39 @@ namespace VividRP.Runtime
                 return;
             }
 
-            SkySettingsVolume skySettings;
-            SkyType activeSkyType;
-            ISkyRenderer renderer = null;
-            bool hasActiveSky;
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyActiveRendererMarker.Auto())
+            var activeCamera = cameraData.camera;
+            var ueAtmosphere = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(activeCamera);
+            var ueSkyLight = VividEnvironmentSceneRegistry.ResolveSkyLight(activeCamera);
+            if (ueAtmosphere != null || ueSkyLight != null)
             {
-                skySettings = VividVolumeManagerUtility.GetSkySettingsVolume();
-                activeSkyType = skySettings?.skyType.value ?? SkyType.HDRI;
-                hasActiveSky =
-                    activeSkyType != SkyType.None
-                    && s_Renderers.TryGetValue(activeSkyType, out renderer)
-                    && renderer != null
-                    && renderer.IsActive();
-                s_ActiveRenderer = hasActiveSky ? renderer : null;
+                UpdateUeEnvironmentCore(frameData, cmd, activeCamera, ueAtmosphere, ueSkyLight, skyData);
+                return;
             }
 
-            var forceRebuild = false;
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyRendererUpdateMarker.Auto())
-            {
-                if (hasActiveSky)
-                {
-                    SkyRendererContext context;
-                    using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyBuildContextMarker.Auto())
-                    {
-                        context = BuildRendererContext(frameData, cameraData, activeSkyType);
-                    }
+            // Breaking UE5 cutover: scenes without VividSkyAtmosphere / VividSkyLight do not fall back
+            // to deprecated legacy HDRP Volumes. Use Tools/VividRP/Environment/Migrate Legacy Sky & Fog to UE5 Components.
+            s_UsingUeSkyEnvironment = false;
+            s_ActiveRenderer = null;
+            if (frameData.Contains<VividSkyAtmosphereFrameData>())
+                frameData.Get<VividSkyAtmosphereFrameData>().Reset();
 
-                    renderer.UpdateFrameResources(context, s_CachedSkyData, cmd);
-                    var skyHash = renderer.GetSkyHash(context);
-
-                    if (NeedsUpdate(renderer, activeSkyType, skySettings, skyHash, out forceRebuild))
-                    {
-                        s_CachedSkyData.Reset();
-                        renderer.Update(context, s_CachedSkyData, cmd, skyHash, forceRebuild);
-                        s_CachedSkyData.activeSkyType = activeSkyType;
-                        s_CachedSkyData.skyHash = skyHash;
-                        s_LastUpdateTime = Time.realtimeSinceStartup;
-                        s_UpdateRequested = false;
-                    }
-                }
-                else
-                {
-                    s_CachedSkyData.Reset();
-                }
-            }
-
+            s_CachedSkyData.Reset();
             using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentMarker.Auto())
             {
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentSpecularMarker.Auto())
                 {
-                    UpdateSpecularCubemap(cmd, s_CachedSkyData, forceRebuild);
+                    UpdateSpecularCubemap(cmd, s_CachedSkyData, false);
                 }
 
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentDiffuseMarker.Auto())
                 {
-                    UpdateDiffuseAmbientProbe(cmd, s_CachedSkyData, forceRebuild);
+                    UpdateDiffuseAmbientProbe(cmd, s_CachedSkyData, false);
                 }
 
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentGlobalsMarker.Auto())
                 {
                     BindGlobalSkyTexture(cmd, s_CachedSkyData);
+                    s_FogSystem.BindGlobalsForTranslucent(cmd, null, null);
                 }
             }
 
@@ -192,6 +282,31 @@ namespace VividRP.Runtime
             if (!ShouldUpdateGlobalSkyEnvironment(cameraData))
                 return false;
 
+            var camera = cameraData?.camera;
+            if (ReferenceEquals(s_PendingSkyCamera, camera)
+                && s_PendingSkyUpdateVersion == s_SkyUpdateVersion)
+            {
+                return false;
+            }
+
+            // UE5 SkyAtmosphere path: composite FastSky + sun disk + FastAerialPerspective directly.
+            var ueAtmosData = frameData.Contains<VividSkyAtmosphereFrameData>()
+                ? frameData.Get<VividSkyAtmosphereFrameData>()
+                : null;
+            if (ueAtmosData != null && ueAtmosData.isActive && ueAtmosData.lutsReady)
+            {
+                if (ueAtmosData.hasRenderedCompositeThisFrame)
+                    return false;
+
+                s_PendingUeAtmosData = ueAtmosData;
+                s_PendingUeAtmosDepth = depthTexture;
+                s_PendingUeAtmosViewport = ResolveInjectionViewport(cameraData, colorTarget);
+                s_PendingSkyRenderer = null;
+                s_PendingSkyCamera = camera;
+                s_PendingSkyUpdateVersion = s_SkyUpdateVersion;
+                return true;
+            }
+
             if (s_ActiveRenderer == null)
                 return false;
 
@@ -200,13 +315,6 @@ namespace VividRP.Runtime
                 return false;
 
             var context = BuildRendererContext(frameData, cameraData, skyData.activeSkyType);
-            var camera = context.cameraData?.camera;
-            if (ReferenceEquals(s_PendingSkyCamera, camera)
-                && s_PendingSkyUpdateVersion == s_SkyUpdateVersion)
-            {
-                return false;
-            }
-
             s_ActiveRenderer.PrepareSkyRendering(
                 context,
                 skyData,
@@ -217,6 +325,8 @@ namespace VividRP.Runtime
                 csmShadowAtlas,
                 hasConnectedCSMShadowAtlas);
 
+            s_PendingUeAtmosData = null;
+            s_PendingUeAtmosDepth = null;
             s_PendingSkyRenderer = s_ActiveRenderer;
             s_PendingSkyCamera = camera;
             s_PendingSkyUpdateVersion = s_SkyUpdateVersion;
@@ -225,6 +335,19 @@ namespace VividRP.Runtime
 
         internal static void RenderSkyInjection(UnsafePassContext context)
         {
+            if (s_PendingUeAtmosData != null)
+            {
+                var cmd = context.GetNativeCommandBuffer();
+                cmd.SetViewport(s_PendingUeAtmosViewport);
+                var depthTexture = s_PendingUeAtmosDepth != null && s_PendingUeAtmosDepth.innerHandle.IsValid()
+                    ? s_PendingUeAtmosDepth.innerHandle.ResolveTexture()
+                    : Texture2D.whiteTexture;
+                s_SkyAtmosphereSystem.RecordComposite(cmd, s_PendingUeAtmosData, depthTexture, skyOnly: false);
+                s_PendingUeAtmosData = null;
+                s_PendingUeAtmosDepth = null;
+                return;
+            }
+
             if (s_PendingSkyRenderer == null)
                 return;
 
@@ -411,14 +534,159 @@ namespace VividRP.Runtime
             BindGlobalSkyTexture(cmd, s_CachedSkyData);
         }
 
-        private static void UpdateSpecularCubemap(CommandBuffer cmd, VividSkyData skyData, bool forceRebuild = false)
+        private static void UpdateUeEnvironmentCore(
+            ContextContainer frameData,
+            CommandBuffer cmd,
+            Camera activeCamera,
+            VividSkyAtmosphere ueAtmosphere,
+            VividSkyLight ueSkyLight,
+            VividSkyData skyData)
+        {
+            s_UsingUeSkyEnvironment = true;
+            s_ActiveRenderer = null;
+
+            var forceRebuild = s_UpdateRequested;
+            VividSkyAtmosphereFrameData atmosData = null;
+            if (ueAtmosphere != null)
+            {
+                if (s_SkyAtmosphereSystem.UpdateFrame(frameData, cmd, forceRebuild))
+                    atmosData = frameData.Get<VividSkyAtmosphereFrameData>();
+            }
+            else if (frameData.Contains<VividSkyAtmosphereFrameData>())
+            {
+                frameData.Get<VividSkyAtmosphereFrameData>().Reset();
+            }
+
+            var useSpecifiedCubemap = ueSkyLight != null && ueSkyLight.sourceType == VividSkyLightSourceType.SpecifiedCubemap;
+            if (useSpecifiedCubemap)
+            {
+                if (s_Renderers.TryGetValue(SkyType.HDRI, out var baseRenderer) && baseRenderer is HDRISkyRenderer hdriRenderer)
+                {
+                    hdriRenderer.UpdateFromSpecifiedCubemap(
+                        cmd,
+                        ueSkyLight.cubemap,
+                        ueSkyLight.lightColor.linear,
+                        ueSkyLight.intensity,
+                        ueSkyLight.sourceCubemapAngleDeg,
+                        s_CachedSkyData,
+                        forceRebuild);
+
+                    if (ueAtmosphere == null && ueSkyLight.renderCubemapAsSkyBackground)
+                        s_ActiveRenderer = hdriRenderer;
+                }
+                else
+                {
+                    s_CachedSkyData.Reset();
+                }
+            }
+            else if (atmosData != null && atmosData.isActive && atmosData.lutsReady)
+            {
+                var requestedRes = ueSkyLight != null ? ueSkyLight.GetClampedCubemapResolution() : 128;
+                var liveHash = VividSkyAtmosphereSystem.ComputeAtmosphereBakeHash(atmosData, ueSkyLight);
+                int bakeHash;
+                if (ueSkyLight != null && !ueSkyLight.realTimeCapture)
+                {
+                    var needsManualCapture = forceRebuild
+                        || !HasValidSkyTexture(s_SkyAtmosphereSystem.BakedSkyLightCubemap)
+                        || s_LastManualCaptureVersion != ueSkyLight.RecaptureVersion
+                        || s_SkyAtmosphereSystem.BakedSkyLightCubemap.width != requestedRes;
+                    if (needsManualCapture)
+                    {
+                        s_LastManualCaptureVersion = ueSkyLight.RecaptureVersion;
+                        s_LastManualCaptureHash = liveHash;
+                    }
+
+                    bakeHash = s_LastManualCaptureHash;
+                }
+                else
+                {
+                    bakeHash = liveHash;
+                }
+
+                if (s_SkyAtmosphereSystem.BakeSkyLightCubemap(cmd, atmosData, requestedRes, bakeHash, forceRebuild, out var didRebake))
+                {
+                    var tint = ueSkyLight != null ? ueSkyLight.lightColor.linear : Color.white;
+                    var exposure = ueSkyLight != null ? Mathf.Max(0.0f, ueSkyLight.intensity) : 1.0f;
+                    var bakedCubemap = s_SkyAtmosphereSystem.BakedSkyLightCubemap;
+                    var previousContentHash = s_CachedSkyData.skyContentHash;
+
+                    s_CachedSkyData.activeSkyType = SkyType.PhysicallyBased;
+                    s_CachedSkyData.specularCubemap = bakedCubemap;
+                    s_CachedSkyData.ambientProbeCubemap = bakedCubemap;
+                    s_CachedSkyData.tint = new Color(Mathf.Max(0.0f, tint.r), Mathf.Max(0.0f, tint.g), Mathf.Max(0.0f, tint.b), 1.0f);
+                    s_CachedSkyData.exposure = exposure;
+                    s_CachedSkyData.rotation = 0.0f;
+                    s_CachedSkyData.ambientProbeTint = s_CachedSkyData.tint;
+                    s_CachedSkyData.ambientProbeExposure = exposure;
+                    s_CachedSkyData.ambientProbeRotation = 0.0f;
+                    s_CachedSkyData.skyHash = bakeHash;
+                    s_CachedSkyData.skyContentHash = bakeHash;
+                    s_CachedSkyData.ambientProbeHash = bakeHash;
+                    s_CachedSkyData.specularCubemapDirty = didRebake || forceRebuild || previousContentHash != bakeHash;
+                }
+                else
+                {
+                    s_CachedSkyData.Reset();
+                }
+            }
+            else
+            {
+                s_CachedSkyData.Reset();
+            }
+
+            s_LastUpdateTime = Time.realtimeSinceStartup;
+            s_UpdateRequested = false;
+
+            using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentMarker.Auto())
+            {
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentSpecularMarker.Auto())
+                {
+                    UpdateSpecularCubemap(cmd, s_CachedSkyData, forceRebuild, ueSkyLight);
+                }
+
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentDiffuseMarker.Auto())
+                {
+                    UpdateDiffuseAmbientProbe(cmd, s_CachedSkyData, forceRebuild, activeCamera, ueSkyLight);
+                }
+
+                using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentGlobalsMarker.Auto())
+                {
+                    BindGlobalSkyTexture(cmd, s_CachedSkyData);
+                    s_FogSystem.BindGlobalsForTranslucent(cmd, atmosData, null);
+                }
+            }
+
+            using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyCopyToFrameMarker.Auto())
+            {
+                skyData.CopyFrom(s_CachedSkyData);
+            }
+        }
+
+        private static Rect ResolveInjectionViewport(VividCameraData cameraData, RenderGraphTexture colorTarget)
+        {
+            var width = colorTarget?.desc?.Width ?? 0;
+            var height = colorTarget?.desc?.Height ?? 0;
+
+            if (width <= 0)
+                width = cameraData?.actualWidth > 0 ? cameraData.actualWidth : cameraData?.pixelWidth ?? 0;
+            if (height <= 0)
+                height = cameraData?.actualHeight > 0 ? cameraData.actualHeight : cameraData?.pixelHeight ?? 0;
+            if (width <= 0)
+                width = Mathf.Max(1, Screen.width);
+            if (height <= 0)
+                height = Mathf.Max(1, Screen.height);
+
+            return new Rect(0.0f, 0.0f, width, height);
+        }
+
+        private static void UpdateSpecularCubemap(CommandBuffer cmd, VividSkyData skyData, bool forceRebuild = false, VividSkyLight skyLight = null)
         {
             var source = skyData?.specularCubemap;
             s_SpecularCache.Update(
                 cmd,
                 source,
                 ResolveSkyContentHash(skyData),
-                ResolveSkyReflectionResolution(source),
+                ResolveSkyReflectionResolution(source, skyLight),
                 forceRebuild || (skyData?.specularCubemapDirty == true));
             if (skyData != null)
                 skyData.specularCubemapDirty = false;
@@ -430,13 +698,13 @@ namespace VividRP.Runtime
             s_SpecularCache.Update(
                 source,
                 ResolveSkyContentHash(skyData),
-                ResolveSkyReflectionResolution(source));
+                ResolveSkyReflectionResolution(source, null));
         }
 
-        private static void UpdateDiffuseAmbientProbe(CommandBuffer cmd, VividSkyData skyData, bool forceRebuild)
+        private static void UpdateDiffuseAmbientProbe(CommandBuffer cmd, VividSkyData skyData, bool forceRebuild, Camera camera = null, VividSkyLight skyLight = null)
         {
             var useDefaultAmbientProbe = skyData == null || skyData.ambientProbeCubemap == null;
-            var fogParameters = BuildVolumetricAmbientProbeFogParameters();
+            var fogParameters = BuildVolumetricAmbientProbeFogParameters(camera, skyLight);
             var inputScale = useDefaultAmbientProbe
                 ? Vector4.one
                 : BuildAmbientProbeInputScale(skyData.ambientProbeTint, skyData.ambientProbeExposure);
@@ -499,26 +767,36 @@ namespace VividRP.Runtime
                 : GetSkyTextureContentHash(skyData.specularCubemap);
         }
 
-        private static int ResolveSkyReflectionResolution(Texture source)
+        private static int ResolveSkyReflectionResolution(Texture source, VividSkyLight skyLight = null)
         {
-            var requestedResolution = SkySettingsVolume.GetSkyReflectionResolution(
-                VividVolumeManagerUtility.GetSkySettingsVolume());
+            var requestedResolution = skyLight != null
+                ? skyLight.GetClampedCubemapResolution()
+                : SkySettingsVolume.GetSkyReflectionResolution(VividVolumeManagerUtility.GetSkySettingsVolume());
             return source != null
                 ? Mathf.Clamp(requestedResolution, 1, Mathf.Max(1, source.width))
                 : requestedResolution;
         }
 
-        private static Vector4 BuildVolumetricAmbientProbeFogParameters()
+        private static Vector4 BuildVolumetricAmbientProbeFogParameters(Camera camera = null, VividSkyLight skyLight = null)
         {
-            var fog = VividVolumeManagerUtility.GetVolumetricFogVolume();
-            if (fog == null || !fog.IsActive())
-                return Vector4.zero;
+            var heightFog = VividEnvironmentSceneRegistry.ResolveExponentialHeightFog(camera);
+            var scatterIntensity = skyLight != null ? Mathf.Max(skyLight.volumetricScatteringIntensity, 0.0f) : 1.0f;
 
-            return new Vector4(
-                Mathf.Max(fog.globalLightProbeDimmer.value, 0.0f),
-                Mathf.Clamp(fog.anisotropy.value, -0.95f, 0.95f),
-                0.0f,
-                0.0f);
+            if (heightFog != null && heightFog.enableVolumetricFog)
+            {
+                return new Vector4(
+                    scatterIntensity,
+                    Mathf.Clamp(heightFog.volumetricFogScatteringDistribution, -0.95f, 0.95f),
+                    0.0f,
+                    0.0f);
+            }
+
+            if (heightFog == null && VividEnvironmentSceneRegistry.LocalFogVolumeCount > 0)
+            {
+                return new Vector4(scatterIntensity, 0.2f, 0.0f, 0.0f);
+            }
+
+            return Vector4.zero;
         }
 
         private static Vector4 BuildAmbientProbeInputScale(Color tint, float exposure)

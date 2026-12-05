@@ -57,6 +57,49 @@ namespace VividRP.Runtime.RenderPass.Core
         internal static ReferencedPathTracingGlobalFogState Resolve(
             VividVolumetricFogVolume volume = null)
         {
+            if (volume == null)
+            {
+                var ueHeightFog = VividEnvironmentSceneRegistry.ResolveExponentialHeightFog(null);
+                if (ueHeightFog != null)
+                {
+                    // Convert UE5 ExponentialHeightFog + VolumetricFog to path-traced homogeneous-exponential medium:
+                    // density(y) = PrimaryDensityPerMeter * 0.5 * ExtinctionScale * exp(-(PrimaryHeightFalloffPerMeter * ln2) * (y - baseHeight))
+                    const float matchHeightFogFactor = 0.5f;
+                    var ueExtinction = SanitizeNonNegative(
+                        ueHeightFog.PrimaryDensityPerMeter * matchHeightFogFactor * ueHeightFog.volumetricFogExtinctionScale);
+                    var ueMaxDistance = ueHeightFog.enableVolumetricFog
+                        ? SanitizeNonNegative(ueHeightFog.volumetricFogViewDistanceMeters)
+                        : SanitizeNonNegative(ueHeightFog.endDistanceMeters > 0.0f ? ueHeightFog.endDistanceMeters : 5000.0f);
+                    if (ueExtinction <= 0.0f || ueMaxDistance <= 0.0f)
+                        return Disabled;
+
+                    var ueAlbedo = ueHeightFog.volumetricFogAlbedo.linear;
+                    var ueScatAlbedo = new Vector3(
+                        SanitizeUnit(ueAlbedo.r),
+                        SanitizeUnit(ueAlbedo.g),
+                        SanitizeUnit(ueAlbedo.b));
+                    var ueBaseHeight = SanitizeFinite(ueHeightFog.PrimaryHeightMeters);
+                    var ueRcpScaleHeight = Mathf.Max(
+                        SanitizeNonNegative(ueHeightFog.PrimaryHeightFalloffPerMeter * Mathf.Log(2.0f)),
+                        1e-6f);
+                    var ueSkyLight = VividEnvironmentSceneRegistry.ResolveSkyLight(null);
+                    var ueSkyDimmer = ueSkyLight != null
+                        ? Mathf.Clamp01(SanitizeFinite(ueSkyLight.volumetricScatteringIntensity))
+                        : 1.0f;
+
+                    return new ReferencedPathTracingGlobalFogState(
+                        true,
+                        ueScatAlbedo,
+                        ueExtinction,
+                        ueBaseHeight,
+                        ueRcpScaleHeight,
+                        ueMaxDistance,
+                        Mathf.Clamp(SanitizeFinite(ueHeightFog.volumetricFogScatteringDistribution), -0.95f, 0.95f),
+                        false,
+                        ueSkyDimmer);
+                }
+            }
+
             volume ??=
                 VividVolumeManagerUtility.GetVolumetricFogVolume();
             if (volume == null || !volume.IsActive())

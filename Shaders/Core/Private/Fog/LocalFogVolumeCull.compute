@@ -1,0 +1,174 @@
+// UE 5.7.4 LocalFogVolumeTiledCulling.usf (SHA256: A40E5A93714C56A8) adapted for Unity VividRP.
+// Culls spherical LocalFogVolume instances per 128x128 screen tile using exact tile frustum planes
+// derived from _FogUnjitteredClipToRelWorld (API-agnostic Y orientation) + optional HZB occlusion test.
+
+#pragma use_dxc
+#pragma kernel LocalFogVolumeTiledCullingCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividLocalFogVolumeCommon.hlsl"
+
+StructuredBuffer<float4> _LocalFogVolumeCullingSpheres; // xyz = centerRelCamMeters, w = radiusMeters
+Texture2D<float> _LocalFogVolumeHzbTexture;
+RWTexture2DArray<uint> _LocalFogVolumeTileDataUAV;
+
+float3 ReconstructTileCornerRayRelWS(float2 screenUV)
+{
+    float2 ndcXY = screenUV * 2.0f - 1.0f;
+#if UNITY_UV_STARTS_AT_TOP
+    ndcXY.y = -ndcXY.y;
+#endif
+    float4 farClip = float4(ndcXY, UNITY_RAW_FAR_CLIP_VALUE, 1.0f);
+    float4 farRelWS = mul(_FogUnjitteredClipToRelWorld, farClip);
+    return normalize(farRelWS.xyz / max(abs(farRelWS.w), 1e-6f));
+}
+
+bool IsSphereVisibleAgainstHzb(float3 centerRelCam, float radius)
+{
+    if (_LfvBehaviorParams.w <= 0.5f || _LfvDirLightColor.w <= 0.5f)
+        return true;
+
+    // If camera is inside or very near the sphere, conservatively keep it visible.
+    float distCenter = length(centerRelCam);
+    if (distCenter <= radius + _LfvDirLightDir.w * 2.0f)
+        return true;
+
+    // Project sphere 8 AABB corners into clip space to compute screen rect + nearest depth.
+    float2 uvMin = float2(1.0f, 1.0f);
+    float2 uvMax = float2(0.0f, 0.0f);
+#if UNITY_REVERSED_Z
+    float nearestDeviceZ = 0.0f;
+#else
+    float nearestDeviceZ = 1.0f;
+#endif
+
+    [unroll]
+    for (int cx = -1; cx <= 1; cx += 2)
+    {
+        [unroll]
+        for (int cy = -1; cy <= 1; cy += 2)
+        {
+            [unroll]
+            for (int cz = -1; cz <= 1; cz += 2)
+            {
+                float3 corner = centerRelCam + float3((float)cx, (float)cy, (float)cz) * radius;
+                float4 clip = mul(_FogUnjitteredRelWorldToClip, float4(corner, 1.0f));
+                if (clip.w <= 1e-4f)
+                    return true; // Straddles near plane -> conservatively visible
+
+                float3 ndc = clip.xyz / clip.w;
+                float2 uv = ndc.xy * 0.5f + 0.5f;
+            #if UNITY_UV_STARTS_AT_TOP
+                uv.y = 1.0f - uv.y;
+            #endif
+                uvMin = min(uvMin, uv);
+                uvMax = max(uvMax, uv);
+            #if UNITY_REVERSED_Z
+                nearestDeviceZ = max(nearestDeviceZ, ndc.z);
+            #else
+                nearestDeviceZ = min(nearestDeviceZ, ndc.z);
+            #endif
+            }
+        }
+    }
+
+    uvMin = saturate(uvMin);
+    uvMax = saturate(uvMax);
+    if (uvMin.x >= uvMax.x || uvMin.y >= uvMax.y)
+        return false;
+
+    uint hzbW, hzbH;
+    _LocalFogVolumeHzbTexture.GetDimensions(hzbW, hzbH);
+    if (hzbW == 0u || hzbH == 0u)
+        return true;
+
+    float2 rectPixels = (uvMax - uvMin) * float2((float)hzbW, (float)hzbH);
+    float maxExtent = max(rectPixels.x, rectPixels.y);
+    float mip = clamp(ceil(log2(max(maxExtent, 1.0f))), 0.0f, max(_LfvDirLightColor.w - 1.0f, 0.0f));
+
+    // Sample 4 corners of the screen rect in HZB.
+    float d00 = _LocalFogVolumeHzbTexture.SampleLevel(sampler_PointClamp, float2(uvMin.x, uvMin.y), mip);
+    float d10 = _LocalFogVolumeHzbTexture.SampleLevel(sampler_PointClamp, float2(uvMax.x, uvMin.y), mip);
+    float d01 = _LocalFogVolumeHzbTexture.SampleLevel(sampler_PointClamp, float2(uvMin.x, uvMax.y), mip);
+    float d11 = _LocalFogVolumeHzbTexture.SampleLevel(sampler_PointClamp, float2(uvMax.x, uvMax.y), mip);
+
+#if UNITY_REVERSED_Z
+    // Farthest scene depth in rect is the minimum reversed-Z value.
+    float farthestSceneZ = min(min(d00, d10), min(d01, d11));
+    return nearestDeviceZ >= farthestSceneZ;
+#else
+    float farthestSceneZ = max(max(d00, d10), max(d01, d11));
+    return nearestDeviceZ <= farthestSceneZ;
+#endif
+}
+
+[numthreads(8, 8, 1)]
+void LocalFogVolumeTiledCullingCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 tileCoord = dispatchThreadId.xy;
+    uint2 tileRes = uint2((uint)_LfvTileParams.x, (uint)_LfvTileParams.y);
+    if (any(tileCoord >= tileRes))
+        return;
+
+    uint instanceCount = min((uint)_LfvTileParams.w, VIVID_LFV_MAX_INSTANCES_PER_TILE);
+    if (instanceCount == 0u)
+    {
+        _LocalFogVolumeTileDataUAV[uint3(tileCoord, 0u)] = 0u;
+        return;
+    }
+
+    float tilePixelSize = max(_LfvTileParams.z, 1.0f);
+    float2 minUV = saturate((float2(tileCoord) * tilePixelSize) * _VolFogViewportSize.zw);
+    float2 maxUV = saturate(((float2(tileCoord) + 1.0f) * tilePixelSize) * _VolFogViewportSize.zw);
+
+    // 4 corner rays of the tile in camera-relative world space (origin = 0).
+    float3 r00 = ReconstructTileCornerRayRelWS(float2(minUV.x, minUV.y)); // top-left
+    float3 r10 = ReconstructTileCornerRayRelWS(float2(maxUV.x, minUV.y)); // top-right
+    float3 r01 = ReconstructTileCornerRayRelWS(float2(minUV.x, maxUV.y)); // bottom-left
+    float3 r11 = ReconstructTileCornerRayRelWS(float2(maxUV.x, maxUV.y)); // bottom-right
+    float3 centerRay = normalize(r00 + r10 + r01 + r11);
+
+    // Construct 4 inward-facing tile side plane normals (guaranteeing dot(normal, centerRay) >= 0).
+    float3 nLeft = normalize(cross(r00, r01));
+    if (dot(nLeft, centerRay) < 0.0f) nLeft = -nLeft;
+
+    float3 nRight = normalize(cross(r11, r10));
+    if (dot(nRight, centerRay) < 0.0f) nRight = -nRight;
+
+    float3 nTop = normalize(cross(r10, r00));
+    if (dot(nTop, centerRay) < 0.0f) nTop = -nTop;
+
+    float3 nBottom = normalize(cross(r01, r11));
+    if (dot(nBottom, centerRay) < 0.0f) nBottom = -nBottom;
+
+    float3 camFwd = _FogCameraForwardWS.xyz;
+    float nearPlane = _LfvDirLightDir.w;
+
+    uint visibleCount = 0u;
+    [loop]
+    for (uint i = 0u; i < instanceCount; ++i)
+    {
+        float4 sphere = _LocalFogVolumeCullingSpheres[i];
+        float3 c = sphere.xyz;
+        float r = sphere.w;
+
+        // Near plane check + 4 tile frustum side plane checks (inward normals -> outside if dot(n, c) < -r).
+        bool outside =
+            (dot(camFwd, c) + r < nearPlane) ||
+            (dot(nLeft,   c) < -r) ||
+            (dot(nRight,  c) < -r) ||
+            (dot(nTop,    c) < -r) ||
+            (dot(nBottom, c) < -r);
+
+        if (!outside && !IsSphereVisibleAgainstHzb(c, r))
+            outside = true;
+
+        if (!outside && visibleCount < VIVID_LFV_MAX_INSTANCES_PER_TILE)
+        {
+            _LocalFogVolumeTileDataUAV[uint3(tileCoord, 1u + visibleCount)] = i;
+            visibleCount++;
+        }
+    }
+
+    _LocalFogVolumeTileDataUAV[uint3(tileCoord, 0u)] = visibleCount;
+}

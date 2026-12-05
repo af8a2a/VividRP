@@ -19,7 +19,7 @@ namespace VividRP.Runtime
     
 
     [Serializable]
-    [VolumeComponentMenu("Sky/Physically Based Sky")]
+    [VolumeComponentMenu("VividRP/Deprecated (Legacy HDRP)/Physically Based Sky")]
     public sealed class PhysicallyBasedSkyVolume : VolumeComponent
     {
         private const float DefaultEarthRadius = 6.3781f * 1000000.0f;

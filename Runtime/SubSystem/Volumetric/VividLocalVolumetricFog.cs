@@ -279,7 +279,7 @@ namespace VividRP.Runtime
     }
 
     [ExecuteAlways]
-    [AddComponentMenu("Rendering/Local Volumetric Fog")]
+    [AddComponentMenu("VividRP/Deprecated (Legacy HDRP)/Local Volumetric Fog")]
     [Icon("Packages/com.unity.render-pipelines.core/Editor/Icons/Processed/LocalVolumetricFog Icon.asset")]
     public sealed class VividLocalVolumetricFog : MonoBehaviour, IBoundProxyProvider, IBoundProxyWorldDataProvider, ISerializationCallbackReceiver
     {

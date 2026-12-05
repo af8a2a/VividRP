@@ -112,6 +112,7 @@ namespace VividRP.Editor
 
         public override void OnInspectorGUI()
         {
+            VividEnvironmentMigrationUtility.DrawLegacyDeprecationBanner("PhysicallyBasedSkyVolume", "VividSkyAtmosphere + VividSkyLight");
             var hasCustomMaterial = HasCustomMaterial();
             var isSimpleEarth = IsSimpleEarth();
             var isCustomPlanet = IsCustomPlanet();

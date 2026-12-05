@@ -96,8 +96,9 @@
 | [AmbientOcclusion.md](AmbientOcclusion.md) | `Ambient Occlusion` Volume 组件：XeGTAO 与 FidelityFX CACAO 双后端切换、质量档位（0–4 自适应重要性采样）与瞬态资源说明 |
 | [FFTBloom.md](FFTBloom.md) | `BloomPass` 的 `Convolution FFT` 模式：2 的幂频域构造、Wave32/Wave64 与 LDS 兼容路径、频谱核缓存与性能边界 |
 | [LocalExposure.md](LocalExposure.md) | 基于双边网格（64×64 tile × 32 亮度切片）的 `LocalExposurePass` 后处理管线顺序、作用范围与 Volume 参数 |
-| [SkySystemRoadmap.md](SkySystemRoadmap.md) | 天空系统现状、GPU-only 漫反射/镜面反射 IBL 卷积、对照 HDRP 的关键差距及分阶段演进路线 |
-| [PhysicallyBasedSkyHdrpGapInventory.md](PhysicallyBasedSkyHdrpGapInventory.md) | Physically Based Sky 相对 HDRP 17.5 的现存兼容层、预计算缓存差异、天体数据源与待收口风险信号清单 |
+| [SkyAtmosphereAndVolumetricFogUEArchitecture.md](SkyAtmosphereAndVolumetricFogUEArchitecture.md) | 参考 UE 5.7.4 重构 `SkyAtmosphere` / `SkyLight` / `ExponentialHeightFog` / `VolumetricFog` / `LocalFogVolume` 的权威架构、组件契约、单位适配规范与分阶段路线 |
+| [SkySystemRoadmap.md](SkySystemRoadmap.md) | （历史）旧版基于 HDRP 参考的天空系统路线图与阶段记录 |
+| [PhysicallyBasedSkyHdrpGapInventory.md](PhysicallyBasedSkyHdrpGapInventory.md) | （历史）旧版 Physically Based Sky 相对 HDRP 17.5 的兼容层与差距清单 |
 
 ### 7. 环境配置、调试工具与升级记录
 

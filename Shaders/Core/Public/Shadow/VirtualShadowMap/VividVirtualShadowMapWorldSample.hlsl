@@ -16,8 +16,14 @@ int _VSMWorldPageSize;
 int _VSMWorldPagesPerAxis;
 int _VSMWorldVirtualResolution;
 
-float VividSampleDirectionalVSMWorldSpace(float3 positionWS, float3 normalWS, float normalBiasScale)
+float VividSampleDirectionalVSMWorldSpaceChecked(
+    float3 positionWS,
+    float3 normalWS,
+    float normalBiasScale,
+    float depthBias,
+    out bool outHitFineVsm)
 {
+    outHitFineVsm = false;
     if (_VSMWorldSampleEnabled == 0 || _VSMWorldProjectionCount <= 0 || _VSMWorldVirtualResolution <= 0)
         return 1.0;
 
@@ -47,11 +53,27 @@ float VividSampleDirectionalVSMWorldSpace(float3 positionWS, float3 normalWS, fl
 
         uint2 physicalTexel = VividVSMPageTableAddress(entry) * pageSize + (vTexel % pageSize);
         uint storedDepthBits = _VSMWorldPhysicalPagePool.Load(int4(physicalTexel, VIVID_VSM_FINAL_DEPTH_SLICE, 0));
-        uint receiverDepthBits = asuint(saturate(uvz.z + (1.0 / 65536.0)));
+        // Receiver-masked pages skip unrequested 16x16 cells (leaving depth cleared to 0).
+        // Fall through to coarser clipmap levels so mid-air volume samples do not leak false sunlight.
+        if (storedDepthBits == 0u && (proj.meta.y & VIVID_VSM_PROJ_FLAG_USE_RECEIVER_MASK) != 0u)
+            continue;
+
+        outHitFineVsm = (proj.meta.y & VIVID_VSM_PROJ_FLAG_IS_COARSE_CLIP_LEVEL) == 0u;
+        uint receiverDepthBits = asuint(saturate(uvz.z + depthBias));
         return receiverDepthBits >= storedDepthBits ? 1.0 : 0.0;
     }
 
     return 1.0;
+}
+
+float VividSampleDirectionalVSMWorldSpace(
+    float3 positionWS,
+    float3 normalWS,
+    float normalBiasScale,
+    float depthBias = (1.0 / 65536.0))
+{
+    bool unusedFineVsm;
+    return VividSampleDirectionalVSMWorldSpaceChecked(positionWS, normalWS, normalBiasScale, depthBias, unusedFineVsm);
 }
 
 #endif

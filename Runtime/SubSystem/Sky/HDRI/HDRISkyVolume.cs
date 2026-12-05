@@ -5,7 +5,7 @@ using UnityEngine.Rendering;
 namespace VividRP.Runtime
 {
     [Serializable]
-    [VolumeComponentMenu("VividRP/HDRI Sky")]
+    [VolumeComponentMenu("VividRP/Deprecated (Legacy HDRP)/HDRI Sky")]
     public sealed class HDRISkyVolume : VolumeComponent
     {
         public NoInterpCubemapParameter skyCubemap = new(null);

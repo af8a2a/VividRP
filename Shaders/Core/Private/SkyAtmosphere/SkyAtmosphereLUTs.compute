@@ -1,0 +1,590 @@
+// Verbatim logic port of UE 5.7.4 SkyAtmosphere.usf LUT generation kernels (SHA256: 18CF356B47349BF6):
+//   - RenderTransmittanceLutCS (256x64)
+//   - RenderMultiScatteredLuminanceLutCS (32x32)
+//   - RenderDistantSkyLightLutCS (1x1 StructuredBuffer, 8x8=64 uniform sphere reduction)
+//   - RenderSkyViewLutCS (192x104, local SkyViewLutReferential Z-up)
+//   - RenderCameraAerialPerspectiveVolumeCS (32x32x16, squared depth distribution, BelowHorizon/UnderGround fixup)
+//
+// Deviation Log vs UE 5.7.4 SkyAtmosphere.usf:
+// - World unit is meters (VIVID_M_TO_SKY_UNIT = 0.001f); PlanetCenter is camera-relative meters (Unity Y-up).
+// - RenderSkyViewLutCS & RenderCameraAerialPerspectiveVolumeCS multiply radiance by VividGetPreExposure();
+//   Transmittance / MultiScattering / DistantSkyLight LUTs remain un-exposed (OutputPreExposure = 1.0), matching UE VIEWDATA_AVAILABLE == 0.
+// - In RenderSkyViewLutCS, converting local Z-up direction back to world space uses mul(localDir, LocalReferential)
+//   because Unity column-major float3x3 stores Forward/Left/Up in rows.
+// - Optional directional VSM shadow sampling uses VividSampleDirectionalVSMWorldSpace when _SkyAtmosSampleOpaqueShadow > 0.
+
+#pragma use_dxc
+#pragma kernel RenderTransmittanceLutCS
+#pragma kernel RenderMultiScatteredLuminanceLutCS
+#pragma kernel RenderDistantSkyLightLutCS
+#pragma kernel RenderSkyViewLutCS
+#pragma kernel RenderCameraAerialPerspectiveVolumeCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividSkyAtmosphereCommon.hlsl"
+
+#define VIVID_DEFAULT_SAMPLE_OFFSET 0.3f
+
+Texture2D<float4> _TransmittanceLutTexture;
+Texture2D<float4> _MultiScatteredLuminanceLutTexture;
+StructuredBuffer<float4> _UniformSphereSamplesBuffer;
+
+RWTexture2D<float4> _TransmittanceLutUAV;
+RWTexture2D<float4> _MultiScatteredLuminanceLutUAV;
+RWStructuredBuffer<float4> _DistantSkyLightLutUAV;
+RWTexture2D<float4> _SkyViewLutUAV;
+RWTexture3D<float4> _CameraAerialPerspectiveVolumeUAV;
+
+float _SkyAtmosHighQualityMultiScattering;
+
+struct VividSingleScatteringResult
+{
+    float3 L;
+    float3 OpticalDepth;
+    float3 Transmittance;
+    float3 MultiScatAs1;
+};
+
+struct VividSamplingSetup
+{
+    bool VariableSampleCount;
+    float SampleCountIni;
+    float MinSampleCount;
+    float MaxSampleCount;
+    float DistanceToSampleCountMaxInv;
+};
+
+bool VividMoveToTopAtmosphere(inout float3 WorldPos, in float3 WorldDir, in float AtmosphereTopRadius)
+{
+    float ViewHeight = length(WorldPos);
+    if (ViewHeight > AtmosphereTopRadius)
+    {
+        float TTop = VividRaySphereIntersectNearest(WorldPos, WorldDir, float3(0.0f, 0.0f, 0.0f), AtmosphereTopRadius);
+        if (TTop >= 0.0f)
+        {
+            float3 UpVector = WorldPos / ViewHeight;
+            float3 UpOffset = UpVector * -VIVID_PLANET_RADIUS_OFFSET;
+            WorldPos = WorldPos + WorldDir * TTop + UpOffset;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float3 VividGetMultipleScattering(float3 WorldPosKm, float ViewZenithCosAngle)
+{
+    float2 UV = saturate(float2(
+        ViewZenithCosAngle * 0.5f + 0.5f,
+        (length(WorldPosKm) - VIVID_ATMOS_BOTTOM_RADIUS_KM) / max(VIVID_ATMOS_TOP_RADIUS_KM - VIVID_ATMOS_BOTTOM_RADIUS_KM, 1e-6f)));
+    return _MultiScatteredLuminanceLutTexture.SampleLevel(sampler_LinearClamp, UV, 0.0f).rgb;
+}
+
+float3 VividGetTransmittanceSample(in float LightZenithCosAngle, in float PHeight)
+{
+    float2 UV;
+    VividGetTransmittanceLutUvs(PHeight, LightZenithCosAngle, VIVID_ATMOS_BOTTOM_RADIUS_KM, VIVID_ATMOS_TOP_RADIUS_KM, UV);
+    return _TransmittanceLutTexture.SampleLevel(sampler_LinearClamp, UV, 0.0f).rgb;
+}
+
+// Verbatim core integration loop from UE 5.7.4 SkyAtmosphere.usf:443-841.
+VividSingleScatteringResult VividIntegrateSingleScatteredLuminance(
+    in float3 WorldPos,
+    in float3 WorldDir,
+    in bool Ground,
+    in VividSamplingSetup Sampling,
+    in bool MieRayPhase,
+    in bool SampleMultiScattering,
+    in bool SampleTransmittanceLut,
+    in bool SecondLightEnabled,
+    in float OutputPreExposure,
+    in float3 Light0Dir,
+    in float3 Light1Dir,
+    in float3 Light0Illuminance,
+    in float3 Light1Illuminance,
+    in float AerialPerspectiveViewDistanceScale,
+    in float tMaxMax)
+{
+    VividSingleScatteringResult Result;
+    Result.L = 0.0f;
+    Result.OpticalDepth = 0.0f;
+    Result.Transmittance = 1.0f;
+    Result.MultiScatAs1 = 0.0f;
+
+    if (dot(WorldPos, WorldPos) <= VIVID_ATMOS_BOTTOM_RADIUS_KM * VIVID_ATMOS_BOTTOM_RADIUS_KM)
+    {
+        return Result;
+    }
+
+    const float3 PlanetO = float3(0.0f, 0.0f, 0.0f);
+    float tMax = 0.0f;
+    float tBottom = 0.0f;
+    float2 SolB = VividRayIntersectSphere(WorldPos, WorldDir, float4(PlanetO, VIVID_ATMOS_BOTTOM_RADIUS_KM));
+    float2 SolT = VividRayIntersectSphere(WorldPos, WorldDir, float4(PlanetO, VIVID_ATMOS_TOP_RADIUS_KM));
+
+    const bool bNoBotIntersection = all(SolB < 0.0f);
+    const bool bNoTopIntersection = all(SolT < 0.0f);
+    if (bNoTopIntersection)
+    {
+        return Result;
+    }
+    else if (bNoBotIntersection)
+    {
+        tMax = max(SolT.x, SolT.y);
+    }
+    else
+    {
+        tBottom = max(0.0f, min(SolB.x, SolB.y));
+        tMax = tBottom;
+    }
+
+    tMax = min(tMax, tMaxMax);
+
+    float SampleCount = Sampling.SampleCountIni;
+    float SampleCountFloor = Sampling.SampleCountIni;
+    float tMaxFloor = tMax;
+    if (Sampling.VariableSampleCount)
+    {
+        SampleCount = lerp(Sampling.MinSampleCount, Sampling.MaxSampleCount, saturate(tMax * Sampling.DistanceToSampleCountMaxInv));
+        SampleCountFloor = floor(SampleCount);
+        tMaxFloor = tMax * SampleCountFloor / max(SampleCount, 1.0f);
+    }
+    float dt = tMax / max(SampleCount, 1.0f);
+
+    const float uniformPhase = 1.0f / (4.0f * PI);
+    float cosTheta0 = dot(Light0Dir, WorldDir);
+    float MiePhaseValueLight0 = VividHenyeyGreensteinPhase(VIVID_ATMOS_MIE_PHASE_G, -cosTheta0);
+    float RayleighPhaseValueLight0 = VividRayleighPhase(cosTheta0);
+
+    float MiePhaseValueLight1 = 0.0f;
+    float RayleighPhaseValueLight1 = 0.0f;
+    if (SecondLightEnabled)
+    {
+        float cosTheta1 = dot(Light1Dir, WorldDir);
+        MiePhaseValueLight1 = VividHenyeyGreensteinPhase(VIVID_ATMOS_MIE_PHASE_G, -cosTheta1);
+        RayleighPhaseValueLight1 = VividRayleighPhase(cosTheta1);
+    }
+
+    float3 L = 0.0f;
+    float3 Throughput = 1.0f;
+    float3 OpticalDepth = 0.0f;
+    float t = 0.0f;
+
+    float3 ExposedLight0Illuminance = Light0Illuminance * OutputPreExposure;
+    float3 ExposedLight1Illuminance = Light1Illuminance * OutputPreExposure;
+
+    [loop]
+    for (float SampleI = 0.0f; SampleI < SampleCount; SampleI += 1.0f)
+    {
+        if (Sampling.VariableSampleCount)
+        {
+            float t0 = SampleI / max(SampleCountFloor, 1.0f);
+            float t1 = (SampleI + 1.0f) / max(SampleCountFloor, 1.0f);
+            t0 = t0 * t0;
+            t1 = t1 * t1;
+            t0 = tMaxFloor * t0;
+            t1 = (t1 > 1.0f) ? tMax : (tMaxFloor * t1);
+            t = t0 + (t1 - t0) * VIVID_DEFAULT_SAMPLE_OFFSET;
+            dt = t1 - t0;
+        }
+        else
+        {
+            t = tMax * (SampleI + VIVID_DEFAULT_SAMPLE_OFFSET) / max(SampleCount, 1.0f);
+        }
+
+        float3 P = WorldPos + t * WorldDir;
+        float PHeight = length(P);
+
+        VividMediumSampleRGB Medium = VividSampleAtmosphereMediumRGB(P);
+        const float3 SampleOpticalDepth = Medium.Extinction * dt * AerialPerspectiveViewDistanceScale;
+        const float3 SampleTransmittance = exp(-SampleOpticalDepth);
+        OpticalDepth += SampleOpticalDepth;
+
+        const float3 UpVector = P / max(PHeight, 1e-6f);
+        float Light0ZenithCosAngle = dot(Light0Dir, UpVector);
+        float3 TransmittanceToLight0 = SampleTransmittanceLut ? VividGetTransmittanceSample(Light0ZenithCosAngle, PHeight) : 1.0f;
+
+        float3 PhaseTimesScattering0 = MieRayPhase
+            ? (Medium.ScatteringMie * MiePhaseValueLight0 + Medium.ScatteringRay * RayleighPhaseValueLight0)
+            : (Medium.Scattering * uniformPhase);
+
+        float3 MultiScatteredLuminance0 = SampleMultiScattering ? VividGetMultipleScattering(P, Light0ZenithCosAngle) : 0.0f;
+
+        float tPlanet0 = VividRaySphereIntersectNearest(P, Light0Dir, PlanetO + VIVID_PLANET_RADIUS_OFFSET * UpVector, VIVID_ATMOS_BOTTOM_RADIUS_KM);
+        float PlanetShadow0 = tPlanet0 >= 0.0f ? 0.0f : 1.0f;
+
+        float3 S = ExposedLight0Illuminance * (PlanetShadow0 * TransmittanceToLight0 * PhaseTimesScattering0 + MultiScatteredLuminance0 * Medium.Scattering);
+
+        if (SecondLightEnabled)
+        {
+            float Light1ZenithCosAngle = dot(Light1Dir, UpVector);
+            float3 TransmittanceToLight1 = SampleTransmittanceLut ? VividGetTransmittanceSample(Light1ZenithCosAngle, PHeight) : 1.0f;
+            float3 PhaseTimesScattering1 = MieRayPhase
+                ? (Medium.ScatteringMie * MiePhaseValueLight1 + Medium.ScatteringRay * RayleighPhaseValueLight1)
+                : (Medium.Scattering * uniformPhase);
+            float3 MultiScatteredLuminance1 = SampleMultiScattering ? VividGetMultipleScattering(P, Light1ZenithCosAngle) : 0.0f;
+            float tPlanet1 = VividRaySphereIntersectNearest(P, Light1Dir, PlanetO + VIVID_PLANET_RADIUS_OFFSET * UpVector, VIVID_ATMOS_BOTTOM_RADIUS_KM);
+            float PlanetShadow1 = tPlanet1 >= 0.0f ? 0.0f : 1.0f;
+
+            S += ExposedLight1Illuminance * (PlanetShadow1 * TransmittanceToLight1 * PhaseTimesScattering1 + MultiScatteredLuminance1 * Medium.Scattering);
+        }
+
+        const float3 SafeMediumExtinction = max(Medium.Extinction, 1.0e-9f);
+        // UE MULTI_SCATTERING_POWER_SERIE == 0 path (exact default in SkyAtmosphere.usf:780-784).
+        Result.MultiScatAs1 += Throughput * Medium.Scattering * 1.0f * dt;
+
+        // Frostbite energy-conserving segment integration (SkyAtmosphere.usf:798-804).
+        float3 Sint = (S - S * SampleTransmittance) / SafeMediumExtinction;
+        L += Throughput * Sint;
+        Throughput *= SampleTransmittance;
+    }
+
+    if (Ground && tMax == tBottom)
+    {
+        float3 P = WorldPos + tBottom * WorldDir;
+        float PHeight = length(P);
+        const float3 UpVector = P / max(PHeight, 1e-6f);
+        float Light0ZenithCosAngle = dot(Light0Dir, UpVector);
+        float3 TransmittanceToLight0 = SampleTransmittanceLut ? VividGetTransmittanceSample(Light0ZenithCosAngle, PHeight) : 1.0f;
+        const float NdotL0 = saturate(dot(UpVector, Light0Dir));
+        L += Light0Illuminance * TransmittanceToLight0 * Throughput * NdotL0 * VIVID_ATMOS_GROUND_ALBEDO / PI;
+
+        if (SecondLightEnabled)
+        {
+            float Light1ZenithCosAngle = dot(Light1Dir, UpVector);
+            float3 TransmittanceToLight1 = SampleTransmittanceLut ? VividGetTransmittanceSample(Light1ZenithCosAngle, PHeight) : 1.0f;
+            const float NdotL1 = saturate(dot(UpVector, Light1Dir));
+            L += Light1Illuminance * TransmittanceToLight1 * Throughput * NdotL1 * VIVID_ATMOS_GROUND_ALBEDO / PI;
+        }
+    }
+
+    Result.L = L;
+    Result.OpticalDepth = OpticalDepth;
+    Result.Transmittance = Throughput;
+    return Result;
+}
+
+////////////////////////////////////////////////////////////
+// 1. Transmittance LUT (256x64)
+////////////////////////////////////////////////////////////
+[numthreads(8, 8, 1)]
+void RenderTransmittanceLutCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = (uint2)_SkyAtmosTransmittanceLutSize.xy;
+    if (ThreadId.x >= Size.x || ThreadId.y >= Size.y)
+        return;
+
+    float2 PixPos = float2(ThreadId.xy) + 0.5f;
+    float2 UV = PixPos * _SkyAtmosTransmittanceLutSize.zw;
+
+    float ViewHeight;
+    float ViewZenithCosAngle;
+    VividFromTransmittanceLutUVs(ViewHeight, ViewZenithCosAngle, VIVID_ATMOS_BOTTOM_RADIUS_KM, VIVID_ATMOS_TOP_RADIUS_KM, UV);
+
+    float3 WorldPos = float3(0.0f, 0.0f, ViewHeight);
+    float3 WorldDir = float3(0.0f, sqrt(max(0.0f, 1.0f - ViewZenithCosAngle * ViewZenithCosAngle)), ViewZenithCosAngle);
+
+    VividSamplingSetup Sampling = (VividSamplingSetup)0;
+    Sampling.VariableSampleCount = false;
+    Sampling.SampleCountIni = max(1.0f, _SkyAtmosSampleCounts0.x);
+
+    VividSingleScatteringResult ss = VividIntegrateSingleScatteredLuminance(
+        WorldPos, WorldDir,
+        false, Sampling, false, false, false, false, 1.0f,
+        float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f),
+        0.0f, 0.0f,
+        1.0f, 9000000.0f);
+
+    float3 transmittance = exp(-ss.OpticalDepth);
+    _TransmittanceLutUAV[ThreadId.xy] = float4(transmittance, 1.0f);
+}
+
+////////////////////////////////////////////////////////////
+// 2. Multi-Scattering LUT (32x32)
+////////////////////////////////////////////////////////////
+[numthreads(8, 8, 1)]
+void RenderMultiScatteredLuminanceLutCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = (uint2)_SkyAtmosMultiScatLutSize.xy;
+    if (ThreadId.x >= Size.x || ThreadId.y >= Size.y)
+        return;
+
+    float2 PixPos = float2(ThreadId.xy) + 0.5f;
+    float CosLightZenithAngle = (PixPos.x * _SkyAtmosMultiScatLutSize.z) * 2.0f - 1.0f;
+    float3 LightDir = float3(0.0f, sqrt(saturate(1.0f - CosLightZenithAngle * CosLightZenithAngle)), CosLightZenithAngle);
+    float ViewHeight = VIVID_ATMOS_BOTTOM_RADIUS_KM + (PixPos.y * _SkyAtmosMultiScatLutSize.w) * (VIVID_ATMOS_TOP_RADIUS_KM - VIVID_ATMOS_BOTTOM_RADIUS_KM);
+
+    float3 WorldPos = float3(0.0f, 0.0f, ViewHeight);
+    const float3 NullLightDirection = float3(0.0f, 0.0f, 1.0f);
+    const float3 NullLightIlluminance = 0.0f;
+    const float3 OneIlluminance = 1.0f;
+
+    VividSamplingSetup Sampling = (VividSamplingSetup)0;
+    Sampling.VariableSampleCount = false;
+    Sampling.SampleCountIni = max(1.0f, _SkyAtmosSampleCounts0.y);
+
+    const float SphereSolidAngle = 4.0f * PI;
+    const float IsotropicPhase = 1.0f / SphereSolidAngle;
+
+    float3 IntegratedIlluminance = 0.0f;
+    float3 MultiScatAs1 = 0.0f;
+
+    if (_SkyAtmosHighQualityMultiScattering > 0.5f)
+    {
+        uint sampleCount = max(1u, (uint)_SkyAtmosSampleCounts2.z);
+        [loop]
+        for (uint s = 0u; s < sampleCount; ++s)
+        {
+            VividSingleScatteringResult r0 = VividIntegrateSingleScatteredLuminance(
+                WorldPos, _UniformSphereSamplesBuffer[s].xyz,
+                true, Sampling, false, false, true, false, 1.0f,
+                LightDir, NullLightDirection, OneIlluminance, NullLightIlluminance,
+                1.0f, 9000000.0f);
+            IntegratedIlluminance += r0.L;
+            MultiScatAs1 += r0.MultiScatAs1;
+        }
+        const float InvCount = 1.0f / (float)sampleCount;
+        IntegratedIlluminance *= SphereSolidAngle * InvCount;
+        MultiScatAs1 *= InvCount;
+    }
+    else
+    {
+        // Exact UE 5.7.4 default 2-direction approximation (SkyAtmosphere.usf:1249-1256).
+        const float3 WorldDir = float3(0.0f, 0.0f, 1.0f);
+        VividSingleScatteringResult r0 = VividIntegrateSingleScatteredLuminance(
+            WorldPos, WorldDir,
+            true, Sampling, false, false, true, false, 1.0f,
+            LightDir, NullLightDirection, OneIlluminance, NullLightIlluminance,
+            1.0f, 9000000.0f);
+        VividSingleScatteringResult r1 = VividIntegrateSingleScatteredLuminance(
+            WorldPos, -WorldDir,
+            true, Sampling, false, false, true, false, 1.0f,
+            LightDir, NullLightDirection, OneIlluminance, NullLightIlluminance,
+            1.0f, 9000000.0f);
+
+        IntegratedIlluminance = (SphereSolidAngle * 0.5f) * (r0.L + r1.L);
+        MultiScatAs1 = 0.5f * (r0.MultiScatAs1 + r1.MultiScatAs1);
+    }
+
+    float3 InScatteredLuminance = IntegratedIlluminance * IsotropicPhase;
+    // Exact UE 5.7.4 5th-order power series (SkyAtmosphere.usf:1296-1299).
+    float3 MultiScatAs1SQR = MultiScatAs1 * MultiScatAs1;
+    float3 L = InScatteredLuminance * (1.0f + MultiScatAs1 + MultiScatAs1SQR + MultiScatAs1 * MultiScatAs1SQR + MultiScatAs1SQR * MultiScatAs1SQR);
+
+    _MultiScatteredLuminanceLutUAV[ThreadId.xy] = float4(L * VIVID_ATMOS_MULTISCAT_FACTOR, 1.0f);
+}
+
+////////////////////////////////////////////////////////////
+// 3. Distant Sky Light LUT (1x1 StructuredBuffer via 8x8=64 reduction)
+////////////////////////////////////////////////////////////
+groupshared float3 gs_SkyLuminanceSamples[64];
+
+[numthreads(8, 8, 1)]
+void RenderDistantSkyLightLutCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+    const uint LinearIndex = ThreadId.y * 8u + ThreadId.x;
+    float3 SamplePos = float3(0.0f, 0.0f, VIVID_ATMOS_BOTTOM_RADIUS_KM + _SkyAtmosSampleCounts2.y);
+    const float3 SampleDir = _UniformSphereSamplesBuffer[LinearIndex].xyz;
+
+    // Transform world light directions into local Z-up referential (PlanetUp -> +Z).
+    float3x3 LocalReferential = (float3x3)_SkyAtmosSkyViewLutReferential;
+    float3 Light0DirLocal = mul(LocalReferential, _SkyAtmosLight0DirAndCosHalfApex.xyz);
+    float3 Light1DirLocal = mul(LocalReferential, _SkyAtmosLight1DirAndCosHalfApex.xyz);
+
+    VividSamplingSetup Sampling = (VividSamplingSetup)0;
+    Sampling.VariableSampleCount = false;
+    Sampling.SampleCountIni = 10.0f;
+
+    bool secondLight = _SkyAtmosSampleCounts2.w > 0.5f;
+    VividSingleScatteringResult ss = VividIntegrateSingleScatteredLuminance(
+        SamplePos, SampleDir,
+        false, Sampling, false, true, true, secondLight, 1.0f,
+        Light0DirLocal, Light1DirLocal,
+        _SkyAtmosLight0OuterSpaceIllum.rgb * _SkyAtmosSkyAndAPLuminanceFactor.rgb,
+        _SkyAtmosLight1OuterSpaceIllum.rgb * _SkyAtmosSkyAndAPLuminanceFactor.rgb,
+        1.0f, 9000000.0f);
+
+    gs_SkyLuminanceSamples[LinearIndex] = ss.L * _SkyAtmosSkyLuminanceFactor.rgb;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (LinearIndex < 32u) gs_SkyLuminanceSamples[LinearIndex] += gs_SkyLuminanceSamples[LinearIndex + 32u];
+    GroupMemoryBarrierWithGroupSync();
+    if (LinearIndex < 16u) gs_SkyLuminanceSamples[LinearIndex] += gs_SkyLuminanceSamples[LinearIndex + 16u];
+    GroupMemoryBarrierWithGroupSync();
+    if (LinearIndex < 8u)  gs_SkyLuminanceSamples[LinearIndex] += gs_SkyLuminanceSamples[LinearIndex + 8u];
+    GroupMemoryBarrierWithGroupSync();
+    if (LinearIndex < 4u)  gs_SkyLuminanceSamples[LinearIndex] += gs_SkyLuminanceSamples[LinearIndex + 4u];
+    GroupMemoryBarrierWithGroupSync();
+    if (LinearIndex < 2u)  gs_SkyLuminanceSamples[LinearIndex] += gs_SkyLuminanceSamples[LinearIndex + 2u];
+    GroupMemoryBarrierWithGroupSync();
+
+    if (LinearIndex == 0u)
+    {
+        const float3 Accumulated = gs_SkyLuminanceSamples[0] + gs_SkyLuminanceSamples[1];
+        const float SamplerSolidAngle = (4.0f * PI) / 64.0f;
+        const float3 Illuminance = Accumulated * SamplerSolidAngle;
+        const float3 UniformPhaseFunction = 1.0f / (4.0f * PI);
+        _DistantSkyLightLutUAV[0] = float4(Illuminance * UniformPhaseFunction, 0.0f);
+    }
+}
+
+////////////////////////////////////////////////////////////
+// 4. Sky View LUT (192x104)
+////////////////////////////////////////////////////////////
+[numthreads(8, 8, 1)]
+void RenderSkyViewLutCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = (uint2)_SkyAtmosSkyViewLutSize.xy;
+    if (ThreadId.x >= Size.x || ThreadId.y >= Size.y)
+        return;
+
+    float2 PixPos = float2(ThreadId.xy) + 0.5f;
+    float2 UV = PixPos * _SkyAtmosSkyViewLutSize.zw;
+
+    float3 WorldPos = VividGetCameraPlanetPosKm();
+    float3x3 LocalReferential = (float3x3)_SkyAtmosSkyViewLutReferential;
+
+    float ViewHeight = length(WorldPos);
+    WorldPos = float3(0.0f, 0.0f, ViewHeight);
+
+    float3 WorldDir;
+    VividUvToSkyViewLutParams(WorldDir, ViewHeight, VIVID_ATMOS_BOTTOM_RADIUS_KM, _SkyAtmosSkyViewLutSize, UV);
+
+    float3 Light0Dir = mul(LocalReferential, _SkyAtmosLight0DirAndCosHalfApex.xyz);
+    float3 Light1Dir = mul(LocalReferential, _SkyAtmosLight1DirAndCosHalfApex.xyz);
+
+    if (!VividMoveToTopAtmosphere(WorldPos, WorldDir, VIVID_ATMOS_TOP_RADIUS_KM))
+    {
+        _SkyViewLutUAV[ThreadId.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    VividSamplingSetup Sampling = (VividSamplingSetup)0;
+    Sampling.VariableSampleCount = true;
+    Sampling.MinSampleCount = _SkyAtmosSampleCounts0.z;
+    Sampling.MaxSampleCount = _SkyAtmosSampleCounts0.w;
+    Sampling.DistanceToSampleCountMaxInv = _SkyAtmosSampleCounts1.x;
+
+    bool secondLight = _SkyAtmosSampleCounts2.w > 0.5f;
+    float preExposure = VividGetPreExposure();
+
+    VividSingleScatteringResult ss = VividIntegrateSingleScatteredLuminance(
+        WorldPos, WorldDir,
+        false, Sampling, true, true, true, secondLight, preExposure,
+        Light0Dir, Light1Dir,
+        _SkyAtmosLight0OuterSpaceIllum.rgb * _SkyAtmosSkyAndAPLuminanceFactor.rgb,
+        _SkyAtmosLight1OuterSpaceIllum.rgb * _SkyAtmosSkyAndAPLuminanceFactor.rgb,
+        1.0f, 9000000.0f);
+
+    const float Transmittance = dot(ss.Transmittance, float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f));
+    _SkyViewLutUAV[ThreadId.xy] = float4(min(ss.L, 65000.0f), Transmittance);
+}
+
+////////////////////////////////////////////////////////////
+// 5. Camera Aerial Perspective Volume LUT (32x32x16)
+////////////////////////////////////////////////////////////
+[numthreads(4, 4, 4)]
+void RenderCameraAerialPerspectiveVolumeCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+    uint3 Size = uint3((uint2)_SkyAtmosAerialVolumeSize.xy, (uint)_SkyAtmosAerialVolumeDepthParams.x);
+    if (ThreadId.x >= Size.x || ThreadId.y >= Size.y || ThreadId.z >= Size.z)
+        return;
+
+    if (_SkyAtmosSkyLuminanceFactor.w <= 0.0f)
+    {
+        _CameraAerialPerspectiveVolumeUAV[ThreadId] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    float2 PixPos = float2(ThreadId.xy) + 0.5f;
+    float2 UV = PixPos * _SkyAtmosAerialVolumeSize.zw;
+
+    // Reconstruct world ray direction from full-screen pixel coordinates.
+    float2 FullResPixPos = UV * _SkyAtmosViewportSize.xy;
+    float3 WorldDir = VividGetSkyAtmosWorldDirFromPixelCoord(FullResPixPos);
+    float3 CamPos = VividGetCameraPlanetPosKm();
+
+    float Slice = (float(ThreadId.z) + 0.5f) * _SkyAtmosAerialVolumeDepthParams.y;
+    Slice *= Slice; // Squared distribution
+    Slice *= _SkyAtmosAerialVolumeDepthParams.x;
+
+    float3 RayStartWorldPos = CamPos + VIVID_ATMOS_AP_START_DEPTH_KM * WorldDir;
+
+    float tMax = Slice * _SkyAtmosAerialVolumeDepthParams.z;
+    float3 VoxelWorldPos = RayStartWorldPos + tMax * WorldDir;
+    float VoxelHeight = length(VoxelWorldPos);
+
+    // Exact UE 5.7.4 BelowHorizon / UnderGround fixup (SkyAtmosphere.usf:1561-1615).
+    const bool UnderGround = VoxelHeight < VIVID_ATMOS_BOTTOM_RADIUS_KM;
+    float3 CameraToVoxel = VoxelWorldPos - CamPos;
+    float CameraToVoxelLen = length(CameraToVoxel);
+    float3 CameraToVoxelDir = CameraToVoxel / max(CameraToVoxelLen, 1e-6f);
+    float PlanetNearT = VividRaySphereIntersectNearest(CamPos, CameraToVoxelDir, float3(0.0f, 0.0f, 0.0f), VIVID_ATMOS_BOTTOM_RADIUS_KM);
+    bool BelowHorizon = PlanetNearT > 0.0f && CameraToVoxelLen > PlanetNearT;
+
+    if (BelowHorizon || UnderGround)
+    {
+        CamPos += normalize(CamPos) * 0.02f;
+
+        float3 VoxelWorldPosNorm = normalize(VoxelWorldPos);
+        float3 CamProjOnGround = normalize(CamPos) * VIVID_ATMOS_BOTTOM_RADIUS_KM;
+        float3 VoxProjOnGround = VoxelWorldPosNorm * VIVID_ATMOS_BOTTOM_RADIUS_KM;
+        float3 VoxelGroundToRayStart = CamPos - VoxProjOnGround;
+        if (BelowHorizon && dot(normalize(VoxelGroundToRayStart), VoxelWorldPosNorm) < 0.0001f)
+        {
+            float3 MiddlePoint = 0.5f * (CamProjOnGround + VoxProjOnGround);
+            float3 MiddlePointOnGround = normalize(MiddlePoint) * VIVID_ATMOS_BOTTOM_RADIUS_KM;
+            VoxelWorldPos = CamPos + 2.0f * (MiddlePointOnGround - CamPos);
+        }
+        else if (UnderGround)
+        {
+            VoxelWorldPos = normalize(VoxelWorldPos) * VIVID_ATMOS_BOTTOM_RADIUS_KM;
+        }
+
+        WorldDir = normalize(VoxelWorldPos - CamPos);
+        RayStartWorldPos = CamPos + VIVID_ATMOS_AP_START_DEPTH_KM * WorldDir;
+        tMax = length(VoxelWorldPos - RayStartWorldPos);
+    }
+
+    float tMaxMax = tMax;
+    float ViewHeight = length(RayStartWorldPos);
+    if (ViewHeight >= VIVID_ATMOS_TOP_RADIUS_KM)
+    {
+        float3 prevWorldPos = RayStartWorldPos;
+        if (!VividMoveToTopAtmosphere(RayStartWorldPos, WorldDir, VIVID_ATMOS_TOP_RADIUS_KM))
+        {
+            _CameraAerialPerspectiveVolumeUAV[ThreadId] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            return;
+        }
+        float LengthToAtmosphere = length(prevWorldPos - RayStartWorldPos);
+        if (tMaxMax < LengthToAtmosphere)
+        {
+            _CameraAerialPerspectiveVolumeUAV[ThreadId] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            return;
+        }
+        tMaxMax = max(0.0f, tMaxMax - LengthToAtmosphere);
+    }
+
+    VividSamplingSetup Sampling = (VividSamplingSetup)0;
+    Sampling.VariableSampleCount = false;
+    Sampling.SampleCountIni = max(1.0f, (float(ThreadId.z) + 1.0f) * _SkyAtmosSampleCounts2.x);
+
+    bool secondLight = _SkyAtmosSampleCounts2.w > 0.5f;
+    float preExposure = VividGetPreExposure();
+
+    VividSingleScatteringResult ss = VividIntegrateSingleScatteredLuminance(
+        RayStartWorldPos, WorldDir,
+        false, Sampling, true, true, true, secondLight, preExposure,
+        _SkyAtmosLight0DirAndCosHalfApex.xyz,
+        _SkyAtmosLight1DirAndCosHalfApex.xyz,
+        _SkyAtmosLight0OuterSpaceIllum.rgb * _SkyAtmosSkyAndAPLuminanceFactor.rgb,
+        _SkyAtmosLight1OuterSpaceIllum.rgb * _SkyAtmosSkyAndAPLuminanceFactor.rgb,
+        VIVID_ATMOS_AP_VIEW_DIST_SCALE,
+        tMaxMax);
+
+    const float Transmittance = dot(ss.Transmittance, float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f));
+    _CameraAerialPerspectiveVolumeUAV[ThreadId] = float4(min(ss.L, 65000.0f), Transmittance);
+}

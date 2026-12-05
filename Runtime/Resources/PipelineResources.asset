@@ -111,6 +111,12 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 33f7e17c9b36a3d4797fa00ecee105b1, type: 3}
   - ResourceName: Shaders/Core/Private/FinalBlit
     ResourceObject: {fileID: 4800000, guid: 164ed41d2ffc5c042a908c9741e4b9c7, type: 3}
+  - ResourceName: Shaders/Core/Private/Fog/HeightFogComposite
+    ResourceObject: {fileID: 4800000, guid: a30fa02f8a8ef9e46a8c90f5936c092a, type: 3}
+  - ResourceName: Shaders/Core/Private/Fog/LocalFogVolumeCull.compute
+    ResourceObject: {fileID: 7200000, guid: 46cc744b878476f429b60dbb5498a28e, type: 3}
+  - ResourceName: Shaders/Core/Private/Fog/VolumetricFog.compute
+    ResourceObject: {fileID: 7200000, guid: 89d52095a02c0464ab1d1ece5dbe271b, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/FixupVisibleMeshletIndirectDrawArgs
     ResourceObject: {fileID: 7200000, guid: 93ae7629a5b753742b1f9d6722e4c3c2, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/GPUDrivenVirtualTexturePageProducer.compute
@@ -267,6 +273,10 @@ MonoBehaviour:
     ResourceObject: {fileID: 4800000, guid: b3c91ed48e4997345a128588bd90704e, type: 3}
   - ResourceName: Shaders/Core/Private/Sky/SkyLUTGenerator.compute
     ResourceObject: {fileID: 7200000, guid: cd6ae8fe1afb47eba654a15718311401, type: 3}
+  - ResourceName: Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereComposite
+    ResourceObject: {fileID: 4800000, guid: 64841116a6d79b24dbfed90622285926, type: 3}
+  - ResourceName: Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereLUTs.compute
+    ResourceObject: {fileID: 7200000, guid: 0576406b51268dc43a26ce4fb7498338, type: 3}
   - ResourceName: Shaders/Core/Private/StopNaN
     ResourceObject: {fileID: 4800000, guid: 6b3c8738bb72ff64e8769b709dc62246, type: 3}
   - ResourceName: Shaders/Core/Private/SubsurfaceScattering.compute

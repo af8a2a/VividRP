@@ -16,6 +16,7 @@
 
 #if defined(VIVIDRP_UNLIT_FORWARD_PASS)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
 #endif
 
 #if defined(VIVIDRP_UNLIT_SHADOW_CASTER_PASS)
@@ -264,7 +265,19 @@ float4 FragForward(Varyings input) : SV_Target
     }
 #endif
 
-    return float4(VividApplyPreExposure(colorSample.rgb + emissive), colorSample.a);
+    float3 finalPreExposed = VividApplyPreExposure(colorSample.rgb + emissive);
+#if defined(VIVIDRP_UNLIT_FORWARD_PASS)
+    if (_SurfaceType > 0.5f)
+    {
+        float4 envFog = VividEvaluateEnvironmentAerialPerspectiveAndFog(input.positionWS, input.positionCS.xy);
+        // Additive/Multiply transparent blend modes attenuate without adding fog inscattering twice.
+        if (_BlendMode > 0.5f && _BlendMode < 2.5f)
+            finalPreExposed *= envFog.a;
+        else
+            finalPreExposed = finalPreExposed * envFog.a + envFog.rgb;
+    }
+#endif
+    return float4(finalPreExposed, colorSample.a);
 }
 
 #if defined(VIVIDRP_UNLIT_META_PASS)

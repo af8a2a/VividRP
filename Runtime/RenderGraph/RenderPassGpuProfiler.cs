@@ -176,7 +176,9 @@ namespace VividRP.Runtime
                 case "ExperimentalClosureDeferredLightingPass": return 2;
                 case "GTAOPass": case "ScreenSpaceReflectionPass": return 3;
                 case "SkyInjectionPass": case "AtmosphericScatteringPass": case "VolumetricDensityPass":
-                case "VolumetricLightingPass": case "VolumetricMaxZPass": return 4;
+                case "VolumetricLightingPass": case "VolumetricMaxZPass":
+                case "SkyAtmosphereLutPass": case "SkyAtmosphereCompositePass":
+                case "LocalFogVolumeCullPass": case "VolumetricFogPass": case "HeightFogCompositePass": return 4;
                 case "VirtualTextureFeedbackPass": return 5;
                 case "RTASBuildPass": case "RaytracingGBufferPass": case "ReferencedPathTracingPass":
                 case "ReferencedPathTracingAccumulationPass": case "ReferencedPathTracingCapturePass":

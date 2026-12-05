@@ -80,6 +80,7 @@ namespace VividRP.Editor
 
         public override void OnInspectorGUI()
         {
+            VividEnvironmentMigrationUtility.DrawLegacyDeprecationBanner("VividVolumetricFogVolume", "VividExponentialHeightFog");
             PropertyField(m_Enabled, s_StateLabel);
             PropertyField(m_MeanFreePath, s_FogAttenuationDistanceLabel);
             PropertyField(m_BaseHeight);

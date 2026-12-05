@@ -79,7 +79,7 @@ namespace VividRP.Runtime
     }
 
     [Serializable]
-    [VolumeComponentMenu("VividRP/Sky Settings")]
+    [VolumeComponentMenu("VividRP/Deprecated (Legacy HDRP)/Sky Settings")]
     public sealed class SkySettingsVolume : VolumeComponent
     {
         internal const float DefaultEarthRadius = 6.3781f * 1000000.0f;

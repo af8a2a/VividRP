@@ -153,6 +153,21 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/Sky/InScatteredRadiancePrecomputation.compute")]
         public ComputeShader InScatteredRadiancePrecomputationCompute;
 
+        [VividResourcePath("Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereLUTs.compute")]
+        public ComputeShader SkyAtmosphereLUTsCompute;
+
+        [VividResourcePath("Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereComposite")]
+        public Shader SkyAtmosphereCompositeShader;
+
+        [VividResourcePath("Shaders/Core/Private/Fog/LocalFogVolumeCull.compute")]
+        public ComputeShader LocalFogVolumeCullCompute;
+
+        [VividResourcePath("Shaders/Core/Private/Fog/VolumetricFog.compute")]
+        public ComputeShader VolumetricFogUECompute;
+
+        [VividResourcePath("Shaders/Core/Private/Fog/HeightFogComposite")]
+        public Shader HeightFogCompositeShader;
+
         [VividResourcePath("Shaders/Core/Private/AtmosphericScattering/OpaqueAtmosphericScattering")]
         public Shader AerialPerspectiveShader;
 

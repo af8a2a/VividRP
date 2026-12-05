@@ -120,29 +120,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Record(ComputePassContext context)
         {
-            if (!CanExecute())
-                return;
-
-            var cmd = context.cmd;
-            using (new ProfilingScope(cmd, profilingSampler))
-            {
-                ConstantBuffer.Push(cmd, m_ShaderVariables, m_Shader, ShaderVariablesVolumetricId);
-
-                cmd.SetComputeTextureParam(m_Shader, m_ComputeMaxZKernel, CameraDepthId, m_CameraDepth.innerHandle);
-                cmd.SetComputeTextureParam(m_Shader, m_ComputeMaxZKernel, OutputTextureId, m_VBufferMaxZ8x.innerHandle);
-                cmd.DispatchCompute(m_Shader, m_ComputeMaxZKernel, m_MaxZDispatchX, m_MaxZDispatchY, 1);
-
-                cmd.SetComputeVectorParam(m_Shader, SrcOffsetAndLimitId, new Vector4(m_MaxZMaskWidth, m_MaxZMaskHeight, 0.0f, 0.0f));
-                cmd.SetComputeTextureParam(m_Shader, m_ComputeFinalMaskKernel, InputTextureId, m_VBufferMaxZ8x.innerHandle);
-                cmd.SetComputeTextureParam(m_Shader, m_ComputeFinalMaskKernel, OutputTextureId, m_VBufferMaxZFinalMask.innerHandle);
-                cmd.DispatchCompute(m_Shader, m_ComputeFinalMaskKernel, m_FinalMaskDispatchX, m_FinalMaskDispatchY, 1);
-
-                cmd.SetComputeFloatParam(m_Shader, DilationWidthId, m_DilationWidth);
-                cmd.SetComputeVectorParam(m_Shader, SrcOffsetAndLimitId, new Vector4(m_FinalMaskWidth, m_FinalMaskHeight, 0.0f, 0.0f));
-                cmd.SetComputeTextureParam(m_Shader, m_DilateMaskKernel, InputTextureId, m_VBufferMaxZFinalMask.innerHandle);
-                cmd.SetComputeTextureParam(m_Shader, m_DilateMaskKernel, OutputTextureId, m_VBufferMaxZ.innerHandle);
-                cmd.DispatchCompute(m_Shader, m_DilateMaskKernel, m_FinalMaskDispatchX, m_FinalMaskDispatchY, 1);
-            }
+            // Legacy HDRP volumetric MaxZ pass retired in Phase 4 (replaced by UE5 VolumetricFogPass / VividFogSystem).
+            // Pass node & RenderGraph port contracts remain intact for existing .vrdg compatibility.
         }
 
         public override void Dispose()

@@ -971,7 +971,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private bool CanExecute()
         {
-            return m_Shader != null
+            // Legacy HDRP volumetric lighting path retired in Phase 4 (replaced by UE5 VolumetricFogPass / VividFogSystem).
+            return false && m_Shader != null
                 && m_ClearKernel >= 0
                 && m_LightingKernel >= 0
                 && m_FilterKernel >= 0

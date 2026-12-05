@@ -24,6 +24,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private readonly RenderGraphTexture m_LocalCSMShadowAtlas;
         private bool m_ShouldInject;
+        private ContextContainer m_FrameData;
+        private VividFogFrameData m_UeFogData;
 
         public SkyInjectionPass()
         {
@@ -58,6 +60,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 ? frameData.Get<VividShadowData>() : null;
             VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData);
 
+            m_FrameData = frameData;
+            m_UeFogData = null;
+            if (frameData != null)
+            {
+                if (!frameData.Contains<VividFogFrameData>() || frameData.Get<VividFogFrameData>().updatedFrameCount != Time.frameCount)
+                    SkyManager.PrepareFogFrame(frameData);
+                var fogData = frameData.Contains<VividFogFrameData>() ? frameData.Get<VividFogFrameData>() : null;
+                if (fogData != null && fogData.isActive)
+                    m_UeFogData = fogData;
+            }
+
             m_ShouldInject = SkyManager.PrepareSkyInjection(
                 frameData,
                 m_ColorTarget,
@@ -70,13 +83,30 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Record(UnsafePassContext context)
         {
-            if (!m_ShouldInject)
+            if (!m_ShouldInject && m_UeFogData == null)
                 return;
 
             var nativeCmd = context.GetNativeCommandBuffer();
             using (new ProfilingScope(nativeCmd, profilingSampler))
             {
-                nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
+                if (m_UeFogData != null && m_UeFogData.isActive)
+                {
+                    var depthTex = m_DepthTexture?.innerHandle.IsValid() == true
+                        ? m_DepthTexture.innerHandle.ResolveTexture()
+                        : null;
+                    if (!m_UeFogData.lfvCulledThisFrame)
+                        SkyManager.DispatchLocalFogVolumeCulling(nativeCmd, m_UeFogData, null);
+                    if (m_UeFogData.hasVolumetricFog && !m_UeFogData.volumetricComputedThisFrame)
+                        SkyManager.DispatchVolumetricFog(nativeCmd, m_FrameData, m_UeFogData, depthTex);
+                }
+
+                if (!m_ShouldInject)
+                    return;
+
+                if (SkyManager.PendingSkyInjectionUsesColorOnlyTarget)
+                    nativeCmd.SetRenderTarget(m_ColorTarget);
+                else
+                    nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
                 SkyManager.RenderSkyInjection(context);
             }
         }

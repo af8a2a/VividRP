@@ -229,6 +229,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
 
             VIVIDRP_GLASS_DECLARE_UNITY_PER_MATERIAL_CBUFFER
 
@@ -859,9 +860,16 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                 float3 surfacePreExposed = VividApplyPreExposure(
                     max(directSpec + envSpec + internalCue + decalDiffuseLit + volumeScatter * ((1.0f - F) * transWeight)
                         + max(_EmissionColor.rgb, 0.0f.xxx) * saturate(1.0f - decalOpaqueCoverage) + decalEmissive, 0.0f.xxx));
-                float3 transmittedPreExposed = refractedPreExposed * ((1.0f - F) * transWeight) * (volumeTransmittance * scatterExtinction * baseTint);
+                float3 transFactor = ((1.0f - F) * transWeight) * (volumeTransmittance * scatterExtinction * baseTint);
+                float3 transmittedPreExposed = refractedPreExposed * transFactor;
 
-                return float4(max(surfacePreExposed + transmittedPreExposed, 0.0f.xxx), 1.0f);
+                // Apply UE5 SkyAtmosphere Aerial Perspective & Fog to glass surface reflection/emission
+                // without double-fogging already-fogged refracted background pixels.
+                float4 envFog = VividEvaluateEnvironmentAerialPerspectiveAndFog(input.positionWS, input.positionCS.xy);
+                float opaqueSurfaceWeight = saturate(1.0f - dot(transFactor, float3(0.333333f, 0.333333f, 0.333333f)));
+                float3 foggedGlass = surfacePreExposed * envFog.a + transmittedPreExposed + envFog.rgb * opaqueSurfaceWeight;
+
+                return float4(max(foggedGlass, 0.0f.xxx), 1.0f);
             }
             ENDHLSL
         }

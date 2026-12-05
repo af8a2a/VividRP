@@ -63,6 +63,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private float m_SkyRotation;
         private bool m_VolumetricEnabled;
         private ShaderVariablesVolumetric m_ShaderVariablesVolumetric;
+        private VividFogFrameData m_UeFogData;
 
         public AtmosphericScatteringPass()
         {
@@ -101,8 +102,30 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Prepare(ContextContainer frameData)
         {
             var skyData = frameData?.GetOrCreate<VividSkyData>();
+            var ueAtmosData = frameData != null && frameData.Contains<VividSkyAtmosphereFrameData>()
+                ? frameData.Get<VividSkyAtmosphereFrameData>()
+                : null;
+            m_UeFogData = frameData != null && frameData.Contains<VividFogFrameData>()
+                ? frameData.Get<VividFogFrameData>()
+                : null;
+            if ((m_UeFogData == null || !m_UeFogData.isActive) && frameData != null && SkyManager.PrepareFogFrame(frameData))
+                m_UeFogData = frameData.Get<VividFogFrameData>();
+            if (m_UeFogData != null && m_UeFogData.isActive && m_UeFogData.hasLocalFogVolumes && frameData != null)
+            {
+                var shadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
+                VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData);
+            }
             m_ActiveSkyType = skyData?.activeSkyType ?? SkyType.None;
-            if (m_ActiveSkyType == SkyType.HDRI)
+            if (ueAtmosData != null && ueAtmosData.isActive)
+            {
+                // UE5 SkyAtmosphere composites aerial perspective directly in SkyAtmosphereComposite / SkyInjectionPass.
+                // Keep VolumetricEnabled active so legacy volumetric fog still composites until Phase 2 replaces it.
+                m_Parameters = default;
+                m_HasMaterialParameters = false;
+                m_IsActive = false;
+                m_FogParameters = Vector4.zero;
+            }
+            else if (m_ActiveSkyType == SkyType.HDRI)
             {
                 m_Parameters = default;
                 m_HasMaterialParameters = false;
@@ -161,59 +184,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             var depthTexture = m_DepthTexture.innerHandle.ResolveTexture() ?? Texture2D.whiteTexture;
-            var atmosphericScatteringLut = m_AtmosphericScatteringLutHandle.ResolveTexture();
-            var skyTexture = m_SkyTexture.ResolveTexture();
-            var vBufferLighting = m_VBufferLighting.innerHandle.ResolveTexture();
-            var hasValidAtmosphericScatteringLut = HasValidAtmosphericScatteringLut(atmosphericScatteringLut);
-            var hasValidSkyTexture = HasValidSkyTexture(skyTexture);
-            var hasVBufferLighting = HasValidVBuffer(vBufferLighting);
-            if (!hasValidAtmosphericScatteringLut)
-                EnsureFallbackAtmosphericScatteringLut();
-            if (!hasValidSkyTexture)
-                EnsureFallbackSkyTexture();
-            if (!hasVBufferLighting)
-                EnsureFallbackVBufferLighting();
 
-            var hasUsableDepthTexture = HasUsableDepthTexture(depthTexture);
-            var requiresAtmosphericScatteringLut = m_ActiveSkyType != SkyType.HDRI;
+            // UE 5.7.4 ExponentialHeightFog + LocalFogVolume + VolumetricFog path.
+            if (m_UeFogData != null && m_UeFogData.isActive && !m_UeFogData.hasRenderedCompositeThisFrame)
+            {
+                var ueMpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
+                SkyManager.RecordHeightFogCompositeCopy(context.cmd, m_UeFogData, inputColor, depthTexture, ueMpb);
+                return;
+            }
 
-            var fogParams = m_IsActive
-                            && hasUsableDepthTexture
-                            && (!requiresAtmosphericScatteringLut
-                                || (m_HasMaterialParameters && hasValidAtmosphericScatteringLut))
-                ? m_FogParameters
-                : Vector4.zero;
-
-            var mpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
-            mpb.SetTexture(InputColorId, inputColor);
-            SetDepthTexture(mpb, depthTexture);
-            mpb.SetTexture(
-                AtmosphericScatteringLutId,
-                hasValidAtmosphericScatteringLut ? atmosphericScatteringLut : m_FallbackAtmosphericScatteringLut);
-            mpb.SetTexture(SkyTextureId, hasValidSkyTexture ? skyTexture : m_FallbackSkyTexture);
-            mpb.SetTexture(VBufferLightingId, hasVBufferLighting ? vBufferLighting : m_FallbackVBufferLighting);
-            mpb.SetFloat(VolumetricEnabledId, m_VolumetricEnabled && hasVBufferLighting ? 1.0f : 0.0f);
-            mpb.SetColor(FogColorId, Color.white);
-            mpb.SetFloat(FogColorModeId, m_IsActive && hasValidSkyTexture ? 1.0f : 0.0f);
-            mpb.SetVector(MipFogParametersId, BuildMipFogParameters(fogParams));
-            mpb.SetColor(SkyTextureTintId, m_SkyTint);
-            mpb.SetVector(
-                SkyTextureParamsId,
-                new Vector4(
-                    Mathf.Max(m_SkyExposure, 0.0f),
-                    m_SkyRotation,
-                    Mathf.Max(0, m_SkyMaxMipLevel),
-                    hasValidSkyTexture ? 1.0f : 0.0f));
-            mpb.SetMatrix(
-                PixelCoordToViewDirWSId,
-                m_IsActive && m_ActiveSkyType != SkyType.HDRI
-                    ? m_Parameters.pixelCoordToViewDirWS
-                    : Matrix4x4.identity);
-            mpb.SetVector(SkyFogParamsId, fogParams);
-            if (m_HasMaterialParameters)
-                PhysicallyBasedSkyMaterialPropertyBinder.Apply(mpb, m_MaterialParameters, VividVolumeManagerUtility.GetPhysicallyBasedSkyVolume());
-
-            CoreUtils.DrawFullScreen(context.cmd, m_Material, mpb, ResolveShaderPassIndex());
+            // Legacy HDRP OpaqueAtmosphericScattering retired in Phase 4; passthrough copy preserves .vrdg graph output.
+            Blitter.BlitTexture(context.cmd, m_ColorInput.innerHandle, new Vector4(1.0f, 1.0f, 0.0f, 0.0f), 0.0f, false);
         }
 
         public override void Dispose()
@@ -241,6 +222,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 CoreUtils.Destroy(m_FallbackSkyTexture);
                 m_FallbackSkyTexture = null;
             }
+
+            m_UeFogData = null;
         }
 
         private void ConfigureOutputTexture(int width, int height, RenderGraphTextureDesc sourceDescriptor)

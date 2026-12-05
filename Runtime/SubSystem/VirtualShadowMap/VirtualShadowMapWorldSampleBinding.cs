@@ -107,5 +107,39 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(shader, kernel, VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
             }
         }
+
+        internal static void Bind(MaterialPropertyBlock mpb, VividShadowData shadowData)
+        {
+            if (mpb == null)
+                return;
+
+            bool active = shadowData != null
+                && shadowData.virtualShadowMapRendered
+                && VirtualShadowMapPrototypeRuntime.PhysicalPagePool != null
+                && VirtualShadowMapPrototypeRuntime.PageTable != null
+                && VirtualShadowMapPrototypeRuntime.PageTable.IsValid()
+                && VirtualShadowMapPrototypeRuntime.Projections.Buffer != null
+                && VirtualShadowMapPrototypeRuntime.Projections.Buffer.IsValid()
+                && VirtualShadowMapPrototypeRuntime.Projections.Count > 0;
+
+            mpb.SetInteger(WorldSampleEnabledId, active ? 1 : 0);
+            if (active)
+            {
+                mpb.SetInteger(WorldProjectionCountId, VirtualShadowMapPrototypeRuntime.Projections.Count);
+                mpb.SetInteger(WorldPageSizeId, VirtualShadowMapPrototypeRuntime.PageSize);
+                mpb.SetInteger(WorldPagesPerAxisId, VirtualShadowMapPrototypeRuntime.PagesPerAxis);
+                mpb.SetInteger(WorldVirtualResolutionId, VirtualShadowMapPrototypeRuntime.VirtualResolution);
+                mpb.SetTexture(WorldPhysicalPagePoolId, VirtualShadowMapPrototypeRuntime.PhysicalPagePool);
+                mpb.SetBuffer(WorldPageTableId, VirtualShadowMapPrototypeRuntime.PageTable);
+                mpb.SetBuffer(VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
+            }
+            else if (VirtualShadowMapPrototypeRuntime.EnsurePhysicalPageForBinding())
+            {
+                mpb.SetInteger(WorldProjectionCountId, 0);
+                mpb.SetTexture(WorldPhysicalPagePoolId, VirtualShadowMapPrototypeRuntime.PhysicalPagePool);
+                mpb.SetBuffer(WorldPageTableId, VirtualShadowMapPrototypeRuntime.PageTable);
+                mpb.SetBuffer(VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
+            }
+        }
     }
 }

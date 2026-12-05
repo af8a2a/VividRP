@@ -55,6 +55,7 @@ namespace VividRP.Editor
 
         public override void OnInspectorGUI()
         {
+            VividEnvironmentMigrationUtility.DrawLegacyDeprecationBanner("SkySettingsVolume", "VividSkyAtmosphere & VividSkyLight");
             UpdateSkyTypePopupData();
             DrawSkyTypeField();
             DrawUpdateSettings();

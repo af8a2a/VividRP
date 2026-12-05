@@ -36,7 +36,7 @@ namespace VividRP.Runtime
     }
 
     [Serializable]
-    [VolumeComponentMenu("VividRP/Volumetric Fog")]
+    [VolumeComponentMenu("VividRP/Deprecated (Legacy HDRP)/Volumetric Fog")]
     public sealed class VividVolumetricFogVolume : VolumeComponent
     {
         public const float MinScreenResolutionPercentage = 6.25f;

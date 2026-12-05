@@ -118,6 +118,10 @@ namespace VividRP.Runtime
                     s_FrameData.Get<StrandHairFrameData>().Reset();
                 if (s_FrameData.Contains<VividRefractionFrameData>())
                     s_FrameData.Get<VividRefractionFrameData>().Reset();
+                if (s_FrameData.Contains<VividSkyAtmosphereFrameData>())
+                    s_FrameData.Get<VividSkyAtmosphereFrameData>().Reset();
+                if (s_FrameData.Contains<VividFogFrameData>())
+                    s_FrameData.Get<VividFogFrameData>().Reset();
             }
 
             VividRenderingData renderingData;

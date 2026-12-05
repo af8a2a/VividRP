@@ -1,0 +1,504 @@
+// Verbatim logic port of UE 5.7.4 VolumetricFog.usf (SHA256: A507F15EA02C6040):
+//   - MaterialSetupCS: dual-layer ExponentialHeightFog + culled LocalFogVolume voxelization -> VBufferA (Scattering, Extinction) + VBufferB (Emissive)
+//   - LightScatteringCS: directional (VSM world-space shadow) + SkyLight SH with GlobalSDF upward 45-deg cone sky occlusion
+//                        + punctual lights (Point/Spot) + temporal reprojection with PreExposure compensation & history-miss supersampling
+//   - FinalIntegrationCS: front-to-back Frostbite energy-conserving raymarch with near fade-in -> IntegratedLightScattering
+//
+// Deviation Log vs UE 5.7.4 VolumetricFog.usf:
+// - World unit is Unity meters (StepLength in meters, LFV extinction already 1/m so no /100 conversion).
+// - World up axis is Unity +Y (height fog uses worldPos.y, LFV local height uses unitSpacePos.y,
+//   GlobalSDF sky occlusion cone traces along float3(0, 1, 0)).
+// - Directional shadow uses VividRP VividSampleDirectionalVSMWorldSpace (world-space VSM clipmap lookup).
+// - Sky ambient probe uses VividRP _VolumetricAmbientProbeBuffer (pre-convolved with HG phase & SkyLight volumetricScatteringIntensity).
+// - Local punctual lights read VividRP _PunctualLights directly (frustum-culled by VividLightData).
+
+#pragma use_dxc
+#pragma kernel MaterialSetupCS
+#pragma kernel LightScatteringCS
+#pragma kernel FinalIntegrationCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapWorldSample.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividLocalFogVolumeCommon.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
+
+#define VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS 64u
+#define VIVID_GLOBAL_SDF_CONE_STEPS      8u
+
+// LocalFogVolume inputs
+StructuredBuffer<VividLocalFogVolumePackedInstance> _LocalFogVolumeInstances;
+Texture2DArray<uint> _LocalFogVolumeTileData;
+
+// MaterialSetupCS outputs
+RWTexture3D<float4> _RWVBufferA; // rgb = Scattering (1/m), a = Extinction (1/m)
+RWTexture3D<float4> _RWVBufferB; // rgb = Emissive (un-exposed radiance / m)
+
+// LightScatteringCS inputs/outputs
+Texture3D<float4> _VBufferA;
+Texture3D<float4> _VBufferB;
+Texture3D<float4> _LightScatteringHistory;
+Texture2D<float> _CameraDepthTexture;
+// _DirectionalLights, _PunctualLights, _DirectionalLightCount, _MainDirectionalLightIndex are declared in Lighting.hlsl.
+StructuredBuffer<float4> _VolumetricAmbientProbeBuffer;
+StructuredBuffer<float4> _VividDistantSkyLightLutBuffer;
+StructuredBuffer<float4> _VolFogPrevPreExposureBuffer;
+TextureCube _FogInscatteringColorCubemap;
+
+uint _PunctualLightCount;
+
+RWTexture3D<float4> _RWLightScattering;
+
+// FinalIntegrationCS inputs/outputs
+Texture3D<float4> _LightScattering;
+RWTexture3D<float4> _RWIntegratedLightScattering;
+RWStructuredBuffer<float4> _RWVolFogPrevPreExposureBuffer;
+
+uint3 VividRand4DPCG32(int4 p)
+{
+    uint4 v = uint4(p);
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.w;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v.w += v.y * v.z;
+    v = v ^ (v >> 16u);
+    v.x += v.y * v.w;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v.w += v.y * v.z;
+    return v.xyz;
+}
+
+float4 VividSanitizePositiveFinite(float4 v)
+{
+    float4 clean = float4(
+        (isnan(v.x) || isinf(v.x)) ? 0.0f : max(v.x, 0.0f),
+        (isnan(v.y) || isinf(v.y)) ? 0.0f : max(v.y, 0.0f),
+        (isnan(v.z) || isinf(v.z)) ? 0.0f : max(v.z, 0.0f),
+        (isnan(v.w) || isinf(v.w)) ? 0.0f : max(v.w, 0.0f));
+    return min(clean, 64000.0f);
+}
+
+// Verbatim upward 45-degree cone trace against VividRP GlobalSDF clipmap
+// matching UE 5.7.4 VolumetricFog.usf:580-650 (HemisphereConeTraceAgainstGlobalDistanceField).
+float VividComputeSkyVisibilityGlobalSdf(float3 worldPosWS)
+{
+    if (_VolFogHistoryParams.w <= 0.5f)
+        return 1.0f;
+
+    float maxOccDist = max(_VolFogShadowAndMisc.z, 1.0f);
+    float invMaxOccDist = rcp(maxOccDist);
+    const float3 coneDir = float3(0.0f, 1.0f, 0.0f); // Unity +Y up
+    const float tanConeHalfAngle = 1.0f;              // tan(PI / 4) = 1.0
+
+    float initialDist;
+    uint level;
+    if (!VividGlobalSdfTrySample(worldPosWS, initialDist, level))
+        return 1.0f;
+
+    float voxelSize = max(_GlobalSdfLevels[level].w, 0.1f);
+    float minStepSize = max(voxelSize * 0.5f, 0.2f);
+    float minVisibility = 1.0f;
+    float worldStepOffset = max(voxelSize * 0.5f, 0.25f);
+    bool useMip = _GlobalSdfUseMipTrace != 0u;
+
+    [loop]
+    for (uint stepIdx = 0u; stepIdx < VIVID_GLOBAL_SDF_CONE_STEPS && worldStepOffset < maxOccDist; ++stepIdx)
+    {
+        float3 samplePos = worldPosWS + coneDir * worldStepOffset;
+        float distToOccluder;
+        uint sampleLevel;
+        if (!VividGlobalSdfTrySample(samplePos, distToOccluder, sampleLevel))
+            break;
+
+        distToOccluder = VividGlobalSdfSampleTraceDistance(samplePos, sampleLevel, useMip);
+        float sphereRadius = worldStepOffset * tanConeHalfAngle;
+        float visibility = saturate(distToOccluder * rcp(max(sphereRadius, 1e-4f)));
+
+        float occluderDistFraction = (worldStepOffset + distToOccluder) * invMaxOccDist;
+        visibility = max(visibility, saturate(occluderDistFraction * occluderDistFraction * 0.6f));
+
+        minVisibility = min(minVisibility, visibility);
+        worldStepOffset += max(distToOccluder, minStepSize);
+    }
+
+    return saturate(minVisibility);
+}
+
+// View-independent directional shadow sphere-trace against VividRP GlobalSDF clipmap.
+// Fills VSM mid-air page / receiver-mask holes so volumetric fog never leaks false sunlight bars through buildings.
+float VividComputeDirectionalShadowGlobalSdf(float3 worldPosWS, float3 toLightDirWS)
+{
+    if (_VolFogHistoryParams.w <= 0.5f)
+        return 1.0f;
+
+    float initialDist;
+    uint level;
+    if (!VividGlobalSdfTrySample(worldPosWS, initialDist, level))
+        return 1.0f;
+
+    float voxelSize = max(_GlobalSdfLevels[level].w, 0.1f);
+    float t = max(voxelSize * 1.5f, 0.35f);
+    const float maxTraceDist = 80.0f;
+    const float penumbraTan = 0.04f;
+    bool useMip = _GlobalSdfUseMipTrace != 0u;
+    float minVis = 1.0f;
+
+    [loop]
+    for (uint stepIdx = 0u; stepIdx < 32u && t < maxTraceDist; ++stepIdx)
+    {
+        float3 samplePos = worldPosWS + toLightDirWS * t;
+        float dist;
+        uint sampleLevel;
+        if (!VividGlobalSdfTrySample(samplePos, dist, sampleLevel))
+            break;
+
+        dist = VividGlobalSdfSampleTraceDistance(samplePos, sampleLevel, useMip);
+        float sampleVoxel = max(_GlobalSdfLevels[sampleLevel].w, 0.1f);
+        float coneRadius = max(t * penumbraTan, sampleVoxel * 0.5f);
+        float vis = saturate((dist - sampleVoxel * 0.15f) * rcp(coneRadius));
+        minVis = min(minVis, vis);
+        if (minVis <= 0.01f)
+            return 0.0f;
+
+        t += max(dist, max(sampleVoxel, 0.35f));
+    }
+
+    return saturate(minVis);
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 1: MaterialSetupCS (UE 5.7.4 VolumetricFog.usf:122-251)
+// -----------------------------------------------------------------------------
+[numthreads(4, 4, 4)]
+void MaterialSetupCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint3 gridSize = uint3((uint)_VolFogGridSize.x, (uint)_VolFogGridSize.y, (uint)_VolFogGridSize.z);
+    if (any(dispatchThreadId >= gridSize))
+        return;
+
+    const float3 cellCenterOffset = float3(0.5f, 0.5f, 0.5f);
+    float sceneDepth;
+    float3 relWorldPos = VividComputeCellRelWorldPosition(dispatchThreadId, cellCenterOffset, sceneDepth);
+    float3 worldPos = relWorldPos + _FogCameraPositionWS.xyz;
+
+    // Dual-layer Exponential Height Fog density (Unity Y-up).
+    float exp0 = clamp(_FogExponentialParams.y * (worldPos.y - _FogExponentialParams3.y), -126.0f, 126.0f);
+    float globalDensityFirst = _FogExponentialParams3.x * exp2(-exp0);
+
+    float globalDensitySecond = 0.0f;
+    if (_FogExponentialParams2.z > 0.0f)
+    {
+        float exp1 = clamp(_FogExponentialParams2.y * (worldPos.y - _FogExponentialParams2.w), -126.0f, 126.0f);
+        globalDensitySecond = _FogExponentialParams2.z * exp2(-exp1);
+    }
+
+    float globalDensity = globalDensityFirst + globalDensitySecond;
+    float3 albedo = _VolFogAlbedoAndPhaseG.rgb;
+
+    // Exponential height fog interprets density via exp2; UE scales by 0.5 to match.
+    const float matchHeightFogFactor = 0.5f;
+    globalDensity *= matchHeightFogFactor;
+    float extinction = max(globalDensity * _VolFogEmissiveAndExtScale.w, 0.0f);
+    float3 scattering = albedo * extinction;
+    float3 additionalEmissive = 0.0f;
+
+    // Voxelize culled LocalFogVolumes inside the near-field froxel frustum.
+    if (_LfvBehaviorParams.y > 0.5f && _LfvTileParams.w > 0.5f)
+    {
+        float3 backRelPos = VividComputeCellRelWorldPosition(dispatchThreadId, float3(0.5f, 0.5f, 1.0f));
+        float distToCellBack = length(backRelPos);
+        float lfvGlobalStartDist = _LfvBehaviorParams.z;
+
+        if (distToCellBack > lfvGlobalStartDist)
+        {
+            float3 frontRelPos = VividComputeCellRelWorldPosition(dispatchThreadId, float3(0.5f, 0.5f, 0.0f));
+            float distToCellFront = length(frontRelPos);
+
+            float softDensityScale = 1.0f;
+            if (distToCellFront < lfvGlobalStartDist && lfvGlobalStartDist < distToCellBack)
+            {
+                softDensityScale = (distToCellBack - lfvGlobalStartDist) / max(0.0001f, distToCellBack - distToCellFront);
+            }
+
+            // Compute pixel screen position for this froxel cell to index 128x128 LFV tile array.
+            float2 svPos = (float2(dispatchThreadId.xy) + 0.5f) * _VolFogGridSize.w;
+            uint2 tileRes = uint2((uint)_LfvTileParams.x, (uint)_LfvTileParams.y);
+            uint2 tilePos = min(uint2(svPos / max(_LfvTileParams.z, 1.0f)), max(tileRes, uint2(1u, 1u)) - 1u);
+
+            uint lfvCount = min(_LocalFogVolumeTileData.Load(int4(tilePos, 0, 0)), VIVID_LFV_MAX_INSTANCES_PER_TILE);
+            [loop]
+            for (uint lfvIdx = 0u; lfvIdx < lfvCount; ++lfvIdx)
+            {
+                uint instanceIndex = _LocalFogVolumeTileData.Load(int4(tilePos, 1 + (int)lfvIdx, 0));
+                VividLocalFogVolumeGpuInstanceData fogInst = VividGetLocalFogVolumeGpuInstanceData(_LocalFogVolumeInstances, instanceIndex);
+
+                float3 unitSpacePos = mul(fogInst.PreTranslatedInvTransform, relWorldPos - fogInst.TranslatedWorldPos);
+                float distToCenter = length(unitSpacePos);
+                float sphereFade = saturate(1.0f - distToCenter);
+                if (sphereFade <= 0.0f)
+                    continue;
+
+                // Unity +Y vertical axis in unit sphere space.
+                float heightExpArg = clamp(-fogInst.HeightFogFalloff * (unitSpacePos.y - fogInst.HeightFogOffset), -80.0f, 80.0f);
+                float lfvExtHeight = fogInst.HeightFogExtinction * exp(heightExpArg);
+                // Verbatim UE 5.7.4 exponent 0.82 to match analytical sphere density integral.
+                float lfvExtRadial = fogInst.RadialFogExtinction * pow(sphereFade, 0.82f);
+
+                // Coverage-multiplication combined extinction: Sigma_T = -log(A - A*B + B).
+                float factorA = exp(-lfvExtHeight);
+                float factorB = exp(-lfvExtRadial);
+                float combinedT = max(factorA - factorA * factorB + factorB, 1e-7f);
+                float lfvExtinction = max(0.0f, -log(combinedT));
+
+                // LFV extinction is already in 1/m (Unity meters match FinalIntegrationCS StepLength in meters).
+                lfvExtinction = min(_LfvBehaviorParams.x, lfvExtinction) * softDensityScale;
+
+                scattering += lfvExtinction * fogInst.Albedo;
+                extinction += lfvExtinction;
+                additionalEmissive += lfvExtinction * fogInst.Emissive;
+            }
+        }
+    }
+
+    _RWVBufferA[dispatchThreadId] = float4(max(scattering, 0.0f), max(extinction, 0.0f));
+
+    float3 heightFogEmissive = _VolFogEmissiveAndExtScale.rgb;
+    if (_FogCubemapRotAndFlags.z > 0.5f)
+    {
+        heightFogEmissive *= globalDensity;
+    }
+    _RWVBufferB[dispatchThreadId] = float4(max(heightFogEmissive + additionalEmissive, 0.0f), 0.0f);
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 2: LightScatteringCS (UE 5.7.4 VolumetricFog.usf:766-1086)
+// -----------------------------------------------------------------------------
+[numthreads(4, 4, 4)]
+void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint3 gridSize = uint3((uint)_VolFogGridSize.x, (uint)_VolFogGridSize.y, (uint)_VolFogGridSize.z);
+    if (any(dispatchThreadId >= gridSize))
+        return;
+
+    float4 matScatAndExt = _VBufferA.Load(int4(dispatchThreadId, 0));
+    float extinction = matScatAndExt.w;
+    float3 matEmissive = _VBufferB.Load(int4(dispatchThreadId, 0)).rgb;
+
+    // Temporal reprojection coordinate from unbiased cell center.
+    float3 centerRelWS = VividComputeCellRelWorldPosition(dispatchThreadId, float3(0.5f, 0.5f, 0.5f));
+    float prevSceneDepth;
+    float3 historyUV = VividComputeHistoryVolumeUVFromRelWorld(centerRelWS, prevSceneDepth);
+
+    float historyAlpha = _VolFogHistoryParams.x > 0.5f ? _VolFogStartAndFade.w : 0.0f;
+    if (any(historyUV < 0.0f) || any(historyUV >= float3(_VolFogScreenToVolumeUV.zw, 1.0f)))
+    {
+        historyAlpha = 0.0f;
+    }
+
+    // Supersample on history miss (clamped to [1, 8]).
+    uint maxMissSamples = clamp((uint)_VolFogShadowAndMisc.w, 1u, 8u);
+    uint numSuperSamples = (historyAlpha < 0.001f) ? maxMissSamples : 1u;
+
+    // Skip lighting work if voxel has zero scattering & zero emissive, unless history needs fade-out.
+    bool hasMedium = any(matScatAndExt.rgb > 1e-7f) || any(matEmissive > 1e-7f);
+    float3 lightScattering = 0.0f;
+    float phaseG = _VolFogAlbedoAndPhaseG.w;
+    int frameMod8 = (int)_VolFogHistoryParams.z;
+    uint punctualCount = min(_PunctualLightCount, VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS);
+    uint dirCount = min(_DirectionalLightCount, 4u);
+
+    if (hasMedium)
+    {
+        float3 distantSkyLight = _VividDistantSkyLightLutBuffer[0].rgb;
+
+        [loop]
+        for (uint sampleIdx = 0u; sampleIdx < numSuperSamples; ++sampleIdx)
+        {
+            uint3 rand32 = VividRand4DPCG32(int4(dispatchThreadId, frameMod8 + 8 * (int)sampleIdx));
+            float3 rand3D = (float3(rand32) / float(0xffffffffu)) * 2.0f - 1.0f;
+            float3 jitterBase = _VolFogJitterOffsets[sampleIdx & 7u].xyz;
+            float3 cellOffset = clamp(jitterBase + 0.15f * rand3D, 0.001f, 0.999f);
+
+            float sceneDepth;
+            float3 relWorldPos = VividComputeCellRelWorldPosition(dispatchThreadId, cellOffset, sceneDepth);
+            float3 worldPos = relWorldPos + _FogCameraPositionWS.xyz;
+            float camVecLen = length(relWorldPos);
+            float3 camToVoxelDir = relWorldPos * rcp(max(camVecLen, 1e-6f));
+
+            // 1. Directional Lights (with world-space VSM shadow on primary sun)
+            [loop]
+            for (uint dIdx = 0u; dIdx < dirCount; ++dIdx)
+            {
+                DirectionalLightData dirLight = _DirectionalLights[dIdx];
+                if (dirLight.affectVolumetric == 0u || dirLight.volumetricDimmer <= 0.0f)
+                    continue;
+
+                float shadowFactor = 1.0f;
+                if ((int)dIdx == _MainDirectionalLightIndex && dirLight.shadowStrength > 0.0f)
+                {
+                    float rawShadow = 1.0f;
+                    bool hitFineVsm = false;
+                    if (_VolFogShadowAndMisc.x > 0.5f)
+                    {
+                        // Volumetric samples have no surface self-shadowing; omit fixed depthBias so coarse VSM clipmaps do not leak light.
+                        rawShadow = VividSampleDirectionalVSMWorldSpaceChecked(worldPos, dirLight.directionWS, 0.0f, 0.0f, hitFineVsm);
+                    }
+                    // When VSM misses a mid-air page (or reports lit on a coarse fallback), validate occlusion with GlobalSDF.
+                    if (!hitFineVsm || rawShadow > 0.5f)
+                    {
+                        rawShadow *= VividComputeDirectionalShadowGlobalSdf(worldPos, dirLight.directionWS);
+                    }
+                    shadowFactor = lerp(1.0f, rawShadow, saturate(dirLight.shadowStrength * dirLight.volumetricShadowDimmer));
+                }
+
+                float3 dirColor = max(dirLight.color, 0.0f) * dirLight.volumetricDimmer;
+                if (_FogAtmosLight1Dir.w > 0.5f)
+                {
+                    float lum = dot(dirColor, float3(0.2126f, 0.7152f, 0.0722f));
+                    dirColor = _FogDirectionalInscatteringColor.rgb * lum;
+                }
+
+                float phase = VividHenyeyGreensteinPhase(phaseG, dot(dirLight.directionWS, -camToVoxelDir));
+                lightScattering += dirColor * shadowFactor * phase;
+            }
+
+            // 2. SkyLight Ambient Probe + GlobalSDF Upward Cone Sky Occlusion
+            if (_VolFogSkyLightParams.w > 0.0f)
+            {
+                float3 skyLighting;
+                if (_FogAtmosLight1Dir.w > 0.5f)
+                {
+                    skyLighting = VividComputeHeightFogInscatteringColor(
+                        relWorldPos,
+                        camVecLen,
+                        _FogInscatteringColorCubemap,
+                        sampler_LinearClamp,
+                        distantSkyLight) * (1.0f / (4.0f * PI)) * _VolFogSkyLightParams.w;
+                }
+                else
+                {
+                    // _VolumetricAmbientProbeBuffer is already pre-convolved with HG phase & SkyLight volumetricScatteringIntensity.
+                    skyLighting = max(SampleSH9(_VolumetricAmbientProbeBuffer, camToVoxelDir), 0.0f);
+                }
+
+                float skyVisibility = VividComputeSkyVisibilityGlobalSdf(worldPos);
+                lightScattering += skyVisibility * skyLighting;
+            }
+
+            // 3. Punctual Lights (Point & Spot) with UE voxel-size distance bias to suppress near-light fireflies
+            if (punctualCount > 0u)
+            {
+                float3 nextCellRelWS = VividComputeCellRelWorldPosition(dispatchThreadId + uint3(1u, 1u, 1u), cellOffset);
+                float cellRadius = length(nextCellRelWS - relWorldPos);
+                float distBiasSqr = max(cellRadius, 0.05f);
+                distBiasSqr *= distBiasSqr;
+
+                [loop]
+                for (uint pIdx = 0u; pIdx < punctualCount; ++pIdx)
+                {
+                    PunctualLightData pLight = _PunctualLights[pIdx];
+                    if (pLight.affectVolumetric == 0u || pLight.volumetricDimmer <= 0.0f)
+                        continue;
+
+                    float3 toLightDir;
+                    float4 distances;
+                    GetVividPunctualLightVectors(worldPos, pLight, toLightDir, distances);
+                    if (distances.x >= pLight.range || distances.y <= 1e-6f)
+                        continue;
+
+                    // Apply voxel-radius distance bias (UE InverseSquaredLightDistanceBiasScale).
+                    distances.z = rsqrt(distances.y + max(pLight.shapeRadiusSquared, distBiasSqr));
+
+                    float attenuation = VividPunctualLightAttenuationWithDistanceModification(
+                        pLight,
+                        worldPos - pLight.positionWS,
+                        distances);
+                    if (attenuation <= 0.0f)
+                        continue;
+
+                    float camDist = length(pLight.positionWS - _FogCameraPositionWS.xyz);
+                    float fade = pLight.volumetricFadeDistance > 0.0f
+                        ? saturate(1.0f - camDist / pLight.volumetricFadeDistance)
+                        : 1.0f;
+
+                    float phase = VividHenyeyGreensteinPhase(phaseG, dot(toLightDir, -camToVoxelDir));
+                    lightScattering += max(pLight.color, 0.0f) * (pLight.volumetricDimmer * fade * attenuation * phase);
+                }
+            }
+        }
+
+        lightScattering *= rcp((float)numSuperSamples);
+    }
+
+    float currentPreExposure = VividGetPreExposure();
+    float4 preExposedScatteringAndExtinction = float4(
+        currentPreExposure * (lightScattering * matScatAndExt.rgb + matEmissive),
+        extinction);
+
+    if (historyAlpha > 0.0f)
+    {
+        float3 clampedHistoryUV = min(historyUV, float3(_VolFogScreenToVolumeUV.zw, 1.0f));
+        float4 historyVal = _LightScatteringHistory.SampleLevel(sampler_LinearClamp, clampedHistoryUV, 0.0f);
+        // Compensate for PreExposure change between previous and current frame; keep extinction unchanged.
+        float prevPreExposure = max(_VolFogPrevPreExposureBuffer[0].x, 1e-4f);
+        historyVal.rgb *= (currentPreExposure * rcp(prevPreExposure));
+        preExposedScatteringAndExtinction = lerp(preExposedScatteringAndExtinction, historyVal, historyAlpha);
+    }
+
+    _RWLightScattering[dispatchThreadId] = VividSanitizePositiveFinite(preExposedScatteringAndExtinction);
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 3: FinalIntegrationCS (UE 5.7.4 VolumetricFog.usf:1095-1136)
+// -----------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void FinalIntegrationCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint3 gridSize = uint3((uint)_VolFogGridSize.x, (uint)_VolFogGridSize.y, (uint)_VolFogGridSize.z);
+    if (any(dispatchThreadId.xy >= gridSize.xy))
+        return;
+
+    // Persist the exact PreExposure used by LightScatteringCS this frame so next frame's
+    // temporal reprojection scales history accurately even across rapid AutoExposure adaptation jumps.
+    if (dispatchThreadId.x == 0u && dispatchThreadId.y == 0u)
+    {
+        float curPreExp = VividGetPreExposure();
+        _RWVolFogPrevPreExposureBuffer[0] = float4(curPreExp, rcp(curPreExp), 0.0f, 1.0f);
+    }
+
+    float3 accumulatedLighting = 0.0f;
+    float accumulatedTransmittance = 1.0f;
+    float3 prevSliceRelWS = VividComputeCellRelWorldPosition(uint3(dispatchThreadId.xy, 0u), float3(0.5f, 0.5f, 0.0f));
+    float accumulatedDepth = 0.0f;
+    float nearFadeInDistInv = _VolFogStartAndFade.y;
+
+    [loop]
+    for (uint layerIdx = 0u; layerIdx < gridSize.z; ++layerIdx)
+    {
+        uint3 layerCoord = uint3(dispatchThreadId.xy, layerIdx);
+        float4 preExposedScatAndExt = _LightScattering.Load(int4(layerCoord, 0));
+
+        float3 layerRelWS = VividComputeCellRelWorldPosition(layerCoord, float3(0.5f, 0.5f, 0.5f));
+        float stepLength = length(layerRelWS - prevSliceRelWS);
+        prevSliceRelWS = layerRelWS;
+
+        float extinction = max(preExposedScatAndExt.w, 0.0f);
+        float transmittance = exp(-extinction * stepLength);
+
+        accumulatedDepth += stepLength;
+        float fadeInLerp = nearFadeInDistInv > 0.0f ? saturate(accumulatedDepth * nearFadeInDistInv) : 1.0f;
+
+        // Frostbite energy-conserving slice integration (verbatim UE 5.7.4).
+        float3 sliceIntegral = fadeInLerp * (preExposedScatAndExt.rgb - preExposedScatAndExt.rgb * transmittance) / max(extinction, 0.00001f);
+        accumulatedLighting += sliceIntegral * accumulatedTransmittance;
+        accumulatedTransmittance *= lerp(1.0f, transmittance, fadeInLerp);
+
+        _RWIntegratedLightScattering[layerCoord] = float4(
+            min(max(accumulatedLighting, 0.0f), 64000.0f),
+            saturate(accumulatedTransmittance));
+    }
+}

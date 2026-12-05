@@ -141,6 +141,86 @@ namespace VividRP.Runtime
             skyData.ambientProbeHash = skyHash;
         }
 
+        internal void UpdateFromSpecifiedCubemap(
+            CommandBuffer cmd,
+            Cubemap cubemap,
+            Color linearTint,
+            float intensityMultiplier,
+            float rotationDeg,
+            VividSkyData skyData,
+            bool forceRebuild)
+        {
+            if (skyData == null)
+                return;
+
+            var resolvedCubemap = cubemap != null ? cubemap : HDRISkyVolume.GetDefaultSkyCubemap();
+            if (resolvedCubemap == null)
+            {
+                m_HasPendingAmbientProbeBake = false;
+                skyData.Reset();
+                return;
+            }
+
+            var safeIntensity = Mathf.Max(0.0f, intensityMultiplier);
+            var safeTint = new Color(
+                Mathf.Max(0.0f, linearTint.r),
+                Mathf.Max(0.0f, linearTint.g),
+                Mathf.Max(0.0f, linearTint.b),
+                1.0f);
+
+            int skyHash;
+            unchecked
+            {
+                skyHash = 17;
+                skyHash = AppendHash(skyHash, GetTextureEntityHash(resolvedCubemap));
+                skyHash = AppendHash(skyHash, SkyManager.GetSkyTextureContentHash(resolvedCubemap));
+                skyHash = AppendHash(skyHash, safeTint.GetHashCode());
+                skyHash = AppendHash(skyHash, safeIntensity);
+                skyHash = AppendHash(skyHash, rotationDeg);
+                skyHash = AppendHash(skyHash, 16);
+            }
+
+            var previousContentHash = skyData.skyContentHash;
+            skyData.activeSkyType = SkyType.HDRI;
+            skyData.specularCubemap = resolvedCubemap;
+            skyData.tint = safeTint;
+            skyData.exposure = safeIntensity;
+            skyData.rotation = rotationDeg;
+            skyData.skyContentHash = SkyManager.GetSkyTextureContentHash(resolvedCubemap);
+            skyData.specularCubemapDirty = forceRebuild || previousContentHash != skyData.skyContentHash;
+
+            const int generatedCubemapResolution = 16;
+            var ambientProbeRebuildReason = ResolveAmbientProbeRebuildReason(skyHash, generatedCubemapResolution);
+            if (forceRebuild && ambientProbeRebuildReason == AmbientProbeRebuildReason.None)
+                ambientProbeRebuildReason = AmbientProbeRebuildReason.ParametersChanged;
+
+            if (ambientProbeRebuildReason != AmbientProbeRebuildReason.None && CanBakeAmbientProbe() && cmd != null)
+            {
+                EnsureAmbientProbeCubemap(generatedCubemapResolution);
+                using (new ProfilingScope(cmd, GetAmbientProbeRebuildSampler(ambientProbeRebuildReason)))
+                {
+                    if (RebuildAmbientProbeCubemap(cmd, resolvedCubemap, safeTint, safeIntensity, rotationDeg))
+                        m_AmbientProbeSkyHash = skyHash;
+                }
+            }
+
+            var useBakedAmbientProbe = CanBakeAmbientProbe()
+                && m_AmbientProbeCubemap != null
+                && m_AmbientProbeCubemap.IsCreated()
+                && m_AmbientProbeSkyHash == skyHash;
+            m_HasPendingAmbientProbeBake =
+                !useBakedAmbientProbe
+                && m_Material != null
+                && m_AmbientProbeBakingPass >= 0;
+
+            skyData.ambientProbeCubemap = useBakedAmbientProbe ? m_AmbientProbeCubemap : resolvedCubemap;
+            skyData.ambientProbeTint = useBakedAmbientProbe ? Color.white : safeTint;
+            skyData.ambientProbeExposure = useBakedAmbientProbe ? 1.0f : safeIntensity;
+            skyData.ambientProbeRotation = useBakedAmbientProbe ? 0.0f : rotationDeg;
+            skyData.skyHash = skyHash;
+            skyData.ambientProbeHash = skyHash;
+        }
+
         public void PrepareSkyRendering(
             in SkyRendererContext context,
             VividSkyData skyData,

@@ -2,6 +2,7 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using VividRP.Runtime.VirtualShadowMap;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
@@ -77,6 +78,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private ShaderVariablesVolumetric m_ShaderVariables;
         private int m_LocalFogCount;
         private int m_MaterialFogCount;
+        private ContextContainer m_FrameData;
+        private VividFogFrameData m_UeFogData;
         private readonly RenderTargetIdentifier[] m_VolumetricMaterialTargets = new RenderTargetIdentifier[2];
 
         public VolumetricDensityPass()
@@ -145,12 +148,22 @@ namespace VividRP.Runtime.RenderPass.Core
                 cameraData.pixelHeight,
                 Screen.height);
             m_ViewCount = 1;
+            m_FrameData = frameData;
+            m_UeFogData = null;
+
+            if (SkyManager.PrepareFogFrame(frameData))
+            {
+                m_UeFogData = frameData.Get<VividFogFrameData>();
+                var shadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
+                VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData);
+            }
 
             m_Settings = VividVolumetricUtility.ResolveSettings(frameData);
-            m_LocalFogCount = m_Settings.Enabled
+            var legacyEnabled = m_Settings.Enabled && (m_UeFogData == null || !m_UeFogData.isActive);
+            m_LocalFogCount = legacyEnabled
                 ? VividLocalVolumetricFogManager.PrepareVisibleFogs(camera, m_Settings.MaxLocalVolumetricFogCount)
                 : 0;
-            m_MaterialFogCount = m_Settings.Enabled
+            m_MaterialFogCount = legacyEnabled
                 ? VividLocalVolumetricFogManager.materialFogCount
                 : 0;
             m_ShaderVariables = VividVolumetricUtility.BuildShaderVariables(
@@ -174,28 +187,23 @@ namespace VividRP.Runtime.RenderPass.Core
             volumetricData.VBufferAnisotropy = m_VBufferAnisotropy;
             volumetricData.localVolumetricFogBuffer = null;
             volumetricData.localVolumetricFogCount = m_LocalFogCount;
-            volumetricData.enabled = m_Settings.Enabled;
+            volumetricData.enabled = legacyEnabled;
             volumetricData.gaussianFilteringEnabled = m_Settings.GaussianFilteringEnabled;
         }
 
         public override void Record(UnsafePassContext context)
         {
-            if (!CanExecuteDensity())
-                return;
-
-            var cmd = context.GetNativeCommandBuffer();
-            ConstantBuffer.PushGlobal(cmd, m_ShaderVariables, ShaderVariablesVolumetricId);
-            cmd.SetComputeTextureParam(m_DensityShader, m_ClearKernel, VBufferDensityId, m_VBufferDensity.innerHandle);
-            cmd.SetComputeTextureParam(m_DensityShader, m_ClearKernel, VBufferAnisotropyId, m_VBufferAnisotropy.innerHandle);
-            cmd.DispatchCompute(m_DensityShader, m_ClearKernel, m_DispatchX, m_DispatchY, m_DispatchZ);
-
-            if (!m_Settings.Enabled)
-                return;
-
-            cmd.SetComputeTextureParam(m_DensityShader, m_VoxelizeKernel, VBufferDensityId, m_VBufferDensity.innerHandle);
-            cmd.SetComputeTextureParam(m_DensityShader, m_VoxelizeKernel, VBufferAnisotropyId, m_VBufferAnisotropy.innerHandle);
-            cmd.DispatchCompute(m_DensityShader, m_VoxelizeKernel, m_DispatchX, m_DispatchY, 1);
-            RecordFogVolumeAndVFXVoxelization(cmd);
+            if (m_UeFogData != null && m_UeFogData.isActive)
+            {
+                var ueCmd = context.GetNativeCommandBuffer();
+                var depthTex = m_CameraDepth?.innerHandle.IsValid() == true
+                    ? m_CameraDepth.innerHandle.ResolveTexture()
+                    : null;
+                SkyManager.DispatchLocalFogVolumeCulling(ueCmd, m_UeFogData, null);
+                if (m_UeFogData.hasVolumetricFog)
+                    SkyManager.DispatchVolumetricFog(ueCmd, m_FrameData, m_UeFogData, depthTex);
+            }
+            // Legacy HDRP volumetric density path retired in Phase 4; keep pass node alive for existing .vrdg compatibility.
         }
 
         public override void Dispose()
@@ -209,6 +217,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ViewCount = 1;
             m_LocalFogCount = 0;
             m_MaterialFogCount = 0;
+            m_FrameData = null;
+            m_UeFogData = null;
         }
 
         internal static RenderGraphTexture CreateVBufferTexture(string name)

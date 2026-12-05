@@ -33,6 +33,7 @@ namespace VividRP.Runtime
         private static readonly int AmbientProbeInputScaleId = Shader.PropertyToID("_AmbientProbeInputScale");
         private static readonly int ScratchBufferId = Shader.PropertyToID("_ScratchBuffer");
         private static readonly int VividAmbientProbeDataId = Shader.PropertyToID("_VividAmbientProbeData");
+        private static readonly int VividEnvAmbientProbeBufferId = Shader.PropertyToID("_VividEnvAmbientProbeBuffer");
         private static readonly ProfilingSampler s_ConvolutionMissingBufferSampler = new("SkyAmbientProbeConvolution.Convolve (MissingBuffer)");
         private static readonly ProfilingSampler s_ConvolutionSkyChangedSampler = new("SkyAmbientProbeConvolution.Convolve (SkyChanged)");
         private static readonly ProfilingSampler s_ConvolutionFrameRefreshSampler = new("SkyAmbientProbeConvolution.Convolve (FrameRefresh)");
@@ -171,6 +172,9 @@ namespace VividRP.Runtime
                 : m_VolumetricAmbientProbeBuffer;
             cmd.SetGlobalBuffer(
                 VividAmbientProbeDataId,
+                activeBuffer);
+            cmd.SetGlobalBuffer(
+                VividEnvAmbientProbeBufferId,
                 activeBuffer);
             cmd.SetGlobalBuffer(
                 VolumetricAmbientProbeBufferId,

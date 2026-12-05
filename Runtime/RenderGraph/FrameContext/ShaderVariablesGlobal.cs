@@ -78,6 +78,15 @@ namespace VividRP.Runtime
             CameraTemporalData temporalData,
             VividSkyData skyData)
         {
+            return Create(shaderVariables, temporalData, skyData, null);
+        }
+
+        public static ShaderVariablesGlobal Create(
+            VividCameraData.ShaderVariables shaderVariables,
+            CameraTemporalData temporalData,
+            VividSkyData skyData,
+            Camera camera)
+        {
             _ = temporalData;
 
             var currentTime = Time.timeSinceLevelLoad;
@@ -97,6 +106,7 @@ namespace VividRP.Runtime
                 out var shBb,
                 out var shC);
             ResolvePlanetData(
+                camera,
                 shaderVariables.worldSpaceCameraPos,
                 out var planetCenterRadius,
                 out var planetUpAltitude);
@@ -220,16 +230,22 @@ namespace VividRP.Runtime
         }
 
         private static void ResolvePlanetData(
+            Camera camera,
             Vector4 worldSpaceCameraPos,
             out Vector4 planetCenterRadius,
             out Vector4 planetUpAltitude)
         {
-            var volume = VividVolumeManagerUtility.GetPhysicallyBasedSkyVolume();
             var cameraPosition = new Vector3(worldSpaceCameraPos.x, worldSpaceCameraPos.y, worldSpaceCameraPos.z);
-            var planet = SkyPlanet.Resolve(volume, VividVolumeManagerUtility.GetSkySettingsVolume(), cameraPosition);
-
-            planetCenterRadius = planet.GetPlanetCenterRadius();
-            planetUpAltitude = planet.GetPlanetUpAltitude(cameraPosition);
+            var ueAtmosphere = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera);
+            var setup = ueAtmosphere != null ? ueAtmosphere.BuildSetup() : VividAtmosphereSetup.BuildEarthDefault();
+            var planetCenter = setup.PlanetCenterMeters;
+            var planetRadius = setup.bottomRadiusKm * 1000.0f;
+            var rel = cameraPosition - planetCenter;
+            var dist = rel.magnitude;
+            var up = dist > 1e-4f ? rel / dist : Vector3.up;
+            var altitude = Mathf.Max(0.0f, dist - planetRadius);
+            planetCenterRadius = new Vector4(planetCenter.x, planetCenter.y, planetCenter.z, planetRadius);
+            planetUpAltitude = new Vector4(up.x, up.y, up.z, altitude);
         }
 
         private static void PackSphericalHarmonics(

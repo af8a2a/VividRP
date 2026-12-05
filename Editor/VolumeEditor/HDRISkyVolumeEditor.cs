@@ -56,6 +56,7 @@ namespace VividRP.Editor
 
         public override void OnInspectorGUI()
         {
+            VividEnvironmentMigrationUtility.DrawLegacyDeprecationBanner("HDRISkyVolume", "VividSkyLight (SpecifiedCubemap)");
             PropertyField(m_SkyCubemap);
             DrawIntensityMode();
 

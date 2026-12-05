@@ -120,7 +120,7 @@ namespace VividRP.Runtime
             ShaderVariablesGlobal shaderVariablesGlobal;
             using (RenderPassProfilingUtility.PrepareFrameContextSetShaderGlobalsBuildMarker.Auto())
             {
-                shaderVariablesGlobal = ShaderVariablesGlobal.Create(sv, temporalData, skyData);
+                shaderVariablesGlobal = ShaderVariablesGlobal.Create(sv, temporalData, skyData, cameraData?.camera);
             }
 
             using (RenderPassProfilingUtility.PrepareFrameContextSetShaderGlobalsStoreMarker.Auto())

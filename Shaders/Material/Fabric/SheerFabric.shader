@@ -79,6 +79,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/ClusteredLighting.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
         #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
 
         CBUFFER_START(UnityPerMaterial)
@@ -713,7 +714,12 @@ Shader "VividRP/Material/Fabric/SheerFabric"
                 surfacePreExposed = max(surfacePreExposed + bgDelta, 0.0f.xxx);
             }
 
-            return float4(surfacePreExposed + VividApplyPreExposure(decalEmissive), effectiveAlpha);
+            float3 finalSheer = VividApplyEnvironmentAerialPerspectiveAndFogPremultiplied(
+                surfacePreExposed + VividApplyPreExposure(decalEmissive),
+                effectiveAlpha,
+                input.positionWS,
+                input.positionCS.xy);
+            return float4(finalSheer, effectiveAlpha);
         }
         ENDHLSL
 

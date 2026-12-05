@@ -1080,10 +1080,24 @@ namespace VividRP.Runtime
                 m_LocalExposure.middleGreyBias.value = k.middleGreyBias;
             }
 
+            var ueAtmosphere = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(null);
+            if (ueAtmosphere != null && syncAtmosphereOverrides)
+            {
+                var exposureGain = Mathf.Pow(2.0f, k.skyExposure);
+                var skyTint = Color.Lerp(k.horizonTint, k.zenithTint, 0.5f);
+                ueAtmosphere.skyLuminanceFactor = new Color(
+                    Mathf.Max(0.0f, skyTint.r * exposureGain),
+                    Mathf.Max(0.0f, skyTint.g * exposureGain),
+                    Mathf.Max(0.0f, skyTint.b * exposureGain),
+                    1.0f);
+                // Map HDRP zenith aerosol opacity (~0.012 default) smoothly to UE5 mieScatteringScale (~0.003996 default).
+                ueAtmosphere.mieScatteringScale = Mathf.Clamp(k.aerosolDensity * 0.333f, 0.0005f, 0.05f);
+            }
+
             if (m_SkyVolume != null)
             {
-                m_SkyVolume.active = syncAtmosphereOverrides;
-                if (syncAtmosphereOverrides)
+                m_SkyVolume.active = syncAtmosphereOverrides && ueAtmosphere == null;
+                if (syncAtmosphereOverrides && ueAtmosphere == null)
                 {
                     m_SkyVolume.exposure.overrideState = true;
                     m_SkyVolume.exposure.value = k.skyExposure;

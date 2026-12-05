@@ -129,7 +129,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 : ReferencedPathTracingEnvironmentEstimatorMode.Mis;
             var hasHdri = mode == ReferencedPathTracingEnvironmentMode.Hdri
                 && skyData != null
-                && skyData.activeSkyType == SkyType.HDRI
+                && (skyData.activeSkyType == SkyType.HDRI
+                    || (skyData.activeSkyType == SkyType.PhysicallyBased && SkyManager.IsUsingUeSkyEnvironment))
                 && SkyManager.HasValidSkyTexture(skyData.specularCubemap);
             if (!hasHdri)
             {

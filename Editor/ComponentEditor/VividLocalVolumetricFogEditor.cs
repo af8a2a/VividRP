@@ -174,6 +174,7 @@ namespace VividRP.Editor
 
         public override void OnInspectorGUI()
         {
+            VividEnvironmentMigrationUtility.DrawLegacyDeprecationBanner("VividLocalVolumetricFog", "VividLocalFogVolume");
             serializedObject.Update();
             ForceBoxShape(m_SerializedShape);
 

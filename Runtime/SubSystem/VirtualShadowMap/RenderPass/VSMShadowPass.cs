@@ -1546,9 +1546,22 @@ namespace VividRP.Runtime.RenderPass.Core
                 return false;
             }
 
+            var directionalUnityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
+            bool hasDirectionalDynamicMeshlets = m_HasMeshletShadowCasters
+                && (meshletContext.DynamicDrawSet == null || meshletContext.DynamicDrawSet.DrawCount > 0);
+            bool hasDirectionalDynamicUnity = m_HasUnityShadowCasters
+                && (!m_UseSplitDirectionalUnityRaster
+                    || directionalUnityScene == null
+                    || directionalUnityScene.DynamicEntryCount > 0);
+            bool hasDirectionalDynamicCasters = hasDirectionalDynamicMeshlets || hasDirectionalDynamicUnity;
+            int directionalDynamicSkipMode = VirtualShadowMapPrototypeRuntime
+                .GetDirectionalDynamicCasterSkipMode(hasDirectionalDynamicCasters);
+
             using (new ProfilingScope(nativeCmd, VSMProfiling.Allocate))
             {
                 var shader = m_VirtualShadowMapPageManagementCompute;
+                nativeCmd.SetComputeIntParam(shader, VirtualShadowMapPrototypeRuntime.DynamicCasterSkipModeId,
+                    directionalDynamicSkipMode);
                 using var allocationCommitScope = new ProfilingScope(nativeCmd, VSMProfiling.AllocationCommit);
                 for (int stage = 0; stage < 6; stage++)
                 {
@@ -1841,7 +1854,7 @@ namespace VividRP.Runtime.RenderPass.Core
             GraphicsBuffer dynamicArgsBuffer = null;
             GraphicsBuffer dynamicPageRequestsBuffer = null;
             GraphicsBuffer dynamicPageArgsBuffer = null;
-            if (m_HasMeshletShadowCasters)
+            if (m_HasMeshletShadowCasters && hasDirectionalDynamicMeshlets)
             {
                 using var cullScope = new ProfilingScope(nativeCmd, VSMProfiling.DynamicCull);
                 if (!TryPrepareMeshletShadowPoolDraws(
@@ -2098,6 +2111,10 @@ namespace VividRP.Runtime.RenderPass.Core
 
             using (new ProfilingScope(nativeCmd, VSMProfiling.Finalize))
             {
+                nativeCmd.SetComputeIntParam(
+                    m_VirtualShadowMapPageManagementCompute,
+                    VirtualShadowMapPrototypeRuntime.DynamicCasterSkipModeId,
+                    directionalDynamicSkipMode);
                 nativeCmd.SetComputeBufferParam(
                     m_VirtualShadowMapPageManagementCompute,
                     m_VirtualShadowMapFinalizeDirtyPagesKernel,
@@ -2118,6 +2135,10 @@ namespace VividRP.Runtime.RenderPass.Core
                     VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgsId, VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs);
                 nativeCmd.DispatchCompute(m_VirtualShadowMapPageManagementCompute, m_VirtualShadowMapFinalizeDirtyPagesKernel,
                     VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs, VirtualShadowMapPrototypeRuntime.FinalizeWorkArgsOffset);
+                nativeCmd.SetComputeIntParam(
+                    m_VirtualShadowMapPageManagementCompute,
+                    VirtualShadowMapPrototypeRuntime.DynamicCasterSkipModeId,
+                    0);
             }
 
             VirtualShadowMapHZB.Commit(nativeCmd);
@@ -2127,11 +2148,15 @@ namespace VividRP.Runtime.RenderPass.Core
             // every non-native entry (including stale aliases), reading native entries only.
             using (new ProfilingScope(nativeCmd, VSMProfiling.PropagateMappedClipmaps))
             {
-                if (m_VSMPropagateMappedMipsKernel >= 0)
+                bool useUnifiedPropagate = VirtualShadowMapPrototypeRuntime.Projections.LocalCount > 0
+                    && m_VSMPropagateMappedMipsKernel >= 0;
+                if (useUnifiedPropagate)
                 {
                     int kernel = m_VSMPropagateMappedMipsKernel;
                     int maxMip0Pages = VirtualShadowMapPrototypeRuntime.PagesPerAxis
                         * VirtualShadowMapPrototypeRuntime.PagesPerAxis;
+                    nativeCmd.SetComputeIntParam(m_VirtualShadowMapPageManagementCompute,
+                        VirtualShadowMapPrototypeRuntime.PropagateStartVSMId, 0);
                     nativeCmd.SetComputeIntParam(m_VirtualShadowMapPageManagementCompute,
                         VirtualShadowMapProjectionSet.CountId, VirtualShadowMapPrototypeRuntime.Projections.Count);
                     nativeCmd.SetComputeBufferParam(m_VirtualShadowMapPageManagementCompute, kernel,
@@ -2147,6 +2172,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 else
                 {
                     int kernel = m_VSMPropagateMappedClipmapsKernel;
+                    nativeCmd.SetComputeIntParam(m_VirtualShadowMapPageManagementCompute,
+                        VirtualShadowMapProjectionSet.CountId, VirtualShadowMapPrototypeRuntime.Projections.Count);
                     nativeCmd.SetComputeBufferParam(m_VirtualShadowMapPageManagementCompute, kernel,
                         VSMPrototypeWritablePageTableId, pageTable);
                     nativeCmd.SetComputeBufferParam(m_VirtualShadowMapPageManagementCompute, kernel,
@@ -2226,6 +2253,7 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             VirtualShadowMapPrototypeRuntime.CommitDynamicCache(m_VirtualShadowMapPrototypeCacheKey,
                 m_DynamicShadowRevision, m_HasUntrackedDynamicCasters);
+            VirtualShadowMapPrototypeRuntime.CommitDirectionalDynamicCasterPresence(hasDirectionalDynamicCasters);
             VirtualShadowMapPrototypeRuntime.CommitDynamicUnityBounds(
                 m_HasUnityShadowCasters && !m_HasUntrackedDynamicCasters, m_ShadowData.unityShadowCasterBounds);
             VirtualShadowMapPrototypeRuntime.MarkDynamicPoolRefreshed();

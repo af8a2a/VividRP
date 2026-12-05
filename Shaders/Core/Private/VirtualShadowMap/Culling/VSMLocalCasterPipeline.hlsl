@@ -118,7 +118,8 @@ void VSMUpdatePhysicalPagesUnified(uint3 id : SV_DispatchThreadID)
             if (requested) metadata.z = (uint)_VSMPrototypeFeedbackFrameIndex;
             // Single-Page (Distant) VSMs carry SkipDynamicInvalid so cached pages incur zero per-frame redraw
             // until moved or periodically selected by the CPU Round-Robin refresh cursor.
-            if (requested && _VSMReceiverMaskEnabled != 0 && !skipDynamicInvalid)
+            if (_VSMReceiverMaskEnabled != 0 && !skipDynamicInvalid
+                && ((requested && _VSMDynamicCasterSkipMode == 0) || _VSMDynamicCasterSkipMode == 1))
                 metadata.x = (metadata.x | kVSMPageDynamicDirty) & ~kVSMPageCached;
             _VSMPrototypePageMetadata[page] = metadata;
         }
@@ -130,15 +131,16 @@ void VSMUpdatePhysicalPagesUnified(uint3 id : SV_DispatchThreadID)
     _VSMPhysicalPageLists[id.x] = requested || owner == 0u ? 0xffffffffu : slot;
 }
 
-// Unified 2D physical page allocator: (DivRoundUp(_VSMUnifiedMaxEntriesPerVSM, 64), _VSMProjectionCount, 1).
+// Unified 2D physical page allocator: (DivRoundUp(entriesPerVSM, 64), vsmCount, 1), starting at _VSMAllocateStartVSMId.
 // Writes authoritative _VSMPhysicalPageDescriptors[slot] and enforces optional local page budget cap.
 // Uses exactly 7 UAVs (<= 8 Unity dispatch limit) by reading _VSMPageRequestFlagsRO as SRV.
 [numthreads(64, 1, 1)]
 void VSMAllocateNewPageMappingsUnified(uint3 id : SV_DispatchThreadID)
 {
-    uint vsmId = id.y;
-    if (vsmId >= (uint)_VSMProjectionCount || (int)vsmId < _VSMAllocateStartVSMId) return;
+    uint vsmId = id.y + (uint)max(_VSMAllocateStartVSMId, 0);
+    if (vsmId >= (uint)_VSMProjectionCount) return;
     VividVSMProjection proj = _VSMProjections[vsmId];
+    if (VividVSMProjectionIsSinglePage(proj) && id.x != 0u) return;
     uint mipLevel;
     uint2 pageXY;
     if (!VividVSMDecodeProjectionLocalEntry(proj, id.x, mipLevel, pageXY))

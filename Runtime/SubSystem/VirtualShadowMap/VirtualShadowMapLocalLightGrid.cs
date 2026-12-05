@@ -855,7 +855,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(shader, ClusterCountId, m_ClusterCount);
                 cmd.SetComputeIntParam(shader, PunctualLightCountId, m_PunctualLightCount);
                 cmd.SetComputeIntParam(shader, AreaLightCountId, m_AreaLightCount);
-                cmd.SetComputeIntParam(shader, PruneAreaCategoryEnabledId, 1);
+                cmd.SetComputeIntParam(shader, PruneAreaCategoryEnabledId, m_CollectedAreaLightCount > 0 ? 1 : 2);
                 cmd.SetComputeIntParam(shader, UseResidentLightGridId, m_UseResidentLightGrid ? 1 : 0);
                 cmd.SetComputeIntParam(shader, ResidentLocalLightCapacityId, m_ResidentLocalLightCapacity);
                 cmd.SetComputeBufferParam(shader, pruneKernel, LayeredOffsetId, m_UseResidentLightGrid ? m_FallbackLayeredOffset : m_SourceLayeredOffset);

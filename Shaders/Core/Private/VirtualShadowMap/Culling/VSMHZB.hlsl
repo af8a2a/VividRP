@@ -27,15 +27,21 @@ void VSMPrepareShadowHZB(uint3 id : SV_DispatchThreadID)
     _VSMHZBBuildArgs.Store3(12u, uint3(pages, 1u, 1u));
 }
 
-bool VSMHZBPage(uint index, out uint2 page)
+bool VSMHZBPage(uint index, out uint2 page, out uint dirtyFlags)
 {
     uint slot = _VSMHZBFullBuild != 0 ? index
         : _VSMPageWorkList[(uint)_VSMPrototypePhysicalPageCapacity + index];
     uint owner = _VSMHZBOwnersRead[slot];
     page = uint2(slot % (uint)_VSMPrototypePhysicalPagesPerRow,
         slot / (uint)_VSMPrototypePhysicalPagesPerRow);
+    dirtyFlags = 0u;
     if (owner == 0u) return false;
-    return (_VSMHZBMetadataRead[owner - 1u].x & kVSMPageDeferred) == 0u;
+    uint4 metadata = _VSMHZBMetadataRead[owner - 1u];
+    if ((metadata.x & kVSMPageDeferred) != 0u) return false;
+    // Before FinalizeDirtyPages dirty bits live in metadata.x; after FinalizeDirtyPages
+    // completed redrawn bits are preserved in metadata.w.
+    dirtyFlags = metadata.x | metadata.w;
+    return true;
 }
 
 void VSMHZBStore(uint mip, uint3 pos, float depth)
@@ -56,7 +62,14 @@ void VSMHZBStore(uint mip, uint3 pos, float depth)
 void VSMBuildShadowHZB(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint2 page;
-    if (!VSMHZBPage(group.x / 16u, page)) return;
+    uint dirtyFlags;
+    if (!VSMHZBPage(group.x / 16u, page, dirtyFlags)) return;
+    bool fullBuild = _VSMHZBFullBuild != 0;
+    bool buildStatic = (_VSMHZBBuildLayer == 1 || _VSMHZBBuildLayer == 2)
+        && (fullBuild || (dirtyFlags & kVSMPageDirty) != 0u);
+    bool buildFinal = (_VSMHZBBuildLayer == 0 || _VSMHZBBuildLayer == 2)
+        && (fullBuild || (dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) != 0u);
+    if (!buildStatic && !buildFinal) return;
     uint tile = group.x % 16u;
     uint2 origin = page * 128u + uint2(tile & 3u, tile >> 2u) * 32u;
     // ReductionCommon.ush: reverse Morton bits so every reduction reads
@@ -73,7 +86,7 @@ void VSMBuildShadowHZB(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     // Static first, retaining four depths for the pointwise dynamic merge.
     for (int slice = 1; slice >= 0; slice--)
     {
-        if (_VSMHZBBuildLayer < 2 && slice != _VSMHZBBuildLayer) continue;
+        if (slice == 1 ? !buildStatic : !buildFinal) continue;
         float4 values = staticDepth;
         if (slice == 0)
         {
@@ -108,11 +121,18 @@ void VSMBuildShadowHZB(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 void VSMBuildShadowHZBTop(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
 {
     uint2 page;
-    if (!VSMHZBPage(group.x, page)) return;
+    uint dirtyFlags;
+    if (!VSMHZBPage(group.x, page, dirtyFlags)) return;
+    bool fullBuild = _VSMHZBFullBuild != 0;
+    bool buildStatic = (_VSMHZBBuildLayer == 1 || _VSMHZBBuildLayer == 2)
+        && (fullBuild || (dirtyFlags & kVSMPageDirty) != 0u);
+    bool buildFinal = (_VSMHZBBuildLayer == 0 || _VSMHZBBuildLayer == 2)
+        && (fullBuild || (dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) != 0u);
+    if (!buildStatic && !buildFinal) return;
     uint2 source = page * 4u + tid.xy * 2u;
     for (uint slice = 0u; slice < 2u; slice++)
     {
-        if (_VSMHZBBuildLayer < 2 && slice != (uint)_VSMHZBBuildLayer) continue;
+        if (slice == 1u ? !buildStatic : !buildFinal) continue;
         float depth = min(min(_VSMHZB.Load(int4(source, slice, 4)),
             _VSMHZB.Load(int4(source + uint2(1, 0), slice, 4))),
             min(_VSMHZB.Load(int4(source + uint2(0, 1), slice, 4)),

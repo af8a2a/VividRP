@@ -105,6 +105,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal int TotalHierarchyNodes { get; private set; }
         internal int TotalBoundRectCount { get; private set; }
         internal int MaxMip0Pages { get; private set; }
+        internal int MaxLocalFullMip0Pages { get; private set; }
         internal bool RequiresRemap { get; private set; }
         internal bool RequiresFeedbackReset { get; private set; }
 
@@ -220,6 +221,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             TotalHierarchyNodes = 0;
             TotalBoundRectCount = 0;
             MaxMip0Pages = 1;
+            MaxLocalFullMip0Pages = 0;
 
             bool sameCamera = m_HasRecordedFrame && m_RecordedCameraId == cameraId;
             NextMapCount = sameCamera ? m_PreviousProjectionCount : 0;
@@ -385,6 +387,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                             ? 0u
                             : (uint)VirtualShadowMapPrototypeRuntime.CalculateHierarchyNodesPerLevel(pagesPerAxis);
                         MaxMip0Pages = Mathf.Max(MaxMip0Pages, pagesPerAxis * pagesPerAxis);
+                        if (!desc.IsSinglePage)
+                            MaxLocalFullMip0Pages = Mathf.Max(MaxLocalFullMip0Pages, pagesPerAxis * pagesPerAxis);
 
                         EnsureProjectionCapacity(ProjectionCount + faceCount);
                         EnsureCurrentRecordCapacity(m_CurrentRecordCount + 1);

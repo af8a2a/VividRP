@@ -224,6 +224,8 @@ VSMAreaLightData VSMLoadAreaLight(uint slot)
 // UE PruneLightGridCS: per-cluster filter keeping only VSM-enabled local lights,
 // ordered with Full VSMs first and Single-Page (Distant) VSMs at the tail.
 // Reuses the cluster's original startOffset in-place so no global atomics are needed.
+// Stashes up to 16 Single-Page slots in registers during Pass 1 so almost all clusters
+// avoid a second global-memory scan over _VSMLayeredLightList / VSMInfo.
 [numthreads(64, 1, 1)]
 void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
 {
@@ -241,34 +243,47 @@ void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
         // Shadowed Punctual lights are pre-bucketed at [header.x .. header.x + spCount).
         uint pStart = header.x;
         uint pRetained = 0u;
-        uint pFirst = spCount;
-        uint pLast = 0u;
-        [loop]
-        for (uint i = 0u; i < spCount; i++)
+        if (spCount > 0u)
         {
-            uint slot = _VSMLayeredLightList[pStart + i];
-            if (slot >= maxSlot)
-                continue;
-            int2 info = _VSMPunctualLightVSMInfo[slot];
-            if (info.x >= 0)
-            {
-                pFirst = min(pFirst, i);
-                pLast = max(pLast, i);
-                if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
-                    _VSMPrunedLightIndicesRW[pStart + pRetained++] = slot;
-            }
-        }
-        if (pFirst < spCount)
-        {
+            uint singleSlots[16];
+            uint singleCached = 0u;
+            uint singleOverflowFirst = spCount;
+            uint singleOverflowLast = 0u;
             [loop]
-            for (uint i = pFirst; i <= pLast; i++)
+            for (uint i = 0u; i < spCount; i++)
             {
                 uint slot = _VSMLayeredLightList[pStart + i];
                 if (slot >= maxSlot)
                     continue;
                 int2 info = _VSMPunctualLightVSMInfo[slot];
-                if (info.x >= 0 && ((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
-                    _VSMPrunedLightIndicesRW[pStart + pRetained++] = slot;
+                if (info.x >= 0)
+                {
+                    if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
+                        _VSMPrunedLightIndicesRW[pStart + pRetained++] = slot;
+                    else if (singleCached < 16u)
+                        singleSlots[singleCached++] = slot;
+                    else
+                    {
+                        singleOverflowFirst = min(singleOverflowFirst, i);
+                        singleOverflowLast = max(singleOverflowLast, i);
+                    }
+                }
+            }
+            [loop]
+            for (uint s = 0u; s < singleCached; s++)
+                _VSMPrunedLightIndicesRW[pStart + pRetained++] = singleSlots[s];
+            if (singleOverflowFirst < spCount)
+            {
+                [loop]
+                for (uint i = singleOverflowFirst; i <= singleOverflowLast; i++)
+                {
+                    uint slot = _VSMLayeredLightList[pStart + i];
+                    if (slot >= maxSlot)
+                        continue;
+                    int2 info = _VSMPunctualLightVSMInfo[slot];
+                    if (info.x >= 0 && ((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
+                        _VSMPrunedLightIndicesRW[pStart + pRetained++] = slot;
+                }
             }
         }
         _VSMPrunedLightOffsetCountRW[clusterIndex] =
@@ -279,34 +294,47 @@ void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
         {
             uint aStart = header.x + spCount;
             uint aRetained = 0u;
-            uint aFirst = saCount;
-            uint aLast = 0u;
-            [loop]
-            for (uint i = 0u; i < saCount; i++)
+            if (_VSMPruneAreaCategoryEnabled == 1 && saCount > 0u)
             {
-                uint slot = _VSMLayeredLightList[aStart + i];
-                if (slot >= maxSlot)
-                    continue;
-                int4 info = _VSMAreaLightVSMInfo[slot];
-                if (info.x >= 0)
-                {
-                    aFirst = min(aFirst, i);
-                    aLast = max(aLast, i);
-                    if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
-                        _VSMPrunedLightIndicesRW[aStart + aRetained++] = slot;
-                }
-            }
-            if (aFirst < saCount)
-            {
+                uint singleSlots[16];
+                uint singleCached = 0u;
+                uint singleOverflowFirst = saCount;
+                uint singleOverflowLast = 0u;
                 [loop]
-                for (uint i = aFirst; i <= aLast; i++)
+                for (uint i = 0u; i < saCount; i++)
                 {
                     uint slot = _VSMLayeredLightList[aStart + i];
                     if (slot >= maxSlot)
                         continue;
                     int4 info = _VSMAreaLightVSMInfo[slot];
-                    if (info.x >= 0 && ((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
-                        _VSMPrunedLightIndicesRW[aStart + aRetained++] = slot;
+                    if (info.x >= 0)
+                    {
+                        if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
+                            _VSMPrunedLightIndicesRW[aStart + aRetained++] = slot;
+                        else if (singleCached < 16u)
+                            singleSlots[singleCached++] = slot;
+                        else
+                        {
+                            singleOverflowFirst = min(singleOverflowFirst, i);
+                            singleOverflowLast = max(singleOverflowLast, i);
+                        }
+                    }
+                }
+                [loop]
+                for (uint s = 0u; s < singleCached; s++)
+                    _VSMPrunedLightIndicesRW[aStart + aRetained++] = singleSlots[s];
+                if (singleOverflowFirst < saCount)
+                {
+                    [loop]
+                    for (uint i = singleOverflowFirst; i <= singleOverflowLast; i++)
+                    {
+                        uint slot = _VSMLayeredLightList[aStart + i];
+                        if (slot >= maxSlot)
+                            continue;
+                        int4 info = _VSMAreaLightVSMInfo[slot];
+                        if (info.x >= 0 && ((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
+                            _VSMPrunedLightIndicesRW[aStart + aRetained++] = slot;
+                    }
                 }
             }
             _VSMPrunedLightOffsetCountRW[(uint)_VSMClusterCount + clusterIndex] =
@@ -321,38 +349,51 @@ void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
     uint lightCount = (packed >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
 
     uint retained = 0u;
-    uint firstWithVSM = lightCount;
-    uint lastWithVSM = 0u;
-
-    // Pass 1: retain Full VSM local lights (non-single-page).
-    [loop]
-    for (uint i = 0u; i < lightCount; i++)
+    if (lightCount > 0u)
     {
-        uint lightIdx = _VSMLayeredLightList[startOffset + i];
-        if (lightIdx >= (uint)_VSMPunctualLightCount)
-            continue;
-        int2 info = _VSMPunctualLightVSMInfo[lightIdx];
-        if (info.x >= 0)
-        {
-            firstWithVSM = min(firstWithVSM, i);
-            lastWithVSM = max(lastWithVSM, i);
-            if ((info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
-                _VSMPrunedLightIndicesRW[startOffset + retained++] = lightIdx;
-        }
-    }
+        uint singleSlots[16];
+        uint singleCached = 0u;
+        uint singleOverflowFirst = lightCount;
+        uint singleOverflowLast = 0u;
 
-    // Pass 2: append Single-Page (Distant) VSM local lights after Full VSMs.
-    if (firstWithVSM < lightCount)
-    {
+        // Pass 1: retain Full VSM local lights (non-single-page) and stash Single-Page slots in registers.
         [loop]
-        for (uint i = firstWithVSM; i <= lastWithVSM; i++)
+        for (uint i = 0u; i < lightCount; i++)
         {
             uint lightIdx = _VSMLayeredLightList[startOffset + i];
             if (lightIdx >= (uint)_VSMPunctualLightCount)
                 continue;
             int2 info = _VSMPunctualLightVSMInfo[lightIdx];
-            if (info.x >= 0 && (info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
-                _VSMPrunedLightIndicesRW[startOffset + retained++] = lightIdx;
+            if (info.x >= 0)
+            {
+                if ((info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
+                    _VSMPrunedLightIndicesRW[startOffset + retained++] = lightIdx;
+                else if (singleCached < 16u)
+                    singleSlots[singleCached++] = lightIdx;
+                else
+                {
+                    singleOverflowFirst = min(singleOverflowFirst, i);
+                    singleOverflowLast = max(singleOverflowLast, i);
+                }
+            }
+        }
+
+        [loop]
+        for (uint s = 0u; s < singleCached; s++)
+            _VSMPrunedLightIndicesRW[startOffset + retained++] = singleSlots[s];
+
+        if (singleOverflowFirst < lightCount)
+        {
+            [loop]
+            for (uint i = singleOverflowFirst; i <= singleOverflowLast; i++)
+            {
+                uint lightIdx = _VSMLayeredLightList[startOffset + i];
+                if (lightIdx >= (uint)_VSMPunctualLightCount)
+                    continue;
+                int2 info = _VSMPunctualLightVSMInfo[lightIdx];
+                if (info.x >= 0 && (info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
+                    _VSMPrunedLightIndicesRW[startOffset + retained++] = lightIdx;
+            }
         }
     }
 
@@ -361,18 +402,26 @@ void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
         | ((retained & LIGHT_CLUSTER_PACKING_COUNT_MASK) << LIGHT_CLUSTER_PACKING_OFFSET_BITS);
 
     // Optional Category 1 (LIGHTCATEGORY_AREA) pruning at [_VSMClusterCount + clusterIndex].
+    // Mode 1 = active area pruning, Mode 2 = buffer slot exists with 0 shadowed area lights (fast zero).
     if (_VSMPruneAreaCategoryEnabled != 0)
     {
         uint areaCellIdx = (uint)_VSMClusterCount + clusterIndex;
+        if (_VSMPruneAreaCategoryEnabled == 2 || _VSMAreaLightCount <= 0)
+        {
+            _VSMPrunedLightOffsetCountRW[areaCellIdx] = 0u;
+            return;
+        }
         uint areaPacked = _VSMLayeredOffset[areaCellIdx];
         uint areaStartOffset = areaPacked & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
         uint areaLightCount = (areaPacked >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
 
         uint areaRetained = 0u;
-        if (_VSMAreaLightCount > 0 && areaLightCount > 0u)
+        if (areaLightCount > 0u)
         {
-            uint firstArea = areaLightCount;
-            uint lastArea = 0u;
+            uint singleSlots[16];
+            uint singleCached = 0u;
+            uint singleOverflowFirst = areaLightCount;
+            uint singleOverflowLast = 0u;
             [loop]
             for (uint i = 0u; i < areaLightCount; i++)
             {
@@ -382,16 +431,24 @@ void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
                 int4 info = _VSMAreaLightVSMInfo[lightIdx];
                 if (info.x >= 0)
                 {
-                    firstArea = min(firstArea, i);
-                    lastArea = max(lastArea, i);
                     if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
                         _VSMPrunedLightIndicesRW[areaStartOffset + areaRetained++] = lightIdx;
+                    else if (singleCached < 16u)
+                        singleSlots[singleCached++] = lightIdx;
+                    else
+                    {
+                        singleOverflowFirst = min(singleOverflowFirst, i);
+                        singleOverflowLast = max(singleOverflowLast, i);
+                    }
                 }
             }
-            if (firstArea < areaLightCount)
+            [loop]
+            for (uint s = 0u; s < singleCached; s++)
+                _VSMPrunedLightIndicesRW[areaStartOffset + areaRetained++] = singleSlots[s];
+            if (singleOverflowFirst < areaLightCount)
             {
                 [loop]
-                for (uint i = firstArea; i <= lastArea; i++)
+                for (uint i = singleOverflowFirst; i <= singleOverflowLast; i++)
                 {
                     uint lightIdx = _VSMLayeredLightList[areaStartOffset + i];
                     if (lightIdx >= (uint)_VSMAreaLightCount)
@@ -721,7 +778,7 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
     uint maxAreaIdx = _VSMUseResidentLightGrid != 0
         ? (uint)max(_VSMResidentLocalLightCapacity, 0)
         : (uint)max(_VSMAreaLightCount, 0);
-    if (maxAreaIdx > 0u)
+    if (_VSMPruneAreaCategoryEnabled != 2 && maxAreaIdx > 0u)
     {
         uint areaPacked = _VSMPrunedLightOffsetCount[(uint)_VSMClusterCount + clusterIndex];
         uint areaStartOffset = areaPacked & LIGHT_CLUSTER_PACKING_OFFSET_MASK;

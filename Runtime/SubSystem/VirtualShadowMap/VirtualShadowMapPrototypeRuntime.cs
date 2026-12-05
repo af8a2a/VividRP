@@ -71,6 +71,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static uint[] s_EmptyActiveViews;
         private static readonly uint[] s_EmptyInstanceDispatchArgs = { 0u, 0u, 1u, 0u, 0u, 1u };
         internal static readonly int ReceiverMaskEnabledId = Shader.PropertyToID("_VSMReceiverMaskEnabled");
+        internal static readonly int DynamicCasterSkipModeId = Shader.PropertyToID("_VSMDynamicCasterSkipMode");
+        internal static readonly int PropagateStartVSMId = Shader.PropertyToID("_VSMPropagateStartVSMId");
         internal static readonly int PageReceiverMasksId = Shader.PropertyToID("_VSMPageReceiverMasks");
         internal static readonly int PhysicalReceiverMasksId = Shader.PropertyToID("_VSMPhysicalReceiverMasks");
         internal static readonly int PageCullHierarchyId = Shader.PropertyToID("_VSMPageCullHierarchy");
@@ -131,8 +133,15 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static VirtualShadowMapPrototypeCacheKey s_DynamicCachedKey;
         private static bool s_DynamicCacheValid;
         private static bool s_HadUntrackedDynamicCasters;
+        private static bool s_HadDirectionalDynamicCasters;
         private static uint s_DynamicShadowRevision;
         private static bool s_LoggedUnsupportedPlatform;
+
+        internal static int GetDirectionalDynamicCasterSkipMode(bool hasDynamicCastersNow)
+            => hasDynamicCastersNow ? 0 : (s_HadDirectionalDynamicCasters ? 1 : 2);
+
+        internal static void CommitDirectionalDynamicCasterPresence(bool hasDynamicCastersNow)
+            => s_HadDirectionalDynamicCasters = hasDynamicCastersNow;
 
         internal static RTHandle PhysicalPagePool => s_PhysicalPagePool;
         internal static RTHandle RasterDepth => s_RasterDepth;
@@ -1113,6 +1122,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             s_StaticInvalidationBounds = null;
             s_DynamicInvalidationBounds?.Dispose();
             s_DynamicInvalidationBounds = null;
+            s_HadDirectionalDynamicCasters = false;
             s_PageTableUpload = null;
             s_PageMetadataUpload = null;
             s_PhysicalPageOwnersUpload = null;

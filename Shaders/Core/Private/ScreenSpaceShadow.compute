@@ -86,6 +86,9 @@ RWStructuredBuffer<uint> _VSMPageRequestFlags;
 RWStructuredBuffer<uint2> _VSMPageReceiverMasks;
 RWStructuredBuffer<uint2> _VSMPhysicalReceiverMasks;
 int _VSMReceiverMaskEnabled;
+// 0 = active dynamic casters (default), 1 = 1-frame transition clear, 2 = static-only steady state.
+int _VSMDynamicCasterSkipMode;
+int _VSMPropagateStartVSMId;
 // Per-clipmap spatial H-mips: allocated/selected dirty flags, dynamic mask xy.
 RWStructuredBuffer<uint3> _VSMPageCullHierarchyRW;
 int _VSMPageCullHierarchyEnabled;

@@ -1586,7 +1586,9 @@ void VSMPrototypeFinalizeDirtyPages(uint3 id : SV_DispatchThreadID)
     if (metadata.y != slot + 1u || redrawn == 0u
         || (metadata.x & (kVSMPageAllocated | kVSMPageDeferred)) != kVSMPageAllocated) return;
     if (_VSMReceiverMaskEnabled != 0 && (redrawn & kVSMPageDynamicDirty) != 0u)
-        _VSMPhysicalReceiverMasks[slot] = _VSMPageReceiverMasks[page];
+        _VSMPhysicalReceiverMasks[slot] = _VSMDynamicCasterSkipMode == 0
+            ? _VSMPageReceiverMasks[page]
+            : uint2(0xffffffffu, 0xffffffffu);
     metadata.x = (metadata.x | kVSMPageCached) & ~(kVSMPageDirty | kVSMPageDynamicDirty);
     metadata.w = (metadata.w | redrawn) & ~(kVSMPageCached | kVSMPageDeferred);
     _VSMPrototypePageMetadata[page] = metadata;
@@ -1816,25 +1818,43 @@ void VSMMergeStaticPhysicalPagesIndirect(uint3 group : SV_GroupID, uint2 lane : 
 void VSMPropagateMappedClipmaps(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= (uint)_VSMPrototypePageTableEntryCount) return;
-    if (VividVSMPageTableIsNative(_VSMPrototypeWritablePageTable[id.x])) return;
+    uint existing = _VSMPrototypeWritablePageTable[id.x];
+    if (VividVSMPageTableIsNative(existing)) return;
     uint axis = (uint)_VSMPrototypePagesPerAxis;
     uint perLevel = axis * axis;
     uint source = id.x / perLevel, local = id.x % perLevel;
-    int2 basePage = int2(local % axis, local / axis);
+    uint projCount = (uint)_VSMProjectionCount;
     uint result = 0u;
-    for (uint level = source + 1u; level < (uint)_VSMProjectionCount; level++)
+    if (source + 1u < projCount)
     {
-        uint offset = level - source;
-        int2 delta = _VSMClipmapPageOffsets[source * (uint)_VSMProjectionCount + level];
-        int2 page = (basePage + delta) >> offset;
-        if (any(page < 0) || any(page >= (int)axis)) continue;
-        uint address = (level * axis + (uint)page.y) * axis + (uint)page.x;
-        uint entry = _VSMPrototypeWritablePageTable[address];
-        if (!VividVSMPageTableIsNative(entry)) continue;
-        result = VividVSMEncodePageTable(VividVSMPageTableAddress(entry), offset);
-        break;
+        int2 basePage = int2(local % axis, local / axis);
+        [loop]
+        for (uint level = source + 1u; level < projCount; level++)
+        {
+            uint offset = level - source;
+            int2 delta = _VSMClipmapPageOffsets[source * projCount + level];
+            int2 page = (basePage + delta) >> offset;
+            if (any(page < 0) || any(page >= (int)axis)) continue;
+            uint address = (level * axis + (uint)page.y) * axis + (uint)page.x;
+            uint entry;
+            if (WaveActiveAllEqual(address))
+            {
+                uint firstEntry = 0u;
+                if (WaveIsFirstLane())
+                    firstEntry = _VSMPrototypeWritablePageTable[address];
+                entry = WaveReadLaneFirst(firstEntry);
+            }
+            else
+            {
+                entry = _VSMPrototypeWritablePageTable[address];
+            }
+            if (!VividVSMPageTableIsNative(entry)) continue;
+            result = VividVSMEncodePageTable(VividVSMPageTableAddress(entry), offset);
+            break;
+        }
     }
-    _VSMPrototypeWritablePageTable[id.x] = result;
+    if (result != existing)
+        _VSMPrototypeWritablePageTable[id.x] = result;
 }
 
 // UE physical page lists: previous LRU, AVAILABLE, REQUESTED, EMPTY, then
@@ -1894,8 +1914,13 @@ void VSMUpdatePhysicalPagesUE(uint3 id : SV_DispatchThreadID)
         else
         {
             if (requested) metadata.z = (uint)_VSMPrototypeFeedbackFrameIndex;
-            // UE receiver-masked dynamic pages are incomplete and always redraw.
-            if (requested && _VSMReceiverMaskEnabled != 0)
+            // UE receiver-masked dynamic pages are incomplete and always redraw when dynamic casters exist.
+            // Mode 0 (default): active dynamic casters -> mark requested pages dynamic-dirty.
+            // Mode 1 (transition): dynamic casters just disappeared -> mark all owned pages dynamic-dirty
+            //   so requested pages clear now (Slice 1 -> Slice 0) and unrequested pages clear on next request.
+            // Mode 2 (static-only): 0 dynamic casters steady state -> preserve cached static pages intact.
+            if (_VSMReceiverMaskEnabled != 0
+                && ((requested && _VSMDynamicCasterSkipMode == 0) || _VSMDynamicCasterSkipMode == 1))
                 metadata.x = (metadata.x | kVSMPageDynamicDirty) & ~kVSMPageCached;
             _VSMPrototypePageMetadata[page] = metadata;
         }
@@ -2191,7 +2216,7 @@ void VSMRemapPagesUnified(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void VSMPropagateMappedMips(uint3 id : SV_DispatchThreadID)
 {
-    uint vsmId = id.y;
+    uint vsmId = id.y + (uint)max(_VSMPropagateStartVSMId, 0);
     if (vsmId >= (uint)_VSMProjectionCount) return;
     VividVSMProjection proj = _VSMProjections[vsmId];
     if (VividVSMProjectionIsSinglePage(proj)) return;
@@ -2202,7 +2227,8 @@ void VSMPropagateMappedMips(uint3 id : SV_DispatchThreadID)
         if (id.x >= axis * axis) return;
         int2 basePage = int2(id.x % axis, id.x / axis);
         uint sourceAddr = VividVSMCalcProjectionPageIndex(proj, 0u, (uint2)basePage);
-        if (VividVSMPageTableIsNative(_VSMPrototypeWritablePageTable[sourceAddr])) return;
+        uint existing = _VSMPrototypeWritablePageTable[sourceAddr];
+        if (VividVSMPageTableIsNative(existing)) return;
 
         uint remaining = proj.meta.w;
         uint baseDir = proj.identityAndOrigin.x;
@@ -2223,7 +2249,8 @@ void VSMPropagateMappedMips(uint3 id : SV_DispatchThreadID)
             result = VividVSMEncodePageTable(VividVSMPageTableAddress(entry), offset);
             break;
         }
-        _VSMPrototypeWritablePageTable[sourceAddr] = result;
+        if (result != existing)
+            _VSMPrototypeWritablePageTable[sourceAddr] = result;
     }
     else
     {
@@ -2250,9 +2277,11 @@ void VSMPropagateMappedMips(uint3 id : SV_DispatchThreadID)
             }
             else if (all((vPage << delta) == minLevelPage))
             {
-                _VSMPrototypeWritablePageTable[addr] = mappedLevel >= 0
+                uint desired = mappedLevel >= 0
                     ? VividVSMEncodePageTable(mappedPhys, (uint)(mappedLevel - mip))
                     : 0u;
+                if (desired != entry)
+                    _VSMPrototypeWritablePageTable[addr] = desired;
             }
         }
     }

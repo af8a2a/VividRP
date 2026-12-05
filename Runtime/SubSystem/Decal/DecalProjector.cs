@@ -1,4 +1,5 @@
 ﻿using UnityEngine;
+using UnityEngine.Serialization;
 
 namespace VividRP.Runtime.SubSystem.Decal
 {
@@ -7,25 +8,13 @@ namespace VividRP.Runtime.SubSystem.Decal
     {
         [SerializeField] private BoundProxyShape m_BoundProxy = CreateDefaultBoundProxy();
 
-        [SerializeField] [Min(0.0f)] private float m_BlendDistance;
-
-        [Header("Decal Material")]
         [SerializeField] private VividDecalMaterial m_Material;
+        [SerializeField] private int m_DrawOrder;
+        [FormerlySerializedAs("m_BaseColor")]
+        [SerializeField] [ColorUsage(false, false)] private Color m_TintColor = Color.white;
         [SerializeField] [Range(0.0f, 1.0f)] private float m_Opacity = 1.0f;
-        [SerializeField] [Range(0.0f, 0.5f)] private float m_DepthFade = 0.15f;
         [SerializeField] private bool m_OverrideLayerMask;
         [SerializeField] private byte m_DecalLayerMask = 0xFF;
-        [SerializeField] private int m_DrawOrder;
-
-        [Header("Legacy Inline Material (Fallback when Material is null)")]
-        [SerializeField] private VividVirtualTextureAsset m_VirtualTextureAsset;
-        [SerializeField] private Texture2D m_BaseColorTexture;
-        [SerializeField] private Texture2D m_NormalTexture;
-        [SerializeField] private Texture2D m_MetallicTexture;
-        [SerializeField] private Texture2D m_RoughnessTexture;
-        [SerializeField] private Color m_BaseColor = Color.white;
-        [SerializeField] [Range(0.0f, 1.0f)] private float m_Metallic;
-        [SerializeField] [Range(0.0f, 1.0f)] private float m_Roughness = 0.5f;
 
         public VividDecalMaterial Material
         {
@@ -33,16 +22,22 @@ namespace VividRP.Runtime.SubSystem.Decal
             set => m_Material = value;
         }
 
+        public int DrawOrder
+        {
+            get => m_DrawOrder;
+            set => m_DrawOrder = value;
+        }
+
+        public Color TintColor
+        {
+            get => m_TintColor;
+            set => m_TintColor = value;
+        }
+
         public float Opacity
         {
             get => m_Opacity;
             set => m_Opacity = Mathf.Clamp01(value);
-        }
-
-        public float DepthFade
-        {
-            get => m_DepthFade;
-            set => m_DepthFade = Mathf.Clamp(value, 0.0f, 0.5f);
         }
 
         public bool OverrideLayerMask
@@ -56,62 +51,6 @@ namespace VividRP.Runtime.SubSystem.Decal
             get => m_DecalLayerMask;
             set => m_DecalLayerMask = value;
         }
-
-        public VividVirtualTextureAsset VirtualTextureAsset
-        {
-            get => m_VirtualTextureAsset;
-            set => m_VirtualTextureAsset = value;
-        }
-
-        public int DrawOrder
-        {
-            get => m_DrawOrder;
-            set => m_DrawOrder = value;
-        }
-
-        public Texture2D BaseColorTexture
-        {
-            get => m_BaseColorTexture;
-            set => m_BaseColorTexture = value;
-        }
-
-        public Texture2D NormalTexture
-        {
-            get => m_NormalTexture;
-            set => m_NormalTexture = value;
-        }
-
-        public Texture2D MetallicTexture
-        {
-            get => m_MetallicTexture;
-            set => m_MetallicTexture = value;
-        }
-
-        public Texture2D RoughnessTexture
-        {
-            get => m_RoughnessTexture;
-            set => m_RoughnessTexture = value;
-        }
-
-        public Color BaseColor
-        {
-            get => m_BaseColor;
-            set => m_BaseColor = value;
-        }
-
-        public float Metallic
-        {
-            get => m_Metallic;
-            set => m_Metallic = Mathf.Clamp01(value);
-        }
-
-        public float Roughness
-        {
-            get => m_Roughness;
-            set => m_Roughness = Mathf.Clamp01(value);
-        }
-
-        public float BlendDistance => m_BlendDistance;
 
         public Vector3 Size
         {

@@ -11,7 +11,7 @@ namespace VividRP.Runtime.SubSystem.Decal
 {
     /// <summary>
     /// Persistent GPU-resident Decal Scene managing:
-    /// 1) Shared Decal Material pool (VividDecalMaterial assets + legacy inline fallback records)
+    /// 1) Shared Decal Material pool (VividDecalMaterial assets + slot 0 safe fallback)
     /// 2) Static DecalProjector sparse handle table with dirty-only incremental GPU upload
     /// 3) Zero-GC runtime RingBuffer pool for gameplay decals (bullet holes, footsteps, scorch marks)
     ///    whose lifetime fade-out and expiration execute entirely on the GPU.
@@ -28,7 +28,6 @@ namespace VividRP.Runtime.SubSystem.Decal
             public DecalProjector Projector;
             public uint Generation;
             public uint StableSequence;
-            public uint LegacyMaterialSlot;
             public bool Occupied;
             public ulong LastTransformHash;
             public uint LastMaterialVersion;
@@ -41,7 +40,6 @@ namespace VividRP.Runtime.SubSystem.Decal
             public uint LastContentVersion;
             public uint RefCount;
             public bool Occupied;
-            public bool IsLegacyInline;
         }
 
         private readonly int m_StaticCapacity;
@@ -133,7 +131,6 @@ namespace VividRP.Runtime.SubSystem.Decal
                 LastContentVersion = 0u,
                 RefCount = 1u,
                 Occupied = true,
-                IsLegacyInline = false,
             });
             m_MaterialMirror[0] = VividDecalMaterialGpuData.CreateDefault();
         }
@@ -217,7 +214,6 @@ namespace VividRP.Runtime.SubSystem.Decal
                 Projector = projector,
                 Generation = generation,
                 StableSequence = seq,
-                LegacyMaterialSlot = uint.MaxValue,
                 Occupied = true,
                 LastTransformHash = 0ul,
                 LastMaterialVersion = 0u,
@@ -246,12 +242,6 @@ namespace VividRP.Runtime.SubSystem.Decal
             RemoveActiveStaticSlotIndex(slot);
 
             ref StaticSlotRecord record = ref m_StaticSlots[slot];
-            if (record.LegacyMaterialSlot != uint.MaxValue)
-            {
-                ReleaseMaterialSlot(record.LegacyMaterialSlot);
-                record.LegacyMaterialSlot = uint.MaxValue;
-            }
-
             record.Projector = null;
             record.Occupied = false;
             m_FreeStaticSlots.Push(slot);
@@ -377,31 +367,17 @@ namespace VividRP.Runtime.SubSystem.Decal
                 VividDecalMaterial asset = projector.Material;
                 if (asset != null)
                 {
-                    if (rec.LegacyMaterialSlot != uint.MaxValue)
-                    {
-                        ReleaseMaterialSlot(rec.LegacyMaterialSlot);
-                        rec.LegacyMaterialSlot = uint.MaxValue;
-                    }
-
                     materialSlot = GetOrAllocateMaterialSlot(asset);
                     materialVersion = asset.ContentVersion;
                 }
                 else
                 {
-                    if (rec.LegacyMaterialSlot == uint.MaxValue)
-                        rec.LegacyMaterialSlot = AllocateLegacyInlineMaterialSlot();
-
-                    materialSlot = rec.LegacyMaterialSlot;
+                    materialSlot = 0u;
                     materialVersion = 0u;
                 }
 
                 ulong transformHash = ComputeTransformHash(in wd);
                 ulong propertyHash = ComputeProjectorPropertyHash(projector, materialSlot);
-
-                if (asset == null && (propertyHash != rec.LastPropertyHash || backendChanged || m_ForceFullMaterialUpload))
-                {
-                    UpdateLegacyInlineMaterialData(materialSlot, projector, in wd, bindlessContainer, effectiveBindless);
-                }
 
                 if (transformHash != rec.LastTransformHash
                     || propertyHash != rec.LastPropertyHash
@@ -412,9 +388,6 @@ namespace VividRP.Runtime.SubSystem.Decal
                     rec.LastPropertyHash = propertyHash;
                     rec.LastMaterialVersion = materialVersion;
 
-                    // When using legacy inline material, BaseColor already includes tint & alpha,
-                    // so instance tint stays white to avoid double-multiplying.
-                    Color instanceTint = asset != null ? projector.BaseColor : Color.white;
                     m_InstanceMirror[slot] = VividDecalInstanceGpuData.Build(
                         wd.worldCenter,
                         wd.worldRotation,
@@ -422,7 +395,7 @@ namespace VividRP.Runtime.SubSystem.Decal
                         materialSlot,
                         projector.DrawOrder,
                         rec.StableSequence,
-                        instanceTint,
+                        projector.TintColor,
                         projector.Opacity,
                         projector.DecalLayerMask,
                         projector.OverrideLayerMask,
@@ -436,7 +409,7 @@ namespace VividRP.Runtime.SubSystem.Decal
             for (int m = 1; m < m_MaterialSlots.Count; ++m)
             {
                 MaterialSlotRecord matRec = m_MaterialSlots[m];
-                if (!matRec.Occupied || matRec.IsLegacyInline || matRec.Asset == null)
+                if (!matRec.Occupied || matRec.Asset == null)
                     continue;
 
                 if (matRec.Asset.ContentVersion != matRec.LastContentVersion
@@ -625,25 +598,8 @@ namespace VividRP.Runtime.SubSystem.Decal
                 LastContentVersion = 0u, // Force initial upload on SyncToGpu
                 RefCount = 1u,
                 Occupied = true,
-                IsLegacyInline = false,
             };
             m_AssetToMaterialSlot[asset] = slot;
-            return slot;
-        }
-
-        private uint AllocateLegacyInlineMaterialSlot()
-        {
-            uint slot = AllocateMaterialSlotIndex();
-            m_MaterialSlots[(int)slot] = new MaterialSlotRecord
-            {
-                Asset = null,
-                LastContentVersion = 0u,
-                RefCount = 1u,
-                Occupied = true,
-                IsLegacyInline = true,
-            };
-            m_MaterialMirror[(int)slot] = VividDecalMaterialGpuData.CreateDefault();
-            MarkMaterialDirty(slot);
             return slot;
         }
 
@@ -697,53 +653,6 @@ namespace VividRP.Runtime.SubSystem.Decal
             m_ForceFullMaterialUpload = true;
         }
 
-        private void UpdateLegacyInlineMaterialData(
-            uint materialSlot,
-            DecalProjector projector,
-            in BoundProxyWorldData wd,
-            BindlessTextureContainer bindlessContainer,
-            bool hasBindless)
-        {
-            Color linearBase = projector.BaseColor.linear;
-            uint baseTex = ResolveTextureIndex(projector.BaseColorTexture, isColor: true, isNormal: false, bindlessContainer, hasBindless);
-            uint normalTex = ResolveTextureIndex(projector.NormalTexture, isColor: false, isNormal: true, bindlessContainer, hasBindless);
-            uint metallicTex = ResolveTextureIndex(projector.MetallicTexture, isColor: false, isNormal: false, bindlessContainer, hasBindless);
-            uint roughnessTex = ResolveTextureIndex(projector.RoughnessTexture, isColor: false, isNormal: false, bindlessContainer, hasBindless);
-
-            VividDecalChannelWriteMask writeMask = VividDecalChannelWriteMask.BaseColor
-                                                   | VividDecalChannelWriteMask.Roughness
-                                                   | VividDecalChannelWriteMask.Metallic;
-            if (normalTex != VividDecalMaterialGpuData.InvalidTextureIndex)
-                writeMask |= VividDecalChannelWriteMask.Normal;
-
-            // Legacy projectors use separate metallic/roughness textures (packed into z=metallic, w=roughness
-            // with TextureFlagSeparateMetallicRoughness set so Phase 2 resolve handles them seamlessly).
-            uint texFlags = VividDecalMaterialGpuData.TextureFlagSeparateMetallicRoughness;
-            float normalizedEdge = DecalSystem.NormalizeBlendDistance(projector.BlendDistance, wd.boxSize);
-
-            m_MaterialMirror[(int)materialSlot] = new VividDecalMaterialGpuData
-            {
-                baseColor = new float4(linearBase.r, linearBase.g, linearBase.b, Mathf.Clamp01(projector.BaseColor.a)),
-                emissiveAndAo = new float4(0.0f, 0.0f, 0.0f, 0.0f),
-                materialParams = new float4(
-                    Mathf.Clamp01(projector.Metallic),
-                    Mathf.Clamp01(projector.Roughness),
-                    1.0f,
-                    0.0f),
-                fadeAndCoatParams = new float4(0.05f, 0.0f, 1.0f, Mathf.Clamp(projector.DepthFade, 0.0f, 0.5f)),
-                textureIndices = new uint4(baseTex, normalTex, metallicTex, roughnessTex),
-                uvScaleBias = new float4(1.0f, 1.0f, 0.0f, 0.0f),
-                flagsAndWriteMask = VividDecalMaterialGpuData.PackFlagsAndWriteMask(
-                    VividDecalBlendMode.Standard,
-                    writeMask,
-                    projector.DecalLayerMask,
-                    texFlags),
-                edgeBlendDistance = normalizedEdge,
-                fadeDistanceParams = new float2(0.0f, 0.0f),
-            };
-            MarkMaterialDirty(materialSlot);
-        }
-
         private void MarkInstanceDirty(int slot)
         {
             if ((uint)slot >= (uint)m_TotalCapacity || m_InstanceDirtyFlags[slot])
@@ -766,11 +675,6 @@ namespace VividRP.Runtime.SubSystem.Decal
         {
             m_ActiveStaticSlotIndices.RemoveAt(activeListIndex);
             ref StaticSlotRecord rec = ref m_StaticSlots[slot];
-            if (rec.LegacyMaterialSlot != uint.MaxValue)
-            {
-                ReleaseMaterialSlot(rec.LegacyMaterialSlot);
-                rec.LegacyMaterialSlot = uint.MaxValue;
-            }
             rec.Projector = null;
             rec.Occupied = false;
             m_FreeStaticSlots.Push(slot);
@@ -862,22 +766,10 @@ namespace VividRP.Runtime.SubSystem.Decal
             h = HashUInt(h, materialSlot);
             h = HashUInt(h, (uint)p.DrawOrder);
             h = HashFloat(h, p.Opacity);
-            h = HashFloat(h, p.DepthFade);
-            h = HashFloat(h, p.BlendDistance);
             h = HashUInt(h, p.DecalLayerMask | (p.OverrideLayerMask ? 0x100u : 0u));
-            h = HashFloat(h, p.BaseColor.r);
-            h = HashFloat(h, p.BaseColor.g);
-            h = HashFloat(h, p.BaseColor.b);
-            h = HashFloat(h, p.BaseColor.a);
-            if (p.Material == null)
-            {
-                h = HashFloat(h, p.Metallic);
-                h = HashFloat(h, p.Roughness);
-                h = HashUInt(h, (uint)(p.BaseColorTexture != null ? p.BaseColorTexture.GetEntityId().GetHashCode() : 0));
-                h = HashUInt(h, (uint)(p.NormalTexture != null ? p.NormalTexture.GetEntityId().GetHashCode() : 0));
-                h = HashUInt(h, (uint)(p.MetallicTexture != null ? p.MetallicTexture.GetEntityId().GetHashCode() : 0));
-                h = HashUInt(h, (uint)(p.RoughnessTexture != null ? p.RoughnessTexture.GetEntityId().GetHashCode() : 0));
-            }
+            h = HashFloat(h, p.TintColor.r);
+            h = HashFloat(h, p.TintColor.g);
+            h = HashFloat(h, p.TintColor.b);
             return h;
         }
 

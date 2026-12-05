@@ -1,7 +1,10 @@
+using System.Collections.Generic;
+using System.IO;
 using UnityEditor;
+using UnityEditorInternal;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using VividRP.Runtime;
-using VividRP.Runtime.GPUDriven.VirtualTexture;
 using VividRP.Runtime.SubSystem.Decal;
 
 namespace VividRP.Editor
@@ -10,174 +13,255 @@ namespace VividRP.Editor
     [CanEditMultipleObjects]
     internal sealed class DecalProjectorEditor : UnityEditor.Editor
     {
-        private const float k_SelectedGizmoMinLod = 0.1f;
-        private const float k_DetailedGizmoMinLod = 0.5f;
-        private const float k_ProjectionArrowScale = 0.25f;
-        private const float k_ProjectionPlaneLineThickness = 3.0f;
+        private const string k_PrefMaterialExpanded = "VividRP.DecalProjectorEditor.MaterialExpanded";
 
-        private static readonly Color s_GizmoColor = new(0.1f, 0.1f, 0.1f, 0.01f);
+        private static readonly GUIContent s_MaterialContent = new(
+            "Material",
+            "Shared VividDecalMaterial asset controlling maps, blend mode, channel write mask, and attenuation.");
+
+        private static readonly GUIContent s_DrawOrderContent = new(
+            "Draw Order",
+            "Sorting priority for overlapping decals. Higher values render on top of lower values.");
+
+        private static readonly GUIContent s_TintColorContent = new(
+            "Tint Color",
+            "Per-instance RGB tint multiplied with the assigned VividDecalMaterial Base Color.");
+
+        private static readonly GUIContent s_OpacityContent = new(
+            "Opacity",
+            "Per-instance opacity multiplier (0 = invisible, 1 = full material opacity).");
+
+        private static readonly GUIContent s_OverrideLayerMaskContent = new(
+            "Override Layer Mask",
+            "When enabled, overrides the material's Default Layer Mask for this projector instance.");
+
+        private static readonly GUIContent s_DecalLayerMaskContent = new(
+            "Decal Layer Mask",
+            "8-bit layer mask controlling which surfaces receive this decal.");
 
         private SerializedProperty m_BoundProxy;
-        private SerializedProperty m_BlendDistance;
         private SerializedProperty m_Material;
+        private SerializedProperty m_DrawOrder;
+        private SerializedProperty m_TintColor;
         private SerializedProperty m_Opacity;
-        private SerializedProperty m_DepthFade;
         private SerializedProperty m_OverrideLayerMask;
         private SerializedProperty m_DecalLayerMask;
-        private SerializedProperty m_VirtualTextureAsset;
-        private SerializedProperty m_DrawOrder;
-        private SerializedProperty m_BaseColorTexture;
-        private SerializedProperty m_NormalTexture;
-        private SerializedProperty m_MetallicTexture;
-        private SerializedProperty m_RoughnessTexture;
-        private SerializedProperty m_BaseColor;
-        private SerializedProperty m_Metallic;
-        private SerializedProperty m_Roughness;
 
         private SerializedBoundProxyShape m_SerializedShape;
-        private bool m_ShowLegacyInlineMaterial;
+        private UnityEditor.Editor m_CachedMaterialEditor;
+        private bool m_MaterialExpanded;
+        private readonly List<Object> m_MaterialTargetsScratch = new(4);
 
         private void OnEnable()
         {
             m_BoundProxy = serializedObject.FindProperty("m_BoundProxy");
-            m_BlendDistance = serializedObject.FindProperty("m_BlendDistance");
             m_Material = serializedObject.FindProperty("m_Material");
+            m_DrawOrder = serializedObject.FindProperty("m_DrawOrder");
+            m_TintColor = serializedObject.FindProperty("m_TintColor");
             m_Opacity = serializedObject.FindProperty("m_Opacity");
-            m_DepthFade = serializedObject.FindProperty("m_DepthFade");
             m_OverrideLayerMask = serializedObject.FindProperty("m_OverrideLayerMask");
             m_DecalLayerMask = serializedObject.FindProperty("m_DecalLayerMask");
-            m_VirtualTextureAsset = serializedObject.FindProperty("m_VirtualTextureAsset");
-            m_DrawOrder = serializedObject.FindProperty("m_DrawOrder");
-            m_BaseColorTexture = serializedObject.FindProperty("m_BaseColorTexture");
-            m_NormalTexture = serializedObject.FindProperty("m_NormalTexture");
-            m_MetallicTexture = serializedObject.FindProperty("m_MetallicTexture");
-            m_RoughnessTexture = serializedObject.FindProperty("m_RoughnessTexture");
-            m_BaseColor = serializedObject.FindProperty("m_BaseColor");
-            m_Metallic = serializedObject.FindProperty("m_Metallic");
-            m_Roughness = serializedObject.FindProperty("m_Roughness");
 
             m_SerializedShape = new SerializedBoundProxyShape(m_BoundProxy);
-            m_ShowLegacyInlineMaterial = m_Material != null && m_Material.objectReferenceValue == null;
+            m_MaterialExpanded = SessionState.GetBool(k_PrefMaterialExpanded, true);
+        }
+
+        private void OnDisable()
+        {
+            DestroyCachedMaterialEditor();
         }
 
         public override void OnInspectorGUI()
         {
             serializedObject.Update();
+            EditorGUI.BeginChangeCheck();
 
             EditorGUILayout.LabelField("Projection", EditorStyles.boldLabel);
             BoundProxyEditorUtility.DrawInspector(m_SerializedShape, showCenter: false);
-            EditorGUILayout.PropertyField(m_BlendDistance);
 
-            EditorGUILayout.PropertyField(m_Material);
-            EditorGUILayout.PropertyField(m_DrawOrder);
-            EditorGUILayout.PropertyField(m_Opacity);
-            EditorGUILayout.PropertyField(m_DepthFade);
-            EditorGUILayout.PropertyField(m_OverrideLayerMask);
+            EditorGUILayout.Space(4.0f);
+            EditorGUILayout.LabelField("Decal Instance", EditorStyles.boldLabel);
+            DrawMaterialSlotWithQuickActions();
+            EditorGUILayout.PropertyField(m_DrawOrder, s_DrawOrderContent);
+            EditorGUILayout.PropertyField(m_TintColor, s_TintColorContent);
+            EditorGUILayout.PropertyField(m_Opacity, s_OpacityContent);
+            EditorGUILayout.PropertyField(m_OverrideLayerMask, s_OverrideLayerMaskContent);
             if (m_OverrideLayerMask.boolValue || m_OverrideLayerMask.hasMultipleDifferentValues)
             {
                 using (new EditorGUI.IndentLevelScope())
                 {
-                    EditorGUILayout.PropertyField(m_DecalLayerMask);
+                    VividDecalMaterialEditor.DrawByteLayerMaskField(m_DecalLayerMask, s_DecalLayerMaskContent);
                 }
             }
 
-            EditorGUILayout.Space();
-            bool hasMaterialAsset = !m_Material.hasMultipleDifferentValues && m_Material.objectReferenceValue != null;
-            if (!hasMaterialAsset)
+            if (EditorGUI.EndChangeCheck())
             {
-                EditorGUILayout.LabelField("Legacy Inline Material (Fallback when Material is null)", EditorStyles.boldLabel);
-                DrawLegacyInlineFields();
+                serializedObject.ApplyModifiedProperties();
+                SceneView.RepaintAll();
+                InternalEditorUtility.RepaintAllViews();
             }
             else
             {
-                m_ShowLegacyInlineMaterial = EditorGUILayout.Foldout(
-                    m_ShowLegacyInlineMaterial,
-                    "Legacy Inline Material (Fallback when Material is null)",
-                    true);
-                if (m_ShowLegacyInlineMaterial)
+                serializedObject.ApplyModifiedProperties();
+            }
+
+            DrawEmbeddedMaterialInspector();
+        }
+
+        private void DrawMaterialSlotWithQuickActions()
+        {
+            bool hasSingleMaterial = !m_Material.hasMultipleDifferentValues && m_Material.objectReferenceValue != null;
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUILayout.PropertyField(m_Material, s_MaterialContent);
+
+                if (GUILayout.Button(new GUIContent("New", "Create and assign a new VividDecalMaterial asset."), EditorStyles.miniButton, GUILayout.Width(42.0f)))
                 {
-                    using (new EditorGUI.IndentLevelScope())
-                    {
-                        DrawLegacyInlineFields();
-                    }
+                    CreateAndAssignDecalMaterial(cloneSource: null);
+                    GUIUtility.ExitGUI();
+                }
+
+                if (hasSingleMaterial
+                    && GUILayout.Button(new GUIContent("Clone", "Duplicate the assigned VividDecalMaterial asset for this projector."), EditorStyles.miniButton, GUILayout.Width(48.0f)))
+                {
+                    CreateAndAssignDecalMaterial(cloneSource: m_Material.objectReferenceValue as VividDecalMaterial);
+                    GUIUtility.ExitGUI();
+                }
+            }
+        }
+
+        private void DrawEmbeddedMaterialInspector()
+        {
+            CollectSelectedMaterials(m_MaterialTargetsScratch);
+
+            EditorGUILayout.Space(8.0f);
+
+            if (m_MaterialTargetsScratch.Count == 0)
+            {
+                DestroyCachedMaterialEditor();
+                EditorGUILayout.HelpBox(
+                    "No VividDecalMaterial assigned. Create or assign a material to configure surface maps, blend mode, and attenuation below.",
+                    MessageType.Info);
+                return;
+            }
+
+            Object[] materialArray = m_MaterialTargetsScratch.ToArray();
+            CreateCachedEditor(materialArray, typeof(VividDecalMaterialEditor), ref m_CachedMaterialEditor);
+            if (m_CachedMaterialEditor == null)
+                return;
+
+            // Unity MaterialInspector-style full-width collapsible header bar
+            bool nextExpanded = EditorGUILayout.InspectorTitlebar(m_MaterialExpanded, materialArray, expandable: true);
+            if (nextExpanded != m_MaterialExpanded)
+            {
+                m_MaterialExpanded = nextExpanded;
+                SessionState.SetBool(k_PrefMaterialExpanded, nextExpanded);
+            }
+
+            if (!m_MaterialExpanded)
+                return;
+
+            bool isNotEditable = false;
+            for (int i = 0; i < materialArray.Length; ++i)
+            {
+                if ((materialArray[i].hideFlags & HideFlags.NotEditable) != 0)
+                {
+                    isNotEditable = true;
+                    break;
                 }
             }
 
+            using (new EditorGUI.DisabledScope(isNotEditable))
+            {
+                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+                {
+                    m_CachedMaterialEditor.OnInspectorGUI();
+                }
+            }
+        }
+
+        private void CollectSelectedMaterials(List<Object> results)
+        {
+            results.Clear();
+            for (int i = 0; i < targets.Length; ++i)
+            {
+                if (targets[i] is not DecalProjector projector || projector.Material == null)
+                    continue;
+
+                if (!results.Contains(projector.Material))
+                    results.Add(projector.Material);
+            }
+        }
+
+        private void CreateAndAssignDecalMaterial(VividDecalMaterial cloneSource)
+        {
+            string defaultDir = ResolveDefaultMaterialDirectory(cloneSource);
+            string baseName = cloneSource != null
+                ? cloneSource.name + "_Copy"
+                : (target != null ? "Mat_" + target.name : "NewDecalMaterial");
+
+            string savePath = EditorUtility.SaveFilePanelInProject(
+                cloneSource != null ? "Clone Vivid Decal Material" : "Create Vivid Decal Material",
+                baseName,
+                "asset",
+                "Choose a location for the VividDecalMaterial asset.",
+                defaultDir);
+
+            if (string.IsNullOrEmpty(savePath))
+                return;
+
+            VividDecalMaterial newMat = cloneSource != null
+                ? Instantiate(cloneSource)
+                : CreateInstance<VividDecalMaterial>();
+            newMat.name = Path.GetFileNameWithoutExtension(savePath);
+
+            AssetDatabase.CreateAsset(newMat, savePath);
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+
+            serializedObject.Update();
+            m_Material.objectReferenceValue = newMat;
             serializedObject.ApplyModifiedProperties();
+
+            EditorGUIUtility.PingObject(newMat);
+            SceneView.RepaintAll();
+            InternalEditorUtility.RepaintAllViews();
         }
 
-        private void DrawLegacyInlineFields()
+        private string ResolveDefaultMaterialDirectory(VividDecalMaterial cloneSource)
         {
-            EditorGUILayout.PropertyField(m_BaseColor);
-            EditorGUILayout.PropertyField(m_BaseColorTexture);
-            EditorGUILayout.PropertyField(m_NormalTexture);
-            EditorGUILayout.PropertyField(m_Metallic);
-            EditorGUILayout.PropertyField(m_MetallicTexture);
-            EditorGUILayout.PropertyField(m_Roughness);
-            EditorGUILayout.PropertyField(m_RoughnessTexture);
-            if (m_VirtualTextureAsset.objectReferenceValue != null || m_VirtualTextureAsset.hasMultipleDifferentValues)
+            if (cloneSource != null)
             {
-                EditorGUILayout.PropertyField(
-                    m_VirtualTextureAsset,
-                    new GUIContent(
-                        "Virtual Texture Asset (Deprecated)",
-                        "Deprecated Terrain RVT decal asset retained for backward compatibility."));
-                DrawVirtualTextureAssetValidation();
+                string sourcePath = AssetDatabase.GetAssetPath(cloneSource);
+                if (!string.IsNullOrEmpty(sourcePath))
+                {
+                    string dir = Path.GetDirectoryName(sourcePath);
+                    if (!string.IsNullOrEmpty(dir))
+                        return dir.Replace('\\', '/');
+                }
             }
+
+            if (target is DecalProjector projector)
+            {
+                Scene scene = projector.gameObject.scene;
+                if (scene.IsValid() && !string.IsNullOrEmpty(scene.path))
+                {
+                    string dir = Path.GetDirectoryName(scene.path);
+                    if (!string.IsNullOrEmpty(dir))
+                        return dir.Replace('\\', '/');
+                }
+            }
+
+            return "Assets";
         }
 
-        private void DrawVirtualTextureAssetValidation()
+        private void DestroyCachedMaterialEditor()
         {
-            if (m_VirtualTextureAsset.hasMultipleDifferentValues
-                || m_VirtualTextureAsset.objectReferenceValue is not VividVirtualTextureAsset asset)
+            if (m_CachedMaterialEditor != null)
             {
-                return;
-            }
-
-            string assetPath = AssetDatabase.GetAssetPath(asset);
-            using (new EditorGUI.DisabledScope(true))
-            {
-                EditorGUILayout.TextField("Resolved VVT Asset", assetPath);
-                EditorGUILayout.TextField("BaseColor Source", asset.SourceTexturePath);
-            }
-
-            if (VirtualTextureGPUDrivenTextureBackend.IsCompatibleStreamedAsset(
-                    asset,
-                    VirtualTextureGPUDrivenTextureBackend.ResolveActivePhysicalPoolQuality(),
-                    out string validationMessage))
-            {
-                return;
-            }
-
-            EditorGUILayout.HelpBox(
-                validationMessage
-                + " Rebuild the asset before it can be sampled by Terrain RVT decals.",
-                MessageType.Warning);
-
-            VividVirtualTextureAssetImporter importer =
-                AssetImporter.GetAtPath(assetPath) as VividVirtualTextureAssetImporter;
-            using (new EditorGUI.DisabledScope(importer == null || importer.SourceTexture == null))
-            {
-                if (!GUILayout.Button("Rebuild For Terrain RVT Decals"))
-                    return;
-
-                Undo.RecordObject(importer, "Rebuild VVT For Terrain RVT Decals");
-                Undo.RecordObjects(targets, "Preserve Terrain RVT Decal Asset");
-                if (!importer.TryRebuildForGPUDrivenSurface(
-                        out VividVirtualTextureAsset rebuiltAsset,
-                        out string reason))
-                {
-                    Debug.LogWarning(
-                        $"[VividRP] Could not rebuild '{asset.name}' for Terrain RVT decals: {reason}",
-                        asset);
-                }
-                else
-                {
-                    serializedObject.Update();
-                    m_VirtualTextureAsset.objectReferenceValue = rebuiltAsset;
-                    serializedObject.ApplyModifiedProperties();
-                }
-                GUIUtility.ExitGUI();
+                DestroyImmediate(m_CachedMaterialEditor);
+                m_CachedMaterialEditor = null;
             }
         }
 

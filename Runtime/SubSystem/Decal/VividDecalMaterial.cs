@@ -6,12 +6,10 @@ namespace VividRP.Runtime.SubSystem.Decal
     [CreateAssetMenu(fileName = "NewDecalMaterial", menuName = "VividRP/Decal Material")]
     public sealed class VividDecalMaterial : ScriptableObject
     {
-        [Header("Blending & Channels")]
         [SerializeField] private VividDecalBlendMode m_BlendMode = VividDecalBlendMode.Standard;
         [SerializeField] private VividDecalChannelWriteMask m_ChannelWriteMask = VividDecalChannelWriteMask.DefaultPBR;
         [SerializeField] private byte m_DefaultDecalLayerMask = 0xFF;
 
-        [Header("Surface Maps (ORM: R=AO, G=Roughness, B=Metallic)")]
         [SerializeField] private Color m_BaseColor = Color.white;
         [SerializeField] private Texture2D m_BaseColorMap;
         [SerializeField] private Texture2D m_NormalMap;
@@ -21,14 +19,12 @@ namespace VividRP.Runtime.SubSystem.Decal
         [SerializeField, Range(0.0f, 1.0f)] private float m_Roughness = 0.5f;
         [SerializeField, Range(0.0f, 1.0f)] private float m_AOStrength = 1.0f;
 
-        [Header("Emission & Wetness Coat")]
         [SerializeField, ColorUsage(false, true)] private Color m_EmissiveColor = Color.black;
         [SerializeField] private Texture2D m_EmissiveMap;
         [SerializeField, Min(0.0f)] private float m_EmissiveIntensity = 1.0f;
         [SerializeField, Range(0.0f, 1.0f)] private float m_WetnessCoatWeight;
         [SerializeField, Range(0.0f, 1.0f)] private float m_CoatRoughness = 0.05f;
 
-        [Header("Projection & Attenuation")]
         [SerializeField] private Vector4 m_UVScaleBias = new(1.0f, 1.0f, 0.0f, 0.0f);
         [SerializeField, Range(0.0f, 0.5f)] private float m_EdgeBlendDistance;
         [SerializeField, Range(0.0f, 0.5f)] private float m_DepthFade = 0.15f;

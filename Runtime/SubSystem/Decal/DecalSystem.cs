@@ -113,7 +113,6 @@ namespace VividRP.Runtime.SubSystem.Decal
         private const int k_PrepareJobBatchSize = 32;
         private const int k_CullJobBatchSize = 64;
         private static readonly Quaternion s_ProjectorToDecalSpaceRotation = Quaternion.Euler(-90.0f, 0.0f, 0.0f);
-        private static readonly System.Comparison<TerrainVirtualTextureDecalData> s_VirtualTextureDecalComparison = CompareVirtualTextureDecals;
 
         private readonly List<DecalProjector> m_Projectors = new();
         private readonly List<TerrainVirtualTextureDecalData> m_VirtualTextureDecals = new();
@@ -133,7 +132,6 @@ namespace VividRP.Runtime.SubSystem.Decal
         private int[] m_VisibleSortIndices = System.Array.Empty<int>();
         private int m_SourceCount;
         private uint m_VirtualTextureRevision = 1u;
-        private bool m_TerrainVirtualTextureConfigurationWarningIssued;
         private JobHandle m_PreparedJobHandle;
         private JobHandle m_CullJobHandle;
         private EntityId m_CullScheduledForCameraId;
@@ -365,29 +363,9 @@ namespace VividRP.Runtime.SubSystem.Decal
                 return;
             }
 
-            // Cull was scheduled by RenderCamera for this camera — just join the result.
-            EntityId cameraId = camera.GetEntityId();
-            if ((m_CullScheduled || m_CullReady) && m_CullScheduledForCameraId == cameraId)
-            {
-                using (RenderPassProfilingUtility.PrepareFrameSubsystemDecalCompleteMarker.Auto())
-                {
-                    CompleteScheduledWork();
-                }
-
-                EmitVisibleDecals(frameData, m_VisibleIndices.AsArray());
-                return;
-            }
-
-            // Miss path: prepared data is ready but cull was not scheduled (or was scheduled for a different camera).
-            // Complete leftover cull, then run cull inline using the persistent buffers.
-            using (RenderPassProfilingUtility.PrepareFrameSubsystemDecalCompleteMarker.Auto())
-            {
-                CompleteScheduledWork();
-            }
-
-            RunCullInlineOrComplete(camera);
-
-            EmitVisibleDecals(frameData, m_VisibleIndices.AsArray());
+            // Legacy CPU-culled decal path retired; ClusteredDecalGridPass + ClusteredDecalResolvePass
+            // drive all GPU-Driven decals via VividDecalScene.
+            UpdateLightDataEmpty(frameData);
         }
 
         private static bool ShouldRunInline(int decalCount)
@@ -458,63 +436,6 @@ namespace VividRP.Runtime.SubSystem.Decal
                 Instances = m_CullingInstances.GetSubArray(0, m_SourceCount),
                 VisibleIndices = m_VisibleIndices.AsParallelWriter(),
             };
-        }
-
-        private void EmitVisibleDecals(ContextContainer frameData, NativeArray<int> visibleIndices)
-        {
-            var gpuDrivenDecalData = frameData.GetOrCreate<VividGPUDrivenDecalData>();
-            var gpuDrivenDecalEnabled = TryResolveGPUDrivenDecalBindlessContainer(out var bindlessTextureContainer);
-            gpuDrivenDecalData.isEnabled = gpuDrivenDecalEnabled;
-
-            var lightData = frameData.GetOrCreate<VividLightData>();
-            int visibleCount = gpuDrivenDecalEnabled ? visibleIndices.Length : 0;
-            lightData.decalCount = visibleCount;
-
-            if (visibleCount == 0)
-                return;
-
-            if (lightData.decalClusterData.Length < visibleCount)
-                lightData.decalClusterData = new VividLightData.DecalClusterData[visibleCount];
-
-            for (int i = 0; i < visibleCount; i++)
-                m_VisibleSortIndices[i] = visibleIndices[i];
-            SortVisibleIndices(m_VisibleSortIndices, visibleCount, m_Prepared);
-
-            for (int i = 0; i < visibleCount; i++)
-            {
-                int idx = m_VisibleSortIndices[i];
-                DecalProjector projector = m_SourceProjectors[idx];
-                DecalPreparedData prepared = m_Prepared[idx];
-
-                float4x4 m = prepared.worldToDecal;
-                Matrix4x4 worldToDecal = new(m.c0, m.c1, m.c2, m.c3);
-
-                lightData.decalClusterData[i] = new VividLightData.DecalClusterData
-                {
-                    worldToDecal = worldToDecal,
-                    baseColor = prepared.baseColor,
-                    baseColorTextureIndex = ResolveBindlessTextureIndex(
-                        projector != null ? projector.BaseColorTexture : null,
-                        gpuDrivenDecalEnabled,
-                        bindlessTextureContainer),
-                    normalTextureIndex = ResolveBindlessTextureIndex(
-                        projector != null ? projector.NormalTexture : null,
-                        gpuDrivenDecalEnabled,
-                        bindlessTextureContainer),
-                    metallicTextureIndex = ResolveBindlessTextureIndex(
-                        projector != null ? projector.MetallicTexture : null,
-                        gpuDrivenDecalEnabled,
-                        bindlessTextureContainer),
-                    roughnessTextureIndex = ResolveBindlessTextureIndex(
-                        projector != null ? projector.RoughnessTexture : null,
-                        gpuDrivenDecalEnabled,
-                        bindlessTextureContainer),
-                    blendDistance = prepared.normalizedBlendDistance,
-                    metallic = prepared.clampedMetallic,
-                    roughness = prepared.clampedRoughness,
-                    padding = 0f,
-                };
-            }
         }
 
         private static void UpdateLightDataEmpty(ContextContainer frameData)
@@ -661,119 +582,6 @@ namespace VividRP.Runtime.SubSystem.Decal
             }
         }
 
-        private void BuildVirtualTextureSnapshot()
-        {
-            WarnInvalidTerrainVirtualTextureConfiguration();
-            m_VirtualTextureDecals.Clear();
-            m_VirtualTextureDirtyRegions.Clear();
-            m_CurrentVirtualTextureDecals.Clear();
-
-            for (int projectorIndex = 0; projectorIndex < m_Projectors.Count; projectorIndex++)
-            {
-                DecalProjector projector = m_Projectors[projectorIndex];
-                if (projector == null
-                    || !projector.isActiveAndEnabled
-                    || !projector.TryCreateBoundProxyWorldData(out BoundProxyWorldData worldData))
-                {
-                    continue;
-                }
-
-                VividVirtualTextureAsset asset = projector.VirtualTextureAsset;
-                var data = new TerrainVirtualTextureDecalData(
-                    projector,
-                    worldData.entityId,
-                    worldData.worldAabb,
-                    CreateWorldToDecalMatrix(worldData),
-                    projector.BaseColor,
-                    NormalizeBlendDistance(projector.BlendDistance, worldData.boxSize),
-                    projector.Metallic,
-                    projector.Roughness,
-                    projector.DrawOrder,
-                    asset,
-                    asset != null ? asset.ContentVersion : 0u);
-                m_CurrentVirtualTextureDecals[worldData.entityId] = data;
-                m_VirtualTextureDecals.Add(data);
-
-                if (!m_PreviousVirtualTextureDecals.TryGetValue(
-                        worldData.entityId,
-                        out TerrainVirtualTextureDecalData previous))
-                {
-                    m_VirtualTextureDirtyRegions.Add(new TerrainVirtualTextureDecalDirtyRegion(
-                        worldData.entityId,
-                        false,
-                        default,
-                        true,
-                        data.WorldBounds));
-                }
-                else if (!VirtualTextureDataEquals(previous, data))
-                {
-                    m_VirtualTextureDirtyRegions.Add(new TerrainVirtualTextureDecalDirtyRegion(
-                        worldData.entityId,
-                        true,
-                        previous.WorldBounds,
-                        true,
-                        data.WorldBounds));
-                }
-            }
-
-            foreach (KeyValuePair<EntityId, TerrainVirtualTextureDecalData> previousPair
-                     in m_PreviousVirtualTextureDecals)
-            {
-                if (m_CurrentVirtualTextureDecals.ContainsKey(previousPair.Key))
-                    continue;
-
-                m_VirtualTextureDirtyRegions.Add(new TerrainVirtualTextureDecalDirtyRegion(
-                    previousPair.Key,
-                    true,
-                    previousPair.Value.WorldBounds,
-                    false,
-                    default));
-            }
-
-            m_VirtualTextureDecals.Sort(s_VirtualTextureDecalComparison);
-            if (m_VirtualTextureDirtyRegions.Count > 0)
-                IncrementVirtualTextureRevision();
-
-            m_PreviousVirtualTextureDecals.Clear();
-            foreach (KeyValuePair<EntityId, TerrainVirtualTextureDecalData> currentPair
-                     in m_CurrentVirtualTextureDecals)
-            {
-                m_PreviousVirtualTextureDecals.Add(currentPair.Key, currentPair.Value);
-            }
-        }
-
-        private void WarnInvalidTerrainVirtualTextureConfiguration()
-        {
-            if (m_TerrainVirtualTextureConfigurationWarningIssued)
-                return;
-
-            VividRenderPipelineAsset asset = VividRenderPipelineAsset.GetActiveAsset();
-            if (asset == null
-                || !asset.EnableGPUDrivenDecal
-                || asset.DecalTechnique != VividDecalTechnique.TerrainRuntimeVirtualTexture
-                || asset.TryValidateTerrainRuntimeVirtualTextureDecals(out string reason))
-            {
-                return;
-            }
-
-            m_TerrainVirtualTextureConfigurationWarningIssued = true;
-            Debug.LogWarning(
-                $"[VividRP] Terrain Runtime Virtual Texture decals are disabled: {reason} "
-                + "The renderer will not fall back to Clustered Bindless decals.",
-                asset);
-        }
-
-        private static int CompareVirtualTextureDecals(
-            TerrainVirtualTextureDecalData left,
-            TerrainVirtualTextureDecalData right)
-        {
-            return CompareStableOrder(
-                left.DrawOrder,
-                EntityId.ToULong(left.EntityId),
-                right.DrawOrder,
-                EntityId.ToULong(right.EntityId));
-        }
-
         internal static bool VirtualTextureDataEquals(
             in TerrainVirtualTextureDecalData left,
             in TerrainVirtualTextureDecalData right)
@@ -787,16 +595,6 @@ namespace VividRP.Runtime.SubSystem.Decal
                    && left.DrawOrder == right.DrawOrder
                    && ReferenceEquals(left.VirtualTextureAsset, right.VirtualTextureAsset)
                    && left.AssetContentVersion == right.AssetContentVersion;
-        }
-
-        private void IncrementVirtualTextureRevision()
-        {
-            unchecked
-            {
-                m_VirtualTextureRevision++;
-                if (m_VirtualTextureRevision == 0u)
-                    m_VirtualTextureRevision = 1u;
-            }
         }
 
         private static uint ResolveBindlessTextureIndex(

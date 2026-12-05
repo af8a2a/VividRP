@@ -6,12 +6,17 @@ using VividRP.Runtime.GPUDriven;
 
 namespace VividRP.Editor.GPUDriven
 {
+    /// <summary>
+    /// Legacy compatibility synchronization service for non-declarative <c>*_GPUDriven.asset</c>
+    /// proxies. Declarative <c>.vgmat</c> proxies are synchronized natively by Unity via
+    /// <see cref="VividGPUDrivenMaterialImporter"/> (<c>DependsOnArtifact</c>) and
+    /// <see cref="VividGPUDrivenMaterialTextureSyncPostprocessor"/>, so this service ignores all
+    /// <c>.vgmat</c> assets and runs strictly on-demand via <c>EditorApplication.delayCall</c>
+    /// with zero background <c>EditorApplication.update</c> polling.
+    /// </summary>
     [InitializeOnLoad]
     internal static class GPUDrivenMaterialProxyAutoSyncService
     {
-        private const double VirtualTextureRefreshDelaySeconds = 0.2;
-        private const double ProxySaveDelaySeconds = 0.5;
-
         private static readonly Dictionary<EntityId, List<GPUDrivenMaterialProxy>> s_ProxiesByMaterialId = new();
         private static readonly Dictionary<EntityId, EntityId> s_MaterialIdByProxyId = new();
         private static readonly Dictionary<EntityId, MaterialTextureSignature> s_TextureSignaturesByMaterialId = new();
@@ -23,14 +28,11 @@ namespace VividRP.Editor.GPUDriven
         private static readonly Dictionary<EntityId, GPUDrivenMaterialProxy> s_PendingProxySaves = new();
 
         private static bool s_IndexRebuildRequested = true;
-        private static bool s_RequeueAllSourceMaterialsOnIndexRebuild = true;
-        private static double s_VirtualTextureRefreshTime = double.PositiveInfinity;
-        private static double s_ProxySaveTime = double.PositiveInfinity;
+        private static bool s_LegacySyncScheduled;
 
         static GPUDrivenMaterialProxyAutoSyncService()
         {
             ObjectChangeEvents.changesPublished += OnChangesPublished;
-            EditorApplication.update += OnEditorUpdate;
             AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
         }
 
@@ -44,6 +46,11 @@ namespace VividRP.Editor.GPUDriven
             for (int pathIndex = 0; pathIndex < importedAssetPaths.Length; pathIndex++)
             {
                 string assetPath = importedAssetPaths[pathIndex];
+                if (VividGPUDrivenMaterialImporter.IsDeclarativeProxyPath(assetPath))
+                {
+                    continue;
+                }
+
                 if (s_TrackedMaterialAssetPaths.Contains(assetPath))
                 {
                     s_IndexRebuildRequested = true;
@@ -108,6 +115,8 @@ namespace VividRP.Editor.GPUDriven
                 {
                     s_ForcedVirtualTextureCheckMaterialIds.Add(materialId);
                 }
+
+                ScheduleLegacySyncPass();
             }
         }
 
@@ -133,10 +142,7 @@ namespace VividRP.Editor.GPUDriven
             s_PendingVirtualTextureRefreshes.Clear();
             s_PendingProxySaves.Clear();
             s_IndexRebuildRequested = requestIndexRebuild;
-            s_RequeueAllSourceMaterialsOnIndexRebuild =
-                requestIndexRebuild && requeueAllSourceMaterials;
-            s_VirtualTextureRefreshTime = double.PositiveInfinity;
-            s_ProxySaveTime = double.PositiveInfinity;
+            s_LegacySyncScheduled = false;
         }
 
         internal static void FlushPendingProxySavesForTests()
@@ -166,38 +172,49 @@ namespace VividRP.Editor.GPUDriven
                         QueueMaterial(material);
                         break;
                     case GPUDrivenMaterialProxy materialProxy:
-                        IndexProxy(materialProxy, queueSourceMaterial: true);
+                        if (!VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out _))
+                        {
+                            IndexProxy(materialProxy, queueSourceMaterial: true);
+                        }
                         break;
                 }
             }
         }
 
-        private static void OnEditorUpdate()
+        private static void ScheduleLegacySyncPass()
         {
+            if (s_LegacySyncScheduled)
+                return;
+
+            s_LegacySyncScheduled = true;
+            EditorApplication.delayCall += ProcessDeferredLegacySync;
+        }
+
+        private static void ProcessDeferredLegacySync()
+        {
+            s_LegacySyncScheduled = false;
             if (EditorApplication.isCompiling
                 || EditorApplication.isUpdating
                 || EditorApplication.isPlayingOrWillChangePlaymode)
             {
+                if (s_PendingMaterialIds.Count > 0
+                    || s_PendingVirtualTextureRefreshes.Count > 0
+                    || s_PendingProxySaves.Count > 0)
+                {
+                    ScheduleLegacySyncPass();
+                }
+
                 return;
             }
 
-            if (s_IndexRebuildRequested)
+            if (s_PendingMaterialIds.Count > 0 && s_IndexRebuildRequested)
             {
                 RebuildIndex();
             }
 
             ProcessPendingMaterials();
-
-            double currentTime = EditorApplication.timeSinceStartup;
-            if (currentTime >= s_VirtualTextureRefreshTime)
-            {
-                ProcessPendingVirtualTextureRefreshes();
-            }
-
-            if (currentTime >= s_ProxySaveTime)
-            {
-                ProcessPendingProxySaves();
-            }
+            ProcessPendingVirtualTextureRefreshes();
+            ProcessPendingProxySaves();
         }
 
         private static void ProcessPendingMaterials()
@@ -298,12 +315,11 @@ namespace VividRP.Editor.GPUDriven
         private static void ScheduleVirtualTextureRefresh(GPUDrivenMaterialProxy materialProxy)
         {
             s_PendingVirtualTextureRefreshes[materialProxy.GetEntityId()] = materialProxy;
-            s_VirtualTextureRefreshTime = EditorApplication.timeSinceStartup + VirtualTextureRefreshDelaySeconds;
+            ScheduleLegacySyncPass();
         }
 
         private static void ProcessPendingVirtualTextureRefreshes()
         {
-            s_VirtualTextureRefreshTime = double.PositiveInfinity;
             if (s_PendingVirtualTextureRefreshes.Count == 0)
             {
                 return;
@@ -316,7 +332,8 @@ namespace VividRP.Editor.GPUDriven
                 GPUDrivenMaterialProxy materialProxy = pendingProxies[proxyIndex];
                 if (materialProxy == null
                     || materialProxy.TextureMode != GPUDrivenMaterialProxyTextureMode.VirtualTexture
-                    || !AssetDatabase.Contains(materialProxy))
+                    || !AssetDatabase.Contains(materialProxy)
+                    || VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out _))
                 {
                     continue;
                 }
@@ -339,12 +356,11 @@ namespace VividRP.Editor.GPUDriven
         private static void ScheduleProxySave(GPUDrivenMaterialProxy materialProxy)
         {
             s_PendingProxySaves[materialProxy.GetEntityId()] = materialProxy;
-            s_ProxySaveTime = EditorApplication.timeSinceStartup + ProxySaveDelaySeconds;
+            ScheduleLegacySyncPass();
         }
 
         private static void ProcessPendingProxySaves()
         {
-            s_ProxySaveTime = double.PositiveInfinity;
             if (s_PendingProxySaves.Count == 0)
             {
                 return;
@@ -355,7 +371,9 @@ namespace VividRP.Editor.GPUDriven
             for (int proxyIndex = 0; proxyIndex < pendingProxies.Count; proxyIndex++)
             {
                 GPUDrivenMaterialProxy materialProxy = pendingProxies[proxyIndex];
-                if (materialProxy != null && AssetDatabase.Contains(materialProxy))
+                if (materialProxy != null
+                    && AssetDatabase.Contains(materialProxy)
+                    && !VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out _))
                 {
                     AssetDatabase.SaveAssetIfDirty(materialProxy);
                 }
@@ -370,8 +388,6 @@ namespace VividRP.Editor.GPUDriven
         private static void RebuildIndex(string[] searchFolders)
         {
             s_IndexRebuildRequested = false;
-            bool requeueSourceMaterials = s_RequeueAllSourceMaterialsOnIndexRebuild;
-            s_RequeueAllSourceMaterialsOnIndexRebuild = false;
             ClearIndex();
             string filter = $"t:{nameof(GPUDrivenMaterialProxy)}";
             string[] proxyGuids = searchFolders is { Length: > 0 }
@@ -380,18 +396,20 @@ namespace VividRP.Editor.GPUDriven
             for (int guidIndex = 0; guidIndex < proxyGuids.Length; guidIndex++)
             {
                 string proxyPath = AssetDatabase.GUIDToAssetPath(proxyGuids[guidIndex]);
+                if (VividGPUDrivenMaterialImporter.IsDeclarativeProxyPath(proxyPath))
+                {
+                    continue;
+                }
+
                 GPUDrivenMaterialProxy materialProxy =
                     AssetDatabase.LoadAssetAtPath<GPUDrivenMaterialProxy>(proxyPath);
-                // The first rebuild after a domain reload reconstructs work that
-                // was held only in memory. Ordinary import-driven rebuilds keep
-                // their precise material queue instead of resyncing every asset.
-                IndexProxy(materialProxy, requeueSourceMaterials);
+                IndexProxy(materialProxy, queueSourceMaterial: false);
             }
         }
 
         private static void IndexProxy(GPUDrivenMaterialProxy materialProxy, bool queueSourceMaterial)
         {
-            if (materialProxy == null)
+            if (materialProxy == null || VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out _))
             {
                 return;
             }
@@ -475,7 +493,6 @@ namespace VividRP.Editor.GPUDriven
         {
             ProcessPendingProxySaves();
             ObjectChangeEvents.changesPublished -= OnChangesPublished;
-            EditorApplication.update -= OnEditorUpdate;
             AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
         }
 

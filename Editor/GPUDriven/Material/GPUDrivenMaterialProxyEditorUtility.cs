@@ -285,6 +285,12 @@ namespace VividRP.Editor.GPUDriven
                     {
                         createdAssetPaths.Add(streamedAssetPath);
                     }
+
+                    if (VividGPUDrivenMaterialImporter.IsDeclarativeProxyPath(proxyAssetPath))
+                    {
+                        materialProxy = AssetDatabase.LoadAssetAtPath<GPUDrivenMaterialProxy>(proxyAssetPath) ?? materialProxy;
+                        materialProxies[subMeshIndex] = materialProxy;
+                    }
                 }
             }
 
@@ -465,6 +471,17 @@ namespace VividRP.Editor.GPUDriven
             {
                 errorMessage = "GPUDriven material proxy is null.";
                 return false;
+            }
+
+            if (VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out string declarativePath))
+            {
+                return BuildOrRefreshDeclarativeVirtualTexture(
+                    declarativePath,
+                    materialProxy,
+                    out assetPath,
+                    out wasCreated,
+                    out errorMessage,
+                    skipIfUpToDate);
             }
 
             GPUDrivenMaterialProxySourceTextures sourceTextures = ResolveSourceTextures(
@@ -1110,7 +1127,7 @@ namespace VividRP.Editor.GPUDriven
                 string directory = Path.GetDirectoryName(materialPath)?.Replace('\\', '/') ?? "Assets";
                 string generatedFolder = GPUDrivenGeneratedAssetPathUtility
                     .EnsureMaterialProxyFolder(directory);
-                return $"{generatedFolder}/{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}_GPUDriven.asset";
+                return $"{generatedFolder}/{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}_GPUDriven.{VividGPUDrivenMaterialImporter.Extension}";
             }
 
             string meshPath = sourceMesh != null ? AssetDatabase.GetAssetPath(sourceMesh) : string.Empty;
@@ -1122,7 +1139,10 @@ namespace VividRP.Editor.GPUDriven
                 string assetName = hasPersistentMaterialAsset
                     ? $"{SanitizeAssetFileName(sourceMaterial.name)}_{GetStableAssetIdentifier(sourceMaterial, materialPath)}"
                     : $"{SanitizeAssetFileName(sourceMesh.name)}_{GetStableAssetIdentifier(sourceMesh, meshPath)}_SubMesh{subMeshIndex}";
-                return $"{generatedFolder}/{assetName}_GPUDriven.asset";
+                string extension = hasPersistentMaterialAsset
+                    ? VividGPUDrivenMaterialImporter.Extension
+                    : "asset";
+                return $"{generatedFolder}/{assetName}_GPUDriven.{extension}";
             }
 
             return string.Empty;
@@ -1183,6 +1203,70 @@ namespace VividRP.Editor.GPUDriven
                 : null;
         }
 
+        private static bool BuildOrRefreshDeclarativeVirtualTexture(
+            string vgmatPath,
+            GPUDrivenMaterialProxy materialProxy,
+            out string primaryAssetPath,
+            out bool anyCreated,
+            out string errorMessage,
+            bool skipIfUpToDate)
+        {
+            primaryAssetPath = string.Empty;
+            anyCreated = false;
+            errorMessage = string.Empty;
+
+            Material sourceMaterial = materialProxy.SourceMaterial;
+            if (sourceMaterial == null)
+            {
+                errorMessage = $"Declarative GPUDriven material proxy '{vgmatPath}' has no Source Material.";
+                return false;
+            }
+
+            var createdVtPaths = new List<string>();
+            if (!VividGPUDrivenMaterialImporter.ResolveAndBuildSingleLayerVtGuids(
+                    sourceMaterial,
+                    skipIfUpToDate,
+                    out string baseVtGuid,
+                    out string normalVtGuid,
+                    out string maskVtGuid,
+                    createdVtPaths,
+                    out errorMessage))
+            {
+                return false;
+            }
+
+            anyCreated = createdVtPaths.Count > 0;
+            if (createdVtPaths.Count > 0)
+            {
+                primaryAssetPath = createdVtPaths[0];
+            }
+            else if (!string.IsNullOrEmpty(baseVtGuid))
+            {
+                primaryAssetPath = AssetDatabase.GUIDToAssetPath(baseVtGuid);
+            }
+            else if (!string.IsNullOrEmpty(normalVtGuid))
+            {
+                primaryAssetPath = AssetDatabase.GUIDToAssetPath(normalVtGuid);
+            }
+            else if (!string.IsNullOrEmpty(maskVtGuid))
+            {
+                primaryAssetPath = AssetDatabase.GUIDToAssetPath(maskVtGuid);
+            }
+
+            VividGPUDrivenMaterialImporter.UpdateDescriptorOverrides(
+                vgmatPath,
+                descriptor =>
+                {
+                    descriptor.TextureMode = GPUDrivenMaterialProxyTextureMode.VirtualTexture;
+                    descriptor.BaseVTGuid = baseVtGuid;
+                    descriptor.NormalVTGuid = normalVtGuid;
+                    descriptor.MaskVTGuid = maskVtGuid;
+                    descriptor.LegacyStreamedVTGuid = string.Empty;
+                },
+                importSynchronously: true);
+            return true;
+        }
+
         private static GPUDrivenMaterialProxy LoadOrCreateProxyAsset(
             string proxyAssetPath,
             Material sourceMaterial,
@@ -1195,6 +1279,27 @@ namespace VividRP.Editor.GPUDriven
             {
                 wasCreated = false;
                 return existingProxy;
+            }
+
+            if (VividGPUDrivenMaterialImporter.IsDeclarativeProxyPath(proxyAssetPath)
+                && sourceMaterial != null
+                && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(sourceMaterial)))
+            {
+                GPUDrivenMaterialProxy declarativeProxy = VividGPUDrivenMaterialImporter.CreateOrLoadForMaterial(
+                    proxyAssetPath,
+                    sourceMaterial,
+                    ResolveActiveTextureMode(),
+                    ensureSingleLayerVts: false,
+                    skipVtRebuildIfUpToDate: true,
+                    out wasCreated,
+                    out _,
+                    out _);
+                if (declarativeProxy != null)
+                {
+                    if (wasCreated)
+                        createdAssetPaths?.Add(proxyAssetPath);
+                    return declarativeProxy;
+                }
             }
 
             string resolvedPath = proxyAssetPath;

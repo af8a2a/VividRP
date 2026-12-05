@@ -935,6 +935,9 @@ namespace VividRP.Editor.Tests
                 Assert.That(
                     System.IO.Directory.GetFiles(tempFolder, "*.vstaticmesh", System.IO.SearchOption.AllDirectories).Length,
                     Is.EqualTo(1));
+                Assert.That(
+                    System.IO.Directory.GetFiles(tempFolder, "*.vgmat", System.IO.SearchOption.AllDirectories).Length,
+                    Is.EqualTo(1));
             }
             finally
             {
@@ -943,6 +946,309 @@ namespace VividRP.Editor.Tests
                 if (AssetDatabase.IsValidFolder(tempFolder))
                     AssetDatabase.DeleteAsset(tempFolder);
             }
+        }
+
+        [Test]
+        public void DeclarativeVgmatImporter_DependsOnSourceMaterial_AutoResyncsScalarParametersOnMaterialReimport()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempVgmatDependsTest_" + System.Guid.NewGuid().ToString("N");
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                string matPath = $"{tempFolder}/Brick.mat";
+                var mat = new Material(shader);
+                mat.SetColor("_BaseColor", Color.red);
+                mat.SetFloat("_Smoothness", 0.75f);
+                AssetDatabase.CreateAsset(mat, matPath);
+                AssetDatabase.SaveAssets();
+
+                string vgmatPath = GPUDrivenMaterialProxyEditorUtility.ResolveProxyAssetPath(mat, null, 0);
+                Assert.That(vgmatPath, Does.EndWith(".vgmat"));
+
+                GPUDrivenMaterialProxy proxy = VividGPUDrivenMaterialImporter.CreateOrLoadForMaterial(
+                    vgmatPath,
+                    mat,
+                    GPUDrivenMaterialProxyTextureMode.Bindless,
+                    ensureSingleLayerVts: false,
+                    skipVtRebuildIfUpToDate: true,
+                    out bool wasCreated,
+                    out _,
+                    out string errorMessage);
+
+                Assert.That(wasCreated, Is.True);
+                Assert.That(errorMessage, Is.Empty);
+                Assert.That(proxy, Is.Not.Null);
+                Assert.That(proxy.SourceMaterial, Is.EqualTo(mat));
+                Assert.That(proxy.BaseColor.r, Is.EqualTo(1.0f).Within(1e-3f));
+                Assert.That(proxy.Roughness, Is.EqualTo(0.25f).Within(1e-3f));
+
+                // Mutate scalar/color properties on the source .mat and reimport without touching AutoSyncService.
+                mat.SetColor("_BaseColor", Color.blue);
+                mat.SetFloat("_Smoothness", 0.15f);
+                EditorUtility.SetDirty(mat);
+                AssetDatabase.SaveAssets();
+                AssetDatabase.ImportAsset(matPath, ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
+
+                GPUDrivenMaterialProxy reloaded = AssetDatabase.LoadAssetAtPath<GPUDrivenMaterialProxy>(vgmatPath);
+                Assert.That(reloaded, Is.Not.Null);
+                Assert.That(reloaded.BaseColor.b, Is.EqualTo(1.0f).Within(1e-3f));
+                Assert.That(reloaded.BaseColor.r, Is.EqualTo(0.0f).Within(1e-3f));
+                Assert.That(reloaded.Roughness, Is.EqualTo(0.85f).Within(1e-3f));
+            }
+            finally
+            {
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
+        public void DeclarativeVgmatTexturePostprocessor_SourceMaterialTextureSwap_UpdatesSingleLayerVtGuids()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempVgmatTexSwapTest_" + System.Guid.NewGuid().ToString("N");
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                string texAPath = $"{tempFolder}/AlbedoA.png";
+                string texBPath = $"{tempFolder}/AlbedoB.png";
+                WriteSolidTestPng(texAPath, new Color32(200, 40, 40, 255));
+                WriteSolidTestPng(texBPath, new Color32(40, 40, 200, 255));
+                AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+                var texA = AssetDatabase.LoadAssetAtPath<Texture2D>(texAPath);
+                var texB = AssetDatabase.LoadAssetAtPath<Texture2D>(texBPath);
+                Assert.That(texA, Is.Not.Null);
+                Assert.That(texB, Is.Not.Null);
+
+                string matPath = $"{tempFolder}/SwapMat.mat";
+                var mat = new Material(shader);
+                mat.SetTexture("_BaseMap", texA);
+                AssetDatabase.CreateAsset(mat, matPath);
+                AssetDatabase.SaveAssets();
+
+                string vgmatPath = GPUDrivenMaterialProxyEditorUtility.ResolveProxyAssetPath(mat, null, 0);
+                GPUDrivenMaterialProxy proxy = VividGPUDrivenMaterialImporter.CreateOrLoadForMaterial(
+                    vgmatPath,
+                    mat,
+                    GPUDrivenMaterialProxyTextureMode.VirtualTexture,
+                    ensureSingleLayerVts: true,
+                    skipVtRebuildIfUpToDate: false,
+                    out _,
+                    out _,
+                    out string errorMessage);
+
+                Assert.That(errorMessage, Is.Empty);
+                Assert.That(proxy, Is.Not.Null);
+                Assert.That(proxy.BaseVirtualTexture, Is.Not.Null);
+                VividVirtualTextureAsset initialBaseVt = proxy.BaseVirtualTexture;
+
+                // Swap _BaseMap on source .mat from texA to texB and run lightweight texture-sync postprocessor.
+                mat.SetTexture("_BaseMap", texB);
+                EditorUtility.SetDirty(mat);
+                AssetDatabase.SaveAssets();
+                VividGPUDrivenMaterialTextureSyncPostprocessor.ResetCacheForTests();
+                int updatedCount = VividGPUDrivenMaterialTextureSyncPostprocessor
+                    .SyncReferencedDeclarativeProxiesForMaterialPathNow(matPath);
+
+                Assert.That(updatedCount, Is.EqualTo(1));
+                GPUDrivenMaterialProxy refreshed = AssetDatabase.LoadAssetAtPath<GPUDrivenMaterialProxy>(vgmatPath);
+                Assert.That(refreshed, Is.Not.Null);
+                Assert.That(refreshed.BaseVirtualTexture, Is.Not.Null);
+                Assert.That(refreshed.BaseVirtualTexture, Is.Not.EqualTo(initialBaseVt));
+                Assert.That(
+                    AssetDatabase.GetAssetPath(refreshed.BaseVirtualTexture),
+                    Does.Contain("AlbedoB"));
+            }
+            finally
+            {
+                VividGPUDrivenMaterialTextureSyncPostprocessor.ResetCacheForTests();
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
+        public void LegacyMaterialProxyMigration_ConvertsToVgmat_RebindsPrefabAndDeduplicatesSharedMaterial()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempProxyMigrationTest_" + System.Guid.NewGuid().ToString("N");
+            GameObject tempGo = null;
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                AssetDatabase.CreateFolder(tempFolder, "FolderA");
+                AssetDatabase.CreateFolder(tempFolder, "FolderB");
+
+                var primitive = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var mesh = Object.Instantiate(primitive.GetComponent<MeshFilter>().sharedMesh);
+                Object.DestroyImmediate(primitive);
+                mesh.name = "MigrationCube";
+                AssetDatabase.CreateAsset(mesh, $"{tempFolder}/MigrationCube.asset");
+
+                var mat = new Material(shader);
+                mat.SetColor("_BaseColor", Color.green);
+                AssetDatabase.CreateAsset(mat, $"{tempFolder}/SharedGreen.mat");
+
+                var legacyA = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+                legacyA.SourceMaterial = mat;
+                legacyA.TextureMode = GPUDrivenMaterialProxyTextureMode.Bindless;
+                legacyA.LayerWeight = 0.75f;
+                AssetDatabase.CreateAsset(legacyA, $"{tempFolder}/FolderA/SharedGreen_A_GPUDriven.asset");
+
+                var legacyB = ScriptableObject.CreateInstance<GPUDrivenMaterialProxy>();
+                legacyB.SourceMaterial = mat;
+                legacyB.TextureMode = GPUDrivenMaterialProxyTextureMode.Bindless;
+                AssetDatabase.CreateAsset(legacyB, $"{tempFolder}/FolderB/SharedGreen_B_GPUDriven.asset");
+                AssetDatabase.SaveAssets();
+
+                tempGo = new GameObject("MigratedPrefabRoot");
+                var renderer = tempGo.AddComponent<MeshletRenderer>();
+                VividStaticMesh staticMesh = VividStaticMeshImporter.CreateOrLoadForMesh(mesh, 1.0f);
+                Assert.That(staticMesh, Is.Not.Null);
+                renderer.SetStaticMesh(staticMesh, clearLegacyReferences: true);
+                renderer.SetMaterialProxies(new[] { legacyA });
+                string prefabPath = $"{tempFolder}/MigratedRenderer.prefab";
+                PrefabUtility.SaveAsPrefabAsset(tempGo, prefabPath);
+                Object.DestroyImmediate(tempGo);
+                tempGo = null;
+
+                GPUDrivenMaterialProxyMigrationReport report =
+                    GPUDrivenMaterialProxyMigrationUtility.MigrateLegacyProxies(
+                        searchRootFolder: tempFolder,
+                        rebindOpenScenes: false,
+                        rebindPrefabs: true,
+                        rebindSavedScenes: false,
+                        deleteMigratedLegacyAssets: true,
+                        slimMeshletRendererLegacyFields: true);
+
+                Assert.That(report.LegacyProxyCount, Is.EqualTo(2));
+                Assert.That(report.MigratedProxyCount, Is.EqualTo(2));
+                Assert.That(report.MigratedVgmatPaths.Count, Is.EqualTo(1));
+                Assert.That(report.ReboundPrefabCount, Is.EqualTo(1));
+                Assert.That(report.DeletedLegacyAssetCount, Is.EqualTo(2));
+
+                GameObject loadedPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
+                Assert.That(loadedPrefab, Is.Not.Null);
+                MeshletRenderer prefabRenderer = loadedPrefab.GetComponent<MeshletRenderer>();
+                Assert.That(prefabRenderer, Is.Not.Null);
+                GPUDrivenMaterialProxy reboundProxy = prefabRenderer.GetMaterialProxy(0);
+                Assert.That(reboundProxy, Is.Not.Null);
+                Assert.That(
+                    VividGPUDrivenMaterialImporter.IsDeclarativeProxy(reboundProxy, out string reboundPath),
+                    Is.True);
+                Assert.That(reboundPath, Is.EqualTo(report.MigratedVgmatPaths[0]));
+                Assert.That(reboundProxy.SourceMaterial, Is.EqualTo(mat));
+                Assert.That(prefabRenderer.HasLegacyReferences, Is.False);
+                Assert.That(prefabRenderer.GetSourceMaterial(0), Is.EqualTo(mat));
+            }
+            finally
+            {
+                if (tempGo != null)
+                    Object.DestroyImmediate(tempGo);
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        [Test]
+        public void MeshletRenderer_ClearLegacyReferences_ResolvesSourceMaterialFromMaterialProxyWithZeroAlloc()
+        {
+            var shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            string tempFolder = "Assets/VividRP_TempSlimRendererTest_" + System.Guid.NewGuid().ToString("N");
+            GameObject go = null;
+            try
+            {
+                AssetDatabase.CreateFolder("Assets", System.IO.Path.GetFileName(tempFolder));
+                var primitive = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var mesh = Object.Instantiate(primitive.GetComponent<MeshFilter>().sharedMesh);
+                Object.DestroyImmediate(primitive);
+                mesh.name = "SlimCube";
+                AssetDatabase.CreateAsset(mesh, $"{tempFolder}/SlimCube.asset");
+
+                var mat = new Material(shader);
+                AssetDatabase.CreateAsset(mat, $"{tempFolder}/SlimMat.mat");
+                AssetDatabase.SaveAssets();
+
+                VividStaticMesh staticMesh = VividStaticMeshImporter.CreateOrLoadForMesh(mesh, 1.0f);
+                string vgmatPath = GPUDrivenMaterialProxyEditorUtility.ResolveProxyAssetPath(mat, mesh, 0);
+                GPUDrivenMaterialProxy proxy = VividGPUDrivenMaterialImporter.CreateOrLoadForMaterial(
+                    vgmatPath,
+                    mat,
+                    GPUDrivenMaterialProxyTextureMode.Bindless,
+                    ensureSingleLayerVts: false,
+                    skipVtRebuildIfUpToDate: true,
+                    out _,
+                    out _,
+                    out _);
+                Assert.That(staticMesh, Is.Not.Null);
+                Assert.That(proxy, Is.Not.Null);
+
+                go = new GameObject("SlimRenderer");
+                var renderer = go.AddComponent<MeshletRenderer>();
+                renderer.SetStaticMesh(staticMesh, clearLegacyReferences: false);
+                renderer.SetSourceMaterials(new[] { mat });
+                renderer.SetMaterialProxies(new[] { proxy });
+                Assert.That(renderer.HasLegacyReferences, Is.True);
+
+                bool cleared = renderer.ClearLegacyReferences();
+                Assert.That(cleared, Is.True);
+                Assert.That(renderer.HasLegacyReferences, Is.False);
+                Assert.That(renderer.TryValidate(out string validationError), Is.True, validationError);
+                Assert.That(renderer.GetSourceMaterial(0), Is.EqualTo(mat));
+                Assert.That(renderer.sourceMaterials.Count, Is.EqualTo(1));
+                Assert.That(renderer.sourceMaterials[0], Is.EqualTo(mat));
+
+                // Warmup once (including interface dispatch), then verify 0 B steady-state managed allocation.
+                Material resolved = null;
+                int resolvedCount = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    IReadOnlyList<Material> warmupMats = renderer.sourceMaterials;
+                    resolvedCount = warmupMats.Count;
+                    resolved = renderer.GetSourceMaterial(0);
+                }
+
+                long b0 = System.GC.GetAllocatedBytesForCurrentThread();
+                long b1 = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 64; i++)
+                {
+                    IReadOnlyList<Material> mats = renderer.sourceMaterials;
+                    resolvedCount = mats.Count;
+                    resolved = renderer.GetSourceMaterial(0);
+                }
+                long b2 = System.GC.GetAllocatedBytesForCurrentThread();
+                long emptyBytes = b1 - b0;
+                long allocatedBytes = b2 - b1;
+                Assert.That(resolvedCount, Is.EqualTo(1));
+                Assert.That(resolved, Is.EqualTo(mat));
+                Assert.That(allocatedBytes, Is.Zero, $"empty={emptyBytes}, loop64={allocatedBytes}");
+            }
+            finally
+            {
+                if (go != null)
+                    Object.DestroyImmediate(go);
+                if (AssetDatabase.IsValidFolder(tempFolder))
+                    AssetDatabase.DeleteAsset(tempFolder);
+            }
+        }
+
+        private static void WriteSolidTestPng(string assetPath, Color32 color)
+        {
+            var tex = new Texture2D(32, 32, TextureFormat.RGBA32, mipChain: false);
+            var pixels = new Color32[32 * 32];
+            for (int i = 0; i < pixels.Length; i++)
+                pixels[i] = color;
+            tex.SetPixels32(pixels);
+            tex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+            byte[] pngBytes = tex.EncodeToPNG();
+            Object.DestroyImmediate(tex);
+            System.IO.File.WriteAllBytes(assetPath, pngBytes);
         }
 
         [Test]

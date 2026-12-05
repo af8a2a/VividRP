@@ -154,18 +154,75 @@ namespace VividRP.Editor.GPUDriven
                 return new GPUDrivenMaterialProxySyncResult(false, false, "Source Material is not assigned.", null);
             }
 
-            var warnings = new List<string>();
-            CollectUnsupportedWarnings(sourceMaterial, warnings);
+            if (VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out string vgmatPath))
+            {
+                var declarativeWarnings = new List<string>();
+                CollectUnsupportedWarnings(sourceMaterial, declarativeWarnings);
+                bool descriptorChanged = VividGPUDrivenMaterialImporter.SyncDescriptorFromMaterial(
+                    vgmatPath,
+                    sourceMaterial,
+                    textureMode,
+                    ensureSingleLayerVts: false,
+                    skipVtRebuildIfUpToDate: true,
+                    out string syncError);
+                if (!string.IsNullOrEmpty(syncError))
+                {
+                    return new GPUDrivenMaterialProxySyncResult(
+                        false,
+                        false,
+                        syncError,
+                        declarativeWarnings.ToArray());
+                }
 
-            int baseTexturePropertyId = sourceMaterial.HasProperty(s_BaseMapId) ? s_BaseMapId : s_MainTexId;
-            GPUDrivenMaterialProxySourceTextures sourceTextures =
-                ExtractSourceTextures(sourceMaterial, warnings);
+                return new GPUDrivenMaterialProxySyncResult(
+                    true,
+                    descriptorChanged,
+                    string.Empty,
+                    declarativeWarnings.ToArray());
+            }
+
+            var warnings = new List<string>();
             uint initialRevision = materialProxy.Revision;
 
             if (recordUndo)
             {
                 Undo.RecordObject(materialProxy, "Sync GPUDriven Material Proxy");
             }
+
+            ApplySourceMaterialData(materialProxy, sourceMaterial, textureMode, warnings);
+
+            bool changed = materialProxy.Revision != initialRevision;
+            if (changed)
+            {
+                EditorUtility.SetDirty(materialProxy);
+                if (saveAsset)
+                {
+                    AssetDatabase.SaveAssetIfDirty(materialProxy);
+                }
+            }
+
+            return new GPUDrivenMaterialProxySyncResult(
+                true,
+                changed,
+                string.Empty,
+                warnings.ToArray()
+            );
+        }
+
+        internal static void ApplySourceMaterialData(
+            GPUDrivenMaterialProxy materialProxy,
+            Material sourceMaterial,
+            GPUDrivenMaterialProxyTextureMode textureMode,
+            List<string> warnings = null)
+        {
+            if (materialProxy == null || sourceMaterial == null)
+                return;
+
+            CollectUnsupportedWarnings(sourceMaterial, warnings);
+
+            int baseTexturePropertyId = sourceMaterial.HasProperty(s_BaseMapId) ? s_BaseMapId : s_MainTexId;
+            GPUDrivenMaterialProxySourceTextures sourceTextures =
+                ExtractSourceTextures(sourceMaterial, warnings);
 
             materialProxy.SourceMaterial = sourceMaterial;
             // Synchronization updates the source-backed Slab payload. The material
@@ -206,23 +263,6 @@ namespace VividRP.Editor.GPUDriven
             materialProxy.Cutoff = GetFloat(sourceMaterial, s_CutoffId, 0.5f);
             materialProxy.CullMode = (CullMode) Mathf.RoundToInt(GetFloat(sourceMaterial, s_CullId, (float) CullMode.Back));
             materialProxy.DisableLighting = false;
-
-            bool changed = materialProxy.Revision != initialRevision;
-            if (changed)
-            {
-                EditorUtility.SetDirty(materialProxy);
-                if (saveAsset)
-                {
-                    AssetDatabase.SaveAssetIfDirty(materialProxy);
-                }
-            }
-
-            return new GPUDrivenMaterialProxySyncResult(
-                true,
-                changed,
-                string.Empty,
-                warnings.ToArray()
-            );
         }
 
         internal static GPUDrivenMaterialProxySourceTextures ExtractSourceTextures(

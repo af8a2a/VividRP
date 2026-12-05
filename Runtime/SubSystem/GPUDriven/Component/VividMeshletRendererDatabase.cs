@@ -264,6 +264,24 @@ namespace VividRP.Runtime.GPUDriven
             m_DirtyRenderers.Add(meshletRenderer);
         }
 
+#if UNITY_EDITOR
+        internal static void MarkAllDirtyFromEditor()
+        {
+            VividMeshletRendererDatabase db = s_Instance;
+            if (db == null)
+                return;
+
+            for (int i = 0; i < db.m_RendererResources.Count; i++)
+            {
+                MeshletRenderer renderer = db.m_RendererResources[i].MeshletRenderer;
+                if (renderer != null)
+                {
+                    renderer.MarkResourcesDirty();
+                }
+            }
+        }
+#endif
+
         internal VividMeshletRendererRenderData RegisterRenderer(MeshletRenderer meshletRenderer)
         {
             return UpdateRendererData(meshletRenderer);

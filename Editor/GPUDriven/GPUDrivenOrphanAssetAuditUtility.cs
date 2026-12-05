@@ -152,13 +152,17 @@ namespace VividRP.Editor.GPUDriven
                 }
             }
 
-            // 2. Unreferenced GPUDrivenMaterialProxy assets
+            // 2. Unreferenced GPUDrivenMaterialProxy assets (both declarative .vgmat and legacy *_GPUDriven.asset)
             string[] proxyGuids = AssetDatabase.FindAssets($"t:{nameof(GPUDrivenMaterialProxy)}", searchFolders);
             for (int i = 0; i < proxyGuids.Length; i++)
             {
                 string path = AssetDatabase.GUIDToAssetPath(proxyGuids[i]).Replace('\\', '/');
-                if (!IsGeneratedPath(path) && !path.EndsWith("_GPUDriven.asset", StringComparison.OrdinalIgnoreCase))
+                if (!IsGeneratedPath(path)
+                    && !path.EndsWith("_GPUDriven.asset", StringComparison.OrdinalIgnoreCase)
+                    && !VividGPUDrivenMaterialImporter.IsDeclarativeProxyPath(path))
+                {
                     continue;
+                }
                 if (!referencedPaths.Contains(path))
                 {
                     report.OrphanMaterialProxies.Add(path);

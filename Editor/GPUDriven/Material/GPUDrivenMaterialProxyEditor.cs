@@ -12,7 +12,83 @@ namespace VividRP.Editor.GPUDriven
         public override void OnInspectorGUI()
         {
             var materialProxy = (GPUDrivenMaterialProxy) target;
+            bool isDeclarative = VividGPUDrivenMaterialImporter.IsDeclarativeProxy(materialProxy, out string vgmatPath);
             serializedObject.Update();
+
+            if (isDeclarative)
+            {
+                EditorGUILayout.HelpBox(
+                    "Declarative Material Proxy (.vgmat): synced automatically from Source Material via Unity AssetDatabase dependencies.",
+                    MessageType.Info);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    using (new EditorGUI.DisabledScope(materialProxy.SourceMaterial == null))
+                    {
+                        if (GUILayout.Button("Ping Source .mat"))
+                        {
+                            EditorGUIUtility.PingObject(materialProxy.SourceMaterial);
+                        }
+
+                        if (GUILayout.Button("Select Source .mat"))
+                        {
+                            Selection.activeObject = materialProxy.SourceMaterial;
+                            EditorGUIUtility.PingObject(materialProxy.SourceMaterial);
+                        }
+                    }
+
+                    if (GUILayout.Button("Reimport .vgmat"))
+                    {
+                        AssetDatabase.ImportAsset(
+                            vgmatPath,
+                            ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
+                    }
+                }
+
+                EditorGUILayout.Space(2.0f);
+            }
+            else if (AssetDatabase.Contains(materialProxy))
+            {
+                EditorGUILayout.HelpBox(
+                    "Legacy Material Proxy (.asset). Migrate to declarative .vgmat to sync automatically via Unity AssetDatabase dependencies.",
+                    MessageType.None);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    using (new EditorGUI.DisabledScope(materialProxy.SourceMaterial == null))
+                    {
+                        if (GUILayout.Button("Ping Source .mat"))
+                        {
+                            EditorGUIUtility.PingObject(materialProxy.SourceMaterial);
+                        }
+                    }
+
+                    if (GUILayout.Button("Migrate to .vgmat"))
+                    {
+                        if (GPUDrivenMaterialProxyMigrationUtility.MigrateSingleLegacyProxy(
+                                materialProxy,
+                                rebindOpenScenes: true,
+                                rebindPrefabs: true,
+                                deleteLegacyAsset: false,
+                                out GPUDrivenMaterialProxy migrated,
+                                out string migratedPath,
+                                out string migrateError))
+                        {
+                            Debug.Log($"[VividRP] Migrated legacy proxy '{materialProxy.name}' to '{migratedPath}'.", migrated);
+                            if (migrated != null)
+                            {
+                                Selection.activeObject = migrated;
+                                EditorGUIUtility.PingObject(migrated);
+                            }
+                            return;
+                        }
+                        else if (!string.IsNullOrEmpty(migrateError))
+                        {
+                            Debug.LogWarning($"[VividRP] Failed to migrate '{materialProxy.name}': {migrateError}", materialProxy);
+                        }
+                    }
+                }
+
+                EditorGUILayout.Space(2.0f);
+            }
 
             using (new EditorGUI.DisabledScope(true))
             {
@@ -22,53 +98,67 @@ namespace VividRP.Editor.GPUDriven
             }
 
             MaterialGenericLayout activeLayout = TryResolveActiveGenericLayout(materialProxy, out int estimatedSubstrateBytes);
-            if (materialProxy.TextureMode == GPUDrivenMaterialProxyTextureMode.VirtualTexture)
+            using (new EditorGUI.DisabledScope(isDeclarative))
             {
-                DrawPropertiesExcluding(
-                    serializedObject,
-                    "m_Script",
-                    "m_TextureMode",
-                    "m_BaseMap",
-                    "m_BumpMap",
-                    "m_MaskMap",
-                    "m_ParameterOverrides",
-                    "m_TextureOverrides",
-                    "m_Revision");
+                if (materialProxy.TextureMode == GPUDrivenMaterialProxyTextureMode.VirtualTexture)
+                {
+                    DrawPropertiesExcluding(
+                        serializedObject,
+                        "m_Script",
+                        "m_TextureMode",
+                        "m_BaseMap",
+                        "m_BumpMap",
+                        "m_MaskMap",
+                        "m_ParameterOverrides",
+                        "m_TextureOverrides",
+                        "m_Revision");
+                }
+                else
+                {
+                    DrawPropertiesExcluding(
+                        serializedObject,
+                        "m_Script",
+                        "m_TextureMode",
+                        "m_StreamedVirtualTexture",
+                        "m_BaseVirtualTexture",
+                        "m_NormalVirtualTexture",
+                        "m_MaskVirtualTexture",
+                        "m_ParameterOverrides",
+                        "m_TextureOverrides",
+                        "m_Revision");
+                }
             }
-            else
+            if (!isDeclarative)
             {
-                DrawPropertiesExcluding(
-                    serializedObject,
-                    "m_Script",
-                    "m_TextureMode",
-                    "m_StreamedVirtualTexture",
-                    "m_BaseVirtualTexture",
-                    "m_NormalVirtualTexture",
-                    "m_MaskVirtualTexture",
-                    "m_ParameterOverrides",
-                    "m_TextureOverrides",
-                    "m_Revision");
+                serializedObject.ApplyModifiedProperties();
             }
-            serializedObject.ApplyModifiedProperties();
 
             if (activeLayout != null)
             {
-                DrawLayoutDrivenMaterialInstanceSection(materialProxy, activeLayout, estimatedSubstrateBytes);
+                DrawLayoutDrivenMaterialInstanceSection(materialProxy, activeLayout, estimatedSubstrateBytes, isDeclarative, vgmatPath);
                 m_ShowRawOverrides = EditorGUILayout.Foldout(m_ShowRawOverrides, "Raw Serialized Overrides (Debug)", true);
                 if (m_ShowRawOverrides)
                 {
-                    serializedObject.Update();
-                    EditorGUILayout.PropertyField(serializedObject.FindProperty("m_ParameterOverrides"), true);
-                    EditorGUILayout.PropertyField(serializedObject.FindProperty("m_TextureOverrides"), true);
-                    serializedObject.ApplyModifiedProperties();
+                    using (new EditorGUI.DisabledScope(isDeclarative))
+                    {
+                        serializedObject.Update();
+                        EditorGUILayout.PropertyField(serializedObject.FindProperty("m_ParameterOverrides"), true);
+                        EditorGUILayout.PropertyField(serializedObject.FindProperty("m_TextureOverrides"), true);
+                        if (!isDeclarative)
+                            serializedObject.ApplyModifiedProperties();
+                    }
                 }
             }
             else
             {
-                serializedObject.Update();
-                EditorGUILayout.PropertyField(serializedObject.FindProperty("m_ParameterOverrides"), true);
-                EditorGUILayout.PropertyField(serializedObject.FindProperty("m_TextureOverrides"), true);
-                serializedObject.ApplyModifiedProperties();
+                using (new EditorGUI.DisabledScope(isDeclarative))
+                {
+                    serializedObject.Update();
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty("m_ParameterOverrides"), true);
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty("m_TextureOverrides"), true);
+                    if (!isDeclarative)
+                        serializedObject.ApplyModifiedProperties();
+                }
             }
 
             DrawWarnings(materialProxy);
@@ -172,7 +262,9 @@ namespace VividRP.Editor.GPUDriven
         private static void DrawLayoutDrivenMaterialInstanceSection(
             GPUDrivenMaterialProxy proxy,
             MaterialGenericLayout layout,
-            int estimatedSubstrateBytes)
+            int estimatedSubstrateBytes,
+            bool isDeclarative,
+            string vgmatPath)
         {
             EditorGUILayout.Space();
             EditorGUILayout.LabelField("Material Instance Parameters (Layout-Driven)", EditorStyles.boldLabel);
@@ -196,19 +288,41 @@ namespace VividRP.Editor.GPUDriven
 
                 if (nextOverride != field.IsOverriddenLocally)
                 {
-                    Undo.RecordObject(proxy, "Toggle Material Instance Parameter Override");
-                    if (nextOverride)
+                    if (isDeclarative)
                     {
-                        proxy.SetParameterOverride(
-                            field.Symbol,
-                            MaterialGenericLayoutInspectorModel.ToOverrideParameterType(field.ValueType),
-                            field.EffectiveValue);
+                        GPUDrivenMaterialParameterType overrideType =
+                            MaterialGenericLayoutInspectorModel.ToOverrideParameterType(field.ValueType);
+                        VividGPUDrivenMaterialImporter.UpdateDescriptorOverrides(vgmatPath, descriptor =>
+                        {
+                            descriptor.ParameterOverrides.RemoveAll(
+                                p => p != null && string.Equals(p.Symbol, field.Symbol, System.StringComparison.Ordinal));
+                            if (nextOverride)
+                            {
+                                descriptor.ParameterOverrides.Add(new VividGPUDrivenMaterialImporter.ParameterOverrideRecord
+                                {
+                                    Symbol = field.Symbol,
+                                    Type = overrideType,
+                                    Value = field.EffectiveValue,
+                                });
+                            }
+                        });
                     }
                     else
                     {
-                        proxy.RemoveParameterOverride(field.Symbol);
+                        Undo.RecordObject(proxy, "Toggle Material Instance Parameter Override");
+                        if (nextOverride)
+                        {
+                            proxy.SetParameterOverride(
+                                field.Symbol,
+                                MaterialGenericLayoutInspectorModel.ToOverrideParameterType(field.ValueType),
+                                field.EffectiveValue);
+                        }
+                        else
+                        {
+                            proxy.RemoveParameterOverride(field.Symbol);
+                        }
+                        EditorUtility.SetDirty(proxy);
                     }
-                    EditorUtility.SetDirty(proxy);
                 }
 
                 using (new EditorGUI.DisabledScope(!nextOverride))
@@ -217,12 +331,31 @@ namespace VividRP.Editor.GPUDriven
                     Vector4 edited = DrawTypedParameterControl(field);
                     if (EditorGUI.EndChangeCheck() && nextOverride)
                     {
-                        Undo.RecordObject(proxy, "Edit Material Instance Parameter");
-                        proxy.SetParameterOverride(
-                            field.Symbol,
-                            MaterialGenericLayoutInspectorModel.ToOverrideParameterType(field.ValueType),
-                            edited);
-                        EditorUtility.SetDirty(proxy);
+                        if (isDeclarative)
+                        {
+                            GPUDrivenMaterialParameterType overrideType =
+                                MaterialGenericLayoutInspectorModel.ToOverrideParameterType(field.ValueType);
+                            VividGPUDrivenMaterialImporter.UpdateDescriptorOverrides(vgmatPath, descriptor =>
+                            {
+                                descriptor.ParameterOverrides.RemoveAll(
+                                    p => p != null && string.Equals(p.Symbol, field.Symbol, System.StringComparison.Ordinal));
+                                descriptor.ParameterOverrides.Add(new VividGPUDrivenMaterialImporter.ParameterOverrideRecord
+                                {
+                                    Symbol = field.Symbol,
+                                    Type = overrideType,
+                                    Value = edited,
+                                });
+                            });
+                        }
+                        else
+                        {
+                            Undo.RecordObject(proxy, "Edit Material Instance Parameter");
+                            proxy.SetParameterOverride(
+                                field.Symbol,
+                                MaterialGenericLayoutInspectorModel.ToOverrideParameterType(field.ValueType),
+                                edited);
+                            EditorUtility.SetDirty(proxy);
+                        }
                     }
                 }
                 EditorGUILayout.EndHorizontal();
@@ -239,19 +372,45 @@ namespace VividRP.Editor.GPUDriven
 
                 if (nextOverride != field.IsOverriddenLocally)
                 {
-                    Undo.RecordObject(proxy, "Toggle Material Instance Texture Override");
-                    if (nextOverride)
+                    if (isDeclarative)
                     {
-                        proxy.SetTextureOverride(
-                            field.Symbol,
-                            field.EffectiveTexture,
-                            field.EffectiveTilingOffset);
+                        VividGPUDrivenMaterialImporter.UpdateDescriptorOverrides(vgmatPath, descriptor =>
+                        {
+                            descriptor.TextureOverrides.RemoveAll(
+                                t => t != null && string.Equals(t.Symbol, field.Symbol, System.StringComparison.Ordinal));
+                            if (nextOverride)
+                            {
+                                var rec = new VividGPUDrivenMaterialImporter.TextureOverrideRecord
+                                {
+                                    Symbol = field.Symbol,
+                                    TilingOffset = field.EffectiveTilingOffset,
+                                };
+                                if (field.EffectiveTexture != null
+                                    && VividGPUDrivenMaterialImporter.TryGetObjectIdentifier(field.EffectiveTexture, out string guid, out long localId))
+                                {
+                                    rec.TextureGuid = guid;
+                                    rec.TextureLocalFileId = localId;
+                                }
+                                descriptor.TextureOverrides.Add(rec);
+                            }
+                        });
                     }
                     else
                     {
-                        proxy.RemoveTextureOverride(field.Symbol);
+                        Undo.RecordObject(proxy, "Toggle Material Instance Texture Override");
+                        if (nextOverride)
+                        {
+                            proxy.SetTextureOverride(
+                                field.Symbol,
+                                field.EffectiveTexture,
+                                field.EffectiveTilingOffset);
+                        }
+                        else
+                        {
+                            proxy.RemoveTextureOverride(field.Symbol);
+                        }
+                        EditorUtility.SetDirty(proxy);
                     }
-                    EditorUtility.SetDirty(proxy);
                 }
 
                 using (new EditorGUI.DisabledScope(!nextOverride))
@@ -263,9 +422,32 @@ namespace VividRP.Editor.GPUDriven
                         allowSceneObjects: false);
                     if (EditorGUI.EndChangeCheck() && nextOverride)
                     {
-                        Undo.RecordObject(proxy, "Edit Material Instance Texture");
-                        proxy.SetTextureOverride(field.Symbol, nextTex, field.EffectiveTilingOffset);
-                        EditorUtility.SetDirty(proxy);
+                        if (isDeclarative)
+                        {
+                            VividGPUDrivenMaterialImporter.UpdateDescriptorOverrides(vgmatPath, descriptor =>
+                            {
+                                descriptor.TextureOverrides.RemoveAll(
+                                    t => t != null && string.Equals(t.Symbol, field.Symbol, System.StringComparison.Ordinal));
+                                var rec = new VividGPUDrivenMaterialImporter.TextureOverrideRecord
+                                {
+                                    Symbol = field.Symbol,
+                                    TilingOffset = field.EffectiveTilingOffset,
+                                };
+                                if (nextTex != null
+                                    && VividGPUDrivenMaterialImporter.TryGetObjectIdentifier(nextTex, out string guid, out long localId))
+                                {
+                                    rec.TextureGuid = guid;
+                                    rec.TextureLocalFileId = localId;
+                                }
+                                descriptor.TextureOverrides.Add(rec);
+                            });
+                        }
+                        else
+                        {
+                            Undo.RecordObject(proxy, "Edit Material Instance Texture");
+                            proxy.SetTextureOverride(field.Symbol, nextTex, field.EffectiveTilingOffset);
+                            EditorUtility.SetDirty(proxy);
+                        }
                     }
                 }
                 EditorGUILayout.EndHorizontal();

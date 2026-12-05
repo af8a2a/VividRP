@@ -23,11 +23,10 @@ namespace VividRP.Runtime.GPUDriven
         [SerializeField, Tooltip("Unified static mesh asset (Mesh + Meshlets + Mesh SDF + LocalCards). When assigned, overrides legacy m_SourceMesh / m_MeshletCollections / m_MeshSdf fields.")]
         private VividStaticMesh m_StaticMesh;
 
-        [SerializeField]
-        [HideInInspector]
+        [SerializeField, HideInInspector, Tooltip("Legacy migration-only: superseded by m_StaticMesh.SourceMesh.")]
         private Mesh m_SourceMesh;
 
-        [SerializeField]
+        [SerializeField, Tooltip("Legacy migration-only: superseded by m_MaterialProxies[i].SourceMaterial.")]
         private Material[] m_SourceMaterials = Array.Empty<Material>();
 
         [SerializeField]
@@ -48,10 +47,10 @@ namespace VividRP.Runtime.GPUDriven
         [SerializeField]
         private bool m_SourceWasSkinned;
 
-        [SerializeField]
+        [SerializeField, Tooltip("Legacy migration-only: superseded by m_StaticMesh.MeshletCollections.")]
         private VividMeshletCollectionAsset[] m_MeshletCollections = Array.Empty<VividMeshletCollectionAsset>();
 
-        [SerializeField]
+        [SerializeField, Tooltip("Legacy migration-only: superseded by m_StaticMesh.MeshSdf.")]
         private VividMeshSdfAsset m_MeshSdf;
 
         [SerializeField, Tooltip("Optional baked sparse distance field for Global SDF composition.")]
@@ -89,6 +88,9 @@ namespace VividRP.Runtime.GPUDriven
         [NonSerialized]
         private float m_CachedMaterialWorldPositionOffsetPadding;
 
+        [NonSerialized]
+        private Material[] m_ResolvedSourceMaterialsCache = Array.Empty<Material>();
+
         // Runtime-owned payload, like MeshRenderer's RSUV. It can contain a
         // PerObjectBuffer address, so never serialize or copy it from a source renderer.
         [NonSerialized]
@@ -100,7 +102,35 @@ namespace VividRP.Runtime.GPUDriven
 
         public Mesh sourceMesh => m_StaticMesh != null ? m_StaticMesh.SourceMesh : m_SourceMesh;
 
-        public IReadOnlyList<Material> sourceMaterials => m_SourceMaterials;
+        public IReadOnlyList<Material> sourceMaterials
+        {
+            get
+            {
+                if (HasNonEmptyLegacySourceMaterials())
+                {
+                    return m_SourceMaterials;
+                }
+
+                if (m_MaterialProxies == null || m_MaterialProxies.Length == 0)
+                {
+                    return m_SourceMaterials ?? Array.Empty<Material>();
+                }
+
+                int count = m_MaterialProxies.Length;
+                if (m_ResolvedSourceMaterialsCache == null || m_ResolvedSourceMaterialsCache.Length != count)
+                {
+                    m_ResolvedSourceMaterialsCache = new Material[count];
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    GPUDrivenMaterialProxy proxy = m_MaterialProxies[i];
+                    m_ResolvedSourceMaterialsCache[i] = proxy != null ? proxy.SourceMaterial : null;
+                }
+
+                return m_ResolvedSourceMaterialsCache;
+            }
+        }
 
         public bool sourceRenderingEnabled => m_SourceRenderingEnabled;
 
@@ -187,17 +217,17 @@ namespace VividRP.Runtime.GPUDriven
             if (refreshMaterials)
             {
                 float materialPadding = 0.0f;
-                if (m_SourceMaterials != null)
+                int materialSlotCount = Mathf.Max(
+                    m_SourceMaterials?.Length ?? 0,
+                    m_MaterialProxies?.Length ?? 0);
+                for (int i = 0; i < materialSlotCount; i++)
                 {
-                    for (int i = 0; i < m_SourceMaterials.Length; i++)
-                    {
-                        Material mat = m_SourceMaterials[i];
-                        if (mat == null)
-                            continue;
-                        float matPad = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(mat);
-                        if (matPad > materialPadding)
-                            materialPadding = matPad;
-                    }
+                    Material mat = GetSourceMaterial(i);
+                    if (mat == null)
+                        continue;
+                    float matPad = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(mat);
+                    if (matPad > materialPadding)
+                        materialPadding = matPad;
                 }
                 m_CachedMaterialWorldPositionOffsetPadding = materialPadding;
             }
@@ -399,12 +429,95 @@ namespace VividRP.Runtime.GPUDriven
 
         public Material GetSourceMaterial(int subMeshIndex)
         {
-            if (subMeshIndex < 0 || m_SourceMaterials == null || subMeshIndex >= m_SourceMaterials.Length)
+            if (subMeshIndex < 0)
             {
                 return null;
             }
 
-            return m_SourceMaterials[subMeshIndex];
+            if (m_SourceMaterials != null
+                && subMeshIndex < m_SourceMaterials.Length
+                && m_SourceMaterials[subMeshIndex] != null)
+            {
+                return m_SourceMaterials[subMeshIndex];
+            }
+
+            if (m_MaterialProxies != null && subMeshIndex < m_MaterialProxies.Length)
+            {
+                GPUDrivenMaterialProxy proxy = m_MaterialProxies[subMeshIndex];
+                if (proxy != null)
+                {
+                    return proxy.SourceMaterial;
+                }
+            }
+
+            return null;
+        }
+
+        public bool HasLegacyReferences =>
+            (m_StaticMesh != null && (m_SourceMesh != null || m_MeshSdf != null || m_MeshletCollections is { Length: > 0 }))
+            || (HasCompleteProxySourceMaterials() && m_SourceMaterials is { Length: > 0 });
+
+        public bool ClearLegacyReferences()
+        {
+            bool changed = false;
+            if (m_StaticMesh != null)
+            {
+                if (m_SourceMesh != null)
+                {
+                    m_SourceMesh = null;
+                    changed = true;
+                }
+
+                if (m_MeshletCollections is { Length: > 0 })
+                {
+                    m_MeshletCollections = Array.Empty<VividMeshletCollectionAsset>();
+                    changed = true;
+                }
+
+                if (m_MeshSdf != null)
+                {
+                    m_MeshSdf = null;
+                    changed = true;
+                }
+            }
+
+            if (HasCompleteProxySourceMaterials() && m_SourceMaterials is { Length: > 0 })
+            {
+                m_SourceMaterials = Array.Empty<Material>();
+                changed = true;
+            }
+
+            if (changed)
+            {
+                MarkResourcesDirty();
+            }
+
+            return changed;
+        }
+
+        private bool HasNonEmptyLegacySourceMaterials()
+        {
+            if (m_SourceMaterials == null || m_SourceMaterials.Length == 0)
+                return false;
+            for (int i = 0; i < m_SourceMaterials.Length; i++)
+            {
+                if (m_SourceMaterials[i] != null)
+                    return true;
+            }
+            return false;
+        }
+
+        private bool HasCompleteProxySourceMaterials()
+        {
+            int expected = subMeshCount;
+            if (expected <= 0 || m_MaterialProxies == null || m_MaterialProxies.Length < expected)
+                return false;
+            for (int i = 0; i < expected; i++)
+            {
+                if (m_MaterialProxies[i] == null || m_MaterialProxies[i].SourceMaterial == null)
+                    return false;
+            }
+            return true;
         }
 
         public GPUDrivenMaterialProxy GetMaterialProxy(int subMeshIndex)
@@ -608,6 +721,13 @@ namespace VividRP.Runtime.GPUDriven
                     MarkResourcesDirty();
                 }
                 return cleared;
+            }
+
+            // When all submeshes are backed by MaterialProxies with resolved SourceMaterials
+            // and legacy m_SourceMaterials has already been slimmed to empty, keep it empty.
+            if ((m_SourceMaterials == null || m_SourceMaterials.Length == 0) && HasCompleteProxySourceMaterials())
+            {
+                return false;
             }
 
             if (m_SourceMaterials != null && m_SourceMaterials.Length == expectedCount)
@@ -880,7 +1000,7 @@ namespace VividRP.Runtime.GPUDriven
             EnqueueForDatabaseSyncIfRegistered();
         }
 
-        private void MarkResourcesDirty()
+        internal void MarkResourcesDirty()
         {
             m_TrackingDirtyFlags |= RendererTrackingDirtyFlags.All;
             EnqueueForDatabaseSyncIfRegistered();

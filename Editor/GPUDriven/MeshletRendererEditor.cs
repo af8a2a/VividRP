@@ -137,7 +137,7 @@ namespace VividRP.Editor.GPUDriven
         private bool m_ShowMaterials = true;
         private bool m_ShowProxyBindings = true;
         private bool m_ShowSelectedProxyInspector;
-        private bool m_ShowLegacyGeometryBindings;
+        private bool m_ShowLegacyMigrationFields;
         private int m_SelectedMaterialSlot;
 
         private void OnEnable()
@@ -202,27 +202,7 @@ namespace VividRP.Editor.GPUDriven
             EditorGUILayout.PropertyField(m_TakeOverSourceRenderer);
 
             EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Meshlets", EditorStyles.boldLabel);
-            if (m_StaticMesh.objectReferenceValue != null)
-            {
-                m_ShowLegacyGeometryBindings = EditorGUILayout.Foldout(
-                    m_ShowLegacyGeometryBindings,
-                    "Legacy Geometry Overrides (Unused while Static Mesh is assigned)",
-                    true);
-                if (m_ShowLegacyGeometryBindings)
-                {
-                    using (new EditorGUI.DisabledScope(true))
-                    {
-                        EditorGUILayout.PropertyField(m_MeshletCollections, true);
-                        EditorGUILayout.PropertyField(m_MeshSdf);
-                    }
-                }
-            }
-            else
-            {
-                EditorGUILayout.PropertyField(m_MeshletCollections, true);
-                EditorGUILayout.PropertyField(m_MeshSdf);
-            }
+            DrawLegacyMigrationSection(meshletRenderer);
 
             if (serializedObject.ApplyModifiedProperties())
             {
@@ -317,33 +297,58 @@ namespace VividRP.Editor.GPUDriven
             if (slotCount == 0)
             {
                 EditorGUILayout.HelpBox(
-                    "No material slots are available yet. Capture source data first to expose MeshletRenderer material slots.",
+                    "No material slots are available yet. Assign a VividStaticMesh or capture source data first.",
                     MessageType.Info
                 );
                 return;
             }
 
-            DrawSourceMaterialList(slotCount);
-            EditorGUILayout.Space();
             DrawProxyBindingsPanel(meshletRenderer, slotCount);
         }
 
-        private void DrawSourceMaterialList(int slotCount)
+        private void DrawLegacyMigrationSection(MeshletRenderer meshletRenderer)
         {
-            for (int subMeshIndex = 0; subMeshIndex < slotCount; subMeshIndex++)
+            bool hasStaticMesh = m_StaticMesh.objectReferenceValue != null;
+            string foldoutLabel = hasStaticMesh
+                ? "Legacy Migration Fields (m_MeshletCollections / m_MeshSdf / m_SourceMaterials)"
+                : "Legacy Geometry & Source Material Fields";
+            m_ShowLegacyMigrationFields = EditorGUILayout.Foldout(
+                m_ShowLegacyMigrationFields || !hasStaticMesh,
+                foldoutLabel,
+                true);
+            if (!m_ShowLegacyMigrationFields && hasStaticMesh)
+                return;
+
+            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                SerializedProperty sourceMaterialProperty = GetArrayElementAtIndex(m_SourceMaterials, subMeshIndex);
-                if (sourceMaterialProperty == null)
+                if (hasStaticMesh)
                 {
-                    continue;
+                    using (new EditorGUI.DisabledScope(true))
+                    {
+                        EditorGUILayout.PropertyField(m_MeshletCollections, true);
+                        EditorGUILayout.PropertyField(m_MeshSdf);
+                    }
+                }
+                else
+                {
+                    EditorGUILayout.PropertyField(m_MeshletCollections, true);
+                    EditorGUILayout.PropertyField(m_MeshSdf);
                 }
 
-                Rect rowRect = EditorGUILayout.GetControlRect();
-                EditorGUI.PropertyField(rowRect, sourceMaterialProperty, new GUIContent($"Element {subMeshIndex}"));
+                EditorGUILayout.PropertyField(m_SourceMaterials, new GUIContent("Legacy Source Materials"), true);
 
-                if (Event.current.type == EventType.MouseDown && rowRect.Contains(Event.current.mousePosition))
+                if (targets.Length == 1 && meshletRenderer != null && meshletRenderer.HasLegacyReferences)
                 {
-                    m_SelectedMaterialSlot = subMeshIndex;
+                    if (GUILayout.Button("Slim Redundant Legacy Fields"))
+                    {
+                        Undo.RecordObject(meshletRenderer, "Slim MeshletRenderer Legacy Fields");
+                        if (meshletRenderer.ClearLegacyReferences())
+                        {
+                            EditorUtility.SetDirty(meshletRenderer);
+                            VividMeshletRendererDatabase.instance.UpdateRendererData(meshletRenderer);
+                            serializedObject.Update();
+                        }
+                    }
                 }
             }
         }
@@ -352,8 +357,7 @@ namespace VividRP.Editor.GPUDriven
         {
             for (int subMeshIndex = 0; subMeshIndex < slotCount; subMeshIndex++)
             {
-                SerializedProperty sourceMaterialProperty = GetArrayElementAtIndex(m_SourceMaterials, subMeshIndex);
-                var sourceMaterial = sourceMaterialProperty?.objectReferenceValue as Material;
+                Material sourceMaterial = meshletRenderer.GetSourceMaterial(subMeshIndex);
 
                 if (slotCount > 1)
                 {
@@ -362,7 +366,7 @@ namespace VividRP.Editor.GPUDriven
 
                 if (sourceMaterial == null)
                 {
-                    EditorGUILayout.HelpBox("No source Material is assigned for this slot.", MessageType.Info);
+                    EditorGUILayout.HelpBox("No source Material is resolved for this slot.", MessageType.Info);
                     EditorGUILayout.Space();
                     continue;
                 }
@@ -390,7 +394,7 @@ namespace VividRP.Editor.GPUDriven
 
         private void DrawProxyBindingsPanel(MeshletRenderer meshletRenderer, int slotCount)
         {
-            m_ShowProxyBindings = EditorGUILayout.Foldout(m_ShowProxyBindings, "GPUDriven Proxies", true);
+            m_ShowProxyBindings = EditorGUILayout.Foldout(m_ShowProxyBindings, "Material Proxies (.vgmat / .asset)", true);
             if (!m_ShowProxyBindings)
             {
                 return;
@@ -401,7 +405,7 @@ namespace VividRP.Editor.GPUDriven
                 int selectedSlot = NormalizeSelectedMaterialSlot(slotCount);
                 SerializedProperty selectedProxyProperty = GetArrayElementAtIndex(m_MaterialProxies, selectedSlot);
                 var selectedProxy = selectedProxyProperty?.objectReferenceValue as GPUDrivenMaterialProxy;
-                var selectedSourceMaterial = GetArrayElementAtIndex(m_SourceMaterials, selectedSlot)?.objectReferenceValue as Material;
+                Material selectedSourceMaterial = meshletRenderer.GetSourceMaterial(selectedSlot);
 
                 using (new EditorGUI.IndentLevelScope())
                 {
@@ -413,18 +417,30 @@ namespace VividRP.Editor.GPUDriven
                             continue;
                         }
 
+                        var slotProxy = materialProxyProperty.objectReferenceValue as GPUDrivenMaterialProxy;
+                        Material slotSourceMat = slotProxy != null && slotProxy.SourceMaterial != null
+                            ? slotProxy.SourceMaterial
+                            : meshletRenderer.GetSourceMaterial(subMeshIndex);
+
                         using (new EditorGUILayout.HorizontalScope())
                         {
                             EditorGUILayout.PropertyField(materialProxyProperty, new GUIContent($"Element {subMeshIndex}"));
+                            using (new EditorGUI.DisabledScope(slotSourceMat == null))
+                            {
+                                if (GUILayout.Button(new GUIContent(".mat", "Locate Source Material"), EditorStyles.miniButton, GUILayout.Width(42.0f)))
+                                {
+                                    EditorGUIUtility.PingObject(slotSourceMat);
+                                }
+                            }
                             using (new EditorGUI.DisabledScope(m_SelectedMaterialSlot == subMeshIndex))
                             {
-                                if (GUILayout.Button("Inspect", EditorStyles.miniButton, GUILayout.Width(60.0f)))
+                                if (GUILayout.Button("Inspect", EditorStyles.miniButton, GUILayout.Width(56.0f)))
                                 {
                                     m_SelectedMaterialSlot = subMeshIndex;
                                     selectedSlot = subMeshIndex;
                                     selectedProxyProperty = materialProxyProperty;
-                                    selectedProxy = materialProxyProperty.objectReferenceValue as GPUDrivenMaterialProxy;
-                                    selectedSourceMaterial = GetArrayElementAtIndex(m_SourceMaterials, subMeshIndex)?.objectReferenceValue as Material;
+                                    selectedProxy = slotProxy;
+                                    selectedSourceMaterial = slotSourceMat;
                                 }
                             }
                         }
@@ -481,7 +497,7 @@ namespace VividRP.Editor.GPUDriven
                             selectedSlot = m_SelectedMaterialSlot;
                             selectedProxyProperty = GetArrayElementAtIndex(m_MaterialProxies, selectedSlot);
                             selectedProxy = selectedProxyProperty?.objectReferenceValue as GPUDrivenMaterialProxy;
-                            selectedSourceMaterial = GetArrayElementAtIndex(m_SourceMaterials, selectedSlot)?.objectReferenceValue as Material;
+                            selectedSourceMaterial = meshletRenderer.GetSourceMaterial(selectedSlot);
                         }
 
                         using (new EditorGUI.DisabledScope(selectedProxy == null))

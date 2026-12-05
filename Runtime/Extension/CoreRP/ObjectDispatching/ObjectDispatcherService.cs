@@ -136,6 +136,29 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             s_Instance.ProcessTypeUpdatesInternal(trackedType);
         }
 
+        internal static void ProcessTransformUpdates(Type trackedType)
+        {
+            if (trackedType == null)
+            {
+                return;
+            }
+
+            EnsureInitialized();
+            s_Instance.ProcessTransformUpdatesInternal(trackedType);
+        }
+
+        internal static void ProcessTypeAndTransformUpdates(Type trackedType)
+        {
+            if (trackedType == null)
+            {
+                return;
+            }
+
+            EnsureInitialized();
+            s_Instance.ProcessTypeUpdatesInternal(trackedType);
+            s_Instance.ProcessTransformUpdatesInternal(trackedType);
+        }
+
 #if UNITY_EDITOR
         [InitializeOnLoadMethod]
 #else
@@ -342,6 +365,40 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                 changedId.Dispose();
                 destroyedId.Dispose();
                 m_ChangedObjects.Clear();
+            }
+        }
+
+        private void ProcessTransformUpdatesInternal(Type trackedType)
+        {
+            if (m_IsDisposed
+                || !m_Dispatcher.valid
+                || !m_TransformTrackers.TryGetValue(trackedType, out HashSet<TransformTracker> trackers)
+                || trackers.Count == 0)
+            {
+                return;
+            }
+
+            TransformDispatchData dispatchData = m_Dispatcher.GetTransformChangesAndClear(
+                trackedType,
+                ObjectDispatcher.TransformTrackingType.GlobalTRS,
+                Allocator.Temp
+            );
+
+            try
+            {
+                if (dispatchData.transformedID.Length > 0)
+                {
+                    foreach (TransformTracker tracker in trackers)
+                    {
+                        tracker.ProcessTransformData(
+                            dispatchData.transformedID,
+                            dispatchData.localToWorldMatrices);
+                    }
+                }
+            }
+            finally
+            {
+                dispatchData.Dispose();
             }
         }
 

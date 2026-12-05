@@ -1624,10 +1624,20 @@ namespace VividRP.Runtime
 
         internal TimeOfDaySunState currentTimeOfDaySunState => EvaluateTimeOfDaySun(m_TimeOfDay, m_TimeOfDayMaximumLux);
 
+        [NonSerialized]
+        private bool m_QueuedForLightSceneSync;
+
+        internal bool IsQueuedForLightSceneSync => m_QueuedForLightSceneSync;
+
+        internal void NotifyQueuedForLightSceneSync() => m_QueuedForLightSceneSync = true;
+
+        internal void NotifyDequeuedFromLightSceneSync() => m_QueuedForLightSceneSync = false;
+
         internal void NotifyLightDataChanged()
         {
             UpdateLightBoundsOverride(light);
             VividLightRenderDatabase.instance.UpdateLightData(light, this);
+            Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         internal void ApplyTimeOfDayToLight()
@@ -1649,6 +1659,7 @@ namespace VividRP.Runtime
             ApplyTimeOfDayToLight(m_Light);
             UpdateLightBoundsOverride(m_Light);
             VividLightRenderDatabase.instance.RegisterLight(this);
+            Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         private void LateUpdate()
@@ -1673,18 +1684,21 @@ namespace VividRP.Runtime
             }
 
             VividLightRenderDatabase.instance.UpdateLightData(currentLight, this);
+            Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         private void OnDisable()
         {
             ClearLightBoundsOverride(m_Light != null ? m_Light : light);
             VividLightRenderDatabase.instance.UnregisterLight(m_Light != null ? m_Light : light);
+            Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         private void OnDestroy()
         {
             ClearLightBoundsOverride(m_Light);
             VividLightRenderDatabase.instance.UnregisterLight(m_Light);
+            Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         private void OnValidate()
@@ -1702,6 +1716,7 @@ namespace VividRP.Runtime
             ApplyTimeOfDayToLight(m_Light);
             UpdateLightBoundsOverride(m_Light);
             VividLightRenderDatabase.instance.UpdateLightData(m_Light, this);
+            Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         private void RefreshAnimatedState()

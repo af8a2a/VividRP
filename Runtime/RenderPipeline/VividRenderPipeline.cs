@@ -264,6 +264,7 @@ namespace VividRP.Runtime
             }
 
             DecalSystem.ScheduleCullForCamera(camera);
+            Lighting.VividLightSystem.ScheduleCullForCamera(camera, frameIndex);
 
             CommandBuffer cmdBuffer = null;
             var shouldSubmit = false;

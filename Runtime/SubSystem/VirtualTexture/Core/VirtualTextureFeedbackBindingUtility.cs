@@ -92,6 +92,45 @@ namespace VividRP.Runtime
             cmd.SetGlobalInt(VirtualTextureShaderIDs._VTDebugMode, (int)debugMode);
         }
 
+        internal static void BindReadOnlySpaceGlobals(
+            CommandBuffer cmd,
+            in VirtualTextureSpaceBinding binding,
+            float[] spaceParams,
+            float[] mipOffsets,
+            Vector4[] layerFallbacks,
+            int frameIndex,
+            float adaptiveMipBias)
+        {
+            if (cmd == null)
+                return;
+
+            ClearArray(spaceParams);
+            ClearArray(mipOffsets);
+            ClearArray(layerFallbacks);
+
+            binding.ShaderParams.CopyTo(spaceParams);
+            CopyMipOffsets(binding.MipOffsets, mipOffsets);
+            CopyLayerFallbacks(binding.LayerFallbacks, layerFallbacks);
+
+            cmd.SetGlobalBuffer(VirtualTextureShaderIDs._VTPageTable, binding.PageTableBuffer);
+            BindPhysicalCaches(cmd, binding);
+            cmd.SetGlobalFloatArray(VirtualTextureShaderIDs._VTSpaceParams, spaceParams);
+            cmd.SetGlobalFloatArray(VirtualTextureShaderIDs._VTMipOffsets, mipOffsets);
+            cmd.SetGlobalVectorArray(VirtualTextureShaderIDs._VTLayerFallbacks, layerFallbacks);
+            cmd.SetGlobalInt(VirtualTextureShaderIDs._VTFeedbackEnabled, 0);
+            cmd.SetGlobalVector(VirtualTextureShaderIDs._VTFeedbackViewParams, Vector4.zero);
+            cmd.SetGlobalInt(VirtualTextureShaderIDs._VTFeedbackFrameIndex, frameIndex);
+            cmd.SetGlobalInt(VirtualTextureShaderIDs._VTFeedbackSampleRate, 1);
+            cmd.SetGlobalInt(VirtualTextureShaderIDs._VTFeedbackRequestCapacity, 0);
+            cmd.SetGlobalInt(VirtualTextureShaderIDs._VTFeedbackResidentHashCapacity, 0);
+            cmd.SetGlobalFloat(
+                VirtualTextureShaderIDs._VTAdaptiveMipBias,
+                VirtualTextureSystem.ResolveAdaptiveMipBias(
+                    binding.SpaceId,
+                    adaptiveMipBias));
+            cmd.SetGlobalInt(VirtualTextureShaderIDs._VTDebugMode, (int)VirtualTextureDebugMode.None);
+        }
+
         internal static bool BindFeedbackTargets(CommandBuffer cmd, in VirtualTextureSpaceBinding binding)
         {
             if (cmd == null || !binding.HasFeedback)

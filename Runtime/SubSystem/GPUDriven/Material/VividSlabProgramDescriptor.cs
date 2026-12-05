@@ -111,8 +111,7 @@ namespace VividRP.Runtime.GPUDriven
     public sealed class VividSlabProgramDescriptor : ScriptableObject
     {
         public const string DefaultResolveKernelName = "ResolveVisibilityBufferSlab";
-        public const string DefaultTessRasterDepthKernelName = "CSTessRasterDepth";
-        public const string DefaultTessRasterVisKernelName = "CSTessRasterVis";
+        public const string DefaultTessRasterKernelName = "CSTessRaster64";
         public const int MaxSupportedShellLayerCount = 16;
 
         [SerializeField]

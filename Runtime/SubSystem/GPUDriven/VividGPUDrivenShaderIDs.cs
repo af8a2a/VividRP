@@ -126,14 +126,19 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _SwVisibleMeshletIndirectDispatchArgs = Shader.PropertyToID(nameof(_SwVisibleMeshletIndirectDispatchArgs));
         public static readonly int _SwVisibleMeshletCapacity = Shader.PropertyToID(nameof(_SwVisibleMeshletCapacity));
         public static readonly int _SwDepthBuffer = Shader.PropertyToID(nameof(_SwDepthBuffer));
+        public static readonly int _SwDepthBufferSRV = Shader.PropertyToID(nameof(_SwDepthBufferSRV));
         public static readonly int _SwVisPackedBuffer = Shader.PropertyToID(nameof(_SwVisPackedBuffer));
+        public static readonly int _SwVisDepth64Buffer = Shader.PropertyToID(nameof(_SwVisDepth64Buffer));
         public static readonly int _ForcedMeshLODNodeDepth = Shader.PropertyToID(nameof(_ForcedMeshLODNodeDepth));
         public static readonly int _MeshLODErrorThreshold = Shader.PropertyToID(nameof(_MeshLODErrorThreshold));
 
         public static readonly int _TessellationTable_Offsets = Shader.PropertyToID(nameof(_TessellationTable_Offsets));
         public static readonly int _TessellationTable_VertsAndIndexes = Shader.PropertyToID(nameof(_TessellationTable_VertsAndIndexes));
         public static readonly int _SplitWorkQueueData = Shader.PropertyToID(nameof(_SplitWorkQueueData));
+        public static readonly int _CurrentSplitWorkQueueData = Shader.PropertyToID(nameof(_CurrentSplitWorkQueueData));
+        public static readonly int _NextSplitWorkQueueData = Shader.PropertyToID(nameof(_NextSplitWorkQueueData));
         public static readonly int _SplitWorkQueueState = Shader.PropertyToID(nameof(_SplitWorkQueueState));
+        public static readonly int _SplitWorkQueueStateSRV = Shader.PropertyToID(nameof(_SplitWorkQueueStateSRV));
         public static readonly int _PatchSplitArgs0 = Shader.PropertyToID(nameof(_PatchSplitArgs0));
         public static readonly int _PatchSplitArgs1 = Shader.PropertyToID(nameof(_PatchSplitArgs1));
         public static readonly int _CurrentPatchSplitArgs = Shader.PropertyToID(nameof(_CurrentPatchSplitArgs));

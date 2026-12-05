@@ -39,6 +39,7 @@ namespace VividRP.Runtime.GPUDriven
         private GraphicsBuffer m_TableOffsetsBuffer;
         private GraphicsBuffer m_TableVertsAndIndexesBuffer;
         private GraphicsBuffer m_SplitWorkQueueDataBuffer;
+        private GraphicsBuffer m_SplitWorkQueueData1Buffer;
         private GraphicsBuffer m_SplitWorkQueueStateBuffer;
         private GraphicsBuffer m_PatchSplitArgs0Buffer;
         private GraphicsBuffer m_PatchSplitArgs1Buffer;
@@ -49,6 +50,8 @@ namespace VividRP.Runtime.GPUDriven
         public GraphicsBuffer TableOffsetsBuffer => m_TableOffsetsBuffer;
         public GraphicsBuffer TableVertsAndIndexesBuffer => m_TableVertsAndIndexesBuffer;
         public GraphicsBuffer SplitWorkQueueDataBuffer => m_SplitWorkQueueDataBuffer;
+        public GraphicsBuffer SplitWorkQueueData0Buffer => m_SplitWorkQueueDataBuffer;
+        public GraphicsBuffer SplitWorkQueueData1Buffer => m_SplitWorkQueueData1Buffer;
         public GraphicsBuffer SplitWorkQueueStateBuffer => m_SplitWorkQueueStateBuffer;
         public GraphicsBuffer PatchSplitArgs0Buffer => m_PatchSplitArgs0Buffer;
         public GraphicsBuffer PatchSplitArgs1Buffer => m_PatchSplitArgs1Buffer;
@@ -63,6 +66,7 @@ namespace VividRP.Runtime.GPUDriven
             && m_TableOffsetsBuffer != null && m_TableOffsetsBuffer.IsValid()
             && m_TableVertsAndIndexesBuffer != null && m_TableVertsAndIndexesBuffer.IsValid()
             && m_SplitWorkQueueDataBuffer != null && m_SplitWorkQueueDataBuffer.IsValid()
+            && m_SplitWorkQueueData1Buffer != null && m_SplitWorkQueueData1Buffer.IsValid()
             && m_SplitWorkQueueStateBuffer != null && m_SplitWorkQueueStateBuffer.IsValid()
             && m_PatchSplitArgs0Buffer != null && m_PatchSplitArgs0Buffer.IsValid()
             && m_PatchSplitArgs1Buffer != null && m_PatchSplitArgs1Buffer.IsValid()
@@ -87,7 +91,16 @@ namespace VividRP.Runtime.GPUDriven
                 DefaultMaxCandidatePatches * 4,
                 sizeof(uint))
             {
-                name = "VividNanite_SplitWorkQueueData",
+                name = "VividNanite_SplitWorkQueueData0",
+            };
+
+            m_SplitWorkQueueData1Buffer?.Dispose();
+            m_SplitWorkQueueData1Buffer = new GraphicsBuffer(
+                GraphicsBuffer.Target.Raw,
+                DefaultMaxCandidatePatches * 4,
+                sizeof(uint))
+            {
+                name = "VividNanite_SplitWorkQueueData1",
             };
 
             m_SplitWorkQueueStateBuffer?.Dispose();
@@ -175,6 +188,7 @@ namespace VividRP.Runtime.GPUDriven
             m_TableOffsetsBuffer?.Dispose();
             m_TableVertsAndIndexesBuffer?.Dispose();
             m_SplitWorkQueueDataBuffer?.Dispose();
+            m_SplitWorkQueueData1Buffer?.Dispose();
             m_SplitWorkQueueStateBuffer?.Dispose();
             m_PatchSplitArgs0Buffer?.Dispose();
             m_PatchSplitArgs1Buffer?.Dispose();
@@ -184,6 +198,7 @@ namespace VividRP.Runtime.GPUDriven
             m_TableOffsetsBuffer = null;
             m_TableVertsAndIndexesBuffer = null;
             m_SplitWorkQueueDataBuffer = null;
+            m_SplitWorkQueueData1Buffer = null;
             m_SplitWorkQueueStateBuffer = null;
             m_PatchSplitArgs0Buffer = null;
             m_PatchSplitArgs1Buffer = null;

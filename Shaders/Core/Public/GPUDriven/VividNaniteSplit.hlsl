@@ -10,7 +10,10 @@
 
 StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
 RWByteAddressBuffer _SplitWorkQueueData;
+ByteAddressBuffer _CurrentSplitWorkQueueData;
+RWByteAddressBuffer _NextSplitWorkQueueData;
 RWStructuredBuffer<VividWorkQueueState> _SplitWorkQueueState;
+StructuredBuffer<VividWorkQueueState> _SplitWorkQueueStateSRV;
 RWStructuredBuffer<uint> _PatchSplitArgs0;
 RWStructuredBuffer<uint> _PatchSplitArgs1;
 StructuredBuffer<uint> _CurrentPatchSplitArgs;
@@ -205,7 +208,7 @@ void CSInitPatchSplitArgs(const uint3 groupID : SV_GroupID, const uint3 groupThr
         uint numPatches = 0u;
         if (groupIndex == 0u)
         {
-            numPatches = min(_SplitWorkQueueState[0].WriteOffset, _TessMaxCandidatePatches);
+            numPatches = min(_SplitWorkQueueStateSRV[0].WriteOffset, _TessMaxCandidatePatches);
             numGroups = (numPatches + VIVID_NANITE_SPLIT_GROUP_SIZE - 1u) / VIVID_NANITE_SPLIT_GROUP_SIZE;
         }
 
@@ -239,12 +242,6 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
     const uint clampedStartIndex = min(startIndex, levelEndIndex);
     const uint clampedEndIndex = min(startIndex + VIVID_NANITE_SPLIT_GROUP_SIZE, levelEndIndex);
 
-    [branch]
-    if (groupID.x == 0u && groupIndex == 0u)
-    {
-        _NextPatchSplitArgs[(level + 1u) * VIVID_PATCH_SPLIT_ARG_COUNT + 4u] = levelEndIndex;
-    }
-
     const uint batchSize = clampedEndIndex - clampedStartIndex;
     [branch]
     if (batchSize == 0u)
@@ -257,7 +254,7 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
     if (groupIndex < batchSize)
     {
         const uint queueOffset = clampedStartIndex + groupIndex;
-        taskEncoded = _SplitWorkQueueData.Load4(queueOffset * 16u);
+        taskEncoded = _CurrentSplitWorkQueueData.Load4(queueOffset * 16u);
         const bool validPatch = taskEncoded.x != ~0u
             && taskEncoded.y != ~0u
             && taskEncoded.z != ~0u
@@ -372,7 +369,7 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
         {
             if (bHasWork)
                 s_TessWorkBoundary[queueOffsetBase + qIdx] = laneIndex;
-            GroupMemoryBarrier();
+            GroupMemoryBarrierWithGroupSync();
             workSource = s_TessWorkBoundary[groupIndex];
             workAccum = WaveReadLaneAt(workAccum, workSource);
             if (laneIndex >= WaveActiveCountBits(bHasWork))
@@ -383,13 +380,13 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
     while (workHead < workTail)
     {
         s_TessWorkBoundary[groupIndex] = 0u;
-        GroupMemoryBarrier();
+        GroupMemoryBarrierWithGroupSync();
 
         const uint lastItemIndex = workAccum - (uint)workHead - 1u;
         if (lastItemIndex < laneCount)
             s_TessWorkBoundary[queueOffsetBase + lastItemIndex] = 1u;
 
-        GroupMemoryBarrier();
+        GroupMemoryBarrierWithGroupSync();
 
         const bool bIsBoundary = s_TessWorkBoundary[groupIndex] != 0u;
         const uint qIdx = (uint)sourceHead + WavePrefixCountBits(bIsBoundary);
@@ -430,20 +427,21 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
 
             if (!isDegenerate)
             {
-                const uint writeOffset = VividSplitQueueAdd();
                 const uint waveNumPatches = WaveActiveCountBits(true);
+                const uint waveLaneOffset = WavePrefixCountBits(true);
+                uint waveBaseOffset = 0u;
                 if (WaveIsFirstLane())
                 {
-                    uint totalPatches;
-                    InterlockedAdd(_NextPatchSplitArgs[(level + 1u) * VIVID_PATCH_SPLIT_ARG_COUNT + 3u], waveNumPatches, totalPatches);
-                    totalPatches += waveNumPatches;
+                    InterlockedAdd(_NextPatchSplitArgs[(level + 1u) * VIVID_PATCH_SPLIT_ARG_COUNT + 3u], waveNumPatches, waveBaseOffset);
+                    const uint totalPatches = min(waveBaseOffset + waveNumPatches, _TessMaxCandidatePatches);
                     const uint numGroups = (totalPatches + VIVID_NANITE_SPLIT_GROUP_SIZE - 1u) / VIVID_NANITE_SPLIT_GROUP_SIZE;
                     InterlockedMax(_NextPatchSplitArgs[(level + 1u) * VIVID_PATCH_SPLIT_ARG_COUNT + 0u], numGroups);
                 }
 
+                const uint writeOffset = WaveReadLaneFirst(waveBaseOffset) + waveLaneOffset;
                 if (writeOffset < _TessMaxCandidatePatches)
                 {
-                    _SplitWorkQueueData.Store4(writeOffset * 16u, childEncoded);
+                    _NextSplitWorkQueueData.Store4(writeOffset * 16u, childEncoded);
                 }
             }
         }

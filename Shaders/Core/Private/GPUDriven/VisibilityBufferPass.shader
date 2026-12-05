@@ -247,6 +247,81 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             }
             ENDHLSL
         }
+
+        Pass
+        {
+            Name "VisibilityBufferSwMerge64"
+            ZWrite On
+            ZTest LEqual
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VertMerge64
+            #pragma fragment FragMerge64
+            #pragma use_dxc
+
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl"
+
+            StructuredBuffer<uint2> _SwVisDepth64Buffer;
+            StructuredBuffer<VividMeshletRenderRequestPacked> _SwVisibleMeshletRenderRequests;
+            StructuredBuffer<uint> _SwVisibleMeshletCounter;
+            float4 _SwRasterViewportSize;
+
+            struct Merge64Varyings
+            {
+                float4 positionCS : SV_POSITION;
+            };
+
+            struct Merge64FragmentOutput
+            {
+                uint2 visibility : SV_Target0;
+                float depth : SV_Depth;
+            };
+
+            Merge64Varyings VertMerge64(uint vertexID : SV_VertexID)
+            {
+                Merge64Varyings output;
+                if (_SwVisibleMeshletCounter[0] == 0u)
+                {
+                    output.positionCS = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    return output;
+                }
+                output.positionCS = GetFullScreenTriangleVertexPosition(vertexID);
+                return output;
+            }
+
+            Merge64FragmentOutput FragMerge64(Merge64Varyings input)
+            {
+                const uint2 viewportSize = uint2(_SwRasterViewportSize.xy);
+                const uint2 pixelCoord = uint2(input.positionCS.xy);
+                if (any(pixelCoord >= viewportSize))
+                    discard;
+
+                const uint pixelIndex = pixelCoord.y * viewportSize.x + pixelCoord.x;
+                const uint2 packed64 = _SwVisDepth64Buffer[pixelIndex];
+                const uint packedVis = packed64.x;
+                if (packedVis == 0u)
+                    discard;
+
+                uint requestIndex, triangleIndex;
+                VividUnpackSwVisibility32(packedVis, requestIndex, triangleIndex);
+                const VividMeshletRenderRequestPacked request = _SwVisibleMeshletRenderRequests[requestIndex];
+
+                VividVisibilityBufferValue value;
+                value.InstanceID = request.InstanceID_LOD;
+                value.MeshletID = request.MeshletID;
+                value.IndexID = triangleIndex * 3u;
+
+                Merge64FragmentOutput output;
+                output.visibility = PackVisibilityBufferValue(value);
+                output.depth = asfloat(packed64.y);
+                return output;
+            }
+            ENDHLSL
+        }
     }
 
     FallBack Off

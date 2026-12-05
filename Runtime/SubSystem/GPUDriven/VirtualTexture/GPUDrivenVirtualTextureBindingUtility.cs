@@ -48,6 +48,29 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             return true;
         }
 
+        internal static bool BindReadOnlySpaceGlobals(
+            CommandBuffer cmd,
+            VividVirtualTextureFrameData frameData,
+            float[] spaceParams,
+            float[] mipOffsets,
+            Vector4[] layerFallbacks,
+            int frameIndex,
+            out VirtualTextureSpaceBinding binding)
+        {
+            if (!TryGetBinding(frameData, out binding))
+                return false;
+
+            VirtualTextureFeedbackBindingUtility.BindReadOnlySpaceGlobals(
+                cmd,
+                binding,
+                spaceParams,
+                mipOffsets,
+                layerFallbacks,
+                frameIndex,
+                frameData.AdaptiveMipBias);
+            return true;
+        }
+
         internal static void BindSpaceProperties(
             MaterialPropertyBlock properties,
             in VirtualTextureSpaceBinding binding,

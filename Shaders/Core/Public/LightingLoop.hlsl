@@ -55,6 +55,11 @@ struct VividLightingLoop
         return context.punctualLightCell.count;
     }
 
+    static uint GetShadowedPunctualLightCount(VividLightingLoopContext context)
+    {
+        return context.punctualLightCell.shadowedCount;
+    }
+
     static uint GetPunctualLightIndex(VividLightingLoopContext context, uint localLightIndex)
     {
         return VividClusteredLighting::LoadLightIndex(context.punctualLightCell, localLightIndex);
@@ -69,6 +74,11 @@ struct VividLightingLoop
     static uint GetAreaLightCount(VividLightingLoopContext context)
     {
         return context.areaLightCell.count;
+    }
+
+    static uint GetShadowedAreaLightCount(VividLightingLoopContext context)
+    {
+        return context.areaLightCell.shadowedCount;
     }
 
     static uint GetAreaLightIndex(VividLightingLoopContext context, uint localLightIndex)
@@ -89,7 +99,7 @@ struct VividLightingLoop
 
     static uint GetReflectionProbeIndex(VividLightingLoopContext context, uint localLightIndex)
     {
-        return VividClusteredLighting::LoadLightIndex(context.reflectionProbeCell, localLightIndex);
+        return VividClusteredLighting::LoadReflectionProbeIndex(context.reflectionProbeCell, localLightIndex);
     }
 
     static ReflectionProbeData LoadReflectionProbe(VividLightingLoopContext context, uint localLightIndex)

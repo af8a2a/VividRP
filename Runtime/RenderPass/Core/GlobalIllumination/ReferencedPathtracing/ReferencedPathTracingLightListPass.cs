@@ -24,6 +24,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly ReferencedPathTracingLightListBuilder.BuildWorkspace
             m_BuildWorkspace = new();
         private ReferencedPathTracingLightListBuildResult m_BuildResult;
+        private uint m_LastSceneToken;
+        private uint m_LastSceneRevision;
+        private bool m_HasBuiltList;
 
         public ReferencedPathTracingLightListPass()
         {
@@ -42,12 +45,28 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Create()
         {
-            VividSceneLightSystem.EnsureInitialized();
+            Lighting.VividLightSystem.EnsureInitialized();
         }
 
         public override void Prepare(ContextContainer frameData)
         {
+            var lightScene = Lighting.VividLightSystem.Scene;
+            bool buffersReady = m_ReferenceLightList?.ImportedGraphicsBuffer != null
+                && m_ReferenceLightList.ImportedGraphicsBuffer.IsValid()
+                && m_ReferenceLightListParameters?.ImportedGraphicsBuffer != null
+                && m_ReferenceLightListParameters.ImportedGraphicsBuffer.IsValid();
+
+            if (m_HasBuiltList
+                && buffersReady
+                && lightScene != null
+                && lightScene.SceneToken == m_LastSceneToken
+                && lightScene.SceneRevision == m_LastSceneRevision)
+            {
+                return;
+            }
+
             var lightDatabase = VividLightRenderDatabase.instance;
+            lightDatabase.BuildSceneLightSnapshotAndSchedulePrepare(false);
             lightDatabase.CompleteSceneLightPrepare();
             m_BuildResult =
                 ReferencedPathTracingLightListBuilder.Build(
@@ -84,6 +103,13 @@ namespace VividRP.Runtime.RenderPass.Core
                 0,
                 0,
                 m_BuildResult.storageBlockCount);
+
+            if (lightScene != null)
+            {
+                m_LastSceneToken = lightScene.SceneToken;
+                m_LastSceneRevision = lightScene.SceneRevision;
+                m_HasBuiltList = true;
+            }
         }
 
         public override void Record(ComputePassContext context)
@@ -95,6 +121,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ReferenceLightList?.ClearImportedBuffer();
             m_ReferenceLightListParameters?.ClearImportedBuffer();
             m_BuildResult = default;
+            m_HasBuiltList = false;
+            m_LastSceneToken = 0u;
+            m_LastSceneRevision = 0u;
         }
 
         private static void ConfigureBuffer(

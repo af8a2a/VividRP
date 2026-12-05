@@ -33,6 +33,10 @@ namespace VividRP.Runtime
         private const float Pi = Mathf.PI;
 
         private static readonly int ReGIRLightsId = Shader.PropertyToID("_ReGIRLights");
+        private static readonly int LocalLightShadingDataId = Shader.PropertyToID("_VividLocalLightShadingData");
+        private static readonly int ReGIRLightSlotsId = Shader.PropertyToID("_ReGIRLightSlots");
+        private static readonly int ReGIRUseResidentLightPoolId = Shader.PropertyToID("_ReGIRUseResidentLightPool");
+        private static readonly int LocalLightTotalCapacityId = Shader.PropertyToID("_VividLocalLightTotalCapacity");
         private static readonly int ReGIRParametersId = Shader.PropertyToID("_ReGIRParameters");
         private static readonly int ReGIRReservoirsId = Shader.PropertyToID("_ReGIRReservoirs");
         private static readonly int ReGIRLightPdfTextureId = Shader.PropertyToID("_ReGIRLightPdfTexture");
@@ -75,6 +79,12 @@ namespace VividRP.Runtime
         private int m_LightPdfMipCount;
         private int m_LightPdfPrepareDispatchGroupCount;
         private GraphicsBuffer m_ReGIRPresampledLightBuffer;
+        private GraphicsBuffer m_FallbackShadingBuffer;
+        private GraphicsBuffer m_FallbackUintBuffer;
+        private GraphicsBuffer m_ActiveShadingBuffer;
+        private GraphicsBuffer m_ActiveReGIRSlotsBuffer;
+        private bool m_UseResidentLightPool;
+        private int m_LocalLightTotalCapacity;
         private int m_PresampledLightCount;
         private int m_PresampledLightDispatchGroupCount;
 
@@ -131,10 +141,43 @@ namespace VividRP.Runtime
 
         public override void Prepare(ContextContainer frameData)
         {
-            var lightData = frameData.GetOrCreate<VividLightData>();
-            lightData.CompleteReGIRPrepare();
+            var cameraData = frameData.GetOrCreate<VividCameraData>();
+            var camera = cameraData?.camera;
+            m_UseResidentLightPool = false;
+            m_LocalLightTotalCapacity = 0;
+            m_ActiveShadingBuffer = null;
+            m_ActiveReGIRSlotsBuffer = null;
 
-            m_ReGIRLightCount = Mathf.Clamp(lightData.reGIRLightCount, 0, lightData.reGIRLights?.Length ?? 0);
+            VividLightData lightData = null;
+            if (camera != null
+                && Lighting.VividLightSystem.CompleteCullForCamera(camera, cameraData.frameIndex, out var cullState))
+            {
+                var shadingBuf = Lighting.VividLightSystem.BufferSet?.LocalLightShadingBuffer;
+                if (shadingBuf != null && shadingBuf.IsValid())
+                {
+                    m_UseResidentLightPool = true;
+                    m_ActiveShadingBuffer = shadingBuf;
+                    m_ActiveReGIRSlotsBuffer = cullState.ReGIRLightSlotsBuffer;
+                    m_LocalLightTotalCapacity = Lighting.VividLightSystem.Scene != null
+                        ? Lighting.VividLightSystem.Scene.TotalCapacity
+                        : shadingBuf.count;
+                    m_ReGIRLightCount = Mathf.Max(0, cullState.Summary.ReGIRLightCount);
+                    if (PassRecorder.IsPassTextureImportActive)
+                    {
+                        PassRecorder.ImportBufferForPass(this, m_ActiveShadingBuffer, AccessFlags.Read);
+                        if (m_ActiveReGIRSlotsBuffer != null && m_ActiveReGIRSlotsBuffer.IsValid())
+                            PassRecorder.ImportBufferForPass(this, m_ActiveReGIRSlotsBuffer, AccessFlags.Read);
+                    }
+                }
+            }
+
+            if (!m_UseResidentLightPool)
+            {
+                lightData = frameData.GetOrCreate<VividLightData>();
+                lightData.CompleteReGIRPrepare();
+                m_ReGIRLightCount = Mathf.Clamp(lightData.reGIRLightCount, 0, lightData.reGIRLights?.Length ?? 0);
+            }
+
             ResolveLightPdfTextureLayout(m_ReGIRLightCount, out m_LightPdfTextureSize, out m_LightPdfTexelCount, out m_LightPdfMipCount);
             m_ReGIRParameters = CreateParameters(frameData);
             m_ReGIRSlotCount = Mathf.Max(1, (int)Math.Min(m_ReGIRParameters.slotCount, int.MaxValue));
@@ -145,14 +188,19 @@ namespace VividRP.Runtime
                 : 1;
             m_PresampledLightDispatchGroupCount = Mathf.Max(1, CoreUtils.DivRoundUp(m_PresampledLightCount, ThreadGroupSize));
 
-            ResizeStructuredBuffer(m_ReGIRLightBuffer, Mathf.Max(m_ReGIRLightCount, 1), VividReGIRLightData.Stride);
+            ResizeStructuredBuffer(
+                m_ReGIRLightBuffer,
+                m_UseResidentLightPool ? 1 : Mathf.Max(m_ReGIRLightCount, 1),
+                VividReGIRLightData.Stride);
             ResizeStructuredBuffer(m_ReGIRParameterBuffer, 1, VividReGIRParameters.Stride);
             ResizeStructuredBuffer(m_ReGIRReservoirBuffer, Mathf.Max(m_ReGIRSlotCount, 1), VividReGIRReservoir.Stride);
             ConfigureLightPdfTexture(m_ReGIRLightPdfTexture, m_LightPdfTextureSize, m_LightPdfMipCount);
             EnsureImportedBuffers();
             EnsurePresampledLightBuffer(m_PresampledLightCount);
+            EnsureResidentFallbacks();
 
-            UploadReGIRLights(lightData);
+            if (!m_UseResidentLightPool)
+                UploadReGIRLights(lightData);
             UploadReGIRParameters();
 
             var regirFrameData = frameData.GetOrCreate<RenderPass.Core.VividReGIRFrameData>();
@@ -177,6 +225,14 @@ namespace VividRP.Runtime
         {
             ReleaseImportedBuffers();
             ReleasePresampledLightBuffer();
+            m_FallbackShadingBuffer?.Dispose();
+            m_FallbackShadingBuffer = null;
+            m_FallbackUintBuffer?.Dispose();
+            m_FallbackUintBuffer = null;
+            m_ActiveShadingBuffer = null;
+            m_ActiveReGIRSlotsBuffer = null;
+            m_UseResidentLightPool = false;
+            m_LocalLightTotalCapacity = 0;
             DisposeNativeUploadData(ref m_ReGIRLightUploadData);
             DisposeNativeUploadData(ref m_ReGIRParameterUploadData);
             m_ReGIRGridBuildCompute = null;
@@ -200,6 +256,7 @@ namespace VividRP.Runtime
             if (m_PrepareLightPdfKernel < 0 || m_ReduceLightPdfKernel < 0 || m_ReGIRLightPdfTexture?.innerHandle.IsValid() != true)
                 return;
 
+            BindResidentLightPoolParams(cmd, m_PrepareLightPdfKernel);
             cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRLightsId, m_ReGIRLightBuffer.innerHandle);
             cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRParametersId, m_ReGIRParameterBuffer.innerHandle);
             cmd.SetComputeTextureParam(
@@ -257,6 +314,7 @@ namespace VividRP.Runtime
 
         private void DispatchReGIRBuild(ComputeCommandBuffer cmd)
         {
+            BindResidentLightPoolParams(cmd, m_BuildKernel);
             cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRLightsId, m_ReGIRLightBuffer.innerHandle);
             cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRParametersId, m_ReGIRParameterBuffer.innerHandle);
             cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRReservoirsId, m_ReGIRReservoirBuffer.innerHandle);
@@ -264,6 +322,43 @@ namespace VividRP.Runtime
                 cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRPresampledLightsId, m_ReGIRPresampledLightBuffer);
             cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRLightPdfTextureId, m_ReGIRLightPdfTexture.innerHandle);
             cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_BuildKernel, m_DispatchGroupCount, 1, 1);
+        }
+
+        private void EnsureResidentFallbacks()
+        {
+            if (m_FallbackShadingBuffer == null || !m_FallbackShadingBuffer.IsValid())
+            {
+                m_FallbackShadingBuffer?.Dispose();
+                m_FallbackShadingBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    1,
+                    Lighting.VividLocalLightShadingGpuData.Stride);
+            }
+            if (m_FallbackUintBuffer == null || !m_FallbackUintBuffer.IsValid())
+            {
+                m_FallbackUintBuffer?.Dispose();
+                m_FallbackUintBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
+            }
+        }
+
+        private void BindResidentLightPoolParams(ComputeCommandBuffer cmd, int kernel)
+        {
+            EnsureResidentFallbacks();
+            bool active = m_UseResidentLightPool
+                && m_ActiveShadingBuffer != null && m_ActiveShadingBuffer.IsValid()
+                && m_ActiveReGIRSlotsBuffer != null && m_ActiveReGIRSlotsBuffer.IsValid();
+            cmd.SetComputeIntParam(m_ReGIRGridBuildCompute, ReGIRUseResidentLightPoolId, active ? 1 : 0);
+            cmd.SetComputeIntParam(m_ReGIRGridBuildCompute, LocalLightTotalCapacityId, active ? m_LocalLightTotalCapacity : 0);
+            cmd.SetComputeBufferParam(
+                m_ReGIRGridBuildCompute,
+                kernel,
+                LocalLightShadingDataId,
+                active ? m_ActiveShadingBuffer : m_FallbackShadingBuffer);
+            cmd.SetComputeBufferParam(
+                m_ReGIRGridBuildCompute,
+                kernel,
+                ReGIRLightSlotsId,
+                active ? m_ActiveReGIRSlotsBuffer : m_FallbackUintBuffer);
         }
 
         private void UploadReGIRLights(VividLightData lightData)

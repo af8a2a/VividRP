@@ -61,8 +61,10 @@ namespace VividRP.Runtime
         private static readonly int DirectionalLightsId = Shader.PropertyToID("_DirectionalLights");
         private static readonly int DirectionalLightCountId = Shader.PropertyToID("_DirectionalLightCount");
         private static readonly int MainDirectionalLightIndexId = Shader.PropertyToID("_MainDirectionalLightIndex");
-        private static readonly int PunctualLightsId = Shader.PropertyToID("_PunctualLights");
-        private static readonly int PunctualLightCountId = Shader.PropertyToID("_PunctualLightCount");
+        private static readonly int LocalLightShadingDataId = Shader.PropertyToID("_VividLocalLightShadingData");
+        private static readonly int LocalLightTotalCapacityId = Shader.PropertyToID("_VividLocalLightTotalCapacity");
+        private static readonly int VisibleLocalLightSlotsId = Shader.PropertyToID("_VisibleLocalLightSlots");
+        private static readonly int VisibleLocalLightCountId = Shader.PropertyToID("_VisibleLocalLightCount");
 
         private static readonly int GlobalSdfMipId = Shader.PropertyToID("_GlobalSdfMip");
         private static readonly int GlobalSdfUseMipTraceId = Shader.PropertyToID("_GlobalSdfUseMipTrace");
@@ -163,7 +165,6 @@ namespace VividRP.Runtime
         private readonly VividLocalFogVolumeGpuInstance[] m_LfvGpuScratch = new VividLocalFogVolumeGpuInstance[LfvMaxInstances];
         private readonly Vector4[] m_LfvSphereScratch = new Vector4[LfvMaxInstances];
         private readonly VividLightData.DirectionalLightData[] m_DirLightScratch = new VividLightData.DirectionalLightData[MaxDirectionalLightsUpload];
-        private readonly VividLightData.PunctualLightData[] m_PunctualLightScratch = new VividLightData.PunctualLightData[MaxPunctualLightsUpload];
         private readonly Vector4[] m_FallbackSdfLevels = new Vector4[VividGlobalSdfClipmap.LevelCount];
         private readonly Vector4[] m_FallbackSdfScroll = new Vector4[VividGlobalSdfClipmap.LevelCount];
 
@@ -179,7 +180,8 @@ namespace VividRP.Runtime
         private GraphicsBuffer m_LfvInstancesBuffer;
         private GraphicsBuffer m_LfvCullingSpheresBuffer;
         private GraphicsBuffer m_DirectionalLightsBuffer;
-        private GraphicsBuffer m_PunctualLightsBuffer;
+        private GraphicsBuffer m_FallbackLocalLightShadingBuffer;
+        private GraphicsBuffer m_FallbackUintBuffer;
 
         // Safe fallback resources when optional inputs are absent.
         private Cubemap m_FallbackCubemap;
@@ -192,7 +194,10 @@ namespace VividRP.Runtime
 
         private int m_UploadedDirLightCount;
         private int m_UploadedMainDirLightIndex = -1;
-        private int m_UploadedPunctualLightCount;
+        private int m_ActiveVisibleLocalLightCount;
+        private int m_ActiveLocalLightTotalCapacity;
+        private GraphicsBuffer m_ActiveLocalLightShadingBuffer;
+        private GraphicsBuffer m_ActiveVisibleLocalLightSlotsBuffer;
         private GraphicsBuffer m_ActivePreExposureBuffer;
         private GraphicsBuffer m_ActivePrevPreExposureBuffer;
         private GraphicsBuffer m_ActiveDistantSkyLightBuffer;
@@ -285,9 +290,9 @@ namespace VividRP.Runtime
             // Sort LocalFogVolumes back-to-front by (fogSortPriority asc, distanceSq desc).
             var lfvCount = GatherAndUploadLocalFogVolumes(cameraPosWS);
 
-            // Upload directional & punctual lights snapshot.
+            // Upload directional lights & bind resident GPU local light pool (0B local light upload).
             var lightData = frameData.Contains<VividLightData>() ? frameData.Get<VividLightData>() : null;
-            UploadLightBuffers(lightData);
+            UploadLightBuffers(lightData, camera, cameraData.frameIndex);
 
             var exposureData = frameData.Contains<VividExposureData>() ? frameData.Get<VividExposureData>() : null;
             m_ActivePreExposureBuffer = VividAutoExposureSystem.ResolvePreExposureBuffer(exposureData);
@@ -519,8 +524,21 @@ namespace VividRP.Runtime
                 cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, DirectionalLightsId, m_DirectionalLightsBuffer);
                 cmd.SetComputeIntParam(m_VolFogCompute, DirectionalLightCountId, m_UploadedDirLightCount);
                 cmd.SetComputeIntParam(m_VolFogCompute, MainDirectionalLightIndexId, m_UploadedMainDirLightIndex);
-                cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, PunctualLightsId, m_PunctualLightsBuffer);
-                cmd.SetComputeIntParam(m_VolFogCompute, PunctualLightCountId, m_UploadedPunctualLightCount);
+                var shadingPool = m_ActiveLocalLightShadingBuffer != null && m_ActiveLocalLightShadingBuffer.IsValid()
+                    ? m_ActiveLocalLightShadingBuffer
+                    : m_FallbackLocalLightShadingBuffer;
+                var visibleSlots = m_ActiveVisibleLocalLightSlotsBuffer != null && m_ActiveVisibleLocalLightSlotsBuffer.IsValid()
+                    ? m_ActiveVisibleLocalLightSlotsBuffer
+                    : m_FallbackUintBuffer;
+                bool hasLocalLights = m_ActiveLocalLightShadingBuffer != null
+                    && m_ActiveLocalLightShadingBuffer.IsValid()
+                    && m_ActiveVisibleLocalLightSlotsBuffer != null
+                    && m_ActiveVisibleLocalLightSlotsBuffer.IsValid()
+                    && m_ActiveVisibleLocalLightCount > 0;
+                cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, LocalLightShadingDataId, shadingPool);
+                cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, VisibleLocalLightSlotsId, visibleSlots);
+                cmd.SetComputeIntParam(m_VolFogCompute, LocalLightTotalCapacityId, hasLocalLights ? m_ActiveLocalLightTotalCapacity : 0);
+                cmd.SetComputeIntParam(m_VolFogCompute, VisibleLocalLightCountId, hasLocalLights ? m_ActiveVisibleLocalLightCount : 0);
 
                 // Bind VSM world-space directional shadows if active.
                 BindVsmWorldSample(cmd, m_VolFogCompute, m_LightScatteringKernel, shadowData);
@@ -675,7 +693,10 @@ namespace VividRP.Runtime
             ReleaseBuffer(ref m_LfvInstancesBuffer);
             ReleaseBuffer(ref m_LfvCullingSpheresBuffer);
             ReleaseBuffer(ref m_DirectionalLightsBuffer);
-            ReleaseBuffer(ref m_PunctualLightsBuffer);
+            ReleaseBuffer(ref m_FallbackLocalLightShadingBuffer);
+            ReleaseBuffer(ref m_FallbackUintBuffer);
+            m_ActiveLocalLightShadingBuffer = null;
+            m_ActiveVisibleLocalLightSlotsBuffer = null;
             ReleaseBuffer(ref m_FallbackDistantSkyLightBuffer);
             ReleaseBuffer(ref m_FallbackGlobalSdfPagesBuffer);
             ReleaseBuffer(ref m_FallbackPrevPreExposureBuffer);
@@ -780,32 +801,68 @@ namespace VividRP.Runtime
             return 0;
         }
 
-        private void UploadLightBuffers(VividLightData lightData)
+        private void UploadLightBuffers(VividLightData lightData, Camera camera, int frameIndex)
         {
             m_UploadedDirLightCount = 0;
             m_UploadedMainDirLightIndex = -1;
-            m_UploadedPunctualLightCount = 0;
+            m_ActiveVisibleLocalLightCount = 0;
+            m_ActiveLocalLightTotalCapacity = 0;
+            m_ActiveLocalLightShadingBuffer = null;
+            m_ActiveVisibleLocalLightSlotsBuffer = null;
 
-            if (lightData != null)
+            VividRP.Runtime.Lighting.VividLightCameraCullState cullState = null;
+            if (camera != null)
+                VividRP.Runtime.Lighting.VividLightSystem.CompleteCullForCamera(camera, frameIndex, out cullState);
+            var bufferSet = VividRP.Runtime.Lighting.VividLightSystem.BufferSet;
+            var shadingBuf = bufferSet?.LocalLightShadingBuffer;
+            bool hasResidentPool = shadingBuf != null && shadingBuf.IsValid();
+
+            if (lightData != null && lightData.directionalLights != null && lightData.directionalLightCount > 0)
             {
-                if (lightData.directionalLights != null && lightData.directionalLightCount > 0)
+                var dCount = Mathf.Min(lightData.directionalLightCount, MaxDirectionalLightsUpload);
+                Array.Copy(lightData.directionalLights, 0, m_DirLightScratch, 0, dCount);
+                m_DirectionalLightsBuffer.SetData(m_DirLightScratch, 0, 0, dCount);
+                m_UploadedDirLightCount = dCount;
+                m_UploadedMainDirLightIndex = lightData.hasMainDirectionalLight && lightData.mainDirectionalLightIndex < dCount
+                    ? lightData.mainDirectionalLightIndex
+                    : 0;
+            }
+            else if (cullState != null && cullState.VisibleDirectionalLightCount > 0)
+            {
+                var dCount = Mathf.Min(cullState.VisibleDirectionalLightCount, MaxDirectionalLightsUpload);
+                var src = cullState.VisibleDirectionalLights;
+                for (int i = 0; i < dCount; i++)
                 {
-                    var dCount = Mathf.Min(lightData.directionalLightCount, MaxDirectionalLightsUpload);
-                    Array.Copy(lightData.directionalLights, 0, m_DirLightScratch, 0, dCount);
-                    m_DirectionalLightsBuffer.SetData(m_DirLightScratch, 0, 0, dCount);
-                    m_UploadedDirLightCount = dCount;
-                    m_UploadedMainDirLightIndex = lightData.hasMainDirectionalLight && lightData.mainDirectionalLightIndex < dCount
-                        ? lightData.mainDirectionalLightIndex
-                        : 0;
+                    var gpu = src[i].gpuData;
+                    m_DirLightScratch[i] = new VividLightData.DirectionalLightData
+                    {
+                        directionWS = new Vector3(gpu.directionWS.x, gpu.directionWS.y, gpu.directionWS.z),
+                        shadowStrength = gpu.shadowStrength,
+                        color = new Vector3(gpu.color.x, gpu.color.y, gpu.color.z),
+                        renderingLayerMask = gpu.renderingLayerMask,
+                        volumetricDimmer = gpu.volumetricDimmer,
+                        volumetricShadowDimmer = gpu.volumetricShadowDimmer,
+                        volumetricFadeDistance = gpu.volumetricFadeDistance,
+                        affectVolumetric = gpu.affectVolumetric,
+                        angularDiameter = gpu.angularDiameter,
+                        padding = Vector3.zero,
+                    };
                 }
+                m_DirectionalLightsBuffer.SetData(m_DirLightScratch, 0, 0, dCount);
+                m_UploadedDirLightCount = dCount;
+                m_UploadedMainDirLightIndex = cullState.MainDirectionalLightIndex >= 0 && cullState.MainDirectionalLightIndex < dCount
+                    ? cullState.MainDirectionalLightIndex
+                    : 0;
+            }
 
-                if (lightData.punctualLights != null && lightData.punctualLightCount > 0)
-                {
-                    var pCount = Mathf.Min(lightData.punctualLightCount, MaxPunctualLightsUpload);
-                    Array.Copy(lightData.punctualLights, 0, m_PunctualLightScratch, 0, pCount);
-                    m_PunctualLightsBuffer.SetData(m_PunctualLightScratch, 0, 0, pCount);
-                    m_UploadedPunctualLightCount = pCount;
-                }
+            if (cullState != null && hasResidentPool)
+            {
+                m_ActiveLocalLightShadingBuffer = shadingBuf;
+                m_ActiveVisibleLocalLightSlotsBuffer = cullState.VisibleLocalLightSlotsBuffer;
+                m_ActiveLocalLightTotalCapacity = VividRP.Runtime.Lighting.VividLightSystem.Scene != null
+                    ? VividRP.Runtime.Lighting.VividLightSystem.Scene.TotalCapacity
+                    : shadingBuf.count;
+                m_ActiveVisibleLocalLightCount = Mathf.Min(cullState.Summary.VisibleLocalLightCount, MaxPunctualLightsUpload);
             }
         }
 
@@ -1143,12 +1200,24 @@ namespace VividRP.Runtime
                 };
             }
 
-            if (m_PunctualLightsBuffer == null || !m_PunctualLightsBuffer.IsValid())
+            if (m_FallbackLocalLightShadingBuffer == null || !m_FallbackLocalLightShadingBuffer.IsValid())
             {
-                ReleaseBuffer(ref m_PunctualLightsBuffer);
-                m_PunctualLightsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxPunctualLightsUpload, VividLightData.PunctualLightData.Stride)
+                ReleaseBuffer(ref m_FallbackLocalLightShadingBuffer);
+                m_FallbackLocalLightShadingBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    1,
+                    VividRP.Runtime.Lighting.VividLocalLightShadingGpuData.Stride)
                 {
-                    name = "VividVolFogPunctualLights"
+                    name = "VividVolFogFallbackLocalLightShading"
+                };
+            }
+
+            if (m_FallbackUintBuffer == null || !m_FallbackUintBuffer.IsValid())
+            {
+                ReleaseBuffer(ref m_FallbackUintBuffer);
+                m_FallbackUintBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint))
+                {
+                    name = "VividVolFogFallbackUint"
                 };
             }
 

@@ -202,20 +202,11 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureBufferResolve")]
         public Shader ExperimentalClosureBufferResolveShader;
 
-        [VividResourcePath("Shaders/Core/Private/Lighting/scrbound")]
-        public ComputeShader BuildScreenAABBCompute;
+        [VividResourcePath("Shaders/Core/Private/Lighting/VividLightGrid.compute")]
+        public ComputeShader VividLightGridCompute;
 
-        [VividResourcePath("Shaders/Core/Private/Lighting/lightlistbuild-bigtile")]
-        public ComputeShader BuildPerBigTileLightListCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Lighting/lightlistbuild-clustered")]
-        public ComputeShader BuildPerVoxelLightListCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Lighting/ClearLightLists")]
-        public ComputeShader ClearLightListsCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Lighting/lightlistbuild-clearatomic")]
-        public ComputeShader ClearClusterAtomicIndexCompute;
+        [VividResourcePath("Shaders/Core/Private/Lighting/VividReflectionProbeCluster.compute")]
+        public ComputeShader VividReflectionProbeClusterCompute;
 
         [VividResourcePath("Shaders/Core/Private/Lighting/ReGIRGridBuild.compute")]
         public ComputeShader ReGIRGridBuildCompute;

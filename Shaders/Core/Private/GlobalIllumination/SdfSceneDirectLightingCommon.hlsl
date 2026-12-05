@@ -37,9 +37,25 @@ float3 FiniteCardLighting(float3 lighting)
 #define VIVID_CARD_SAMPLED_PUNCTUAL_THRESHOLD 0.01f
 
 StructuredBuffer<VividReGIRLightData> _ReGIRLights;
+StructuredBuffer<VividLocalLightShadingGpuData> _VividLocalLightShadingData;
+StructuredBuffer<uint> _ReGIRLightSlots;
 StructuredBuffer<VividReGIRParameters> _ReGIRParameters;
 StructuredBuffer<VividReGIRReservoir> _ReGIRReservoirs;
 StructuredBuffer<uint4> _ReGIRPresampledLights;
+uint _ReGIRUseResidentLightPool;
+uint _VividLocalLightTotalCapacity;
+
+VividReGIRLightData CardSampledLoadReGIRLight(uint denseLightIdx)
+{
+    if (_ReGIRUseResidentLightPool != 0u)
+    {
+        uint slot = _ReGIRLightSlots[denseLightIdx];
+        if (_VividLocalLightTotalCapacity > 0u && slot >= _VividLocalLightTotalCapacity)
+            return (VividReGIRLightData)0;
+        return UnpackReGIRLightData(_VividLocalLightShadingData[slot]);
+    }
+    return _ReGIRLights[denseLightIdx];
+}
 
 #if defined(VIVID_SDF_CARD_RAY_QUERY)
 RaytracingAccelerationStructure _AccelerationStructure;
@@ -480,7 +496,7 @@ float3 EvaluateCardSampledLocalLights(
         [loop]
         for (uint lightIndex = 0u; lightIndex < parameters.lightCount; lightIndex++)
         {
-            VividReGIRLightData light = _ReGIRLights[lightIndex];
+            VividReGIRLightData light = CardSampledLoadReGIRLight(lightIndex);
             bool isAreaLight = light.lightType == VIVID_REGIR_LIGHT_TYPE_RECTANGLE
                 || light.lightType == VIVID_REGIR_LIGHT_TYPE_TUBE;
             uint shapeSampleCount = isAreaLight ? 4u : 1u;
@@ -581,7 +597,7 @@ float3 EvaluateCardSampledLocalLights(
             if (lightIndex >= parameters.lightCount || invProposalPdf <= 0.0f)
                 continue;
 
-            VividReGIRLightData light = _ReGIRLights[lightIndex];
+            VividReGIRLightData light = CardSampledLoadReGIRLight(lightIndex);
             float3 lightSamplePosWS;
             float3 irradiance;
             if (!EvaluateReGIRLocalLightSample(positionWS, normalWS, hit.normalWS, light, shapeSample, lightSamplePosWS, irradiance))

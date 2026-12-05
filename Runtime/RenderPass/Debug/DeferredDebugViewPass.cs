@@ -76,8 +76,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int s_ClusterDebugDistanceId = Shader.PropertyToID("_ClusterDebugDistance");
         private static readonly int s_ClusterDebugLightViewportSizeId = Shader.PropertyToID("_ClusterDebugLightViewportSize");
         private static readonly int s_ClusterDebugMaxLightCountId = Shader.PropertyToID("_ClusterDebugMaxLightCount");
-        private static readonly int s_PunctualLightsId = Shader.PropertyToID("_PunctualLights");
-        private static readonly int s_AreaLightsId = Shader.PropertyToID("_AreaLights");
+        private static readonly int s_LocalLightShadingDataId = Shader.PropertyToID("_VividLocalLightShadingData");
+        private static readonly int s_LocalLightTotalCapacityId = Shader.PropertyToID("_VividLocalLightTotalCapacity");
         private static readonly int s_DecalDataId = Shader.PropertyToID("_DecalData");
         private static readonly int s_BigTileLightListId = Shader.PropertyToID("g_vBigTileLightList");
         private static readonly int s_BigTileLightListEnabledId = Shader.PropertyToID("_BigTileLightListEnabled");
@@ -89,9 +89,11 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int s_ClusteredAreaLightGridEnabledId = Shader.PropertyToID("_ClusteredAreaLightGridEnabled");
         private static readonly int s_ClusteredReflectionProbeGridEnabledId = Shader.PropertyToID("_ClusteredReflectionProbeGridEnabled");
         private static readonly int s_ClusteredDecalGridEnabledId = Shader.PropertyToID("_ClusteredDecalGridEnabled");
-        private static readonly int s_LayeredLightListId = Shader.PropertyToID("g_vLayeredLightList");
-        private static readonly int s_LayeredOffsetId = Shader.PropertyToID("g_LayeredOffset");
-        private static readonly int s_LogBaseBufferId = Shader.PropertyToID("g_logBaseBuffer");
+        private static readonly int s_NumCulledLightsGridId = Shader.PropertyToID("_NumCulledLightsGrid");
+        private static readonly int s_CulledLightDataGridId = Shader.PropertyToID("_CulledLightDataGrid");
+        private static readonly int s_NumCulledProbesGridId = Shader.PropertyToID("_NumCulledProbesGrid");
+        private static readonly int s_CulledProbeDataGridId = Shader.PropertyToID("_CulledProbeDataGrid");
+        private static readonly int s_LightGridZParamsId = Shader.PropertyToID("_LightGridZParams");
         private static readonly int s_ClusterScaleId = Shader.PropertyToID("g_fClustScale");
         private static readonly int s_ClusterBaseId = Shader.PropertyToID("g_fClustBase");
         private static readonly int s_NearPlaneId = Shader.PropertyToID("g_fNearPlane");
@@ -708,15 +710,13 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             bool hasLayered = data?.layeredOffset?.ImportedGraphicsBuffer != null
                 && data.layeredLightList?.ImportedGraphicsBuffer != null;
-            bool hasLogBase = data != null && data.isLogBaseBufferEnabled
-                && data.logBaseBuffer?.ImportedGraphicsBuffer != null;
+            bool hasShadingPool = data?.localLightShadingData != null && data.localLightShadingData.IsValid();
+            bool hasProbeGrid = data?.numCulledProbesGrid != null && data.numCulledProbesGrid.IsValid()
+                && data.culledProbeDataGrid != null && data.culledProbeDataGrid.IsValid();
             bool supportsFinite = data != null && data.supportsClusteredPunctualLights;
-            bool hasPunctual = supportsFinite && data.punctualLightCount > 0
-                && data.punctualLights?.ImportedGraphicsBuffer != null && hasLayered && hasLogBase;
-            bool hasArea = supportsFinite && data.areaLightCount > 0
-                && data.areaLights?.ImportedGraphicsBuffer != null && hasLayered;
-            bool hasProbes = supportsFinite && data.reflectionProbeCount > 0
-                && hasLayered;
+            bool hasPunctual = supportsFinite && data.punctualLightCount > 0 && hasShadingPool && hasLayered;
+            bool hasArea = supportsFinite && data.areaLightCount > 0 && hasShadingPool && hasLayered;
+            bool hasProbes = supportsFinite && data.reflectionProbeCount > 0 && hasProbeGrid;
             bool hasDecals = supportsFinite && data.decalCount > 0
                 && data.decalData?.ImportedGraphicsBuffer != null && hasLayered;
             bool hasBigTile = supportsFinite
@@ -732,6 +732,7 @@ namespace VividRP.Runtime.RenderPass.Core
             material.SetInt(s_AreaLightCountId, data?.areaLightCount ?? 0);
             material.SetInt(s_ReflectionProbeCountId, data?.reflectionProbeCount ?? 0);
             material.SetInt(s_DecalCountId, data?.decalCount ?? 0);
+            material.SetInt(s_LocalLightTotalCapacityId, data?.localLightTotalCapacity ?? 0);
             material.SetInt(s_ClusterTileSizeId, data != null ? data.clusterTileSize : LightGridPass.ClusterTileSize);
             material.SetInt(s_BigTileSizeId, LightGridPass.ClusterBigTileSize);
             material.SetInt(s_ClusterSliceCountId, data != null ? data.clusterSliceCount : LightGridPass.ClusterSliceCount);
@@ -745,26 +746,35 @@ namespace VividRP.Runtime.RenderPass.Core
             material.SetFloat(s_NearPlaneId, data != null ? data.clusterNearClip : 0.1f);
             material.SetFloat(s_FarPlaneId, data != null ? data.clusterFarClip : 1000f);
             material.SetInt(s_Log2NumClustersId, data != null ? data.clusterLog2SliceCount : LightGridPass.ClusterLog2SliceCount);
-            material.SetInt(s_IsLogBaseBufferEnabledId, hasLogBase ? 1 : 0);
+            material.SetInt(s_IsLogBaseBufferEnabledId, 0);
             material.SetInt(s_NumTileClusteredXId, data != null ? Mathf.Max(1, data.clusterTileCountX) : 1);
             material.SetInt(s_NumTileClusteredYId, data != null ? Mathf.Max(1, data.clusterTileCountY) : 1);
             material.SetInt(s_NumTileBigTileXId, data != null ? Mathf.Max(1, data.bigTileCountX) : 1);
             material.SetInt(s_NumTileBigTileYId, data != null ? Mathf.Max(1, data.bigTileCountY) : 1);
+            material.SetVector(
+                s_LightGridZParamsId,
+                data != null && data.clusterZParams.z > 0.0f
+                    ? data.clusterZParams
+                    : LightGridPass.ComputeZParams(
+                        data != null ? data.clusterNearClip : 0.1f,
+                        data != null ? data.clusterFarClip : 1000f,
+                        data != null && data.clusterSliceCount > 0 ? data.clusterSliceCount : LightGridPass.ClusterSliceCount));
 
-            if (data?.punctualLights?.ImportedGraphicsBuffer != null)
-                material.SetBuffer(s_PunctualLightsId, data.punctualLights.ImportedGraphicsBuffer);
-            if (data?.areaLights?.ImportedGraphicsBuffer != null)
-                material.SetBuffer(s_AreaLightsId, data.areaLights.ImportedGraphicsBuffer);
+            if (hasShadingPool)
+                material.SetBuffer(s_LocalLightShadingDataId, data.localLightShadingData);
             if (data?.decalData?.ImportedGraphicsBuffer != null)
                 material.SetBuffer(s_DecalDataId, data.decalData.ImportedGraphicsBuffer);
             if (data?.bigTileLightList?.ImportedGraphicsBuffer != null)
                 material.SetBuffer(s_BigTileLightListId, data.bigTileLightList.ImportedGraphicsBuffer);
             if (data?.layeredOffset?.ImportedGraphicsBuffer != null)
-                material.SetBuffer(s_LayeredOffsetId, data.layeredOffset.ImportedGraphicsBuffer);
+                material.SetBuffer(s_NumCulledLightsGridId, data.layeredOffset.ImportedGraphicsBuffer);
             if (data?.layeredLightList?.ImportedGraphicsBuffer != null)
-                material.SetBuffer(s_LayeredLightListId, data.layeredLightList.ImportedGraphicsBuffer);
-            if (data?.logBaseBuffer?.ImportedGraphicsBuffer != null)
-                material.SetBuffer(s_LogBaseBufferId, data.logBaseBuffer.ImportedGraphicsBuffer);
+                material.SetBuffer(s_CulledLightDataGridId, data.layeredLightList.ImportedGraphicsBuffer);
+            if (hasProbeGrid)
+            {
+                material.SetBuffer(s_NumCulledProbesGridId, data.numCulledProbesGrid);
+                material.SetBuffer(s_CulledProbeDataGridId, data.culledProbeDataGrid);
+            }
         }
 
         internal static ReGIRDebugVisualizationMode NormalizeReGIRVisualizationMode(

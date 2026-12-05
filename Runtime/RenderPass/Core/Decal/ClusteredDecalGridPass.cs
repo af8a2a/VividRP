@@ -23,7 +23,7 @@ namespace VividRP.Runtime.RenderPass.Core
     public sealed class ClusteredDecalGridPass : ComputePass, IAsyncComputeSupportedPass
     {
         public const int ClusterTileSize = LightGridPass.ClusterTileSize;
-        public const int ClusterSliceCount = LightGridPass.ClusterSliceCount;
+        public const int ClusterSliceCount = LightGridPass.HighClusterSliceCount;
         public const int ResolveTileSize = 8;
         private const int CullThreadGroupSize = 64;
         private const int DefaultMaxVisibleDecals = 4096;
@@ -52,6 +52,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int DecalCameraPosWSId = Shader.PropertyToID("_DecalCameraPosWS");
         private static readonly int DecalScreenSizeId = Shader.PropertyToID("_DecalScreenSize");
         private static readonly int DecalDepthClipParamsId = Shader.PropertyToID("_DecalDepthClipParams");
+        private static readonly int LightGridZParamsId = Shader.PropertyToID("_LightGridZParams");
         private static readonly int DecalCullParamsId = Shader.PropertyToID("_DecalCullParams");
         private static readonly int DecalGridDimsId = Shader.PropertyToID("_DecalGridDims");
         private static readonly int DecalPoolCountsId = Shader.PropertyToID("_DecalPoolCounts");
@@ -112,6 +113,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private float m_NearClip = 0.1f;
         private float m_FarClip = 1000.0f;
         private float m_ClusterBase = LightGridPass.ClusterLogBase;
+        private Vector4 m_ClusterZParams;
         private int m_ClusterLog2SliceCount = LightGridPass.ClusterLog2SliceCount;
         private int m_IsOrthographic;
         private bool m_IsLogBaseBufferEnabled;
@@ -195,7 +197,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_SliceCount = lightingData != null && lightingData.clusterSliceCount > 0
                 ? Mathf.Min(lightingData.clusterSliceCount, ClusterSliceCount)
-                : ClusterSliceCount;
+                : LightGridPass.DefaultClusterSliceCount;
             m_ClusterLog2SliceCount = lightingData != null && lightingData.clusterLog2SliceCount > 0
                 ? lightingData.clusterLog2SliceCount
                 : LightGridPass.ClusterLog2SliceCount;
@@ -220,16 +222,15 @@ namespace VividRP.Runtime.RenderPass.Core
             m_IsOrthographic = camera.orthographic ? 1 : 0;
             m_CurrentTime = Time.time;
 
-            GraphicsBuffer lightGridLogBase = lightingData?.logBaseBuffer?.ImportedGraphicsBuffer;
-            m_IsLogBaseBufferEnabled = lightingData != null
-                && lightingData.isLogBaseBufferEnabled
-                && lightGridLogBase != null
-                && lightGridLogBase.IsValid();
+            m_ClusterZParams = lightingData != null && lightingData.clusterZParams.x > 0.0f
+                ? lightingData.clusterZParams
+                : LightGridPass.ComputeZParams(m_NearClip, m_FarClip, m_SliceCount);
+            m_IsLogBaseBufferEnabled = false;
 
             UpdateCameraMatricesAndFrustum(cameraData, camera);
             EnsureGpuBuffersAllocated();
 
-            GraphicsBuffer activeLogBase = m_IsLogBaseBufferEnabled ? lightGridLogBase : m_DummyLogBaseBuffer;
+            GraphicsBuffer activeLogBase = m_DummyLogBaseBuffer;
 
             // Register all GraphicsBuffers on this RenderGraph pass so D3D12 Async Compute barriers are automatic.
             m_DecalInstancesHandle = PassRecorder.ImportBufferForPass(this, scene.InstanceBuffer, AccessFlags.Read);
@@ -368,6 +369,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_ComputeShader,
                 DecalDepthClipParamsId,
                 new Vector4(m_NearClip, m_FarClip, m_ClusterBase, m_CurrentTime));
+            cmd.SetComputeVectorParam(m_ComputeShader, LightGridZParamsId, m_ClusterZParams);
             cmd.SetComputeVectorParam(
                 m_ComputeShader,
                 DecalCullParamsId,

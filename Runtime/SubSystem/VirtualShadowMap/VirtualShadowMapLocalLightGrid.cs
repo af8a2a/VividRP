@@ -17,12 +17,14 @@ namespace VividRP.Runtime.VirtualShadowMap
         private const uint AreaTypeRectangle = 1u;
 
         internal static readonly int LayeredOffsetId = Shader.PropertyToID("_VSMLayeredOffset");
+        internal static readonly int NumCulledLightsGridId = Shader.PropertyToID("_VSMNumCulledLightsGrid");
         internal static readonly int LayeredLightListId = Shader.PropertyToID("_VSMLayeredLightList");
         internal static readonly int LogBaseBufferId = Shader.PropertyToID("_VSMLogBaseBuffer");
         internal static readonly int PunctualLightsId = Shader.PropertyToID("_VSMPunctualLights");
         internal static readonly int PunctualLightVSMInfoId = Shader.PropertyToID("_VSMPunctualLightVSMInfo");
         internal static readonly int AreaLightsId = Shader.PropertyToID("_VSMAreaLights");
         internal static readonly int AreaLightVSMInfoId = Shader.PropertyToID("_VSMAreaLightVSMInfo");
+        internal static readonly int ResidentLocalLightShadingDataId = Shader.PropertyToID("_VSMResidentLocalLightShadingData");
         internal static readonly int PrunedLightOffsetCountRWId = Shader.PropertyToID("_VSMPrunedLightOffsetCountRW");
         internal static readonly int PrunedLightIndicesRWId = Shader.PropertyToID("_VSMPrunedLightIndicesRW");
         internal static readonly int PrunedLightOffsetCountId = Shader.PropertyToID("_VSMPrunedLightOffsetCount");
@@ -32,10 +34,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static readonly int AreaLightCountId = Shader.PropertyToID("_VSMAreaLightCount");
         internal static readonly int PruneAreaCategoryEnabledId = Shader.PropertyToID("_VSMPruneAreaCategoryEnabled");
         internal static readonly int MarkCoarsePagesLocalId = Shader.PropertyToID("_VSMMarkCoarsePagesLocal");
+        internal static readonly int UseResidentLightGridId = Shader.PropertyToID("_VSMUseResidentLightGrid");
+        internal static readonly int ResidentLocalLightCapacityId = Shader.PropertyToID("_VSMResidentLocalLightCapacity");
         internal static readonly int LocalPagePressureEnabledId = Shader.PropertyToID("_VSMLocalPagePressureEnabled");
         internal static readonly int CameraViewParamsId = Shader.PropertyToID("_VSMCameraViewParams");
         internal static readonly int ClusterParamsId = Shader.PropertyToID("_VSMClusterParams");
         internal static readonly int ClusterDepthParamsId = Shader.PropertyToID("_VSMClusterDepthParams");
+        internal static readonly int ClusterZParamsId = Shader.PropertyToID("_VSMClusterZParams");
         internal static readonly int CameraViewMatrixId = Shader.PropertyToID("_VSMCameraViewMatrix");
 
         private static readonly int PageRequestFlagsId = Shader.PropertyToID("_VSMPageRequestFlags");
@@ -59,7 +64,12 @@ namespace VividRP.Runtime.VirtualShadowMap
         private int4[] m_AreaVSMInfoUpload = new int4[16];
         private GraphicsBuffer m_PunctualLightVSMInfo;
         private GraphicsBuffer m_AreaLightVSMInfo;
+        private GraphicsBuffer m_FallbackPunctualLights;
         private GraphicsBuffer m_FallbackAreaLights;
+        private GraphicsBuffer m_FallbackLogBaseBuffer;
+        private GraphicsBuffer m_FallbackResidentShadingData;
+        private GraphicsBuffer m_FallbackNumCulledLightsGrid;
+        private GraphicsBuffer m_FallbackLayeredOffset;
         private GraphicsBuffer m_PrunedLightOffsetCount;
         private GraphicsBuffer m_PrunedLightIndices;
         private GraphicsBuffer m_UnifiedProjections;
@@ -68,11 +78,14 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         private GraphicsBuffer m_SourcePunctualLights;
         private GraphicsBuffer m_SourceAreaLights;
+        private GraphicsBuffer m_SourceResidentShadingData;
         private GraphicsBuffer m_SourceLayeredOffset;
         private GraphicsBuffer m_SourceLayeredLightList;
         private GraphicsBuffer m_SourceLogBaseBuffer;
         private VirtualShadowMapRegistry m_SourceRegistry;
 
+        private bool m_UseResidentLightGrid;
+        private int m_ResidentLocalLightCapacity;
         private int m_CollectedCount;
         private int m_PunctualLightCount;
         private int m_AreaLightCount;
@@ -82,19 +95,23 @@ namespace VividRP.Runtime.VirtualShadowMap
         private Vector4 m_CameraViewParams;
         private Vector4 m_ClusterParams;
         private Vector4 m_ClusterDepthParams;
+        private Vector4 m_ClusterZParams;
         private Matrix4x4 m_CameraViewMatrix;
         private bool m_MarkCoarsePagesLocal;
 
         internal bool Active { get; private set; }
+        internal bool UsesResidentLightGrid => m_UseResidentLightGrid;
+        internal int ResidentLocalLightCapacity => m_ResidentLocalLightCapacity;
         internal int CollectedLightCount => m_CollectedCount;
         internal int PunctualLightCount => m_PunctualLightCount;
         internal int AreaLightCount => m_AreaLightCount;
         internal int ClusterCount => m_ClusterCount;
         internal int UnifiedProjectionCount => m_UnifiedProjectionCount;
         internal int UnifiedPageTableEntryCount => m_UnifiedPageTableEntryCount;
-        internal GraphicsBuffer SourcePunctualLights => m_SourcePunctualLights;
+        internal GraphicsBuffer SourcePunctualLights => m_SourcePunctualLights ?? m_FallbackPunctualLights;
         internal GraphicsBuffer SourceAreaLights => m_SourceAreaLights ?? m_FallbackAreaLights;
-        internal GraphicsBuffer SourceLogBaseBuffer => m_SourceLogBaseBuffer;
+        internal GraphicsBuffer SourceResidentShadingData => m_SourceResidentShadingData ?? m_FallbackResidentShadingData;
+        internal GraphicsBuffer SourceLogBaseBuffer => m_SourceLogBaseBuffer ?? m_FallbackLogBaseBuffer;
         internal GraphicsBuffer PunctualLightVSMInfo => m_PunctualLightVSMInfo;
         internal GraphicsBuffer AreaLightVSMInfo => m_AreaLightVSMInfo;
         internal GraphicsBuffer PrunedLightOffsetCount => m_PrunedLightOffsetCount;
@@ -105,6 +122,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal Vector4 CameraViewParams => m_CameraViewParams;
         internal Vector4 ClusterParams => m_ClusterParams;
         internal Vector4 ClusterDepthParams => m_ClusterDepthParams;
+        internal Vector4 ClusterZParams => m_ClusterZParams;
         internal Matrix4x4 CameraViewMatrix => m_CameraViewMatrix;
         internal VividVSMLocalLightDescriptor[] CollectedDescriptors => m_CollectedDescriptors;
         internal int2[] PunctualVSMInfoUpload => m_PunctualVSMInfoUpload;
@@ -113,6 +131,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal void Disable()
         {
             Active = false;
+            m_UseResidentLightGrid = false;
+            m_ResidentLocalLightCapacity = 0;
             m_CollectedCount = 0;
             m_PunctualLightCount = 0;
             m_AreaLightCount = 0;
@@ -121,13 +141,15 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_UnifiedPageTableEntryCount = 0;
             m_SourcePunctualLights = null;
             m_SourceAreaLights = null;
+            m_SourceResidentShadingData = null;
             m_SourceLayeredOffset = null;
             m_SourceLayeredLightList = null;
             m_SourceLogBaseBuffer = null;
             m_SourceRegistry = null;
         }
 
-        // Collects shadow-casting Point/Spot lights from VividLightData into reusable scratch arrays (0B GC steady state).
+        // Collects shadow-casting local lights from VividLightSystem (preferred resident path)
+        // or legacy VividLightData into reusable scratch arrays (0B GC steady state).
         internal int CollectLocalLights(
             VividLightData lightData,
             VividCameraData cameraData,
@@ -136,8 +158,10 @@ namespace VividRP.Runtime.VirtualShadowMap
             float distantThresholdPx,
             bool useReceiverMask)
         {
-            if (lightData == null || cameraData?.camera == null)
+            if (cameraData?.camera == null)
             {
+                m_UseResidentLightGrid = false;
+                m_ResidentLocalLightCapacity = 0;
                 m_CollectedCount = 0;
                 m_PunctualLightCount = 0;
                 m_AreaLightCount = 0;
@@ -146,6 +170,40 @@ namespace VividRP.Runtime.VirtualShadowMap
 
             Camera camera = cameraData.camera;
             int viewportHeight = cameraData.actualHeight > 0 ? cameraData.actualHeight : camera.pixelHeight;
+
+            if (VividRP.Runtime.Lighting.VividLightSystem.CompleteCullForCamera(
+                    camera,
+                    cameraData.frameIndex,
+                    out var cullState))
+            {
+                var bufferSet = VividRP.Runtime.Lighting.VividLightSystem.BufferSet;
+                var shadingBuf = bufferSet?.LocalLightShadingBuffer;
+                if (shadingBuf != null && shadingBuf.IsValid())
+                {
+                    int totalCap = VividRP.Runtime.Lighting.VividLightSystem.Scene != null
+                        ? VividRP.Runtime.Lighting.VividLightSystem.Scene.TotalCapacity
+                        : shadingBuf.count;
+                    return CollectLocalLightsFromCullState(
+                        cullState,
+                        totalCap,
+                        viewportHeight,
+                        localMaxResolution,
+                        localLodBias,
+                        distantThresholdPx,
+                        useReceiverMask);
+                }
+            }
+
+            if (lightData == null)
+            {
+                m_UseResidentLightGrid = false;
+                m_ResidentLocalLightCapacity = 0;
+                m_CollectedCount = 0;
+                m_PunctualLightCount = 0;
+                m_AreaLightCount = 0;
+                return 0;
+            }
+
             return CollectLocalLights(
                 lightData,
                 camera.transform.position,
@@ -155,6 +213,162 @@ namespace VividRP.Runtime.VirtualShadowMap
                 localLodBias,
                 distantThresholdPx,
                 useReceiverMask);
+        }
+
+        private int CollectLocalLightsFromCullState(
+            VividRP.Runtime.Lighting.VividLightCameraCullState cullState,
+            int totalSlotCapacity,
+            int viewportHeight,
+            int localMaxResolution,
+            float localLodBias,
+            float distantThresholdPx,
+            bool useReceiverMask)
+        {
+            m_UseResidentLightGrid = true;
+            m_ResidentLocalLightCapacity = Mathf.Max(totalSlotCapacity, 1);
+            m_CollectedCount = 0;
+            m_PunctualLightCount = m_ResidentLocalLightCapacity;
+            m_AreaLightCount = m_ResidentLocalLightCapacity;
+
+            EnsurePunctualUploadCapacity(m_ResidentLocalLightCapacity);
+            for (int i = 0; i < m_ResidentLocalLightCapacity; i++)
+                m_PunctualVSMInfoUpload[i] = new int2(-1, 0);
+            EnsureAreaUploadCapacity(m_ResidentLocalLightCapacity);
+            for (int i = 0; i < m_ResidentLocalLightCapacity; i++)
+                m_AreaVSMInfoUpload[i] = new int4(-1, 0, 0, 0);
+
+            int rawCandidateCount = cullState.Summary.ShadowCandidateCount;
+            if (rawCandidateCount <= 0 || !cullState.ShadowCandidates.IsCreated)
+                return 0;
+
+            var candidates = cullState.ShadowCandidates;
+            int resolvedLocalRes = VirtualShadowMapProjectionSet.ResolveResolution(
+                localMaxResolution > 0 ? localMaxResolution : VirtualShadowMapRegistry.DefaultLocalMaxResolution,
+                VirtualShadowMapRegistry.DefaultLocalMaxResolution);
+
+            int candidateCount = 0;
+            EnsureCandidateCapacity(Mathf.Max(rawCandidateCount, 1));
+            for (int i = 0; i < rawCandidateCount; i++)
+            {
+                var cand = candidates[i];
+                if (cand.localLightSlot < 0 || cand.localLightSlot >= m_ResidentLocalLightCapacity)
+                    continue;
+                if (cand.shadowStrength <= 0.0f || cand.effectiveRange <= 0.0f)
+                    continue;
+
+                bool isArea = (cand.typeAndFlags & (uint)VividRP.Runtime.Lighting.VividLocalLightFlags.IsArea) != 0u;
+                var kind = (VividRP.Runtime.Lighting.VividLocalLightKind)(cand.typeAndFlags & (uint)VividRP.Runtime.Lighting.VividLocalLightFlags.KindMask);
+                if (isArea)
+                {
+                    if (kind != VividRP.Runtime.Lighting.VividLocalLightKind.Tube
+                        && kind != VividRP.Runtime.Lighting.VividLocalLightKind.Rect)
+                        continue;
+                    m_AreaVSMInfoUpload[cand.localLightSlot] = new int4(-1, 0, math.asint(Mathf.Clamp01(cand.shadowStrength)), 0);
+                }
+                else
+                {
+                    if (kind != VividRP.Runtime.Lighting.VividLocalLightKind.Point
+                        && kind != VividRP.Runtime.Lighting.VividLocalLightKind.Spot)
+                        continue;
+                }
+
+                m_CandidateLightIndices[candidateCount] = i;
+                m_CandidateIsAreaLight[candidateCount] = isArea;
+                m_CandidateScreenDiameters[candidateCount] = cand.projectedScreenDiameterPx;
+                candidateCount++;
+            }
+
+            // Stable descending insertion sort (0B GC) so closest/largest lights receive Full VSM slots first.
+            for (int i = 1; i < candidateCount; i++)
+            {
+                int idx = m_CandidateLightIndices[i];
+                bool isArea = m_CandidateIsAreaLight[i];
+                float score = m_CandidateScreenDiameters[i];
+                int j = i - 1;
+                while (j >= 0 && m_CandidateScreenDiameters[j] < score)
+                {
+                    m_CandidateLightIndices[j + 1] = m_CandidateLightIndices[j];
+                    m_CandidateIsAreaLight[j + 1] = m_CandidateIsAreaLight[j];
+                    m_CandidateScreenDiameters[j + 1] = m_CandidateScreenDiameters[j];
+                    j--;
+                }
+                m_CandidateLightIndices[j + 1] = idx;
+                m_CandidateIsAreaLight[j + 1] = isArea;
+                m_CandidateScreenDiameters[j + 1] = score;
+            }
+
+            int fullVsmUsed = 0;
+            int singlePageVsmUsed = 0;
+            int maxSinglePageVSMs = (int)VirtualShadowMapAddressing.MaxSinglePageShadowMaps;
+
+            for (int c = 0; c < candidateCount; c++)
+            {
+                var cand = candidates[m_CandidateLightIndices[c]];
+                bool isArea = m_CandidateIsAreaLight[c];
+                float projectedDiameterPx = m_CandidateScreenDiameters[c];
+                var kind = (VividRP.Runtime.Lighting.VividLocalLightKind)(cand.typeAndFlags & (uint)VividRP.Runtime.Lighting.VividLocalLightFlags.KindMask);
+
+                VividVSMLightType vsmLightType;
+                int faceCost;
+                if (isArea)
+                {
+                    vsmLightType = kind == VividRP.Runtime.Lighting.VividLocalLightKind.Tube
+                        ? VividVSMLightType.Tube
+                        : VividVSMLightType.Rect;
+                    faceCost = VirtualShadowMapRegistry.PointFaceCount;
+                }
+                else
+                {
+                    vsmLightType = kind == VividRP.Runtime.Lighting.VividLocalLightKind.Point
+                        ? VividVSMLightType.Point
+                        : VividVSMLightType.Spot;
+                    faceCost = vsmLightType == VividVSMLightType.Point ? VirtualShadowMapRegistry.PointFaceCount : 1;
+                }
+
+                bool isSinglePage = distantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= distantThresholdPx;
+                if (!isSinglePage && fullVsmUsed + faceCost > MaxFullLocalVSMs)
+                {
+                    if (distantThresholdPx > 0.0f)
+                        isSinglePage = true;
+                    else
+                        continue;
+                }
+
+                if (isSinglePage)
+                {
+                    if (singlePageVsmUsed + faceCost > maxSinglePageVSMs)
+                        continue;
+                    singlePageVsmUsed += faceCost;
+                }
+                else
+                {
+                    fullVsmUsed += faceCost;
+                }
+
+                EnsureDescriptorCapacity(m_CollectedCount + 1);
+                m_CollectedDescriptors[m_CollectedCount++] = new VividVSMLocalLightDescriptor
+                {
+                    LightEntityId = cand.lightEntityId,
+                    LightType = vsmLightType,
+                    PositionWS = new Vector3(cand.positionWS.x, cand.positionWS.y, cand.positionWS.z),
+                    Rotation = new Quaternion(cand.rotationWS.x, cand.rotationWS.y, cand.rotationWS.z, cand.rotationWS.w),
+                    Range = cand.effectiveRange,
+                    SpotAngle = isArea ? 90.0f : cand.spotAngle,
+                    SourceRadius = cand.sourceRadius,
+                    NormalBias = 1.0f,
+                    ResolutionLodBias = localLodBias,
+                    TexelDitherScale = 1.0f,
+                    MaxResolution = resolvedLocalRes,
+                    MinMipLevel = 0u,
+                    IsSinglePage = isSinglePage,
+                    UseReceiverMask = useReceiverMask && !isSinglePage,
+                    ForceUncached = false,
+                    IsAreaLight = isArea,
+                    PunctualLightIndex = (uint)cand.localLightSlot,
+                };
+            }
+
+            return m_CollectedCount;
         }
 
         internal int CollectLocalLights(
@@ -167,6 +381,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             float distantThresholdPx,
             bool useReceiverMask)
         {
+            m_UseResidentLightGrid = false;
+            m_ResidentLocalLightCapacity = 0;
             m_CollectedCount = 0;
             m_PunctualLightCount = 0;
             m_AreaLightCount = 0;
@@ -432,15 +648,25 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return false;
             }
 
-            GraphicsBuffer punctualBuffer = clustered.punctualLights?.ImportedBuffer;
-            GraphicsBuffer areaBuffer = clustered.areaLights?.ImportedBuffer;
             GraphicsBuffer offsetBuffer = clustered.layeredOffset?.ImportedBuffer;
             GraphicsBuffer listBuffer = clustered.layeredLightList?.ImportedBuffer;
-            GraphicsBuffer logBaseBuffer = clustered.logBaseBuffer?.ImportedBuffer;
-            if (punctualBuffer == null || offsetBuffer == null || listBuffer == null || logBaseBuffer == null
-                || !punctualBuffer.IsValid() || !offsetBuffer.IsValid() || !listBuffer.IsValid() || !logBaseBuffer.IsValid())
-            {
+            if (offsetBuffer == null || listBuffer == null || !offsetBuffer.IsValid() || !listBuffer.IsValid())
                 return false;
+
+            bool useResident = m_UseResidentLightGrid && clustered.usesResidentLightGrid
+                && clustered.localLightShadingData != null && clustered.localLightShadingData.IsValid();
+
+            GraphicsBuffer punctualBuffer = clustered.punctualLights?.ImportedBuffer;
+            GraphicsBuffer areaBuffer = clustered.areaLights?.ImportedBuffer;
+            GraphicsBuffer logBaseBuffer = clustered.logBaseBuffer?.ImportedBuffer;
+
+            if (!useResident)
+            {
+                if (punctualBuffer == null || logBaseBuffer == null
+                    || !punctualBuffer.IsValid() || !logBaseBuffer.IsValid())
+                {
+                    return false;
+                }
             }
 
             int clusterCount = Mathf.Max(1, clustered.clusterTileCountX * clustered.clusterTileCountY * clustered.clusterSliceCount);
@@ -455,11 +681,15 @@ namespace VividRP.Runtime.VirtualShadowMap
 
             PopulatePunctualVSMInfo(registry);
 
-            m_SourcePunctualLights = punctualBuffer;
+            m_UseResidentLightGrid = useResident;
+            if (useResident)
+                m_ResidentLocalLightCapacity = Mathf.Max(clustered.localLightTotalCapacity, m_ResidentLocalLightCapacity);
+            m_SourceResidentShadingData = useResident ? clustered.localLightShadingData : m_FallbackResidentShadingData;
+            m_SourcePunctualLights = punctualBuffer != null && punctualBuffer.IsValid() ? punctualBuffer : m_FallbackPunctualLights;
             m_SourceAreaLights = areaBuffer != null && areaBuffer.IsValid() ? areaBuffer : m_FallbackAreaLights;
             m_SourceLayeredOffset = offsetBuffer;
             m_SourceLayeredLightList = listBuffer;
-            m_SourceLogBaseBuffer = logBaseBuffer;
+            m_SourceLogBaseBuffer = logBaseBuffer != null && logBaseBuffer.IsValid() ? logBaseBuffer : m_FallbackLogBaseBuffer;
             m_SourceRegistry = registry;
             m_ClusterCount = clusterCount;
             m_UnifiedProjectionCount = registry.ProjectionCount;
@@ -485,17 +715,28 @@ namespace VividRP.Runtime.VirtualShadowMap
                 clustered.clusterNearClip,
                 clustered.clusterFarClip,
                 clustered.clusterBase,
-                clustered.isLogBaseBufferEnabled ? 1.0f : 0.0f);
+                (!useResident && clustered.isLogBaseBufferEnabled) ? 1.0f : 0.0f);
+            m_ClusterZParams = clustered.clusterZParams.z > 0.0f
+                ? clustered.clusterZParams
+                : LightGridPass.ComputeZParams(
+                    clustered.clusterNearClip,
+                    clustered.clusterFarClip,
+                    clustered.clusterSliceCount);
             m_CameraViewMatrix = cameraData.viewMatrix;
 
             if (pass != null)
             {
-                PassRecorder.ImportBufferForPass(pass, punctualBuffer, AccessFlags.Read);
-                if (m_SourceAreaLights != null && m_SourceAreaLights.IsValid())
-                    PassRecorder.ImportBufferForPass(pass, m_SourceAreaLights, AccessFlags.Read);
+                if (useResident)
+                    PassRecorder.ImportBufferForPass(pass, m_SourceResidentShadingData, AccessFlags.Read);
+                else
+                {
+                    PassRecorder.ImportBufferForPass(pass, m_SourcePunctualLights, AccessFlags.Read);
+                    if (m_SourceAreaLights != null && m_SourceAreaLights.IsValid())
+                        PassRecorder.ImportBufferForPass(pass, m_SourceAreaLights, AccessFlags.Read);
+                    PassRecorder.ImportBufferForPass(pass, m_SourceLogBaseBuffer, AccessFlags.Read);
+                }
                 PassRecorder.ImportBufferForPass(pass, offsetBuffer, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, listBuffer, AccessFlags.Read);
-                PassRecorder.ImportBufferForPass(pass, logBaseBuffer, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, m_PunctualLightVSMInfo, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_AreaLightVSMInfo, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_PrunedLightOffsetCount, AccessFlags.ReadWrite);
@@ -577,7 +818,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(shader, PunctualLightCountId, m_PunctualLightCount);
                 cmd.SetComputeIntParam(shader, AreaLightCountId, m_AreaLightCount);
                 cmd.SetComputeIntParam(shader, PruneAreaCategoryEnabledId, 1);
-                cmd.SetComputeBufferParam(shader, pruneKernel, LayeredOffsetId, m_SourceLayeredOffset);
+                cmd.SetComputeIntParam(shader, UseResidentLightGridId, m_UseResidentLightGrid ? 1 : 0);
+                cmd.SetComputeIntParam(shader, ResidentLocalLightCapacityId, m_ResidentLocalLightCapacity);
+                cmd.SetComputeBufferParam(shader, pruneKernel, LayeredOffsetId, m_UseResidentLightGrid ? m_FallbackLayeredOffset : m_SourceLayeredOffset);
+                cmd.SetComputeBufferParam(shader, pruneKernel, NumCulledLightsGridId, m_UseResidentLightGrid ? m_SourceLayeredOffset : m_FallbackNumCulledLightsGrid);
                 cmd.SetComputeBufferParam(shader, pruneKernel, LayeredLightListId, m_SourceLayeredLightList);
                 cmd.SetComputeBufferParam(shader, pruneKernel, PunctualLightVSMInfoId, m_PunctualLightVSMInfo);
                 cmd.SetComputeBufferParam(shader, pruneKernel, AreaLightVSMInfoId, m_AreaLightVSMInfo);
@@ -592,6 +836,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(shader, ClusterCountId, m_ClusterCount);
                 cmd.SetComputeIntParam(shader, PunctualLightCountId, m_PunctualLightCount);
                 cmd.SetComputeIntParam(shader, AreaLightCountId, m_AreaLightCount);
+                cmd.SetComputeIntParam(shader, UseResidentLightGridId, m_UseResidentLightGrid ? 1 : 0);
+                cmd.SetComputeIntParam(shader, ResidentLocalLightCapacityId, m_ResidentLocalLightCapacity);
                 cmd.SetComputeIntParam(shader, OutputWidthId, receiverWidth);
                 cmd.SetComputeIntParam(shader, OutputHeightId, receiverHeight);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapReceiverQuality.CullBackfacingPixelsId, cullBackfacingPixels ? 1 : 0);
@@ -600,18 +846,20 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeVectorParam(shader, CameraViewParamsId, m_CameraViewParams);
                 cmd.SetComputeVectorParam(shader, ClusterParamsId, m_ClusterParams);
                 cmd.SetComputeVectorParam(shader, ClusterDepthParamsId, m_ClusterDepthParams);
+                cmd.SetComputeVectorParam(shader, ClusterZParamsId, m_ClusterZParams);
                 cmd.SetComputeMatrixParam(shader, CameraViewMatrixId, m_CameraViewMatrix);
 
                 cmd.SetComputeBufferParam(shader, markLocalKernel, VirtualShadowMapProjectionSet.BufferId, m_UnifiedProjections);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, PageRequestFlagsId, m_LocalPageRequestFlags);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, VirtualShadowMapPrototypeRuntime.PageReceiverMasksId, m_LocalPageReceiverMasks);
-                cmd.SetComputeBufferParam(shader, markLocalKernel, PunctualLightsId, m_SourcePunctualLights);
+                cmd.SetComputeBufferParam(shader, markLocalKernel, ResidentLocalLightShadingDataId, SourceResidentShadingData);
+                cmd.SetComputeBufferParam(shader, markLocalKernel, PunctualLightsId, SourcePunctualLights);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, PunctualLightVSMInfoId, m_PunctualLightVSMInfo);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, AreaLightsId, SourceAreaLights);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, AreaLightVSMInfoId, m_AreaLightVSMInfo);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, PrunedLightOffsetCountId, m_PrunedLightOffsetCount);
                 cmd.SetComputeBufferParam(shader, markLocalKernel, PrunedLightIndicesId, m_PrunedLightIndices);
-                cmd.SetComputeBufferParam(shader, markLocalKernel, LogBaseBufferId, m_SourceLogBaseBuffer);
+                cmd.SetComputeBufferParam(shader, markLocalKernel, LogBaseBufferId, SourceLogBaseBuffer);
                 if (localPagePressure != null && localPagePressure.IsValid())
                     cmd.SetComputeBufferParam(shader, markLocalKernel, VirtualShadowMapReceiverQuality.PressureId, localPagePressure);
                 else if (VirtualShadowMapPrototypeRuntime.PagePressure != null && VirtualShadowMapPrototypeRuntime.PagePressure.IsValid())
@@ -673,12 +921,49 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_AreaLightVSMInfo = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.NextPowerOfTwo(areaCapacity), sizeof(int) * 4)
                 { name = "VSMAreaLightVSMInfo" };
             }
+            if (m_FallbackPunctualLights == null || !m_FallbackPunctualLights.IsValid())
+            {
+                m_FallbackPunctualLights?.Dispose();
+                m_FallbackPunctualLights = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VividLightData.PunctualLightData.Stride)
+                { name = "VSMPunctualLightsFallback" };
+                m_FallbackPunctualLights.SetData(new VividLightData.PunctualLightData[1]);
+            }
             if (m_FallbackAreaLights == null || !m_FallbackAreaLights.IsValid())
             {
                 m_FallbackAreaLights?.Dispose();
                 m_FallbackAreaLights = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VividLightData.AreaLightData.Stride)
                 { name = "VSMAreaLightsFallback" };
                 m_FallbackAreaLights.SetData(new VividLightData.AreaLightData[1]);
+            }
+            if (m_FallbackLogBaseBuffer == null || !m_FallbackLogBaseBuffer.IsValid())
+            {
+                m_FallbackLogBaseBuffer?.Dispose();
+                m_FallbackLogBaseBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(float))
+                { name = "VSMLogBaseFallback" };
+                m_FallbackLogBaseBuffer.SetData(new[] { 1.05f });
+            }
+            if (m_FallbackResidentShadingData == null || !m_FallbackResidentShadingData.IsValid())
+            {
+                m_FallbackResidentShadingData?.Dispose();
+                m_FallbackResidentShadingData = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    1,
+                    VividRP.Runtime.Lighting.VividLocalLightShadingGpuData.Stride)
+                { name = "VSMResidentLocalLightShadingFallback" };
+            }
+            if (m_FallbackNumCulledLightsGrid == null || !m_FallbackNumCulledLightsGrid.IsValid())
+            {
+                m_FallbackNumCulledLightsGrid?.Dispose();
+                m_FallbackNumCulledLightsGrid = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint) * 2)
+                { name = "VSMNumCulledLightsGridFallback" };
+                m_FallbackNumCulledLightsGrid.SetData(new uint[] { 0u, 0u });
+            }
+            if (m_FallbackLayeredOffset == null || !m_FallbackLayeredOffset.IsValid())
+            {
+                m_FallbackLayeredOffset?.Dispose();
+                m_FallbackLayeredOffset = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint))
+                { name = "VSMLayeredOffsetFallback" };
+                m_FallbackLayeredOffset.SetData(new uint[] { 0u });
             }
             int offsetCountCapacity = clusterCount * 2;
             if (m_PrunedLightOffsetCount == null || !m_PrunedLightOffsetCount.IsValid() || m_PrunedLightOffsetCount.count < offsetCountCapacity)
@@ -718,7 +1003,12 @@ namespace VividRP.Runtime.VirtualShadowMap
             Disable();
             m_PunctualLightVSMInfo?.Dispose(); m_PunctualLightVSMInfo = null;
             m_AreaLightVSMInfo?.Dispose(); m_AreaLightVSMInfo = null;
+            m_FallbackPunctualLights?.Dispose(); m_FallbackPunctualLights = null;
             m_FallbackAreaLights?.Dispose(); m_FallbackAreaLights = null;
+            m_FallbackLogBaseBuffer?.Dispose(); m_FallbackLogBaseBuffer = null;
+            m_FallbackResidentShadingData?.Dispose(); m_FallbackResidentShadingData = null;
+            m_FallbackNumCulledLightsGrid?.Dispose(); m_FallbackNumCulledLightsGrid = null;
+            m_FallbackLayeredOffset?.Dispose(); m_FallbackLayeredOffset = null;
             m_PrunedLightOffsetCount?.Dispose(); m_PrunedLightOffsetCount = null;
             m_PrunedLightIndices?.Dispose(); m_PrunedLightIndices = null;
             m_UnifiedProjections?.Dispose(); m_UnifiedProjections = null;

@@ -187,18 +187,12 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: ae74d523a857c874c8d54cad8f037548, type: 3}
   - ResourceName: Shaders/Core/Private/Hair/StrandHairVisibility.compute
     ResourceObject: {fileID: 7200000, guid: 3198b0b04fb65334591f7cedd05e19d8, type: 3}
-  - ResourceName: Shaders/Core/Private/Lighting/ClearLightLists
-    ResourceObject: {fileID: 7200000, guid: cda67af71d0450540a483ad6d6c490e5, type: 3}
   - ResourceName: Shaders/Core/Private/Lighting/ReGIRGridBuild.compute
     ResourceObject: {fileID: 7200000, guid: 8b3f74e094430f44782931d61034fec3, type: 3}
-  - ResourceName: Shaders/Core/Private/Lighting/lightlistbuild-bigtile
-    ResourceObject: {fileID: 7200000, guid: 071513ee5c7b2734790b449e9173ca2b, type: 3}
-  - ResourceName: Shaders/Core/Private/Lighting/lightlistbuild-clearatomic
-    ResourceObject: {fileID: 7200000, guid: 1c4d4ad6d99b22e4c9011685b5421f82, type: 3}
-  - ResourceName: Shaders/Core/Private/Lighting/lightlistbuild-clustered
-    ResourceObject: {fileID: 7200000, guid: 0c619324688bbfa47bfa6917dfc94ebd, type: 3}
-  - ResourceName: Shaders/Core/Private/Lighting/scrbound
-    ResourceObject: {fileID: 7200000, guid: 301f78bb40574e64586f1c5f50553db9, type: 3}
+  - ResourceName: Shaders/Core/Private/Lighting/VividLightGrid.compute
+    ResourceObject: {fileID: 7200000, guid: 3a4a1fa8ea8f67147bb34e23eff12b36, type: 3}
+  - ResourceName: Shaders/Core/Private/Lighting/VividReflectionProbeCluster.compute
+    ResourceObject: {fileID: 7200000, guid: e7b1bd50f909c5d429f2dd86ed00096e, type: 3}
   - ResourceName: Shaders/Core/Private/LocalExposure/LocalExposure.compute
     ResourceObject: {fileID: 7200000, guid: b3e6567bffa5efd4a86485412ba2b312, type: 3}
   - ResourceName: Shaders/Core/Private/LutBuilder3D.compute

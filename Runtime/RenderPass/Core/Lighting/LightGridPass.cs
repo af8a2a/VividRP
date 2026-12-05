@@ -1,78 +1,100 @@
 using System;
 using Unity.Collections;
+using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using VividRP.Runtime.Lighting;
 
 namespace VividRP.Runtime
 {
+    /// <summary>
+    /// UE-inspired SM6 Tile-Wave Clustered LightGrid Pass backed by GPU-resident VividLightScene.
+    /// - Consumes persistent World-Space _VividLocalLightCullData (64B) + per-camera 4-bucketed
+    ///   VisibleLocalLightSlots [SP|SA|UP|UA] (4B/light) produced by Burst culling in beginCameraRendering.
+    /// - Performs all World->View transforms, ScreenTileAABB, adaptive 64x64 Coarse Tile binning (>64 lights),
+    ///   and single-pass Tile-Wave LDS compaction (1 atomic per 32x32 tile) entirely on GPU.
+    /// - Uses UE analytical Log-Z (ZParams) with zero depth-buffer/HZB dependency (Async Compute compatible).
+    /// - Builds a standalone lightweight ReflectionProbeCluster sharing the same ZParams.
+    /// - Preserves legacy RenderGraphResource port declarations for .vrdg asset compatibility at zero upload cost.
+    /// </summary>
     [FrameResourceSlot(FrameResourceSlots.ClusteredLightGridName, AccessFlags.Write)]
-    public class LightGridPass : ComputePass
+    public class LightGridPass : ComputePass, IAsyncComputeSupportedPass
     {
         internal const int ClusterTileSize = 32;
         internal const int ClusterBigTileSize = 64;
-        internal const int ClusterLog2SliceCount = 6;
-        internal const int ClusterSliceCount = 1 << ClusterLog2SliceCount;
+        internal const int DefaultClusterSliceCount = 32;
+        internal const int HighClusterSliceCount = 64;
+        internal const int ClusterSliceCount = DefaultClusterSliceCount;
+        internal const int ClusterLog2SliceCount = 5;
         internal const float ClusterLogBase = 1.02f;
-        internal const int ClusterMaxLightsPerCluster = 63;
+        internal const float ClusterDistributionExponent = 8.0f;
+        internal const int ClusterMaxLightsPerCluster = 64;
+        internal const int CoarseTileBinningThreshold = 64;
+        internal const int MaxLightsPerCoarseTile = 512;
+        private const int AvgLightsPerClusterCapacity = 16;
+        private const int AvgProbesPerClusterCapacity = 4;
+        private const int ViewLightCullProxyStride = 96; // Exact sizeof(VividViewLightCullProxy) in VividLightGrid.compute
+        private const int ThreadGroupSize64 = 64;
 
-        private const int MaxViews = 1;
-        private const int HdrpLightCategoryCount = 4;
-        private const int HdrpFptlMaxLightCount = 63;
-        private const int MaxNrBigTileLightsPlusOne = 512;
-        private const int LightsPerScreenAabbGroup = 16;
-        private const int ClearLightListThreadGroupSize = 64;
-        private const int MaxClearLightListDispatchGroups = 65535;
-        private static readonly Matrix4x4 s_FlipMatrixLhsRhs = Matrix4x4.Scale(new Vector3(1.0f, 1.0f, -1.0f));
+        private static readonly int LocalLightCullDataId = Shader.PropertyToID("_VividLocalLightCullData");
+        private static readonly int VisibleLocalLightSlotsId = Shader.PropertyToID("_VisibleLocalLightSlots");
+        private static readonly int ViewLightCullProxiesRWId = Shader.PropertyToID("_ViewLightCullProxiesRW");
+        private static readonly int ViewLightTileBoundsRWId = Shader.PropertyToID("_ViewLightTileBoundsRW");
+        private static readonly int ViewLightCullProxiesId = Shader.PropertyToID("_ViewLightCullProxies");
+        private static readonly int ViewLightTileBoundsId = Shader.PropertyToID("_ViewLightTileBounds");
+        private static readonly int CoarseTileLightCountsRWId = Shader.PropertyToID("_CoarseTileLightCountsRW");
+        private static readonly int CoarseTileLightIndicesRWId = Shader.PropertyToID("_CoarseTileLightIndicesRW");
+        private static readonly int CoarseTileLightCountsId = Shader.PropertyToID("_CoarseTileLightCounts");
+        private static readonly int CoarseTileLightIndicesId = Shader.PropertyToID("_CoarseTileLightIndices");
+        private static readonly int CulledLightListCounterRWId = Shader.PropertyToID("_CulledLightListCounterRW");
+        private static readonly int NumCulledLightsGridRWId = Shader.PropertyToID("_NumCulledLightsGridRW");
+        private static readonly int CulledLightDataGridRWId = Shader.PropertyToID("_CulledLightDataGridRW");
 
-        private static readonly int FiniteLightBoundsId = Shader.PropertyToID("g_data");
-        private static readonly int LightVolumeDataId = Shader.PropertyToID("_LightVolumeData");
-        private static readonly int ScreenSpaceBoundsId = Shader.PropertyToID("g_vBoundsBuffer");
-        private static readonly int PackedBigTileLightListId = Shader.PropertyToID("g_vLightList");
-        private static readonly int BigTileLightListId = Shader.PropertyToID("g_vBigTileLightList");
-        private static readonly int BigTileVolumetricLightListId = Shader.PropertyToID("g_vVolumetricLightList");
-        private static readonly int LayeredLightListId = Shader.PropertyToID("g_vLayeredLightList");
-        private static readonly int LayeredOffsetId = Shader.PropertyToID("g_LayeredOffset");
-        private static readonly int LayeredLightListCounterId = Shader.PropertyToID("g_LayeredSingleIdxBuffer");
-        private static readonly int LogBaseBufferId = Shader.PropertyToID("g_logBaseBuffer");
-        private static readonly int ShaderVariablesLightListId = Shader.PropertyToID("ShaderVariablesLightList");
-        private static readonly int LightListToClearId = Shader.PropertyToID("_LightListToClear");
-        private static readonly int LightListEntriesAndOffsetId = Shader.PropertyToID("_LightListEntriesAndOffset");
-        private static readonly int DepthTextureId = Shader.PropertyToID("g_depth_tex");
-        private static readonly int HzbDepthTextureId = Shader.PropertyToID("g_depth_tex_hiz");
-        private static readonly int ClusterScaleId = Shader.PropertyToID("g_fClustScale");
-        private static readonly int ClusterBaseId = Shader.PropertyToID("g_fClustBase");
-        private static readonly int NearPlaneId = Shader.PropertyToID("g_fNearPlane");
-        private static readonly int FarPlaneId = Shader.PropertyToID("g_fFarPlane");
-        private static readonly int Log2NumClustersId = Shader.PropertyToID("g_iLog2NumClusters");
-        private static readonly int IsLogBaseBufferEnabledId = Shader.PropertyToID("g_isLogBaseBufferEnabled");
-        private static readonly int NumTileClusteredXId = Shader.PropertyToID("_NumTileClusteredX");
-        private static readonly int NumTileClusteredYId = Shader.PropertyToID("_NumTileClusteredY");
+        private static readonly int LightGridWorldToViewId = Shader.PropertyToID("_LightGridWorldToView");
+        private static readonly int LightGridProjectionId = Shader.PropertyToID("_LightGridProjection");
+        private static readonly int LightGridInvProjectionId = Shader.PropertyToID("_LightGridInvProjection");
+        private static readonly int LightGridZParamsId = Shader.PropertyToID("_LightGridZParams");
+        private static readonly int LightGridScreenSizeId = Shader.PropertyToID("_LightGridScreenSize");
+        private static readonly int LightGridClipParamsId = Shader.PropertyToID("_LightGridClipParams");
+        private static readonly int LightGridDimsId = Shader.PropertyToID("_LightGridDims");
+        private static readonly int LightGridCoarseDimsId = Shader.PropertyToID("_LightGridCoarseDims");
+
+        private static readonly int ReflectionProbesId = Shader.PropertyToID("_ReflectionProbes");
+        private static readonly int CulledProbeListCounterRWId = Shader.PropertyToID("_CulledProbeListCounterRW");
+        private static readonly int NumCulledProbesGridRWId = Shader.PropertyToID("_NumCulledProbesGridRW");
+        private static readonly int CulledProbeDataGridRWId = Shader.PropertyToID("_CulledProbeDataGridRW");
+        private static readonly int ProbeGridWorldToViewId = Shader.PropertyToID("_ProbeGridWorldToView");
+        private static readonly int ProbeGridInvProjectionId = Shader.PropertyToID("_ProbeGridInvProjection");
+        private static readonly int ProbeGridZParamsId = Shader.PropertyToID("_ProbeGridZParams");
+        private static readonly int ProbeGridScreenSizeId = Shader.PropertyToID("_ProbeGridScreenSize");
+        private static readonly int ProbeGridClipParamsId = Shader.PropertyToID("_ProbeGridClipParams");
+        private static readonly int ProbeGridDimsId = Shader.PropertyToID("_ProbeGridDims");
+        private static readonly int ProbeGridMaxDataEntriesId = Shader.PropertyToID("_ProbeGridMaxDataEntries");
 
         private static readonly ProfilerMarker s_PrepareFrameDataMarker = new("VividRP.RenderPass.LightGrid.Prepare.FrameData");
-        private static readonly ProfilerMarker s_PrepareSizingMarker = new("VividRP.RenderPass.LightGrid.Prepare.Sizing");
-        private static readonly ProfilerMarker s_PrepareImportMarker = new("VividRP.RenderPass.LightGrid.Prepare.Import");
         private static readonly ProfilerMarker s_PrepareUploadMarker = new("VividRP.RenderPass.LightGrid.Prepare.Upload");
         private static readonly ProfilerMarker s_PrepareContextMarker = new("VividRP.RenderPass.LightGrid.Prepare.Context");
+
+        [SerializeField]
+        private bool m_Use64DepthSlices;
+
+        // Legacy & active RenderGraph resource ports preserved so all .vrdg assets remain 100% compatible.
         [RenderGraphResource(Name = "Depth", Access = AccessFlags.Read)]
         private RenderGraphTexture m_DepthTexture;
 
         [RenderGraphResource(Name = "HZB", Access = AccessFlags.Read)]
         private RenderGraphTexture m_HzbDepthTexture;
 
-        [RenderGraphResource(
-            Name = "DirectionalLights",
-            Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "DirectionalLights", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_DirectionalLightBuffer;
 
-        [RenderGraphResource(
-            Name = "PunctualLights",
-            Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "PunctualLights", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_PunctualLightBuffer;
 
-        [RenderGraphResource( Name = "AreaLights",  Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "AreaLights", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_AreaLightBuffer;
 
         [RenderGraphResource(Name = "ReflectionProbes", Access = AccessFlags.Write)]
@@ -81,24 +103,20 @@ namespace VividRP.Runtime
         [RenderGraphResource(Name = "DecalData", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_DecalDataBuffer;
 
-        [RenderGraphResource( Name = "FiniteLightBounds",Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "FiniteLightBounds", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_FiniteLightBoundBuffer;
 
         [RenderGraphResource(Name = "LightVolumeData", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_LightVolumeDataBuffer;
 
-        [RenderGraphResource(Name = "ScreenSpaceBounds",Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "ScreenSpaceBounds", Access = AccessFlags.Write)]
         [TransientResource]
         private RenderGraphBuffer m_ScreenSpaceBoundsBuffer;
 
-        [RenderGraphResource(
-            Name = "BigTileLightList",
-            Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "BigTileLightList", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_BigTileLightListBuffer;
 
-        [RenderGraphResource(
-            Name = "BigTileVolumetricLightList",
-            Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "BigTileVolumetricLightList", Access = AccessFlags.Write)]
         private RenderGraphBuffer m_BigTileVolumetricLightListBuffer;
 
         [RenderGraphResource(
@@ -113,9 +131,7 @@ namespace VividRP.Runtime
             BindingMode = RenderGraphResourceBindingMode.PassOwnedOverrideable)]
         private RenderGraphBuffer m_LayeredLightListBuffer;
 
-        [RenderGraphResource(
-            Name = "LayeredLightListCounter",
-            Access = AccessFlags.Write)]
+        [RenderGraphResource(Name = "LayeredLightListCounter", Access = AccessFlags.Write)]
         [TransientResource]
         private RenderGraphBuffer m_LayeredLightListCounterBuffer;
 
@@ -125,54 +141,71 @@ namespace VividRP.Runtime
             BindingMode = RenderGraphResourceBindingMode.PassOwnedOverrideable)]
         private RenderGraphBuffer m_LogBaseBuffer;
 
-        private ComputeShader m_ClearLightListsCompute;
-        private ComputeShader m_ClearClusterAtomicIndexCompute;
-        private ComputeShader m_BuildScreenAabbCompute;
-        private ComputeShader m_BuildPerBigTileLightListCompute;
-        private ComputeShader m_BuildPerVoxelLightListCompute;
-        private readonly Matrix4x4[] m_InvScreenProjectionMatrices = new Matrix4x4[2];
-        private readonly Matrix4x4[] m_ScreenProjectionMatrices = new Matrix4x4[2];
-        private readonly Matrix4x4[] m_InvProjectionMatrices = new Matrix4x4[2];
-        private readonly Matrix4x4[] m_ProjectionMatrices = new Matrix4x4[2];
-        private NativeArray<VividLightData.DirectionalLightData> m_DirectionalLightUploadNativeData;
-        private NativeArray<VividLightData.PunctualLightData> m_PunctualLightUploadNativeData;
-        private NativeArray<VividLightData.AreaLightData> m_AreaLightUploadNativeData;
-        private NativeArray<VividLightData.ReflectionProbeData> m_ReflectionProbeUploadNativeData;
-        private NativeArray<VividLightData.DecalClusterData> m_DecalDataUploadNativeData;
-        private NativeArray<VividLightData.SFiniteLightBound> m_FiniteLightBoundUploadNativeData;
-        private NativeArray<VividLightData.LightVolumeData> m_LightVolumeDataUploadNativeData;
-        private NativeArray<uint> m_LayeredOffsetUploadNativeData;
-        private ShaderVariablesLightList m_ShaderVariablesLightListCB;
+        private ComputeShader m_LightGridCompute;
+        private ComputeShader m_ProbeClusterCompute;
+        private int m_ClearArgsKernel = -1;
+        private int m_ViewTransformKernel = -1;
+        private int m_CoarseTileKernel = -1;
+        private int m_Inject32Kernel = -1;
+        private int m_Inject64Kernel = -1;
+        private int m_ClearProbeCounterKernel = -1;
+        private int m_ProbeCluster32Kernel = -1;
+        private int m_ProbeCluster64Kernel = -1;
+
+        // GPU transient / standalone buffers (grow-only, zero steady-state allocations)
+        private GraphicsBuffer m_ViewLightCullProxiesBuffer;
+        private GraphicsBuffer m_ViewLightTileBoundsBuffer;
+        private GraphicsBuffer m_CoarseTileCountsBuffer;
+        private GraphicsBuffer m_CoarseTileIndicesBuffer;
+        private GraphicsBuffer m_ProbeListCounterBuffer;
+        private GraphicsBuffer m_NumCulledProbesGridBuffer;
+        private GraphicsBuffer m_CulledProbeDataGridBuffer;
+
+        // Active frame resident references from VividLightSystem
+        private GraphicsBuffer m_ActiveLocalLightCullBuffer;
+        private GraphicsBuffer m_ActiveLocalLightShadingBuffer;
+        private GraphicsBuffer m_ActiveVisibleLocalSlotsBuffer;
+        private int m_LocalLightTotalCapacity;
+        private int m_LocalLightDynamicBaseSlot;
+
+        private NativeArray<VividLightData.DirectionalLightData> m_DirectionalUploadData;
+        private NativeArray<VividLightData.ReflectionProbeData> m_ReflectionProbeUploadData;
+        private readonly int[] m_LightGridDimsInt4 = new int[4];
+        private readonly int[] m_LightGridCoarseDimsInt4 = new int[4];
+        private readonly int[] m_ProbeGridDimsInt4 = new int[4];
+
+        private Matrix4x4 m_WorldToViewMatrix;
+        private Matrix4x4 m_NonJitteredProjectionMatrix;
+        private Matrix4x4 m_InvNonJitteredProjectionMatrix;
+        private Vector4 m_ClusterZParams;
+
         private int m_DirectionalLightCount;
+        private int m_VisibleLocalLightCount;
+        private int m_ShadowedPunctualCount;
+        private int m_ShadowedAreaCount;
+        private int m_UnshadowedPunctualCount;
+        private int m_UnshadowedAreaCount;
         private int m_PunctualLightCount;
         private int m_AreaLightCount;
         private int m_ReflectionProbeCount;
-        private int m_DecalCount;
-        private int m_FiniteLightCount;
-        private int m_MainDirectionalLightIndex;
-        private int m_LightingWidth;
-        private int m_LightingHeight;
-        private int m_ClusterTileCountX;
-        private int m_ClusterTileCountY;
-        private int m_ClusterTileCount;
-        private int m_ClusterCount;
-        private int m_ClusterBigTileCountX;
-        private int m_ClusterBigTileCountY;
-        private int m_ClusterBigTileCount;
-        private int m_ClusterLightIndexCapacity;
-        private int m_ClusterBigTileLightIndexCapacity;
-        private int m_LayeredOffsetCapacity;
-        private float m_ClusterNearClip;
-        private float m_ClusterFarClip;
-        private float m_ClusterScale;
+        private int m_MainDirectionalLightIndex = -1;
+
+        private int m_LightingWidth = 1;
+        private int m_LightingHeight = 1;
+        private int m_ActiveSliceCount = DefaultClusterSliceCount;
+        private int m_ActiveLog2SliceCount = ClusterLog2SliceCount;
+        private int m_ClusterTileCountX = 1;
+        private int m_ClusterTileCountY = 1;
+        private int m_ClusterCount = 1;
+        private int m_CoarseTileCountX = 1;
+        private int m_CoarseTileCountY = 1;
+        private int m_CulledLightDataCapacity = 1;
+        private int m_CulledProbeDataCapacity = 1;
+        private float m_ClusterNearClip = 0.1f;
+        private float m_ClusterFarClip = 1000.0f;
         private int m_ClusterIsOrthographic;
-        private bool m_SupportsClusteredPunctualLights;
-        private int m_ClearLightListsKernel = -1;
-        private int m_ClearClusterAtomicIndexKernel = -1;
-        private int m_BuildScreenAabbKernel = -1;
-        private int m_BuildPerBigTileLightListKernel = -1;
-        private int m_BuildPerVoxelLightListDepthKernel = -1;
-        private int m_BuildPerVoxelLightListNoDepthKernel = -1;
+        private bool m_SupportsResidentLightGrid;
+        private bool m_SupportsProbeCluster;
 
         public LightGridPass()
         {
@@ -189,605 +222,485 @@ namespace VividRP.Runtime
             m_ScreenSpaceBoundsBuffer = RenderGraphBuffer.CreateStructured("ScreenSpaceBounds", 1, sizeof(float) * 4);
             m_BigTileLightListBuffer = RenderGraphBuffer.CreateStructured("BigTileLightList", 1, sizeof(uint));
             m_BigTileVolumetricLightListBuffer = RenderGraphBuffer.CreateStructured("BigTileVolumetricLightList", 1, sizeof(uint));
-            m_LayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", 1, sizeof(uint));
+            m_LayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", 1, sizeof(uint) * 2);
             m_LayeredLightListBuffer = RenderGraphBuffer.CreateStructured("LayeredLightList", 1, sizeof(uint));
             m_LayeredLightListCounterBuffer = RenderGraphBuffer.CreateStructured("LayeredLightListCounter", 1, sizeof(uint));
             m_LogBaseBuffer = RenderGraphBuffer.CreateStructured("LogBaseBuffer", 1, sizeof(float));
         }
 
-        public override void Prepare(ContextContainer frameData)
+        internal static Vector4 ComputeZParams(float nearClip, float farClip, int sliceCount)
         {
-            Camera camera;
-            VividLightData lightData;
-            int punctualLightCapacity;
-            int areaLightCapacity;
-            int reflectionProbeCapacity;
-            int finiteLightCapacity;
-
-            using (s_PrepareFrameDataMarker.Auto())
-            {
-                var cameraData = frameData.GetOrCreate<VividCameraData>();
-                lightData = frameData.GetOrCreate<VividLightData>();
-                camera = cameraData.camera;
-
-                m_DirectionalLightCount = lightData.directionalLightCount;
-                m_PunctualLightCount = 0;
-                m_AreaLightCount = 0;
-                m_ReflectionProbeCount = lightData.reflectionProbeCount;
-                m_DecalCount = lightData.decalCount;
-                m_FiniteLightCount = m_ReflectionProbeCount + m_DecalCount;
-                m_MainDirectionalLightIndex = lightData.mainDirectionalLightIndex;
-                m_LightingWidth = cameraData.actualWidth > 0 ? cameraData.actualWidth : cameraData.pixelWidth;
-                m_LightingHeight = cameraData.actualHeight > 0 ? cameraData.actualHeight : cameraData.pixelHeight;
-                punctualLightCapacity = Mathf.Max(lightData.visibleLightCount, 1);
-                areaLightCapacity = punctualLightCapacity;
-                reflectionProbeCapacity = Mathf.Max(m_ReflectionProbeCount, 1);
-                finiteLightCapacity = Mathf.Max(lightData.visibleLightCount + m_ReflectionProbeCount + m_DecalCount, 1);
-
-                if (m_LightingWidth <= 0)
-                    m_LightingWidth = Mathf.Max(1, Screen.width);
-
-                if (m_LightingHeight <= 0)
-                    m_LightingHeight = Mathf.Max(1, Screen.height);
-            }
-
-            using (s_PrepareSizingMarker.Auto())
-            {
-                m_DepthTexture.Resize(m_LightingWidth, m_LightingHeight);
-                m_ClusterTileCountX = Mathf.Max(1, Mathf.CeilToInt(m_LightingWidth / (float)ClusterTileSize));
-                m_ClusterTileCountY = Mathf.Max(1, Mathf.CeilToInt(m_LightingHeight / (float)ClusterTileSize));
-                m_ClusterTileCount = Mathf.Max(1, m_ClusterTileCountX * m_ClusterTileCountY);
-                m_ClusterCount = Mathf.Max(1, m_ClusterTileCount * ClusterSliceCount * MaxViews);
-                m_ClusterBigTileCountX = Mathf.Max(1, Mathf.CeilToInt(m_LightingWidth / (float)ClusterBigTileSize));
-                m_ClusterBigTileCountY = Mathf.Max(1, Mathf.CeilToInt(m_LightingHeight / (float)ClusterBigTileSize));
-                m_ClusterBigTileCount = Mathf.Max(1, m_ClusterBigTileCountX * m_ClusterBigTileCountY * MaxViews);
-                m_ClusterLightIndexCapacity = ComputeClusteredLightListCapacity(
-                    m_ClusterTileCount * MaxViews,
-                    HdrpLightCategoryCount);
-                m_ClusterBigTileLightIndexCapacity = ComputeBigTileLightListCapacity(m_ClusterBigTileCount);
-                m_LayeredOffsetCapacity = ComputeLayeredOffsetCapacity(m_ClusterCount);
-
-                UpdateClusterCameraParameters(camera);
-                UpdateLightListMatrices(camera);
-
-                ResizeStructuredBuffer(m_DirectionalLightBuffer, Mathf.Max(m_DirectionalLightCount, 1), VividLightData.DirectionalLightData.Stride);
-                ResizeStructuredBuffer(m_PunctualLightBuffer, punctualLightCapacity, VividLightData.PunctualLightData.Stride);
-                ResizeStructuredBuffer(m_AreaLightBuffer, areaLightCapacity, VividLightData.AreaLightData.Stride);
-                ResizeStructuredBuffer(m_ReflectionProbeBuffer, reflectionProbeCapacity, VividLightData.ReflectionProbeData.Stride);
-                ResizeStructuredBuffer(m_DecalDataBuffer, Mathf.Max(m_DecalCount, 1), VividLightData.DecalClusterData.Stride);
-                ResizeStructuredBuffer(m_FiniteLightBoundBuffer, finiteLightCapacity, VividLightData.SFiniteLightBound.Stride);
-                ResizeStructuredBuffer(m_LightVolumeDataBuffer, finiteLightCapacity, VividLightData.LightVolumeData.Stride);
-                ResizeStructuredBuffer(m_ScreenSpaceBoundsBuffer, Mathf.Max(finiteLightCapacity * 2, 1), sizeof(float) * 4);
-                ResizeStructuredBuffer(m_BigTileLightListBuffer, Mathf.Max(m_ClusterBigTileLightIndexCapacity, 1), sizeof(uint));
-                ResizeStructuredBuffer(m_BigTileVolumetricLightListBuffer, Mathf.Max(m_ClusterBigTileLightIndexCapacity, 1), sizeof(uint));
-                ResizeStructuredBuffer(m_LayeredOffsetBuffer, Mathf.Max(m_LayeredOffsetCapacity, 1), sizeof(uint));
-                ResizeStructuredBuffer(m_LayeredLightListBuffer, Mathf.Max(m_ClusterLightIndexCapacity, 1), sizeof(uint));
-                ResizeStructuredBuffer(m_LayeredLightListCounterBuffer, 1, sizeof(uint));
-                ResizeStructuredBuffer(m_LogBaseBuffer, Mathf.Max(m_ClusterTileCount, 1), sizeof(float));
-                EnsureLightGridUploadCapacity(
-                    punctualLightCapacity,
-                    areaLightCapacity,
-                    reflectionProbeCapacity,
-                    finiteLightCapacity);
-            }
-
-            using (s_PrepareImportMarker.Auto())
-            {
-                EnsureImportedBuffers();
-            }
-
-            using (s_PrepareUploadMarker.Auto())
-            {
-                lightData.CompleteLightGridPrepare();
-
-                m_PunctualLightCount = lightData.punctualLightCount;
-                m_AreaLightCount = lightData.areaLightCount;
-                m_ReflectionProbeCount = lightData.reflectionProbeCount;
-                m_FiniteLightCount = m_PunctualLightCount + m_AreaLightCount + m_ReflectionProbeCount + m_DecalCount;
-
-                UploadLightData(lightData, camera);
-            }
-
-            using (s_PrepareContextMarker.Auto())
-            {
-                m_SupportsClusteredPunctualLights = CanBuildClusteredLights();
-                UpdateShaderVariablesLightListConstantBuffer();
-                UpdateClusteredLightingFrameData(frameData);
-            }
+            float n = Mathf.Max(nearClip, 0.01f);
+            float f = Mathf.Max(farClip, n + 0.01f);
+            float s = Mathf.Max(sliceCount, 1);
+            float expRange = Mathf.Pow(2.0f, ClusterDistributionExponent) - 1.0f;
+            float x = expRange / (f - n);
+            float y = 1.0f - n * x;
+            float z = s / ClusterDistributionExponent;
+            float invZ = ClusterDistributionExponent / s;
+            return new Vector4(x, y, z, invZ);
         }
 
         public override void Create()
         {
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
-            m_ClearLightListsCompute = resources?.ClearLightListsCompute;
-            m_ClearClusterAtomicIndexCompute = resources?.ClearClusterAtomicIndexCompute;
-            m_BuildScreenAabbCompute = resources?.BuildScreenAABBCompute;
-            m_BuildPerBigTileLightListCompute = resources?.BuildPerBigTileLightListCompute;
-            m_BuildPerVoxelLightListCompute = resources?.BuildPerVoxelLightListCompute;
+            m_LightGridCompute = resources?.VividLightGridCompute;
+            m_ProbeClusterCompute = resources?.VividReflectionProbeClusterCompute;
 
-            if (m_ClearLightListsCompute == null
-                || m_ClearClusterAtomicIndexCompute == null
-                || m_BuildScreenAabbCompute == null
-                || m_BuildPerBigTileLightListCompute == null
-                || m_BuildPerVoxelLightListCompute == null)
+            m_ClearArgsKernel = -1;
+            m_ViewTransformKernel = -1;
+            m_CoarseTileKernel = -1;
+            m_Inject32Kernel = -1;
+            m_Inject64Kernel = -1;
+            m_ClearProbeCounterKernel = -1;
+            m_ProbeCluster32Kernel = -1;
+            m_ProbeCluster64Kernel = -1;
+
+            if (m_LightGridCompute != null)
             {
-                Debug.LogWarning("[VividRP] Missing one or more HDRP clustered light culling compute shaders. Clustered punctual lighting will be disabled.");
-                return;
+                try
+                {
+                    m_ClearArgsKernel = m_LightGridCompute.FindKernel("ClearLightGridArgs");
+                    m_ViewTransformKernel = m_LightGridCompute.FindKernel("LightGridViewTransformAndBounds");
+                    m_CoarseTileKernel = m_LightGridCompute.FindKernel("LightGridCoarseTileBinning");
+                    m_Inject32Kernel = m_LightGridCompute.FindKernel("LightGridTileWaveInject32");
+                    m_Inject64Kernel = m_LightGridCompute.FindKernel("LightGridTileWaveInject64");
+                }
+                catch (ArgumentException)
+                {
+                    Debug.LogWarning("[VividRP] Failed to resolve one or more VividLightGrid compute kernels.");
+                    m_LightGridCompute = null;
+                }
             }
 
-            try
+            if (m_ProbeClusterCompute != null)
             {
-                m_ClearLightListsKernel = m_ClearLightListsCompute.FindKernel("ClearList");
-                m_ClearClusterAtomicIndexKernel = m_ClearClusterAtomicIndexCompute.FindKernel("ClearAtomic");
-                m_BuildScreenAabbKernel = m_BuildScreenAabbCompute.FindKernel("main");
-                m_BuildPerBigTileLightListKernel = m_BuildPerBigTileLightListCompute.FindKernel("BigTileLightListGen");
-                m_BuildPerVoxelLightListDepthKernel = m_BuildPerVoxelLightListCompute.FindKernel("TileLightListGen_DepthRT_SrcBigTile");
-                m_BuildPerVoxelLightListNoDepthKernel = m_BuildPerVoxelLightListCompute.FindKernel("TileLightListGen_NoDepthRT_SrcBigTile");
+                try
+                {
+                    m_ClearProbeCounterKernel = m_ProbeClusterCompute.FindKernel("ClearProbeGridCounter");
+                    m_ProbeCluster32Kernel = m_ProbeClusterCompute.FindKernel("BuildProbeCluster32");
+                    m_ProbeCluster64Kernel = m_ProbeClusterCompute.FindKernel("BuildProbeCluster64");
+                }
+                catch (ArgumentException)
+                {
+                    Debug.LogWarning("[VividRP] Failed to resolve one or more VividReflectionProbeCluster compute kernels.");
+                    m_ProbeClusterCompute = null;
+                }
             }
-            catch (ArgumentException)
+        }
+
+        public override void Prepare(ContextContainer frameData)
+        {
+            VividCameraData cameraData;
+            VividLightData legacyLightData;
+            Camera camera;
+
+            using (s_PrepareFrameDataMarker.Auto())
             {
-                Debug.LogWarning("[VividRP] Could not find one or more HDRP clustered light list kernels. Clustered punctual lighting will be disabled.");
-                m_ClearLightListsCompute = null;
-                m_ClearClusterAtomicIndexCompute = null;
-                m_BuildScreenAabbCompute = null;
-                m_BuildPerBigTileLightListCompute = null;
-                m_BuildPerVoxelLightListCompute = null;
-                m_ClearLightListsKernel = -1;
-                m_ClearClusterAtomicIndexKernel = -1;
-                m_BuildScreenAabbKernel = -1;
-                m_BuildPerBigTileLightListKernel = -1;
-                m_BuildPerVoxelLightListDepthKernel = -1;
-                m_BuildPerVoxelLightListNoDepthKernel = -1;
+                cameraData = frameData.GetOrCreate<VividCameraData>();
+                legacyLightData = frameData.GetOrCreate<VividLightData>();
+                camera = cameraData.camera;
+
+                m_LightingWidth = cameraData.actualWidth > 0 ? cameraData.actualWidth : cameraData.pixelWidth;
+                m_LightingHeight = cameraData.actualHeight > 0 ? cameraData.actualHeight : cameraData.pixelHeight;
+                if (m_LightingWidth <= 0) m_LightingWidth = Mathf.Max(1, Screen.width);
+                if (m_LightingHeight <= 0) m_LightingHeight = Mathf.Max(1, Screen.height);
+
+                m_ActiveSliceCount = m_Use64DepthSlices ? HighClusterSliceCount : DefaultClusterSliceCount;
+                m_ActiveLog2SliceCount = m_Use64DepthSlices ? 6 : 5;
+                m_ClusterTileCountX = Mathf.Max(1, Mathf.CeilToInt(m_LightingWidth / (float)ClusterTileSize));
+                m_ClusterTileCountY = Mathf.Max(1, Mathf.CeilToInt(m_LightingHeight / (float)ClusterTileSize));
+                m_ClusterCount = Mathf.Max(1, m_ClusterTileCountX * m_ClusterTileCountY * m_ActiveSliceCount);
+                m_CoarseTileCountX = Mathf.Max(1, Mathf.CeilToInt(m_ClusterTileCountX * 0.5f));
+                m_CoarseTileCountY = Mathf.Max(1, Mathf.CeilToInt(m_ClusterTileCountY * 0.5f));
+                m_CulledLightDataCapacity = Mathf.Max(256, m_ClusterCount * AvgLightsPerClusterCapacity);
+                m_CulledProbeDataCapacity = Mathf.Max(64, m_ClusterCount * AvgProbesPerClusterCapacity);
+
+                m_ClusterNearClip = Mathf.Max(camera != null ? camera.nearClipPlane : 0.1f, 0.01f);
+                m_ClusterFarClip = Mathf.Max(camera != null ? camera.farClipPlane : 1000.0f, m_ClusterNearClip + 0.01f);
+                m_ClusterIsOrthographic = camera != null && camera.orthographic ? 1 : 0;
+                m_ClusterZParams = ComputeZParams(m_ClusterNearClip, m_ClusterFarClip, m_ActiveSliceCount);
+
+                // Use Unity's standard Y-up non-jittered projection matrix (not GPU Y-flipped) to match
+                // ComputeWorldSpacePosition / DeferredLit pixelCoord convention across all graphics APIs.
+                m_WorldToViewMatrix = camera != null ? camera.worldToCameraMatrix : Matrix4x4.identity;
+                if (camera != null)
+                {
+                    m_NonJitteredProjectionMatrix = cameraData.nonJitteredProjectionMatrix != Matrix4x4.zero
+                        ? cameraData.nonJitteredProjectionMatrix
+                        : camera.nonJitteredProjectionMatrix;
+                }
+                else
+                {
+                    float aspect = m_LightingWidth / (float)Mathf.Max(1, m_LightingHeight);
+                    m_NonJitteredProjectionMatrix = Matrix4x4.Perspective(60.0f, aspect, m_ClusterNearClip, m_ClusterFarClip);
+                }
+                m_InvNonJitteredProjectionMatrix = m_NonJitteredProjectionMatrix.inverse;
+
+                m_DepthTexture.Resize(m_LightingWidth, m_LightingHeight);
+            }
+
+            VividLightCameraCullState cullState = null;
+            using (s_PrepareUploadMarker.Auto())
+            {
+                bool hasCullState = VividLightSystem.CompleteCullForCamera(
+                    camera,
+                    cameraData.frameIndex,
+                    out cullState,
+                    uploadGpuIndexBuffers: true);
+
+                VividLightScene scene = VividLightSystem.Scene;
+                VividLightSceneBufferSet bufferSet = VividLightSystem.BufferSet;
+
+                if (hasCullState && scene != null && bufferSet != null
+                    && bufferSet.LocalLightCullBuffer != null && bufferSet.LocalLightCullBuffer.IsValid()
+                    && bufferSet.LocalLightShadingBuffer != null && bufferSet.LocalLightShadingBuffer.IsValid())
+                {
+                    VividLightCameraCullSummary summary = cullState.Summary;
+                    m_ActiveLocalLightCullBuffer = bufferSet.LocalLightCullBuffer;
+                    m_ActiveLocalLightShadingBuffer = bufferSet.LocalLightShadingBuffer;
+                    m_ActiveVisibleLocalSlotsBuffer = cullState.VisibleLocalLightSlotsBuffer;
+                    m_LocalLightTotalCapacity = scene.TotalCapacity;
+                    m_LocalLightDynamicBaseSlot = scene.DynamicBaseSlot;
+
+                    m_VisibleLocalLightCount = summary.VisibleLocalLightCount;
+                    m_ShadowedPunctualCount = summary.ShadowedPunctualCount;
+                    m_ShadowedAreaCount = summary.ShadowedAreaCount;
+                    m_UnshadowedPunctualCount = summary.UnshadowedPunctualCount;
+                    m_UnshadowedAreaCount = summary.UnshadowedAreaCount;
+                    m_PunctualLightCount = summary.PunctualTotalCount;
+                    m_AreaLightCount = summary.AreaTotalCount;
+
+                    m_DirectionalLightCount = cullState.VisibleDirectionalLightCount;
+                    m_MainDirectionalLightIndex = cullState.MainDirectionalLightIndex;
+                }
+                else
+                {
+                    m_ActiveLocalLightCullBuffer = null;
+                    m_ActiveLocalLightShadingBuffer = null;
+                    m_ActiveVisibleLocalSlotsBuffer = null;
+                    m_LocalLightTotalCapacity = 0;
+                    m_LocalLightDynamicBaseSlot = 0;
+                    m_VisibleLocalLightCount = 0;
+                    m_ShadowedPunctualCount = 0;
+                    m_ShadowedAreaCount = 0;
+                    m_UnshadowedPunctualCount = 0;
+                    m_UnshadowedAreaCount = 0;
+                    m_PunctualLightCount = 0;
+                    m_AreaLightCount = 0;
+                    m_DirectionalLightCount = legacyLightData.directionalLightCount;
+                    m_MainDirectionalLightIndex = legacyLightData.mainDirectionalLightIndex;
+                }
+
+                m_ReflectionProbeCount = legacyLightData.reflectionProbeCount;
+
+                // Size active RenderGraph buffers (legacy compatibility ports remain 1-element placeholders with 0 upload cost)
+                ResizeStructuredBuffer(m_DirectionalLightBuffer, Mathf.Max(m_DirectionalLightCount, 1), VividLightData.DirectionalLightData.Stride);
+                ResizeStructuredBuffer(m_ReflectionProbeBuffer, Mathf.Max(m_ReflectionProbeCount, 1), VividLightData.ReflectionProbeData.Stride);
+                ResizeStructuredBuffer(m_LayeredOffsetBuffer, m_ClusterCount, sizeof(uint) * 2);
+                ResizeStructuredBuffer(m_LayeredLightListBuffer, m_CulledLightDataCapacity, sizeof(uint));
+                ResizeStructuredBuffer(m_LayeredLightListCounterBuffer, 1, sizeof(uint));
+
+                EnsureImportedBuffers();
+                EnsureInternalGpuBuffers();
+
+                // Upload ONLY tiny per-camera directional lights (1-4 * 64B) & reflection probes (0-16).
+                // ZERO punctual/area/bounds/volume/decal buffer uploads!
+                UploadPerCameraDirectionalLights(cullState, legacyLightData, camera);
+                UploadReflectionProbes(legacyLightData);
+            }
+
+            using (s_PrepareContextMarker.Auto())
+            {
+                m_SupportsResidentLightGrid = HasValidLightGridKernels()
+                    && m_ActiveLocalLightCullBuffer != null
+                    && m_ActiveLocalLightShadingBuffer != null
+                    && m_ActiveVisibleLocalSlotsBuffer != null;
+                m_SupportsProbeCluster = HasValidProbeClusterKernels()
+                    && m_ReflectionProbeCount > 0
+                    && m_ReflectionProbeBuffer?.ImportedGraphicsBuffer != null;
+
+                UpdateClusteredLightingFrameData(frameData);
             }
         }
 
         public override void Record(ComputePassContext context)
         {
-            if (m_ClearLightListsCompute == null
-                || m_ClearClusterAtomicIndexCompute == null
-                || m_BuildScreenAabbCompute == null
-                || m_BuildPerBigTileLightListCompute == null
-                || m_BuildPerVoxelLightListCompute == null)
-            {
-                return;
-            }
-
             using (new ProfilingScope(context.cmd, profilingSampler))
             {
-                var hasDepthTexture = m_DepthTexture != null && m_DepthTexture.innerHandle.IsValid();
-                var hasHzbTexture = HasUsableHzbTexture();
-                var canUseDepthBackplane = hasDepthTexture && hasHzbTexture;
-                var canBuildClusteredLights = m_SupportsClusteredPunctualLights
-                    && ((canUseDepthBackplane && m_BuildPerVoxelLightListDepthKernel >= 0)
-                        || m_BuildPerVoxelLightListNoDepthKernel >= 0);
+                if (m_SupportsResidentLightGrid && m_VisibleLocalLightCount > 0)
+                {
+                    RecordResidentLightGrid(context.cmd);
+                }
 
-                if (!canBuildClusteredLights)
-                    return;
-
-                DispatchClearLightLists(context.cmd);
-                DispatchScreenSpaceAabb(context.cmd, canUseDepthBackplane);
-                DispatchBigTilePrepass(context.cmd, canUseDepthBackplane);
-                DispatchClearClusterAtomicIndex(context.cmd);
-                DispatchClusteredLightList(context.cmd, canUseDepthBackplane);
+                if (m_SupportsProbeCluster && m_ReflectionProbeCount > 0)
+                {
+                    RecordReflectionProbeCluster(context.cmd);
+                }
             }
         }
 
         public override void Dispose()
         {
             ReleaseImportedBuffers();
-            m_ClearLightListsCompute = null;
-            m_ClearClusterAtomicIndexCompute = null;
-            m_BuildScreenAabbCompute = null;
-            m_BuildPerBigTileLightListCompute = null;
-            m_BuildPerVoxelLightListCompute = null;
-            m_ShaderVariablesLightListCB = default;
-            m_DirectionalLightCount = 0;
-            m_PunctualLightCount = 0;
-            m_AreaLightCount = 0;
-            m_ReflectionProbeCount = 0;
-            m_DecalCount = 0;
-            m_FiniteLightCount = 0;
-            m_MainDirectionalLightIndex = -1;
-            m_LightingWidth = 0;
-            m_LightingHeight = 0;
-            m_ClusterTileCountX = 0;
-            m_ClusterTileCountY = 0;
-            m_ClusterTileCount = 0;
-            m_ClusterCount = 0;
-            m_ClusterBigTileCountX = 0;
-            m_ClusterBigTileCountY = 0;
-            m_ClusterBigTileCount = 0;
-            m_ClusterLightIndexCapacity = 0;
-            m_ClusterBigTileLightIndexCapacity = 0;
-            m_LayeredOffsetCapacity = 0;
-            m_ClusterNearClip = 0.0f;
-            m_ClusterFarClip = 0.0f;
-            m_ClusterScale = 0.0f;
-            m_ClusterIsOrthographic = 0;
-            m_SupportsClusteredPunctualLights = false;
-            m_ClearLightListsKernel = -1;
-            m_ClearClusterAtomicIndexKernel = -1;
-            m_BuildScreenAabbKernel = -1;
-            m_BuildPerBigTileLightListKernel = -1;
-            m_BuildPerVoxelLightListDepthKernel = -1;
-            m_BuildPerVoxelLightListNoDepthKernel = -1;
-            DisposeNativeUploadData(ref m_DirectionalLightUploadNativeData);
-            DisposeNativeUploadData(ref m_PunctualLightUploadNativeData);
-            DisposeNativeUploadData(ref m_AreaLightUploadNativeData);
-            DisposeNativeUploadData(ref m_ReflectionProbeUploadNativeData);
-            DisposeNativeUploadData(ref m_DecalDataUploadNativeData);
-            DisposeNativeUploadData(ref m_FiniteLightBoundUploadNativeData);
-            DisposeNativeUploadData(ref m_LightVolumeDataUploadNativeData);
-            DisposeNativeUploadData(ref m_LayeredOffsetUploadNativeData);
+            DisposeBuffer(ref m_ViewLightCullProxiesBuffer);
+            DisposeBuffer(ref m_ViewLightTileBoundsBuffer);
+            DisposeBuffer(ref m_CoarseTileCountsBuffer);
+            DisposeBuffer(ref m_CoarseTileIndicesBuffer);
+            DisposeBuffer(ref m_ProbeListCounterBuffer);
+            DisposeBuffer(ref m_NumCulledProbesGridBuffer);
+            DisposeBuffer(ref m_CulledProbeDataGridBuffer);
+            DisposeNative(ref m_DirectionalUploadData);
+            DisposeNative(ref m_ReflectionProbeUploadData);
+
+            m_ActiveLocalLightCullBuffer = null;
+            m_ActiveLocalLightShadingBuffer = null;
+            m_ActiveVisibleLocalSlotsBuffer = null;
+            m_LightGridCompute = null;
+            m_ProbeClusterCompute = null;
         }
 
-        private void DispatchClearLightLists(ComputeCommandBuffer cmd)
+        private void RecordResidentLightGrid(ComputeCommandBuffer cmd)
         {
-            DispatchClearLightList(cmd, m_BigTileLightListBuffer);
-            DispatchClearLightList(cmd, m_BigTileVolumetricLightListBuffer);
-        }
+            bool useCoarse = m_VisibleLocalLightCount > CoarseTileBinningThreshold;
+            int totalCoarseTiles = m_CoarseTileCountX * m_CoarseTileCountY;
 
-        private void DispatchClearLightList(ComputeCommandBuffer cmd, RenderGraphBuffer buffer)
-        {
-            if (buffer == null || buffer.desc == null)
-                return;
+            m_LightGridDimsInt4[0] = m_ClusterTileCountX;
+            m_LightGridDimsInt4[1] = m_ClusterTileCountY;
+            m_LightGridDimsInt4[2] = m_ActiveSliceCount;
+            m_LightGridDimsInt4[3] = m_VisibleLocalLightCount;
 
-            cmd.SetComputeBufferParam(m_ClearLightListsCompute, m_ClearLightListsKernel, LightListToClearId, buffer.innerHandle);
+            m_LightGridCoarseDimsInt4[0] = m_CoarseTileCountX;
+            m_LightGridCoarseDimsInt4[1] = m_CoarseTileCountY;
+            m_LightGridCoarseDimsInt4[2] = useCoarse ? 1 : 0;
+            m_LightGridCoarseDimsInt4[3] = m_CulledLightDataCapacity;
 
-            var remainingGroupCount = Mathf.CeilToInt(buffer.desc.Count / (float)ClearLightListThreadGroupSize);
-            var dispatchOffset = 0;
-            while (remainingGroupCount > 0)
+            cmd.SetComputeMatrixParam(m_LightGridCompute, LightGridWorldToViewId, m_WorldToViewMatrix);
+            cmd.SetComputeMatrixParam(m_LightGridCompute, LightGridProjectionId, m_NonJitteredProjectionMatrix);
+            cmd.SetComputeMatrixParam(m_LightGridCompute, LightGridInvProjectionId, m_InvNonJitteredProjectionMatrix);
+            cmd.SetComputeVectorParam(m_LightGridCompute, LightGridZParamsId, m_ClusterZParams);
+            cmd.SetComputeVectorParam(
+                m_LightGridCompute,
+                LightGridScreenSizeId,
+                new Vector4(m_LightingWidth, m_LightingHeight, 1.0f / Mathf.Max(1, m_LightingWidth), 1.0f / Mathf.Max(1, m_LightingHeight)));
+            cmd.SetComputeVectorParam(
+                m_LightGridCompute,
+                LightGridClipParamsId,
+                new Vector4(m_ClusterNearClip, m_ClusterFarClip, ClusterTileSize, m_ClusterIsOrthographic));
+            cmd.SetComputeIntParams(m_LightGridCompute, LightGridDimsId, m_LightGridDimsInt4);
+            cmd.SetComputeIntParams(m_LightGridCompute, LightGridCoarseDimsId, m_LightGridCoarseDimsInt4);
+
+            // 1. Clear atomic counter (+ coarse tile counts when adaptive binning active)
+            cmd.SetComputeBufferParam(m_LightGridCompute, m_ClearArgsKernel, CulledLightListCounterRWId, m_LayeredLightListCounterBuffer.innerHandle);
+            cmd.SetComputeBufferParam(m_LightGridCompute, m_ClearArgsKernel, CoarseTileLightCountsRWId, m_CoarseTileCountsBuffer);
+            int clearGroups = useCoarse ? CoreUtils.DivRoundUp(totalCoarseTiles, ThreadGroupSize64) : 1;
+            cmd.DispatchCompute(m_LightGridCompute, m_ClearArgsKernel, Mathf.Max(1, clearGroups), 1, 1);
+
+            // 2. GPU World->View Transform & Tight ScreenTileAABB / Z-Slice bounds
+            cmd.SetComputeBufferParam(m_LightGridCompute, m_ViewTransformKernel, LocalLightCullDataId, m_ActiveLocalLightCullBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, m_ViewTransformKernel, VisibleLocalLightSlotsId, m_ActiveVisibleLocalSlotsBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, m_ViewTransformKernel, ViewLightCullProxiesRWId, m_ViewLightCullProxiesBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, m_ViewTransformKernel, ViewLightTileBoundsRWId, m_ViewLightTileBoundsBuffer);
+            int viewTransformGroups = CoreUtils.DivRoundUp(m_VisibleLocalLightCount, ThreadGroupSize64);
+            cmd.DispatchCompute(m_LightGridCompute, m_ViewTransformKernel, Mathf.Max(1, viewTransformGroups), 1, 1);
+
+            // 3. Adaptive 64x64 Coarse Tile Order-Preserving Binning (only when >64 visible lights)
+            if (useCoarse)
             {
-                var currentGroupCount = Mathf.Min(remainingGroupCount, MaxClearLightListDispatchGroups);
-                cmd.SetComputeVectorParam(
-                    m_ClearLightListsCompute,
-                    LightListEntriesAndOffsetId,
-                    new Vector4(buffer.desc.Count, dispatchOffset, 0.0f, 0.0f));
-                cmd.DispatchCompute(m_ClearLightListsCompute, m_ClearLightListsKernel, currentGroupCount, 1, 1);
-                remainingGroupCount -= currentGroupCount;
-                dispatchOffset += currentGroupCount * ClearLightListThreadGroupSize;
-            }
-        }
-
-        private void DispatchScreenSpaceAabb(ComputeCommandBuffer cmd,bool hasDepthTexture)
-        {
-            BindSharedLightLoopConstants(cmd, m_BuildScreenAabbCompute, hasDepthTexture);
-            cmd.SetComputeBufferParam(m_BuildScreenAabbCompute, m_BuildScreenAabbKernel, FiniteLightBoundsId, m_FiniteLightBoundBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildScreenAabbCompute, m_BuildScreenAabbKernel, ScreenSpaceBoundsId, m_ScreenSpaceBoundsBuffer.innerHandle);
-            PushShaderVariablesLightList(cmd, m_BuildScreenAabbCompute);
-            cmd.DispatchCompute(
-                m_BuildScreenAabbCompute,
-                m_BuildScreenAabbKernel,
-                Mathf.Max(1, Mathf.CeilToInt(m_FiniteLightCount / (float)LightsPerScreenAabbGroup)),
-                MaxViews,
-                1);
-        }
-
-        private void DispatchBigTilePrepass(ComputeCommandBuffer cmd,bool hasDepthTexture)
-        {
-            BindSharedLightLoopConstants(cmd, m_BuildPerBigTileLightListCompute, hasDepthTexture);
-            cmd.SetComputeBufferParam(m_BuildPerBigTileLightListCompute, m_BuildPerBigTileLightListKernel, ScreenSpaceBoundsId, m_ScreenSpaceBoundsBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerBigTileLightListCompute, m_BuildPerBigTileLightListKernel, LightVolumeDataId, m_LightVolumeDataBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerBigTileLightListCompute, m_BuildPerBigTileLightListKernel, FiniteLightBoundsId, m_FiniteLightBoundBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerBigTileLightListCompute, m_BuildPerBigTileLightListKernel, PackedBigTileLightListId, m_BigTileLightListBuffer.innerHandle);
-            cmd.SetComputeBufferParam(
-                m_BuildPerBigTileLightListCompute,
-                m_BuildPerBigTileLightListKernel,
-                BigTileVolumetricLightListId,
-                m_BigTileVolumetricLightListBuffer.innerHandle);
-            PushShaderVariablesLightList(cmd, m_BuildPerBigTileLightListCompute);
-            cmd.DispatchCompute(
-                m_BuildPerBigTileLightListCompute,
-                m_BuildPerBigTileLightListKernel,
-                m_ClusterBigTileCountX,
-                m_ClusterBigTileCountY,
-                MaxViews);
-        }
-
-        private void DispatchClearClusterAtomicIndex(ComputeCommandBuffer cmd)
-        {
-            if (m_ClearClusterAtomicIndexCompute == null || m_ClearClusterAtomicIndexKernel < 0)
-                return;
-
-            cmd.SetComputeBufferParam(
-                m_ClearClusterAtomicIndexCompute,
-                m_ClearClusterAtomicIndexKernel,
-                LayeredLightListCounterId,
-                m_LayeredLightListCounterBuffer.innerHandle);
-            cmd.DispatchCompute(m_ClearClusterAtomicIndexCompute, m_ClearClusterAtomicIndexKernel, 1, 1, 1);
-        }
-
-        private void DispatchClusteredLightList(ComputeCommandBuffer cmd, bool hasDepthTexture)
-        {
-            var kernel = hasDepthTexture ? m_BuildPerVoxelLightListDepthKernel : m_BuildPerVoxelLightListNoDepthKernel;
-            if (kernel < 0)
-                return;
-
-            BindSharedLightLoopConstants(cmd, m_BuildPerVoxelLightListCompute, hasDepthTexture);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, ScreenSpaceBoundsId, m_ScreenSpaceBoundsBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, LightVolumeDataId, m_LightVolumeDataBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, FiniteLightBoundsId, m_FiniteLightBoundBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, BigTileLightListId, m_BigTileLightListBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, LayeredLightListId, m_LayeredLightListBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, LayeredOffsetId, m_LayeredOffsetBuffer.innerHandle);
-            cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, LayeredLightListCounterId, m_LayeredLightListCounterBuffer.innerHandle);
-            PushShaderVariablesLightList(cmd, m_BuildPerVoxelLightListCompute);
-
-            if (hasDepthTexture)
-            {
-                cmd.SetComputeBufferParam(m_BuildPerVoxelLightListCompute, kernel, LogBaseBufferId, m_LogBaseBuffer.innerHandle);
-                cmd.SetComputeTextureParam(m_BuildPerVoxelLightListCompute, kernel, DepthTextureId, m_DepthTexture.innerHandle);
-                cmd.SetComputeTextureParam(m_BuildPerVoxelLightListCompute, kernel, HzbDepthTextureId, m_HzbDepthTexture.innerHandle);
+                cmd.SetComputeBufferParam(m_LightGridCompute, m_CoarseTileKernel, ViewLightTileBoundsId, m_ViewLightTileBoundsBuffer);
+                cmd.SetComputeBufferParam(m_LightGridCompute, m_CoarseTileKernel, CoarseTileLightCountsRWId, m_CoarseTileCountsBuffer);
+                cmd.SetComputeBufferParam(m_LightGridCompute, m_CoarseTileKernel, CoarseTileLightIndicesRWId, m_CoarseTileIndicesBuffer);
+                cmd.DispatchCompute(m_LightGridCompute, m_CoarseTileKernel, m_CoarseTileCountX, m_CoarseTileCountY, 1);
             }
 
-            cmd.DispatchCompute(
-                m_BuildPerVoxelLightListCompute,
-                kernel,
-                m_ClusterTileCountX,
-                m_ClusterTileCountY,
-                MaxViews);
+            // 4. SM6 Tile-Wave Single-Pass LDS Compaction (1 ThreadGroup = 1 32x32 Tile x 32/64 Z-Slices)
+            int injectKernel = m_Use64DepthSlices ? m_Inject64Kernel : m_Inject32Kernel;
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, ViewLightCullProxiesId, m_ViewLightCullProxiesBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, ViewLightTileBoundsId, m_ViewLightTileBoundsBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, CoarseTileLightCountsId, m_CoarseTileCountsBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, CoarseTileLightIndicesId, m_CoarseTileIndicesBuffer);
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, CulledLightListCounterRWId, m_LayeredLightListCounterBuffer.innerHandle);
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, NumCulledLightsGridRWId, m_LayeredOffsetBuffer.innerHandle);
+            cmd.SetComputeBufferParam(m_LightGridCompute, injectKernel, CulledLightDataGridRWId, m_LayeredLightListBuffer.innerHandle);
+            cmd.DispatchCompute(m_LightGridCompute, injectKernel, m_ClusterTileCountX, m_ClusterTileCountY, 1);
         }
 
-        private void BindSharedLightLoopConstants(ComputeCommandBuffer cmd, ComputeShader computeShader, bool enableLogBaseBuffer)
+        private void RecordReflectionProbeCluster(ComputeCommandBuffer cmd)
         {
-            cmd.SetComputeFloatParam(computeShader, ClusterScaleId, m_ClusterScale);
-            cmd.SetComputeFloatParam(computeShader, ClusterBaseId, ClusterLogBase);
-            cmd.SetComputeFloatParam(computeShader, NearPlaneId, m_ClusterNearClip);
-            cmd.SetComputeFloatParam(computeShader, FarPlaneId, m_ClusterFarClip);
-            cmd.SetComputeIntParam(computeShader, Log2NumClustersId, ClusterLog2SliceCount);
-            cmd.SetComputeIntParam(computeShader, IsLogBaseBufferEnabledId, enableLogBaseBuffer ? 1 : 0);
-            cmd.SetComputeIntParam(computeShader, NumTileClusteredXId, m_ClusterTileCountX);
-            cmd.SetComputeIntParam(computeShader, NumTileClusteredYId, m_ClusterTileCountY);
+            m_ProbeGridDimsInt4[0] = m_ClusterTileCountX;
+            m_ProbeGridDimsInt4[1] = m_ClusterTileCountY;
+            m_ProbeGridDimsInt4[2] = m_ActiveSliceCount;
+            m_ProbeGridDimsInt4[3] = m_ReflectionProbeCount;
+
+            cmd.SetComputeMatrixParam(m_ProbeClusterCompute, ProbeGridWorldToViewId, m_WorldToViewMatrix);
+            cmd.SetComputeMatrixParam(m_ProbeClusterCompute, ProbeGridInvProjectionId, m_InvNonJitteredProjectionMatrix);
+            cmd.SetComputeVectorParam(m_ProbeClusterCompute, ProbeGridZParamsId, m_ClusterZParams);
+            cmd.SetComputeVectorParam(
+                m_ProbeClusterCompute,
+                ProbeGridScreenSizeId,
+                new Vector4(m_LightingWidth, m_LightingHeight, 1.0f / Mathf.Max(1, m_LightingWidth), 1.0f / Mathf.Max(1, m_LightingHeight)));
+            cmd.SetComputeVectorParam(
+                m_ProbeClusterCompute,
+                ProbeGridClipParamsId,
+                new Vector4(m_ClusterNearClip, m_ClusterFarClip, ClusterTileSize, m_ClusterIsOrthographic));
+            cmd.SetComputeIntParams(m_ProbeClusterCompute, ProbeGridDimsId, m_ProbeGridDimsInt4);
+            cmd.SetComputeIntParam(m_ProbeClusterCompute, ProbeGridMaxDataEntriesId, m_CulledProbeDataCapacity);
+
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, m_ClearProbeCounterKernel, CulledProbeListCounterRWId, m_ProbeListCounterBuffer);
+            cmd.DispatchCompute(m_ProbeClusterCompute, m_ClearProbeCounterKernel, 1, 1, 1);
+
+            int probeKernel = m_Use64DepthSlices ? m_ProbeCluster64Kernel : m_ProbeCluster32Kernel;
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, ReflectionProbesId, m_ReflectionProbeBuffer.innerHandle);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, CulledProbeListCounterRWId, m_ProbeListCounterBuffer);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, NumCulledProbesGridRWId, m_NumCulledProbesGridBuffer);
+            cmd.SetComputeBufferParam(m_ProbeClusterCompute, probeKernel, CulledProbeDataGridRWId, m_CulledProbeDataGridBuffer);
+            cmd.DispatchCompute(m_ProbeClusterCompute, probeKernel, m_ClusterTileCountX, m_ClusterTileCountY, 1);
         }
 
-        private void UpdateShaderVariablesLightListConstantBuffer()
+        private void UploadPerCameraDirectionalLights(
+            VividLightCameraCullState cullState,
+            VividLightData legacyLightData,
+            Camera camera)
         {
-            m_ShaderVariablesLightListCB.g_mInvScrProjectionArr0 = m_InvScreenProjectionMatrices[0];
-            m_ShaderVariablesLightListCB.g_mInvScrProjectionArr1 = m_InvScreenProjectionMatrices[1];
-            m_ShaderVariablesLightListCB.g_mScrProjectionArr0 = m_ScreenProjectionMatrices[0];
-            m_ShaderVariablesLightListCB.g_mScrProjectionArr1 = m_ScreenProjectionMatrices[1];
-            m_ShaderVariablesLightListCB.g_mInvProjectionArr0 = m_InvProjectionMatrices[0];
-            m_ShaderVariablesLightListCB.g_mInvProjectionArr1 = m_InvProjectionMatrices[1];
-            m_ShaderVariablesLightListCB.g_mProjectionArr0 = m_ProjectionMatrices[0];
-            m_ShaderVariablesLightListCB.g_mProjectionArr1 = m_ProjectionMatrices[1];
-            m_ShaderVariablesLightListCB.g_screenSize = new Vector4(
-                m_LightingWidth,
-                m_LightingHeight,
-                1.0f / Mathf.Max(m_LightingWidth, 1),
-                1.0f / Mathf.Max(m_LightingHeight, 1));
-            m_ShaderVariablesLightListCB.g_viDimensions = new ShaderVariablesLightListInt2(m_LightingWidth, m_LightingHeight);
-            m_ShaderVariablesLightListCB.g_iNrVisibLights = m_FiniteLightCount;
-            m_ShaderVariablesLightListCB.g_isOrthographic = (uint)m_ClusterIsOrthographic;
-            m_ShaderVariablesLightListCB.g_BaseFeatureFlags = 0u;
-            m_ShaderVariablesLightListCB.g_iNumSamplesMSAA = 1;
-            m_ShaderVariablesLightListCB._AreaLightIndexShift = (uint)m_PunctualLightCount;
-            m_ShaderVariablesLightListCB._EnvLightIndexShift = (uint)(m_PunctualLightCount + m_AreaLightCount);
-            m_ShaderVariablesLightListCB._DecalIndexShift = (uint)(m_PunctualLightCount + m_AreaLightCount + m_ReflectionProbeCount);
-        }
-
-        private void UpdateDirectionalLightUploadData(VividLightData lightData, Camera camera)
-        {
-            if (lightData == null)
-                return;
-
-            EnsureNativeUploadCapacity(ref m_DirectionalLightUploadNativeData, m_DirectionalLightCount);
-            NativeArray<VividLightData.DirectionalLightData>.Copy(
-                lightData.directionalLights,
-                m_DirectionalLightUploadNativeData,
-                m_DirectionalLightCount);
-
-            var atmosphere = camera != null ? VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera) : null;
-            if (camera == null
-                || !lightData.hasVisibleLights
-                || atmosphere == null
-                || !atmosphere.applyTransmittanceToDirectionalLight)
+            if (m_DirectionalLightCount <= 0)
             {
+                EnsureNativeCapacity(ref m_DirectionalUploadData, 1);
+                m_DirectionalUploadData[0] = default;
+                m_DirectionalLightBuffer.SetData(m_DirectionalUploadData, 0, 0, 1);
                 return;
             }
 
-            var atmosphereSetup = atmosphere.BuildSetup();
+            EnsureNativeCapacity(ref m_DirectionalUploadData, m_DirectionalLightCount);
+            VividSkyAtmosphere atmosphere = camera != null ? VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera) : null;
+            bool hasAtmo = atmosphere != null && atmosphere.applyTransmittanceToDirectionalLight;
+            VividAtmosphereSetup atmoSetup = hasAtmo ? atmosphere.BuildSetup() : default;
 
-            var directionalIndex = 0;
-            for (var visibleLightIndex = 0;
-                 visibleLightIndex < lightData.visibleLights.Length && directionalIndex < m_DirectionalLightCount;
-                 visibleLightIndex++)
+            if (cullState != null && cullState.VisibleDirectionalLightCount == m_DirectionalLightCount)
             {
-                var visibleLight = lightData.visibleLights[visibleLightIndex];
-                if (visibleLight.lightType != LightType.Directional)
-                    continue;
-
-                var light = visibleLight.light;
-                if (ShouldDirectionalLightInteractWithSky(light))
+                NativeArray<VividDirectionalLightRecord> src = cullState.VisibleDirectionalLights;
+                for (int i = 0; i < m_DirectionalLightCount; i++)
                 {
-                    var directionalLight = m_DirectionalLightUploadNativeData[directionalIndex];
-                    var attenuation = atmosphereSetup.GetTransmittanceAtGroundLevel(directionalLight.directionWS);
-                    var color = directionalLight.color;
-                    directionalLight.color = new Vector3(
-                        color.x * attenuation.r,
-                        color.y * attenuation.g,
-                        color.z * attenuation.b);
-                    m_DirectionalLightUploadNativeData[directionalIndex] = directionalLight;
+                    VividDirectionalLightGpuData gpu = src[i].gpuData;
+                    float3 color = gpu.color;
+                    if (hasAtmo && (gpu.flags & (uint)VividDirectionalLightFlags.InteractsWithSky) != 0u)
+                    {
+                        Vector3 dirWS = new Vector3(gpu.directionWS.x, gpu.directionWS.y, gpu.directionWS.z);
+                        if (dirWS.sqrMagnitude > 1e-8f)
+                            dirWS.Normalize();
+                        else
+                            dirWS = Vector3.up;
+                        Color trans = atmoSetup.GetTransmittanceAtGroundLevel(dirWS);
+                        color = new float3(color.x * trans.r, color.y * trans.g, color.z * trans.b);
+                    }
+
+                    m_DirectionalUploadData[i] = new VividLightData.DirectionalLightData
+                    {
+                        directionWS = new Vector3(gpu.directionWS.x, gpu.directionWS.y, gpu.directionWS.z),
+                        shadowStrength = gpu.shadowStrength,
+                        color = new Vector3(color.x, color.y, color.z),
+                        renderingLayerMask = gpu.renderingLayerMask,
+                        volumetricDimmer = gpu.volumetricDimmer,
+                        volumetricShadowDimmer = gpu.volumetricShadowDimmer,
+                        volumetricFadeDistance = gpu.volumetricFadeDistance,
+                        affectVolumetric = gpu.affectVolumetric,
+                        angularDiameter = gpu.angularDiameter,
+                        padding = Vector3.zero,
+                    };
                 }
-
-                directionalIndex++;
             }
+            else if (legacyLightData != null && legacyLightData.directionalLights != null)
+            {
+                int copyCount = Mathf.Min(m_DirectionalLightCount, legacyLightData.directionalLights.Length);
+                NativeArray<VividLightData.DirectionalLightData>.Copy(legacyLightData.directionalLights, m_DirectionalUploadData, copyCount);
+            }
+
+            m_DirectionalLightBuffer.SetData(m_DirectionalUploadData, 0, 0, m_DirectionalLightCount);
         }
 
-        private void UpdateFiniteLightUploadData(VividLightData lightData)
+        private void UploadReflectionProbes(VividLightData legacyLightData)
         {
-            EnsureNativeUploadCapacity(ref m_FiniteLightBoundUploadNativeData, m_FiniteLightCount);
-            EnsureNativeUploadCapacity(ref m_LightVolumeDataUploadNativeData, m_FiniteLightCount);
-
-            if (m_PunctualLightCount > 0)
+            if (m_ReflectionProbeCount > 0 && legacyLightData?.reflectionProbes != null)
             {
-                NativeArray<VividLightData.SFiniteLightBound>.Copy(
-                    lightData.punctualLightBounds,
-                    0,
-                    m_FiniteLightBoundUploadNativeData,
-                    0,
-                    m_PunctualLightCount);
-                NativeArray<VividLightData.LightVolumeData>.Copy(
-                    lightData.punctualLightVolumeData,
-                    0,
-                    m_LightVolumeDataUploadNativeData,
-                    0,
-                    m_PunctualLightCount);
+                int count = Mathf.Min(m_ReflectionProbeCount, legacyLightData.reflectionProbes.Length);
+                EnsureNativeCapacity(ref m_ReflectionProbeUploadData, count);
+                NativeArray<VividLightData.ReflectionProbeData>.Copy(legacyLightData.reflectionProbes, m_ReflectionProbeUploadData, count);
+                m_ReflectionProbeBuffer.SetData(m_ReflectionProbeUploadData, 0, 0, count);
+                return;
             }
 
-            if (m_AreaLightCount > 0)
-            {
-                NativeArray<VividLightData.SFiniteLightBound>.Copy(
-                    lightData.areaLightBounds,
-                    0,
-                    m_FiniteLightBoundUploadNativeData,
-                    m_PunctualLightCount,
-                    m_AreaLightCount);
-                NativeArray<VividLightData.LightVolumeData>.Copy(
-                    lightData.areaLightVolumeData,
-                    0,
-                    m_LightVolumeDataUploadNativeData,
-                    m_PunctualLightCount,
-                    m_AreaLightCount);
-            }
-
-            if (m_ReflectionProbeCount > 0)
-            {
-                int reflectionProbeOffset = m_PunctualLightCount + m_AreaLightCount;
-                NativeArray<VividLightData.SFiniteLightBound>.Copy(
-                    lightData.reflectionProbeBounds,
-                    0,
-                    m_FiniteLightBoundUploadNativeData,
-                    reflectionProbeOffset,
-                    m_ReflectionProbeCount);
-                NativeArray<VividLightData.LightVolumeData>.Copy(
-                    lightData.reflectionProbeVolumeData,
-                    0,
-                    m_LightVolumeDataUploadNativeData,
-                    reflectionProbeOffset,
-                    m_ReflectionProbeCount);
-            }
-
-            if (m_DecalCount > 0)
-            {
-                int decalOffset = m_PunctualLightCount + m_AreaLightCount + m_ReflectionProbeCount;
-                NativeArray<VividLightData.SFiniteLightBound>.Copy(
-                    lightData.decalBounds,
-                    0,
-                    m_FiniteLightBoundUploadNativeData,
-                    decalOffset,
-                    m_DecalCount);
-                NativeArray<VividLightData.LightVolumeData>.Copy(
-                    lightData.decalVolumeData,
-                    0,
-                    m_LightVolumeDataUploadNativeData,
-                    decalOffset,
-                    m_DecalCount);
-            }
-        }
-
-        private void PushShaderVariablesLightList(ComputeCommandBuffer cmd, ComputeShader computeShader)
-        {
-            ConstantBuffer.Push(cmd, m_ShaderVariablesLightListCB, computeShader, ShaderVariablesLightListId);
-        }
-
-        private void UpdateClusterCameraParameters(Camera camera)
-        {
-            m_ClusterNearClip = Mathf.Max(camera != null ? camera.nearClipPlane : 0.1f, 0.01f);
-            m_ClusterFarClip = Mathf.Max(camera != null ? camera.farClipPlane : 1000.0f, m_ClusterNearClip + 0.01f);
-            m_ClusterIsOrthographic = camera != null && camera.orthographic ? 1 : 0;
-
-            var clusterCount = (float)(1 << ClusterLog2SliceCount);
-            var geometricSeries = (1.0f - Mathf.Pow(ClusterLogBase, clusterCount)) / (1.0f - ClusterLogBase);
-            m_ClusterScale = geometricSeries / Mathf.Max(m_ClusterFarClip - m_ClusterNearClip, 1e-4f);
-        }
-
-        private void UpdateLightListMatrices(Camera camera)
-        {
-            var aspect = m_LightingHeight > 0 ? m_LightingWidth / (float)m_LightingHeight : 1.0f;
-            var projection = camera != null
-                ? camera.GetProjectionMatrix()
-                : Matrix4x4.Perspective(60.0f, aspect, m_ClusterNearClip, m_ClusterFarClip);
-            var lightListProjection = projection * s_FlipMatrixLhsRhs;
-            var screenToPixel = Matrix4x4.identity;
-            screenToPixel.SetRow(0, new Vector4(0.5f * m_LightingWidth, 0.0f, 0.0f, 0.5f * m_LightingWidth));
-            screenToPixel.SetRow(1, new Vector4(0.0f, 0.5f * m_LightingHeight, 0.0f, 0.5f * m_LightingHeight));
-            screenToPixel.SetRow(2, new Vector4(0.0f, 0.0f, 0.5f, 0.5f));
-            screenToPixel.SetRow(3, new Vector4(0.0f, 0.0f, 0.0f, 1.0f));
-
-            var screenProjection = screenToPixel * lightListProjection;
-            var projectionToUnit = Matrix4x4.identity;
-            projectionToUnit.SetRow(2, new Vector4(0.0f, 0.0f, 0.5f, 0.5f));
-            var clippedProjection = projectionToUnit * lightListProjection;
-
-            for (var viewIndex = 0; viewIndex < m_InvScreenProjectionMatrices.Length; viewIndex++)
-            {
-                m_ScreenProjectionMatrices[viewIndex] = screenProjection;
-                m_InvScreenProjectionMatrices[viewIndex] = screenProjection.inverse;
-                m_ProjectionMatrices[viewIndex] = clippedProjection;
-                m_InvProjectionMatrices[viewIndex] = clippedProjection.inverse;
-            }
+            EnsureNativeCapacity(ref m_ReflectionProbeUploadData, 1);
+            m_ReflectionProbeUploadData[0] = default;
+            m_ReflectionProbeBuffer.SetData(m_ReflectionProbeUploadData, 0, 0, 1);
         }
 
         private void UpdateClusteredLightingFrameData(ContextContainer frameData)
         {
-            var clusteredLightingData = frameData.GetOrCreate<VividClusteredLightingData>();
-            clusteredLightingData.directionalLights = m_DirectionalLightBuffer;
-            clusteredLightingData.punctualLights = m_PunctualLightBuffer;
-            clusteredLightingData.areaLights = m_AreaLightBuffer;
-            clusteredLightingData.reflectionProbes = m_ReflectionProbeBuffer;
-            clusteredLightingData.decalData = m_DecalDataBuffer;
-            clusteredLightingData.bigTileLightList = m_BigTileLightListBuffer;
-            clusteredLightingData.bigTileVolumetricLightList = m_BigTileVolumetricLightListBuffer;
-            clusteredLightingData.layeredOffset = m_LayeredOffsetBuffer;
-            clusteredLightingData.layeredLightList = m_LayeredLightListBuffer;
-            clusteredLightingData.logBaseBuffer = m_LogBaseBuffer;
-            clusteredLightingData.directionalLightCount = m_DirectionalLightCount;
-            clusteredLightingData.punctualLightCount = m_PunctualLightCount;
-            clusteredLightingData.areaLightCount = m_AreaLightCount;
-            clusteredLightingData.reflectionProbeCount = m_ReflectionProbeCount;
-            clusteredLightingData.decalCount = m_DecalCount;
-            clusteredLightingData.mainDirectionalLightIndex = m_MainDirectionalLightIndex;
-            clusteredLightingData.clusterTileSize = ClusterTileSize;
-            clusteredLightingData.clusterSliceCount = ClusterSliceCount;
-            clusteredLightingData.clusterTileCountX = m_ClusterTileCountX;
-            clusteredLightingData.clusterTileCountY = m_ClusterTileCountY;
-            clusteredLightingData.bigTileCountX = m_ClusterBigTileCountX;
-            clusteredLightingData.bigTileCountY = m_ClusterBigTileCountY;
-            clusteredLightingData.clusterNearClip = m_ClusterNearClip;
-            clusteredLightingData.clusterFarClip = m_ClusterFarClip;
-            clusteredLightingData.clusterIsOrthographic = m_ClusterIsOrthographic;
-            clusteredLightingData.clusterScale = m_ClusterScale;
-            clusteredLightingData.clusterBase = ClusterLogBase;
-            clusteredLightingData.clusterLog2SliceCount = ClusterLog2SliceCount;
-            clusteredLightingData.supportsClusteredPunctualLights = m_SupportsClusteredPunctualLights;
-            clusteredLightingData.isLogBaseBufferEnabled = m_SupportsClusteredPunctualLights && HasUsableHzbDescriptor();
+            var data = frameData.GetOrCreate<VividClusteredLightingData>();
+            data.directionalLights = m_DirectionalLightBuffer;
+            data.punctualLights = m_PunctualLightBuffer;
+            data.areaLights = m_AreaLightBuffer;
+            data.reflectionProbes = m_ReflectionProbeBuffer;
+            data.decalData = m_DecalDataBuffer;
+            data.bigTileLightList = m_BigTileLightListBuffer;
+            data.bigTileVolumetricLightList = m_BigTileVolumetricLightListBuffer;
+            data.layeredOffset = m_LayeredOffsetBuffer;
+            data.layeredLightList = m_LayeredLightListBuffer;
+            data.logBaseBuffer = m_LogBaseBuffer;
+
+            data.localLightCullData = m_ActiveLocalLightCullBuffer;
+            data.localLightShadingData = m_ActiveLocalLightShadingBuffer;
+            data.visibleLocalLightSlots = m_ActiveVisibleLocalSlotsBuffer;
+            data.numCulledProbesGrid = m_NumCulledProbesGridBuffer;
+            data.culledProbeDataGrid = m_CulledProbeDataGridBuffer;
+
+            data.clusterZParams = m_ClusterZParams;
+            data.localLightTotalCapacity = m_LocalLightTotalCapacity;
+            data.localLightDynamicBaseSlot = m_LocalLightDynamicBaseSlot;
+            data.visibleLocalLightCount = m_VisibleLocalLightCount;
+            data.shadowedPunctualCount = m_ShadowedPunctualCount;
+            data.shadowedAreaCount = m_ShadowedAreaCount;
+            data.unshadowedPunctualCount = m_UnshadowedPunctualCount;
+            data.unshadowedAreaCount = m_UnshadowedAreaCount;
+            data.usesResidentLightGrid = m_SupportsResidentLightGrid;
+
+            data.directionalLightCount = m_DirectionalLightCount;
+            data.punctualLightCount = m_PunctualLightCount;
+            data.areaLightCount = m_AreaLightCount;
+            data.reflectionProbeCount = m_ReflectionProbeCount;
+            data.decalCount = 0;
+            data.mainDirectionalLightIndex = m_MainDirectionalLightIndex;
+            data.clusterTileSize = ClusterTileSize;
+            data.clusterSliceCount = m_ActiveSliceCount;
+            data.clusterTileCountX = m_ClusterTileCountX;
+            data.clusterTileCountY = m_ClusterTileCountY;
+            data.bigTileCountX = m_CoarseTileCountX;
+            data.bigTileCountY = m_CoarseTileCountY;
+            data.clusterNearClip = m_ClusterNearClip;
+            data.clusterFarClip = m_ClusterFarClip;
+            data.clusterIsOrthographic = m_ClusterIsOrthographic;
+            data.clusterScale = 0.0f;
+            data.clusterBase = ClusterLogBase;
+            data.clusterLog2SliceCount = m_ActiveLog2SliceCount;
+            data.supportsClusteredPunctualLights = m_SupportsResidentLightGrid;
+            data.isLogBaseBufferEnabled = false;
         }
 
-        private bool CanBuildClusteredLights()
+        private void EnsureInternalGpuBuffers()
         {
-            return m_FiniteLightCount > 0
-                && m_ClearLightListsCompute != null
-                && m_ClearClusterAtomicIndexCompute != null
-                && m_BuildScreenAabbCompute != null
-                && m_BuildPerBigTileLightListCompute != null
-                && m_BuildPerVoxelLightListCompute != null
-                && m_ClearLightListsKernel >= 0
-                && m_ClearClusterAtomicIndexKernel >= 0
-                && m_BuildScreenAabbKernel >= 0
-                && m_BuildPerBigTileLightListKernel >= 0
-                && (m_BuildPerVoxelLightListDepthKernel >= 0 || m_BuildPerVoxelLightListNoDepthKernel >= 0);
-        }
+            int visibleCap = Mathf.NextPowerOfTwo(Mathf.Max(64, m_VisibleLocalLightCount));
+            EnsureStructuredBuffer(ref m_ViewLightCullProxiesBuffer, visibleCap, ViewLightCullProxyStride, "VividLightGrid_ViewProxies");
+            EnsureStructuredBuffer(ref m_ViewLightTileBoundsBuffer, visibleCap, sizeof(uint) * 4, "VividLightGrid_ViewTileBounds");
 
-        private bool HasUsableHzbDescriptor()
-        {
-            return m_HzbDepthTexture?.desc != null
-                && m_HzbDepthTexture.desc.UseMipMap
-                && m_HzbDepthTexture.desc.MipCount > 1;
-        }
+            int coarseTileCount = Mathf.Max(1, m_CoarseTileCountX * m_CoarseTileCountY);
+            EnsureStructuredBuffer(ref m_CoarseTileCountsBuffer, coarseTileCount, sizeof(uint), "VividLightGrid_CoarseCounts");
+            int coarseIndicesCap = m_VisibleLocalLightCount > CoarseTileBinningThreshold
+                ? coarseTileCount * MaxLightsPerCoarseTile
+                : 1;
+            EnsureStructuredBuffer(ref m_CoarseTileIndicesBuffer, coarseIndicesCap, sizeof(uint), "VividLightGrid_CoarseIndices");
 
-        private bool HasUsableHzbTexture()
-        {
-            return m_HzbDepthTexture?.innerHandle.IsValid() == true && HasUsableHzbDescriptor();
+            EnsureStructuredBuffer(ref m_ProbeListCounterBuffer, 1, sizeof(uint), "VividProbeCluster_Counter");
+            EnsureStructuredBuffer(ref m_NumCulledProbesGridBuffer, m_ClusterCount, sizeof(uint), "VividProbeCluster_NumCulled");
+            EnsureStructuredBuffer(ref m_CulledProbeDataGridBuffer, m_CulledProbeDataCapacity, sizeof(uint), "VividProbeCluster_Data");
         }
 
         private void EnsureImportedBuffers()
@@ -806,98 +719,6 @@ namespace VividRP.Runtime
             m_LogBaseBuffer?.EnsureImportedBuffer();
         }
 
-        private void UploadLightData(VividLightData lightData, Camera camera)
-        {
-            if (m_DirectionalLightCount > 0)
-            {
-                UpdateDirectionalLightUploadData(lightData, camera);
-                UploadNativeArray(
-                    m_DirectionalLightBuffer,
-                    m_DirectionalLightUploadNativeData,
-                    m_DirectionalLightCount);
-            }
-            else
-            {
-                UploadDefault(m_DirectionalLightBuffer, ref m_DirectionalLightUploadNativeData);
-            }
-
-            if (m_AreaLightCount > 0)
-            {
-                UploadManagedArray(
-                    m_AreaLightBuffer,
-                    lightData.areaLights,
-                    ref m_AreaLightUploadNativeData,
-                    m_AreaLightCount);
-            }
-            else
-            {
-                UploadDefault(m_AreaLightBuffer, ref m_AreaLightUploadNativeData);
-            }
-
-            if (m_ReflectionProbeCount > 0)
-            {
-                UploadManagedArray(
-                    m_ReflectionProbeBuffer,
-                    lightData.reflectionProbes,
-                    ref m_ReflectionProbeUploadNativeData,
-                    m_ReflectionProbeCount);
-            }
-            else
-            {
-                UploadDefault(m_ReflectionProbeBuffer, ref m_ReflectionProbeUploadNativeData);
-            }
-
-            if (m_DecalCount > 0)
-            {
-                UploadManagedArray(
-                    m_DecalDataBuffer,
-                    lightData.decalClusterData,
-                    ref m_DecalDataUploadNativeData,
-                    m_DecalCount);
-            }
-            else
-            {
-                UploadDefault(m_DecalDataBuffer, ref m_DecalDataUploadNativeData);
-            }
-
-            if (m_FiniteLightCount > 0)
-            {
-                var worldToViewMatrix = camera != null
-                    ? camera.worldToCameraMatrix
-                    : Matrix4x4.identity;
-                lightData.UpdateFiniteLightClusteredCullData(worldToViewMatrix);
-                UpdateFiniteLightUploadData(lightData);
-                UploadNativeArray(
-                    m_FiniteLightBoundBuffer,
-                    m_FiniteLightBoundUploadNativeData,
-                    m_FiniteLightCount);
-                UploadNativeArray(
-                    m_LightVolumeDataBuffer,
-                    m_LightVolumeDataUploadNativeData,
-                    m_FiniteLightCount);
-            }
-            else
-            {
-                EnsureZeroedNativeUploadCapacity(ref m_LayeredOffsetUploadNativeData, m_LayeredOffsetCapacity);
-                m_LayeredOffsetBuffer.SetData(m_LayeredOffsetUploadNativeData, 0, 0, m_LayeredOffsetCapacity);
-                UploadDefault(m_FiniteLightBoundBuffer, ref m_FiniteLightBoundUploadNativeData);
-                UploadDefault(m_LightVolumeDataBuffer, ref m_LightVolumeDataUploadNativeData);
-            }
-
-            if (m_PunctualLightCount > 0)
-            {
-                UploadManagedArray(
-                    m_PunctualLightBuffer,
-                    lightData.punctualLights,
-                    ref m_PunctualLightUploadNativeData,
-                    m_PunctualLightCount);
-            }
-            else
-            {
-                UploadDefault(m_PunctualLightBuffer, ref m_PunctualLightUploadNativeData);
-            }
-        }
-
         private void ReleaseImportedBuffers()
         {
             m_DirectionalLightBuffer?.ClearImportedBuffer();
@@ -914,6 +735,22 @@ namespace VividRP.Runtime
             m_LogBaseBuffer?.ClearImportedBuffer();
         }
 
+        private bool HasValidLightGridKernels()
+        {
+            return m_LightGridCompute != null
+                && m_ClearArgsKernel >= 0
+                && m_ViewTransformKernel >= 0
+                && m_CoarseTileKernel >= 0
+                && (m_Use64DepthSlices ? m_Inject64Kernel >= 0 : m_Inject32Kernel >= 0);
+        }
+
+        private bool HasValidProbeClusterKernels()
+        {
+            return m_ProbeClusterCompute != null
+                && m_ClearProbeCounterKernel >= 0
+                && (m_Use64DepthSlices ? m_ProbeCluster64Kernel >= 0 : m_ProbeCluster32Kernel >= 0);
+        }
+
         private static void ResizeStructuredBuffer(RenderGraphBuffer buffer, int count, int stride)
         {
             if (buffer?.desc == null)
@@ -924,137 +761,43 @@ namespace VividRP.Runtime
             buffer.desc.Target = GraphicsBuffer.Target.Structured;
         }
 
-        private static void UploadManagedArray<T>(
-            RenderGraphBuffer buffer,
-            T[] source,
-            ref NativeArray<T> uploadData,
-            int count) where T : struct
+        private static void EnsureStructuredBuffer(ref GraphicsBuffer buffer, int requiredCount, int stride, string name)
         {
-            if (buffer == null || count <= 0)
+            requiredCount = Mathf.Max(1, requiredCount);
+            if (buffer != null && buffer.IsValid() && buffer.count >= requiredCount && buffer.stride == stride)
                 return;
 
-            EnsureNativeUploadCapacity(ref uploadData, count);
-            NativeArray<T>.Copy(source, uploadData, count);
-            UploadNativeArray(buffer, uploadData, count);
+            buffer?.Dispose();
+            buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, requiredCount, stride)
+            {
+                name = name,
+            };
         }
 
-        private void EnsureLightGridUploadCapacity(
-            int punctualLightCapacity,
-            int areaLightCapacity,
-            int reflectionProbeCapacity,
-            int finiteLightCapacity)
+        private static void EnsureNativeCapacity<T>(ref NativeArray<T> array, int requiredCount) where T : struct
         {
-            EnsureNativeUploadCapacity(
-                ref m_DirectionalLightUploadNativeData,
-                Mathf.Max(m_DirectionalLightCount, 1));
-            EnsureNativeUploadCapacity(
-                ref m_PunctualLightUploadNativeData,
-                Mathf.Max(punctualLightCapacity, 1));
-            EnsureNativeUploadCapacity(
-                ref m_AreaLightUploadNativeData,
-                Mathf.Max(areaLightCapacity, 1));
-            EnsureNativeUploadCapacity(
-                ref m_ReflectionProbeUploadNativeData,
-                Mathf.Max(reflectionProbeCapacity, 1));
-            EnsureNativeUploadCapacity(
-                ref m_DecalDataUploadNativeData,
-                Mathf.Max(m_DecalCount, 1));
-            EnsureNativeUploadCapacity(
-                ref m_FiniteLightBoundUploadNativeData,
-                Mathf.Max(finiteLightCapacity, 1));
-            EnsureNativeUploadCapacity(
-                ref m_LightVolumeDataUploadNativeData,
-                Mathf.Max(finiteLightCapacity, 1));
-            EnsureZeroedNativeUploadCapacity(
-                ref m_LayeredOffsetUploadNativeData,
-                Mathf.Max(m_LayeredOffsetCapacity, 1));
-        }
-
-        private static void UploadNativeArray<T>(
-            RenderGraphBuffer buffer,
-            NativeArray<T> uploadData,
-            int count) where T : struct
-        {
-            if (buffer == null || count <= 0 || !uploadData.IsCreated)
+            requiredCount = Mathf.Max(1, requiredCount);
+            if (array.IsCreated && array.Length >= requiredCount)
                 return;
 
-            buffer.SetData(uploadData, 0, 0, count);
+            if (array.IsCreated)
+                array.Dispose();
+            array = new NativeArray<T>(Mathf.NextPowerOfTwo(requiredCount), Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
         }
 
-        private static void UploadDefault<T>(RenderGraphBuffer buffer, ref NativeArray<T> uploadData)
-            where T : struct
+        private static void DisposeBuffer(ref GraphicsBuffer buffer)
         {
-            if (buffer == null)
+            buffer?.Dispose();
+            buffer = null;
+        }
+
+        private static void DisposeNative<T>(ref NativeArray<T> array) where T : struct
+        {
+            if (!array.IsCreated)
                 return;
 
-            EnsureNativeUploadCapacity(ref uploadData, 1);
-            uploadData[0] = default;
-            buffer.SetData(uploadData, 0, 0, 1);
-        }
-
-        private static void EnsureNativeUploadCapacity<T>(ref NativeArray<T> uploadData, int requiredCapacity)
-            where T : struct
-        {
-            EnsureNativeUploadCapacity(ref uploadData, requiredCapacity, NativeArrayOptions.UninitializedMemory);
-        }
-
-        private static void EnsureZeroedNativeUploadCapacity<T>(ref NativeArray<T> uploadData, int requiredCapacity)
-            where T : struct
-        {
-            EnsureNativeUploadCapacity(ref uploadData, requiredCapacity, NativeArrayOptions.ClearMemory);
-        }
-
-        private static void EnsureNativeUploadCapacity<T>(
-            ref NativeArray<T> uploadData,
-            int requiredCapacity,
-            NativeArrayOptions allocationOptions) where T : struct
-        {
-            requiredCapacity = Mathf.Max(1, requiredCapacity);
-            if (uploadData.IsCreated && uploadData.Length >= requiredCapacity)
-                return;
-
-            DisposeNativeUploadData(ref uploadData);
-            uploadData = new NativeArray<T>(requiredCapacity, Allocator.Persistent, allocationOptions);
-        }
-
-        private static void DisposeNativeUploadData<T>(ref NativeArray<T> uploadData)
-            where T : struct
-        {
-            if (!uploadData.IsCreated)
-                return;
-
-            uploadData.Dispose();
-            uploadData = default;
-        }
-
-        private static bool ShouldDirectionalLightInteractWithSky(Light light)
-        {
-            if (light == null || light.type != LightType.Directional)
-                return false;
-
-            return !light.TryGetComponent<VividAdditionalLightData>(out var additionalLightData)
-                   || additionalLightData.interactsWithSky;
-        }
-
-        private static int ComputeClusteredLightListCapacity(int clusterTileCount, int finiteLightCategoryCount)
-        {
-            var perTileCapacity = (long)(HdrpFptlMaxLightCount + 1) * (1 << (ClusterLog2SliceCount + 1));
-            return ClampToPositiveInt(perTileCapacity * Mathf.Max(clusterTileCount, 1) * Mathf.Max(finiteLightCategoryCount, 1));
-        }
-
-        private static int ComputeBigTileLightListCapacity(int bigTileCount)
-        {
-            return ClampToPositiveInt((long)MaxNrBigTileLightsPlusOne * Mathf.Max(bigTileCount, 1) / 2L);
-        }
-
-        private static int ComputeLayeredOffsetCapacity(int clusterCount)
-        {
-            return ClampToPositiveInt((long)HdrpLightCategoryCount * Mathf.Max(clusterCount, 1));
-        }
-
-        private static int ClampToPositiveInt(long value)
-        {
-            return Mathf.Max(1, (int)Math.Min(value, int.MaxValue));
+            array.Dispose();
+            array = default;
         }
     }
 }

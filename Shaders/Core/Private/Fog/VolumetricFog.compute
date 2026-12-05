@@ -10,7 +10,7 @@
 //   GlobalSDF sky occlusion cone traces along float3(0, 1, 0)).
 // - Directional shadow uses VividRP VividSampleDirectionalVSMWorldSpace (world-space VSM clipmap lookup).
 // - Sky ambient probe uses VividRP _VolumetricAmbientProbeBuffer (pre-convolved with HG phase & SkyLight volumetricScatteringIntensity).
-// - Local punctual lights read VividRP _PunctualLights directly (frustum-culled by VividLightData).
+// - Local punctual lights read VividRP resident _VividLocalLightShadingData via _VisibleLocalLightSlots.
 
 #pragma use_dxc
 #pragma kernel MaterialSetupCS
@@ -41,13 +41,12 @@ Texture3D<float4> _VBufferA;
 Texture3D<float4> _VBufferB;
 Texture3D<float4> _LightScatteringHistory;
 Texture2D<float> _CameraDepthTexture;
-// _DirectionalLights, _PunctualLights, _DirectionalLightCount, _MainDirectionalLightIndex are declared in Lighting.hlsl.
+// _DirectionalLights, _VividLocalLightShadingData, _VisibleLocalLightSlots, _VisibleLocalLightCount,
+// _DirectionalLightCount, _MainDirectionalLightIndex are declared in Lighting.hlsl.
 StructuredBuffer<float4> _VolumetricAmbientProbeBuffer;
 StructuredBuffer<float4> _VividDistantSkyLightLutBuffer;
 StructuredBuffer<float4> _VolFogPrevPreExposureBuffer;
 TextureCube _FogInscatteringColorCubemap;
-
-uint _PunctualLightCount;
 
 RWTexture3D<float4> _RWLightScattering;
 
@@ -319,7 +318,7 @@ void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 lightScattering = 0.0f;
     float phaseG = _VolFogAlbedoAndPhaseG.w;
     int frameMod8 = (int)_VolFogHistoryParams.z;
-    uint punctualCount = min(_PunctualLightCount, VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS);
+    uint visibleLocalLightCount = min(_VisibleLocalLightCount, VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS);
     uint dirCount = min(_DirectionalLightCount, 4u);
 
     if (hasMedium)
@@ -400,8 +399,8 @@ void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
                 lightScattering += skyVisibility * skyLighting;
             }
 
-            // 3. Punctual Lights (Point & Spot) with UE voxel-size distance bias to suppress near-light fireflies
-            if (punctualCount > 0u)
+            // 3. Punctual Lights (Point & Spot) from resident GPU pool with UE voxel-size distance bias
+            if (visibleLocalLightCount > 0u)
             {
                 float3 nextCellRelWS = VividComputeCellRelWorldPosition(dispatchThreadId + uint3(1u, 1u, 1u), cellOffset);
                 float cellRadius = length(nextCellRelWS - relWorldPos);
@@ -409,11 +408,22 @@ void LightScatteringCS(uint3 dispatchThreadId : SV_DispatchThreadID)
                 distBiasSqr *= distBiasSqr;
 
                 [loop]
-                for (uint pIdx = 0u; pIdx < punctualCount; ++pIdx)
+                for (uint pIdx = 0u; pIdx < visibleLocalLightCount; ++pIdx)
                 {
-                    PunctualLightData pLight = _PunctualLights[pIdx];
-                    if (pLight.affectVolumetric == 0u || pLight.volumetricDimmer <= 0.0f)
+                    uint slot = _VisibleLocalLightSlots[pIdx];
+                    if (_VividLocalLightTotalCapacity > 0u && slot >= _VividLocalLightTotalCapacity)
                         continue;
+
+                    VividLocalLightShadingGpuData rawLight = _VividLocalLightShadingData[slot];
+                    uint typeAndFlags = rawLight.typeAndFlags;
+                    if ((typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_AREA) != 0u
+                        || (typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) == 0u
+                        || rawLight.volumetricDimmer <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    PunctualLightData pLight = UnpackPunctualLightData(rawLight);
 
                     float3 toLightDir;
                     float4 distances;

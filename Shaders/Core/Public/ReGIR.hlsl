@@ -1,6 +1,8 @@
 #ifndef VIVIDRP_REGIR_INCLUDED
 #define VIVIDRP_REGIR_INCLUDED
 
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
+
 #define VIVID_REGIR_LIGHT_TYPE_POINT     0u
 #define VIVID_REGIR_LIGHT_TYPE_SPOT      1u
 #define VIVID_REGIR_LIGHT_TYPE_TUBE      2u
@@ -40,6 +42,54 @@ struct VividReGIRLightData
     float rangeAttenuationBias;
     float indirectMultiplier;
 };
+
+VividReGIRLightData UnpackReGIRLightData(VividLocalLightShadingGpuData src)
+{
+    VividReGIRLightData dst = (VividReGIRLightData)0;
+    uint kind = VividGetLocalLightKind(src.typeAndFlags);
+    dst.positionWS = src.positionWS;
+    dst.range = src.range;
+    dst.color = src.color;
+    dst.directionWS = src.directionWS;
+    dst.rightWS = src.rightWS;
+    dst.upWS = src.upWS;
+    dst.power = src.power;
+    dst.renderingLayerMask = src.renderingLayerMask;
+    dst.shadowStrength = src.shadowStrength;
+    dst.rangeAttenuationScale = src.rangeAttenuationScale;
+    dst.rangeAttenuationBias = src.rangeAttenuationBias;
+    dst.indirectMultiplier = src.indirectMultiplier;
+
+    if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+    {
+        dst.lightType = VIVID_REGIR_LIGHT_TYPE_SPOT;
+        dst.shapeRadius = src.shapeParams.x;
+        dst.angleScale = src.shapeParams.z;
+        dst.angleOffset = src.shapeParams.w;
+    }
+    else if (kind == VIVID_LOCAL_LIGHT_KIND_TUBE)
+    {
+        dst.lightType = VIVID_REGIR_LIGHT_TYPE_TUBE;
+        dst.angleOffset = 1.0;
+        dst.areaSize = float2(src.shapeParams.x, 0.0);
+    }
+    else if (kind == VIVID_LOCAL_LIGHT_KIND_RECT)
+    {
+        dst.lightType = VIVID_REGIR_LIGHT_TYPE_RECTANGLE;
+        dst.angleOffset = 1.0;
+        dst.areaSize = src.shapeParams.xy;
+        dst.cosBarnDoorAngle = src.shapeParams.z;
+        dst.barnDoorLength = src.shapeParams.w;
+    }
+    else
+    {
+        dst.lightType = VIVID_REGIR_LIGHT_TYPE_POINT;
+        dst.angleOffset = 1.0;
+        dst.shapeRadius = src.shapeParams.x;
+    }
+
+    return dst;
+}
 
 struct VividReGIRParameters
 {

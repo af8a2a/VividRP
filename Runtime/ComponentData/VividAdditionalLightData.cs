@@ -336,7 +336,7 @@ namespace VividRP.Runtime
             if (additionalLightData == null)
                 return;
 
-            VividSceneLightSystem.EnsureInitialized();
+            Lighting.VividLightSystem.EnsureInitialized();
 
             if (!m_RegisteredAdditionalLightData.Contains(additionalLightData))
                 m_RegisteredAdditionalLightData.Add(additionalLightData);
@@ -1635,7 +1635,6 @@ namespace VividRP.Runtime
 
         internal void NotifyLightDataChanged()
         {
-            UpdateLightBoundsOverride(light);
             VividLightRenderDatabase.instance.UpdateLightData(light, this);
             Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
@@ -1657,7 +1656,6 @@ namespace VividRP.Runtime
             RefreshAnimatedState();
             ConstrainTimeOfDaySettings();
             ApplyTimeOfDayToLight(m_Light);
-            UpdateLightBoundsOverride(m_Light);
             VividLightRenderDatabase.instance.RegisterLight(this);
             Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
@@ -1667,15 +1665,14 @@ namespace VividRP.Runtime
             if (!isActiveAndEnabled)
                 return;
 
+            if (!m_Animated && !m_EnableTimeOfDay)
+                return;
+
             var currentLight = m_Light != null ? m_Light : light;
             if (currentLight == null)
                 return;
 
-            UpdateLightBoundsOverride(currentLight);
             ApplyTimeOfDayToLight(currentLight);
-
-            if (!m_Animated && !m_EnableTimeOfDay)
-                return;
 
             if (VividLightRenderDatabase.instance.TryGetLightData(currentLight, out var trackedLightData)
                 && !VividLightRenderDatabase.IsLightDataChanged(currentLight, this, trackedLightData))
@@ -1689,14 +1686,12 @@ namespace VividRP.Runtime
 
         private void OnDisable()
         {
-            ClearLightBoundsOverride(m_Light != null ? m_Light : light);
             VividLightRenderDatabase.instance.UnregisterLight(m_Light != null ? m_Light : light);
             Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
 
         private void OnDestroy()
         {
-            ClearLightBoundsOverride(m_Light);
             VividLightRenderDatabase.instance.UnregisterLight(m_Light);
             Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
@@ -1714,7 +1709,6 @@ namespace VividRP.Runtime
             ConstrainCelestialBodySettings();
             RefreshAnimatedState();
             ApplyTimeOfDayToLight(m_Light);
-            UpdateLightBoundsOverride(m_Light);
             VividLightRenderDatabase.instance.UpdateLightData(m_Light, this);
             Lighting.VividLightSystem.NotifyAdditionalLightDataChanged(this);
         }
@@ -1722,95 +1716,6 @@ namespace VividRP.Runtime
         private void RefreshAnimatedState()
         {
             m_Animated = GetComponent<Animator>() != null;
-        }
-
-        private static void UpdateLightBoundsOverride(Light targetLight)
-        {
-            if (targetLight == null)
-                return;
-
-            switch (targetLight.type)
-            {
-                case LightType.Box:
-                    UpdateBoxLightBounds(targetLight);
-                    break;
-                case LightType.Rectangle:
-                    UpdateRectangleLightBounds(targetLight);
-                    break;
-                case LightType.Tube:
-                    UpdateTubeLightBounds(targetLight);
-                    break;
-                case LightType.Disc:
-                    UpdateDiscLightBounds(targetLight);
-                    break;
-                default:
-                    ClearLightBoundsOverride(targetLight);
-                    break;
-            }
-        }
-
-        private static void UpdateBoxLightBounds(Light targetLight)
-        {
-            targetLight.useBoundingSphereOverride = true;
-            targetLight.boundingSphereOverride = new Vector4(
-                0.0f,
-                0.0f,
-                0.0f,
-                GetBoxLightBoundsRadius(targetLight));
-        }
-
-        private static float GetBoxLightBoundsRadius(Light targetLight)
-        {
-            var halfWidth = 0.5f * Mathf.Max(targetLight.areaSize.x, 0.0f);
-            var halfHeight = 0.5f * Mathf.Max(targetLight.areaSize.y, 0.0f);
-            var range = Mathf.Max(targetLight.range, 0.0f);
-            return Mathf.Sqrt(halfWidth * halfWidth + halfHeight * halfHeight + range * range);
-        }
-
-        private static void UpdateRectangleLightBounds(Light targetLight)
-        {
-            targetLight.useBoundingSphereOverride = true;
-            targetLight.boundingSphereOverride = new Vector4(
-                0.0f,
-                0.0f,
-                0.0f,
-                GetRectangleLightBoundsRadius(targetLight));
-        }
-
-        // Matches HDRP: barn door only crops the shaded source footprint and should not shrink
-        // the conservative visible-light bounds used to keep rectangle lights in visibleLights.
-        private static float GetRectangleLightBoundsRadius(Light targetLight)
-        {
-            var diagonal = 0.5f * targetLight.areaSize.magnitude;
-            return Mathf.Max(targetLight.range, 0.0f) + diagonal;
-        }
-
-        private static void UpdateDiscLightBounds(Light targetLight)
-        {
-            targetLight.useBoundingSphereOverride = true;
-            targetLight.boundingSphereOverride = new Vector4(
-                0.0f,
-                0.0f,
-                0.0f,
-                Mathf.Max(targetLight.range, 0.0f) + Mathf.Max(targetLight.areaSize.x, 0.0f));
-        }
-
-        private static void UpdateTubeLightBounds(Light targetLight)
-        {
-            targetLight.useBoundingSphereOverride = true;
-            targetLight.boundingSphereOverride = new Vector4(
-                0.0f,
-                0.0f,
-                0.0f,
-                Mathf.Max(targetLight.range, 0.0f) + Mathf.Max(targetLight.areaSize.x, 0.0f) * 0.5f);
-        }
-
-        private static void ClearLightBoundsOverride(Light targetLight)
-        {
-            if (targetLight == null)
-                return;
-
-            targetLight.useBoundingSphereOverride = false;
         }
 
         private void ApplyTimeOfDayToLight(Light targetLight)

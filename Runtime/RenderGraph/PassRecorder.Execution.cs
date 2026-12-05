@@ -222,7 +222,7 @@ namespace VividRP.Runtime
 
             using (RenderPassProfilingUtility.InitializeContextLightDataUpdateMarker.Auto())
             {
-                lightData.Update(cullingResults, cameraData.viewMatrix);
+                lightData.UpdateForResidentLightSystem(cullingResults, cameraData.viewMatrix);
             }
 
             using (RenderPassProfilingUtility.InitializeContextShadowDataUpdateMarker.Auto())

@@ -33,8 +33,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int ClusterDebugDistanceId = Shader.PropertyToID("_ClusterDebugDistance");
         private static readonly int ClusterDebugLightViewportSizeId = Shader.PropertyToID("_ClusterDebugLightViewportSize");
         private static readonly int ClusterDebugMaxLightCountId = Shader.PropertyToID("_ClusterDebugMaxLightCount");
-        private static readonly int PunctualLightsId = Shader.PropertyToID("_PunctualLights");
-        private static readonly int AreaLightsId = Shader.PropertyToID("_AreaLights");
+        private static readonly int LocalLightShadingDataId = Shader.PropertyToID("_VividLocalLightShadingData");
+        private static readonly int LocalLightTotalCapacityId = Shader.PropertyToID("_VividLocalLightTotalCapacity");
         private static readonly int DecalDataId = Shader.PropertyToID("_DecalData");
         private static readonly int BigTileLightListId = Shader.PropertyToID("g_vBigTileLightList");
         private static readonly int BigTileLightListEnabledId = Shader.PropertyToID("_BigTileLightListEnabled");
@@ -49,9 +49,11 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int UseDedicatedDecalClusterGridId = Shader.PropertyToID("_UseDedicatedDecalClusterGrid");
         private static readonly int DecalClusterOffsetId = Shader.PropertyToID("_DecalClusterOffset");
         private static readonly int DecalClusterIndexListId = Shader.PropertyToID("_DecalClusterIndexList");
-        private static readonly int LayeredLightListId = Shader.PropertyToID("g_vLayeredLightList");
-        private static readonly int LayeredOffsetId = Shader.PropertyToID("g_LayeredOffset");
-        private static readonly int LogBaseBufferId = Shader.PropertyToID("g_logBaseBuffer");
+        private static readonly int NumCulledLightsGridId = Shader.PropertyToID("_NumCulledLightsGrid");
+        private static readonly int CulledLightDataGridId = Shader.PropertyToID("_CulledLightDataGrid");
+        private static readonly int NumCulledProbesGridId = Shader.PropertyToID("_NumCulledProbesGrid");
+        private static readonly int CulledProbeDataGridId = Shader.PropertyToID("_CulledProbeDataGrid");
+        private static readonly int LightGridZParamsId = Shader.PropertyToID("_LightGridZParams");
         private static readonly int ClusterScaleId = Shader.PropertyToID("g_fClustScale");
         private static readonly int ClusterBaseId = Shader.PropertyToID("g_fClustBase");
         private static readonly int NearPlaneId = Shader.PropertyToID("g_fNearPlane");
@@ -157,6 +159,11 @@ namespace VividRP.Runtime.RenderPass.Core
         private GraphicsBuffer m_DedicatedDecalLogBaseBuffer;
         private bool m_SupportsBigTileLightList;
         private bool m_IsLogBaseBufferEnabled;
+        private Vector4 m_ClusterZParams;
+        private int m_LocalLightTotalCapacity;
+        private GraphicsBuffer m_LocalLightShadingBuffer;
+        private GraphicsBuffer m_NumCulledProbesGridBuffer;
+        private GraphicsBuffer m_CulledProbeDataGridBuffer;
         private bool m_ShouldSkipExecution;
 
         internal readonly struct ClusterDebugSettingsData
@@ -195,7 +202,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LocalAreaLightBuffer = RenderGraphBuffer.CreateStructured("AreaLights", VividLightData.AreaLightData.Stride);
             m_LocalDecalDataBuffer = RenderGraphBuffer.CreateStructured("DecalData", VividLightData.DecalClusterData.Stride);
             m_LocalBigTileLightListBuffer = RenderGraphBuffer.CreateStructured("BigTileLightList", sizeof(uint));
-            m_LocalLayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", sizeof(uint));
+            m_LocalLayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", sizeof(uint) * 2);
             m_LocalLayeredLightListBuffer = RenderGraphBuffer.CreateStructured("LayeredLightList", sizeof(uint));
             m_LocalLogBaseBuffer = RenderGraphBuffer.CreateStructured("LogBaseBuffer", sizeof(float));
             m_LocalMaterialTileFeatureFlags = RenderGraphBuffer.CreateStructured("MaterialTileFeatureFlags", 1, sizeof(uint));
@@ -366,6 +373,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SupportsClusteredDecals = false;
             m_SupportsBigTileLightList = false;
             m_IsLogBaseBufferEnabled = false;
+            m_ClusterZParams = LightGridPass.ComputeZParams(m_ClusterNearClip, m_ClusterFarClip, m_ClusterSliceCount);
+            m_LocalLightTotalCapacity = 0;
+            m_LocalLightShadingBuffer = null;
+            m_NumCulledProbesGridBuffer = null;
+            m_CulledProbeDataGridBuffer = null;
             m_ShouldSkipExecution = false;
         }
 
@@ -443,6 +455,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DedicatedDecalLogBaseBuffer = null;
             m_SupportsBigTileLightList = false;
             m_IsLogBaseBufferEnabled = false;
+            m_ClusterZParams = LightGridPass.ComputeZParams(m_ClusterNearClip, m_ClusterFarClip, m_ClusterSliceCount);
+            m_LocalLightTotalCapacity = 0;
+            m_LocalLightShadingBuffer = null;
+            m_NumCulledProbesGridBuffer = null;
+            m_CulledProbeDataGridBuffer = null;
 
             VividClusteredDecalData dedicatedDecalData = frameData.Contains<VividClusteredDecalData>()
                 ? frameData.Get<VividClusteredDecalData>()
@@ -507,6 +524,22 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ClusterLog2SliceCount = clusteredLightingData.clusterLog2SliceCount > 0
                 ? clusteredLightingData.clusterLog2SliceCount
                 : LightGridPass.ClusterLog2SliceCount;
+            m_ClusterZParams = clusteredLightingData.clusterZParams.z > 0.0f
+                ? clusteredLightingData.clusterZParams
+                : LightGridPass.ComputeZParams(m_ClusterNearClip, m_ClusterFarClip, m_ClusterSliceCount);
+            m_LocalLightTotalCapacity = Mathf.Max(0, clusteredLightingData.localLightTotalCapacity);
+            m_LocalLightShadingBuffer = clusteredLightingData.localLightShadingData;
+            m_NumCulledProbesGridBuffer = clusteredLightingData.numCulledProbesGrid;
+            m_CulledProbeDataGridBuffer = clusteredLightingData.culledProbeDataGrid;
+            if (PassRecorder.IsPassTextureImportActive)
+            {
+                if (m_LocalLightShadingBuffer != null && m_LocalLightShadingBuffer.IsValid())
+                    PassRecorder.ImportBufferForPass(this, m_LocalLightShadingBuffer, AccessFlags.Read);
+                if (m_NumCulledProbesGridBuffer != null && m_NumCulledProbesGridBuffer.IsValid())
+                    PassRecorder.ImportBufferForPass(this, m_NumCulledProbesGridBuffer, AccessFlags.Read);
+                if (m_CulledProbeDataGridBuffer != null && m_CulledProbeDataGridBuffer.IsValid())
+                    PassRecorder.ImportBufferForPass(this, m_CulledProbeDataGridBuffer, AccessFlags.Read);
+            }
             m_PunctualLightCount = Mathf.Max(0, clusteredLightingData.punctualLightCount);
             m_AreaLightCount = Mathf.Max(0, clusteredLightingData.areaLightCount);
             m_ReflectionProbeCount = Mathf.Max(0, clusteredLightingData.reflectionProbeCount);
@@ -530,9 +563,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SupportsBigTileLightList = supportsClusteredFiniteLights
                 && (m_PunctualLightCount + m_AreaLightCount + m_ReflectionProbeCount + m_DecalCount) > 0
                 && HasBoundBigTileLightListResources();
-            m_IsLogBaseBufferEnabled = supportsClusteredFiniteLights
-                && clusteredLightingData.isLogBaseBufferEnabled
-                && !ReferenceEquals(m_LogBaseBuffer, m_LocalLogBaseBuffer);
+            m_IsLogBaseBufferEnabled = false;
         }
 
         private void PrepareMaterialFeatureDebugParameters(int width, int height)
@@ -622,19 +653,16 @@ namespace VividRP.Runtime.RenderPass.Core
             m_Material.SetFloat(NearPlaneId, m_ClusterNearClip);
             m_Material.SetFloat(FarPlaneId, m_ClusterFarClip);
             m_Material.SetInt(Log2NumClustersId, m_ClusterLog2SliceCount);
-            m_Material.SetInt(IsLogBaseBufferEnabledId, m_IsLogBaseBufferEnabled ? 1 : 0);
+            m_Material.SetInt(IsLogBaseBufferEnabledId, 0);
             m_Material.SetInt(NumTileClusteredXId, m_ClusterTileCountX);
             m_Material.SetInt(NumTileClusteredYId, m_ClusterTileCountY);
             m_Material.SetInt(NumTileBigTileXId, m_BigTileCountX);
             m_Material.SetInt(NumTileBigTileYId, m_BigTileCountY);
+            m_Material.SetInt(LocalLightTotalCapacityId, m_LocalLightTotalCapacity);
+            m_Material.SetVector(LightGridZParamsId, m_ClusterZParams);
 
-            var punctualLights = m_PunctualLightBuffer?.ImportedGraphicsBuffer;
-            if (punctualLights != null)
-                m_Material.SetBuffer(PunctualLightsId, punctualLights);
-
-            var areaLights = m_AreaLightBuffer?.ImportedGraphicsBuffer;
-            if (areaLights != null)
-                m_Material.SetBuffer(AreaLightsId, areaLights);
+            if (m_LocalLightShadingBuffer != null && m_LocalLightShadingBuffer.IsValid())
+                m_Material.SetBuffer(LocalLightShadingDataId, m_LocalLightShadingBuffer);
 
             var decalData = m_DecalDataBuffer?.ImportedGraphicsBuffer;
             if (decalData != null)
@@ -646,38 +674,41 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var layeredOffset = m_LayeredOffsetBuffer?.ImportedGraphicsBuffer;
             if (layeredOffset != null)
-                m_Material.SetBuffer(LayeredOffsetId, layeredOffset);
+                m_Material.SetBuffer(NumCulledLightsGridId, layeredOffset);
 
             var layeredLightList = m_LayeredLightListBuffer?.ImportedGraphicsBuffer;
             if (layeredLightList != null)
-                m_Material.SetBuffer(LayeredLightListId, layeredLightList);
+                m_Material.SetBuffer(CulledLightDataGridId, layeredLightList);
 
-            var logBaseBuffer = m_LogBaseBuffer?.ImportedGraphicsBuffer;
-            if (m_UseDedicatedDecalClusterGrid && m_DedicatedDecalLogBaseBuffer != null)
-                logBaseBuffer = m_DedicatedDecalLogBaseBuffer;
-            if (logBaseBuffer != null)
-                m_Material.SetBuffer(LogBaseBufferId, logBaseBuffer);
+            if (m_NumCulledProbesGridBuffer != null && m_NumCulledProbesGridBuffer.IsValid())
+                m_Material.SetBuffer(NumCulledProbesGridId, m_NumCulledProbesGridBuffer);
+
+            if (m_CulledProbeDataGridBuffer != null && m_CulledProbeDataGridBuffer.IsValid())
+                m_Material.SetBuffer(CulledProbeDataGridId, m_CulledProbeDataGridBuffer);
         }
 
         private bool HasBoundPunctualLightResources()
         {
-            return !ReferenceEquals(m_PunctualLightBuffer, m_LocalPunctualLightBuffer)
+            return m_LocalLightShadingBuffer != null
+                && m_LocalLightShadingBuffer.IsValid()
                 && !ReferenceEquals(m_LayeredOffsetBuffer, m_LocalLayeredOffsetBuffer)
-                && !ReferenceEquals(m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer)
-                && !ReferenceEquals(m_LogBaseBuffer, m_LocalLogBaseBuffer);
+                && !ReferenceEquals(m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer);
         }
 
         private bool HasBoundAreaLightResources()
         {
-            return !ReferenceEquals(m_AreaLightBuffer, m_LocalAreaLightBuffer)
+            return m_LocalLightShadingBuffer != null
+                && m_LocalLightShadingBuffer.IsValid()
                 && !ReferenceEquals(m_LayeredOffsetBuffer, m_LocalLayeredOffsetBuffer)
                 && !ReferenceEquals(m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer);
         }
 
         private bool HasBoundReflectionProbeResources()
         {
-            return !ReferenceEquals(m_LayeredOffsetBuffer, m_LocalLayeredOffsetBuffer)
-                && !ReferenceEquals(m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer);
+            return m_NumCulledProbesGridBuffer != null
+                && m_NumCulledProbesGridBuffer.IsValid()
+                && m_CulledProbeDataGridBuffer != null
+                && m_CulledProbeDataGridBuffer.IsValid();
         }
 
         private bool HasBoundDecalResources()

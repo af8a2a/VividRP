@@ -56,7 +56,7 @@ namespace VividRP.Runtime.Particle
         public uint* RandomSeeds;
     }
 
-    internal sealed class VividParticleLightManager : IVividLightRenderDataProvider, IDisposable
+    internal sealed class VividParticleLightManager : IVividLightRenderDataProvider, Lighting.IVividDynamicLightProvider, IDisposable
     {
         private NativeList<VividParticleLightSource> m_Sources;
         private NativeArray<VividLightRenderData> m_Output;
@@ -68,6 +68,7 @@ namespace VividRP.Runtime.Particle
         private int m_EstimatedLightCount;
 
         public int estimatedLightCount => m_EstimatedLightCount;
+        public int EstimatedLightCount => m_EstimatedLightCount;
 
         public int sourceCount => m_Sources.IsCreated ? m_Sources.Length : 0;
 
@@ -157,6 +158,81 @@ namespace VividRP.Runtime.Particle
             return count;
         }
 
+        public int WriteDynamicLights(
+            int dynamicBaseSlot,
+            NativeSlice<Lighting.VividLocalLightCullGpuData> cullDst,
+            NativeSlice<Lighting.VividLocalLightShadingGpuData> shadingDst,
+            NativeSlice<Lighting.VividLocalLightCullRecord> cullRecordDst)
+        {
+            Complete();
+            if (!m_OutputCount.IsCreated || !m_Output.IsCreated)
+                return 0;
+
+            int count = math.min(
+                math.max(0, m_OutputCount[0]),
+                math.min(cullDst.Length, math.min(shadingDst.Length, cullRecordDst.Length)));
+            if (count <= 0)
+                return 0;
+
+            int written = 0;
+            for (int i = 0; i < count; i++)
+            {
+                VividLightRenderData src = m_Output[i];
+                if (src.range <= 0.0f || src.intensity <= 0.0f)
+                    continue;
+
+                if (!Lighting.VividLocalLightPacker.TryMapLocalLightKind(src.lightType, out var kind))
+                    continue;
+
+                float3 right = new float3(src.rightWS.x, src.rightWS.y, src.rightWS.z);
+                float3 up = new float3(src.upWS.x, src.upWS.y, src.upWS.z);
+                float3 forward = new float3(src.forwardWS.x, src.forwardWS.y, src.forwardWS.z);
+                quaternion rot = math.normalizesafe(new quaternion(new float3x3(right, up, forward)), quaternion.identity);
+                float3 linearColor = new float3(src.color.x, src.color.y, src.color.z) * src.intensity;
+
+                Lighting.VividLocalLightPacker.PackLocalLight(
+                    stableSlotIndex: dynamicBaseSlot + written,
+                    lightEntityId: 0UL,
+                    kind: kind,
+                    positionWS: new float3(src.positionWS.x, src.positionWS.y, src.positionWS.z),
+                    rightWS: right,
+                    upWS: up,
+                    forwardWS: forward,
+                    rotationWS: rot.value,
+                    range: src.range,
+                    linearColor: linearColor,
+                    spotAngleDegrees: src.spotAngle,
+                    innerSpotAngleDegrees: src.innerSpotAngle,
+                    areaSize: new float2(src.areaSize.x, src.areaSize.y),
+                    shapeRadius: src.shapeRadius,
+                    barnDoorAngleDegrees: src.barnDoorAngle,
+                    barnDoorLength: src.barnDoorLength,
+                    shadowStrength: 0.0f,
+                    castShadows: false,
+                    affectVolumetric: (src.flags & VividLightRenderDataFlags.AffectVolumetric) != 0,
+                    volumetricDimmer: src.volumetricDimmer,
+                    volumetricShadowDimmer: src.volumetricShadowDimmer,
+                    volumetricFadeDistance: src.volumetricFadeDistance,
+                    renderingLayerMask: src.renderingLayerMask,
+                    indirectMultiplier: 1.0f,
+                    sceneHandle: 0,
+                    cullingMask: ~0,
+                    isDynamicZone: true,
+                    isPreviewScene: false,
+                    out var cullGpu,
+                    out var shadingGpu,
+                    out var cullRecord,
+                    out _);
+
+                cullDst[written] = cullGpu;
+                shadingDst[written] = shadingGpu;
+                cullRecordDst[written] = cullRecord;
+                written++;
+            }
+
+            return written;
+        }
+
         public void Clear()
         {
             Complete();
@@ -172,6 +248,7 @@ namespace VividRP.Runtime.Particle
             Complete();
             if (m_IsRegistered)
             {
+                Lighting.VividLightSystem.UnregisterDynamicProvider(this);
                 VividLightRenderDatabase.instance.UnregisterProvider(this);
                 m_IsRegistered = false;
             }
@@ -195,8 +272,8 @@ namespace VividRP.Runtime.Particle
             if (m_IsRegistered)
                 return;
 
+            Lighting.VividLightSystem.RegisterDynamicProvider(this);
             VividLightRenderDatabase.instance.RegisterProvider(this);
-            VividSceneLightSystem.EnsureInitialized();
             m_IsRegistered = true;
         }
 

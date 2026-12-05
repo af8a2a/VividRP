@@ -789,18 +789,21 @@ void VSMResolveLocalShadows(uint3 id : SV_DispatchThreadID)
 
     float ditherNoise = VSMLocalGetScalarNoise(pixelPos, (uint)_CSMFrameIndex);
 
+    uint maxPunctualIdx = _VSMUseResidentLightGrid != 0
+        ? (uint)max(_VSMResidentLocalLightCapacity, 0)
+        : (uint)max(_VSMPunctualLightCount, 0);
     [loop]
     for (uint slot = 0u; slot < lightCount; slot++)
     {
         uint lightIdx = _VSMPrunedLightIndices[startOffset + slot];
-        if (lightIdx >= (uint)_VSMPunctualLightCount)
+        if (lightIdx >= maxPunctualIdx)
             continue;
 
         int2 vsmInfo = _VSMPunctualLightVSMInfo[lightIdx];
         if (vsmInfo.x < 0)
             continue;
 
-        VSMPunctualLightData light = _VSMPunctualLights[lightIdx];
+        VSMPunctualLightData light = VSMLoadPunctualLight(lightIdx);
         bool isPointLight = light.lightType == VIVID_VSM_PUNCTUAL_TYPE_POINT;
         if (!isPointLight && light.lightType != VIVID_VSM_PUNCTUAL_TYPE_SPOT)
             continue;
@@ -847,7 +850,10 @@ void VSMResolveLocalShadows(uint3 id : SV_DispatchThreadID)
     }
 
     // Pack LTC AreaLights (Rectangle / Tube) immediately after Punctual slots in the shared uint4 mask.
-    if (_VSMAreaLightCount > 0 && lightCount < VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS)
+    uint maxAreaIdx = _VSMUseResidentLightGrid != 0
+        ? (uint)max(_VSMResidentLocalLightCapacity, 0)
+        : (uint)max(_VSMAreaLightCount, 0);
+    if (maxAreaIdx > 0u && lightCount < VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS)
     {
         uint areaPacked = _VSMPrunedLightOffsetCount[(uint)_VSMClusterCount + clusterIndex];
         uint areaStartOffset = areaPacked & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
@@ -859,7 +865,7 @@ void VSMResolveLocalShadows(uint3 id : SV_DispatchThreadID)
         for (uint a = 0u; a < areaCount; a++)
         {
             uint areaIdx = _VSMPrunedLightIndices[areaStartOffset + a];
-            if (areaIdx >= (uint)_VSMAreaLightCount)
+            if (areaIdx >= maxAreaIdx)
                 continue;
 
             int4 vsmInfo = _VSMAreaLightVSMInfo[areaIdx];
@@ -870,7 +876,7 @@ void VSMResolveLocalShadows(uint3 id : SV_DispatchThreadID)
             if (shadowStrength <= 0.0)
                 continue;
 
-            VSMAreaLightData area = _VSMAreaLights[areaIdx];
+            VSMAreaLightData area = VSMLoadAreaLight(areaIdx);
             bool isRect = area.lightType == VIVID_VSM_AREA_TYPE_RECTANGLE;
             if (!isRect && area.lightType != VIVID_VSM_AREA_TYPE_TUBE)
                 continue;
@@ -1007,11 +1013,14 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
     bool primaryIsPoint = false;
     float combinedShadow = 1.0;
 
+    uint maxPunctualIdx = _VSMUseResidentLightGrid != 0
+        ? (uint)max(_VSMResidentLocalLightCapacity, 0)
+        : (uint)max(_VSMPunctualLightCount, 0);
     [loop]
     for (uint slot = 0u; slot < lightCount; slot++)
     {
         uint lightIdx = _VSMPrunedLightIndices[startOffset + slot];
-        if (lightIdx >= (uint)_VSMPunctualLightCount)
+        if (lightIdx >= maxPunctualIdx)
             continue;
         int2 vsmInfo = _VSMPunctualLightVSMInfo[lightIdx];
         if (vsmInfo.x < 0)
@@ -1021,7 +1030,7 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
         if (isSingle) singleCount++;
         else fullCount++;
 
-        VSMPunctualLightData light = _VSMPunctualLights[lightIdx];
+        VSMPunctualLightData light = VSMLoadPunctualLight(lightIdx);
         bool isPoint = light.lightType == VIVID_VSM_PUNCTUAL_TYPE_POINT;
         if (!isPoint && light.lightType != VIVID_VSM_PUNCTUAL_TYPE_SPOT)
             continue;
@@ -1118,12 +1127,12 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
         for (uint slot = 0u; slot < min(lightCount, VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS); slot++)
         {
             uint lightIdx = _VSMPrunedLightIndices[startOffset + slot];
-            if (lightIdx >= (uint)_VSMPunctualLightCount) continue;
+            if (lightIdx >= maxPunctualIdx) continue;
             if (_VSMDebugLocalLightIndex >= 0 && (int)lightIdx != _VSMDebugLocalLightIndex) continue;
             int2 vsmInfo = _VSMPunctualLightVSMInfo[lightIdx];
             if (vsmInfo.x < 0) continue;
 
-            VSMPunctualLightData light = _VSMPunctualLights[lightIdx];
+            VSMPunctualLightData light = VSMLoadPunctualLight(lightIdx);
             bool isPoint = light.lightType == VIVID_VSM_PUNCTUAL_TYPE_POINT;
             if (!isPoint && light.lightType != VIVID_VSM_PUNCTUAL_TYPE_SPOT) continue;
 

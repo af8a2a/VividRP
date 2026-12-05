@@ -121,12 +121,12 @@ struct ReflectionProbeData
 };
 
 StructuredBuffer<DirectionalLightData> _DirectionalLights;
-StructuredBuffer<PunctualLightData> _PunctualLights;
-StructuredBuffer<AreaLightData> _AreaLights;
 StructuredBuffer<ReflectionProbeData> _ReflectionProbes;
-StructuredBuffer<uint> g_vLayeredLightList;
-StructuredBuffer<uint> g_LayeredOffset;
-StructuredBuffer<float> g_logBaseBuffer;
+StructuredBuffer<uint2> _NumCulledLightsGrid;
+StructuredBuffer<uint> _CulledLightDataGrid;
+StructuredBuffer<uint> _NumCulledProbesGrid;
+StructuredBuffer<uint> _CulledProbeDataGrid;
+uint _VividLocalLightTotalCapacity;
 uint _DirectionalLightCount;
 uint _ReflectionProbeCount;
 int _MainDirectionalLightIndex;
@@ -140,6 +140,7 @@ int _ClusterTileCountY;
 float _ClusterNearClip;
 float _ClusterFarClip;
 int _ClusterIsOrthographic;
+float4 _LightGridZParams;
 float g_fClustScale;
 float g_fClustBase;
 float g_fNearPlane;
@@ -149,10 +150,84 @@ uint g_isLogBaseBufferEnabled;
 uint _NumTileClusteredX;
 uint _NumTileClusteredY;
 
+struct VividLocalLightShadingGpuData
+{
+    float3 positionWS;
+    float  range;
+
+    float3 color;
+    uint   typeAndFlags;
+
+    float3 directionWS;
+    float  rangeAttenuationScale;
+
+    float3 rightWS;
+    float  rangeAttenuationBias;
+
+    float3 upWS;
+    float  shadowStrength;
+
+    float4 shapeParams;
+
+    float  volumetricDimmer;
+    float  volumetricShadowDimmer;
+    float  volumetricFadeDistance;
+    uint   renderingLayerMask;
+
+    float  power;
+    float  indirectMultiplier;
+    float  spotConeAxisScale;
+    uint   reserved;
+};
+StructuredBuffer<VividLocalLightShadingGpuData> _VividLocalLightShadingData;
+StructuredBuffer<uint> _VisibleLocalLightSlots;
+uint _VisibleLocalLightCount;
+#define VIVID_LOCAL_LIGHT_FLAG_KIND_MASK 0x7u
+#define VIVID_LOCAL_LIGHT_FLAG_IS_AREA (1u << 3u)
+#define VIVID_LOCAL_LIGHT_KIND_SPOT 1u
+#define VIVID_LOCAL_LIGHT_KIND_TUBE 3u
+
+PunctualLightData GetPunctualLight(uint slot)
+{
+    VividLocalLightShadingGpuData s = _VividLocalLightShadingData[slot];
+    uint kind = s.typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_KIND_MASK;
+    PunctualLightData o = (PunctualLightData)0;
+    o.positionWS = s.positionWS;
+    o.range = s.range;
+    o.color = s.color;
+    o.lightType = kind;
+    o.directionWS = s.directionWS;
+    o.rangeAttenuationScale = s.rangeAttenuationScale;
+    o.rangeAttenuationBias = s.rangeAttenuationBias;
+    o.angleScale = kind == VIVID_LOCAL_LIGHT_KIND_SPOT ? s.shapeParams.z : 0.0f;
+    o.angleOffset = kind == VIVID_LOCAL_LIGHT_KIND_SPOT ? s.shapeParams.w : 1.0f;
+    o.shapeRadiusSquared = s.shapeParams.y;
+    return o;
+}
+
+AreaLightData GetAreaLight(uint slot)
+{
+    VividLocalLightShadingGpuData s = _VividLocalLightShadingData[slot];
+    uint kind = s.typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_KIND_MASK;
+    AreaLightData o = (AreaLightData)0;
+    o.positionWS = s.positionWS;
+    o.range = s.range;
+    o.color = s.color;
+    o.lightType = kind == VIVID_LOCAL_LIGHT_KIND_TUBE ? VIVID_AREA_LIGHT_TYPE_TUBE : VIVID_AREA_LIGHT_TYPE_RECTANGLE;
+    o.forwardWS = s.directionWS;
+    o.rightWS = s.rightWS;
+    o.upWS = s.upWS;
+    o.width = s.shapeParams.x;
+    o.height = kind == VIVID_LOCAL_LIGHT_KIND_TUBE ? 0.0f : s.shapeParams.y;
+    return o;
+}
+
 struct VividClusteredLightCell
 {
     uint offset;
     uint count;
+    uint shadowedCount;
+    uint unshadowedOffset;
 };
 
 struct VividLightingLoopContext
@@ -167,7 +242,7 @@ struct VividClusteredLighting
 {
     static uint GetTileCountX() { return max(_NumTileClusteredX, max((uint)_ClusterTileCountX, 1u)); }
     static uint GetTileCountY() { return max(_NumTileClusteredY, max((uint)_ClusterTileCountY, 1u)); }
-    static uint GetSliceCount() { return g_iLog2NumClusters > 0 ? (1u << g_iLog2NumClusters) : max((uint)_ClusterSliceCount, 1u); }
+    static uint GetSliceCount() { return max((uint)_ClusterSliceCount, 1u); }
 
     static uint2 GetTileCoord(uint2 pixelCoord)
     {
@@ -177,75 +252,82 @@ struct VividClusteredLighting
             min(pixelCoord.y / tileSize, GetTileCountY() - 1u));
     }
 
-    static float GetLogBase(uint2 tileCoord)
-    {
-        float logBase = max(g_fClustBase, 1.0001f);
-        if (g_isLogBaseBufferEnabled != 0u)
-            logBase = max(g_logBaseBuffer[tileCoord.y * GetTileCountX() + tileCoord.x], logBase);
-        return logBase;
-    }
-
     static uint GetSliceIndex(uint2 pixelCoord, float viewDepth)
     {
         uint sliceCount = GetSliceCount();
         if (sliceCount <= 1u)
             return 0u;
-        float nearPlane = max(g_fNearPlane, 0.0001f);
-        float farPlane = max(g_fFarPlane, nearPlane + 0.0001f);
-        float depth = clamp(viewDepth, nearPlane, farPlane);
-        float logBase = GetLogBase(GetTileCoord(pixelCoord));
-        float rangeFitted = saturate((depth - nearPlane) / (farPlane - nearPlane));
-        float slice = log2(lerp(1.0f, pow(logBase, (float)sliceCount), rangeFitted)) / log2(logBase);
-        return min((uint)max((int)slice, 0), sliceCount - 1u);
-    }
-
-    static uint GetLayeredOffsetBufferIndex(uint lightCategory, uint2 tileCoord, uint sliceIndex)
-    {
-        uint numTilesX = GetTileCountX();
-        uint numTilesY = GetTileCountY();
-        uint numClusters = GetSliceCount();
-        return ((lightCategory * numClusters + sliceIndex) * numTilesY + tileCoord.y) * numTilesX + tileCoord.x;
-    }
-
-    static VividClusteredLightCell UnpackLightCell(uint packedOffset)
-    {
-        VividClusteredLightCell cell = (VividClusteredLightCell)0;
-        cell.offset = packedOffset & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
-        cell.count = (packedOffset >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
-        return cell;
+        if (_ClusterIsOrthographic != 0)
+        {
+            float nearClip = max(_ClusterNearClip, 0.0001f);
+            float farClip = max(_ClusterFarClip, nearClip + 0.0001f);
+            float t = saturate((viewDepth - nearClip) / (farClip - nearClip));
+            return min((uint)floor(t * (float)sliceCount), sliceCount - 1u);
+        }
+        float logArg = max(viewDepth * _LightGridZParams.x + _LightGridZParams.y, 1.0f);
+        float sliceF = floor(log2(logArg) * _LightGridZParams.z);
+        return min((uint)max(sliceF, 0.0f), sliceCount - 1u);
     }
 
     static uint FlattenClusterIndex(uint2 tileCoord, uint sliceIndex)
     {
         uint tileCountX = GetTileCountX();
         uint tileCountY = GetTileCountY();
-        return tileCoord.x + tileCoord.y * tileCountX + sliceIndex * tileCountX * tileCountY;
+        return (sliceIndex * tileCountY + tileCoord.y) * tileCountX + tileCoord.x;
     }
 
     static VividClusteredLightCell LoadPunctualLightCell(uint2 tileCoord, uint sliceIndex)
     {
+        VividClusteredLightCell cell = (VividClusteredLightCell)0;
         if (_ClusteredPunctualLightGridEnabled == 0u)
-            return (VividClusteredLightCell)0;
-        return UnpackLightCell(g_LayeredOffset[GetLayeredOffsetBufferIndex(LIGHTCATEGORY_PUNCTUAL, tileCoord, sliceIndex)]);
+            return cell;
+        uint2 header = _NumCulledLightsGrid[FlattenClusterIndex(tileCoord, sliceIndex)];
+        uint sp = header.y & 0xFFu;
+        uint sa = (header.y >> 8u) & 0xFFu;
+        uint up = (header.y >> 16u) & 0xFFu;
+        cell.offset = header.x;
+        cell.shadowedCount = sp;
+        cell.unshadowedOffset = header.x + sp + sa;
+        cell.count = sp + up;
+        return cell;
     }
 
     static VividClusteredLightCell LoadAreaLightCell(uint2 tileCoord, uint sliceIndex)
     {
+        VividClusteredLightCell cell = (VividClusteredLightCell)0;
         if (_ClusteredAreaLightGridEnabled == 0u)
-            return (VividClusteredLightCell)0;
-        return UnpackLightCell(g_LayeredOffset[GetLayeredOffsetBufferIndex(LIGHTCATEGORY_AREA, tileCoord, sliceIndex)]);
+            return cell;
+        uint2 header = _NumCulledLightsGrid[FlattenClusterIndex(tileCoord, sliceIndex)];
+        uint sp = header.y & 0xFFu;
+        uint sa = (header.y >> 8u) & 0xFFu;
+        uint up = (header.y >> 16u) & 0xFFu;
+        uint ua = (header.y >> 24u) & 0xFFu;
+        cell.offset = header.x + sp;
+        cell.shadowedCount = sa;
+        cell.unshadowedOffset = header.x + sp + sa + up;
+        cell.count = sa + ua;
+        return cell;
     }
 
     static VividClusteredLightCell LoadReflectionProbeCell(uint2 tileCoord, uint sliceIndex)
     {
+        VividClusteredLightCell cell = (VividClusteredLightCell)0;
         if (_ClusteredReflectionProbeGridEnabled == 0u)
-            return (VividClusteredLightCell)0;
-        return UnpackLightCell(g_LayeredOffset[GetLayeredOffsetBufferIndex(LIGHTCATEGORY_ENV, tileCoord, sliceIndex)]);
+            return cell;
+        uint packed = _NumCulledProbesGrid[FlattenClusterIndex(tileCoord, sliceIndex)];
+        cell.offset = packed & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
+        cell.count = (packed >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
+        cell.shadowedCount = cell.count;
+        cell.unshadowedOffset = cell.offset + cell.count;
+        return cell;
     }
 
     static uint LoadLightIndex(VividClusteredLightCell lightCell, uint localIndex)
     {
-        return g_vLayeredLightList[lightCell.offset + localIndex];
+        uint addr = (localIndex < lightCell.shadowedCount)
+            ? (lightCell.offset + localIndex)
+            : (lightCell.unshadowedOffset + (localIndex - lightCell.shadowedCount));
+        return _CulledLightDataGrid[addr];
     }
 };
 
@@ -797,7 +879,7 @@ void ShadeHairVertex(uint vIdx)
         }
     }
 
-    // 3. Punctual Lights (Clustered LightGrid with Wave32 scalarization, graceful full-list fallback)
+    // 3. Punctual Lights (Clustered LightGrid with Wave32 scalarization, graceful visible-list fallback)
     if (hasValidClusterSample && _ClusteredPunctualLightGridEnabled != 0u)
     {
         if (waveUniformCluster)
@@ -805,15 +887,17 @@ void ShadeHairVertex(uint vIdx)
             VividClusteredLightCell uniformCell;
             uniformCell.offset = WaveReadLaneFirst(lightLoop.punctualLightCell.offset);
             uniformCell.count = WaveReadLaneFirst(lightLoop.punctualLightCell.count);
+            uniformCell.shadowedCount = WaveReadLaneFirst(lightLoop.punctualLightCell.shadowedCount);
+            uniformCell.unshadowedOffset = WaveReadLaneFirst(lightLoop.punctualLightCell.unshadowedOffset);
 
             [loop]
             for (uint localIdx = 0u; localIdx < uniformCell.count; localIdx++)
             {
                 uint lightIndex = WaveReadLaneFirst(VividClusteredLighting::LoadLightIndex(uniformCell, localIdx));
-                if (lightIndex < _HairPunctualLightCount)
+                if (_VividLocalLightTotalCapacity == 0u || lightIndex < _VividLocalLightTotalCapacity)
                 {
                     EvaluateHairPunctualLight(
-                        _PunctualLights[lightIndex],
+                        GetPunctualLight(lightIndex),
                         bsdfIn, posWS, viewDirWS, shCoeffsOS, selfShadowExtinction, dualScatterGain,
                         totalRadiance, strongestLightLum, primarySelfShadow);
                 }
@@ -826,23 +910,28 @@ void ShadeHairVertex(uint vIdx)
             for (uint localIdx = 0u; localIdx < punctualCount; localIdx++)
             {
                 uint lightIndex = VividClusteredLighting::LoadLightIndex(lightLoop.punctualLightCell, localIdx);
-                if (lightIndex < _HairPunctualLightCount)
+                if (_VividLocalLightTotalCapacity == 0u || lightIndex < _VividLocalLightTotalCapacity)
                 {
                     EvaluateHairPunctualLight(
-                        _PunctualLights[lightIndex],
+                        GetPunctualLight(lightIndex),
                         bsdfIn, posWS, viewDirWS, shCoeffsOS, selfShadowExtinction, dualScatterGain,
                         totalRadiance, strongestLightLum, primarySelfShadow);
                 }
             }
         }
     }
-    else
+    else if (_HairPunctualLightCount > 0u)
     {
         [loop]
-        for (uint pi = 0u; pi < _HairPunctualLightCount; pi++)
+        for (uint vi = 0u; vi < _VisibleLocalLightCount; vi++)
         {
+            uint slot = _VisibleLocalLightSlots[vi];
+            if (_VividLocalLightTotalCapacity > 0u && slot >= _VividLocalLightTotalCapacity)
+                continue;
+            if ((_VividLocalLightShadingData[slot].typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_AREA) != 0u)
+                continue;
             EvaluateHairPunctualLight(
-                _PunctualLights[pi],
+                GetPunctualLight(slot),
                 bsdfIn, posWS, viewDirWS, shCoeffsOS, selfShadowExtinction, dualScatterGain,
                 totalRadiance, strongestLightLum, primarySelfShadow);
         }
@@ -856,15 +945,17 @@ void ShadeHairVertex(uint vIdx)
             VividClusteredLightCell uniformCell;
             uniformCell.offset = WaveReadLaneFirst(lightLoop.areaLightCell.offset);
             uniformCell.count = WaveReadLaneFirst(lightLoop.areaLightCell.count);
+            uniformCell.shadowedCount = WaveReadLaneFirst(lightLoop.areaLightCell.shadowedCount);
+            uniformCell.unshadowedOffset = WaveReadLaneFirst(lightLoop.areaLightCell.unshadowedOffset);
 
             [loop]
             for (uint localIdx = 0u; localIdx < uniformCell.count; localIdx++)
             {
                 uint lightIndex = WaveReadLaneFirst(VividClusteredLighting::LoadLightIndex(uniformCell, localIdx));
-                if (lightIndex < _HairAreaLightCount)
+                if (_VividLocalLightTotalCapacity == 0u || lightIndex < _VividLocalLightTotalCapacity)
                 {
                     EvaluateHairAreaLight(
-                        _AreaLights[lightIndex],
+                        GetAreaLight(lightIndex),
                         bsdfIn, posWS, viewDirWS, reflDirWS, shCoeffsOS, selfShadowExtinction, dualScatterGain,
                         totalRadiance, strongestLightLum, primarySelfShadow);
                 }
@@ -877,23 +968,28 @@ void ShadeHairVertex(uint vIdx)
             for (uint localIdx = 0u; localIdx < areaCount; localIdx++)
             {
                 uint lightIndex = VividClusteredLighting::LoadLightIndex(lightLoop.areaLightCell, localIdx);
-                if (lightIndex < _HairAreaLightCount)
+                if (_VividLocalLightTotalCapacity == 0u || lightIndex < _VividLocalLightTotalCapacity)
                 {
                     EvaluateHairAreaLight(
-                        _AreaLights[lightIndex],
+                        GetAreaLight(lightIndex),
                         bsdfIn, posWS, viewDirWS, reflDirWS, shCoeffsOS, selfShadowExtinction, dualScatterGain,
                         totalRadiance, strongestLightLum, primarySelfShadow);
                 }
             }
         }
     }
-    else
+    else if (_HairAreaLightCount > 0u)
     {
         [loop]
-        for (uint ai = 0u; ai < _HairAreaLightCount; ai++)
+        for (uint vi = 0u; vi < _VisibleLocalLightCount; vi++)
         {
+            uint slot = _VisibleLocalLightSlots[vi];
+            if (_VividLocalLightTotalCapacity > 0u && slot >= _VividLocalLightTotalCapacity)
+                continue;
+            if ((_VividLocalLightShadingData[slot].typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_IS_AREA) == 0u)
+                continue;
             EvaluateHairAreaLight(
-                _AreaLights[ai],
+                GetAreaLight(slot),
                 bsdfIn, posWS, viewDirWS, reflDirWS, shCoeffsOS, selfShadowExtinction, dualScatterGain,
                 totalRadiance, strongestLightLum, primarySelfShadow);
         }

@@ -109,6 +109,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 || localGrid.PrunedLightIndices == null || !localGrid.PrunedLightIndices.IsValid()
                 || localGrid.PunctualLightVSMInfo == null || !localGrid.PunctualLightVSMInfo.IsValid()
                 || localGrid.AreaLightVSMInfo == null || !localGrid.AreaLightVSMInfo.IsValid()
+                || localGrid.SourceResidentShadingData == null || !localGrid.SourceResidentShadingData.IsValid()
                 || localGrid.SourcePunctualLights == null || !localGrid.SourcePunctualLights.IsValid()
                 || localGrid.SourceAreaLights == null || !localGrid.SourceAreaLights.IsValid()
                 || localGrid.SourceLogBaseBuffer == null || !localGrid.SourceLogBaseBuffer.IsValid()
@@ -131,6 +132,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 PassRecorder.ImportBufferForPass(pass, localGrid.PrunedLightIndices, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.PunctualLightVSMInfo, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.AreaLightVSMInfo, AccessFlags.Read);
+                PassRecorder.ImportBufferForPass(pass, localGrid.SourceResidentShadingData, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.SourcePunctualLights, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.SourceAreaLights, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.SourceLogBaseBuffer, AccessFlags.Read);
@@ -179,6 +181,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, localGrid.PrunedLightOffsetCount);
                 cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PrunedLightIndicesId, localGrid.PrunedLightIndices);
                 cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PunctualLightVSMInfoId, localGrid.PunctualLightVSMInfo);
+                cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.ResidentLocalLightShadingDataId, localGrid.SourceResidentShadingData);
                 cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.PunctualLightsId, localGrid.SourcePunctualLights);
                 cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.AreaLightVSMInfoId, localGrid.AreaLightVSMInfo);
                 cmd.SetComputeBufferParam(shader, resolveLocalKernel, VirtualShadowMapLocalLightGrid.AreaLightsId, localGrid.SourceAreaLights);
@@ -190,6 +193,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.ClusterCountId, localGrid.ClusterCount);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.PunctualLightCountId, localGrid.PunctualLightCount);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.AreaLightCountId, localGrid.AreaLightCount);
+                cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.UseResidentLightGridId, localGrid.UsesResidentLightGrid ? 1 : 0);
+                cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.ResidentLocalLightCapacityId, localGrid.ResidentLocalLightCapacity);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.LocalPagePressureEnabledId, 0);
                 cmd.SetComputeIntParam(shader, OutputWidthId, m_Width);
                 cmd.SetComputeIntParam(shader, OutputHeightId, m_Height);
@@ -200,6 +205,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.CameraViewParamsId, localGrid.CameraViewParams);
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterParamsId, localGrid.ClusterParams);
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterDepthParamsId, localGrid.ClusterDepthParams);
+                cmd.SetComputeVectorParam(shader, VirtualShadowMapLocalLightGrid.ClusterZParamsId, localGrid.ClusterZParams);
                 cmd.SetComputeVectorParam(shader, ReceiverOffsetParametersId, receiverOffsetParameters);
                 cmd.SetComputeVectorParam(shader, ReceiverViewForwardId, receiverViewForward);
                 cmd.SetComputeVectorParam(shader, LocalSMRTParametersId, BuildLocalSMRTParameters(settings));

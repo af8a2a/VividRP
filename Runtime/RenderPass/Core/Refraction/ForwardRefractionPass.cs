@@ -33,15 +33,17 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int DirectionalLightsId = Shader.PropertyToID("_DirectionalLights");
         private static readonly int DirectionalLightCountId = Shader.PropertyToID("_DirectionalLightCount");
         private static readonly int MainDirectionalLightIndexId = Shader.PropertyToID("_MainDirectionalLightIndex");
-        private static readonly int PunctualLightsId = Shader.PropertyToID("_PunctualLights");
+        private static readonly int LocalLightShadingDataId = Shader.PropertyToID("_VividLocalLightShadingData");
+        private static readonly int LocalLightTotalCapacityId = Shader.PropertyToID("_VividLocalLightTotalCapacity");
         private static readonly int PunctualLightCountId = Shader.PropertyToID("_PunctualLightCount");
-        private static readonly int AreaLightsId = Shader.PropertyToID("_AreaLights");
         private static readonly int AreaLightCountId = Shader.PropertyToID("_AreaLightCount");
         private static readonly int ReflectionProbesId = Shader.PropertyToID("_ReflectionProbes");
         private static readonly int ReflectionProbeCountId = Shader.PropertyToID("_ReflectionProbeCount");
-        private static readonly int LayeredOffsetId = Shader.PropertyToID("g_LayeredOffset");
-        private static readonly int LayeredLightListId = Shader.PropertyToID("g_vLayeredLightList");
-        private static readonly int LogBaseBufferId = Shader.PropertyToID("g_logBaseBuffer");
+        private static readonly int NumCulledLightsGridId = Shader.PropertyToID("_NumCulledLightsGrid");
+        private static readonly int CulledLightDataGridId = Shader.PropertyToID("_CulledLightDataGrid");
+        private static readonly int NumCulledProbesGridId = Shader.PropertyToID("_NumCulledProbesGrid");
+        private static readonly int CulledProbeDataGridId = Shader.PropertyToID("_CulledProbeDataGrid");
+        private static readonly int LightGridZParamsId = Shader.PropertyToID("_LightGridZParams");
         private static readonly int ClusterTileSizeId = Shader.PropertyToID("_ClusterTileSize");
         private static readonly int ClusterSliceCountId = Shader.PropertyToID("_ClusterSliceCount");
         private static readonly int ClusterTileCountXId = Shader.PropertyToID("_ClusterTileCountX");
@@ -64,11 +66,10 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int SkyTextureParamsId = Shader.PropertyToID("_SkyTextureParams");
 
         private static readonly VividLightData.DirectionalLightData[] s_DummyDirLights = { default };
-        private static readonly VividLightData.PunctualLightData[] s_DummyPunctualLights = { default };
-        private static readonly VividLightData.AreaLightData[] s_DummyAreaLights = { default };
+        private static readonly VividRP.Runtime.Lighting.VividLocalLightShadingGpuData[] s_DummyLocalLightShading = { default };
         private static readonly VividLightData.ReflectionProbeData[] s_DummyProbes = { default };
+        private static readonly uint[] s_DummyUint2 = { 0u, 0u };
         private static readonly uint[] s_DummyUints = { 0u };
-        private static readonly float[] s_DummyFloats = { 0.0f };
 
         public static bool EnableRefraction { get; set; } = true;
         public static bool EnableDispersion { get; set; } = true;
@@ -136,11 +137,16 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly RenderGraphBuffer m_LocalLogBaseBuffer;
 
         private GraphicsBuffer m_DummyDirBuffer;
-        private GraphicsBuffer m_DummyPunctualBuffer;
-        private GraphicsBuffer m_DummyAreaBuffer;
+        private GraphicsBuffer m_DummyLocalLightShadingBuffer;
         private GraphicsBuffer m_DummyProbeBuffer;
+        private GraphicsBuffer m_DummyUint2Buffer;
         private GraphicsBuffer m_DummyUintBuffer;
-        private GraphicsBuffer m_DummyFloatBuffer;
+
+        private GraphicsBuffer m_LocalLightShadingBuffer;
+        private GraphicsBuffer m_NumCulledProbesGridBuffer;
+        private GraphicsBuffer m_CulledProbeDataGridBuffer;
+        private Vector4 m_ClusterZParams;
+        private int m_LocalLightTotalCapacity;
 
         private int m_Width = 1;
         private int m_Height = 1;
@@ -192,7 +198,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LocalPunctualLightBuffer = RenderGraphBuffer.CreateStructured("PunctualLights", VividLightData.PunctualLightData.Stride);
             m_LocalAreaLightBuffer = RenderGraphBuffer.CreateStructured("AreaLights", VividLightData.AreaLightData.Stride);
             m_LocalReflectionProbeBuffer = RenderGraphBuffer.CreateStructured("ReflectionProbes", VividLightData.ReflectionProbeData.Stride);
-            m_LocalLayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", sizeof(uint));
+            m_LocalLayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", sizeof(uint) * 2);
             m_LocalLayeredLightListBuffer = RenderGraphBuffer.CreateStructured("LayeredLightList", sizeof(uint));
             m_LocalLogBaseBuffer = RenderGraphBuffer.CreateStructured("LogBaseBuffer", sizeof(float));
 
@@ -312,14 +318,28 @@ namespace VividRP.Runtime.RenderPass.Core
                     nativeCmd.SetGlobalTexture(SkyTextureId, m_SkyIBLCubemap.innerHandle);
                 nativeCmd.SetGlobalVector(SkyTextureParamsId, m_SkyTextureParams);
 
-                // Bind Clustered LightGrid + Reflection Probes
+                // Bind Clustered LightGrid + Resident Local Light Pool + Reflection Probes
                 BindLightBuffer(nativeCmd, DirectionalLightsId, m_DirectionalLightBuffer, m_LocalDirectionalLightBuffer, m_DummyDirBuffer);
-                BindLightBuffer(nativeCmd, PunctualLightsId, m_PunctualLightBuffer, m_LocalPunctualLightBuffer, m_DummyPunctualBuffer);
-                BindLightBuffer(nativeCmd, AreaLightsId, m_AreaLightBuffer, m_LocalAreaLightBuffer, m_DummyAreaBuffer);
                 BindLightBuffer(nativeCmd, ReflectionProbesId, m_ReflectionProbeBuffer, m_LocalReflectionProbeBuffer, m_DummyProbeBuffer);
-                BindLightBuffer(nativeCmd, LayeredOffsetId, m_LayeredOffsetBuffer, m_LocalLayeredOffsetBuffer, m_DummyUintBuffer);
-                BindLightBuffer(nativeCmd, LayeredLightListId, m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer, m_DummyUintBuffer);
-                BindLightBuffer(nativeCmd, LogBaseBufferId, m_LogBaseBuffer, m_LocalLogBaseBuffer, m_DummyFloatBuffer);
+                BindLightBuffer(nativeCmd, NumCulledLightsGridId, m_LayeredOffsetBuffer, m_LocalLayeredOffsetBuffer, m_DummyUint2Buffer);
+                BindLightBuffer(nativeCmd, CulledLightDataGridId, m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer, m_DummyUintBuffer);
+                nativeCmd.SetGlobalBuffer(
+                    LocalLightShadingDataId,
+                    m_LocalLightShadingBuffer != null && m_LocalLightShadingBuffer.IsValid()
+                        ? m_LocalLightShadingBuffer
+                        : m_DummyLocalLightShadingBuffer);
+                nativeCmd.SetGlobalBuffer(
+                    NumCulledProbesGridId,
+                    m_NumCulledProbesGridBuffer != null && m_NumCulledProbesGridBuffer.IsValid()
+                        ? m_NumCulledProbesGridBuffer
+                        : m_DummyUintBuffer);
+                nativeCmd.SetGlobalBuffer(
+                    CulledProbeDataGridId,
+                    m_CulledProbeDataGridBuffer != null && m_CulledProbeDataGridBuffer.IsValid()
+                        ? m_CulledProbeDataGridBuffer
+                        : m_DummyUintBuffer);
+                nativeCmd.SetGlobalInt(LocalLightTotalCapacityId, m_LocalLightTotalCapacity);
+                nativeCmd.SetGlobalVector(LightGridZParamsId, m_ClusterZParams);
 
                 nativeCmd.SetGlobalInt(DirectionalLightCountId, m_DirectionalLightCount);
                 nativeCmd.SetGlobalInt(MainDirectionalLightIndexId, m_MainDirectionalLightIndex);
@@ -364,11 +384,13 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Dispose()
         {
             m_DummyDirBuffer?.Dispose(); m_DummyDirBuffer = null;
-            m_DummyPunctualBuffer?.Dispose(); m_DummyPunctualBuffer = null;
-            m_DummyAreaBuffer?.Dispose(); m_DummyAreaBuffer = null;
+            m_DummyLocalLightShadingBuffer?.Dispose(); m_DummyLocalLightShadingBuffer = null;
             m_DummyProbeBuffer?.Dispose(); m_DummyProbeBuffer = null;
+            m_DummyUint2Buffer?.Dispose(); m_DummyUint2Buffer = null;
             m_DummyUintBuffer?.Dispose(); m_DummyUintBuffer = null;
-            m_DummyFloatBuffer?.Dispose(); m_DummyFloatBuffer = null;
+            m_LocalLightShadingBuffer = null;
+            m_NumCulledProbesGridBuffer = null;
+            m_CulledProbeDataGridBuffer = null;
             m_ClusteredDecalData = null;
             m_ActiveCamera = null;
         }
@@ -394,6 +416,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SupportsClusteredArea = false;
             m_SupportsClusteredProbes = false;
             m_IsLogBaseBufferEnabled = false;
+            m_ClusterZParams = LightGridPass.ComputeZParams(m_ClusterNearClip, m_ClusterFarClip, m_ClusterSliceCount);
+            m_LocalLightTotalCapacity = 0;
+            m_LocalLightShadingBuffer = null;
+            m_NumCulledProbesGridBuffer = null;
+            m_CulledProbeDataGridBuffer = null;
 
             if (!frameData.Contains<VividClusteredLightingData>())
                 return;
@@ -413,35 +440,50 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ClusterScale = cl.clusterScale;
             if (cl.clusterBase > 0.0f) m_ClusterBase = cl.clusterBase;
             if (cl.clusterLog2SliceCount > 0) m_ClusterLog2SliceCount = cl.clusterLog2SliceCount;
+            m_ClusterZParams = cl.clusterZParams.z > 0.0f
+                ? cl.clusterZParams
+                : LightGridPass.ComputeZParams(m_ClusterNearClip, m_ClusterFarClip, m_ClusterSliceCount);
+            m_LocalLightTotalCapacity = Mathf.Max(0, cl.localLightTotalCapacity);
+            m_LocalLightShadingBuffer = cl.localLightShadingData;
+            m_NumCulledProbesGridBuffer = cl.numCulledProbesGrid;
+            m_CulledProbeDataGridBuffer = cl.culledProbeDataGrid;
+
+            if (PassRecorder.IsPassTextureImportActive)
+            {
+                if (m_LocalLightShadingBuffer != null && m_LocalLightShadingBuffer.IsValid())
+                    PassRecorder.ImportBufferForPass(this, m_LocalLightShadingBuffer, AccessFlags.Read);
+                if (m_NumCulledProbesGridBuffer != null && m_NumCulledProbesGridBuffer.IsValid())
+                    PassRecorder.ImportBufferForPass(this, m_NumCulledProbesGridBuffer, AccessFlags.Read);
+                if (m_CulledProbeDataGridBuffer != null && m_CulledProbeDataGridBuffer.IsValid())
+                    PassRecorder.ImportBufferForPass(this, m_CulledProbeDataGridBuffer, AccessFlags.Read);
+            }
 
             bool hasDir = !ReferenceEquals(m_DirectionalLightBuffer, m_LocalDirectionalLightBuffer);
             bool hasGrid = !ReferenceEquals(m_LayeredOffsetBuffer, m_LocalLayeredOffsetBuffer)
                 && !ReferenceEquals(m_LayeredLightListBuffer, m_LocalLayeredLightListBuffer);
+            bool hasShadingPool = m_LocalLightShadingBuffer != null && m_LocalLightShadingBuffer.IsValid();
+            bool hasProbeGrid = m_NumCulledProbesGridBuffer != null && m_NumCulledProbesGridBuffer.IsValid()
+                && m_CulledProbeDataGridBuffer != null && m_CulledProbeDataGridBuffer.IsValid();
 
             if (hasDir)
                 m_DirectionalLightCount = Mathf.Max(0, cl.directionalLightCount);
             else
                 m_MainDirectionalLightIndex = -1;
 
-            bool supportsFinite = cl.supportsClusteredPunctualLights && hasGrid;
-            m_SupportsClusteredPunctual = supportsFinite
-                && cl.punctualLightCount > 0
-                && !ReferenceEquals(m_PunctualLightBuffer, m_LocalPunctualLightBuffer);
+            bool supportsFinite = cl.supportsClusteredPunctualLights && hasGrid && hasShadingPool;
+            m_SupportsClusteredPunctual = supportsFinite && cl.punctualLightCount > 0;
             m_PunctualLightCount = m_SupportsClusteredPunctual ? Mathf.Max(0, cl.punctualLightCount) : 0;
 
-            m_SupportsClusteredArea = supportsFinite
-                && cl.areaLightCount > 0
-                && !ReferenceEquals(m_AreaLightBuffer, m_LocalAreaLightBuffer);
+            m_SupportsClusteredArea = supportsFinite && cl.areaLightCount > 0;
             m_AreaLightCount = m_SupportsClusteredArea ? Mathf.Max(0, cl.areaLightCount) : 0;
 
-            m_SupportsClusteredProbes = supportsFinite
+            m_SupportsClusteredProbes = cl.supportsClusteredPunctualLights
+                && hasProbeGrid
                 && cl.reflectionProbeCount > 0
                 && !ReferenceEquals(m_ReflectionProbeBuffer, m_LocalReflectionProbeBuffer);
             m_ReflectionProbeCount = m_SupportsClusteredProbes ? Mathf.Max(0, cl.reflectionProbeCount) : 0;
 
-            m_IsLogBaseBufferEnabled = supportsFinite
-                && cl.isLogBaseBufferEnabled
-                && !ReferenceEquals(m_LogBaseBuffer, m_LocalLogBaseBuffer);
+            m_IsLogBaseBufferEnabled = false;
         }
 
         private static void BindLightBuffer(
@@ -464,30 +506,28 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_DummyDirBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VividLightData.DirectionalLightData.Stride);
                 m_DummyDirBuffer.SetData(s_DummyDirLights);
             }
-            if (m_DummyPunctualBuffer == null || !m_DummyPunctualBuffer.IsValid())
+            if (m_DummyLocalLightShadingBuffer == null || !m_DummyLocalLightShadingBuffer.IsValid())
             {
-                m_DummyPunctualBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VividLightData.PunctualLightData.Stride);
-                m_DummyPunctualBuffer.SetData(s_DummyPunctualLights);
-            }
-            if (m_DummyAreaBuffer == null || !m_DummyAreaBuffer.IsValid())
-            {
-                m_DummyAreaBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VividLightData.AreaLightData.Stride);
-                m_DummyAreaBuffer.SetData(s_DummyAreaLights);
+                m_DummyLocalLightShadingBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    1,
+                    VividRP.Runtime.Lighting.VividLocalLightShadingGpuData.Stride);
+                m_DummyLocalLightShadingBuffer.SetData(s_DummyLocalLightShading);
             }
             if (m_DummyProbeBuffer == null || !m_DummyProbeBuffer.IsValid())
             {
                 m_DummyProbeBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VividLightData.ReflectionProbeData.Stride);
                 m_DummyProbeBuffer.SetData(s_DummyProbes);
             }
+            if (m_DummyUint2Buffer == null || !m_DummyUint2Buffer.IsValid())
+            {
+                m_DummyUint2Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint) * 2);
+                m_DummyUint2Buffer.SetData(s_DummyUint2);
+            }
             if (m_DummyUintBuffer == null || !m_DummyUintBuffer.IsValid())
             {
                 m_DummyUintBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
                 m_DummyUintBuffer.SetData(s_DummyUints);
-            }
-            if (m_DummyFloatBuffer == null || !m_DummyFloatBuffer.IsValid())
-            {
-                m_DummyFloatBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(float));
-                m_DummyFloatBuffer.SetData(s_DummyFloats);
             }
         }
 

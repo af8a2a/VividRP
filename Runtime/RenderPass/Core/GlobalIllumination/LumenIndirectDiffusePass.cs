@@ -5167,36 +5167,77 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             m_LightPositionRange = m_LightColorShadow = Vector4.zero;
             m_LightLayerMask = 0;
-            var database = VividLightRenderDatabase.instance;
+
             var sun = RenderSettings.sun;
             bool useSun = sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional
                 && sun.lightmapBakeType != LightmapBakeType.Baked && (sun.cullingMask & m_LayerMask) != 0;
-            var source = useSun ? sun : UseSampledCardDirectLighting ? null : database.FindBrightestPointLight(m_LayerMask);
-            if (source == null)
+
+            if (useSun)
+            {
+                Vector3 positionOrDirection = -sun.transform.forward;
+                float range = -(float.IsFinite(m_SunShadowDistance) ? Mathf.Max(1f, m_SunShadowDistance) : 64f);
+                Color evalColor = VividLightRenderDatabase.EvaluateLightColor(sun);
+                Vector3 color = new Vector3(evalColor.r, evalColor.g, evalColor.b);
+                if (!sun.TryGetComponent<VividAdditionalLightData>(out var additional) || additional.interactsWithSky)
+                {
+                    var atmosphere = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera);
+                    if (atmosphere != null && atmosphere.applyTransmittanceToDirectionalLight)
+                    {
+                        var attenuation = atmosphere.BuildSetup().GetTransmittanceAtGroundLevel(positionOrDirection);
+                        color = new Vector3(
+                            color.x * attenuation.r,
+                            color.y * attenuation.g,
+                            color.z * attenuation.b);
+                    }
+                }
+                float shadowStrength = sun.shadows != LightShadows.None ? Mathf.Clamp01(sun.shadowStrength) : 0.0f;
+                m_LightLayerMask = sun.cullingMask & m_LayerMask;
+                m_LightPositionRange = new Vector4(positionOrDirection.x, positionOrDirection.y, positionOrDirection.z, range);
+                m_LightColorShadow = new Vector4(color.x, color.y, color.z, shadowStrength);
+                return;
+            }
+
+            if (UseSampledCardDirectLighting)
                 return;
 
-            var light = database.UpdateLightData(source);
-            var positionOrDirection = useSun ? -light.forwardWS : light.positionWS;
-            float range = useSun ? -(float.IsFinite(m_SunShadowDistance) ? Mathf.Max(1f, m_SunShadowDistance) : 64f) : light.range;
-            var color = light.color;
-            // LightGrid attenuates directional uploads after creating VividLightData.
-            // Surface Cache lighting must use that same ground-level sun color.
-            if (useSun && (!source.TryGetComponent<VividAdditionalLightData>(out var additional)
-                    || additional.interactsWithSky))
+            var lightScene = Lighting.VividLightSystem.Scene;
+            if (lightScene != null && lightScene.ActiveTotalLocalCount > 0)
             {
-                var atmosphere = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera);
-                if (atmosphere != null && atmosphere.applyTransmittanceToDirectionalLight)
+                var records = lightScene.DenseCullRecords;
+                var shading = lightScene.ShadingGpuMirror;
+                float bestScore = -1.0f;
+                int bestSlot = -1;
+                int bestMask = 0;
+                int recCount = records.Length;
+                for (int i = 0; i < recCount; i++)
                 {
-                    var attenuation = atmosphere.BuildSetup().GetTransmittanceAtGroundLevel(positionOrDirection);
-                    color = new Vector3(
-                        color.x * attenuation.r,
-                        color.y * attenuation.g,
-                        color.z * attenuation.b);
+                    var rec = records[i];
+                    if ((rec.cullingMask & m_LayerMask) == 0)
+                        continue;
+                    if ((Lighting.VividLocalLightKind)(rec.flagsAndKind & (uint)Lighting.VividLocalLightFlags.KindMask)
+                        != Lighting.VividLocalLightKind.Point)
+                        continue;
+                    int slot = rec.stableSlotIndex;
+                    if ((uint)slot >= (uint)shading.Length)
+                        continue;
+                    var s = shading[slot];
+                    float score = Mathf.Max(s.color.x, Mathf.Max(s.color.y, s.color.z)) * s.range;
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestSlot = slot;
+                        bestMask = rec.cullingMask & m_LayerMask;
+                    }
+                }
+
+                if (bestSlot >= 0)
+                {
+                    var s = shading[bestSlot];
+                    m_LightLayerMask = bestMask;
+                    m_LightPositionRange = new Vector4(s.positionWS.x, s.positionWS.y, s.positionWS.z, s.range);
+                    m_LightColorShadow = new Vector4(s.color.x, s.color.y, s.color.z, Mathf.Clamp01(s.shadowStrength));
                 }
             }
-            m_LightLayerMask = source.cullingMask & m_LayerMask;
-            m_LightPositionRange = new Vector4(positionOrDirection.x, positionOrDirection.y, positionOrDirection.z, range);
-            m_LightColorShadow = new Vector4(color.x, color.y, color.z, Mathf.Clamp01(light.shadowStrength));
         }
 
         private static RenderGraphTexture CreateOutput(string name, GraphicsFormat format)

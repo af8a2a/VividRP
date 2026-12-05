@@ -462,14 +462,23 @@ namespace VividRP.Runtime.RenderPass.Core
                     mainLight.shadowStrength);
             }
 
-            var lightDatabase = VividLightRenderDatabase.instance;
-            lightDatabase.CompleteSceneLightPrepare();
-            var buildResult = ReferencedPathTracingLightListBuilder.Build(
-                lightDatabase.sceneLightData,
-                s_LightListBuildWorkspace);
-            localLightSignature =
-                ((ulong)buildResult.parameters.signatureHigh << 32)
-                | buildResult.parameters.signatureLow;
+            var lightScene = Lighting.VividLightSystem.Scene;
+            if (lightScene != null)
+            {
+                localLightSignature = ((ulong)lightScene.SceneToken << 32) | lightScene.SceneRevision;
+            }
+            else
+            {
+                var lightDatabase = VividLightRenderDatabase.instance;
+                lightDatabase.BuildSceneLightSnapshotAndSchedulePrepare(false);
+                lightDatabase.CompleteSceneLightPrepare();
+                var buildResult = ReferencedPathTracingLightListBuilder.Build(
+                    lightDatabase.sceneLightData,
+                    s_LightListBuildWorkspace);
+                localLightSignature =
+                    ((ulong)buildResult.parameters.signatureHigh << 32)
+                    | buildResult.parameters.signatureLow;
+            }
         }
 
     }

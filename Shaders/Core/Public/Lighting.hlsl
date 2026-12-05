@@ -2,6 +2,7 @@
 #define VIVIDRP_LIGHTING_INCLUDED
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Input.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GeometricTools.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/ImageBasedLighting.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
@@ -105,8 +106,8 @@ struct ReflectionProbeData
 };
 
 StructuredBuffer<DirectionalLightData> _DirectionalLights;
-StructuredBuffer<PunctualLightData> _PunctualLights;
-StructuredBuffer<AreaLightData> _AreaLights;
+StructuredBuffer<VividLocalLightShadingGpuData> _VividLocalLightShadingData;
+StructuredBuffer<uint> _VisibleLocalLightSlots;
 StructuredBuffer<ReflectionProbeData> _ReflectionProbes;
 TEXTURE2D_ARRAY(_ReflectionAtlas);
 SAMPLER(sampler_ReflectionAtlas);
@@ -115,6 +116,9 @@ uint _ReflectionAtlasMipCount;
 uint _ReflectionAtlasSliceCount;
 uint _DirectionalLightCount;
 uint _ReflectionProbeCount;
+uint _VividLocalLightTotalCapacity;
+uint _VividLocalLightDynamicBaseSlot;
+uint _VisibleLocalLightCount;
 int _MainDirectionalLightIndex;
 
 bool HasDirectionalLights()
@@ -132,14 +136,93 @@ DirectionalLightData GetDirectionalLight(int lightIndex)
     return _DirectionalLights[lightIndex];
 }
 
-PunctualLightData GetPunctualLight(int lightIndex)
+VividLocalLightShadingGpuData GetLocalLightShadingData(uint localLightSlot)
 {
-    return _PunctualLights[lightIndex];
+    return _VividLocalLightShadingData[localLightSlot];
 }
 
-AreaLightData GetAreaLight(int lightIndex)
+PunctualLightData UnpackPunctualLightData(VividLocalLightShadingGpuData src)
 {
-    return _AreaLights[lightIndex];
+    PunctualLightData dst = (PunctualLightData)0;
+    uint kind = VividGetLocalLightKind(src.typeAndFlags);
+    dst.positionWS = src.positionWS;
+    dst.range = src.range;
+    dst.color = src.color;
+    dst.lightType = kind;
+    dst.directionWS = src.directionWS;
+
+    if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+    {
+        dst.angleScale = src.shapeParams.z;
+        dst.angleOffset = src.shapeParams.w;
+        dst.shapeRadiusSquared = src.shapeParams.y;
+        dst.rightWS = src.rightWS * src.spotConeAxisScale;
+        dst.upWS = src.upWS * src.spotConeAxisScale;
+        dst.projectorSize = float2(0.0, 0.0);
+    }
+    else if (kind == VIVID_LOCAL_LIGHT_KIND_BOX)
+    {
+        dst.angleScale = 0.0;
+        dst.angleOffset = 1.0;
+        dst.shapeRadiusSquared = 0.0;
+        dst.rightWS = src.rightWS * src.shapeParams.z;
+        dst.upWS = src.upWS * src.shapeParams.w;
+        dst.projectorSize = src.shapeParams.xy;
+    }
+    else
+    {
+        dst.angleScale = 0.0;
+        dst.angleOffset = 1.0;
+        dst.shapeRadiusSquared = src.shapeParams.y;
+        dst.rightWS = src.rightWS;
+        dst.upWS = src.upWS;
+        dst.projectorSize = float2(0.0, 0.0);
+    }
+
+    dst.rangeAttenuationScale = src.rangeAttenuationScale;
+    dst.rangeAttenuationBias = src.rangeAttenuationBias;
+    dst.shadowStrength = src.shadowStrength;
+    dst.renderingLayerMask = src.renderingLayerMask;
+    dst.volumetricDimmer = src.volumetricDimmer;
+    dst.volumetricShadowDimmer = src.volumetricShadowDimmer;
+    dst.volumetricFadeDistance = src.volumetricFadeDistance;
+    dst.affectVolumetric = (src.typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) != 0u ? 1u : 0u;
+    return dst;
+}
+
+AreaLightData UnpackAreaLightData(VividLocalLightShadingGpuData src)
+{
+    AreaLightData dst = (AreaLightData)0;
+    uint kind = VividGetLocalLightKind(src.typeAndFlags);
+    dst.positionWS = src.positionWS;
+    dst.rangeAttenuationScale = src.rangeAttenuationScale;
+    dst.color = src.color;
+    dst.lightType = (kind == VIVID_LOCAL_LIGHT_KIND_TUBE) ? VIVID_AREA_LIGHT_TYPE_TUBE : VIVID_AREA_LIGHT_TYPE_RECTANGLE;
+    dst.forwardWS = src.directionWS;
+    dst.rangeAttenuationBias = src.rangeAttenuationBias;
+    dst.rightWS = src.rightWS;
+    dst.width = src.shapeParams.x;
+    dst.upWS = src.upWS;
+    dst.height = (kind == VIVID_LOCAL_LIGHT_KIND_TUBE) ? 0.0 : src.shapeParams.y;
+    dst.renderingLayerMask = src.renderingLayerMask;
+    dst.range = src.range;
+    dst.cosBarnDoorAngle = (kind == VIVID_LOCAL_LIGHT_KIND_RECT) ? src.shapeParams.z : 0.0;
+    dst.barnDoorLength = (kind == VIVID_LOCAL_LIGHT_KIND_RECT) ? src.shapeParams.w : 0.0;
+    dst.volumetricDimmer = src.volumetricDimmer;
+    dst.volumetricShadowDimmer = src.volumetricShadowDimmer;
+    dst.volumetricFadeDistance = src.volumetricFadeDistance;
+    dst.affectVolumetric = (src.typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) != 0u ? 1u : 0u;
+    return dst;
+}
+
+PunctualLightData GetPunctualLight(int localLightSlot)
+{
+    return UnpackPunctualLightData(_VividLocalLightShadingData[(uint)localLightSlot]);
+}
+
+AreaLightData GetAreaLight(int localLightSlot)
+{
+    return UnpackAreaLightData(_VividLocalLightShadingData[(uint)localLightSlot]);
 }
 
 ReflectionProbeData GetReflectionProbe(int lightIndex)

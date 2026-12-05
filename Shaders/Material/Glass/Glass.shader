@@ -430,9 +430,9 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                     for (uint i = 0u; i < cell.count; ++i)
                     {
                         uint lightIdx = VividClusteredLighting::LoadLightIndex(cell, i);
-                        if (lightIdx >= _PunctualLightCount)
+                        if (_VividLocalLightTotalCapacity > 0u && lightIdx >= _VividLocalLightTotalCapacity)
                             continue;
-                        PunctualLightData pl = _PunctualLights[lightIdx];
+                        PunctualLightData pl = GetPunctualLight(lightIdx);
                         float3 L;
                         float4 distances;
                         GetVividPunctualLightVectors(posWS, pl, L, distances);
@@ -502,9 +502,9 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                     for (uint i = 0u; i < cell.count; ++i)
                     {
                         uint lightIdx = VividClusteredLighting::LoadLightIndex(cell, i);
-                        if (lightIdx >= _PunctualLightCount)
+                        if (_VividLocalLightTotalCapacity > 0u && lightIdx >= _VividLocalLightTotalCapacity)
                             continue;
-                        PunctualLightData pl = _PunctualLights[lightIdx];
+                        PunctualLightData pl = GetPunctualLight(lightIdx);
                         float3 L;
                         float4 distances;
                         GetVividPunctualLightVectors(posWS, pl, L, distances);
@@ -529,9 +529,9 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                     for (uint i = 0u; i < areaCell.count; ++i)
                     {
                         uint areaIdx = VividClusteredLighting::LoadLightIndex(areaCell, i);
-                        if (areaIdx >= _AreaLightCount)
+                        if (_VividLocalLightTotalCapacity > 0u && areaIdx >= _VividLocalLightTotalCapacity)
                             continue;
-                        AreaLightData al = _AreaLights[areaIdx];
+                        AreaLightData al = GetAreaLight(areaIdx);
                         float3 toCenter = al.positionWS - posWS;
                         float centerDist = length(toCenter);
                         if (centerDist <= 1e-4f || centerDist > max(al.range, 1e-3f))

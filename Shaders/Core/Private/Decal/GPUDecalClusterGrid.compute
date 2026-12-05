@@ -6,6 +6,7 @@
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividDecalCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
 
 #define VIVID_DECAL_CULL_GROUP_SIZE     64u
 #define VIVID_DECAL_CLUSTER_SLICE_COUNT 64u
@@ -43,6 +44,7 @@ float4 _DecalFrustumPlanes[6];
 float4 _DecalCameraPosWS;
 float4 _DecalScreenSize;        // xy = width, height; zw = 1/width, 1/height
 float4 _DecalDepthClipParams;   // x = nearClip, y = farClip, z = clusterLogBase, w = currentTime
+float4 _LightGridZParams;       // UE analytical Log-Z parameters (X, Y, Z, 1/Z)
 float4 _DecalCullParams;        // x = minPixelDiameter, y = hzbWidth, z = hzbHeight, w = hzbMipCount
 uint4  _DecalGridDims;          // x = tileCountX (32px), y = tileCountY (32px), z = sliceCount (64), w = isOrthographic
 uint4  _DecalPoolCounts;        // x = activeScanSlotCount, y = maxVisibleDecals, z = clusterIndexCapacity, w = isLogBaseEnabled
@@ -105,10 +107,7 @@ float ComputeClusterSliceZ(uint sliceIndex, uint sliceCount, float logBase)
 {
     float nearClip = max(_DecalDepthClipParams.x, 1e-4f);
     float farClip = max(_DecalDepthClipParams.y, nearClip + 1e-4f);
-    float C = (float)max(sliceCount, 1u);
-    float denom = max(pow(logBase, C) - 1.0f, 1e-6f);
-    float t = (pow(logBase, (float)sliceIndex) - 1.0f) / denom;
-    return lerp(nearClip, farClip, saturate(t));
+    return VividComputeLightGridSliceZ(sliceIndex, _LightGridZParams, nearClip, farClip, sliceCount, _DecalGridDims.w);
 }
 
 float3 ReconstructPositiveViewCorner(float2 pixelCoord, float viewZ)

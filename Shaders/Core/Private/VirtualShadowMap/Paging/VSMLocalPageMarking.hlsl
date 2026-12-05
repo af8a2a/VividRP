@@ -2,6 +2,7 @@
 #define VIVIDRP_VSM_LOCAL_PAGE_MARKING_INCLUDED
 
 #include "../../Lighting/ShaderConfig.cs.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
 
 // Matches Lighting.hlsl::PunctualLightData (128 bytes) without pulling full lighting includes.
 struct VSMPunctualLightData
@@ -59,12 +60,14 @@ struct VSMAreaLightData
 #define VIVID_VSM_AREA_TYPE_RECTANGLE 1u
 
 StructuredBuffer<uint> _VSMLayeredOffset;
+StructuredBuffer<uint2> _VSMNumCulledLightsGrid;
 StructuredBuffer<uint> _VSMLayeredLightList;
 StructuredBuffer<float> _VSMLogBaseBuffer;
 StructuredBuffer<VSMPunctualLightData> _VSMPunctualLights;
 StructuredBuffer<int2> _VSMPunctualLightVSMInfo; // x = baseVsmId (-1 if none), y = projection flags
 StructuredBuffer<VSMAreaLightData> _VSMAreaLights;
 StructuredBuffer<int4> _VSMAreaLightVSMInfo; // x = baseVsmId (-1 if none), y = projFlags, z = asint(shadowStrength), w = reserved
+StructuredBuffer<VividLocalLightShadingGpuData> _VSMResidentLocalLightShadingData;
 
 RWStructuredBuffer<uint> _VSMPrunedLightOffsetCountRW;
 RWStructuredBuffer<uint> _VSMPrunedLightIndicesRW;
@@ -76,6 +79,8 @@ int _VSMPunctualLightCount;
 int _VSMAreaLightCount;
 int _VSMPruneAreaCategoryEnabled;
 int _VSMMarkCoarsePagesLocal;
+int _VSMUseResidentLightGrid;
+int _VSMResidentLocalLightCapacity;
 // x = radiusScreen = min(1 / (W * P00), 1 / (H * P11)), y = isPerspective (1/0),
 // z = orthoRadiusWorld, w = globalLocalLodBias
 float4 _VSMCameraViewParams;
@@ -83,7 +88,90 @@ float4 _VSMCameraViewParams;
 float4 _VSMClusterParams;
 // x = nearPlane, y = farPlane, z = logBase, w = isLogBaseBufferEnabled
 float4 _VSMClusterDepthParams;
+float4 _VSMClusterZParams;
 float4x4 _VSMCameraViewMatrix;
+
+VSMPunctualLightData VSMLoadPunctualLight(uint slot)
+{
+    if (_VSMUseResidentLightGrid != 0)
+    {
+        VividLocalLightShadingGpuData s = _VSMResidentLocalLightShadingData[slot];
+        uint kind = VividGetLocalLightKind(s.typeAndFlags);
+        VSMPunctualLightData o = (VSMPunctualLightData)0;
+        o.positionWS = s.positionWS;
+        o.range = s.range;
+        o.color = s.color;
+        o.lightType = kind;
+        o.directionWS = s.directionWS;
+        if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+        {
+            o.angleScale = s.shapeParams.z;
+            o.angleOffset = s.shapeParams.w;
+            o.shapeRadiusSquared = s.shapeParams.y;
+            o.rightWS = s.rightWS * s.spotConeAxisScale;
+            o.upWS = s.upWS * s.spotConeAxisScale;
+            o.projectorSize = float2(0.0, 0.0);
+        }
+        else if (kind == VIVID_LOCAL_LIGHT_KIND_BOX)
+        {
+            o.angleScale = 0.0;
+            o.angleOffset = 1.0;
+            o.shapeRadiusSquared = 0.0;
+            o.rightWS = s.rightWS * s.shapeParams.z;
+            o.upWS = s.upWS * s.shapeParams.w;
+            o.projectorSize = s.shapeParams.xy;
+        }
+        else
+        {
+            o.angleScale = 0.0;
+            o.angleOffset = 1.0;
+            o.shapeRadiusSquared = s.shapeParams.y;
+            o.rightWS = s.rightWS;
+            o.upWS = s.upWS;
+            o.projectorSize = float2(0.0, 0.0);
+        }
+        o.rangeAttenuationScale = s.rangeAttenuationScale;
+        o.rangeAttenuationBias = s.rangeAttenuationBias;
+        o.shadowStrength = s.shadowStrength;
+        o.renderingLayerMask = s.renderingLayerMask;
+        o.volumetricDimmer = s.volumetricDimmer;
+        o.volumetricShadowDimmer = s.volumetricShadowDimmer;
+        o.volumetricFadeDistance = s.volumetricFadeDistance;
+        o.affectVolumetric = (s.typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) != 0u ? 1u : 0u;
+        return o;
+    }
+    return _VSMPunctualLights[slot];
+}
+
+VSMAreaLightData VSMLoadAreaLight(uint slot)
+{
+    if (_VSMUseResidentLightGrid != 0)
+    {
+        VividLocalLightShadingGpuData s = _VSMResidentLocalLightShadingData[slot];
+        uint kind = VividGetLocalLightKind(s.typeAndFlags);
+        VSMAreaLightData o = (VSMAreaLightData)0;
+        o.positionWS = s.positionWS;
+        o.range = s.range;
+        o.color = s.color;
+        o.lightType = (kind == VIVID_LOCAL_LIGHT_KIND_TUBE) ? VIVID_VSM_AREA_TYPE_TUBE : VIVID_VSM_AREA_TYPE_RECTANGLE;
+        o.forwardWS = s.directionWS;
+        o.rangeAttenuationScale = s.rangeAttenuationScale;
+        o.rangeAttenuationBias = s.rangeAttenuationBias;
+        o.rightWS = s.rightWS;
+        o.upWS = s.upWS;
+        o.width = s.shapeParams.x;
+        o.height = (kind == VIVID_LOCAL_LIGHT_KIND_TUBE) ? 0.0 : s.shapeParams.y;
+        o.cosBarnDoorAngle = (kind == VIVID_LOCAL_LIGHT_KIND_RECT) ? s.shapeParams.z : 0.0;
+        o.barnDoorLength = (kind == VIVID_LOCAL_LIGHT_KIND_RECT) ? s.shapeParams.w : 0.0;
+        o.renderingLayerMask = s.renderingLayerMask;
+        o.volumetricDimmer = s.volumetricDimmer;
+        o.volumetricShadowDimmer = s.volumetricShadowDimmer;
+        o.volumetricFadeDistance = s.volumetricFadeDistance;
+        o.affectVolumetric = (s.typeAndFlags & VIVID_LOCAL_LIGHT_FLAG_AFFECT_VOLUMETRIC) != 0u ? 1u : 0u;
+        return o;
+    }
+    return _VSMAreaLights[slot];
+}
 
 // UE PruneLightGridCS: per-cluster filter keeping only VSM-enabled local lights,
 // ordered with Full VSMs first and Single-Page (Distant) VSMs at the tail.
@@ -94,6 +182,91 @@ void VSMPruneLightGridCS(uint3 id : SV_DispatchThreadID)
     uint clusterIndex = id.x;
     if (clusterIndex >= (uint)_VSMClusterCount)
         return;
+
+    if (_VSMUseResidentLightGrid != 0)
+    {
+        uint2 header = _VSMNumCulledLightsGrid[clusterIndex];
+        uint spCount, saCount, upCount, uaCount;
+        VividUnpackLightCellCounts(header.y, spCount, saCount, upCount, uaCount);
+        uint maxSlot = (uint)max(_VSMResidentLocalLightCapacity, 0);
+
+        // Shadowed Punctual lights are pre-bucketed at [header.x .. header.x + spCount).
+        uint pStart = header.x;
+        uint pRetained = 0u;
+        uint pFirst = spCount;
+        uint pLast = 0u;
+        [loop]
+        for (uint i = 0u; i < spCount; i++)
+        {
+            uint slot = _VSMLayeredLightList[pStart + i];
+            if (slot >= maxSlot)
+                continue;
+            int2 info = _VSMPunctualLightVSMInfo[slot];
+            if (info.x >= 0)
+            {
+                pFirst = min(pFirst, i);
+                pLast = max(pLast, i);
+                if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
+                    _VSMPrunedLightIndicesRW[pStart + pRetained++] = slot;
+            }
+        }
+        if (pFirst < spCount)
+        {
+            [loop]
+            for (uint i = pFirst; i <= pLast; i++)
+            {
+                uint slot = _VSMLayeredLightList[pStart + i];
+                if (slot >= maxSlot)
+                    continue;
+                int2 info = _VSMPunctualLightVSMInfo[slot];
+                if (info.x >= 0 && ((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
+                    _VSMPrunedLightIndicesRW[pStart + pRetained++] = slot;
+            }
+        }
+        _VSMPrunedLightOffsetCountRW[clusterIndex] =
+            (pStart & LIGHT_CLUSTER_PACKING_OFFSET_MASK)
+            | ((pRetained & LIGHT_CLUSTER_PACKING_COUNT_MASK) << LIGHT_CLUSTER_PACKING_OFFSET_BITS);
+
+        if (_VSMPruneAreaCategoryEnabled != 0)
+        {
+            uint aStart = header.x + spCount;
+            uint aRetained = 0u;
+            uint aFirst = saCount;
+            uint aLast = 0u;
+            [loop]
+            for (uint i = 0u; i < saCount; i++)
+            {
+                uint slot = _VSMLayeredLightList[aStart + i];
+                if (slot >= maxSlot)
+                    continue;
+                int4 info = _VSMAreaLightVSMInfo[slot];
+                if (info.x >= 0)
+                {
+                    aFirst = min(aFirst, i);
+                    aLast = max(aLast, i);
+                    if (((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) == 0u)
+                        _VSMPrunedLightIndicesRW[aStart + aRetained++] = slot;
+                }
+            }
+            if (aFirst < saCount)
+            {
+                [loop]
+                for (uint i = aFirst; i <= aLast; i++)
+                {
+                    uint slot = _VSMLayeredLightList[aStart + i];
+                    if (slot >= maxSlot)
+                        continue;
+                    int4 info = _VSMAreaLightVSMInfo[slot];
+                    if (info.x >= 0 && ((uint)info.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
+                        _VSMPrunedLightIndicesRW[aStart + aRetained++] = slot;
+                }
+            }
+            _VSMPrunedLightOffsetCountRW[(uint)_VSMClusterCount + clusterIndex] =
+                (aStart & LIGHT_CLUSTER_PACKING_OFFSET_MASK)
+                | ((aRetained & LIGHT_CLUSTER_PACKING_COUNT_MASK) << LIGHT_CLUSTER_PACKING_OFFSET_BITS);
+        }
+        return;
+    }
 
     uint packed = _VSMLayeredOffset[clusterIndex];
     uint startOffset = packed & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
@@ -264,14 +437,27 @@ uint VividVSMComputeClusterIndex(uint2 pixelCoord, float viewDepth)
     {
         float nearPlane = max(_VSMClusterDepthParams.x, 0.0001);
         float farPlane = max(_VSMClusterDepthParams.y, nearPlane + 0.0001);
-        float depth = clamp(viewDepth, nearPlane, farPlane);
-        float logBase = max(_VSMClusterDepthParams.z, 1.0001);
-        if (_VSMClusterDepthParams.w > 0.5)
-            logBase = max(_VSMLogBaseBuffer[tileCoord.y * tileCountX + tileCoord.x], logBase);
-        float sliceCountF = (float)sliceCount;
-        float t = saturate((depth - nearPlane) / (farPlane - nearPlane));
-        float slice = log2(lerp(1.0, pow(logBase, sliceCountF), t)) / log2(logBase);
-        sliceIndex = min((uint)max((int)slice, 0), sliceCount - 1u);
+        if (_VSMUseResidentLightGrid != 0)
+        {
+            sliceIndex = VividComputeLightGridZSlice(
+                viewDepth,
+                _VSMClusterZParams,
+                nearPlane,
+                farPlane,
+                sliceCount,
+                _VSMCameraViewParams.y > 0.5 ? 0u : 1u);
+        }
+        else
+        {
+            float depth = clamp(viewDepth, nearPlane, farPlane);
+            float logBase = max(_VSMClusterDepthParams.z, 1.0001);
+            if (_VSMClusterDepthParams.w > 0.5)
+                logBase = max(_VSMLogBaseBuffer[tileCoord.y * tileCountX + tileCoord.x], logBase);
+            float sliceCountF = (float)sliceCount;
+            float t = saturate((depth - nearPlane) / (farPlane - nearPlane));
+            float slice = log2(lerp(1.0, pow(logBase, sliceCountF), t)) / log2(logBase);
+            sliceIndex = min((uint)max((int)slice, 0), sliceCount - 1u);
+        }
     }
     return (sliceIndex * tileCountY + tileCoord.y) * tileCountX + tileCoord.x;
 }
@@ -431,11 +617,14 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
     uint startOffset = packed & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
     uint lightCount = (packed >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
 
+    uint maxPunctualIdx = _VSMUseResidentLightGrid != 0
+        ? (uint)max(_VSMResidentLocalLightCapacity, 0)
+        : (uint)max(_VSMPunctualLightCount, 0);
     [loop]
     for (uint i = 0u; i < lightCount; i++)
     {
         uint lightIdx = _VSMPrunedLightIndices[startOffset + i];
-        if (lightIdx >= (uint)_VSMPunctualLightCount)
+        if (lightIdx >= maxPunctualIdx)
             continue;
 
         int2 vsmInfo = _VSMPunctualLightVSMInfo[lightIdx];
@@ -446,7 +635,7 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
         if ((vsmInfo.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
             break;
 
-        VSMPunctualLightData light = _VSMPunctualLights[lightIdx];
+        VSMPunctualLightData light = VSMLoadPunctualLight(lightIdx);
         float3 toLight = light.positionWS - positionWS;
         float distSq = dot(toLight, toLight);
         if (distSq > light.range * light.range)
@@ -481,7 +670,10 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
     }
 
     // Mark Full-VSM LTC AreaLights (Rectangle / Tube, 6-face cubemap) from pruned Category 1 list.
-    if (_VSMAreaLightCount > 0)
+    uint maxAreaIdx = _VSMUseResidentLightGrid != 0
+        ? (uint)max(_VSMResidentLocalLightCapacity, 0)
+        : (uint)max(_VSMAreaLightCount, 0);
+    if (maxAreaIdx > 0u)
     {
         uint areaPacked = _VSMPrunedLightOffsetCount[(uint)_VSMClusterCount + clusterIndex];
         uint areaStartOffset = areaPacked & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
@@ -491,7 +683,7 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
         for (uint j = 0u; j < areaLightCount; j++)
         {
             uint areaIdx = _VSMPrunedLightIndices[areaStartOffset + j];
-            if (areaIdx >= (uint)_VSMAreaLightCount)
+            if (areaIdx >= maxAreaIdx)
                 continue;
 
             int4 vsmInfo = _VSMAreaLightVSMInfo[areaIdx];
@@ -502,7 +694,7 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
             if (((uint)vsmInfo.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u)
                 break;
 
-            VSMAreaLightData area = _VSMAreaLights[areaIdx];
+            VSMAreaLightData area = VSMLoadAreaLight(areaIdx);
             float3 origCenterWS = area.positionWS;
             float3 fromCenter = positionWS - origCenterWS;
             bool isRect = area.lightType == VIVID_VSM_AREA_TYPE_RECTANGLE;

@@ -463,6 +463,56 @@ namespace VividRP.Runtime
             Update(cullingResults, Matrix4x4.identity);
         }
 
+        /// <summary>
+        /// Lightweight per-camera update used when VividLightSystem owns all local lights (LightGrid/VSM/Fog/ReGIR/SurfaceCache).
+        /// Extracts ONLY directional lights and reflection probes with zero VividLightRenderDatabase snapshots,
+        /// zero local-light/ReGIR Burst jobs, and zero managed allocations.
+        /// </summary>
+        internal void UpdateForResidentLightSystem(CullingResults cullingResults, Matrix4x4 worldToViewMatrix)
+        {
+            DrainLightGridPrepare();
+
+            visibleLights = cullingResults.visibleLights;
+            visibleReflectionProbes = cullingResults.visibleReflectionProbes;
+
+            directionalLightCount = 0;
+            mainLightIndex = -1;
+            mainLightEntityId = EntityId.None;
+            mainDirectionalLightIndex = -1;
+            mainDirectionalLightEntityId = EntityId.None;
+            punctualLightCount = 0;
+            areaLightCount = 0;
+            reGIRLightCount = 0;
+            m_LightGridClusteredCullDataPrepared = false;
+
+            if (visibleLights.IsCreated && visibleLights.Length > 0)
+            {
+                EnsureLightGridBufferCapacity(ref m_LightGridDirectionalCandidates, 8);
+                int visCount = visibleLights.Length;
+                for (int i = 0; i < visCount; i++)
+                {
+                    VisibleLight vl = visibleLights[i];
+                    if (vl.lightType != LightType.Directional)
+                        continue;
+
+                    Light light = vl.light;
+                    if (light == null || light.bakingOutput.lightmapBakeType == LightmapBakeType.Baked)
+                        continue;
+
+                    VividLightRenderData renderData = GetVisibleLightRenderData(light, vl);
+                    if (renderData.lightType != LightType.Directional)
+                        continue;
+
+                    m_LightGridDirectionalCandidates.Add(CreateDirectionalLightCandidate(i, renderData));
+                }
+
+                ApplyDirectionalLightCandidates(m_LightGridDirectionalCandidates, RenderSettings.sun);
+                m_LightGridDirectionalCandidates.Clear();
+            }
+
+            UpdateVisibleReflectionProbeData(visibleReflectionProbes, ResolveCameraPositionWS(worldToViewMatrix));
+        }
+
         // Called from LightGridPass.Prepare just before LightGrid reads punctualLightCount/areaLightCount/punctualLights/areaLights.
         internal void CompleteLightGridPrepare()
         {

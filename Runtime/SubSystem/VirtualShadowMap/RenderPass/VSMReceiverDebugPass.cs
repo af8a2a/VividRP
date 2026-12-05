@@ -206,6 +206,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     PassRecorder.ImportBufferForPass(this, localGrid.PrunedLightOffsetCount, AccessFlags.Read);
                     PassRecorder.ImportBufferForPass(this, localGrid.PrunedLightIndices, AccessFlags.Read);
                     PassRecorder.ImportBufferForPass(this, localGrid.PunctualLightVSMInfo, AccessFlags.Read);
+                    PassRecorder.ImportBufferForPass(this, localGrid.SourceResidentShadingData, AccessFlags.Read);
                     PassRecorder.ImportBufferForPass(this, localGrid.SourcePunctualLights, AccessFlags.Read);
                     PassRecorder.ImportBufferForPass(this, localGrid.SourceLogBaseBuffer, AccessFlags.Read);
                     m_LocalReady = m_LocalPool.IsValid() && m_LocalMask.IsValid();
@@ -263,6 +264,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 lcmd.SetComputeBufferParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, localGrid.PrunedLightOffsetCount);
                 lcmd.SetComputeBufferParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalLightGrid.PrunedLightIndicesId, localGrid.PrunedLightIndices);
                 lcmd.SetComputeBufferParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalLightGrid.PunctualLightVSMInfoId, localGrid.PunctualLightVSMInfo);
+                lcmd.SetComputeBufferParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalLightGrid.ResidentLocalLightShadingDataId, localGrid.SourceResidentShadingData);
                 lcmd.SetComputeBufferParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalLightGrid.PunctualLightsId, localGrid.SourcePunctualLights);
                 lcmd.SetComputeBufferParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalLightGrid.LogBaseBufferId, localGrid.SourceLogBaseBuffer);
                 lcmd.SetComputeIntParam(m_Compute, VirtualShadowMapProjectionSet.CountId, localGrid.UnifiedProjectionCount);
@@ -270,6 +272,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 lcmd.SetComputeIntParam(m_Compute, PageSizeId, VirtualShadowMapPrototypeRuntime.PageSize);
                 lcmd.SetComputeIntParam(m_Compute, VirtualShadowMapLocalLightGrid.ClusterCountId, localGrid.ClusterCount);
                 lcmd.SetComputeIntParam(m_Compute, VirtualShadowMapLocalLightGrid.PunctualLightCountId, localGrid.PunctualLightCount);
+                lcmd.SetComputeIntParam(m_Compute, VirtualShadowMapLocalLightGrid.UseResidentLightGridId, localGrid.UsesResidentLightGrid ? 1 : 0);
+                lcmd.SetComputeIntParam(m_Compute, VirtualShadowMapLocalLightGrid.ResidentLocalLightCapacityId, localGrid.ResidentLocalLightCapacity);
                 lcmd.SetComputeIntParam(m_Compute, VirtualShadowMapLocalLightGrid.LocalPagePressureEnabledId, 0);
                 lcmd.SetComputeIntParam(m_Compute, ModeId, (int)m_ResolvedVisualizationMode);
                 lcmd.SetComputeIntParam(m_Compute, DebugLocalLightIndexId, m_ResolvedLocalLightIndex);
@@ -281,6 +285,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 lcmd.SetComputeVectorParam(m_Compute, VirtualShadowMapLocalLightGrid.CameraViewParamsId, localGrid.CameraViewParams);
                 lcmd.SetComputeVectorParam(m_Compute, VirtualShadowMapLocalLightGrid.ClusterParamsId, localGrid.ClusterParams);
                 lcmd.SetComputeVectorParam(m_Compute, VirtualShadowMapLocalLightGrid.ClusterDepthParamsId, localGrid.ClusterDepthParams);
+                lcmd.SetComputeVectorParam(m_Compute, VirtualShadowMapLocalLightGrid.ClusterZParamsId, localGrid.ClusterZParams);
                 lcmd.SetComputeVectorParam(m_Compute, ReceiverOffsetParametersId, m_ReceiverOffsetParameters);
                 lcmd.SetComputeVectorParam(m_Compute, ReceiverViewForwardId, m_ReceiverViewForward);
                 lcmd.SetComputeVectorParam(m_Compute, VirtualShadowMapLocalShadowResolver.LocalSMRTParametersId, m_LocalSMRTParameters);

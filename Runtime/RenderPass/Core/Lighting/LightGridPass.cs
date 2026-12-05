@@ -576,12 +576,16 @@ namespace VividRP.Runtime
                 m_DirectionalLightUploadNativeData,
                 m_DirectionalLightCount);
 
+            var atmosphere = camera != null ? VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera) : null;
             if (camera == null
                 || !lightData.hasVisibleLights
-                || !PhysicallyBasedSkyAtmosphericAttenuation.TryCreate(camera, out var attenuationContext))
+                || atmosphere == null
+                || !atmosphere.applyTransmittanceToDirectionalLight)
             {
                 return;
             }
+
+            var atmosphereSetup = atmosphere.BuildSetup();
 
             var directionalIndex = 0;
             for (var visibleLightIndex = 0;
@@ -596,14 +600,12 @@ namespace VividRP.Runtime
                 if (ShouldDirectionalLightInteractWithSky(light))
                 {
                     var directionalLight = m_DirectionalLightUploadNativeData[directionalIndex];
-                    var attenuation = PhysicallyBasedSkyAtmosphericAttenuation.Evaluate(
-                        in attenuationContext,
-                        directionalLight.directionWS);
+                    var attenuation = atmosphereSetup.GetTransmittanceAtGroundLevel(directionalLight.directionWS);
                     var color = directionalLight.color;
                     directionalLight.color = new Vector3(
-                        color.x * attenuation.x,
-                        color.y * attenuation.y,
-                        color.z * attenuation.z);
+                        color.x * attenuation.r,
+                        color.y * attenuation.g,
+                        color.z * attenuation.b);
                     m_DirectionalLightUploadNativeData[directionalIndex] = directionalLight;
                 }
 

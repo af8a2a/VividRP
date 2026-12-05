@@ -23,8 +23,6 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 6133c13e2211d524da9cbefa3ebf9198, type: 3}
   - ResourceName: Shaders/Core/Private/Archived/ScreenSpaceReflection/ScreenSpaceReflectionHybrid.raytrace
     ResourceObject: {fileID: 4807578003741378534, guid: 434ac92cfb51a8146be7c318b46e1605, type: 3}
-  - ResourceName: Shaders/Core/Private/AtmosphericScattering/OpaqueAtmosphericScattering
-    ResourceObject: {fileID: 4800000, guid: fd39a162e87340c2a2030ebea00552f6, type: 3}
   - ResourceName: Shaders/Core/Private/AutoExposure/AutoExposure.compute
     ResourceObject: {fileID: 7200000, guid: 42f3d055f6e68f94784c895cccbe859c, type: 3}
   - ResourceName: Shaders/Core/Private/Blit
@@ -263,16 +261,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 210a064f204d0cd46adea12cca4bd30d, type: 3}
   - ResourceName: Shaders/Core/Private/Sky/GGXConvolve
     ResourceObject: {fileID: 4800000, guid: 889e870c9813b074ab5d7dc9d9104dc8, type: 3}
-  - ResourceName: Shaders/Core/Private/Sky/GroundIrradiancePrecomputation.compute
-    ResourceObject: {fileID: 7200000, guid: 9228f19e36a74363b852c85f72969c36, type: 3}
   - ResourceName: Shaders/Core/Private/Sky/HDRISky
     ResourceObject: {fileID: 4800000, guid: d41d44af2b5e2ff49b8312d9fe8aab8b, type: 3}
-  - ResourceName: Shaders/Core/Private/Sky/InScatteredRadiancePrecomputation.compute
-    ResourceObject: {fileID: 7200000, guid: 09127303f3130454d824a32194f37410, type: 3}
-  - ResourceName: Shaders/Core/Private/Sky/PhysicallyBasedSky
-    ResourceObject: {fileID: 4800000, guid: b3c91ed48e4997345a128588bd90704e, type: 3}
-  - ResourceName: Shaders/Core/Private/Sky/SkyLUTGenerator.compute
-    ResourceObject: {fileID: 7200000, guid: cd6ae8fe1afb47eba654a15718311401, type: 3}
   - ResourceName: Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereComposite
     ResourceObject: {fileID: 4800000, guid: 64841116a6d79b24dbfed90622285926, type: 3}
   - ResourceName: Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereLUTs.compute
@@ -307,16 +297,6 @@ MonoBehaviour:
     ResourceObject: {fileID: 4800000, guid: e6505fc15aea3bd42bf6101f5fe0e874, type: 3}
   - ResourceName: Shaders/Core/Private/VividSlabLut.compute
     ResourceObject: {fileID: 7200000, guid: 7b097fdaf2a165c409be2e8eb48b016d, type: 3}
-  - ResourceName: Shaders/Core/Private/Volumetric/LocalVolumetricFogVoxelize
-    ResourceObject: {fileID: 4800000, guid: 9c6d7eaf1b78d6340b9bfa881a13e069, type: 3}
-  - ResourceName: Shaders/Core/Private/Volumetric/VolumetricDensity.compute
-    ResourceObject: {fileID: 7200000, guid: 3f6a8fc5473c023429fa9a6f5a80a197, type: 3}
-  - ResourceName: Shaders/Core/Private/Volumetric/VolumetricLighting.compute
-    ResourceObject: {fileID: 7200000, guid: 1430d0fd6c9d3894ab5afbf525f42f0e, type: 3}
-  - ResourceName: Shaders/Core/Private/Volumetric/VolumetricMaterial.compute
-    ResourceObject: {fileID: 7200000, guid: a4604810fc5635a498b163901d7e1880, type: 3}
-  - ResourceName: Shaders/Core/Private/Volumetric/VolumetricMaxZ.compute
-    ResourceObject: {fileID: 7200000, guid: 53ce8ec72eeb40040bfc4c2eb70c73f6, type: 3}
   - ResourceName: Shaders/FullScreenUV
     ResourceObject: {fileID: 4800000, guid: d59dc5dd19265494ca5c586c2e4ce4fe, type: 3}
   - ResourceName: Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureBufferResolve

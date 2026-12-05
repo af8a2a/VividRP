@@ -1,11 +1,5 @@
 using System;
-using System.Runtime.InteropServices;
-#if UNITY_EDITOR
-using UnityEditor;
-using UnityEditor.SceneManagement;
-#endif
 using UnityEngine;
-using UnityEngine.Rendering;
 
 namespace VividRP.Runtime
 {
@@ -261,23 +255,6 @@ namespace VividRP.Runtime
         }
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    public struct VividLocalVolumetricFogEngineData
-    {
-        public Vector4 worldToLocalRow0;
-        public Vector4 worldToLocalRow1;
-        public Vector4 worldToLocalRow2;
-        public Vector4 scatteringExtinction;
-        public Vector4 positiveFade;
-        public Vector4 negativeFade;
-        public Vector4 distanceFade;
-        public Vector4 parameters;
-        public Vector4 textureScaleOffset0;
-        public Vector4 textureScaleOffset1;
-
-        internal static int Stride => Marshal.SizeOf<VividLocalVolumetricFogEngineData>();
-    }
-
     [ExecuteAlways]
     [AddComponentMenu("VividRP/Deprecated (Legacy HDRP)/Local Volumetric Fog")]
     [Icon("Packages/com.unity.render-pipelines.core/Editor/Icons/Processed/LocalVolumetricFog Icon.asset")]
@@ -287,34 +264,6 @@ namespace VividRP.Runtime
         private const int LegacySerializationVersion = 0;
         private const int EditorFadeSerializationVersion = 2;
         private static readonly Vector3 k_MinimumBoxSize = new(0.001f, 0.001f, 0.001f);
-        private static readonly int FogVolumeSingleScatteringAlbedoId = Shader.PropertyToID("_FogVolumeSingleScatteringAlbedo");
-        private static readonly int FogVolumeFogDistanceId = Shader.PropertyToID("_FogVolumeFogDistanceProperty");
-        private static readonly int FogVolumeAnisotropyId = Shader.PropertyToID("_FogVolumeAnisotropy");
-        private static readonly int FogVolumeBlendModeId = Shader.PropertyToID("_FogVolumeBlendMode");
-        private static readonly int FogVolumeMaskId = Shader.PropertyToID("_Mask");
-        private static readonly int FogVolumeScrollSpeedId = Shader.PropertyToID("_ScrollSpeed");
-        private static readonly int FogVolumeTilingId = Shader.PropertyToID("_Tiling");
-        private static readonly int FogVolumeAlphaOnlyTextureId = Shader.PropertyToID("_AlphaOnlyTexture");
-        private static readonly int VolumetricMaskId = Shader.PropertyToID("_VolumetricMask");
-        private static readonly int VolumetricMaskModeId = Shader.PropertyToID("_VolumetricMaskMode");
-        private static readonly int VolumetricAlphaOnlyTextureId = Shader.PropertyToID("_VolumetricAlphaOnlyTexture");
-        private static readonly int VolumetricTilingId = Shader.PropertyToID("_VolumetricTiling");
-        private static readonly int VolumetricScrollId = Shader.PropertyToID("_VolumetricScroll");
-        private static readonly int VolumetricFogGlobalIndexId = Shader.PropertyToID("_VolumetricFogGlobalIndex");
-        private static readonly int VolumetricMaterialDataId = Shader.PropertyToID("_VolumetricMaterialData");
-        private static readonly int VolumetricMaterialObbRightId = Shader.PropertyToID("_VolumetricMaterialObbRight");
-        private static readonly int VolumetricMaterialObbUpId = Shader.PropertyToID("_VolumetricMaterialObbUp");
-        private static readonly int VolumetricMaterialObbExtentsId = Shader.PropertyToID("_VolumetricMaterialObbExtents");
-        private static readonly int VolumetricMaterialObbCenterId = Shader.PropertyToID("_VolumetricMaterialObbCenter");
-        private static readonly int VolumetricMaterialRcpPosFaceFadeId = Shader.PropertyToID("_VolumetricMaterialRcpPosFaceFade");
-        private static readonly int VolumetricMaterialRcpNegFaceFadeId = Shader.PropertyToID("_VolumetricMaterialRcpNegFaceFade");
-        private static readonly int VolumetricMaterialInvertFadeId = Shader.PropertyToID("_VolumetricMaterialInvertFade");
-        private static readonly int VolumetricMaterialRcpDistFadeLenId = Shader.PropertyToID("_VolumetricMaterialRcpDistFadeLen");
-        private static readonly int VolumetricMaterialEndTimesRcpDistFadeLenId = Shader.PropertyToID("_VolumetricMaterialEndTimesRcpDistFadeLen");
-        private static readonly int VolumetricMaterialFalloffModeId = Shader.PropertyToID("_VolumetricMaterialFalloffMode");
-        private const string FogVolumeVoxelizePassName = "FogVolumeVoxelize";
-        private const string DefaultFogVolumeVoxelizeShaderName =
-            "Hidden/VividRP/LocalVolumetricFogVoxelize";
 
         [SerializeField]
         private BoundProxyShape m_BoundProxy = CreateDefaultBoundProxy();
@@ -325,11 +274,6 @@ namespace VividRP.Runtime
         [SerializeField]
         private VividLocalVolumetricFogArtistParameters m_Parameters =
             VividLocalVolumetricFogArtistParameters.CreateDefault();
-
-        private MaterialPropertyBlock m_RenderingProperties;
-        private Material m_VoxelizationMaterial;
-        private int m_VoxelizationPassIndex = -1;
-        private int m_VolumetricFogGlobalIndex = -1;
 
         public VividLocalVolumetricFogArtistParameters parameters
         {
@@ -354,49 +298,6 @@ namespace VividRP.Runtime
             return transform.CalculateWorldAabb(BoundProxyShape);
         }
 
-        public VividLocalVolumetricFogEngineData ConvertToEngineData(Camera camera)
-        {
-            m_Parameters.Validate();
-            var parameters = GetEffectiveParameters();
-            BoundProxyShape shape = BoundProxyShape;
-            Vector3 size = GetFogSize(shape);
-            Vector3 center = transform.position + transform.rotation * shape.center;
-            Matrix4x4 worldToLocal = Matrix4x4.TRS(center, transform.rotation, size).inverse;
-            var extinction = 1.0f / Mathf.Max(parameters.meanFreePath, VividLocalVolumetricFogArtistParameters.MinimumFogDistance);
-            var scattering = parameters.GetScattering(extinction);
-            var positiveFade = ReciprocalFade(parameters.positiveFade);
-            var negativeFade = ReciprocalFade(parameters.negativeFade);
-            var distanceFade = BuildDistanceFade(parameters);
-            var animatedTextureOffset = parameters.textureOffset
-                - parameters.textureScrollingSpeed * Time.time;
-
-            return new VividLocalVolumetricFogEngineData
-            {
-                worldToLocalRow0 = worldToLocal.GetRow(0),
-                worldToLocalRow1 = worldToLocal.GetRow(1),
-                worldToLocalRow2 = worldToLocal.GetRow(2),
-                scatteringExtinction = new Vector4(scattering.x, scattering.y, scattering.z, extinction),
-                positiveFade = new Vector4(positiveFade.x, positiveFade.y, positiveFade.z, 0.0f),
-                negativeFade = new Vector4(negativeFade.x, negativeFade.y, negativeFade.z, 0.0f),
-                distanceFade = distanceFade,
-                parameters = new Vector4(
-                    parameters.anisotropy,
-                    (float)parameters.blendingMode,
-                    parameters.invertFade ? 1.0f : 0.0f,
-                    0.0f),
-                textureScaleOffset0 = new Vector4(
-                    parameters.textureTiling.x,
-                    parameters.textureTiling.y,
-                    parameters.textureTiling.z,
-                    0.0f),
-                textureScaleOffset1 = new Vector4(
-                    animatedTextureOffset.x,
-                    animatedTextureOffset.y,
-                    animatedTextureOffset.z,
-                    (float)parameters.falloffMode)
-            };
-        }
-
         public BoundProxyFeature BoundProxyFeature => BoundProxyFeature.LocalVolumetricFog;
 
         public bool IsBoundProxyActive => isActiveAndEnabled;
@@ -416,259 +317,10 @@ namespace VividRP.Runtime
             }
         }
 
-        internal int priority => m_Parameters.priority;
-        internal VividLocalVolumetricFogBlendingMode blendingMode => GetEffectiveParameters().blendingMode;
-
-        internal bool UsesVolumetricMaterialVoxelization()
-        {
-            var parameters = GetEffectiveParameters();
-            return parameters.maskMode == VividLocalVolumetricFogMaskMode.Material
-                && parameters.materialMask != null
-                && parameters.materialMask.FindPass(FogVolumeVoxelizePassName) >= 0;
-        }
-
-        internal bool UsesProceduralVolumetricMaterial()
-        {
-            var parameters = GetEffectiveParameters();
-            var material = parameters.materialMask;
-            return parameters.maskMode
-                    == VividLocalVolumetricFogMaskMode.Material
-                && material != null
-                && material.FindPass(FogVolumeVoxelizePassName) >= 0
-                && (material.shader == null
-                    || material.shader.name
-                        != DefaultFogVolumeVoxelizeShaderName);
-        }
-
-        internal VividVolumetricMaterialBounds ConvertToVolumeBounds()
-        {
-            var bounds = ComputeVolumetricMaterialBounds();
-            return bounds;
-        }
-
-        internal void PrepareVolumetricMaterialDrawCall(
-            int globalIndex,
-            GraphicsBuffer materialDataBuffer,
-            Material defaultVoxelizationMaterial,
-            Texture3D defaultMaskTexture)
-        {
-            m_VoxelizationMaterial = null;
-            m_VoxelizationPassIndex = -1;
-            m_VolumetricFogGlobalIndex = -1;
-
-            var parameters = GetEffectiveParameters();
-            var material = ResolveVoxelizationMaterial(parameters, defaultVoxelizationMaterial);
-            var passIndex = material != null ? material.FindPass(FogVolumeVoxelizePassName) : -1;
-            if (material == null
-                || passIndex < 0
-                || materialDataBuffer == null
-                || !materialDataBuffer.IsValid())
-            {
-                return;
-            }
-
-            m_RenderingProperties ??= new MaterialPropertyBlock();
-            m_RenderingProperties.Clear();
-            m_RenderingProperties.SetInteger(VolumetricFogGlobalIndexId, globalIndex);
-            m_RenderingProperties.SetBuffer(VolumetricMaterialDataId, materialDataBuffer);
-            m_RenderingProperties.SetColor(FogVolumeSingleScatteringAlbedoId, parameters.albedo.gamma);
-            m_RenderingProperties.SetFloat(FogVolumeFogDistanceId, parameters.meanFreePath);
-            m_RenderingProperties.SetFloat(FogVolumeAnisotropyId, parameters.anisotropy);
-            m_RenderingProperties.SetFloat(FogVolumeBlendModeId, (float)parameters.blendingMode);
-            ConfigureTextureMaskProperties(material, parameters, defaultMaskTexture);
-            VividLocalVolumetricFogManager.SetupFogVolumeBlendMode(material, parameters.blendingMode);
-
-            var bounds = ComputeVolumetricMaterialBounds();
-            var extents = new Vector3(bounds.extentX, bounds.extentY, bounds.extentZ);
-            m_RenderingProperties.SetVector(VolumetricMaterialObbRightId, bounds.right);
-            m_RenderingProperties.SetVector(VolumetricMaterialObbUpId, bounds.up);
-            m_RenderingProperties.SetVector(VolumetricMaterialObbExtentsId, extents);
-            m_RenderingProperties.SetVector(VolumetricMaterialObbCenterId, bounds.center);
-
-            var positiveFade = ReciprocalFade(parameters.positiveFade);
-            var negativeFade = ReciprocalFade(parameters.negativeFade);
-            var distanceFade = BuildDistanceFade(parameters);
-            m_RenderingProperties.SetVector(VolumetricMaterialRcpPosFaceFadeId, positiveFade);
-            m_RenderingProperties.SetVector(VolumetricMaterialRcpNegFaceFadeId, negativeFade);
-            m_RenderingProperties.SetInteger(VolumetricMaterialInvertFadeId, parameters.invertFade ? 1 : 0);
-            m_RenderingProperties.SetFloat(VolumetricMaterialRcpDistFadeLenId, distanceFade.x);
-            m_RenderingProperties.SetFloat(VolumetricMaterialEndTimesRcpDistFadeLenId, distanceFade.y);
-            m_RenderingProperties.SetInteger(VolumetricMaterialFalloffModeId, (int)parameters.falloffMode);
-
-            m_VoxelizationMaterial = material;
-            m_VoxelizationPassIndex = passIndex;
-            m_VolumetricFogGlobalIndex = globalIndex;
-        }
-
-        internal void RecordVolumetricMaterialDrawCall(
-            CommandBuffer cmd,
-            GraphicsBuffer indexBuffer,
-            GraphicsBuffer indirectArgsBuffer,
-            int indirectArgsByteOffset)
-        {
-            if (cmd == null
-                || m_VoxelizationMaterial == null
-                || m_VoxelizationPassIndex < 0
-                || m_VolumetricFogGlobalIndex < 0
-                || m_RenderingProperties == null
-                || indexBuffer == null
-                || !indexBuffer.IsValid()
-                || indirectArgsBuffer == null
-                || !indirectArgsBuffer.IsValid())
-            {
-                return;
-            }
-
-            cmd.DrawProceduralIndirect(
-                indexBuffer,
-                Matrix4x4.identity,
-                m_VoxelizationMaterial,
-                m_VoxelizationPassIndex,
-                MeshTopology.Triangles,
-                indirectArgsBuffer,
-                indirectArgsByteOffset,
-                m_RenderingProperties);
-        }
-
-        private static Material ResolveVoxelizationMaterial(
-            in VividLocalVolumetricFogArtistParameters parameters,
-            Material defaultVoxelizationMaterial)
-        {
-            if (parameters.maskMode == VividLocalVolumetricFogMaskMode.Material
-                && parameters.materialMask != null
-                && parameters.materialMask.FindPass(FogVolumeVoxelizePassName) >= 0)
-            {
-                return parameters.materialMask;
-            }
-
-            return defaultVoxelizationMaterial != null
-                && defaultVoxelizationMaterial.FindPass(FogVolumeVoxelizePassName) >= 0
-                ? defaultVoxelizationMaterial
-                : null;
-        }
-
-        private void ConfigureTextureMaskProperties(
-            Material material,
-            in VividLocalVolumetricFogArtistParameters parameters,
-            Texture3D defaultMaskTexture)
-        {
-            var maskMode = 0.0f;
-            var alphaOnly = false;
-            var mask = defaultMaskTexture;
-            if (TryGetVolumeMask(parameters, out var volumeMask, out alphaOnly))
-            {
-                mask = volumeMask;
-                maskMode = 1.0f;
-            }
-
-            var animatedTextureOffset = parameters.textureOffset
-                - parameters.textureScrollingSpeed * Time.time;
-
-            if (mask != null)
-            {
-                m_RenderingProperties.SetTexture(FogVolumeMaskId, mask);
-                m_RenderingProperties.SetTexture(VolumetricMaskId, mask);
-            }
-
-            m_RenderingProperties.SetFloat(VolumetricMaskModeId, maskMode);
-            m_RenderingProperties.SetFloat(VolumetricAlphaOnlyTextureId, alphaOnly ? 1.0f : 0.0f);
-            m_RenderingProperties.SetFloat(FogVolumeAlphaOnlyTextureId, alphaOnly ? 1.0f : 0.0f);
-            m_RenderingProperties.SetVector(VolumetricTilingId, parameters.textureTiling);
-            m_RenderingProperties.SetVector(FogVolumeTilingId, parameters.textureTiling);
-            m_RenderingProperties.SetVector(FogVolumeScrollSpeedId, parameters.textureScrollingSpeed);
-            m_RenderingProperties.SetVector(VolumetricScrollId, animatedTextureOffset);
-
-            if (material != null && !material.HasProperty(VolumetricMaskModeId))
-            {
-                if (maskMode > 0.5f)
-                    material.EnableKeyword("_ENABLE_VOLUMETRIC_FOG_MASK");
-                else
-                    material.DisableKeyword("_ENABLE_VOLUMETRIC_FOG_MASK");
-            }
-        }
-
-        internal bool TryGetVolumeMask(out Texture3D volumeMask, out bool alphaOnly)
-        {
-            return TryGetVolumeMask(m_Parameters, out volumeMask, out alphaOnly);
-        }
-
-        private static bool TryGetVolumeMask(
-            in VividLocalVolumetricFogArtistParameters parameters,
-            out Texture3D volumeMask,
-            out bool alphaOnly)
-        {
-            alphaOnly = false;
-            volumeMask = null;
-            Material maskMaterial = null;
-
-            if (parameters.maskMode == VividLocalVolumetricFogMaskMode.Texture)
-            {
-                volumeMask = parameters.volumeMask;
-            }
-            else if (parameters.maskMode == VividLocalVolumetricFogMaskMode.Material
-                && parameters.materialMask != null)
-            {
-                maskMaterial = parameters.materialMask;
-                if (maskMaterial.HasProperty(FogVolumeMaskId))
-                {
-                    volumeMask =
-                        maskMaterial.GetTexture(FogVolumeMaskId)
-                        as Texture3D;
-                }
-
-                if (volumeMask == null
-                    && maskMaterial.HasProperty(VolumetricMaskId))
-                {
-                    volumeMask =
-                        maskMaterial.GetTexture(VolumetricMaskId)
-                        as Texture3D;
-                }
-            }
-
-            if (volumeMask == null)
-                return false;
-
-            alphaOnly = volumeMask.format == TextureFormat.Alpha8;
-            if (maskMaterial != null)
-            {
-                alphaOnly |=
-                    maskMaterial.HasProperty(
-                        FogVolumeAlphaOnlyTextureId)
-                    && maskMaterial.GetFloat(
-                        FogVolumeAlphaOnlyTextureId) > 0.5f;
-                alphaOnly |=
-                    maskMaterial.HasProperty(
-                        VolumetricAlphaOnlyTextureId)
-                    && maskMaterial.GetFloat(
-                        VolumetricAlphaOnlyTextureId) > 0.5f;
-            }
-
-            return true;
-        }
-
         private void OnEnable()
         {
             m_Parameters.Validate();
             ValidateBoundProxy();
-            VividLocalVolumetricFogManager.Register(this);
-
-#if UNITY_EDITOR
-            SceneVisibilityManager.visibilityChanged -= UpdateLocalVolumetricFogVisibility;
-            SceneVisibilityManager.visibilityChanged += UpdateLocalVolumetricFogVisibility;
-            SceneView.duringSceneGui -= UpdateLocalVolumetricFogVisibilityPrefabStage;
-            SceneView.duringSceneGui += UpdateLocalVolumetricFogVisibilityPrefabStage;
-            UpdateLocalVolumetricFogVisibility();
-#endif
-        }
-
-        private void OnDisable()
-        {
-            VividLocalVolumetricFogManager.Unregister(this);
-
-#if UNITY_EDITOR
-            SceneVisibilityManager.visibilityChanged -= UpdateLocalVolumetricFogVisibility;
-            SceneView.duringSceneGui -= UpdateLocalVolumetricFogVisibilityPrefabStage;
-#endif
         }
 
         private void OnValidate()
@@ -676,46 +328,6 @@ namespace VividRP.Runtime
             ValidateBoundProxy();
             m_Parameters.ApplyEditorFade(GetSerializedVolumeSizeForEditorFade());
         }
-
-#if UNITY_EDITOR
-        private void UpdateLocalVolumetricFogVisibility()
-        {
-            bool isVisible = !SceneVisibilityManager.instance.IsHidden(gameObject);
-            UpdateLocalVolumetricFogVisibility(isVisible);
-        }
-
-        private void UpdateLocalVolumetricFogVisibilityPrefabStage(SceneView sceneView)
-        {
-            var stage = PrefabStageUtility.GetCurrentPrefabStage();
-            if (stage == null)
-                return;
-
-            bool isVisible = true;
-            bool isInPrefabStage = gameObject.scene == stage.scene;
-
-            if (!isInPrefabStage && stage.mode == PrefabStage.Mode.InIsolation)
-                isVisible = false;
-
-            if (!isInPrefabStage && CoreUtils.IsSceneViewPrefabStageContextHidden())
-                isVisible = false;
-
-            UpdateLocalVolumetricFogVisibility(isVisible);
-        }
-
-        internal void UpdateLocalVolumetricFogVisibility(bool isVisible)
-        {
-            if (!isActiveAndEnabled || !isVisible)
-            {
-                if (VividLocalVolumetricFogManager.Contains(this))
-                    VividLocalVolumetricFogManager.Unregister(this);
-
-                return;
-            }
-
-            if (!VividLocalVolumetricFogManager.Contains(this))
-                VividLocalVolumetricFogManager.Register(this);
-        }
-#endif
 
         public bool TryCreateBoundProxyWorldData(out BoundProxyWorldData worldData)
         {
@@ -813,54 +425,6 @@ namespace VividRP.Runtime
             return Max(shape.GetSanitizedSize(), k_MinimumBoxSize);
         }
 
-        private VividLocalVolumetricFogArtistParameters GetEffectiveParameters()
-        {
-            var parameters = m_Parameters;
-            parameters.ApplyEditorFade(GetSerializedVolumeSizeForEditorFade());
-            if (parameters.maskMode != VividLocalVolumetricFogMaskMode.Material || parameters.materialMask == null)
-                return parameters;
-
-            var material = parameters.materialMask;
-            if (material.HasProperty(FogVolumeSingleScatteringAlbedoId))
-                parameters.albedo = material.GetColor(FogVolumeSingleScatteringAlbedoId);
-
-            if (material.HasProperty(FogVolumeFogDistanceId))
-                parameters.meanFreePath = material.GetFloat(FogVolumeFogDistanceId);
-
-            if (material.HasProperty(FogVolumeAnisotropyId))
-                parameters.anisotropy = material.GetFloat(FogVolumeAnisotropyId);
-
-            if (material.HasProperty(FogVolumeBlendModeId))
-                parameters.blendingMode = (VividLocalVolumetricFogBlendingMode)Mathf.RoundToInt(material.GetFloat(FogVolumeBlendModeId));
-
-            parameters.Validate();
-            return parameters;
-        }
-
-        private static Vector4 BuildDistanceFade(in VividLocalVolumetricFogArtistParameters parameters)
-        {
-            var start = Mathf.Max(parameters.distanceFadeStart, 0.0f);
-            var end = Mathf.Max(start, parameters.distanceFadeEnd);
-            var rcpLength = 1.0f / Mathf.Max(end - start, 0.00001526f);
-
-            return new Vector4(rcpLength, end * rcpLength, start, end);
-        }
-
-        private static Vector3 ReciprocalFade(Vector3 fade)
-        {
-            return new Vector3(
-                ReciprocalFade(fade.x),
-                ReciprocalFade(fade.y),
-                ReciprocalFade(fade.z));
-        }
-
-        private static float ReciprocalFade(float fade)
-        {
-            return fade > 0.0f
-                ? Mathf.Min(1.0f / fade, float.MaxValue)
-                : float.MaxValue;
-        }
-
         private static Vector3 Max(Vector3 value, Vector3 minimum)
         {
             return new Vector3(
@@ -868,21 +432,5 @@ namespace VividRP.Runtime
                 Mathf.Max(value.y, minimum.y),
                 Mathf.Max(value.z, minimum.z));
         }
-
-        private VividVolumetricMaterialBounds ComputeVolumetricMaterialBounds()
-        {
-            BoundProxyShape shape = BoundProxyShape;
-            Vector3 size = GetFogSize(shape);
-            Vector3 center = transform.position + transform.rotation * shape.center;
-            Vector3 right = transform.rotation * Vector3.right;
-            Vector3 up = transform.rotation * Vector3.up;
-            Vector3 extents = size * 0.5f;
-            return VividVolumetricMaterialBounds.Create(
-                right.normalized,
-                up.normalized,
-                center,
-                Max(extents, k_MinimumBoxSize * 0.5f));
-        }
-
     }
 }

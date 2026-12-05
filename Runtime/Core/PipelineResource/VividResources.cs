@@ -142,18 +142,6 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/Sky/HDRISky")]
         public Shader HDRISkyShader;
 
-        [VividResourcePath("Shaders/Core/Private/Sky/PhysicallyBasedSky")]
-        public Shader PhysicallyBasedSkyShader;
-
-        [VividResourcePath("Shaders/Core/Private/Sky/SkyLUTGenerator.compute")]
-        public ComputeShader AtmosphereLUTCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Sky/GroundIrradiancePrecomputation.compute")]
-        public ComputeShader GroundIrradiancePrecomputationCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Sky/InScatteredRadiancePrecomputation.compute")]
-        public ComputeShader InScatteredRadiancePrecomputationCompute;
-
         [VividResourcePath("Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereLUTs.compute")]
         public ComputeShader SkyAtmosphereLUTsCompute;
 
@@ -168,24 +156,6 @@ namespace VividRP.Runtime
 
         [VividResourcePath("Shaders/Core/Private/Fog/HeightFogComposite")]
         public Shader HeightFogCompositeShader;
-
-        [VividResourcePath("Shaders/Core/Private/AtmosphericScattering/OpaqueAtmosphericScattering")]
-        public Shader AerialPerspectiveShader;
-
-        [VividResourcePath("Shaders/Core/Private/Volumetric/VolumetricDensity.compute")]
-        public ComputeShader VolumetricDensityCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Volumetric/VolumetricMaxZ.compute")]
-        public ComputeShader VolumetricMaxZCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Volumetric/VolumetricMaterial.compute")]
-        public ComputeShader VolumetricMaterialCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Volumetric/LocalVolumetricFogVoxelize")]
-        public Shader LocalVolumetricFogVoxelizeShader;
-
-        [VividResourcePath("Shaders/Core/Private/Volumetric/VolumetricLighting.compute")]
-        public ComputeShader VolumetricLightingCompute;
 
         [VividResourcePath("Shaders/Core/Private/Sky/AmbientProbeConvolution.compute")]
         public ComputeShader SkyAmbientProbeConvolutionCompute;

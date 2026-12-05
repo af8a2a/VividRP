@@ -437,48 +437,6 @@ namespace VividRP.Runtime
                 PassRecorder.ImportTexture(texture, handle);
         }
 
-        private static bool NeedsUpdate(ISkyRenderer renderer, SkyType skyType, SkySettingsVolume skySettings, int skyHash, out bool forceRebuild)
-        {
-            forceRebuild = false;
-
-            if (s_CachedSkyData.activeSkyType != skyType
-                || !HasValidSkyTexture(s_CachedSkyData.specularCubemap)
-                || !HasValidSkyTexture(s_CachedSkyData.ambientProbeCubemap))
-            {
-                return true;
-            }
-
-            if (renderer != null && renderer.HasPendingBake)
-                return true;
-
-            if (s_UpdateRequested)
-            {
-                forceRebuild = true;
-                return true;
-            }
-
-            var updateMode = skySettings?.updateMode.value ?? SkyUpdateMode.OnChanged;
-            var updatePeriod = skySettings?.updatePeriod.value ?? 0.0f;
-            var elapsedTime = Time.realtimeSinceStartup - s_LastUpdateTime;
-
-            switch (updateMode)
-            {
-                case SkyUpdateMode.OnDemand:
-                    return false;
-                case SkyUpdateMode.Realtime:
-                    if (skyHash != s_CachedSkyData.skyHash)
-                        return true;
-                    if (updatePeriod <= 0.0f || elapsedTime >= updatePeriod)
-                    {
-                        forceRebuild = true;
-                        return true;
-                    }
-                    return false;
-                default:
-                    return skyHash != s_CachedSkyData.skyHash;
-            }
-        }
-
         private static void RegisterRenderer(ISkyRenderer renderer, VividRPCoreResources resources)
         {
             renderer.Build(resources);

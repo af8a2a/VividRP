@@ -20,16 +20,20 @@ namespace VividRP.Runtime
         [SerializeField]
         private RenderPipelineGraphicsSettingsContainer m_Settings = new();
 
+        private const int MinVisibleLocalVolumetricFogCount = 0;
+        private const int DefaultMaxVisibleLocalVolumetricFogCount = 64;
+        private const int AbsoluteMaxVisibleLocalVolumetricFogCount = 1024;
+
         [SerializeField]
-        [Range(VividLocalVolumetricFogManager.MinVisibleLocalVolumetricFogCount, VividLocalVolumetricFogManager.AbsoluteMaxVisibleLocalVolumetricFogCount)]
-        private int m_MaxLocalVolumetricFogCount = VividLocalVolumetricFogManager.DefaultMaxVisibleLocalVolumetricFogCount;
+        [Range(MinVisibleLocalVolumetricFogCount, AbsoluteMaxVisibleLocalVolumetricFogCount)]
+        private int m_MaxLocalVolumetricFogCount = DefaultMaxVisibleLocalVolumetricFogCount;
 
         protected override List<IRenderPipelineGraphicsSettings> settingsList => m_Settings.settingsList;
 
         public int MaxLocalVolumetricFogCount
         {
-            get => VividLocalVolumetricFogManager.ClampVisibleLocalVolumetricFogCount(m_MaxLocalVolumetricFogCount);
-            set => m_MaxLocalVolumetricFogCount = VividLocalVolumetricFogManager.ClampVisibleLocalVolumetricFogCount(value);
+            get => Mathf.Clamp(m_MaxLocalVolumetricFogCount, MinVisibleLocalVolumetricFogCount, AbsoluteMaxVisibleLocalVolumetricFogCount);
+            set => m_MaxLocalVolumetricFogCount = Mathf.Clamp(value, MinVisibleLocalVolumetricFogCount, AbsoluteMaxVisibleLocalVolumetricFogCount);
         }
 
         internal T GetSettings<T>() where T : class, IRenderPipelineGraphicsSettings

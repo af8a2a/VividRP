@@ -995,7 +995,6 @@ namespace VividRP.Runtime
             DecalSystem.Deinitialize();
             VividReflectionProbeAtlasSystem.Deinitialize();
             VividGPUDrivenSystem.Deinitialize();
-            VividLocalVolumetricFogManager.Dispose();
 #if DLSS_PLUGIN_INTEGRATE
             DLSSExtension.Shutdown();
 #endif

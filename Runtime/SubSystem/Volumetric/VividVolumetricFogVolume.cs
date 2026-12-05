@@ -155,4 +155,15 @@ namespace VividRP.Runtime
             return new Vector3(color.r * extinction, color.g * extinction, color.b * extinction);
         }
     }
+
+    internal static class VividVolumetricUtility
+    {
+        internal const float HeightFogScaleHeightFromLayerDepth = 0.144765f;
+
+        internal static float ComputeHeightFogScaleHeight(float baseHeight, float maximumHeight)
+        {
+            var layerDepth = Mathf.Max(0.01f, maximumHeight - baseHeight);
+            return Mathf.Max(layerDepth * HeightFogScaleHeightFromLayerDepth, 0.0001f);
+        }
+    }
 }

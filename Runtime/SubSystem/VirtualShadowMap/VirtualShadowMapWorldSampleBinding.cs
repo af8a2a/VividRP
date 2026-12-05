@@ -5,7 +5,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 namespace VividRP.Runtime.VirtualShadowMap
 {
     // Zero-GC RenderGraph import & compute binding helper for world-space directional VSM
-    // sampling in VolumetricLightingPass, PhysicallyBasedSkyAtmosphereLutCache, and StrandHairShadingPass.
+    // sampling in VolumetricFog / HeightFogComposite and StrandHairShadingPass.
     internal static class VirtualShadowMapWorldSampleBinding
     {
         private static readonly int WorldPhysicalPagePoolId = Shader.PropertyToID("_VSMWorldPhysicalPagePool");

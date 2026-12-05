@@ -5182,10 +5182,18 @@ namespace VividRP.Runtime.RenderPass.Core
             // LightGrid attenuates directional uploads after creating VividLightData.
             // Surface Cache lighting must use that same ground-level sun color.
             if (useSun && (!source.TryGetComponent<VividAdditionalLightData>(out var additional)
-                    || additional.interactsWithSky)
-                && PhysicallyBasedSkyAtmosphericAttenuation.TryCreate(camera, out var atmosphere))
-                color = Vector3.Scale(color,
-                    PhysicallyBasedSkyAtmosphericAttenuation.Evaluate(in atmosphere, positionOrDirection));
+                    || additional.interactsWithSky))
+            {
+                var atmosphere = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera);
+                if (atmosphere != null && atmosphere.applyTransmittanceToDirectionalLight)
+                {
+                    var attenuation = atmosphere.BuildSetup().GetTransmittanceAtGroundLevel(positionOrDirection);
+                    color = new Vector3(
+                        color.x * attenuation.r,
+                        color.y * attenuation.g,
+                        color.z * attenuation.b);
+                }
+            }
             m_LightLayerMask = source.cullingMask & m_LayerMask;
             m_LightPositionRange = new Vector4(positionOrDirection.x, positionOrDirection.y, positionOrDirection.z, range);
             m_LightColorShadow = new Vector4(color.x, color.y, color.z, Mathf.Clamp01(light.shadowStrength));

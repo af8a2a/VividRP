@@ -169,11 +169,11 @@ namespace VividRP.Runtime
 
         [Tooltip("Sun elevation (degrees) where night lights begin turning on at dusk / finish turning off at dawn.")]
         [Range(-10f, 25f)]
-        public float lightTurnOnSunElevation = 4.0f;
+        public float lightTurnOnSunElevation = 1.5f;
 
         [Tooltip("Sun elevation (degrees) where night lights reach full 100% intensity.")]
         [Range(-20f, 15f)]
-        public float lightFullOnSunElevation = -4.0f;
+        public float lightFullOnSunElevation = -5.5f;
 
         [Tooltip("Master intensity multiplier applied to all managed scene lights.")]
         [Min(0f)]
@@ -181,7 +181,7 @@ namespace VividRP.Runtime
 
         [Tooltip("Optional subtle per-light turn-on stagger across dusk/dawn (0 = uniform fade, >0 = organic staggered streetlamp turn-on).")]
         [Range(0f, 0.5f)]
-        public float lightTurnOnStagger = 0.0f;
+        public float lightTurnOnStagger = 0.30f;
 
         [Tooltip("Disable auto-collected root lights when their effective intensity reaches 0.")]
         public bool disableRootLightsWhenOff = true;
@@ -922,7 +922,7 @@ namespace VividRP.Runtime
                 sunAzimuthDeg = Mathf.Repeat(solarAzimuthOffset + 90f + nightT * 180f, 360f);
             }
 
-            sunLux = EvaluateAtmosphericLux(sunElevationDeg, maxSunLux, 12.0f, 0.20f);
+            sunLux = EvaluateAtmosphericLux(sunElevationDeg, maxSunLux, 14.0f, 0.22f);
             float sunAtmosphereScale = EvaluateSunAtmosphereScale(sunElevationDeg);
 
             float moonAzimuthDeg = Mathf.Repeat(sunAzimuthDeg + 180f, 360f);
@@ -1221,8 +1221,8 @@ namespace VividRP.Runtime
 
         protected virtual Color EvaluateSunColor(float elevationDeg)
         {
-            Color horizonColor = new Color(1.00f, 0.68f, 0.42f, 1f);
-            Color goldenColor = new Color(1.00f, 0.84f, 0.64f, 1f);
+            Color horizonColor = new Color(1.00f, 0.72f, 0.46f, 1f);
+            Color goldenColor = new Color(1.00f, 0.86f, 0.68f, 1f);
             Color dayColor = new Color(1.00f, 0.98f, 0.95f, 1f);
 
             if (elevationDeg <= 12f)

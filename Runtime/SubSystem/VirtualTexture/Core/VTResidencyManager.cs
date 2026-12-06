@@ -493,6 +493,64 @@ namespace VividRP.Runtime
             public byte TransitionFrameCount;
         }
 
+        private readonly struct PendingDataPruneCandidate
+        {
+            internal PendingDataPruneCandidate(
+                int pageIndex,
+                int lastDemandFrame,
+                in VTRequest request)
+            {
+                PageIndex = pageIndex;
+                LastDemandFrame = lastDemandFrame;
+                IsActiveView = request.IsActiveView;
+                CameraPriority = request.CameraPriority;
+                Priority = request.Priority;
+                RequestFrame = request.RequestFrame;
+            }
+
+            internal int PageIndex { get; }
+            internal int LastDemandFrame { get; }
+            internal bool IsActiveView { get; }
+            internal int CameraPriority { get; }
+            internal int Priority { get; }
+            internal int RequestFrame { get; }
+        }
+
+        private static readonly Comparison<PendingDataPruneCandidate> s_OverflowPruneComparison =
+            CompareOverflowPruneCandidates;
+
+        static VTResidencyManager()
+        {
+            // Mono lazily allocates generic sorting helpers even with cached comparisons.
+            Array.Sort(new PendingDataPruneCandidate[2], s_OverflowPruneComparison);
+        }
+
+        private static int CompareOverflowPruneCandidates(
+            PendingDataPruneCandidate left,
+            PendingDataPruneCandidate right)
+        {
+            int demandCompare = left.LastDemandFrame.CompareTo(right.LastDemandFrame);
+            if (demandCompare != 0)
+                return demandCompare;
+
+            int activeCompare = left.IsActiveView.CompareTo(right.IsActiveView);
+            if (activeCompare != 0)
+                return activeCompare;
+
+            int cameraCompare = right.CameraPriority.CompareTo(left.CameraPriority);
+            if (cameraCompare != 0)
+                return cameraCompare;
+
+            int priorityCompare = left.Priority.CompareTo(right.Priority);
+            if (priorityCompare != 0)
+                return priorityCompare;
+
+            int frameCompare = left.RequestFrame.CompareTo(right.RequestFrame);
+            return frameCompare != 0
+                ? frameCompare
+                : left.PageIndex.CompareTo(right.PageIndex);
+        }
+
         private readonly int m_SpaceId;
         private readonly VTProducerHandle m_ProducerHandle;
         private readonly string m_ProducerName;
@@ -512,6 +570,9 @@ namespace VividRP.Runtime
         private readonly VirtualTextureViewId[] m_PendingAllocationViewIds;
         private readonly bool[] m_PendingUpdateAffinity;
         private readonly bool[] m_PendingAllowEviction;
+        private readonly int[] m_PendingLastDemandFrames;
+        private readonly List<int> m_StalePendingDataPageIndices = new();
+        private readonly List<PendingDataPruneCandidate> m_OverflowPruneCandidates = new();
 #if VT_DEBUG
         private readonly VTPageRequestDebugInfo[] m_PendingRequestDebugInfos;
 #endif
@@ -577,6 +638,7 @@ namespace VividRP.Runtime
             m_PendingAllocationViewIds = new VirtualTextureViewId[totalPageCount];
             m_PendingUpdateAffinity = new bool[totalPageCount];
             m_PendingAllowEviction = new bool[totalPageCount];
+            m_PendingLastDemandFrames = new int[totalPageCount];
 #if VT_DEBUG
             m_PendingRequestDebugInfos = new VTPageRequestDebugInfo[totalPageCount];
 #endif
@@ -587,6 +649,7 @@ namespace VividRP.Runtime
                 m_PendingRequestIndices[pageIndex] = -1;
                 m_PendingEvictionViewIds[pageIndex] = VirtualTextureViewId.Invalid;
                 m_PendingAllocationViewIds[pageIndex] = VirtualTextureViewId.Invalid;
+                m_PendingLastDemandFrames[pageIndex] = -1;
             }
 
             m_PageMips = BuildPageMipTable(desc, mipOffsets, totalPageCount);
@@ -856,6 +919,7 @@ namespace VividRP.Runtime
                     VTRequestPriorityUtility.ComputeMipWeightedScore(int.MaxValue, coord.Mip))
 #endif
                 );
+            m_PendingLastDemandFrames[pageIndex] = frameIndex;
             MarkPageTableDirty(pageIndex);
             return true;
         }
@@ -1761,6 +1825,132 @@ namespace VividRP.Runtime
             return flushedCount + m_PhysicalPool.FlushRegion(m_SpaceId, mip, pageRegion);
         }
 
+        internal int PruneStalePendingDataRequests(
+            int frameIndex,
+            int staleAgeFrames,
+            int softPendingDataThreshold,
+            int hardPendingDataCap,
+            bool allowAgePrune)
+        {
+            if (m_PendingDataRequestCount <= 0 || frameIndex < 0)
+                return 0;
+
+            bool shouldAgePrune = allowAgePrune
+                                  && staleAgeFrames > 0
+                                  && m_PendingDataRequestCount > softPendingDataThreshold;
+            bool shouldCapPrune = hardPendingDataCap > 0
+                                  && m_PendingDataRequestCount > hardPendingDataCap;
+            if (!shouldAgePrune && !shouldCapPrune)
+                return 0;
+
+            int prunedCount = 0;
+            if (shouldAgePrune)
+            {
+                m_StalePendingDataPageIndices.Clear();
+                for (int requestIndex = 0; requestIndex < m_PendingRequests.Count; requestIndex++)
+                {
+                    VTRequest request = m_PendingRequests[requestIndex];
+                    if (request.PhysicalPageId >= 0)
+                        continue;
+
+                    int pageIndex = VirtualTextureSpaceUtility.GetFlatIndex(
+                        m_Desc,
+                        m_MipOffsets,
+                        request.PageCoord);
+                    if (pageIndex < 0 || pageIndex >= m_PageStates.Length)
+                        continue;
+
+                    VTPageRuntimeState pageState = m_PageStates[pageIndex];
+                    if (!pageState.PendingData || pageState.Locked)
+                        continue;
+
+                    int lastDemandFrame = m_PendingLastDemandFrames[pageIndex];
+                    if (lastDemandFrame < 0)
+                        lastDemandFrame = request.RequestFrame;
+                    if (lastDemandFrame >= 0 && frameIndex - lastDemandFrame >= staleAgeFrames)
+                        m_StalePendingDataPageIndices.Add(pageIndex);
+                }
+
+                for (int staleIndex = 0; staleIndex < m_StalePendingDataPageIndices.Count; staleIndex++)
+                {
+                    if (TryPruneUnlockedPendingDataPage(m_StalePendingDataPageIndices[staleIndex]))
+                        prunedCount += 1;
+                }
+
+                m_StalePendingDataPageIndices.Clear();
+            }
+
+            if (hardPendingDataCap > 0 && m_PendingDataRequestCount > hardPendingDataCap)
+            {
+                m_OverflowPruneCandidates.Clear();
+                for (int requestIndex = 0; requestIndex < m_PendingRequests.Count; requestIndex++)
+                {
+                    VTRequest request = m_PendingRequests[requestIndex];
+                    if (request.PhysicalPageId >= 0)
+                        continue;
+
+                    int pageIndex = VirtualTextureSpaceUtility.GetFlatIndex(
+                        m_Desc,
+                        m_MipOffsets,
+                        request.PageCoord);
+                    if (pageIndex < 0 || pageIndex >= m_PageStates.Length)
+                        continue;
+
+                    VTPageRuntimeState pageState = m_PageStates[pageIndex];
+                    if (!pageState.PendingData || pageState.Locked)
+                        continue;
+
+                    int lastDemandFrame = m_PendingLastDemandFrames[pageIndex];
+                    if (lastDemandFrame < 0)
+                        lastDemandFrame = request.RequestFrame;
+                    m_OverflowPruneCandidates.Add(new PendingDataPruneCandidate(
+                        pageIndex,
+                        lastDemandFrame,
+                        request));
+                }
+
+                int excessCount = Mathf.Min(
+                    m_PendingDataRequestCount - hardPendingDataCap,
+                    m_OverflowPruneCandidates.Count);
+                if (excessCount > 0)
+                {
+                    if (m_OverflowPruneCandidates.Count > 1)
+                        m_OverflowPruneCandidates.Sort(s_OverflowPruneComparison);
+
+                    for (int candidateIndex = 0; candidateIndex < excessCount; candidateIndex++)
+                    {
+                        if (TryPruneUnlockedPendingDataPage(m_OverflowPruneCandidates[candidateIndex].PageIndex))
+                            prunedCount += 1;
+                    }
+                }
+
+                m_OverflowPruneCandidates.Clear();
+            }
+
+            return prunedCount;
+        }
+
+        private bool TryPruneUnlockedPendingDataPage(int pageIndex)
+        {
+            if (pageIndex < 0 || pageIndex >= m_PageStates.Length)
+                return false;
+
+            VTPageRuntimeState pageState = m_PageStates[pageIndex];
+            if (!pageState.PendingData || pageState.Locked)
+                return false;
+
+            RemovePendingRequest(pageIndex, generation: 0);
+            pageState.PendingData = false;
+            pageState.PendingUpload = false;
+            pageState.Resident = false;
+            pageState.Locked = false;
+            pageState.PhysicalPageId = -1;
+            pageState.Generation = 0;
+            SetPageState(pageIndex, pageState);
+            MarkPageTableDirty(pageIndex);
+            return true;
+        }
+
         internal int FlushPendingDataRequests()
         {
             int flushedCount = 0;
@@ -2099,6 +2289,7 @@ namespace VividRP.Runtime
                 , requestDebugInfo
 #endif
                 );
+            m_PendingLastDemandFrames[pageIndex] = frameIndex;
             allocatedThisFrame += 1;
             pageTableChanged = true;
             return isPrefetch;
@@ -2266,6 +2457,9 @@ namespace VividRP.Runtime
                 m_PendingAllocationViewIds[pageIndex] = viewId;
                 m_PendingUpdateAffinity[pageIndex] = updateAffinity;
                 m_PendingAllowEviction[pageIndex] = true;
+                m_PendingLastDemandFrames[pageIndex] = Mathf.Max(
+                    m_PendingLastDemandFrames[pageIndex],
+                    frameIndex);
             }
             else if (request.PhysicalPageId >= 0)
             {
@@ -2509,6 +2703,7 @@ namespace VividRP.Runtime
             m_PendingAllocationViewIds[pageIndex] = VirtualTextureViewId.Invalid;
             m_PendingUpdateAffinity[pageIndex] = false;
             m_PendingAllowEviction[pageIndex] = false;
+            m_PendingLastDemandFrames[pageIndex] = -1;
 #if VT_DEBUG
             m_PendingRequestDebugInfos[pageIndex] = default;
 #endif

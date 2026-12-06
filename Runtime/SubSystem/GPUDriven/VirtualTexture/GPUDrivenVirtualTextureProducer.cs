@@ -9,6 +9,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
     internal sealed class GPUDrivenVirtualTextureProducer :
         IVTPageProducer,
         IVTPrioritizedPageProducer,
+        IVTPostPromotionRequestProducer,
         IVTPageRequestRetirement,
         IDisposable
     {
@@ -495,6 +496,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
         private CompositeEncodedPageFinalizer m_FreeCompositeFinalizerHead;
         private int m_NextEntryId = 1;
         private int m_NextSharedSlotId = 1;
+        private int m_RuntimeEntryCount;
         private bool m_IsDisposed;
 
         internal GPUDrivenVirtualTextureProducer(
@@ -701,6 +703,14 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             ValidateAndReservePageRegion(pageRegion);
             StoreEntry(new AtlasEntry(m_NextEntryId++, pageRegion, runtimeLevel));
+            m_RuntimeEntryCount += 1;
+        }
+
+        public bool RequiresPostPromotionRequest(in VirtualTexturePageCoord coord)
+        {
+            return m_RuntimeEntryCount > 0
+                   && TryFindEntry(coord, out AtlasEntry entry, out _)
+                   && entry.IsRuntime;
         }
 
         internal bool UnregisterEntry(RectInt pageRegion)
@@ -749,6 +759,8 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             }
 
             m_Entries.RemoveAt(lastEntryIndex);
+            if (entry.IsRuntime)
+                m_RuntimeEntryCount = Mathf.Max(0, m_RuntimeEntryCount - 1);
             if (entry.IsStackedStreamed)
             {
                 ReleaseStackedEntryResources(in entry);
@@ -995,6 +1007,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             m_FallbackEncodedFinalizer = null;
             Array.Clear(m_EntryIndicesByBasePage, 0, m_EntryIndicesByBasePage.Length);
             m_ActiveRetireEntryIndices.Clear();
+            m_RuntimeEntryCount = 0;
             m_IsDisposed = true;
         }
 
@@ -1103,6 +1116,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
                 if (status == VTPageRequestStatus.Saturated)
                 {
+                    if (!VTStreamChunkManager.Shared.HasAvailableInFlightSlot)
+                        return VTPageRequestStatus.Saturated;
+
                     anySaturated = true;
                     continue;
                 }

@@ -245,6 +245,11 @@ namespace VividRP.Runtime
             in VTRequestPriorityKey priorityKey);
     }
 
+    internal interface IVTPostPromotionRequestProducer
+    {
+        bool RequiresPostPromotionRequest(in VirtualTexturePageCoord coord);
+    }
+
     internal interface IVTRuntimePageProducer : VTProducer
     {
         void WritePage(

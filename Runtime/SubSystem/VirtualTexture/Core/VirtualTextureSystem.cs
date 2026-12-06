@@ -155,6 +155,9 @@ namespace VividRP.Runtime
 
         private const int DefaultMaxResidencyAllocationsPerFrame = 64;
         private const int MaxDemandEvictionsPerFrame = 4;
+        private const int PendingDataStaleAgeFrames = 24;
+        private const int MinPendingDataSoftThresholdPerSpace = 64;
+        private const int MinPendingDataHardCapPerSpace = 128;
         private static int s_GlobalFrameIndex = int.MinValue;
         private static int s_MaxResidencyAllocationsPerFrame = DefaultMaxResidencyAllocationsPerFrame;
         private static int s_MaxPrefetchAllocationsPerFrame = int.MaxValue;
@@ -2037,6 +2040,9 @@ namespace VividRP.Runtime
                 0,
                 s_RemainingDemandEvictionBudget - evictionCount);
 
+            PruneStalePendingDataRequestsForFrame(
+                frameIndex,
+                readbackSummary.HasFreshFeedbackMeasurement || s_LastResidencyCandidateCount > 0);
             evictionCount += CollectAndSchedulePendingUploads(frameIndex, cmd);
             using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureStreamSubmitReadsMarker.Auto())
                 VTStreamChunkManager.Shared.SubmitPendingReads();
@@ -3461,6 +3467,24 @@ namespace VividRP.Runtime
         }
 
 #if UNITY_INCLUDE_TESTS
+        internal static int PruneStalePendingDataRequestsForTesting(
+            int spaceId,
+            int frameIndex,
+            int staleAgeFrames,
+            int softPendingDataThreshold,
+            int hardPendingDataCap,
+            bool allowAgePrune = true)
+        {
+            return s_PageTableSpaces.TryGetValue(spaceId, out VTPageTableSpace addressSpace)
+                ? addressSpace.PruneStalePendingDataRequests(
+                    frameIndex,
+                    staleAgeFrames,
+                    softPendingDataThreshold,
+                    hardPendingDataCap,
+                    allowAgePrune)
+                : 0;
+        }
+
         internal static bool IsFrameActiveForTesting => s_IsFrameActive;
 
         internal static bool IsFrameFrozenForDebuggerForTesting => s_IsFrameFrozenForDebugger;
@@ -4432,6 +4456,34 @@ namespace VividRP.Runtime
             s_ScheduledUploadsBySpace[spaceId] = GetScheduledUploadCount(spaceId) + 1;
         }
 
+        private static void PruneStalePendingDataRequestsForFrame(int frameIndex, bool allowAgePrune)
+        {
+            if (frameIndex < 0)
+                return;
+
+            foreach (VTPageTableSpace addressSpace in s_PageTableSpaces.Values)
+            {
+                if (addressSpace.PendingDataRequestCount <= 0)
+                    continue;
+
+                int baseBudget = Mathf.Max(
+                    addressSpace.Descriptor.MaxResidencyAllocationsPerFrame,
+                    addressSpace.Descriptor.MaxUploadsPerFrame);
+                int softThreshold = Mathf.Max(
+                    MinPendingDataSoftThresholdPerSpace,
+                    baseBudget * 2);
+                int hardCap = Mathf.Max(
+                    MinPendingDataHardCapPerSpace,
+                    baseBudget * 4);
+                addressSpace.PruneStalePendingDataRequests(
+                    frameIndex,
+                    PendingDataStaleAgeFrames,
+                    softThreshold,
+                    hardCap,
+                    allowAgePrune);
+            }
+        }
+
         private static int CollectAndSchedulePendingUploads(int frameIndex, CommandBuffer cmd)
         {
             using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsCollectPendingMarker.Auto())
@@ -4488,14 +4540,29 @@ namespace VividRP.Runtime
 
             int skippedUploadCount = 0;
             int evictionCount = 0;
+            VTStreamChunkManager chunkManager = VTStreamChunkManager.Shared;
             using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsCollectPendingScheduleCandidatesMarker.Auto())
             {
                 for (int candidateIndex = 0; candidateIndex < s_PendingUploadCandidates.Count; candidateIndex++)
                 {
+                    if (!s_UploadScheduler.HasRemainingUploadBudget
+                        && !chunkManager.HasAvailableInFlightSlot)
+                    {
+                        skippedUploadCount += s_PendingUploadCandidates.Count - candidateIndex;
+                        break;
+                    }
+
                     VTPendingUploadCandidate candidate = s_PendingUploadCandidates[candidateIndex];
                     int spaceId = candidate.AddressSpace.SpaceId;
                     if (GetScheduledUploadCount(spaceId)
                         >= candidate.AddressSpace.Descriptor.MaxUploadsPerFrame)
+                    {
+                        skippedUploadCount += 1;
+                        continue;
+                    }
+
+                    if (!s_UploadScheduler.CanReserveUploadForSpace(candidate.AddressSpace.Descriptor)
+                        && !chunkManager.HasAvailableInFlightSlot)
                     {
                         skippedUploadCount += 1;
                         continue;

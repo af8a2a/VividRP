@@ -60,6 +60,7 @@ namespace VividRP.Runtime
     internal sealed class VividVirtualTextureAssetProducer :
         IVTPageProducer,
         IVTPrioritizedPageProducer,
+        IVTPostPromotionRequestProducer,
         IVTPageRequestRetirement,
         IDisposable
     {
@@ -372,8 +373,13 @@ namespace VividRP.Runtime
         private Finalizer m_FreeFinalizer;
         private readonly List<TileKey> m_RetiredStreamTaskKeys = new();
         private readonly string m_ResolvedStreamDataPath;
+        private readonly bool m_HasValidStreamDataPath;
         private readonly bool m_StorageSupported;
         private readonly bool m_ContainerHeaderValid;
+        private VTStreamChunkManager m_StreamPathOwner;
+        private int m_StreamPathId;
+        private IReadOnlyList<VTLayerDesc> m_ValidatedLayers;
+        private bool m_HasValidatedDesc;
         private bool m_ChunkFailureWarningLogged;
         private bool m_HasPermanentFailure;
         private bool m_IsDisposed;
@@ -389,6 +395,7 @@ namespace VividRP.Runtime
             m_ResolvedStreamDataPath = ResolveStreamDataPath(
                 m_BuiltData.StreamDataPath,
                 m_BuiltData.RuntimeStreamDataPath);
+            m_HasValidStreamDataPath = !string.IsNullOrWhiteSpace(m_ResolvedStreamDataPath);
             m_StorageSupported = IsStorageSupported(m_BuiltData, out string unsupportedStorageReason);
             if (!m_StorageSupported)
             {
@@ -422,9 +429,12 @@ namespace VividRP.Runtime
                     for (int index = 0; index < m_BuiltData.TileCount; index++)
                         maxStoredByteSize = Math.Max(maxStoredByteSize, m_BuiltData.Tiles[index].ByteSize);
                 }
-                VTStreamChunkManager.Shared.PrepareAsset(
+                VTStreamChunkManager chunkManager = VTStreamChunkManager.Shared;
+                chunkManager.PrepareAsset(
                     m_ResolvedStreamDataPath, m_BuiltData.ContentVersion, m_BuiltData.ChunkCount, m_BuiltData.TileCount,
                     maxStoredByteSize);
+                m_StreamPathOwner = chunkManager;
+                m_StreamPathId = chunkManager.RegisterPath(m_ResolvedStreamDataPath);
                 int requestCapacity = Math.Min(m_BuiltData.TileCount,
                     VTVirtualTextureStreamRequestGate.DefaultMaxPendingReadCount);
                 m_ChunkRequests.EnsureCapacity(requestCapacity);
@@ -455,6 +465,8 @@ namespace VividRP.Runtime
 
         public VTProducerDesc ProducerDesc { get; }
 
+        public bool RequiresPostPromotionRequest(in VirtualTexturePageCoord coord) => false;
+
         internal void PrepareUploads(in VirtualTextureSpaceDesc desc)
         {
             if (!m_HasPermanentFailure && UsesSharedChunkManager
@@ -473,6 +485,40 @@ namespace VividRP.Runtime
             return RequestPageData(desc, request, priorityKey);
         }
 
+        private bool MatchesValidatedDesc(in VirtualTextureSpaceDesc desc)
+        {
+            if (m_HasValidatedDesc
+                && ReferenceEquals(m_ValidatedLayers, desc.StackDesc.Layers)
+                && desc.PageSize == m_BuiltData.PageSize
+                && desc.BorderSize == m_BuiltData.BorderSize
+                && desc.VirtualPageCountX == m_BuiltData.VirtualPageCountX
+                && desc.VirtualPageCountY == m_BuiltData.VirtualPageCountY
+                && desc.MipCount == m_BuiltData.MipCount)
+            {
+                return true;
+            }
+
+            if (!m_BuiltData.Matches(desc))
+                return false;
+
+            m_ValidatedLayers = desc.StackDesc.Layers;
+            m_HasValidatedDesc = true;
+            return true;
+        }
+
+        private int ResolveStreamPathId(VTStreamChunkManager manager)
+        {
+            if (!m_HasValidStreamDataPath || manager == null)
+                return 0;
+
+            if (ReferenceEquals(m_StreamPathOwner, manager) && m_StreamPathId > 0)
+                return m_StreamPathId;
+
+            m_StreamPathOwner = manager;
+            m_StreamPathId = manager.RegisterPath(m_ResolvedStreamDataPath);
+            return m_StreamPathId;
+        }
+
         public VTPageRequestStatus RequestPageData(
             in VirtualTextureSpaceDesc desc,
             in VTRequest request,
@@ -481,20 +527,44 @@ namespace VividRP.Runtime
             if (m_HasPermanentFailure)
                 return VTPageRequestStatus.Invalid;
 
-            if (!m_BuiltData.Matches(desc)
-                || !m_BuiltData.TryGetTilePayloadLocation(request.PageCoord, out VividVirtualTextureTilePayloadLocation location))
+            if (!MatchesValidatedDesc(desc))
             {
                 m_HasPermanentFailure = true;
                 return VTPageRequestStatus.Invalid;
             }
 
             if (UsesSharedChunkManager)
-                return RequestChunkData(request, location, priorityKey);
+            {
+                TileKey chunkKey = new(request.PageCoord);
+                if (m_ChunkRequests.TryGetValue(chunkKey, out ChunkTileRequest existingChunkRequest))
+                {
+                    existingChunkRequest.PromotePriority(priorityKey);
+                    return EvaluateChunkRequestStatus(chunkKey, existingChunkRequest);
+                }
+
+                if (!m_BuiltData.TryGetTilePayloadLocation(
+                        request.PageCoord,
+                        out VividVirtualTextureTilePayloadLocation chunkLocation))
+                {
+                    m_HasPermanentFailure = true;
+                    return VTPageRequestStatus.Invalid;
+                }
+
+                return RequestNewChunkData(chunkKey, request, chunkLocation, priorityKey);
+            }
+
+            if (!m_BuiltData.TryGetTilePayloadLocation(
+                    request.PageCoord,
+                    out VividVirtualTextureTilePayloadLocation location))
+            {
+                m_HasPermanentFailure = true;
+                return VTPageRequestStatus.Invalid;
+            }
 
             if (m_BuiltData.HasInlineRawData)
                 return VTPageRequestStatus.Available;
 
-            if (!m_BuiltData.HasStreamData || string.IsNullOrWhiteSpace(m_ResolvedStreamDataPath))
+            if (!m_BuiltData.HasStreamData || !m_HasValidStreamDataPath)
                 return VTPageRequestStatus.Invalid;
 
             TileKey key = new(request.PageCoord);
@@ -523,7 +593,7 @@ namespace VividRP.Runtime
             in VirtualTextureSpaceDesc desc,
             in VTRequest request)
         {
-            if (!m_BuiltData.Matches(desc))
+            if (!MatchesValidatedDesc(desc))
             {
                 return null;
             }
@@ -555,7 +625,8 @@ namespace VividRP.Runtime
                 desc.StackDesc.Layers);
         }
 
-        private VTPageRequestStatus RequestChunkData(
+        private VTPageRequestStatus RequestNewChunkData(
+            in TileKey key,
             in VTRequest request,
             in VividVirtualTextureTilePayloadLocation location,
             in VTRequestPriorityKey requestPriorityKey)
@@ -563,13 +634,12 @@ namespace VividRP.Runtime
             if (!m_StorageSupported
                 || !m_ContainerHeaderValid
                 || !m_BuiltData.HasStreamData
-                || string.IsNullOrWhiteSpace(m_ResolvedStreamDataPath))
+                || !m_HasValidStreamDataPath)
             {
                 m_HasPermanentFailure = true;
                 return VTPageRequestStatus.Invalid;
             }
 
-            TileKey key = new(request.PageCoord);
             bool mipTail = request.PageCoord.Mip == m_BuiltData.MipCount - 1
                            || (location.Flags & VividVirtualTextureChunkFlags.MipTail) != 0;
             VTRequestPriorityKey mipTailPriorityKey = VTRequestPriorityKey.FromRequest(
@@ -580,24 +650,24 @@ namespace VividRP.Runtime
             VTRequestPriorityKey priorityKey = VTRequestPriorityUtility.SelectHigher(
                 requestPriorityKey,
                 mipTailPriorityKey);
-            if (!m_ChunkRequests.TryGetValue(key, out ChunkTileRequest chunkRequest))
-            {
-                VTChunkLease lease = VTStreamChunkManager.Shared.Acquire(
-                    m_ResolvedStreamDataPath,
-                    m_BuiltData.ContentVersion,
-                    location,
-                    priorityKey);
-                if (lease == null)
-                    return VTPageRequestStatus.Saturated;
+            VTStreamChunkManager chunkManager = VTStreamChunkManager.Shared;
+            VTChunkLease lease = chunkManager.Acquire(
+                ResolveStreamPathId(chunkManager),
+                m_BuiltData.ContentVersion,
+                location,
+                priorityKey);
+            if (lease == null)
+                return VTPageRequestStatus.Saturated;
 
-                chunkRequest = RentChunkRequest(lease, location);
-                m_ChunkRequests.Add(key, chunkRequest);
-            }
-            else
-            {
-                chunkRequest.PromotePriority(priorityKey);
-            }
+            ChunkTileRequest chunkRequest = RentChunkRequest(lease, location);
+            m_ChunkRequests.Add(key, chunkRequest);
+            return EvaluateChunkRequestStatus(key, chunkRequest);
+        }
 
+        private VTPageRequestStatus EvaluateChunkRequestStatus(
+            in TileKey key,
+            ChunkTileRequest chunkRequest)
+        {
             if (chunkRequest.State == VTStreamChunkState.Ready)
                 return VTPageRequestStatus.Available;
             if (chunkRequest.State == VTStreamChunkState.Failed)
@@ -607,7 +677,7 @@ namespace VividRP.Runtime
                 {
                     m_ChunkFailureWarningLogged = true;
                     Debug.LogWarning(
-                        $"[VividRP] Streamed VT asset '{m_Asset.name}' rejected chunk {location.ChunkIndex}: "
+                        $"[VividRP] Streamed VT asset '{m_Asset.name}' rejected chunk {chunkRequest.Location.ChunkIndex}: "
                         + $"{chunkRequest.Error ?? "unknown read or decode failure"}. The existing VT fallback remains active.",
                         m_Asset);
                 }
@@ -652,7 +722,7 @@ namespace VividRP.Runtime
             in VTRequest request,
             bool keepRequestActive)
         {
-            if (!m_BuiltData.Matches(desc)
+            if (!MatchesValidatedDesc(desc)
                 || !UsesSharedChunkManager
                 || m_BuiltData.StorageProfile != VividVirtualTextureStorageProfile.DesktopBCn)
             {
@@ -674,8 +744,9 @@ namespace VividRP.Runtime
                 return chunkRequest;
             }
 
-            VTChunkLease sharedLease = VTStreamChunkManager.Shared.Acquire(
-                m_ResolvedStreamDataPath,
+            VTStreamChunkManager chunkManager = VTStreamChunkManager.Shared;
+            VTChunkLease sharedLease = chunkManager.Acquire(
+                ResolveStreamPathId(chunkManager),
                 m_BuiltData.ContentVersion,
                 chunkRequest.Location,
                 default);

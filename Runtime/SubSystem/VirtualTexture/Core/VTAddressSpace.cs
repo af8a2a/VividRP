@@ -53,6 +53,8 @@ namespace VividRP.Runtime
         private readonly VirtualTextureSpaceShaderParams m_ShaderParams;
         private readonly Vector4[] m_LayerFallbacks = new Vector4[VTStackDesc.MaxLayerCount];
         private readonly IVTPageProducer m_PageProducer;
+        private readonly IVTPrioritizedPageProducer m_PrioritizedPageProducer;
+        private readonly IVTPostPromotionRequestProducer m_PostPromotionProducer;
         private readonly List<VTPendingUploadCandidate> m_LocalUploadCandidates = new();
         private readonly List<IVTPageProducerTask> m_ProducerTasks;
         private readonly List<PendingUploadSortEntry> m_PendingUploadSortEntries = new();
@@ -147,6 +149,8 @@ namespace VividRP.Runtime
                 PhysicalPool);
             m_PageTableUpdater = new VTPageTableUpdater(desc.SpaceName, TotalPageCount);
             m_PageProducer = producer.PageProducer;
+            m_PrioritizedPageProducer = m_PageProducer as IVTPrioritizedPageProducer;
+            m_PostPromotionProducer = m_PageProducer as IVTPostPromotionRequestProducer;
             BootstrapLowestMip(frameIndex: 0);
             m_PageTableUpdater.Rebuild(desc, m_MipOffsets, m_ResidencyManager);
             m_ResidencyManager.ClearDirtyPageTableUpdates();
@@ -636,6 +640,21 @@ namespace VividRP.Runtime
             return flushedCount;
         }
 
+        internal int PruneStalePendingDataRequests(
+            int frameIndex,
+            int staleAgeFrames,
+            int softPendingDataThreshold,
+            int hardPendingDataCap,
+            bool allowAgePrune)
+        {
+            return m_ResidencyManager.PruneStalePendingDataRequests(
+                frameIndex,
+                staleAgeFrames,
+                softPendingDataThreshold,
+                hardPendingDataCap,
+                allowAgePrune);
+        }
+
         internal int FlushPendingDataRequests()
         {
             int flushedCount = m_ResidencyManager.FlushPendingDataRequests();
@@ -1072,8 +1091,8 @@ namespace VividRP.Runtime
             VTPageRequestStatus status;
             using (RenderPassProfilingUtility.PrepareFrameSubsystemVirtualTextureUploadsCollectPendingRequestPageMarker.Auto())
             {
-                status = m_PageProducer is IVTPrioritizedPageProducer prioritizedProducer
-                    ? prioritizedProducer.RequestPageData(
+                status = m_PrioritizedPageProducer != null
+                    ? m_PrioritizedPageProducer.RequestPageData(
                         Descriptor,
                         request,
                         candidate.PriorityKey)
@@ -1131,20 +1150,23 @@ namespace VividRP.Runtime
                 // Logical PendingData requests deliberately have no physical identity.
                 // Producers such as Terrain RVT can only pin upload dependencies after
                 // promotion assigns the real physical page and generation.
-                VTPageRequestStatus promotedStatus =
-                    m_PageProducer is IVTPrioritizedPageProducer promotedPrioritizedProducer
-                        ? promotedPrioritizedProducer.RequestPageData(
-                            Descriptor,
-                            request,
-                            candidate.PriorityKey)
-                        : m_PageProducer.RequestPageData(Descriptor, request);
-                if (promotedStatus != VTPageRequestStatus.Available)
+                if (RequiresPostPromotionRequest(request.PageCoord))
                 {
-                    if (promotedStatus == VTPageRequestStatus.Invalid)
-                        m_PageProducer.CancelRequest(Descriptor, request);
-                    m_ResidencyManager.RollbackPendingUploadToData(request);
-                    uploadScheduler.ReleaseUploadReservation(Descriptor);
-                    return VTPendingUploadScheduleResult.Deferred;
+                    VTPageRequestStatus promotedStatus =
+                        m_PrioritizedPageProducer != null
+                            ? m_PrioritizedPageProducer.RequestPageData(
+                                Descriptor,
+                                request,
+                                candidate.PriorityKey)
+                            : m_PageProducer.RequestPageData(Descriptor, request);
+                    if (promotedStatus != VTPageRequestStatus.Available)
+                    {
+                        if (promotedStatus == VTPageRequestStatus.Invalid)
+                            m_PageProducer.CancelRequest(Descriptor, request);
+                        m_ResidencyManager.RollbackPendingUploadToData(request);
+                        uploadScheduler.ReleaseUploadReservation(Descriptor);
+                        return VTPendingUploadScheduleResult.Deferred;
+                    }
                 }
             }
 
@@ -1170,6 +1192,13 @@ namespace VividRP.Runtime
             }
 
             return VTPendingUploadScheduleResult.Scheduled;
+        }
+
+        private bool RequiresPostPromotionRequest(in VirtualTexturePageCoord coord)
+        {
+            return m_PostPromotionProducer != null
+                ? m_PostPromotionProducer.RequiresPostPromotionRequest(coord)
+                : m_PageProducer != null;
         }
 
         private bool UploadEncodedResidentPage(

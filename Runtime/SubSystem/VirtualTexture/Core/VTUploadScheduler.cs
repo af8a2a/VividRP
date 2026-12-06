@@ -1718,6 +1718,19 @@ namespace VividRP.Runtime
                 pool.CancelRequestsForRegion(spaceId, mip, pageRegion);
         }
 
+        internal bool HasRemainingUploadBudget =>
+            m_ReservedUploadCountThisFrame < m_MaxUploadsPerFrame
+            && m_ReservedUploadBytesThisFrame < m_MaxUploadBytesPerFrame;
+
+        internal bool CanReserveUploadForSpace(in VirtualTextureSpaceDesc desc)
+        {
+            if (m_ReservedUploadCountThisFrame >= m_MaxUploadsPerFrame)
+                return false;
+
+            int uploadByteSize = ComputeUploadByteSize(desc);
+            return m_ReservedUploadBytesThisFrame <= m_MaxUploadBytesPerFrame - uploadByteSize;
+        }
+
         internal bool TryReserveUpload(string spaceName, in VirtualTextureSpaceDesc desc)
         {
             if (m_ReservedUploadCountThisFrame >= m_MaxUploadsPerFrame)

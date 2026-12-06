@@ -3102,6 +3102,266 @@ namespace VividRP.Editor.Tests
                 Is.False);
         }
 
+        [Test]
+        public void StreamChunkManager_RegisterPath_IsCaseInsensitive_AndAcquireByPathIdDeduplicates()
+        {
+            using var chunkManager = new VTStreamChunkManager();
+            chunkManager.Configure(
+                VividVirtualTextureIOBackendMode.AsyncReadManager,
+                maxInFlightChunkCount: 1,
+                decodeConcurrency: 1,
+                decodedCacheBudgetMiB: 4);
+
+            int upperPathId = chunkManager.RegisterPath("Assets/Streaming/TestAtlas.vtbin");
+            int lowerPathId = chunkManager.RegisterPath("assets/streaming/testatlas.vtbin");
+            Assert.That(upperPathId, Is.GreaterThan(0));
+            Assert.That(lowerPathId, Is.EqualTo(upperPathId));
+            Assert.That(chunkManager.HasAvailableInFlightSlot, Is.True);
+
+            var location0 = new VividVirtualTextureTilePayloadLocation(
+                chunkIndex: 0,
+                fileOffset: 0,
+                storedByteSize: 64,
+                decodedByteSize: 64,
+                tileByteOffset: 0,
+                tileByteSize: 64,
+                compression: VividVirtualTextureStreamCompression.None,
+                decodedPayloadCRC: 0,
+                flags: VividVirtualTextureChunkFlags.None);
+            var location1 = new VividVirtualTextureTilePayloadLocation(
+                chunkIndex: 1,
+                fileOffset: 64,
+                storedByteSize: 64,
+                decodedByteSize: 64,
+                tileByteOffset: 0,
+                tileByteSize: 64,
+                compression: VividVirtualTextureStreamCompression.None,
+                decodedPayloadCRC: 0,
+                flags: VividVirtualTextureChunkFlags.None);
+
+            using VTChunkLease leaseById = chunkManager.Acquire(upperPathId, 1u, location0, default);
+            Assert.That(leaseById, Is.Not.Null);
+            Assert.That(chunkManager.HasAvailableInFlightSlot, Is.False);
+
+            using VTChunkLease deduplicatedLease = chunkManager.Acquire(
+                "assets/streaming/testatlas.vtbin",
+                1u,
+                location0,
+                default);
+            Assert.That(deduplicatedLease, Is.Not.Null);
+            Assert.That(chunkManager.PendingChunkCount, Is.EqualTo(1));
+
+            using VTChunkLease saturatedLease = chunkManager.Acquire(upperPathId, 1u, location1, default);
+            Assert.That(saturatedLease, Is.Null);
+            Assert.That(chunkManager.LastIOSaturationCount, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void CollectPendingUploads_BreaksEarly_WhenGlobalUploadBudgetAndIOSlotsAreExhausted()
+        {
+            VirtualTextureSpaceDesc desc = CreateDesc(
+                "EarlyOutUploadAndIO",
+                cachePageCount: 32,
+                maxUploadsPerFrame: 16,
+                virtualPageCountX: 8,
+                virtualPageCountY: 8,
+                mipCount: 4,
+                feedbackCapacity: 64);
+            var countingProducer = new CountingAvailablePageProducer(desc);
+            int spaceId = VirtualTextureSystem.RegisterAddressSpace(desc, countingProducer);
+
+            for (int x = 0; x < 8; x++)
+            {
+                for (int y = 0; y < 2; y++)
+                {
+                    Assert.That(
+                        VirtualTextureSystem.TryQueuePageResident(
+                            spaceId,
+                            new VirtualTexturePageCoord(x, y, 0),
+                            locked: false,
+                            frameIndex: 1),
+                        Is.True);
+                }
+            }
+
+            VTStreamChunkManager chunkManager = VTStreamChunkManager.Shared;
+            chunkManager.Configure(
+                VividVirtualTextureIOBackendMode.AsyncReadManager,
+                maxInFlightChunkCount: 1,
+                decodeConcurrency: 1,
+                decodedCacheBudgetMiB: 4);
+            var blockingLocation = new VividVirtualTextureTilePayloadLocation(
+                chunkIndex: 0,
+                fileOffset: 0,
+                storedByteSize: 64,
+                decodedByteSize: 64,
+                tileByteOffset: 0,
+                tileByteSize: 64,
+                compression: VividVirtualTextureStreamCompression.None,
+                decodedPayloadCRC: 0,
+                flags: VividVirtualTextureChunkFlags.None);
+            using VTChunkLease blockingLease = chunkManager.Acquire(
+                "Assets/VirtualTexture/SaturationDummy.vtbin",
+                1u,
+                blockingLocation,
+                default);
+            Assert.That(blockingLease, Is.Not.Null);
+            Assert.That(chunkManager.HasAvailableInFlightSlot, Is.False);
+
+            VirtualTextureSystem.ConfigureBudgets(
+                maxResidencyAllocationsPerFrame: 64,
+                maxPrefetchAllocationsPerFrame: 0,
+                maxPageUploadsPerFrame: 2,
+                maxUploadBytesPerFrame: 0);
+
+            var frameData = new ContextContainer();
+            var cameraCmd = new CommandBuffer();
+            var endFrameCmd = new CommandBuffer();
+            try
+            {
+                VirtualTextureSystem.BeginFrame(frameIndex: 10);
+                VirtualTextureSystem.PrepareCameraForFrame(frameData, cameraCmd);
+                bool scheduledUploads = VirtualTextureSystem.EndFrame(frameIndex: 10, endFrameCmd);
+
+                Assert.That(scheduledUploads, Is.True);
+                // 2 scheduled uploads (custom producer runs pre + post promotion = 4 calls) instead of scanning all 16 candidates.
+                Assert.That(countingProducer.RequestPageDataCallCount, Is.LessThanOrEqualTo(4));
+                Assert.That(VirtualTextureStatsRegistry.LastStats.SkippedUploadCount, Is.GreaterThanOrEqualTo(14));
+            }
+            finally
+            {
+                VirtualTextureSystem.AbortFrameIfActive();
+                cameraCmd.Dispose();
+                endFrameCmd.Dispose();
+            }
+        }
+
+        [Test]
+        public void PruneStalePendingDataRequests_RemovesStaleAndOverflowUnlockedPages_WithoutAllocating()
+        {
+            VirtualTextureSpaceDesc desc = CreateDesc(
+                "StalePendingDataPrune",
+                cachePageCount: 32,
+                maxUploadsPerFrame: 4,
+                virtualPageCountX: 8,
+                virtualPageCountY: 8,
+                mipCount: 4,
+                feedbackCapacity: 64);
+            int spaceId = VirtualTextureSystem.RegisterAddressSpace(desc, VTProceduralPageProducer.Instance);
+
+            var lockedCoord = new VirtualTexturePageCoord(0, 0, 0);
+            var refreshedCoord = new VirtualTexturePageCoord(1, 0, 0);
+            var staleCoord0 = new VirtualTexturePageCoord(2, 0, 0);
+            var staleCoord1 = new VirtualTexturePageCoord(3, 0, 0);
+            var freshCoord0 = new VirtualTexturePageCoord(4, 0, 0);
+            var freshCoord1 = new VirtualTexturePageCoord(5, 0, 0);
+
+            Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, lockedCoord, locked: true, frameIndex: 10), Is.True);
+            Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, refreshedCoord, locked: false, frameIndex: 10), Is.True);
+            Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, staleCoord0, locked: false, frameIndex: 10), Is.True);
+            Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, staleCoord1, locked: false, frameIndex: 10), Is.True);
+            Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, freshCoord0, locked: false, frameIndex: 30), Is.True);
+            Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, freshCoord1, locked: false, frameIndex: 32), Is.True);
+
+            // Refresh refreshedCoord via feedback on frame 31 so it is no longer stale.
+            VirtualTextureSystem.InjectCompletedReadbackForTesting(
+                CameraType.Game,
+                VirtualTextureFeedbackProcessor.EncodeKey(spaceId, refreshedCoord));
+            var frameData = new ContextContainer();
+            var cameraCmd = new CommandBuffer();
+            var endFrameCmd = new CommandBuffer();
+            try
+            {
+                VirtualTextureSystem.ConfigureBudgets(
+                    maxResidencyAllocationsPerFrame: 64,
+                    maxPrefetchAllocationsPerFrame: 0,
+                    maxPageUploadsPerFrame: 0,
+                    maxUploadBytesPerFrame: 0);
+                VirtualTextureSystem.BeginFrame(frameIndex: 31);
+                VirtualTextureSystem.PrepareCameraForFrame(frameData, cameraCmd);
+                VirtualTextureSystem.EndFrame(frameIndex: 31, endFrameCmd);
+
+                // Age-based pruning removes staleCoord0 & staleCoord1 (age 25 >= 24) while keeping locked & refreshed pages.
+                int agePruned = VirtualTextureSystem.PruneStalePendingDataRequestsForTesting(
+                    spaceId,
+                    frameIndex: 35,
+                    staleAgeFrames: 24,
+                    softPendingDataThreshold: 1,
+                    hardPendingDataCap: 100,
+                    allowAgePrune: true);
+                Assert.That(agePruned, Is.EqualTo(2));
+
+                // Hard-cap pruning drops oldest unlocked page (freshCoord0, frame 30) to reach cap = 3 (locked + refreshed + freshCoord1).
+                int capPruned = VirtualTextureSystem.PruneStalePendingDataRequestsForTesting(
+                    spaceId,
+                    frameIndex: 35,
+                    staleAgeFrames: 24,
+                    softPendingDataThreshold: 100,
+                    hardPendingDataCap: 3,
+                    allowAgePrune: false);
+                Assert.That(capPruned, Is.EqualTo(1));
+
+                // Warm up scratch lists and verify zero managed allocations on repeated pruning.
+                var extraCoord = new VirtualTexturePageCoord(6, 0, 0);
+                Assert.That(VirtualTextureSystem.TryQueuePageResident(spaceId, extraCoord, locked: false, frameIndex: 10), Is.True);
+                long allocatedBefore = global::System.GC.GetAllocatedBytesForCurrentThread();
+                int zeroAllocPruned = VirtualTextureSystem.PruneStalePendingDataRequestsForTesting(
+                    spaceId,
+                    frameIndex: 40,
+                    staleAgeFrames: 24,
+                    softPendingDataThreshold: 1,
+                    hardPendingDataCap: 3,
+                    allowAgePrune: true);
+                long allocatedBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+                Assert.That(zeroAllocPruned, Is.EqualTo(1));
+                Assert.That(allocatedBytes, Is.Zero);
+            }
+            finally
+            {
+                VirtualTextureSystem.AbortFrameIfActive();
+                cameraCmd.Dispose();
+                endFrameCmd.Dispose();
+            }
+        }
+
+        private sealed class CountingAvailablePageProducer : IVTPageProducer
+        {
+            private readonly IVTPageProducer m_Inner;
+
+            internal CountingAvailablePageProducer(in VirtualTextureSpaceDesc desc)
+            {
+                m_Inner = VTRuntimeProducerUtility.Resolve(VTProceduralPageProducer.Instance, desc);
+            }
+
+            public string Name => nameof(CountingAvailablePageProducer);
+
+            public VTProducerDesc ProducerDesc => m_Inner.ProducerDesc;
+
+            internal int RequestPageDataCallCount { get; private set; }
+
+            public VTPageRequestStatus RequestPageData(in VirtualTextureSpaceDesc desc, in VTRequest request)
+            {
+                RequestPageDataCallCount += 1;
+                return m_Inner.RequestPageData(desc, request);
+            }
+
+            public IVTPageUploadFinalizer ProducePageData(in VirtualTextureSpaceDesc desc, in VTRequest request)
+            {
+                return m_Inner.ProducePageData(desc, request);
+            }
+
+            public void GatherTasks(global::System.Collections.Generic.List<IVTPageProducerTask> tasks)
+            {
+                m_Inner.GatherTasks(tasks);
+            }
+
+            public void CancelRequest(in VirtualTextureSpaceDesc desc, in VTRequest request)
+            {
+                m_Inner.CancelRequest(desc, request);
+            }
+        }
+
         private sealed class ManualUploadFenceHandle : IVTUploadFenceHandle
         {
             public bool IsPassed { get; set; }

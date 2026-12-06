@@ -78,11 +78,11 @@ namespace VividRP.Runtime
         internal readonly struct ChunkKey : IEquatable<ChunkKey>
         {
             internal ChunkKey(
-                string path,
+                int pathId,
                 uint contentVersion,
                 in VividVirtualTextureTilePayloadLocation location)
             {
-                Path = path ?? string.Empty;
+                PathId = pathId;
                 ContentVersion = contentVersion;
                 ChunkIndex = location.ChunkIndex;
                 SyntheticFileOffset = (location.Flags & VividVirtualTextureChunkFlags.LegacySynthetic) != 0
@@ -90,7 +90,7 @@ namespace VividRP.Runtime
                     : 0;
             }
 
-            internal string Path { get; }
+            internal int PathId { get; }
 
             internal uint ContentVersion { get; }
 
@@ -100,10 +100,10 @@ namespace VividRP.Runtime
 
             public bool Equals(ChunkKey other)
             {
-                return ContentVersion == other.ContentVersion
+                return PathId == other.PathId
+                       && ContentVersion == other.ContentVersion
                        && ChunkIndex == other.ChunkIndex
-                       && SyntheticFileOffset == other.SyntheticFileOffset
-                       && string.Equals(Path, other.Path, StringComparison.OrdinalIgnoreCase);
+                       && SyntheticFileOffset == other.SyntheticFileOffset;
             }
 
             public override bool Equals(object obj)
@@ -114,7 +114,7 @@ namespace VividRP.Runtime
             public override int GetHashCode()
             {
                 return HashCode.Combine(
-                    StringComparer.OrdinalIgnoreCase.GetHashCode(Path),
+                    PathId,
                     ContentVersion,
                     ChunkIndex,
                     SyntheticFileOffset);
@@ -127,6 +127,7 @@ namespace VividRP.Runtime
             internal int BatchReferenceCount;
             internal bool Retired;
             internal ChunkKey Key;
+            internal string Path;
             internal VividVirtualTextureTilePayloadLocation Location;
             internal VTRequestPriorityKey PriorityKey;
             internal VTStreamChunkState State;
@@ -275,8 +276,8 @@ namespace VividRP.Runtime
                     return priorityCompare;
 
                 int pathCompare = string.Compare(
-                    leftEntry.Key.Path,
-                    rightEntry.Key.Path,
+                    leftEntry.Path,
+                    rightEntry.Path,
                     StringComparison.OrdinalIgnoreCase);
                 return pathCompare != 0
                     ? pathCompare
@@ -306,8 +307,8 @@ namespace VividRP.Runtime
                     return priorityCompare;
 
                 int pathCompare = string.Compare(
-                    left.Key.Path,
-                    right.Key.Path,
+                    left.Path,
+                    right.Path,
                     StringComparison.OrdinalIgnoreCase);
                 return pathCompare != 0
                     ? pathCompare
@@ -321,6 +322,8 @@ namespace VividRP.Runtime
         private static readonly Comparison<ChunkEntry> s_QueuedEntryComparison = new QueuedEntryComparer().Compare;
 
         private readonly Dictionary<ChunkKey, ChunkEntry> m_Entries = new(64);
+        private readonly Dictionary<string, int> m_PathIds = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> m_PathsById = new();
         private readonly Dictionary<(string Path, uint Version), (int Chunks, int Leases)> m_PreparedAssets = new();
         private int m_PreparedChunkCount;
         private int m_PreparedLeaseCount;
@@ -420,6 +423,24 @@ namespace VividRP.Runtime
         }
 
         internal int PendingChunkCount => m_InFlightChunkCount;
+
+        internal int MaxInFlightChunkCount => m_MaxInFlightChunkCount;
+
+        internal bool HasAvailableInFlightSlot => !m_Disposed && m_InFlightChunkCount < m_MaxInFlightChunkCount;
+
+        internal int RegisterPath(string path)
+        {
+            if (m_Disposed || string.IsNullOrWhiteSpace(path))
+                return 0;
+
+            if (m_PathIds.TryGetValue(path, out int existingId))
+                return existingId;
+
+            m_PathsById.Add(path);
+            int pathId = m_PathsById.Count;
+            m_PathIds.Add(path, pathId);
+            return pathId;
+        }
 
         internal int PendingDecodeCount => m_PendingDecodeEntries.Count;
 
@@ -591,10 +612,26 @@ namespace VividRP.Runtime
             in VividVirtualTextureTilePayloadLocation location,
             in VTRequestPriorityKey priorityKey)
         {
-            if (m_Disposed || string.IsNullOrWhiteSpace(path) || !location.IsValid)
+            if (m_Disposed || !location.IsValid)
                 return null;
 
-            var key = new ChunkKey(path, contentVersion, location);
+            int pathId = RegisterPath(path);
+            if (pathId <= 0)
+                return null;
+
+            return Acquire(pathId, contentVersion, location, priorityKey);
+        }
+
+        internal VTChunkLease Acquire(
+            int pathId,
+            uint contentVersion,
+            in VividVirtualTextureTilePayloadLocation location,
+            in VTRequestPriorityKey priorityKey)
+        {
+            if (m_Disposed || pathId <= 0 || pathId > m_PathsById.Count || !location.IsValid)
+                return null;
+
+            var key = new ChunkKey(pathId, contentVersion, location);
             if (m_Entries.TryGetValue(key, out ChunkEntry existing))
             {
                 PromotePriority(existing, priorityKey);
@@ -621,6 +658,7 @@ namespace VividRP.Runtime
                 m_EntryCapacity++;
             }
             entry.Key = key;
+            entry.Path = m_PathsById[pathId - 1];
             entry.Location = location;
             entry.PriorityKey = priorityKey;
             entry.State = VTStreamChunkState.Queued;
@@ -649,7 +687,8 @@ namespace VividRP.Runtime
             {
                 while (entryIndex < m_SubmissionEntries.Count)
                 {
-                    string path = m_SubmissionEntries[entryIndex].Key.Path;
+                    int pathId = m_SubmissionEntries[entryIndex].Key.PathId;
+                    string path = m_SubmissionEntries[entryIndex].Path;
                     bool highPriority =
                         m_SubmissionEntries[entryIndex].PriorityKey.UsesHighIOPriority;
                     ActiveBatch activeBatch = RentActiveBatch();
@@ -657,10 +696,7 @@ namespace VividRP.Runtime
                     long batchByteSize = 0;
                     while (entryIndex < m_SubmissionEntries.Count
                            && activeBatch.Entries.Count < MaxReadCommandsPerBatch
-                           && string.Equals(
-                               m_SubmissionEntries[entryIndex].Key.Path,
-                               path,
-                               StringComparison.OrdinalIgnoreCase)
+                           && m_SubmissionEntries[entryIndex].Key.PathId == pathId
                            && m_SubmissionEntries[entryIndex].PriorityKey.UsesHighIOPriority == highPriority)
                     {
                         ChunkEntry entry = m_SubmissionEntries[entryIndex];
@@ -835,6 +871,8 @@ namespace VividRP.Runtime
                 m_RetainedReadBatches[batchIndex].Batch.Dispose();
             m_RetainedReadBatches.Clear();
             m_Entries.Clear();
+            m_PathIds.Clear();
+            m_PathsById.Clear();
             m_QueuedEntries.Clear();
             m_PendingDecodeEntries.Clear();
             m_DecodingEntries.Clear();
@@ -1206,6 +1244,7 @@ namespace VividRP.Runtime
 
             entry.Retired = false;
             entry.Key = default;
+            entry.Path = null;
             entry.Location = default;
             entry.PriorityKey = default;
             entry.State = default;

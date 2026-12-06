@@ -236,6 +236,8 @@ namespace VividRP.Editor.Tests
         [Test]
         public void ChunkIdentity_SharesV2ChunkButSeparatesLegacySyntheticTileRanges()
         {
+            using var chunkManager = new VTStreamChunkManager();
+            int pathId = chunkManager.RegisterPath("asset.stream");
             var firstV2Location = new VividVirtualTextureTilePayloadLocation(
                 3, 4096, 256, 512, 0, 128,
                 VividVirtualTextureStreamCompression.Zstd, 1,
@@ -245,8 +247,8 @@ namespace VividRP.Editor.Tests
                 VividVirtualTextureStreamCompression.Zstd, 1,
                 VividVirtualTextureChunkFlags.None);
             Assert.That(
-                new VTStreamChunkManager.ChunkKey("asset.stream", 9, firstV2Location),
-                Is.EqualTo(new VTStreamChunkManager.ChunkKey("asset.stream", 9, secondV2Location)));
+                new VTStreamChunkManager.ChunkKey(pathId, 9, firstV2Location),
+                Is.EqualTo(new VTStreamChunkManager.ChunkKey(pathId, 9, secondV2Location)));
 
             var firstLegacyLocation = new VividVirtualTextureTilePayloadLocation(
                 0, 1024, 128, 128, 0, 128,
@@ -257,8 +259,8 @@ namespace VividRP.Editor.Tests
                 VividVirtualTextureStreamCompression.None, 0,
                 VividVirtualTextureChunkFlags.LegacySynthetic);
             Assert.That(
-                new VTStreamChunkManager.ChunkKey("asset.stream", 9, firstLegacyLocation),
-                Is.Not.EqualTo(new VTStreamChunkManager.ChunkKey("asset.stream", 9, secondLegacyLocation)));
+                new VTStreamChunkManager.ChunkKey(pathId, 9, firstLegacyLocation),
+                Is.Not.EqualTo(new VTStreamChunkManager.ChunkKey(pathId, 9, secondLegacyLocation)));
         }
 
         [Test]

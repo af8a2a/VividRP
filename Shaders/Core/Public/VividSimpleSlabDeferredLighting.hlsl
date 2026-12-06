@@ -161,7 +161,7 @@ VividSimpleSlabDirectLighting VividEvaluateSimpleSlabAreaLight(
 {
     VividSimpleSlabDirectLighting lighting = VividCreateEmptySimpleSlabDirectLighting();
     // Match the analytic direct kernel, using the unclamped view hemisphere.
-    if (preLight.nDotV <= 0.0f)
+    if (preLight.nDotV <= 0.0f || IsAreaLightBackfacing(areaLight, positionWS))
         return lighting;
 
     ApplyRectangularAreaLightBarnDoor(areaLight, positionWS);
@@ -173,20 +173,29 @@ VividSimpleSlabDirectLighting VividEvaluateSimpleSlabAreaLight(
     float3 right = mul(preLight.viewNormalBasis, areaLight.rightWS);
     float3 up = mul(preLight.viewNormalBasis, areaLight.upWS);
     bool isRectangle = areaLight.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE;
-    float4 diffuseLtc = EvaluateLTC_Area(isRectangle, center, right, up,
-        areaLight.width * 0.5f, areaLight.height * 0.5f,
-        float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1));
-    float4 specularLtc = EvaluateLTC_Area(isRectangle, center, right, up,
-        areaLight.width * 0.5f, areaLight.height * 0.5f, transpose(preLight.ltcSpecular));
+    float diffuseIntegral;
+    float specularIntegral;
+    EvaluateLTC_AreaPair(
+        isRectangle,
+        center,
+        right,
+        up,
+        areaLight.width * 0.5f,
+        areaLight.height * 0.5f,
+        transpose(preLight.ltcSpecular),
+        true,
+        true,
+        diffuseIntegral,
+        specularIntegral);
     float3 color = max(areaLight.color, 0.0f) * intensity;
-    lighting.diffuse = diffuseLtc.rgb * diffuseLtc.a * color
+    lighting.diffuse = diffuseIntegral * color
         * saturate(slab.diffuseAlbedo) * preLight.energy.diffuseTransmission;
     // Reuse the GGX fit ONLY for single scattering. The broad MS lobe uses the
     // normalized Lambert shape, preserving its white-furnace integral. This is
     // a shape approximation, not a fitted directional-loss LTC distribution.
     lighting.specular = color * (
-        specularLtc.rgb * specularLtc.a * preLight.energy.singleScatterSpecularAlbedo
-        + diffuseLtc.rgb * diffuseLtc.a * preLight.energy.multipleScatterSpecularAlbedo);
+        specularIntegral * preLight.energy.singleScatterSpecularAlbedo
+        + diffuseIntegral * preLight.energy.multipleScatterSpecularAlbedo);
     return lighting;
 }
 

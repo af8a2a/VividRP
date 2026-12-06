@@ -96,33 +96,89 @@ VividSimpleSlabDeferredLighting VividEvaluateOpenPBROpaqueIndirect(
     return result;
 }
 
+struct VividOpenPBRAreaPreLight
+{
+    float nDotV;
+    float3x3 viewNormalBasis;
+    float3x3 ltcSpecularTranspose;
+};
+
+VividOpenPBRAreaPreLight VividPrepareOpenPBRAreaLight(
+    float3 normalWS,
+    float3 viewDirectionWS,
+    float specularRoughness)
+{
+    VividOpenPBRAreaPreLight preLight = (VividOpenPBRAreaPreLight)0;
+    float nDotV = dot(normalWS, viewDirectionWS);
+    preLight.nDotV = nDotV;
+    if (nDotV > 0.0f)
+    {
+        preLight.viewNormalBasis = GetOrthoBasisViewNormal(viewDirectionWS, normalWS, nDotV);
+        preLight.ltcSpecularTranspose = transpose(SampleLtcMatrix(
+            specularRoughness, saturate(nDotV), VIVID_LTC_LIGHTING_MODEL_GGX));
+    }
+    return preLight;
+}
+
+OpenPBR_DiffuseSpecular VividEvaluateOpenPBROpaqueAreaLight(
+    VividOpenPBROpaqueInputs inputs,
+    OpenPBR_DiffuseSpecular albedo,
+    VividOpenPBRAreaPreLight preLight,
+    float3 positionWS,
+    AreaLightData light,
+    out float3 diffuseBounce)
+{
+    diffuseBounce = 0.0f;
+    if (preLight.nDotV <= 0.0f || IsAreaLightBackfacing(light, positionWS))
+        return openpbr_make_zero_diffuse_specular();
+
+    ApplyRectangularAreaLightBarnDoor(light, positionWS);
+    float intensity = EvaluateAreaLightIntensity(light, positionWS);
+    if (intensity <= 0.0f)
+        return openpbr_make_zero_diffuse_specular();
+
+    float3 center = mul(preLight.viewNormalBasis, light.positionWS - positionWS);
+    float3 right = mul(preLight.viewNormalBasis, light.rightWS);
+    float3 up = mul(preLight.viewNormalBasis, light.upWS);
+    bool rectangle = light.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE;
+    bool evalDiffuse = any(albedo.diffuse > 0.0f);
+    bool evalSpecular = any(albedo.specular > 0.0f);
+    #if defined(VIVID_SSGI_SOURCE)
+        evalDiffuse = true;
+    #endif
+    float diffuseIntegral;
+    float specularIntegral;
+    EvaluateLTC_AreaPair(
+        rectangle,
+        center,
+        right,
+        up,
+        light.width * 0.5f,
+        light.height * 0.5f,
+        preLight.ltcSpecularTranspose,
+        evalDiffuse,
+        evalSpecular,
+        diffuseIntegral,
+        specularIntegral);
+
+    float3 color = max(light.color, 0.0f) * intensity;
+    #if defined(VIVID_SSGI_SOURCE)
+        diffuseBounce = diffuseIntegral * color * saturate(VividOpenPBROpaqueDiffuseColor(inputs));
+    #endif
+    // Lambert/GGX LTC shapes with OpenPBR integrated amplitudes. This is a
+    // shape approximation for EON and multiple scattering, not an OpenPBR fit.
+    return openpbr_make_diffuse_specular(
+        diffuseIntegral * color * albedo.diffuse,
+        specularIntegral * color * albedo.specular);
+}
+
 OpenPBR_DiffuseSpecular VividEvaluateOpenPBROpaqueAreaLight(
     VividOpenPBROpaqueInputs inputs, OpenPBR_DiffuseSpecular albedo,
     float3 positionWS, float3 viewDirectionWS, AreaLightData light, out float3 diffuseBounce)
 {
-    diffuseBounce = 0.0;
-    ApplyRectangularAreaLightBarnDoor(light, positionWS);
-    float intensity = EvaluateAreaLightIntensity(light, positionWS);
-    float nDotV = dot(inputs.normalWS, viewDirectionWS);
-    if (intensity <= 0.0 || nDotV <= 0.0)
-        return openpbr_make_zero_diffuse_specular();
-    float3x3 basis = GetOrthoBasisViewNormal(viewDirectionWS, inputs.normalWS, nDotV);
-    float3 center = mul(basis, light.positionWS - positionWS);
-    float3 right = mul(basis, light.rightWS);
-    float3 up = mul(basis, light.upWS);
-    bool rectangle = light.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE;
-    float4 diffuse = EvaluateLTC_Area(rectangle, center, right, up,
-        light.width * 0.5, light.height * 0.5, float3x3(1,0,0,0,1,0,0,0,1));
-    float3x3 specularMatrix = SampleLtcMatrix(inputs.specularRoughness,
-        saturate(nDotV), VIVID_LTC_LIGHTING_MODEL_GGX);
-    float4 specular = EvaluateLTC_Area(rectangle, center, right, up,
-        light.width * 0.5, light.height * 0.5, transpose(specularMatrix));
-    float3 color = max(light.color, 0.0) * intensity;
-    diffuseBounce = diffuse.rgb * diffuse.a * color * saturate(VividOpenPBROpaqueDiffuseColor(inputs));
-    // Lambert/GGX LTC shapes with OpenPBR integrated amplitudes. This is a
-    // shape approximation for EON and multiple scattering, not an OpenPBR fit.
-    return openpbr_make_diffuse_specular(diffuse.rgb * diffuse.a * color * albedo.diffuse,
-        specular.rgb * specular.a * color * albedo.specular);
+    VividOpenPBRAreaPreLight preLight = VividPrepareOpenPBRAreaLight(
+        inputs.normalWS, viewDirectionWS, inputs.specularRoughness);
+    return VividEvaluateOpenPBROpaqueAreaLight(inputs, albedo, preLight, positionWS, light, diffuseBounce);
 }
 
 VividSimpleSlabDeferredLighting VividEvaluateOpenPBRV2Indirect(
@@ -230,6 +286,103 @@ VividSimpleSlabDeferredLighting VividEvaluateOpenPBRV2Indirect(
     return result;
 }
 
+struct VividOpenPBRV2AreaPreLight
+{
+    VividOpenPBRAreaPreLight base;
+    VividOpenPBRAreaPreLight coat;
+    bool hasCoat;
+};
+
+VividOpenPBRV2AreaPreLight VividPrepareOpenPBRV2AreaLight(
+    OpenPBR_ResolvedInputs resolved,
+    VividOpenPBRV2AlbedoComponents comp,
+    float3 viewDirectionWS)
+{
+    VividOpenPBRV2AreaPreLight preLight = (VividOpenPBRV2AreaPreLight)0;
+    preLight.base = VividPrepareOpenPBRAreaLight(
+        resolved.geometry_basis.n, viewDirectionWS, comp.adjustedBaseRoughness);
+    preLight.hasCoat = resolved.coat_weight > 0.0f;
+    if (preLight.hasCoat)
+    {
+        preLight.coat = VividPrepareOpenPBRAreaLight(
+            resolved.geometry_coat_basis.n, viewDirectionWS, comp.adjustedCoatRoughness);
+    }
+    return preLight;
+}
+
+OpenPBR_DiffuseSpecular VividEvaluateOpenPBRV2AreaLight(
+    VividOpenPBRV2Inputs inputs,
+    OpenPBR_ResolvedInputs resolved,
+    VividOpenPBRV2AlbedoComponents comp,
+    VividOpenPBRV2AreaPreLight preLight,
+    float3 positionWS,
+    AreaLightData light,
+    out float3 diffuseBounce)
+{
+    diffuseBounce = 0.0f;
+    bool evalBase = preLight.base.nDotV > 0.0f;
+    bool evalCoat = preLight.hasCoat && preLight.coat.nDotV > 0.0f;
+    if ((!evalBase && !evalCoat) || IsAreaLightBackfacing(light, positionWS))
+        return openpbr_make_zero_diffuse_specular();
+
+    ApplyRectangularAreaLightBarnDoor(light, positionWS);
+    float intensity = EvaluateAreaLightIntensity(light, positionWS);
+    if (intensity <= 0.0f)
+        return openpbr_make_zero_diffuse_specular();
+
+    float3 color = max(light.color, 0.0f) * intensity;
+    bool rectangle = light.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE;
+    float halfW = light.width * 0.5f;
+    float halfH = light.height * 0.5f;
+    float3 diffOut = 0.0f;
+    float3 specOut = 0.0f;
+
+    if (evalBase)
+    {
+        float3 center = mul(preLight.base.viewNormalBasis, light.positionWS - positionWS);
+        float3 right = mul(preLight.base.viewNormalBasis, light.rightWS);
+        float3 up = mul(preLight.base.viewNormalBasis, light.upWS);
+        bool needDiffuse = any(comp.diffuse > 0.0f) || resolved.fuzz_weight > 0.0f;
+        bool needSpecular = any(comp.baseSpecular > 0.0f);
+        #if defined(VIVID_SSGI_SOURCE)
+            needDiffuse = true;
+        #endif
+        float diffuseIntegral;
+        float specularIntegral;
+        EvaluateLTC_AreaPair(
+            rectangle,
+            center,
+            right,
+            up,
+            halfW,
+            halfH,
+            preLight.base.ltcSpecularTranspose,
+            needDiffuse,
+            needSpecular,
+            diffuseIntegral,
+            specularIntegral);
+        #if defined(VIVID_SSGI_SOURCE)
+            diffuseBounce = diffuseIntegral * color * saturate(VividOpenPBROpaqueDiffuseColor(inputs.core));
+        #endif
+        diffOut += diffuseIntegral * color * comp.diffuse;
+        specOut += specularIntegral * color * comp.baseSpecular;
+        if (resolved.fuzz_weight > 0.0f)
+            specOut += diffuseIntegral * color * comp.fuzzSpecular;
+    }
+
+    if (evalCoat)
+    {
+        float3 coatCenter = mul(preLight.coat.viewNormalBasis, light.positionWS - positionWS);
+        float3 coatRight = mul(preLight.coat.viewNormalBasis, light.rightWS);
+        float3 coatUp = mul(preLight.coat.viewNormalBasis, light.upWS);
+        float4 coatSpec = EvaluateLTC_Area(rectangle, coatCenter, coatRight, coatUp,
+            halfW, halfH, preLight.coat.ltcSpecularTranspose);
+        specOut += coatSpec.rgb * coatSpec.a * color * comp.coatSpecular;
+    }
+
+    return openpbr_make_diffuse_specular(diffOut, specOut);
+}
+
 OpenPBR_DiffuseSpecular VividEvaluateOpenPBRV2AreaLight(
     VividOpenPBRV2Inputs inputs,
     OpenPBR_ResolvedInputs resolved,
@@ -239,54 +392,8 @@ OpenPBR_DiffuseSpecular VividEvaluateOpenPBRV2AreaLight(
     AreaLightData light,
     out float3 diffuseBounce)
 {
-    diffuseBounce = 0.0f;
-    ApplyRectangularAreaLightBarnDoor(light, positionWS);
-    float intensity = EvaluateAreaLightIntensity(light, positionWS);
-    float3 baseNormal = resolved.geometry_basis.n;
-    float3 coatNormal = resolved.geometry_coat_basis.n;
-    float nDotV = dot(baseNormal, viewDirectionWS);
-    float coatNDotV = dot(coatNormal, viewDirectionWS);
-    if (intensity <= 0.0f || (nDotV <= 0.0f && coatNDotV <= 0.0f))
-        return openpbr_make_zero_diffuse_specular();
-
-    float3 color = max(light.color, 0.0f) * intensity;
-    bool rectangle = light.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE;
-    float3 diffOut = 0.0f;
-    float3 specOut = 0.0f;
-
-    if (nDotV > 0.0f)
-    {
-        float3x3 basis = GetOrthoBasisViewNormal(viewDirectionWS, baseNormal, nDotV);
-        float3 center = mul(basis, light.positionWS - positionWS);
-        float3 right = mul(basis, light.rightWS);
-        float3 up = mul(basis, light.upWS);
-        float4 diffuse = EvaluateLTC_Area(rectangle, center, right, up,
-            light.width * 0.5f, light.height * 0.5f, float3x3(1,0,0,0,1,0,0,0,1));
-        float3x3 specularMatrix = SampleLtcMatrix(comp.adjustedBaseRoughness,
-            saturate(nDotV), VIVID_LTC_LIGHTING_MODEL_GGX);
-        float4 specular = EvaluateLTC_Area(rectangle, center, right, up,
-            light.width * 0.5f, light.height * 0.5f, transpose(specularMatrix));
-        diffuseBounce = diffuse.rgb * diffuse.a * color * saturate(VividOpenPBROpaqueDiffuseColor(inputs.core));
-        diffOut += diffuse.rgb * diffuse.a * color * comp.diffuse;
-        specOut += specular.rgb * specular.a * color * comp.baseSpecular;
-        if (resolved.fuzz_weight > 0.0f)
-            specOut += diffuse.rgb * diffuse.a * color * comp.fuzzSpecular;
-    }
-
-    if (resolved.coat_weight > 0.0f && coatNDotV > 0.0f)
-    {
-        float3x3 coatBasis = GetOrthoBasisViewNormal(viewDirectionWS, coatNormal, coatNDotV);
-        float3 coatCenter = mul(coatBasis, light.positionWS - positionWS);
-        float3 coatRight = mul(coatBasis, light.rightWS);
-        float3 coatUp = mul(coatBasis, light.upWS);
-        float3x3 coatMatrix = SampleLtcMatrix(comp.adjustedCoatRoughness,
-            saturate(coatNDotV), VIVID_LTC_LIGHTING_MODEL_GGX);
-        float4 coatSpec = EvaluateLTC_Area(rectangle, coatCenter, coatRight, coatUp,
-            light.width * 0.5f, light.height * 0.5f, transpose(coatMatrix));
-        specOut += coatSpec.rgb * coatSpec.a * color * comp.coatSpecular;
-    }
-
-    return openpbr_make_diffuse_specular(diffOut, specOut);
+    VividOpenPBRV2AreaPreLight preLight = VividPrepareOpenPBRV2AreaLight(resolved, comp, viewDirectionWS);
+    return VividEvaluateOpenPBRV2AreaLight(inputs, resolved, comp, preLight, positionWS, light, diffuseBounce);
 }
 
 #endif

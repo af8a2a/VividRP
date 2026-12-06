@@ -52,12 +52,24 @@ void ApplyRectangularAreaLightBarnDoor(inout AreaLightData areaLight, float3 pos
     areaLight.positionWS += areaLight.rightWS * lightCenterOffset.x + areaLight.upWS * lightCenterOffset.y;
 }
 
+bool IsAreaLightBackfacing(AreaLightData areaLight, float3 positionWS)
+{
+    return areaLight.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE
+        && dot(areaLight.positionWS - positionWS, areaLight.forwardWS) >= 0.0;
+}
+
 float EvaluateAreaLightIntensity(AreaLightData areaLight, float3 positionWS)
 {
     float3 unL = areaLight.positionWS - positionWS;
+    if (areaLight.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE
+        && dot(unL, areaLight.forwardWS) >= 0.0)
+    {
+        return 0.0;
+    }
+
     float halfLength = areaLight.width * 0.5;
     float halfHeight = areaLight.height * 0.5;
-    float intensity = PillowWindowing(
+    return PillowWindowing(
         unL,
         areaLight.rightWS,
         areaLight.upWS,
@@ -65,14 +77,6 @@ float EvaluateAreaLightIntensity(AreaLightData areaLight, float3 positionWS)
         halfHeight,
         areaLight.rangeAttenuationScale,
         areaLight.rangeAttenuationBias);
-
-    if (areaLight.lightType == VIVID_AREA_LIGHT_TYPE_RECTANGLE
-        && dot(unL, areaLight.forwardWS) >= 0.0)
-    {
-        return 0.0;
-    }
-
-    return intensity;
 }
 
 #endif

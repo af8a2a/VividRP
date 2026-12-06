@@ -6,7 +6,8 @@
 
 void ModifyVividPunctualLightDistancesForFillLighting(inout float4 distances, float lightSqRadius)
 {
-    distances.z = rsqrt(distances.y + max(lightSqRadius, 0.0));
+    if (lightSqRadius > 0.0)
+        distances.z = rsqrt(distances.y + lightSqRadius);
 }
 
 bool IsVividPunctualProjectorBox(PunctualLightData punctualLight)
@@ -64,11 +65,21 @@ float VividPunctualLightAttenuationWithDistanceModification(PunctualLightData pu
 {
     float distanceSquared = distances.y;
     float inverseDistance = distances.z;
-    float spotCosine = distances.w * rsqrt(max(distanceSquared, 1e-12));
 
     float attenuation = min(inverseDistance, 1.0 / PUNCTUAL_LIGHT_THRESHOLD);
     attenuation *= DistanceWindowing(distanceSquared, punctualLight.rangeAttenuationScale, punctualLight.rangeAttenuationBias);
-    attenuation *= AngleAttenuation(spotCosine, punctualLight.angleScale, punctualLight.angleOffset);
+    if (punctualLight.angleScale != 0.0)
+    {
+        // Reuse distances.z when shapeRadiusSquared == 0 (already exact rsqrt(max(distanceSquared, 1e-12))).
+        float invDist = punctualLight.shapeRadiusSquared > 0.0
+            ? rsqrt(max(distanceSquared, 1e-12))
+            : inverseDistance;
+        attenuation *= AngleAttenuation(distances.w * invDist, punctualLight.angleScale, punctualLight.angleOffset);
+    }
+    else
+    {
+        attenuation *= saturate(punctualLight.angleOffset);
+    }
 
     return attenuation * attenuation
         * VividPunctualLightProjectorBoxBoundsAttenuation(punctualLight, lightToSample);

@@ -423,11 +423,18 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
     [loop]
     while (dirLights.Next(dirLight, dirIndex))
     {
+        float3 dirL = SafeNormalize(dirLight.directionWS);
+        if (dot(inputs.normalWS, dirL) <= 0.0f)
+            continue;
         float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
-        diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs,
-            SafeNormalize(dirLight.directionWS), max(dirLight.color, 0.0) * shadow);
-        VividAccumulateOpenPBROpaqueLight(VividEvaluateOpenPBROpaqueLight(prepared,
-            inputs.normalWS, SafeNormalize(dirLight.directionWS), max(dirLight.color, 0.0) * shadow), result);
+        if (shadow <= 0.0f)
+            continue;
+        float3 radiance = max(dirLight.color, 0.0f) * shadow;
+        #if defined(VIVID_SSGI_SOURCE)
+            diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, dirL, radiance);
+        #endif
+        VividAccumulateOpenPBROpaqueLight(
+            openpbr_scale_diffuse_specular(openpbr_eval(prepared, dirL), radiance), result);
     }
     VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
     VividLocalLightRange punctuals = cluster.Punctuals();
@@ -442,33 +449,47 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
         if (distances.y <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
             continue;
+        if (dot(inputs.normalWS, direction) <= 0.0f)
+            continue;
         float attenuation = VividPunctualLightAttenuationWithDistanceModification(
             light, positionWS - light.positionWS, distances);
+        if (attenuation <= 0.0f)
+            continue;
         if (isShadowed)
-            attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
-        if (attenuation > 0.0)
         {
-            diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs,
-                direction, max(light.color, 0.0) * attenuation);
-            VividAccumulateOpenPBROpaqueLight(VividEvaluateOpenPBROpaqueLight(prepared,
-                inputs.normalWS, direction, max(light.color, 0.0) * attenuation), result);
+            attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
+            if (attenuation <= 0.0f)
+                continue;
         }
+        float3 radiance = max(light.color, 0.0f) * attenuation;
+        #if defined(VIVID_SSGI_SOURCE)
+            diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, direction, radiance);
+        #endif
+        VividAccumulateOpenPBROpaqueLight(
+            openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
     }
     VividLocalLightRange areas = cluster.Areas();
-    uint areaLightIndex;
-    [loop]
-    while (areas.NextSlot(areaLightIndex, isShadowed))
+    if (areas.HasAny())
     {
-        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0;
-        if (areaShadow > 0.0)
+        VividOpenPBRAreaPreLight areaPreLight = VividPrepareOpenPBRAreaLight(
+            inputs.normalWS, viewDirectionWS, inputs.specularRoughness);
+        uint areaLightIndex;
+        [loop]
+        while (areas.NextSlot(areaLightIndex, isShadowed))
         {
-            float3 areaBounce;
-            OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBROpaqueAreaLight(inputs,
-                albedo, positionWS, viewDirectionWS, VividLight::FetchArea(areaLightIndex), areaBounce);
-            contrib.diffuse *= areaShadow;
-            contrib.specular *= areaShadow;
-            VividAccumulateOpenPBROpaqueLight(contrib, result);
-            diffuseBounce += areaBounce * areaShadow;
+            float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
+            if (areaShadow > 0.0f)
+            {
+                float3 areaBounce;
+                OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBROpaqueAreaLight(inputs,
+                    albedo, areaPreLight, positionWS, VividLight::FetchArea(areaLightIndex), areaBounce);
+                contrib.diffuse *= areaShadow;
+                contrib.specular *= areaShadow;
+                VividAccumulateOpenPBROpaqueLight(contrib, result);
+                #if defined(VIVID_SSGI_SOURCE)
+                    diffuseBounce += areaBounce * areaShadow;
+                #endif
+            }
         }
     }
     return true;
@@ -624,15 +645,21 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
         GetVividPunctualLightVectors(positionWS, light, direction, distances);
         if (distances.y <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
             continue;
+        bool frontLit = dot(baseNormal, direction) > 0.0f
+            || (resolved.coat_weight > 0.0f && dot(coatNormal, direction) > 0.0f);
+        if (!frontLit && !twoSidedFoliage && !thinWalledTransmissive)
+            continue;
         float attenuation = VividPunctualLightAttenuationWithDistanceModification(
             light, positionWS - light.positionWS, distances);
         if (attenuation > 0.0f)
         {
             float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
-            if (localShadow > 0.0f && (dot(baseNormal, direction) > 0.0f || (resolved.coat_weight > 0.0f && dot(coatNormal, direction) > 0.0f)))
+            if (localShadow > 0.0f && frontLit)
             {
                 float3 radiance = max(light.color, 0.0f) * (attenuation * localShadow);
-                diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(v2Inputs.core, direction, radiance);
+                #if defined(VIVID_SSGI_SOURCE)
+                    diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(v2Inputs.core, direction, radiance);
+                #endif
                 VividAccumulateOpenPBROpaqueLight(
                     openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
             }
@@ -649,21 +676,28 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
         }
     }
     VividLocalLightRange areas = cluster.Areas();
-    uint areaLightIndex;
-    [loop]
-    while (areas.NextSlot(areaLightIndex, isShadowed))
+    if (areas.HasAny())
     {
-        float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
-        if (areaShadow > 0.0f)
+        VividOpenPBRV2AreaPreLight v2AreaPreLight = VividPrepareOpenPBRV2AreaLight(
+            resolved, comp, viewDirectionWS);
+        uint areaLightIndex;
+        [loop]
+        while (areas.NextSlot(areaLightIndex, isShadowed))
         {
-            float3 areaBounce;
-            OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBRV2AreaLight(
-                v2Inputs, resolved, comp, positionWS, viewDirectionWS,
-                VividLight::FetchArea(areaLightIndex), areaBounce);
-            contrib.diffuse *= areaShadow;
-            contrib.specular *= areaShadow;
-            VividAccumulateOpenPBROpaqueLight(contrib, result);
-            diffuseBounce += areaBounce * areaShadow;
+            float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
+            if (areaShadow > 0.0f)
+            {
+                float3 areaBounce;
+                OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBRV2AreaLight(
+                    v2Inputs, resolved, comp, v2AreaPreLight, positionWS,
+                    VividLight::FetchArea(areaLightIndex), areaBounce);
+                contrib.diffuse *= areaShadow;
+                contrib.specular *= areaShadow;
+                VividAccumulateOpenPBROpaqueLight(contrib, result);
+                #if defined(VIVID_SSGI_SOURCE)
+                    diffuseBounce += areaBounce * areaShadow;
+                #endif
+            }
         }
     }
     return true;

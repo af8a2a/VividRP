@@ -17,7 +17,9 @@
     #define VIVIDRP_OPENPBR_FEATURE_EnableSheenAndCoat true
 #endif
 #define VIVIDRP_OPENPBR_FEATURE_EnableDispersion false
-#define VIVIDRP_OPENPBR_FEATURE_EnableTranslucency true
+#ifndef VIVIDRP_OPENPBR_FEATURE_EnableTranslucency
+    #define VIVIDRP_OPENPBR_FEATURE_EnableTranslucency true
+#endif
 #define VIVIDRP_OPENPBR_FEATURE_EnableMetallic true
 #define VIVIDRP_OPENPBR_SELECT_FEATURE_IMPL(name) VIVIDRP_OPENPBR_FEATURE_##name
 #define VIVIDRP_OPENPBR_SELECT_FEATURE(name) VIVIDRP_OPENPBR_SELECT_FEATURE_IMPL(name)

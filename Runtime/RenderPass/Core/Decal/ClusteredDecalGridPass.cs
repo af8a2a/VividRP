@@ -262,7 +262,9 @@ namespace VividRP.Runtime.RenderPass.Core
             decalFrameData.decalActiveTileListHandle = m_ActiveTileListHandle;
             decalFrameData.decalActiveTileIndirectArgsHandle = m_ActiveTileIndirectArgsHandle;
             decalFrameData.activePoolSlotCount = m_ActiveScanSlotCount;
-            decalFrameData.clusterTileSize = ClusterTileSize;
+            decalFrameData.clusterTileSize = lightingData != null && lightingData.clusterTileSize > 0
+                ? lightingData.clusterTileSize
+                : ClusterTileSize;
             decalFrameData.clusterSliceCount = m_SliceCount;
             decalFrameData.clusterTileCountX = m_TileCountX;
             decalFrameData.clusterTileCountY = m_TileCountY;

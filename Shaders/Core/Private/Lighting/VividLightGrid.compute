@@ -259,6 +259,15 @@ void LightGridViewTransformAndBounds(uint3 id : SV_DispatchThreadID)
 
     float minZ = cullingCenterVS.z - src.cullingRadius;
     float maxZ = cullingCenterVS.z + src.cullingRadius;
+    if (lightKind == VIVID_LOCAL_LIGHT_KIND_BOX
+        || lightKind == VIVID_LOCAL_LIGHT_KIND_RECT
+        || lightKind == VIVID_LOCAL_LIGHT_KIND_TUBE)
+    {
+        float3 upVS = cross(directionVS, rightVS);
+        float zHalf = abs(rightVS.z) * packedShape.x + abs(upVS.z) * packedShape.y + abs(directionVS.z) * packedShape.z;
+        minZ = max(minZ, cullingCenterVS.z - zHalf);
+        maxZ = min(maxZ, cullingCenterVS.z + zHalf);
+    }
 
     uint minSlice = VividComputeLightGridZSlice(minZ, _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
     uint maxSlice = VividComputeLightGridZSlice(maxZ, _LightGridZParams, nearClip, farClip, sliceCount, isOrtho);
@@ -298,10 +307,14 @@ void LightGridCoarseTileBinning(
     uint waveIdx = lane / laneCount;
     uint numWaves = (64u + laneCount - 1u) / laneCount;
 
-    uint fineMinX = coarseX * 2u;
-    uint fineMaxX = min(fineMinX + 1u, max(_LightGridDims.x, 1u) - 1u);
-    uint fineMinY = coarseY * 2u;
-    uint fineMaxY = min(fineMinY + 1u, max(_LightGridDims.y, 1u) - 1u);
+    uint tileSizeU = max((uint)_LightGridClipParams.z, 1u);
+    uint coarseShift = (tileSizeU <= 16u) ? 2u : ((tileSizeU <= 32u) ? 1u : 0u);
+    uint coarseSpan = 1u << coarseShift;
+
+    uint fineMinX = coarseX << coarseShift;
+    uint fineMaxX = min(fineMinX + coarseSpan - 1u, max(_LightGridDims.x, 1u) - 1u);
+    uint fineMinY = coarseY << coarseShift;
+    uint fineMaxY = min(fineMinY + coarseSpan - 1u, max(_LightGridDims.y, 1u) - 1u);
 
     uint coarseTileIdx = coarseY * _LightGridCoarseDims.x + coarseX;
     uint coarseBase = coarseTileIdx * VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS;
@@ -377,28 +390,41 @@ bool TestSphereIntersectsAabb(float3 center, float radius, float3 aabbMin, float
     return dot(delta, delta) <= radius * radius;
 }
 
-// Tight cone vs bounding sphere test (Bart Wronski / UE5 ForwardLighting).
+// Conservative tight cone vs AABB test:
+// Uses exact AABB projection along coneDir for front/back rejection and the exact separating
+// cone tangent plane N = cosOuter * U - sinOuter * D (every cone point satisfies dot(p-O, N) <= 0).
 // All distance/squared quantities remain FP32 to prevent FP16 >65504 overflow.
-bool TestSpotConeIntersectsSphere(
+bool TestSpotConeIntersectsAabb(
     float3 coneOrigin,
     float3 coneDir,
     float  coneRange,
     float  cosOuter,
     float  sinOuter,
-    float3 sphereCenter,
-    float  sphereRadius)
+    float3 aabbCenter,
+    float3 aabbHalfExtents)
 {
-    float3 v = sphereCenter - coneOrigin;
-    float vLenSq = dot(v, v);
+    float3 v = aabbCenter - coneOrigin;
     float v1Len = dot(v, coneDir);
-    float distClosestPoint = cosOuter * sqrt(max(vLenSq - v1Len * v1Len, 0.0f)) - v1Len * sinOuter;
-    bool angleCull = distClosestPoint > sphereRadius;
-    bool frontCull = v1Len > sphereRadius + coneRange;
-    bool backCull = v1Len < -sphereRadius;
-    return !(angleCull || frontCull || backCull);
+    float axisProj = dot(abs(coneDir), aabbHalfExtents);
+    if (v1Len > axisProj + coneRange || v1Len < -axisProj)
+        return false;
+
+    float3 perp = v - coneDir * v1Len;
+    float perpLenSq = dot(perp, perp);
+    if (perpLenSq > 1e-8f)
+    {
+        float3 perpDir = perp * rsqrt(perpLenSq);
+        float3 planeN = cosOuter * perpDir - sinOuter * coneDir;
+        float distToPlane = dot(v, planeN);
+        float aabbSupport = dot(abs(planeN), aabbHalfExtents);
+        if (distToPlane > aabbSupport)
+            return false;
+    }
+    return true;
 }
 
-// Conservative OBB vs AABB test: d stays FP32; unit axes unpacked from FP16 with conservative margin.
+// Conservative 6-axis SAT OBB vs AABB test (3 OBB axes + 3 AABB cardinal axes):
+// d stays FP32; unit axes unpacked from FP16 with conservative half-extent padding.
 bool TestObbIntersectsAabb(
     float3 obbCenter,
     float3 axisX,
@@ -422,6 +448,18 @@ bool TestObbIntersectsAabb(
     if (abs(dot(d, axisZ)) > obbHalfExtents.z + projZ)
         return false;
 
+    float obbProjX = abs(axisX.x) * obbHalfExtents.x + abs(axisY.x) * obbHalfExtents.y + abs(axisZ.x) * obbHalfExtents.z;
+    if (abs(d.x) > aabbHalfExtents.x + obbProjX)
+        return false;
+
+    float obbProjY = abs(axisX.y) * obbHalfExtents.x + abs(axisY.y) * obbHalfExtents.y + abs(axisZ.y) * obbHalfExtents.z;
+    if (abs(d.y) > aabbHalfExtents.y + obbProjY)
+        return false;
+
+    float obbProjZ = abs(axisX.z) * obbHalfExtents.x + abs(axisY.z) * obbHalfExtents.y + abs(axisZ.z) * obbHalfExtents.z;
+    if (abs(d.z) > aabbHalfExtents.z + obbProjZ)
+        return false;
+
     return true;
 }
 
@@ -430,8 +468,7 @@ bool TestViewLightIntersectsCluster(
     float3 clusterMinVS,
     float3 clusterMaxVS,
     float3 clusterCenterVS,
-    float3 clusterHalfExtentsVS,
-    float  clusterBoundingRadius)
+    float3 clusterHalfExtentsVS)
 {
     if (!TestSphereIntersectsAabb(light.cullingCenterVS, light.cullingRadius, clusterMinVS, clusterMaxVS))
         return false;
@@ -443,14 +480,14 @@ bool TestViewLightIntersectsCluster(
     float3 dirVS = (float3)light.dirAndCos.xyz;
     if (lightKind == VIVID_LOCAL_LIGHT_KIND_SPOT)
     {
-        return TestSpotConeIntersectsSphere(
+        return TestSpotConeIntersectsAabb(
             light.positionVS,
             dirVS,
             light.range,
             (float)light.dirAndCos.w,
             (float)light.rightAndSin.w,
             clusterCenterVS,
-            clusterBoundingRadius);
+            clusterHalfExtentsVS);
     }
 
     // Box / Rect / Tube: reconstruct orthogonal third axis via cross (TestObbIntersectsAabb uses abs(dot), sign-invariant).
@@ -475,8 +512,7 @@ void BuildClusterFrustumBounds(
     out float3 clusterMinVS,
     out float3 clusterMaxVS,
     out float3 clusterCenterVS,
-    out float3 clusterHalfExtentsVS,
-    out float  clusterBoundingRadius)
+    out float3 clusterHalfExtentsVS)
 {
     float nearClip = _LightGridClipParams.x;
     float farClip = _LightGridClipParams.y;
@@ -503,7 +539,6 @@ void BuildClusterFrustumBounds(
     clusterMaxVS = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
     clusterCenterVS = 0.5f * (clusterMinVS + clusterMaxVS);
     clusterHalfExtentsVS = 0.5f * (clusterMaxVS - clusterMinVS);
-    clusterBoundingRadius = length(clusterHalfExtentsVS);
 }
 
 // ============================================================================
@@ -531,17 +566,18 @@ void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId :
     float3 clusterMaxVS = 0.0f.xxx;
     float3 clusterCenterVS = 0.0f.xxx;
     float3 clusterHalfExtentsVS = 0.0f.xxx;
-    float clusterBoundingRadius = 0.0f;
 
     if (validSlice)
     {
         BuildClusterFrustumBounds(
             tileX, tileY, sliceIdx, sliceCount,
-            clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius);
+            clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS);
     }
 
     uint useCoarse = _LightGridCoarseDims.z;
-    uint coarseTileIdx = (tileY >> 1u) * _LightGridCoarseDims.x + (tileX >> 1u);
+    uint tileSizeU = max((uint)_LightGridClipParams.z, 1u);
+    uint coarseShift = (tileSizeU <= 16u) ? 2u : ((tileSizeU <= 32u) ? 1u : 0u);
+    uint coarseTileIdx = (tileY >> coarseShift) * _LightGridCoarseDims.x + (tileX >> coarseShift);
     uint coarseBase = coarseTileIdx * VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS;
     uint candidateCount = (useCoarse != 0u)
         ? min(_CoarseTileLightCounts[coarseTileIdx], VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS)
@@ -576,7 +612,7 @@ void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId :
 
         VividViewLightCullProxy light = _ViewLightCullProxies[visibleIdx];
         if (!TestViewLightIntersectsCluster(
-                light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius))
+                light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS))
         {
             continue;
         }
@@ -686,17 +722,18 @@ void LightGridTileWaveInject64(uint3 groupId : SV_GroupID, uint3 groupThreadId :
     float3 clusterMaxVS = 0.0f.xxx;
     float3 clusterCenterVS = 0.0f.xxx;
     float3 clusterHalfExtentsVS = 0.0f.xxx;
-    float clusterBoundingRadius = 0.0f;
 
     if (validSlice)
     {
         BuildClusterFrustumBounds(
             tileX, tileY, sliceIdx, sliceCount,
-            clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius);
+            clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS);
     }
 
     uint useCoarse = _LightGridCoarseDims.z;
-    uint coarseTileIdx = (tileY >> 1u) * _LightGridCoarseDims.x + (tileX >> 1u);
+    uint tileSizeU = max((uint)_LightGridClipParams.z, 1u);
+    uint coarseShift = (tileSizeU <= 16u) ? 2u : ((tileSizeU <= 32u) ? 1u : 0u);
+    uint coarseTileIdx = (tileY >> coarseShift) * _LightGridCoarseDims.x + (tileX >> coarseShift);
     uint coarseBase = coarseTileIdx * VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS;
     uint candidateCount = (useCoarse != 0u)
         ? min(_CoarseTileLightCounts[coarseTileIdx], VIVID_LIGHT_GRID_MAX_COARSE_TILE_LIGHTS)
@@ -731,7 +768,7 @@ void LightGridTileWaveInject64(uint3 groupId : SV_GroupID, uint3 groupThreadId :
 
         VividViewLightCullProxy light = _ViewLightCullProxies[visibleIdx];
         if (!TestViewLightIntersectsCluster(
-                light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS, clusterBoundingRadius))
+                light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS))
         {
             continue;
         }

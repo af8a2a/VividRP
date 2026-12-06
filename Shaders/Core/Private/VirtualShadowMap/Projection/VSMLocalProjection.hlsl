@@ -40,15 +40,12 @@ struct VSMLocalSampleResult
     uint2 PhysicalTexelAddress;
 };
 
-VSMLocalSampleResult SampleVirtualShadowMapLocal(uint vsmId, float2 shadowUV, uint requestedMipLevel)
+VSMLocalSampleResult SampleVirtualShadowMapLocalFromProjection(VividVSMProjection proj, float2 shadowUV, uint requestedMipLevel)
 {
     VSMLocalSampleResult result = (VSMLocalSampleResult)0;
-    if (vsmId >= (uint)_VSMProjectionCount)
-        return result;
     if (any(shadowUV < 0.0) || any(shadowUV >= 1.0))
         return result;
 
-    VividVSMProjection proj = _VSMProjections[vsmId];
     uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
 
     if (VividVSMProjectionIsSinglePage(proj))
@@ -109,6 +106,13 @@ VSMLocalSampleResult SampleVirtualShadowMapLocal(uint vsmId, float2 shadowUV, ui
     result.VirtualTexelAddress = vTexel;
     result.PhysicalTexelAddress = pTexel;
     return result;
+}
+
+VSMLocalSampleResult SampleVirtualShadowMapLocal(uint vsmId, float2 shadowUV, uint requestedMipLevel)
+{
+    if (vsmId >= (uint)_VSMProjectionCount)
+        return (VSMLocalSampleResult)0;
+    return SampleVirtualShadowMapLocalFromProjection(_VSMProjections[vsmId], shadowUV, requestedMipLevel);
 }
 
 // UE GetTangentBasis(TangentZ) verbatim from MonteCarlo.ush / CapsuleLight.
@@ -565,7 +569,48 @@ VSMSMRTResult VSMShadowRayCastPointLight(
         depthBias, mipLevel, numSteps, stepOffset, extrapolateSlope, outRayState);
 }
 
-// Single-sample hard local VSM test (used for Single-Page lights or when SMRT is disabled / point source).
+// Single-sample hard local VSM test reusing an already-loaded projection & shadow clip coordinate.
+// Skips tangent-plane depth slope computation whenever smSample.Depth is outside (z, z + maxDepthBias].
+float SampleLocalLightHardVSMCached(
+    VividVSMProjection proj,
+    float4 shadowClip,
+    float distSq,
+    float3 worldNormal,
+    float viewDepth,
+    uint mipLevel)
+{
+    if (shadowClip.w <= 1e-8)
+        return 1.0;
+    float3 shadowUVz = shadowClip.xyz * rcp(shadowClip.w);
+    if (any(shadowUVz.xy < 0.0) || any(shadowUVz.xy >= 1.0) || shadowUVz.z <= 0.0 || shadowUVz.z >= 1.0)
+        return 1.0;
+
+    VSMLocalSampleResult smSample = SampleVirtualShadowMapLocalFromProjection(proj, shadowUVz.xy, mipLevel);
+    if (!smSample.bValid)
+        return 1.0;
+
+    // Reverse-Z: larger depth is closer to light. Since depthBias is clamped to [0, maxDepthBias],
+    // depths <= shadowUVz.z are unconditionally unshadowed without evaluating tangent-plane slope.
+    if (smSample.Depth <= shadowUVz.z)
+        return 1.0;
+
+    float shadowResolutionScale = ComputeShadowResolutionScaleLocal(proj, viewDepth);
+    float shadowDepthFunctionScale = abs(proj.projectionScales.w / distSq);
+    float maxDepthBias = _VSMLocalSMRTParameters.z * shadowResolutionScale * shadowDepthFunctionScale;
+    if (maxDepthBias <= 0.0 || smSample.Depth > shadowUVz.z + maxDepthBias)
+        return 0.0;
+
+    float depthBias = 0.0;
+    if (smSample.MipLevelDim > 0.0)
+    {
+        float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromShadowUVz(proj, shadowClip, worldNormal);
+        float2 texelCenterOffsetUV = (float2(smSample.VirtualTexelAddress) + 0.5 - smSample.VirtualTexelAddressFloat) / smSample.MipLevelDim;
+        depthBias = min(maxDepthBias, 2.0 * max(0.0, dot(depthSlopeUV, texelCenterOffsetUV)));
+    }
+
+    return (smSample.Depth > shadowUVz.z + depthBias) ? 0.0 : 1.0;
+}
+
 float SampleLocalLightHardVSM(
     uint vsmId,
     float3 positionWS,
@@ -573,34 +618,13 @@ float SampleLocalLightHardVSM(
     float viewDepth,
     uint mipLevel)
 {
+    if (vsmId >= (uint)_VSMProjectionCount)
+        return 1.0;
     VividVSMProjection proj = _VSMProjections[vsmId];
-    float4 shadowUVz = mul(proj.worldToShadow, float4(positionWS, 1.0));
-    if (shadowUVz.w <= 1e-8)
-        return 1.0;
-    shadowUVz.xyz /= shadowUVz.w;
-    if (any(shadowUVz.xy < 0.0) || any(shadowUVz.xy >= 1.0) || shadowUVz.z <= 0.0 || shadowUVz.z >= 1.0)
-        return 1.0;
-
-    VSMLocalSampleResult smSample = SampleVirtualShadowMapLocal(vsmId, shadowUVz.xy, mipLevel);
-    if (!smSample.bValid)
-        return 1.0;
-
+    float4 shadowClip = mul(proj.worldToShadow, float4(positionWS, 1.0));
     float3 toLight = proj.selectionSphere.xyz - positionWS;
     float distSq = max(dot(toLight, toLight), 1e-8);
-    float shadowResolutionScale = ComputeShadowResolutionScaleLocal(proj, viewDepth);
-    float shadowDepthFunctionScale = abs(proj.projectionScales.w / distSq);
-    float maxDepthBias = _VSMLocalSMRTParameters.z * shadowResolutionScale * shadowDepthFunctionScale;
-
-    float depthBias = 0.0;
-    if (maxDepthBias > 0.0 && smSample.MipLevelDim > 0.0)
-    {
-        float2 depthSlopeUV = ComputeDepthSlopeLocalUVFromProjection(proj, positionWS, worldNormal);
-        float2 texelCenterOffsetUV = (float2(smSample.VirtualTexelAddress) + 0.5 - smSample.VirtualTexelAddressFloat) / smSample.MipLevelDim;
-        depthBias = min(maxDepthBias, 2.0 * max(0.0, dot(depthSlopeUV, texelCenterOffsetUV)));
-    }
-
-    // Reverse-Z: larger depth is closer to light.
-    return (smSample.Depth > shadowUVz.z + depthBias) ? 0.0 : 1.0;
+    return SampleLocalLightHardVSMCached(proj, shadowClip, distSq, worldNormal, viewDepth, mipLevel);
 }
 
 // UE TraceLocalLight verbatim (VirtualShadowMapProjectionSpot.ush:289-489).
@@ -632,29 +656,33 @@ float TraceLocalLightVSM(
     VividVSMProjection proj = _VSMProjections[offsetVsmId];
     float4 receiverShadowUVz;
     uint mipLevel = isSinglePage ? 0u : VividVSMSelectLocalMipLevel(proj, positionWS, viewDepth, receiverShadowUVz);
+    if (isSinglePage)
+        receiverShadowUVz = mul(proj.worldToShadow, float4(positionWS, 1.0));
 
     const uint baseMaxRayCount = (uint)clamp((int)_VSMLocalSMRTParameters.x, 1, 16);
     uint samplesPerRay = (uint)clamp((int)_VSMLocalSMRTParameters.y, 0, 16);
 
-    // Tier 3A: Per-pixel attenuation-edge & sub-pixel penumbra adaptive SMRT scaling.
-    // Near the outer light range boundary (window attenuation -> 0) or for very narrow angular radii,
-    // downgrade smoothly to 1-tap hard lookup or fewer rays with negligible visual delta.
+    // Tier 3A: Per-pixel attenuation-edge, sub-pixel penumbra, & far-receiver adaptive SMRT scaling.
+    // Near the outer light range boundary (window attenuation -> 0), for very narrow angular radii,
+    // or on distant receivers (>20m where local penumbras become sub-pixel), downgrade smoothly to
+    // fewer SMRT rays or 1-tap hard lookup with negligible visual delta.
     const float lightRange = proj.selectionSphere.w;
     const float rangeFade = lightRange > 1e-4
         ? saturate((lightRange - distToLight) / max(lightRange * 0.25, 1e-4))
         : 1.0;
     const float penumbraScale = saturate((coneSin - 0.0015) / 0.0135);
-    const float qualityScale = min(rangeFade, penumbraScale);
+    const float viewFade = saturate((45.0 - viewDepth) / 25.0);
+    const float qualityScale = min(min(rangeFade, penumbraScale), viewFade);
 
     // Single-Page distant lights, sub-pixel/point-source lights, near-zero-contribution edges,
-    // or hard-shadow settings use single-tap O(1) lookup instead of running the multi-ray SMRT loop.
-    if (isSinglePage || coneSin <= 0.0015 || rangeFade <= 0.15 || samplesPerRay == 0u)
+    // far receivers (>41.25m), or hard-shadow settings use cached single-tap O(1) lookup.
+    if (isSinglePage || coneSin <= 0.0015 || rangeFade <= 0.15 || viewFade <= 0.15 || samplesPerRay == 0u)
     {
 #if defined(VIVID_VSM_LOCAL_RECEIVER_DEBUG)
         g_VSMLocalDebugRays += 1u;
         g_VSMLocalDebugSamples += 1u;
 #endif
-        return SampleLocalLightHardVSM(offsetVsmId, positionWS, worldNormal, viewDepth, mipLevel);
+        return SampleLocalLightHardVSMCached(proj, receiverShadowUVz, distSq, worldNormal, viewDepth, mipLevel);
     }
 
     const uint maxRayCount = max(1u, min(baseMaxRayCount, (uint)ceil((float)baseMaxRayCount * qualityScale)));
@@ -955,10 +983,16 @@ bool ResolveLocalClusterShadows(
     for (uint slot = 0u; slot < lightCount; slot++)
     {
         uint lightIdx = _VSMPrunedLightIndices[startOffset + slot];
+#if defined(VIVID_VSM_LOCAL_WAVE_INTRINSICS)
+        lightIdx = WaveReadLaneFirst(lightIdx);
+#endif
         if (lightIdx >= maxPunctualIdx)
             continue;
 
         int2 vsmInfo = _VSMPunctualLightVSMInfo[lightIdx];
+#if defined(VIVID_VSM_LOCAL_WAVE_INTRINSICS)
+        vsmInfo = int2(WaveReadLaneFirst(vsmInfo.x), WaveReadLaneFirst(vsmInfo.y));
+#endif
         if (vsmInfo.x < 0)
             continue;
 

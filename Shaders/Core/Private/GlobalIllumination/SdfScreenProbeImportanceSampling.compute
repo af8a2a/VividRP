@@ -1,5 +1,10 @@
+#pragma use_dxc
 #pragma kernel PrepareSdfDirectionalGuide
 #pragma kernel PrepareSphereDirectionalGuide
+
+#if defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS) || defined(UNITY_COMPILER_DXC) || defined(UNITY_HW_SUPPORTS_WAVE)
+#define VIVID_IMPORTANCE_WAVE_INTRINSICS 1
+#endif
 
 #include "SdfScreenProbeCommon.hlsl"
 #include "SdfRadianceCacheCommon.hlsl"
@@ -28,16 +33,27 @@ groupshared float3 SharedProbeNormal;
 groupshared float SharedProbeEyeDepth;
 groupshared uint SharedProbeWorldLevel;
 groupshared float2 SharedProbeTexelCenter;
+groupshared int2 SharedHistoryLower;
+groupshared uint SharedHasHistoryUv;
 groupshared uint2 SharedHistoryNeighbors[4];
+groupshared uint SharedHistoryNeighborValid[4];
 groupshared uint SharedHistoryNeighborCount;
-groupshared float4 SphereShM1[64];     // xyz = sum(w * n), w = sum(w)
-groupshared float3 SphereShM2Diag[64]; // sum(w * (nx^2, ny^2, nz^2))
-groupshared float3 SphereShM2Off[64];  // sum(w * (nx*ny, nx*nz, ny*nz))
-groupshared float SphereLighting[64];
+#if defined(VIVID_IMPORTANCE_WAVE_INTRINSICS)
+groupshared float4 SharedWaveShM1[4];
+groupshared float3 SharedWaveShM2Diag[4];
+groupshared float3 SharedWaveShM2Off[4];
+groupshared float SharedWaveLumSum[4];
+groupshared float4 SharedWaveProbeStats[4];
+#else
+groupshared float4 SphereShM1[64];
+groupshared float3 SphereShM2Diag[64];
+groupshared float3 SphereShM2Off[64];
 groupshared float SphereLuminanceSum[64];
+groupshared float4 SphereProbeStats[64];
+#endif
+groupshared float SphereLighting[64];
 groupshared float SphereScore[64];
 groupshared uint SphereSorted[64];
-groupshared float4 SphereProbeStats[64];
 groupshared uint4 SphereSubdivisionPlan;
 
 uint WrapSphereBin(int2 q)
@@ -54,8 +70,8 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     uint2 grid = DirectionalGrid();
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
 
-    // Group-uniform probe setup computed once on lane 0 and broadcast via LDS,
-    // avoiding 63x redundant receiver loads, inverse-VP multiplies, history geometry checks, and clipmap lookups.
+    // Phase 1: Lane 0 resolves receiver geometry & history UV; lanes 0..3 check the 4 history
+    // probe neighbors in parallel after the single sync.
     if (lane == 0u)
     {
         uint2 receiverPixel = 0u;
@@ -66,35 +82,26 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
         SharedProbePixel = receiverPixel;
         SharedProbePosition = position;
         SharedProbeNormal = normal;
-        float eyeDepth = max(dot(float4(position, 1.0), _SdfProbeCameraForward), 0.1);
-        SharedProbeEyeDepth = eyeDepth;
+        SharedProbeEyeDepth = max(dot(float4(position, 1.0), _SdfProbeCameraForward), 0.1);
         SharedProbeTexelCenter = GetScreenProbeTexelCenter(tile, ProbeSeed(tile));
 
-        uint neighborCount = 0u;
+        uint hasHistoryUv = 0u;
+        int2 lower = 0;
         if (valid && _SdfDirectionalHasHistory != 0u)
         {
             float2 uv;
             if (GetDirectionalHistoryUV(tile, position, uv))
             {
-                int2 lower = int2(floor(ProbeHistoryGridPosition(uv)));
-                [unroll]
-                for (uint tap = 0u; tap < 4u; ++tap)
-                {
-                    uint2 neighbor = uint2(clamp(lower + int2(tap & 1u, tap >> 1u), 0, int2(grid) - 1));
-                    float4 g = _SdfDiffusePreviousGeometry.Load(int3(neighbor, 0));
-                    float plane = dot(g.xyz - position, normal) / eyeDepth;
-                    if (g.w < 0.0 || exp2(-10000.0 * plane * plane) <= 0.1)
-                        continue;
-                    SharedHistoryNeighbors[neighborCount++] = neighbor;
-                }
+                lower = int2(floor(ProbeHistoryGridPosition(uv)));
+                hasHistoryUv = 1u;
             }
         }
-        SharedHistoryNeighborCount = neighborCount;
-
-        uint worldLevel = WorldClipmaps;
-        if (valid && neighborCount < 4u && _SdfDirectionalWorldGuide != 0u)
-            worldLevel = GetWorldCoverage(position + normal * _SdfDiffuseRayBias);
-        SharedProbeWorldLevel = worldLevel;
+        SharedHasHistoryUv = hasHistoryUv;
+        SharedHistoryLower = lower;
+        SharedHistoryNeighborCount = 0u;
+        SharedProbeWorldLevel = (valid && _SdfDirectionalWorldGuide != 0u)
+            ? GetWorldCoverage(position + normal * _SdfDiffuseRayBias)
+            : WorldClipmaps;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -108,6 +115,24 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     float3 position = SharedProbePosition;
     float3 normal = SharedProbeNormal;
     float eyeDepth = SharedProbeEyeDepth;
+
+    // Lanes 0..3 validate the 4 history neighbors in parallel while all 64 lanes load their receiver normal.
+    if (lane < 4u)
+    {
+        uint neighborValid = 0u;
+        uint2 neighbor = 0u;
+        if (SharedHasHistoryUv != 0u)
+        {
+            neighbor = uint2(clamp(SharedHistoryLower + int2(lane & 1u, lane >> 1u), 0, int2(grid) - 1));
+            float4 g = _SdfDiffusePreviousGeometry.Load(int3(neighbor, 0));
+            float plane = dot(g.xyz - position, normal) / eyeDepth;
+            if (g.w >= 0.0 && exp2(-10000.0 * plane * plane) > 0.1)
+                neighborValid = 1u;
+        }
+        SharedHistoryNeighbors[lane] = neighbor;
+        SharedHistoryNeighborValid[lane] = neighborValid;
+    }
+
     uint2 coord = uint2(lane & 7u, lane >> 3u);
     int2 offset = all(coord == 4u) ? 0 : int2(coord) * 4 - 14;
     uint2 pixel = uint2(clamp(int2(receiverPixel) + offset, 0, int2(size) - 1));
@@ -117,21 +142,69 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     bool supported = visible && (all(coord == 4u) || exp2(-10000.0 * relativePlane * relativePlane) > 0.1);
     float3 m = supported ? sampleNormal : 0.0;
     float mw = supported ? 1.0 : 0.0;
-    SphereShM1[lane] = float4(m * mw, mw);
-    SphereShM2Diag[lane] = (m * m) * mw;
-    SphereShM2Off[lane] = float3(m.x * m.y, m.x * m.z, m.y * m.z) * mw;
+    float4 m1Val = float4(m * mw, mw);
+    float3 m2dVal = (m * m) * mw;
+    float3 m2oVal = float3(m.x * m.y, m.x * m.z, m.y * m.z) * mw;
+
+#if defined(VIVID_IMPORTANCE_WAVE_INTRINSICS)
+    uint waveSize = WaveGetLaneCount();
+    uint waveId = lane / waveSize;
+    uint waveCount = (64u + waveSize - 1u) / waveSize;
+    float4 waveM1 = WaveActiveSum(m1Val);
+    float3 waveM2d = WaveActiveSum(m2dVal);
+    float3 waveM2o = WaveActiveSum(m2oVal);
+    if (WaveIsFirstLane())
+    {
+        SharedWaveShM1[waveId] = waveM1;
+        SharedWaveShM2Diag[waveId] = waveM2d;
+        SharedWaveShM2Off[waveId] = waveM2o;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float4 shM1 = 0.0;
+    float3 shM2d = 0.0;
+    float3 shM2o = 0.0;
+    [loop]
+    for (uint w = 0u; w < waveCount; ++w)
+    {
+        shM1 += SharedWaveShM1[w];
+        shM2d += SharedWaveShM2Diag[w];
+        shM2o += SharedWaveShM2Off[w];
+    }
+#else
+    SphereShM1[lane] = m1Val;
+    SphereShM2Diag[lane] = m2dVal;
+    SphereShM2Off[lane] = m2oVal;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint shStep = 32u; shStep > 0u; shStep >>= 1u)
+    {
+        if (lane < shStep)
+        {
+            SphereShM1[lane] += SphereShM1[lane + shStep];
+            SphereShM2Diag[lane] += SphereShM2Diag[lane + shStep];
+            SphereShM2Off[lane] += SphereShM2Off[lane + shStep];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float4 shM1 = SphereShM1[0];
+    float3 shM2d = SphereShM2Diag[0];
+    float3 shM2o = SphereShM2Off[0];
+#endif
 
     float3 direction = ProbeSphereDirection((float2(coord) + 0.5) / 8.0);
     float lighting = 0.0;
     float lightingSq = 0.0;
-    uint neighborCount = SharedHistoryNeighborCount;
-    [loop]
-    for (uint tap = 0u; tap < neighborCount; ++tap)
+    uint neighborCount = 0u;
+    [unroll]
+    for (uint tap = 0u; tap < 4u; ++tap)
     {
+        if (SharedHistoryNeighborValid[tap] == 0u)
+            continue;
         float3 L = _SdfDirectionalPrevious.Load(int3(ProbeTraceAddress(SharedHistoryNeighbors[tap], lane), 0)).rgb;
         float lum = max(dot(L * _SdfHistoryLightScale.rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
         lighting += lum;
         lightingSq += lum * lum;
+        ++neighborCount;
     }
     float count = float(neighborCount);
     float historyCount = count;
@@ -153,20 +226,6 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     SphereLighting[lane] = lighting;
     GroupMemoryBarrierWithGroupSync();
 
-    // Reduce exact quadratic SH normal moments across the 64 receiver samples in 6 parallel steps,
-    // replacing the O(64^2) per-lane normal loop with an algebraically identical 10-FMA evaluation.
-    [unroll]
-    for (uint shStep = 32u; shStep > 0u; shStep >>= 1u)
-    {
-        if (lane < shStep)
-        {
-            SphereShM1[lane] += SphereShM1[lane + shStep];
-            SphereShM2Diag[lane] += SphereShM2Diag[lane + shStep];
-            SphereShM2Off[lane] += SphereShM2Off[lane + shStep];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-
     // Estimate self-gated angular edge contrast across the four equal-area octahedral neighbors
     // plus temporal cross-probe variance. Bounding angular contrast by local radiance prevents
     // zero-radiance shadow bins from stealing rays away from bright light sources.
@@ -184,9 +243,6 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     float importance = adaptive ? (lighting + _SdfImportanceVarianceWeight * stdDev) : lighting;
 
     // Exact algebraic factorization of sum_n w_n * (0.09375 + 0.5*(m_n.d) + 0.46875*(m_n.d)^2).
-    float4 shM1 = SphereShM1[0];
-    float3 shM2d = SphereShM2Diag[0];
-    float3 shM2o = SphereShM2Off[0];
     float brdfSum = 0.09375 * shM1.w
         + 0.5 * dot(shM1.xyz, direction)
         + 0.46875 * (dot(shM2d, direction * direction)
@@ -194,9 +250,28 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     float brdf = max(brdfSum / max(shM1.w, 1.0), 0.0);
     bool activeCell = brdf >= 0.1;
 
-    SphereLuminanceSum[lane] = importance;
-    SphereProbeStats[lane] = activeCell
+    float4 statsVal = activeCell
         ? float4(1.0, lighting, lighting * lighting + temporalVar, historyCount) : 0.0;
+#if defined(VIVID_IMPORTANCE_WAVE_INTRINSICS)
+    float waveLum = WaveActiveSum(importance);
+    float4 waveStats = WaveActiveSum(statsVal);
+    if (WaveIsFirstLane())
+    {
+        SharedWaveLumSum[waveId] = waveLum;
+        SharedWaveProbeStats[waveId] = waveStats;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float totalLumSum = 0.0;
+    float4 totalProbeStats = 0.0;
+    [loop]
+    for (uint w = 0u; w < waveCount; ++w)
+    {
+        totalLumSum += SharedWaveLumSum[w];
+        totalProbeStats += SharedWaveProbeStats[w];
+    }
+#else
+    SphereLuminanceSum[lane] = importance;
+    SphereProbeStats[lane] = statsVal;
     GroupMemoryBarrierWithGroupSync();
     [unroll]
     for (uint step = 32u; step > 0u; step >>= 1u)
@@ -208,7 +283,10 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    float probability = importance / max(SphereLuminanceSum[0], 0.0001);
+    float totalLumSum = SphereLuminanceSum[0];
+    float4 totalProbeStats = SphereProbeStats[0];
+#endif
+    float probability = importance / max(totalLumSum, 0.0001);
     float score = brdf * (64.0 * probability);
     score = activeCell ? max(score, 0.1) : score;
     SphereScore[lane] = score;
@@ -231,7 +309,7 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
         uint budgetPackets = min(maxPackets, 16u);
         if (adaptive)
         {
-            float4 stats = SphereProbeStats[0];
+            float4 stats = totalProbeStats;
             float actN = max(stats.x, 1.0);
             float meanLum = stats.y / actN;
             float meanVar = max(stats.z / actN - meanLum * meanLum, 0.0);
@@ -252,6 +330,12 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
 
             float minFrac = clamp(_SdfImportanceMinRayFraction, 0.25, 1.0);
             float targetRays = lerp(64.0 * minFrac, 64.0, probeImportance);
+            if ((_SdfImportanceBudgetFlags & 2u) != 0u)
+            {
+                // Converged static steady-state: 32-frame temporal accumulation absorbs higher per-frame
+                // variance cleanly, so trim extra subdivision packets while keeping all active hemisphere rays intact.
+                targetRays = max(64.0 * minFrac, targetRays * 0.68);
+            }
             uint desiredExtra = targetRays > float(activeCount) ? uint(floor(targetRays - float(activeCount))) : 0u;
             budgetPackets = min(maxPackets, desiredExtra / 3u);
         }

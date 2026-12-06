@@ -66,6 +66,7 @@ uint _SdfSampledLightingLocalCandidates;
 uint _SdfSampledLightingEvaluateAll;
 uint _SdfSampledLightingUseReGIR;
 uint _SdfSampledLightingFrame;
+uint _SdfSampledLightingAccumulate;
 
 uint CardSampledHash(uint value)
 {
@@ -680,7 +681,22 @@ void RunSdfCardSampledDirectLighting(uint3 id)
             direct += EvaluateCardSampledLocalLights(position, normal, hit, instance, albedo, card, id.xy);
         }
     }
-    _SdfCardLightingOutput[FinalLightingCardOrigin(card) + id.xy] = float4(FiniteCardLighting(direct), 0.0f);
+    uint2 outPixel = FinalLightingCardOrigin(card) + id.xy;
+    float3 finiteDirect = FiniteCardLighting(direct);
+    if (_SdfSampledLightingAccumulate != 0u)
+    {
+        float4 previous = _SdfCardLightingOutput[outPixel];
+        float prevCount = isfinite(previous.a) ? clamp(previous.a, 0.0f, 7.0f) : 0.0f;
+        float nextCount = prevCount + 1.0f;
+        float3 blended = prevCount > 0.0f
+            ? lerp(FiniteCardLighting(previous.rgb), finiteDirect, rcp(nextCount))
+            : finiteDirect;
+        _SdfCardLightingOutput[outPixel] = float4(blended, nextCount);
+    }
+    else
+    {
+        _SdfCardLightingOutput[outPixel] = float4(finiteDirect, 1.0f);
+    }
 }
 #endif
 #endif

@@ -42,6 +42,7 @@ namespace VividRP.Runtime
         private static readonly int SampledLightingEvaluateAllId = Shader.PropertyToID("_SdfSampledLightingEvaluateAll");
         private static readonly int SampledLightingUseReGIRId = Shader.PropertyToID("_SdfSampledLightingUseReGIR");
         private static readonly int SampledLightingFrameId = Shader.PropertyToID("_SdfSampledLightingFrame");
+        private static readonly int SampledLightingAccumulateId = Shader.PropertyToID("_SdfSampledLightingAccumulate");
         private static readonly int AccelerationStructureId = Shader.PropertyToID("_AccelerationStructure");
 
 #if UNITY_EDITOR
@@ -84,10 +85,30 @@ namespace VividRP.Runtime
         private int m_BuildDispatchGroupCount;
         private bool m_GpuPrepared;
 
+        // Two-level static ReGIR cache:
+        // Level 1 caches Light PDF mip pyramid + 128x1024 presampled light table when lights are unchanged.
+        // Level 2 additionally caches Onion ReGIR cell reservoirs while the camera remains within deadzone.
+        private bool m_HasValidLightPdfCache;
+        private bool m_HasValidOnionCache;
+        private ulong m_CachedLightHash;
+        private int m_CachedLightCount;
+        private bool m_CachedUseResidentPool;
+        private GraphicsBuffer m_CachedShadingBuffer;
+        private GraphicsBuffer m_CachedReGIRSlotsBuffer;
+        private int m_CachedLightPdfTextureSize;
+        private int m_CachedLightPdfMipCount;
+        private int m_CachedPresampledCount;
+        private int m_CachedReservoirCount;
+        private Vector3 m_CachedOnionCenterWS;
+        private VividReGIRParameters m_CachedOnionParameters;
+        private bool m_NeedsLightPdfRebuild;
+        private bool m_NeedsOnionGridRebuild;
+
         internal bool IsSupported => m_ReGIRGridBuildCompute != null && m_BuildKernel >= 0;
         internal bool HasLocalLights { get; private set; }
         internal int LocalLightCount { get; private set; }
         internal bool EvaluateAllLights { get; private set; }
+        internal bool UseReGIR { get; private set; }
         internal bool NeedsReGIRBuild { get; private set; }
         internal bool UseHardwareRayTracing { get; private set; }
         internal int LocalIterations { get; private set; } = DefaultLocalIterations;
@@ -133,7 +154,10 @@ namespace VividRP.Runtime
             HasLocalLights = false;
             LocalLightCount = 0;
             EvaluateAllLights = false;
+            UseReGIR = false;
             NeedsReGIRBuild = false;
+            m_NeedsLightPdfRebuild = false;
+            m_NeedsOnionGridRebuild = false;
             UseHardwareRayTracing = false;
             LocalIterations = Mathf.Clamp(localIterations, 1, 8);
             LocalCandidates = Mathf.Clamp(localCandidates, 1, 16);
@@ -234,7 +258,10 @@ namespace VividRP.Runtime
         internal void PrepareGpuResources(IRenderPass pass, Camera camera, uint frameIndex)
         {
             m_GpuPrepared = false;
+            UseReGIR = false;
             NeedsReGIRBuild = false;
+            m_NeedsLightPdfRebuild = false;
+            m_NeedsOnionGridRebuild = false;
             m_LightPdfHandle = default;
 
             if (!HasLocalLights || LocalLightCount <= 0)
@@ -249,6 +276,8 @@ namespace VividRP.Runtime
             VividReGIRParameters parameters;
             int reservoirCount;
             int presampledCount;
+            bool uploadParameters = true;
+            bool uploadLightBuffer = !m_UseResidentLightPool;
             if (useReGIR)
             {
                 Vector3 centerWS = camera != null ? camera.transform.position : Vector3.zero;
@@ -264,15 +293,60 @@ namespace VividRP.Runtime
                 m_LightPdfPrepareDispatchGroupCount = Mathf.Max(1, CoreUtils.DivRoundUp(m_LightPdfTexelCount, ReGIRGridBuildPass.ThreadGroupSize));
                 m_PresampledLightDispatchGroupCount = Mathf.Max(1, CoreUtils.DivRoundUp(presampledCount, ReGIRGridBuildPass.ThreadGroupSize));
                 m_BuildDispatchGroupCount = Mathf.Max(1, CoreUtils.DivRoundUp(reservoirCount, ReGIRGridBuildPass.ThreadGroupSize));
-                EnsureLightPdfTexture(m_LightPdfTextureSize, m_LightPdfMipCount);
-                m_LightPdfHandle = PassRecorder.ImportTextureForPass(pass, m_LightPdfTexture, AccessFlags.ReadWrite);
-                NeedsReGIRBuild = m_LightPdfHandle.IsValid();
-                if (!NeedsReGIRBuild)
+
+                bool lightPdfTexRecreated = EnsureLightPdfTexture(m_LightPdfTextureSize, m_LightPdfMipCount);
+                bool lightStateMatches = m_HasValidLightPdfCache
+                    && !lightPdfTexRecreated
+                    && m_CachedLightHash == LightStateHash
+                    && m_CachedLightCount == LocalLightCount
+                    && m_CachedUseResidentPool == m_UseResidentLightPool
+                    && m_CachedLightPdfTextureSize == m_LightPdfTextureSize
+                    && m_CachedLightPdfMipCount == m_LightPdfMipCount
+                    && m_CachedPresampledCount == presampledCount
+                    && m_PresampledLightBuffer != null && m_PresampledLightBuffer.IsValid() && m_PresampledLightBuffer.count == presampledCount
+                    && (!m_UseResidentLightPool || (ReferenceEquals(m_CachedShadingBuffer, m_ActiveShadingBuffer)
+                        && ReferenceEquals(m_CachedReGIRSlotsBuffer, m_ActiveReGIRSlotsBuffer)));
+
+                float deadzone = 0.5f * Mathf.Max(parameters.cellSize, 0.25f);
+                bool onionGridMatches = lightStateMatches
+                    && m_HasValidOnionCache
+                    && m_CachedReservoirCount == reservoirCount
+                    && m_ReservoirBuffer != null && m_ReservoirBuffer.IsValid() && m_ReservoirBuffer.count == reservoirCount
+                    && m_ParameterBuffer != null && m_ParameterBuffer.IsValid()
+                    && (centerWS - m_CachedOnionCenterWS).sqrMagnitude <= deadzone * deadzone;
+
+                m_NeedsLightPdfRebuild = !lightStateMatches;
+                m_NeedsOnionGridRebuild = !onionGridMatches;
+
+                if (m_NeedsLightPdfRebuild || m_NeedsOnionGridRebuild)
                 {
-                    EvaluateAllLights = true;
-                    ModeKey = BuildModeKey(true, UseHardwareRayTracing, LocalIterations, LocalCandidates);
-                    reservoirCount = 1;
-                    presampledCount = 1;
+                    AccessFlags pdfAccess = m_NeedsLightPdfRebuild ? AccessFlags.ReadWrite : AccessFlags.Read;
+                    m_LightPdfHandle = PassRecorder.ImportTextureForPass(pass, m_LightPdfTexture, pdfAccess);
+                    bool handleValid = m_LightPdfHandle.IsValid();
+                    if (!handleValid)
+                    {
+                        EvaluateAllLights = true;
+                        ModeKey = BuildModeKey(true, UseHardwareRayTracing, LocalIterations, LocalCandidates);
+                        m_NeedsLightPdfRebuild = false;
+                        m_NeedsOnionGridRebuild = false;
+                        reservoirCount = 1;
+                        presampledCount = 1;
+                    }
+                    else
+                    {
+                        UseReGIR = true;
+                        NeedsReGIRBuild = true;
+                        m_CachedOnionParameters = parameters;
+                    }
+                }
+                else
+                {
+                    // Both Light PDF/Presampled table and Onion Reservoirs are valid for the current static state.
+                    UseReGIR = true;
+                    NeedsReGIRBuild = false;
+                    parameters = m_CachedOnionParameters;
+                    uploadParameters = false;
+                    uploadLightBuffer = false;
                 }
             }
             else
@@ -292,11 +366,39 @@ namespace VividRP.Runtime
                 presampledCount = 1;
             }
 
-            EnsureStructuredBuffer(ref m_LightBuffer, m_UseResidentLightPool ? 1 : LocalLightCount, VividReGIRLightData.Stride);
-            EnsureStructuredBuffer(ref m_ParameterBuffer, 1, VividReGIRParameters.Stride);
-            EnsureStructuredBuffer(ref m_ReservoirBuffer, reservoirCount, VividReGIRReservoir.Stride);
-            EnsureStructuredBuffer(ref m_PresampledLightBuffer, presampledCount, ReGIRGridBuildPass.PresampledLightEntryStride);
+            bool lightBufRecreated = EnsureStructuredBuffer(ref m_LightBuffer, m_UseResidentLightPool ? 1 : LocalLightCount, VividReGIRLightData.Stride);
+            bool paramBufRecreated = EnsureStructuredBuffer(ref m_ParameterBuffer, 1, VividReGIRParameters.Stride);
+            bool reservoirBufRecreated = EnsureStructuredBuffer(ref m_ReservoirBuffer, reservoirCount, VividReGIRReservoir.Stride);
+            bool presampledBufRecreated = EnsureStructuredBuffer(ref m_PresampledLightBuffer, presampledCount, ReGIRGridBuildPass.PresampledLightEntryStride);
             EnsureResidentFallbacks();
+
+            if (lightBufRecreated || presampledBufRecreated)
+            {
+                m_HasValidLightPdfCache = false;
+                m_HasValidOnionCache = false;
+                if (UseReGIR)
+                {
+                    m_NeedsLightPdfRebuild = true;
+                    m_NeedsOnionGridRebuild = true;
+                    NeedsReGIRBuild = true;
+                    uploadParameters = true;
+                    uploadLightBuffer = !m_UseResidentLightPool;
+                    if (!m_LightPdfHandle.IsValid() && m_LightPdfTexture != null)
+                        m_LightPdfHandle = PassRecorder.ImportTextureForPass(pass, m_LightPdfTexture, AccessFlags.ReadWrite);
+                }
+            }
+            else if (reservoirBufRecreated || paramBufRecreated)
+            {
+                m_HasValidOnionCache = false;
+                if (UseReGIR)
+                {
+                    m_NeedsOnionGridRebuild = true;
+                    NeedsReGIRBuild = true;
+                    uploadParameters = true;
+                    if (!m_LightPdfHandle.IsValid() && m_LightPdfTexture != null)
+                        m_LightPdfHandle = PassRecorder.ImportTextureForPass(pass, m_LightPdfTexture, AccessFlags.Read);
+                }
+            }
 
             if (m_UseResidentLightPool)
             {
@@ -306,16 +408,19 @@ namespace VividRP.Runtime
                     PassRecorder.ImportBufferForPass(pass, m_ActiveReGIRSlotsBuffer, AccessFlags.Read);
                 }
             }
-            else
+            else if (uploadLightBuffer)
             {
                 EnsureNativeCapacity(ref m_LightUploadData, LocalLightCount);
                 NativeArray<VividReGIRLightData>.Copy(m_FrameLightData.reGIRLights, m_LightUploadData, LocalLightCount);
                 m_LightBuffer.SetData(m_LightUploadData, 0, 0, LocalLightCount);
             }
 
-            EnsureNativeCapacity(ref m_ParameterUploadData, 1);
-            m_ParameterUploadData[0] = parameters;
-            m_ParameterBuffer.SetData(m_ParameterUploadData, 0, 0, 1);
+            if (uploadParameters)
+            {
+                EnsureNativeCapacity(ref m_ParameterUploadData, 1);
+                m_ParameterUploadData[0] = parameters;
+                m_ParameterBuffer.SetData(m_ParameterUploadData, 0, 0, 1);
+            }
 
             m_GpuPrepared = true;
         }
@@ -327,39 +432,63 @@ namespace VividRP.Runtime
 
             using var scope = new ProfilingScope(cmd, ReGIRBuildSampler);
 
-            // 1. Build 2D light-power PDF mip pyramid (Z-curve layout).
-            BindResidentPool(cmd, m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRLightsId, m_LightBuffer);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRParametersId, m_ParameterBuffer);
-            cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRLightPdfMipOutputId, m_LightPdfHandle, 0);
-            cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, m_LightPdfPrepareDispatchGroupCount, 1, 1);
-
-            for (int mipIndex = 1; mipIndex < m_LightPdfMipCount; mipIndex++)
+            if (m_NeedsLightPdfRebuild)
             {
-                int mipSize = Mathf.Max(1, m_LightPdfTextureSize >> mipIndex);
-                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, ReGIRParametersId, m_ParameterBuffer);
-                cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, ReGIRLightPdfMipInputId, m_LightPdfHandle, mipIndex - 1);
-                cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, ReGIRLightPdfMipOutputId, m_LightPdfHandle, mipIndex);
-                cmd.SetComputeIntParam(m_ReGIRGridBuildCompute, ReGIRLightPdfSourceMipId, mipIndex - 1);
-                int groups = Mathf.Max(1, CoreUtils.DivRoundUp(mipSize, ReGIRGridBuildPass.PdfReduceThreadGroupSize));
-                cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, groups, groups, 1);
+                // 1. Build 2D light-power PDF mip pyramid (Z-curve layout).
+                BindResidentPool(cmd, m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRLightsId, m_LightBuffer);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRParametersId, m_ParameterBuffer);
+                cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, ReGIRLightPdfMipOutputId, m_LightPdfHandle, 0);
+                cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_PrepareLightPdfKernel, m_LightPdfPrepareDispatchGroupCount, 1, 1);
+
+                for (int mipIndex = 1; mipIndex < m_LightPdfMipCount; mipIndex++)
+                {
+                    int mipSize = Mathf.Max(1, m_LightPdfTextureSize >> mipIndex);
+                    cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, ReGIRParametersId, m_ParameterBuffer);
+                    cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, ReGIRLightPdfMipInputId, m_LightPdfHandle, mipIndex - 1);
+                    cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, ReGIRLightPdfMipOutputId, m_LightPdfHandle, mipIndex);
+                    cmd.SetComputeIntParam(m_ReGIRGridBuildCompute, ReGIRLightPdfSourceMipId, mipIndex - 1);
+                    int groups = Mathf.Max(1, CoreUtils.DivRoundUp(mipSize, ReGIRGridBuildPass.PdfReduceThreadGroupSize));
+                    cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_ReduceLightPdfKernel, groups, groups, 1);
+                }
+
+                // 2. Presample local lights by radiant power (used both by Onion build and outside-Onion fallback).
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRLightsId, m_LightBuffer);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRParametersId, m_ParameterBuffer);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRPresampledLightsId, m_PresampledLightBuffer);
+                cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRLightPdfTextureId, m_LightPdfHandle);
+                cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, m_PresampledLightDispatchGroupCount, 1, 1);
+
+                m_HasValidLightPdfCache = true;
+                m_CachedLightHash = LightStateHash;
+                m_CachedLightCount = LocalLightCount;
+                m_CachedUseResidentPool = m_UseResidentLightPool;
+                m_CachedShadingBuffer = m_ActiveShadingBuffer;
+                m_CachedReGIRSlotsBuffer = m_ActiveReGIRSlotsBuffer;
+                m_CachedLightPdfTextureSize = m_LightPdfTextureSize;
+                m_CachedLightPdfMipCount = m_LightPdfMipCount;
+                m_CachedPresampledCount = m_PresampledLightBuffer != null ? m_PresampledLightBuffer.count : 0;
+                m_NeedsLightPdfRebuild = false;
             }
 
-            // 2. Presample local lights by radiant power (used both by Onion build and outside-Onion fallback).
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRLightsId, m_LightBuffer);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRParametersId, m_ParameterBuffer);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRPresampledLightsId, m_PresampledLightBuffer);
-            cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, ReGIRLightPdfTextureId, m_LightPdfHandle);
-            cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_PresampleLocalLightsKernel, m_PresampledLightDispatchGroupCount, 1, 1);
+            if (m_NeedsOnionGridRebuild)
+            {
+                // 3. Populate world-space Onion ReGIR cell reservoirs.
+                BindResidentPool(cmd, m_ReGIRGridBuildCompute, m_BuildKernel);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRLightsId, m_LightBuffer);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRParametersId, m_ParameterBuffer);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRReservoirsId, m_ReservoirBuffer);
+                cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRPresampledLightsId, m_PresampledLightBuffer);
+                cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRLightPdfTextureId, m_LightPdfHandle);
+                cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_BuildKernel, m_BuildDispatchGroupCount, 1, 1);
 
-            // 3. Populate world-space Onion ReGIR cell reservoirs.
-            BindResidentPool(cmd, m_ReGIRGridBuildCompute, m_BuildKernel);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRLightsId, m_LightBuffer);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRParametersId, m_ParameterBuffer);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRReservoirsId, m_ReservoirBuffer);
-            cmd.SetComputeBufferParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRPresampledLightsId, m_PresampledLightBuffer);
-            cmd.SetComputeTextureParam(m_ReGIRGridBuildCompute, m_BuildKernel, ReGIRLightPdfTextureId, m_LightPdfHandle);
-            cmd.DispatchCompute(m_ReGIRGridBuildCompute, m_BuildKernel, m_BuildDispatchGroupCount, 1, 1);
+                m_HasValidOnionCache = true;
+                m_CachedReservoirCount = m_ReservoirBuffer != null ? m_ReservoirBuffer.count : 0;
+                m_CachedOnionCenterWS = m_CachedOnionParameters.centerWS;
+                m_NeedsOnionGridRebuild = false;
+            }
+
+            NeedsReGIRBuild = false;
         }
 
         internal void BindRayQueryAccelerationStructure(
@@ -374,7 +503,7 @@ namespace VividRP.Runtime
             cmd.SetRayTracingAccelerationStructure(shader, kernel, AccelerationStructureId, accelerationStructure);
         }
 
-        internal void BindForCardDirectLighting(ComputeCommandBuffer cmd, ComputeShader shader, int kernel, uint frameIndex)
+        internal void BindForCardDirectLighting(ComputeCommandBuffer cmd, ComputeShader shader, int kernel, uint frameIndex, bool accumulate = false)
         {
             if (!m_GpuPrepared)
                 return;
@@ -387,8 +516,9 @@ namespace VividRP.Runtime
             cmd.SetComputeIntParam(shader, SampledLightingLocalIterationsId, LocalIterations);
             cmd.SetComputeIntParam(shader, SampledLightingLocalCandidatesId, LocalCandidates);
             cmd.SetComputeIntParam(shader, SampledLightingEvaluateAllId, EvaluateAllLights ? 1 : 0);
-            cmd.SetComputeIntParam(shader, SampledLightingUseReGIRId, NeedsReGIRBuild ? 1 : 0);
+            cmd.SetComputeIntParam(shader, SampledLightingUseReGIRId, UseReGIR ? 1 : 0);
             cmd.SetComputeIntParam(shader, SampledLightingFrameId, (int)frameIndex);
+            cmd.SetComputeIntParam(shader, SampledLightingAccumulateId, accumulate ? 1 : 0);
         }
 
         internal static VividReGIRParameters CreateOnionParameters(
@@ -553,9 +683,25 @@ namespace VividRP.Runtime
             m_FrameRayTracingData = null;
             m_LightPdfHandle = default;
             m_GpuPrepared = false;
+            m_HasValidLightPdfCache = false;
+            m_HasValidOnionCache = false;
+            m_CachedLightHash = 0UL;
+            m_CachedLightCount = 0;
+            m_CachedUseResidentPool = false;
+            m_CachedShadingBuffer = null;
+            m_CachedReGIRSlotsBuffer = null;
+            m_CachedLightPdfTextureSize = 0;
+            m_CachedLightPdfMipCount = 0;
+            m_CachedPresampledCount = 0;
+            m_CachedReservoirCount = 0;
+            m_CachedOnionCenterWS = Vector3.zero;
+            m_CachedOnionParameters = default;
+            m_NeedsLightPdfRebuild = false;
+            m_NeedsOnionGridRebuild = false;
             HasLocalLights = false;
             LocalLightCount = 0;
             EvaluateAllLights = false;
+            UseReGIR = false;
             NeedsReGIRBuild = false;
             UseHardwareRayTracing = false;
             LocalIterations = DefaultLocalIterations;
@@ -585,7 +731,7 @@ namespace VividRP.Runtime
             return lightCount <= DirectEvalLightThreshold || !IsSupported;
         }
 
-        private void EnsureLightPdfTexture(int textureSize, int mipCount)
+        private bool EnsureLightPdfTexture(int textureSize, int mipCount)
         {
             textureSize = Mathf.Max(textureSize, 1);
             if (m_LightPdfTexture != null
@@ -594,7 +740,7 @@ namespace VividRP.Runtime
                 && m_LightPdfTexture.rt.height == textureSize
                 && m_LightPdfTexture.rt.mipmapCount == Mathf.Max(mipCount, 1))
             {
-                return;
+                return false;
             }
 
             ReleaseLightPdfTexture();
@@ -608,6 +754,7 @@ namespace VividRP.Runtime
                 useMipMap: true,
                 autoGenerateMips: false,
                 name: "SdfSurfaceCacheReGIRLightPdf");
+            return true;
         }
 
         private void ReleaseLightPdfTexture()
@@ -619,14 +766,15 @@ namespace VividRP.Runtime
             m_LightPdfTexture = null;
         }
 
-        private static void EnsureStructuredBuffer(ref GraphicsBuffer buffer, int count, int stride)
+        private static bool EnsureStructuredBuffer(ref GraphicsBuffer buffer, int count, int stride)
         {
             count = Mathf.Max(count, 1);
             if (buffer != null && buffer.IsValid() && buffer.count == count && buffer.stride == stride)
-                return;
+                return false;
 
             ReleaseBuffer(ref buffer);
             buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, stride);
+            return true;
         }
 
         private static void ReleaseBuffer(ref GraphicsBuffer buffer)

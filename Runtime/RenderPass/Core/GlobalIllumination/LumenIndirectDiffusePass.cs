@@ -649,6 +649,7 @@ namespace VividRP.Runtime.RenderPass.Core
             internal bool FinalLightingHasIndirect;
             internal int FinalLightingInputOrder, FinalLightingReadyCards;
             internal int FinalLightingUpdateCursor;
+            internal int FinalLightingRefinementPass;
             internal bool HadDirectLighting;
             internal ulong SampledLocalLightHash;
             internal uint SampledLocalLightMode;
@@ -661,6 +662,7 @@ namespace VividRP.Runtime.RenderPass.Core
             internal int RadiosityPublishedOrder, RadiosityBoostFrames;
             internal bool RadiosityProgressive, RadiosityRestarting;
             internal bool RadiosityFeedback;
+            internal int RadiosityFeedbackSteadySweeps;
             internal uint RadiosityLayoutVersion;
             internal uint RadiosityInputSceneRevision;
             internal uint RadiosityInputDiscontinuityVersion;
@@ -677,12 +679,24 @@ namespace VividRP.Runtime.RenderPass.Core
             internal float FarDistance;
             internal ulong FarCardVersion;
             internal uint FarSceneVersion;
+            internal int WorldCacheSteadyFrames;
+            internal int SteadyStaticFrames;
+            internal GraphicsBuffer MeshCardGridBuffer;
+            internal bool MeshCardGridValid;
+            internal uint MeshCardGridSceneRevision;
+            internal int MeshCardGridLayerMask;
+            internal float MeshCardGridPadding;
+            internal Matrix4x4 MeshCardGridView, MeshCardGridProjection;
+            internal Vector4 MeshCardGridParams;
 
             internal VividGlobalSdfObjectGrid ObjectGrid;
             public override void Dispose()
             {
                 ObjectGrid?.Dispose();
                 FinalLightingPriority?.Dispose();
+                MeshCardGridBuffer?.Dispose();
+                MeshCardGridBuffer = null;
+                MeshCardGridValid = false;
             }
         }
 
@@ -913,7 +927,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private Vector4 m_FinalLightingLayout;
         private int m_CardDirectLightingKernel = -1, m_CardSampledDirectLightingKernel = -1, m_CardSampledDirectLightingRayQueryKernel = -1, m_CardFinalLightingKernel = -1;
         private readonly SdfSurfaceCacheSampledLighting m_SampledCardLighting = new();
+        private const int MaxSampledDirectRefinementPasses = 2;
         private int m_FinalLightingReadyCards, m_FinalLightingNewCards;
+        private int m_FinalLightingRefinementPass;
         private int m_FinalLightingPreviousReadyCards;
         private int m_FinalLightingUpdateFirst;
         private (uint Revision, int LayerMask, float Bias, Vector4 Light, Vector4 Color, ulong LocalLightHash, uint LocalLightMode) m_FinalLightingDirectInputs;
@@ -957,6 +973,14 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_RadiosityKernel = -1;
         private int m_FeedbackPrepareKernel, m_FeedbackTraceKernel, m_FeedbackResolveKernel, m_FeedbackIntegrateKernel, m_FeedbackClearKernel;
         private bool m_RadiosityFeedbackSupported, m_RadiosityFeedback;
+        private int m_RadiosityFeedbackSteadySweeps;
+        private bool m_WorldCacheSkipUpdate;
+        private int m_WorldCacheSteadyFrames;
+        private int m_SteadyStaticFrames;
+        private bool m_MeshCardGridNeedsBuild;
+        private const int RadiosityFeedbackConvergedSweeps = 4;
+        private const int WorldCacheConvergedFrames = 48;
+        private const int SteadyStaticRayBudgetFrames = 16;
         private CameraHistoryTexture m_RadiosityFeedbackCountHistory;
         private TextureHandle m_RadiosityFeedbackCount;
         private int m_RadiosityTargetOrders, m_RadiosityOrder, m_RadiosityCursor, m_RadiosityUpdateCards;
@@ -1446,6 +1470,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RadiosityBounceInput = m_RadiosityPublished = default;
             m_RadiosityPublishedHistory = null;
             m_RadiosityFeedback = false;
+            m_RadiosityFeedbackSteadySweeps = 0;
+            m_WorldCacheSkipUpdate = false;
+            m_WorldCacheSteadyFrames = 0;
+            m_SteadyStaticFrames = 0;
+            m_MeshCardGridNeedsBuild = true;
             m_RadiosityFeedbackCount = default;
             m_RadiosityFeedbackCountHistory = null;
             m_RadiosityFeedbackProbes.desc.Count = 1;
@@ -1843,6 +1872,18 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             m_Cameras.PurgeDestroyedCameras();
             m_State = m_Cameras.GetOrCreateBase(camera);
+            bool lightingMatches = MatchesEnvironmentLighting(m_State.SkyContentHash, m_State.SkyTextureParams, m_State.SkyTextureTint)
+                && MatchesPreviousDirectionalLighting();
+            m_State.DynamicLightingFastUpdateFrames = StepDynamicLightingFastUpdateWindow(
+                m_State.DynamicLightingFastUpdateFrames,
+                hasPreviousState: m_State.Width > 0 && !temporal.isFirstFrame && !temporal.resetPostProcessingHistory,
+                lightingChanged: !lightingMatches);
+            m_DynamicLightingFastUpdateActive = m_State.DynamicLightingFastUpdateFrames > 0;
+            m_TemporalCameraStatic = !HasCameraMotion(
+                m_State.ProbeCameraPosition,
+                m_ProbeCameraPosition,
+                m_State.ProbeCameraForward,
+                m_ProbeCameraForward);
             if (m_UseSdf && cache != null && m_RadiosityKernel >= 0 && settings.surfaceCacheBounceOrders.value > 0)
             {
                 m_RadiosityFeedback = settings.surfaceCacheRadiosityFeedback.value && m_RadiosityFeedbackSupported
@@ -1856,6 +1897,26 @@ namespace VividRP.Runtime.RenderPass.Core
                 PrepareFinalLighting(camera, cache);
                 if (UseSampledCardDirectLighting && m_CardFinalAtlas.IsValid() && m_CardDirectAtlas.IsValid() && m_FinalLightingNewCards > 0)
                     m_SampledCardLighting.PrepareGpuResources(this, camera, m_State.Frame);
+            }
+            bool steadyLightingAndScene = lightingMatches
+                && !m_DynamicLightingFastUpdateActive
+                && m_FinalLightingNewCards == 0
+                && m_FinalLightingDirtyEnd == 0
+                && m_Scene.Revision == m_State.SceneRevision
+                && (!UseSampledCardDirectLighting
+                    || (m_State.SampledLocalLightHash == m_SampledCardLighting.LightStateHash
+                        && m_State.SampledLocalLightMode == m_SampledCardLighting.ModeKey));
+            m_SteadyStaticFrames = (m_TemporalCameraStatic && steadyLightingAndScene && !temporal.isFirstFrame && !temporal.resetPostProcessingHistory)
+                ? Mathf.Min(m_State.SteadyStaticFrames + 1, 1024)
+                : 0;
+            if (m_RadiosityFeedback)
+            {
+                if (m_RadiosityClear || !steadyLightingAndScene)
+                    m_RadiosityFeedbackSteadySweeps = 0;
+                else
+                    m_RadiosityFeedbackSteadySweeps = m_State.RadiosityFeedbackSteadySweeps;
+                if (m_RadiosityFeedbackSteadySweeps >= RadiosityFeedbackConvergedSweeps)
+                    m_RadiosityUpdateCards = 0;
             }
             m_LumenDebugView.Prepare(this, frameData, camera, m_Width, m_Height, debugMode,
                 m_CardFinalAtlas.IsValid() ? (int)m_FinalLightingLayout.w : 0,
@@ -1884,8 +1945,37 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             if (PassRecorder.HasActiveRenderGraph)
             {
-                BufferDesc meshCardGridDesc = m_MeshCardGrid.desc;
-                m_MeshCardGrid.innerHandle = PassRecorder.CreateBufferForPass(this, in meshCardGridDesc, AccessFlags.ReadWrite);
+                if (m_CompactTracePrepared)
+                {
+                    int cardGridCount = MeshCardGridX * MeshCardGridY * MeshCardGridZ * MeshCardGridStride;
+                    if (m_State.MeshCardGridBuffer == null || !m_State.MeshCardGridBuffer.IsValid()
+                        || m_State.MeshCardGridBuffer.count != cardGridCount)
+                    {
+                        m_State.MeshCardGridBuffer?.Dispose();
+                        m_State.MeshCardGridBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cardGridCount, sizeof(uint))
+                            { name = "Mesh SDF CardGrid" };
+                        m_State.MeshCardGridValid = false;
+                    }
+                    var cardGridView = cameraData.GetViewMatrix();
+                    var cardGridProj = cameraData.GetGPUProjectionMatrixNoJitter(renderIntoTexture: true);
+                    float cardGridPadding = m_MeshDetailDistance + m_Bias;
+                    bool cardGridCacheHit = m_State.MeshCardGridValid
+                        && m_State.MeshCardGridSceneRevision == m_Scene.Revision
+                        && m_State.MeshCardGridLayerMask == m_LayerMask
+                        && m_State.MeshCardGridPadding == cardGridPadding
+                        && m_State.MeshCardGridView == cardGridView
+                        && m_State.MeshCardGridProjection == cardGridProj;
+                    m_MeshCardGridNeedsBuild = !cardGridCacheHit;
+                    m_MeshCardGrid.innerHandle = PassRecorder.ImportBufferForPass(
+                        this, m_State.MeshCardGridBuffer,
+                        m_MeshCardGridNeedsBuild ? AccessFlags.ReadWrite : AccessFlags.Read);
+                }
+                else
+                {
+                    m_MeshCardGridNeedsBuild = true;
+                    BufferDesc meshCardGridDesc = m_MeshCardGrid.desc;
+                    m_MeshCardGrid.innerHandle = PassRecorder.CreateBufferForPass(this, in meshCardGridDesc, AccessFlags.ReadWrite);
+                }
             }
             if (farConfigured)
                 PrepareFarCache(camera, cache, settings.farTraceDistance.value);
@@ -1966,18 +2056,6 @@ namespace VividRP.Runtime.RenderPass.Core
                         m_PreviousProposal, m_CurrentProposal, m_CurrentProposal.desc, out m_ProposalHistory);
                 }
             }
-            bool lightingMatches = MatchesEnvironmentLighting(m_State.SkyContentHash, m_State.SkyTextureParams, m_State.SkyTextureTint)
-                && MatchesPreviousDirectionalLighting();
-            m_State.DynamicLightingFastUpdateFrames = StepDynamicLightingFastUpdateWindow(
-                m_State.DynamicLightingFastUpdateFrames,
-                hasPreviousState: m_State.Width > 0 && !temporal.isFirstFrame && !temporal.resetPostProcessingHistory,
-                lightingChanged: !lightingMatches);
-            m_DynamicLightingFastUpdateActive = m_State.DynamicLightingFastUpdateFrames > 0;
-            m_TemporalCameraStatic = !HasCameraMotion(
-                m_State.ProbeCameraPosition,
-                m_ProbeCameraPosition,
-                m_State.ProbeCameraForward,
-                m_ProbeCameraForward);
             m_HasHistory = probesValid && geometryValid
                 && (m_State.SceneRevision == m_Scene.Revision
                     || m_FullSphere && m_State.SceneNonMotionVersion == m_Scene.NonMotionVersion
@@ -2535,6 +2613,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_State.FinalLightingCardVersion = cache != null ? cache.CardVersion : 0;
             m_State.FinalLightingReadyCards = m_CardFinalAtlas.IsValid() ? m_FinalLightingReadyCards : 0;
             m_State.FinalLightingUpdateCursor = m_FinalLightingUpdateFirst + m_FinalLightingNewCards;
+            m_State.FinalLightingRefinementPass = m_FinalLightingRefinementPass;
             m_State.FinalLightingDirectInputs = m_FinalLightingDirectInputs;
             m_State.FinalLightingInputOrder = m_FinalLightingInputOrder;
             m_State.FinalLightingHasIndirect = m_RadiosityInput.IsValid();
@@ -2557,7 +2636,12 @@ namespace VividRP.Runtime.RenderPass.Core
             bool finishedSweep = m_RadiosityUpdateCards > 0 && cursor == radiosityCards;
             m_State.RadiosityCursor = finishedSweep ? 0 : cursor;
             if (m_RadiosityFeedback)
+            {
                 m_State.RadiosityOrder = 0;
+                m_State.RadiosityFeedbackSteadySweeps = finishedSweep
+                    ? Mathf.Min(m_RadiosityFeedbackSteadySweeps + 1, RadiosityFeedbackConvergedSweeps)
+                    : m_RadiosityFeedbackSteadySweeps;
+            }
             else if (m_RadiosityAccumulate)
             {
                 bool finishedBatch = finishedSweep && m_RadiosityBounce + 1 == m_RadiosityTargetOrders;
@@ -2579,6 +2663,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_State.FarDistance = m_FarDistance;
             m_State.FarCardVersion = m_FarCardVersion;
             m_State.FarSceneVersion = FarSceneVersion;
+            m_State.WorldCacheSteadyFrames = m_WorldCacheSteadyFrames;
+            m_State.SteadyStaticFrames = m_SteadyStaticFrames;
             m_State.FarPending = m_FarPending;
             m_State.FarWindow = m_FarWindow;
             m_State.LightPositionRange = m_LightPositionRange;
@@ -3054,10 +3140,23 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private void RecordMeshSdfCardGrid(ComputeCommandBuffer cmd, int traceKernel, VividCameraData cameraData)
         {
-            using var scope = new ProfilingScope(cmd, MeshCardGridSampler);
             var shader = m_TraceCompute;
+            if (!m_MeshCardGridNeedsBuild && m_State != null && m_State.MeshCardGridValid)
+            {
+                m_MeshCardGridParams = m_State.MeshCardGridParams;
+                m_MeshCardGridView = m_State.MeshCardGridView;
+                m_MeshCardGridProjection = m_State.MeshCardGridProjection;
+                m_MeshCardGridRecorded = true;
+                cmd.SetComputeVectorParam(shader, MeshCardGridParametersId, m_MeshCardGridParams);
+                cmd.SetComputeMatrixParam(shader, MeshCardGridViewId, m_MeshCardGridView);
+                cmd.SetComputeMatrixParam(shader, MeshCardGridProjectionId, m_MeshCardGridProjection);
+                cmd.SetComputeBufferParam(shader, traceKernel, MeshCardGridId, m_MeshCardGrid.innerHandle);
+                return;
+            }
+
+            using var scope = new ProfilingScope(cmd, MeshCardGridSampler);
             var view = cameraData.GetViewMatrix();
-            var projection = cameraData.GetGPUProjectionMatrix(renderIntoTexture: true);
+            var projection = cameraData.GetGPUProjectionMatrixNoJitter(renderIntoTexture: true);
             float padding = m_MeshDetailDistance + m_Bias;
             float camNear = Mathf.Max(0.05f, cameraData.camera.nearClipPlane);
             float camFar = Mathf.Max(camNear * 1.25f, cameraData.camera.farClipPlane);
@@ -3087,6 +3186,16 @@ namespace VividRP.Runtime.RenderPass.Core
             m_MeshCardGridView = view;
             m_MeshCardGridProjection = projection;
             m_MeshCardGridRecorded = true;
+            if (m_State != null && m_State.MeshCardGridBuffer != null && m_State.MeshCardGridBuffer.IsValid())
+            {
+                m_State.MeshCardGridValid = true;
+                m_State.MeshCardGridSceneRevision = m_Scene.Revision;
+                m_State.MeshCardGridLayerMask = m_LayerMask;
+                m_State.MeshCardGridPadding = padding;
+                m_State.MeshCardGridView = view;
+                m_State.MeshCardGridProjection = projection;
+                m_State.MeshCardGridParams = m_MeshCardGridParams;
+            }
             cmd.SetComputeVectorParam(shader, MeshCardGridParametersId, m_MeshCardGridParams);
             cmd.SetComputeMatrixParam(shader, MeshCardGridViewId, view);
             cmd.SetComputeMatrixParam(shader, MeshCardGridProjectionId, projection);
@@ -3292,14 +3401,26 @@ namespace VividRP.Runtime.RenderPass.Core
             m_FinalLightingPreviousReadyCards = m_FinalLightingReadyCards;
             m_FinalLightingDirectInputs = m_State.FinalLightingDirectInputs;
             m_FinalLightingUpdateFirst = stable ? Mathf.Min(m_State.FinalLightingUpdateCursor, cards) : 0;
+            m_FinalLightingRefinementPass = stable ? m_State.FinalLightingRefinementPass : 0;
             var inputs = (m_Scene.Revision, m_LightLayerMask, m_Bias, m_LightPositionRange, m_LightColorShadow,
                 m_SampledCardLighting.LightStateHash, m_SampledCardLighting.ModeKey);
             bool directRemoved = !hasDirect && m_State.HadDirectLighting;
             if (!stable || directRemoved || (m_FinalLightingUpdateFirst == cards && !inputs.Equals(m_FinalLightingDirectInputs)))
             {
                 m_FinalLightingUpdateFirst = 0;
+                m_FinalLightingRefinementPass = 0;
                 m_FinalLightingDirectInputs = inputs;
                 (m_State.FinalLightingPriority ??= new CardLightingPriority()).Update(camera, m_Scene, cards);
+            }
+            else if (UseSampledCardDirectLighting
+                && !m_SampledCardLighting.EvaluateAllLights
+                && m_FinalLightingUpdateFirst == cards
+                && m_FinalLightingRefinementPass + 1 < MaxSampledDirectRefinementPasses)
+            {
+                // Bounded 2-sweep progressive RIS refinement halves Surface Cache direct-lighting
+                // variance in multi-light night scenes, then settles to zero steady-state cost.
+                m_FinalLightingUpdateFirst = 0;
+                m_FinalLightingRefinementPass++;
             }
             int updateBudget = hasDirect ? GetCardDirectUpdateBudget(cards) : cards;
             m_FinalLightingNewCards = Mathf.Min(cards - m_FinalLightingUpdateFirst, updateBudget);
@@ -3394,15 +3515,16 @@ namespace VividRP.Runtime.RenderPass.Core
                 BindSdfTraceConstants(cmd, shader);
                 BindSunLighting(cmd, shader);
                 BindCardLightingWork(cmd, shader, kernel, m_CardDirectAtlas, cache, m_FinalLightingUpdateFirst);
+                bool accumulateDirect = m_FinalLightingRefinementPass > 0;
                 if (useRayQuery)
                 {
                     m_SampledCardLighting.BindRayQueryAccelerationStructure(cmd, shader, kernel, rtas);
-                    m_SampledCardLighting.BindForCardDirectLighting(cmd, shader, kernel, m_State.Frame);
+                    m_SampledCardLighting.BindForCardDirectLighting(cmd, shader, kernel, m_State.Frame, accumulateDirect);
                 }
                 else if (useSampled)
                 {
                     BindSegmentedTracing(cmd, shader, kernel, m_UseSdf && m_GlobalClipmap?.Recorded == true);
-                    m_SampledCardLighting.BindForCardDirectLighting(cmd, shader, kernel, m_State.Frame);
+                    m_SampledCardLighting.BindForCardDirectLighting(cmd, shader, kernel, m_State.Frame, accumulateDirect);
                 }
                 DispatchCardLighting(cmd, shader, kernel, m_FinalLightingNewCards);
             }
@@ -3714,8 +3836,24 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_WorldRawHistory = history.GetOrCreateTexture(WorldRawRadianceHistoryId, 1,
                     CameraHistoryRenderGraphBridge.CreateDescriptor(m_WorldRawDesc.desc));
                 m_FarClear |= !m_WorldRawHistory.IsValid(0);
-                m_WorldRawRadiance = CameraHistoryRenderGraphBridge.ImportForPass(this, m_WorldRawHistory, 0, AccessFlags.ReadWrite);
-                m_FarAtlas = CameraHistoryRenderGraphBridge.ImportForPass(this, m_FarHistory, 0, AccessFlags.ReadWrite);
+                bool canSettleWorldCache = !m_FarClear
+                    && m_TemporalCameraStatic
+                    && !m_DynamicLightingFastUpdateActive
+                    && m_FinalLightingNewCards == 0
+                    && m_FinalLightingDirtyEnd == 0
+                    && m_RadiosityUpdateCards == 0
+                    && MatchesPreviousDirectionalLighting()
+                    && MatchesEnvironmentLighting(m_State.SkyContentHash, m_State.SkyTextureParams, m_State.SkyTextureTint)
+                    && (!UseSampledCardDirectLighting
+                        || (m_State.SampledLocalLightHash == m_SampledCardLighting.LightStateHash
+                            && m_State.SampledLocalLightMode == m_SampledCardLighting.ModeKey));
+                m_WorldCacheSteadyFrames = canSettleWorldCache
+                    ? Mathf.Min(m_State.WorldCacheSteadyFrames + 1, WorldCacheConvergedFrames + 1)
+                    : 0;
+                m_WorldCacheSkipUpdate = canSettleWorldCache && m_WorldCacheSteadyFrames >= WorldCacheConvergedFrames;
+                AccessFlags farAccess = m_WorldCacheSkipUpdate ? AccessFlags.Read : AccessFlags.ReadWrite;
+                m_WorldRawRadiance = CameraHistoryRenderGraphBridge.ImportForPass(this, m_WorldRawHistory, 0, farAccess);
+                m_FarAtlas = CameraHistoryRenderGraphBridge.ImportForPass(this, m_FarHistory, 0, farAccess);
                 return;
             }
 
@@ -3767,6 +3905,14 @@ namespace VividRP.Runtime.RenderPass.Core
             if (!ready)
                 return;
             cmd.SetComputeVectorParam(m_TraceCompute, FarWindowId, m_FarWindowParameter);
+
+            if (m_FullSphere && m_WorldCacheSkipUpdate)
+            {
+                // Preserve single-slot camera history validity while skipping all 10 steady-state dispatches.
+                m_WorldRawHistory?.MarkWritten();
+                m_FarHistory?.MarkWritten();
+                return;
+            }
 
             if (m_FullSphere || m_FarClear || m_FarUpdateCount > 0)
             {
@@ -4613,6 +4759,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeFloatParam(m_ImportanceSamplingCompute, ImportanceVarianceWeightId, m_ImportanceVarianceWeight);
                 cmd.SetComputeFloatParam(m_ImportanceSamplingCompute, ImportanceMinRayFractionId, m_ImportanceMinRayFraction);
                 int budgetFlags = (m_DynamicLightingFastUpdateActive || !m_TemporalCameraStatic) ? 1 : 0;
+                if (budgetFlags == 0 && m_SteadyStaticFrames >= SteadyStaticRayBudgetFrames)
+                    budgetFlags |= 2;
                 cmd.SetComputeIntParam(m_ImportanceSamplingCompute, ImportanceBudgetFlagsId, budgetFlags);
                 if (m_PreExposure != null)
                     cmd.SetComputeBufferParam(m_ImportanceSamplingCompute, kernel, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);

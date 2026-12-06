@@ -6,8 +6,15 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
 #define HISTOGRAM_SIZE 64
-#define HISTOGRAM_THREAD_GROUP_SIZE 64
-#define HISTOGRAM_LOCAL_WEIGHT_SCALE (1u << 18)
+#define HISTOGRAM_RESOLVE_THREAD_GROUP_SIZE 64
+#define HISTOGRAM_BUILD_THREAD_GROUP_SIZE_X 16
+#define HISTOGRAM_BUILD_THREAD_GROUP_SIZE_Y 8
+#define HISTOGRAM_BUILD_THREAD_COUNT (HISTOGRAM_BUILD_THREAD_GROUP_SIZE_X * HISTOGRAM_BUILD_THREAD_GROUP_SIZE_Y)
+#define HISTOGRAM_GROUP_COUNT_X 8
+#define HISTOGRAM_GROUP_COUNT_Y 8
+#define HISTOGRAM_PARTIAL_SLICE_COUNT (HISTOGRAM_GROUP_COUNT_X * HISTOGRAM_GROUP_COUNT_Y)
+#define HISTOGRAM_LDS_BANKS 8
+#define HISTOGRAM_LOCAL_WEIGHT_SCALE 256u
 #define HISTOGRAM_GLOBAL_WEIGHT_SCALE 64u
 #define HISTOGRAM_LOCAL_TO_GLOBAL_SCALE (HISTOGRAM_LOCAL_WEIGHT_SCALE / HISTOGRAM_GLOBAL_WEIGHT_SCALE)
 
@@ -16,6 +23,8 @@ Texture2D<float4> _AutoExposureMeterMask;
 Texture2D<float4> _AutoExposureCompensationCurve;
 
 StructuredBuffer<float4> _PreviousExposureBuffer;
+StructuredBuffer<uint> _PartialHistogramBufferSRV;
+StructuredBuffer<float4> _CurrentExposureBufferSRV;
 RWStructuredBuffer<uint> _PartialHistogramBuffer;
 RWStructuredBuffer<uint> _HistogramBuffer;
 RWStructuredBuffer<float4> _CurrentExposureBuffer;
@@ -27,6 +36,7 @@ float4 _AutoExposureParams2;
 float4 _AutoExposureParams3;
 float4 _AutoExposureCurveParams;
 float4 _AutoExposureScreenSize;
+// x: useBasicMethod, y: blackHistogramBucketInfluence, z: hasMeterMask, w: writeExposureTexture
 float4 _AutoExposureMethodParams;
 
 // Matches UE's default r.AutoExposure.LuminanceMethod=0 (uniform luminance).
@@ -40,9 +50,9 @@ static const float kBasicWeightEpsilon = 1e-10f;
 static const float kBasicLogLuminanceMin = -10.0f;
 static const float kBasicLogLuminanceMax = 20.0f;
 
-groupshared uint s_GroupHistogram[HISTOGRAM_SIZE];
+groupshared uint s_GroupHistogram[HISTOGRAM_LDS_BANKS][HISTOGRAM_SIZE];
 groupshared uint s_ResolvedHistogram[HISTOGRAM_SIZE];
-groupshared float2 s_GroupBasicLuminance[HISTOGRAM_THREAD_GROUP_SIZE];
+groupshared float2 s_GroupBasicLuminance[HISTOGRAM_BUILD_THREAD_COUNT];
 
 float GetHistogramPositionFromLogLuminance(float logLuminance)
 {
@@ -104,35 +114,70 @@ float ComputeAdaptedExposure(float oldExposure, float targetExposure)
     return lerp(adaptedExposure, targetExposure, _AutoExposureParams2.w);
 }
 
-[numthreads(HISTOGRAM_THREAD_GROUP_SIZE, 1, 1)]
+[numthreads(HISTOGRAM_BUILD_THREAD_GROUP_SIZE_X, HISTOGRAM_BUILD_THREAD_GROUP_SIZE_Y, 1)]
 void BuildHistogram(
     uint3 groupId : SV_GroupID,
-    uint3 groupThreadId : SV_GroupThreadID)
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint groupIndex : SV_GroupIndex)
 {
-    const uint laneIndex = groupThreadId.x;
     const bool useBasicMethod = _AutoExposureMethodParams.x > 0.5f;
-    const uint width = (uint)_AutoExposureScreenSize.x;
-    const uint height = (uint)_AutoExposureScreenSize.y;
-    const uint rowIndex = groupId.x;
-    const float preExposure = max(_PreviousExposureBuffer[0].x, kEpsilon);
+    const float blackBucketInfluence = saturate(_AutoExposureMethodParams.y);
+    const bool hasMeterMask = _AutoExposureMethodParams.z > 0.5f;
+    const uint width = max((uint)_AutoExposureScreenSize.x, 1u);
+    const uint height = max((uint)_AutoExposureScreenSize.y, 1u);
+    const uint sampleWidth = (width + 1u) >> 1u;
+    const uint sampleHeight = (height + 1u) >> 1u;
+    const float2 maxTexelCenter = float2((float)width - 0.5f, (float)height - 0.5f);
+    const uint groupSlice = groupId.y * HISTOGRAM_GROUP_COUNT_X + groupId.x;
+    const float invPreExposure = rcp(max(_PreviousExposureBuffer[0].x, kEpsilon));
+    const uint ldsBank = groupIndex & (HISTOGRAM_LDS_BANKS - 1u);
     float2 basicLuminance = 0.0f;
 
-    s_GroupHistogram[laneIndex] = 0u;
-    s_GroupBasicLuminance[laneIndex] = 0.0f;
+    if (!useBasicMethod)
+    {
+        const uint clearBin = groupIndex & (HISTOGRAM_SIZE - 1u);
+        const uint clearBankBase = (groupIndex >> 6u) * 4u;
+        s_GroupHistogram[clearBankBase + 0u][clearBin] = 0u;
+        s_GroupHistogram[clearBankBase + 1u][clearBin] = 0u;
+        s_GroupHistogram[clearBankBase + 2u][clearBin] = 0u;
+        s_GroupHistogram[clearBankBase + 3u][clearBin] = 0u;
+    }
+    else
+    {
+        s_GroupBasicLuminance[groupIndex] = 0.0f;
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    if (rowIndex < height)
+    // Partition the 2x2 bilinear half-res sample grid into contiguous 2D tiles
+    // across a fixed 8x8 group grid for high L1 texture cache locality and a
+    // fixed 16 KB L2-resident partial histogram buffer.
+    const uint tileWidth = (sampleWidth + HISTOGRAM_GROUP_COUNT_X - 1u) / HISTOGRAM_GROUP_COUNT_X;
+    const uint tileHeight = (sampleHeight + HISTOGRAM_GROUP_COUNT_Y - 1u) / HISTOGRAM_GROUP_COUNT_Y;
+    const uint startX = groupId.x * tileWidth;
+    const uint endX = min(startX + tileWidth, sampleWidth);
+    const uint startY = groupId.y * tileHeight;
+    const uint endY = min(startY + tileHeight, sampleHeight);
+
+    for (uint sy = startY + groupThreadId.y;
+         sy < endY;
+         sy += HISTOGRAM_BUILD_THREAD_GROUP_SIZE_Y)
     {
-        for (uint columnIndex = laneIndex;
-             columnIndex < width;
-             columnIndex += HISTOGRAM_THREAD_GROUP_SIZE)
+        const float sampleCenterY = min((float)(sy * 2u + 1u), maxTexelCenter.y);
+        const float uvY = sampleCenterY * _AutoExposureScreenSize.w;
+
+        for (uint sx = startX + groupThreadId.x;
+             sx < endX;
+             sx += HISTOGRAM_BUILD_THREAD_GROUP_SIZE_X)
         {
-            const uint2 pixelCoord = uint2(columnIndex, rowIndex);
-            const float3 color = _InputColor.Load(int3(pixelCoord, 0)).rgb / preExposure;
+            const float sampleCenterX = min((float)(sx * 2u + 1u), maxTexelCenter.x);
+            const float2 uv = float2(sampleCenterX * _AutoExposureScreenSize.z, uvY);
+
+            const float3 color =
+                _InputColor.SampleLevel(sampler_LinearClamp, uv, 0.0f).rgb * invPreExposure;
             const float luminance = max(dot(color, kLuminanceWeights), _AutoExposureParams2.z);
-            const float2 uv = (pixelCoord + 0.5f) * _AutoExposureScreenSize.zw;
-            float meterMask = saturate(
-                _AutoExposureMeterMask.SampleLevel(sampler_LinearClamp, uv, 0).r);
+            float meterMask = hasMeterMask
+                ? saturate(_AutoExposureMeterMask.SampleLevel(sampler_LinearClamp, uv, 0.0f).r)
+                : 1.0f;
 
             if (useBasicMethod)
             {
@@ -151,8 +196,7 @@ void BuildHistogram(
                 meterMask = max(meterMask, 0.05f);
                 if (lowerBucket == 0u)
                 {
-                    meterMask *= saturate(
-                        _AutoExposureMethodParams.y);
+                    meterMask *= blackBucketInfluence;
                 }
 
                 basicLuminance += float2(
@@ -170,12 +214,13 @@ void BuildHistogram(
                 (uint)floor(bucketPosition),
                 (uint)(HISTOGRAM_SIZE - 1));
             const uint upperBucket = min(
-                lowerBucket + 1,
+                lowerBucket + 1u,
                 (uint)(HISTOGRAM_SIZE - 1));
             const float upperBucketFraction = frac(bucketPosition);
 
-            const uint totalWeight = (uint)round(
-                meterMask * HISTOGRAM_LOCAL_WEIGHT_SCALE);
+            const uint totalWeight = hasMeterMask
+                ? (uint)round(meterMask * HISTOGRAM_LOCAL_WEIGHT_SCALE)
+                : HISTOGRAM_LOCAL_WEIGHT_SCALE;
             uint upperWeight = (uint)round(
                 (float)totalWeight * upperBucketFraction);
             uint lowerWeight = totalWeight - upperWeight;
@@ -183,57 +228,61 @@ void BuildHistogram(
             if (lowerBucket == 0u)
             {
                 lowerWeight = (uint)round(
-                    (float)lowerWeight
-                    * saturate(_AutoExposureMethodParams.y));
+                    (float)lowerWeight * blackBucketInfluence);
             }
 
             if (lowerWeight > 0u)
-                InterlockedAdd(s_GroupHistogram[lowerBucket], lowerWeight);
+                InterlockedAdd(s_GroupHistogram[ldsBank][lowerBucket], lowerWeight);
 
             if (upperWeight > 0u)
-                InterlockedAdd(s_GroupHistogram[upperBucket], upperWeight);
+                InterlockedAdd(s_GroupHistogram[ldsBank][upperBucket], upperWeight);
         }
     }
 
-    s_GroupBasicLuminance[laneIndex] = basicLuminance;
-    GroupMemoryBarrierWithGroupSync();
-
     if (!useBasicMethod)
     {
-        const uint localWeight = s_GroupHistogram[laneIndex];
-        // Each row owns one 64-bin slice. ResolveExposure combines the
-        // slices deterministically, so no per-frame clear or global atomic
-        // accumulation is required.
-        const uint globalWeight =
-            (localWeight + HISTOGRAM_LOCAL_TO_GLOBAL_SCALE / 2u)
-            / HISTOGRAM_LOCAL_TO_GLOBAL_SCALE;
-        _PartialHistogramBuffer[rowIndex * HISTOGRAM_SIZE + laneIndex] =
-            globalWeight;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (groupIndex < HISTOGRAM_SIZE)
+        {
+            uint localWeight = 0u;
+            [unroll]
+            for (uint bank = 0u; bank < HISTOGRAM_LDS_BANKS; ++bank)
+                localWeight += s_GroupHistogram[bank][groupIndex];
+
+            // Each 2D tile group owns one 64-bin slice. ResolveExposure combines
+            // the 64 slices deterministically via SRV read with no per-frame clear
+            // or global atomic accumulation.
+            const uint globalWeight =
+                (localWeight + HISTOGRAM_LOCAL_TO_GLOBAL_SCALE / 2u)
+                / HISTOGRAM_LOCAL_TO_GLOBAL_SCALE;
+            _PartialHistogramBuffer[groupSlice * HISTOGRAM_SIZE + groupIndex] =
+                globalWeight;
+        }
         return;
     }
 
+    s_GroupBasicLuminance[groupIndex] = basicLuminance;
+    GroupMemoryBarrierWithGroupSync();
+
     [unroll]
-    for (uint reductionStride = HISTOGRAM_THREAD_GROUP_SIZE / 2u;
+    for (uint reductionStride = HISTOGRAM_BUILD_THREAD_COUNT / 2u;
          reductionStride > 0u;
          reductionStride >>= 1u)
     {
-        if (laneIndex < reductionStride)
+        if (groupIndex < reductionStride)
         {
-            s_GroupBasicLuminance[laneIndex] +=
-                s_GroupBasicLuminance[laneIndex + reductionStride];
+            s_GroupBasicLuminance[groupIndex] +=
+                s_GroupBasicLuminance[groupIndex + reductionStride];
         }
 
         GroupMemoryBarrierWithGroupSync();
     }
 
-    uint basicValue = 0u;
-    if (laneIndex == 0u)
-        basicValue = asuint(s_GroupBasicLuminance[0].x);
-    else if (laneIndex == 1u)
-        basicValue = asuint(s_GroupBasicLuminance[0].y);
-
-    _PartialHistogramBuffer[rowIndex * HISTOGRAM_SIZE + laneIndex] =
-        basicValue;
+    if (groupIndex == 0u)
+        _PartialHistogramBuffer[groupSlice * 2u + 0u] = asuint(s_GroupBasicLuminance[0].x);
+    else if (groupIndex == 1u)
+        _PartialHistogramBuffer[groupSlice * 2u + 1u] = asuint(s_GroupBasicLuminance[0].y);
 }
 
 bool TryResolveHistogramAverageSceneLuminance(out float averageSceneLuminance)
@@ -321,19 +370,27 @@ void WriteResolvedExposure(float averageSceneLuminance)
         targetExposureScale,
         averageSceneLuminance,
         middleGreyExposureCompensation);
+
+    if (_AutoExposureMethodParams.w > 0.5f)
+    {
+        _DLSSExposureTexture[uint2(0, 0)] = float2(
+            smoothedExposureScale,
+            targetExposureScale);
+    }
 }
 
-[numthreads(HISTOGRAM_THREAD_GROUP_SIZE, 1, 1)]
+[numthreads(HISTOGRAM_RESOLVE_THREAD_GROUP_SIZE, 1, 1)]
 void ResolveExposure(uint3 groupThreadId : SV_GroupThreadID)
 {
     const uint laneIndex = groupThreadId.x;
-    const uint height = (uint)_AutoExposureScreenSize.y;
     uint bucketWeight = 0u;
 
-    for (uint rowIndex = 0u; rowIndex < height; ++rowIndex)
+    for (uint sliceIndex = 0u; sliceIndex < HISTOGRAM_PARTIAL_SLICE_COUNT; sliceIndex += 4u)
     {
-        bucketWeight += _PartialHistogramBuffer[
-            rowIndex * HISTOGRAM_SIZE + laneIndex];
+        bucketWeight += _PartialHistogramBufferSRV[(sliceIndex + 0u) * HISTOGRAM_SIZE + laneIndex];
+        bucketWeight += _PartialHistogramBufferSRV[(sliceIndex + 1u) * HISTOGRAM_SIZE + laneIndex];
+        bucketWeight += _PartialHistogramBufferSRV[(sliceIndex + 2u) * HISTOGRAM_SIZE + laneIndex];
+        bucketWeight += _PartialHistogramBufferSRV[(sliceIndex + 3u) * HISTOGRAM_SIZE + laneIndex];
     }
 
     s_ResolvedHistogram[laneIndex] = bucketWeight;
@@ -346,26 +403,30 @@ void ResolveExposure(uint3 groupThreadId : SV_GroupThreadID)
     float averageSceneLuminance;
     if (!TryResolveHistogramAverageSceneLuminance(averageSceneLuminance))
     {
-        _CurrentExposureBuffer[0] = _PreviousExposureBuffer[0];
+        const float4 fallbackExposure = _PreviousExposureBuffer[0];
+        _CurrentExposureBuffer[0] = fallbackExposure;
+        if (_AutoExposureMethodParams.w > 0.5f)
+            _DLSSExposureTexture[uint2(0, 0)] = fallbackExposure.xy;
         return;
     }
 
     WriteResolvedExposure(averageSceneLuminance);
 }
 
-[numthreads(HISTOGRAM_THREAD_GROUP_SIZE, 1, 1)]
+[numthreads(HISTOGRAM_RESOLVE_THREAD_GROUP_SIZE, 1, 1)]
 void ResolveBasicExposure(uint3 groupThreadId : SV_GroupThreadID)
 {
     const uint laneIndex = groupThreadId.x;
-    const uint height = (uint)_AutoExposureScreenSize.y;
     float partialValue = 0.0f;
 
     if (laneIndex < 2u)
     {
-        for (uint rowIndex = 0u; rowIndex < height; ++rowIndex)
+        for (uint sliceIndex = 0u; sliceIndex < HISTOGRAM_PARTIAL_SLICE_COUNT; sliceIndex += 4u)
         {
-            partialValue += asfloat(_PartialHistogramBuffer[
-                rowIndex * HISTOGRAM_SIZE + laneIndex]);
+            partialValue += asfloat(_PartialHistogramBufferSRV[(sliceIndex + 0u) * 2u + laneIndex]);
+            partialValue += asfloat(_PartialHistogramBufferSRV[(sliceIndex + 1u) * 2u + laneIndex]);
+            partialValue += asfloat(_PartialHistogramBufferSRV[(sliceIndex + 2u) * 2u + laneIndex]);
+            partialValue += asfloat(_PartialHistogramBufferSRV[(sliceIndex + 3u) * 2u + laneIndex]);
         }
     }
 
@@ -380,7 +441,10 @@ void ResolveBasicExposure(uint3 groupThreadId : SV_GroupThreadID)
     float averageSceneLuminance;
     if (!TryResolveBasicAverageSceneLuminance(averageSceneLuminance))
     {
-        _CurrentExposureBuffer[0] = _PreviousExposureBuffer[0];
+        const float4 fallbackExposure = _PreviousExposureBuffer[0];
+        _CurrentExposureBuffer[0] = fallbackExposure;
+        if (_AutoExposureMethodParams.w > 0.5f)
+            _DLSSExposureTexture[uint2(0, 0)] = fallbackExposure.xy;
         return;
     }
 
@@ -390,5 +454,5 @@ void ResolveBasicExposure(uint3 groupThreadId : SV_GroupThreadID)
 [numthreads(1, 1, 1)]
 void ExportExposureTexture(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    _DLSSExposureTexture[uint2(0, 0)] = _CurrentExposureBuffer[0].xy;
+    _DLSSExposureTexture[uint2(0, 0)] = _CurrentExposureBufferSRV[0].xy;
 }

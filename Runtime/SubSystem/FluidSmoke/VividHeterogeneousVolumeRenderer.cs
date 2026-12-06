@@ -93,7 +93,8 @@ namespace VividRP.Runtime
         {
             public VividFluidSmokeVolume Volume;
             public int Priority;
-            public float DistanceSq;
+            public float NearDistanceSq;
+            public float CenterDistanceSq;
         }
 
         private static readonly Dictionary<EntityId, VolumeRenderState> s_RenderStates = new(16);
@@ -501,7 +502,9 @@ namespace VividRP.Runtime
             bool bindFallbackAmbientProbe,
             VividFluidSmokeFrameData smokeData)
         {
-            // Collect and sort contributing simulated volumes back-to-front (zero-alloc insertion sort)
+            // Collect and sort contributing simulated volumes FRONT-TO-BACK (zero-alloc insertion sort).
+            // UE 5.7.4 RenderSingleScatteringWithLiveShading accumulates front-to-back using prevTransmittance:
+            // closer volumes MUST render first so they properly occlude and attenuate farther volumes behind them.
             int count = 0;
             int downsampleFactor = 1;
             var upsampleMode = VividHvUpsampleMode.Bilinear;
@@ -516,11 +519,13 @@ namespace VividRP.Runtime
                     continue;
 
                 var d = v.transform.position - cameraPosWS;
+                var nearDistSq = ComputeCameraToObbDistanceSq(v, cameraPosWS);
                 s_SortScratch[count++] = new VolumeSortEntry
                 {
                     Volume = v,
                     Priority = v.sortPriority,
-                    DistanceSq = d.sqrMagnitude
+                    NearDistanceSq = nearDistSq,
+                    CenterDistanceSq = d.sqrMagnitude
                 };
 
                 downsampleFactor = Mathf.Max(downsampleFactor, (int)v.downsampleFactor);
@@ -899,14 +904,29 @@ namespace VividRP.Runtime
             }
         }
 
+        private static float ComputeCameraToObbDistanceSq(VividFluidSmokeVolume volume, Vector3 cameraPosWS)
+        {
+            var localCam = volume.GetMeterWorldToLocalMatrix().MultiplyPoint3x4(cameraPosWS);
+            var ext = volume.GetLocalBoundsExtentMeters();
+            float dx = Mathf.Max(Mathf.Abs(localCam.x) - ext.x, 0.0f);
+            float dy = Mathf.Max(Mathf.Abs(localCam.y) - ext.y, 0.0f);
+            float dz = Mathf.Max(Mathf.Abs(localCam.z) - ext.z, 0.0f);
+            return dx * dx + dy * dy + dz * dz;
+        }
+
         private static int CompareSortEntry(in VolumeSortEntry a, in VolumeSortEntry b)
         {
+            // Higher sortPriority renders first (in front of lower priority in front-to-back accumulation).
             if (a.Priority != b.Priority)
-                return a.Priority < b.Priority ? -1 : 1;
-            // Farther volume draws behind closer volume (back-to-front).
-            if (a.DistanceSq > b.DistanceSq)
+                return a.Priority > b.Priority ? -1 : 1;
+
+            // Front-to-back: closer volume renders first so it attenuates farther volumes via prevTransmittance.
+            if (Mathf.Abs(a.NearDistanceSq - b.NearDistanceSq) > 1e-4f)
+                return a.NearDistanceSq < b.NearDistanceSq ? -1 : 1;
+
+            if (a.CenterDistanceSq < b.CenterDistanceSq)
                 return -1;
-            if (a.DistanceSq < b.DistanceSq)
+            if (a.CenterDistanceSq > b.CenterDistanceSq)
                 return 1;
             return 0;
         }

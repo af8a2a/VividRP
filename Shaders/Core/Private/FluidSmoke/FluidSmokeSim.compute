@@ -853,15 +853,16 @@ void EmitAndDissipateDensityCS(uint3 id : SV_DispatchThreadID)
         temperature = lerp(temperature, targetTemp, tempBlend);
     }
 
-    // Clean fade at open domain boundary edges so raymarching sees zero hard box seams
+    // Smooth multi-voxel feather at open domain faces so smoke never clips abruptly against box walls
     uint openMask = _FluidCountsAndFlags.x;
+    const float featherVoxels = 3.0;
     float edgeFade = 1.0;
-    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_X) != 0u && id.x == 0u) edgeFade = 0.0;
-    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_X) != 0u && id.x == dim.x - 1u) edgeFade = 0.0;
-    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Y) != 0u && id.y == 0u) edgeFade = 0.0;
-    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Y) != 0u && id.y == dim.y - 1u) edgeFade = 0.0;
-    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Z) != 0u && id.z == 0u) edgeFade = 0.0;
-    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Z) != 0u && id.z == dim.z - 1u) edgeFade = 0.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_X) != 0u) edgeFade = min(edgeFade, saturate((float)id.x / featherVoxels));
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_X) != 0u) edgeFade = min(edgeFade, saturate((float)(dim.x - 1u - id.x) / featherVoxels));
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Y) != 0u) edgeFade = min(edgeFade, saturate((float)id.y / featherVoxels));
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Y) != 0u) edgeFade = min(edgeFade, saturate((float)(dim.y - 1u - id.y) / featherVoxels));
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Z) != 0u) edgeFade = min(edgeFade, saturate((float)id.z / featherVoxels));
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Z) != 0u) edgeFade = min(edgeFade, saturate((float)(dim.z - 1u - id.z) / featherVoxels));
 
     density = isfinite(density) ? clamp(density * edgeFade, 0.0, 64.0) : 0.0;
     temperature = isfinite(temperature) ? clamp(temperature, -100.0, 100.0) : ambientTemp;

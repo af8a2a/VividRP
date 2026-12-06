@@ -209,7 +209,7 @@ namespace VividRP.Runtime
         public bool injectIntoVolumetricFog = false;
 
         [Range(-127, 127)]
-        [Tooltip("Sorting priority when multiple volumes overlap. Lower values draw behind higher values.")]
+        [Tooltip("Sorting priority when multiple volumes overlap. Higher values draw in front of lower values.")]
         public int sortPriority = 0;
 
         private bool m_ResetRequested;

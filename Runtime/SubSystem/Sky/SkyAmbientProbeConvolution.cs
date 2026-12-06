@@ -5,8 +5,6 @@ namespace VividRP.Runtime
 {
     internal sealed class SkyAmbientProbeConvolution
     {
-        private const bool EnableAmbientProbeDebugReadback = true;
-
         private enum AmbientProbeConvolutionRebuildReason
         {
             None,
@@ -16,8 +14,6 @@ namespace VividRP.Runtime
         }
 
         private const string DiffuseVolumetricKernelName = "AmbientProbeConvolutionDiffuseVolumetric";
-        private const string DiffuseKernelName = "AmbientProbeConvolutionDiffuse";
-        private const string LegacyKernelName = "AmbientProbeConvolution";
         private const int AmbientProbeCoefficientCount = 27;
         private const int AmbientProbeCoefficientStride = sizeof(float);
         private const int AmbientProbeScratchStride = sizeof(uint);
@@ -50,8 +46,6 @@ namespace VividRP.Runtime
 
         private ComputeShader m_ComputeShader;
         private int m_Kernel = -1;
-        private bool m_UsesHdrpDiffuseKernel;
-        private bool m_UsesHdrpVolumetricKernel;
         private GraphicsBuffer m_AmbientProbeBuffer;
         private GraphicsBuffer m_VolumetricAmbientProbeBuffer;
         private GraphicsBuffer m_AmbientProbeCoefficientBuffer;
@@ -60,17 +54,6 @@ namespace VividRP.Runtime
         private GraphicsBuffer m_DefaultVolumetricAmbientProbeBuffer;
         private bool m_HasConvolvedSkyHash;
         private int m_ConvolvedSkyHash;
-        private bool m_DebugReadbackPending;
-        private int m_DebugReadbackSkyHash;
-        private int m_DebugReadbackPendingSkyHash;
-        private readonly System.Action<AsyncGPUReadbackRequest> m_DebugReadbackCompletedCallback;
-
-        internal SkyAmbientProbeConvolution()
-        {
-            m_DebugReadbackCompletedCallback = OnDebugReadbackCompleted;
-            m_DebugReadbackSkyHash = int.MinValue;
-            m_DebugReadbackPendingSkyHash = int.MinValue;
-        }
 
         internal bool IsSupported =>
             m_ComputeShader != null
@@ -82,7 +65,9 @@ namespace VividRP.Runtime
             Cleanup();
 
             m_ComputeShader = resources?.SkyAmbientProbeConvolutionCompute;
-            m_Kernel = FindKernel();
+            m_Kernel = m_ComputeShader != null && m_ComputeShader.HasKernel(DiffuseVolumetricKernelName)
+                ? m_ComputeShader.FindKernel(DiffuseVolumetricKernelName)
+                : -1;
             EnsureDefaultAmbientProbeBuffer();
         }
 
@@ -102,13 +87,8 @@ namespace VividRP.Runtime
             m_DefaultVolumetricAmbientProbeBuffer = null;
             m_ComputeShader = null;
             m_Kernel = -1;
-            m_UsesHdrpDiffuseKernel = false;
-            m_UsesHdrpVolumetricKernel = false;
             m_HasConvolvedSkyHash = false;
             m_ConvolvedSkyHash = 0;
-            m_DebugReadbackPending = false;
-            m_DebugReadbackSkyHash = int.MinValue;
-            m_DebugReadbackPendingSkyHash = int.MinValue;
         }
 
         internal void RequestUpdate(
@@ -135,22 +115,11 @@ namespace VividRP.Runtime
             {
                 cmd.SetComputeTextureParam(m_ComputeShader, m_Kernel, AmbientProbeInputCubemapId, sourceCubemap);
                 cmd.SetComputeVectorParam(m_ComputeShader, AmbientProbeInputScaleId, effectiveInputScale);
-                if (m_UsesHdrpDiffuseKernel)
-                {
-                    cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, AmbientProbeOutputBufferId, m_AmbientProbeCoefficientBuffer);
-                    cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, DiffuseAmbientProbeOutputBufferId, m_AmbientProbeBuffer);
-                    cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, ScratchBufferId, m_AmbientProbeScratchBuffer);
-
-                    if (m_UsesHdrpVolumetricKernel)
-                    {
-                        cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, VolumetricAmbientProbeOutputBufferId, m_VolumetricAmbientProbeBuffer);
-                        cmd.SetComputeVectorParam(m_ComputeShader, FogParametersId, fogParameters);
-                    }
-                }
-                else
-                {
-                    cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, AmbientProbeOutputBufferId, m_AmbientProbeBuffer);
-                }
+                cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, AmbientProbeOutputBufferId, m_AmbientProbeCoefficientBuffer);
+                cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, DiffuseAmbientProbeOutputBufferId, m_AmbientProbeBuffer);
+                cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, VolumetricAmbientProbeOutputBufferId, m_VolumetricAmbientProbeBuffer);
+                cmd.SetComputeBufferParam(m_ComputeShader, m_Kernel, ScratchBufferId, m_AmbientProbeScratchBuffer);
+                cmd.SetComputeVectorParam(m_ComputeShader, FogParametersId, fogParameters);
 
                 Hammersley.BindConstants(cmd, m_ComputeShader);
                 cmd.DispatchCompute(m_ComputeShader, m_Kernel, 1, 1, 1);
@@ -170,49 +139,44 @@ namespace VividRP.Runtime
             var activeVolumetricBuffer = useDefault || m_VolumetricAmbientProbeBuffer == null
                 ? m_DefaultVolumetricAmbientProbeBuffer
                 : m_VolumetricAmbientProbeBuffer;
-            cmd.SetGlobalBuffer(
-                VividAmbientProbeDataId,
-                activeBuffer);
-            cmd.SetGlobalBuffer(
-                VividEnvAmbientProbeBufferId,
-                activeBuffer);
-            cmd.SetGlobalBuffer(
-                VolumetricAmbientProbeBufferId,
-                activeVolumetricBuffer);
-            RequestDebugReadback(cmd, activeBuffer, useDefault);
+            cmd.SetGlobalBuffer(VividAmbientProbeDataId, activeBuffer);
+            cmd.SetGlobalBuffer(VividEnvAmbientProbeBufferId, activeBuffer);
+            cmd.SetGlobalBuffer(VolumetricAmbientProbeBufferId, activeVolumetricBuffer);
         }
 
         private bool HasValidBuffers()
         {
-            if (m_AmbientProbeBuffer == null)
-                return false;
-
-            return !m_UsesHdrpDiffuseKernel
-                || (m_AmbientProbeCoefficientBuffer != null
-                    && m_AmbientProbeScratchBuffer != null
-                    && (!m_UsesHdrpVolumetricKernel || m_VolumetricAmbientProbeBuffer != null));
+            return m_AmbientProbeBuffer != null
+                && m_VolumetricAmbientProbeBuffer != null
+                && m_AmbientProbeCoefficientBuffer != null
+                && m_AmbientProbeScratchBuffer != null;
         }
 
         private void EnsureAmbientProbeBuffers()
         {
-            if (m_AmbientProbeBuffer != null)
-            {
-                EnsureHdrpCompatibilityBuffers();
-                return;
-            }
-
-            m_AmbientProbeBuffer = new GraphicsBuffer(
+            m_AmbientProbeBuffer ??= new GraphicsBuffer(
                 GraphicsBuffer.Target.Structured,
                 AmbientProbePackedCoefficientCount,
                 AmbientProbePackedCoefficientStride);
-            EnsureHdrpCompatibilityBuffers();
+
+            m_VolumetricAmbientProbeBuffer ??= new GraphicsBuffer(
+                GraphicsBuffer.Target.Structured,
+                AmbientProbePackedCoefficientCount,
+                AmbientProbePackedCoefficientStride);
+
+            m_AmbientProbeCoefficientBuffer ??= new GraphicsBuffer(
+                GraphicsBuffer.Target.Structured,
+                AmbientProbeCoefficientCount,
+                AmbientProbeCoefficientStride);
+
+            m_AmbientProbeScratchBuffer ??= new GraphicsBuffer(
+                GraphicsBuffer.Target.Structured,
+                AmbientProbeCoefficientCount,
+                AmbientProbeScratchStride);
         }
 
         private void EnsureDefaultAmbientProbeBuffer()
         {
-            if (m_DefaultAmbientProbeBuffer != null && m_DefaultVolumetricAmbientProbeBuffer != null)
-                return;
-
             if (m_DefaultAmbientProbeBuffer == null)
             {
                 m_DefaultAmbientProbeBuffer = new GraphicsBuffer(
@@ -232,32 +196,6 @@ namespace VividRP.Runtime
             }
         }
 
-        private int FindKernel()
-        {
-            m_UsesHdrpDiffuseKernel = false;
-            m_UsesHdrpVolumetricKernel = false;
-            if (m_ComputeShader == null)
-                return -1;
-
-            if (m_ComputeShader.HasKernel(DiffuseVolumetricKernelName))
-            {
-                m_UsesHdrpDiffuseKernel = true;
-                m_UsesHdrpVolumetricKernel = true;
-                return m_ComputeShader.FindKernel(DiffuseVolumetricKernelName);
-            }
-
-            if (m_ComputeShader.HasKernel(DiffuseKernelName))
-            {
-                m_UsesHdrpDiffuseKernel = true;
-                return m_ComputeShader.FindKernel(DiffuseKernelName);
-            }
-
-            if (m_ComputeShader.HasKernel(LegacyKernelName))
-                return m_ComputeShader.FindKernel(LegacyKernelName);
-
-            return -1;
-        }
-
         private AmbientProbeConvolutionRebuildReason ResolveRebuildReason(int skyHash)
         {
             if (!HasValidBuffers())
@@ -266,72 +204,6 @@ namespace VividRP.Runtime
             return m_HasConvolvedSkyHash && m_ConvolvedSkyHash == skyHash
                 ? AmbientProbeConvolutionRebuildReason.None
                 : AmbientProbeConvolutionRebuildReason.SkyChanged;
-        }
-
-        private void EnsureHdrpCompatibilityBuffers()
-        {
-            if (!m_UsesHdrpDiffuseKernel)
-                return;
-
-            if (m_UsesHdrpVolumetricKernel && m_VolumetricAmbientProbeBuffer == null)
-            {
-                m_VolumetricAmbientProbeBuffer = new GraphicsBuffer(
-                    GraphicsBuffer.Target.Structured,
-                    AmbientProbePackedCoefficientCount,
-                    AmbientProbePackedCoefficientStride);
-            }
-
-            if (m_AmbientProbeCoefficientBuffer == null)
-            {
-                m_AmbientProbeCoefficientBuffer = new GraphicsBuffer(
-                    GraphicsBuffer.Target.Structured,
-                    AmbientProbeCoefficientCount,
-                    AmbientProbeCoefficientStride);
-            }
-
-            if (m_AmbientProbeScratchBuffer == null)
-            {
-                m_AmbientProbeScratchBuffer = new GraphicsBuffer(
-                    GraphicsBuffer.Target.Structured,
-                    AmbientProbeCoefficientCount,
-                    AmbientProbeScratchStride);
-            }
-        }
-
-        private void RequestDebugReadback(CommandBuffer cmd, GraphicsBuffer activeBuffer, bool useDefault)
-        {
-#if UNITY_EDITOR
-            if (!EnableAmbientProbeDebugReadback
-                || cmd == null
-                || activeBuffer == null
-                || m_DebugReadbackPending)
-            {
-                return;
-            }
-
-            var debugSkyHash = useDefault ? int.MinValue : m_ConvolvedSkyHash;
-            if (m_DebugReadbackSkyHash == debugSkyHash)
-                return;
-
-            m_DebugReadbackPending = true;
-            m_DebugReadbackPendingSkyHash = debugSkyHash;
-            cmd.RequestAsyncReadback(activeBuffer, m_DebugReadbackCompletedCallback);
-#endif
-        }
-
-        private void OnDebugReadbackCompleted(AsyncGPUReadbackRequest request)
-        {
-#if UNITY_EDITOR
-            m_DebugReadbackPending = false;
-            var skyHash = m_DebugReadbackPendingSkyHash;
-            m_DebugReadbackPendingSkyHash = int.MinValue;
-            if (request.hasError)
-                return;
-
-            var data = request.GetData<Vector4>();
-            if (data.Length > 0)
-                m_DebugReadbackSkyHash = skyHash;
-#endif
         }
 
         private static ProfilingSampler GetConvolutionSampler(AmbientProbeConvolutionRebuildReason reason)

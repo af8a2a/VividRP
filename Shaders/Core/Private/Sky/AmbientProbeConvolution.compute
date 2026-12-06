@@ -8,15 +8,8 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Sampling/Sampling.hlsl"
 
 #pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
-// Regular ambient probe convolution
-// Always use mips and output separate diffuse buffer.
-// Volumetric output as an option
-#pragma kernel AmbientProbeConvolutionDiffuse KERNEL_NAME=AmbientProbeConvolutionDiffuse OUTPUT_DIFFUSE
-#pragma kernel AmbientProbeConvolutionVolumetric KERNEL_NAME=AmbientProbeConvolutionVolumetric OUTPUT_VOLUMETRIC
-#pragma kernel AmbientProbeConvolutionDiffuseVolumetric KERNEL_NAME=AmbientProbeConvolutionDiffuseVolumetric OUTPUT_VOLUMETRIC OUTPUT_DIFFUSE
-// Ambient probe convolution for clouds.
-// Does not output diffuse and volumetric buffer and does not use input texture mips.
-#pragma kernel AmbientProbeConvolutionClouds KERNEL_NAME=AmbientProbeConvolutionClouds NO_MIPS OUTPUT_CLOUDS
+// Ambient probe convolution: outputs both diffuse and volumetric SH buffers.
+#pragma kernel AmbientProbeConvolutionDiffuseVolumetric KERNEL_NAME=AmbientProbeConvolutionDiffuseVolumetric
  
 // Input Cubemap
 TEXTURECUBE(_AmbientProbeInputCubemap);
@@ -96,10 +89,6 @@ void KERNEL_NAME(uint dispatchThreadId : SV_DispatchThreadID)
     float2 u = Hammersley2d(dispatchThreadId, sampleCount);
     float3 n = SampleSphereUniform(u.x, u.y);
 
-#if defined(NO_MIPS)
-    // Sample once per thread
-    float4 value = SAMPLE_TEXTURECUBE_LOD(_AmbientProbeInputCubemap, sampler_LinearClamp, n, 0);
-#else
     // Grab the cubemap size
     float2 cubeSize;
     _AmbientProbeInputCubemap.GetDimensions(cubeSize.x, cubeSize.y);
@@ -118,7 +107,6 @@ void KERNEL_NAME(uint dispatchThreadId : SV_DispatchThreadID)
 
     // Sample once per thread
     float4 value = SAMPLE_TEXTURECUBE_LOD(_AmbientProbeInputCubemap, sampler_LinearClamp, n, mipLevel);
-#endif
     float3 inputScale = _AmbientProbeInputScale.w > 0.0f ? _AmbientProbeInputScale.rgb : 1.0f.xxx;
     value.rgb *= inputScale;
 
@@ -216,27 +204,16 @@ void KERNEL_NAME(uint dispatchThreadId : SV_DispatchThreadID)
             outputSHCoeffs[i] = outputSHCoeffs[i] * kSHBasisCoef[i % 9] * weight;
         }
 
-#if !defined(OUTPUT_CLOUDS)
         for (i = 0; i < SH_COEFF_COUNT; ++i)
         {
             // ClampedCosine * SH Coefficient used in Decode
             _AmbientProbeOutputBuffer[i] = outputSHCoeffs[i] * kClampedCosineCoefs[i % 9] * kSHBasisCoef[i % 9];
-        }
-#endif
-
-#if OUTPUT_DIFFUSE
-        for (i = 0; i < SH_COEFF_COUNT; ++i)
-        {
             _ScratchBuffer[i] = asuint(_AmbientProbeOutputBuffer[i]);
         }
 
         // Diffuse convolution packed to be ready for shader consumption
         PackSHFromScratchBuffer(_DiffuseAmbientProbeOutputBuffer);
-#endif
 
-#if OUTPUT_VOLUMETRIC || OUTPUT_CLOUDS
-
-        // Note: Code below could be optimize (lot of constant multiplication), but compiler may figure it out and this path is rarely executed, so prefer clean code.
         // Apply FogDimmer
         for (i = 0; i < SH_COEFF_COUNT; ++i)
         {
@@ -258,6 +235,5 @@ void KERNEL_NAME(uint dispatchThreadId : SV_DispatchThreadID)
         }
 
         PackSHFromScratchBuffer(_VolumetricAmbientProbeOutputBuffer);
-#endif
     }
 }

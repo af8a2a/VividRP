@@ -2,7 +2,6 @@ Shader "Hidden/VividRP/HDRISky"
 {
     Properties
     {
-        [NoScaleOffset] _DepthTexture("Depth", 2D) = "white" {}
         [NoScaleOffset] _SkyCubemap("Sky Cubemap", Cube) = "" {}
         [HDR] _SkyTint("Sky Tint", Color) = (1, 1, 1, 1)
         [HideInInspector] _SkyParam("Sky Param", Vector) = (0, 1, 0, 0)
@@ -13,8 +12,6 @@ Shader "Hidden/VividRP/HDRISky"
     #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
     #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/Sky/SkyUtils.hlsl"
-    TEXTURE2D_X_FLOAT(_DepthTexture);
-    SAMPLER(sampler_DepthTexture);
     TEXTURECUBE(_SkyCubemap);
     SAMPLER(sampler_SkyCubemap);
     float4 _SkyCubemap_HDR;
@@ -53,34 +50,6 @@ Shader "Hidden/VividRP/HDRISky"
 
     float3 GetSkyColor(float3 dir)
     {
-        #if defined(DISTORTION_PROCEDURAL) || defined(DISTORTION_FLOWMAP)
-        if (dir.y >= 0 || !_UpperHemisphere)
-        {
-            float2 alpha = frac(float2(_ScrollFactor, _ScrollFactor + 0.5)) - 0.5;
-
-        #ifdef DISTORTION_FLOWMAP
-        float3 tangent = normalize(cross(dir, float3(0.0, 1.0, 0.0)));
-        float3 bitangent = cross(tangent, dir);
-
-        float3 windDir = RotationUp(dir, _ScrollDirection);
-        float2 flow = SAMPLE_TEXTURE2D_LOD(_Flowmap, sampler_Flowmap, GetLatLongCoords(windDir, _UpperHemisphere), 0).rg * 2.0 - 1.0;
-
-        float3 dd = flow.x * tangent + flow.y * bitangent;
-        #else
-        float3 windDir = float3(_ScrollDirection.x, 0.0f, _ScrollDirection.y);
-        float3 dd = windDir * sin(dir.y * PI * 0.5);
-        #endif
-
-        // Sample twice
-        float3 color1 = DecodeHDREnvironment(SAMPLE_TEXTURECUBE_LOD(_Cubemap, sampler_Cubemap, dir + alpha.x * dd, 0), _Cubemap_HDR);
-        float3 color2 = DecodeHDREnvironment(SAMPLE_TEXTURECUBE_LOD(_Cubemap, sampler_Cubemap, dir + alpha.y * dd, 0), _Cubemap_HDR);
-
-        // Blend color samples
-        return lerp(color1, color2, abs(2.0 * alpha.x));
-        }
-        else
-        #endif
-
         return DecodeHDREnvironment(SAMPLE_TEXTURECUBE_LOD(_SkyCubemap, sampler_SkyCubemap, dir, 0), _SkyCubemap_HDR);
     }
 

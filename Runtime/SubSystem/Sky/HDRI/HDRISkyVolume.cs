@@ -48,16 +48,6 @@ namespace VividRP.Runtime
             return skyCubemap.value != null ? skyCubemap.value : GetDefaultSkyCubemap();
         }
 
-        public bool HasSkyCubemap()
-        {
-            return GetSkyCubemapOrDefault() != null;
-        }
-
-        internal static float ResolveExposureMultiplier(float exposureStops)
-        {
-            return Mathf.Pow(2f, exposureStops);
-        }
-
         private void EnsureDefaultSkyCubemapAssigned()
         {
             if (skyCubemap == null)

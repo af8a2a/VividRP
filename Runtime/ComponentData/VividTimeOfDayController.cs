@@ -202,7 +202,7 @@ namespace VividRP.Runtime
         [Tooltip("Optional existing Volume to drive instead of the auto-managed TOD override Volume.")]
         public Volume overrideVolume;
 
-        [Tooltip("Synchronize PhysicallyBasedSkyVolume atmosphere overrides (exposure, aerosol, horizon/zenith tint).")]
+        [Tooltip("Synchronize VividSkyAtmosphere overrides (exposure, aerosol, horizon/zenith tint).")]
         public bool syncAtmosphereOverrides = true;
 
         [Tooltip("Optional reusable Time-of-Day Profile asset. When assigned, its keyframes override the inline keyframes below.")]
@@ -217,7 +217,6 @@ namespace VividRP.Runtime
         private VolumeProfile m_CachedProfile;
         private AutoExposure m_AutoExposure;
         private LocalExposure m_LocalExposure;
-        private PhysicallyBasedSkyVolume m_SkyVolume;
         private WhiteBalance m_WhiteBalance;
         private ColorAdjustments m_ColorAdjustments;
         private Bloom m_Bloom;
@@ -856,7 +855,6 @@ namespace VividRP.Runtime
             if (m_CachedProfile == activeProfile
                 && m_AutoExposure != null
                 && m_LocalExposure != null
-                && m_SkyVolume != null
                 && m_WhiteBalance != null
                 && m_ColorAdjustments != null
                 && m_Bloom != null)
@@ -874,11 +872,6 @@ namespace VividRP.Runtime
             if (!activeProfile.TryGet(out m_LocalExposure))
             {
                 m_LocalExposure = activeProfile.Add<LocalExposure>(false);
-            }
-
-            if (!activeProfile.TryGet(out m_SkyVolume))
-            {
-                m_SkyVolume = activeProfile.Add<PhysicallyBasedSkyVolume>(false);
             }
 
             if (!activeProfile.TryGet(out m_WhiteBalance))
@@ -1092,22 +1085,6 @@ namespace VividRP.Runtime
                     1.0f);
                 // Map HDRP zenith aerosol opacity (~0.012 default) smoothly to UE5 mieScatteringScale (~0.003996 default).
                 ueAtmosphere.mieScatteringScale = Mathf.Clamp(k.aerosolDensity * 0.333f, 0.0005f, 0.05f);
-            }
-
-            if (m_SkyVolume != null)
-            {
-                m_SkyVolume.active = syncAtmosphereOverrides && ueAtmosphere == null;
-                if (syncAtmosphereOverrides && ueAtmosphere == null)
-                {
-                    m_SkyVolume.exposure.overrideState = true;
-                    m_SkyVolume.exposure.value = k.skyExposure;
-                    m_SkyVolume.aerosolDensity.overrideState = true;
-                    m_SkyVolume.aerosolDensity.value = k.aerosolDensity;
-                    m_SkyVolume.horizonTint.overrideState = true;
-                    m_SkyVolume.horizonTint.value = k.horizonTint;
-                    m_SkyVolume.zenithTint.overrideState = true;
-                    m_SkyVolume.zenithTint.value = k.zenithTint;
-                }
             }
 
             if (m_WhiteBalance != null)

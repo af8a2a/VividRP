@@ -591,12 +591,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DeferredDebugView.Dispose();
         }
 
-        internal static Vector4 BuildSkyTextureParams(Texture skyCubemap, float intensityMultiplier, float rotation)
-        {
-            var maxMip = skyCubemap != null ? Mathf.Max(0, skyCubemap.mipmapCount - 1) : 0;
-            return BuildSkyTextureParams(maxMip, intensityMultiplier, rotation, skyCubemap != null);
-        }
-
         internal static Vector4 BuildSkyTextureParams(int maxMip, float intensityMultiplier, float rotation, bool enabled)
         {
             return new Vector4(
@@ -604,16 +598,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 rotation,
                 Mathf.Max(0, maxMip),
                 enabled ? 1f : 0f);
-        }
-
-        internal static Vector4 BuildSkyIblParams(Texture skyCubemap, float intensityMultiplier, float rotation)
-        {
-            return BuildSkyTextureParams(skyCubemap, intensityMultiplier, rotation);
-        }
-
-        internal static Vector4 BuildSkyIblParams(int maxMip, float intensityMultiplier, float rotation, bool enabled)
-        {
-            return BuildSkyTextureParams(maxMip, intensityMultiplier, rotation, enabled);
         }
 
         private void BindSharedParameters(ComputePassContext context,ComputeCommandBuffer cmd, int kernel)

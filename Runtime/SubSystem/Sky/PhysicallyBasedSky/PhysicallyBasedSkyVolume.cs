@@ -184,47 +184,6 @@ namespace VividRP.Runtime
             return SkyIntensityUtility.GetExposureMultiplier(exposure.value);
         }
 
-        public override int GetHashCode()
-        {
-            unchecked
-            {
-                var hash = GetPrecomputationHashCode();
-                hash = hash * 23 + renderingMode.GetHashCode();
-                hash = hash * 23 + material.GetHashCode();
-                hash = hash * 23 + planetRotation.GetHashCode();
-                if (groundColorTexture.value != null)
-                    hash = hash * 23 + groundColorTexture.GetHashCode();
-                if (groundEmissionTexture.value != null)
-                    hash = hash * 23 + groundEmissionTexture.GetHashCode();
-                hash = hash * 23 + groundEmissionMultiplier.GetHashCode();
-                hash = hash * 23 + spaceRotation.GetHashCode();
-                if (spaceEmissionTexture.value != null)
-                    hash = hash * 23 + spaceEmissionTexture.GetHashCode();
-                hash = hash * 23 + spaceEmissionMultiplier.GetHashCode();
-                hash = hash * 23 + colorSaturation.GetHashCode();
-                hash = hash * 23 + alphaSaturation.GetHashCode();
-                hash = hash * 23 + alphaMultiplier.GetHashCode();
-                hash = hash * 23 + horizonTint.GetHashCode();
-                hash = hash * 23 + zenithTint.GetHashCode();
-                hash = hash * 23 + horizonZenithShift.GetHashCode();
-                hash = hash * 23 + exposure.GetHashCode();
-                hash = hash * 23 + renderSunDisk.GetHashCode();
-                hash = hash * 23 + sunDiskSize.GetHashCode();
-                hash = hash * 23 + enableHeightFog.GetHashCode();
-                hash = hash * 23 + fogBaseHeight.GetHashCode();
-                hash = hash * 23 + fogDensity.GetHashCode();
-                hash = hash * 23 + fogMaxDistance.GetHashCode();
-                return hash;
-            }
-        }
-
-        internal bool IsHeightFogActive()
-        {
-            return enableHeightFog.value
-                && fogDensity.value > 0.0f
-                && fogMaxDistance.value > 0.0f;
-        }
-
         internal float GetAirScaleHeight()
         {
             return type.value == PhysicallyBasedSkyModel.Custom
@@ -314,37 +273,6 @@ namespace VividRP.Runtime
             return type.value == PhysicallyBasedSkyModel.Custom
                 ? ozoneMinimumAltitude.value
                 : DefaultOzoneMinimumAltitude;
-        }
-
-        internal int GetPrecomputationHashCode()
-        {
-            unchecked
-            {
-                var hash = 17;
-                hash = hash * 23 + type.GetHashCode();
-                hash = hash * 23 + atmosphericScattering.GetHashCode();
-                hash = hash * 23 + planetRadius.GetHashCode();
-                hash = hash * 23 + groundTint.GetHashCode();
-                hash = hash * 23 + airMaximumAltitude.GetHashCode();
-                hash = hash * 23 + airDensityR.GetHashCode();
-                hash = hash * 23 + airDensityG.GetHashCode();
-                hash = hash * 23 + airDensityB.GetHashCode();
-                hash = hash * 23 + airTint.GetHashCode();
-                hash = hash * 23 + aerosolMaximumAltitude.GetHashCode();
-                hash = hash * 23 + aerosolDensity.GetHashCode();
-                hash = hash * 23 + aerosolTint.GetHashCode();
-                hash = hash * 23 + aerosolAnisotropy.GetHashCode();
-                hash = hash * 23 + ozoneDensityDimmer.GetHashCode();
-                hash = hash * 23 + ozoneMinimumAltitude.GetHashCode();
-                hash = hash * 23 + ozoneLayerWidth.GetHashCode();
-                return hash;
-            }
-        }
-
-        internal float GetAtmosphereRadius()
-        {
-            var ozoneTop = GetOzoneLayerMinimumAltitude() + GetOzoneLayerWidth();
-            return planetRadius.value + Mathf.Max(GetMaximumAltitude(), ozoneTop);
         }
 
         internal static float ScaleHeightFromLayerDepth(float depth)

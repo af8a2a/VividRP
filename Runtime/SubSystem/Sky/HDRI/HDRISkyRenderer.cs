@@ -1,10 +1,11 @@
+using System;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace VividRP.Runtime
 {
-    internal sealed class HDRISkyRenderer : ISkyRenderer
+    internal sealed class HDRISkyRenderer : IDisposable
     {
         private enum AmbientProbeRebuildReason
         {
@@ -39,13 +40,6 @@ namespace VividRP.Runtime
         private float m_RenderRotation;
         private Rect m_RenderViewport;
         private bool m_ShouldRenderSky;
-        private bool m_HasPendingAmbientProbeBake;
-
-        public SkyType Type => SkyType.HDRI;
-
-        public bool HasPendingBake =>
-            m_HasPendingAmbientProbeBake
-            || (m_AmbientProbeCubemap != null && !m_AmbientProbeCubemap.IsCreated());
 
         public void Build(VividRPCoreResources resources)
         {
@@ -57,88 +51,6 @@ namespace VividRP.Runtime
 
             m_Material = CoreUtils.CreateEngineMaterial(shader);
             m_AmbientProbeBakingPass = m_Material.FindPass("HDRISkyBaking");
-        }
-
-        public bool IsActive()
-        {
-            return GetSkyCubemap() != null;
-        }
-
-        public int GetSkyHash(in SkyRendererContext context)
-        {
-            var sky = VividVolumeManagerUtility.GetHDRISkyVolume();
-            var cubemap = GetSkyCubemap();
-            var intensityMultiplier = ResolveSkyIntensityMultiplier(sky);
-            var rotation = sky?.rotation.value ?? 0.0f;
-
-            unchecked
-            {
-                var hash = 17;
-                hash = AppendHash(hash, GetTextureEntityHash(cubemap));
-                hash = AppendHash(hash, SkyManager.GetSkyTextureContentHash(cubemap));
-                hash = AppendHash(hash, Color.white.GetHashCode());
-                hash = AppendHash(hash, intensityMultiplier);
-                hash = AppendHash(hash, rotation);
-                hash = AppendHash(hash, 16);
-                return hash;
-            }
-        }
-
-        public void UpdateFrameResources(in SkyRendererContext context, VividSkyData skyData, CommandBuffer cmd)
-        {
-        }
-
-        public void Update(in SkyRendererContext context, VividSkyData skyData, CommandBuffer cmd, int skyHash, bool forceRebuild)
-        {
-            if (skyData == null)
-                return;
-
-            var sky = VividVolumeManagerUtility.GetHDRISkyVolume();
-            var cubemap = GetSkyCubemap();
-            if (cubemap == null)
-            {
-                m_HasPendingAmbientProbeBake = false;
-                skyData.Reset();
-                return;
-            }
-
-            var intensityMultiplier = ResolveSkyIntensityMultiplier(sky);
-            var rotation = sky?.rotation.value ?? 0.0f;
-            skyData.activeSkyType = SkyType.HDRI;
-            skyData.specularCubemap = cubemap;
-            skyData.tint = Color.white;
-            skyData.exposure = intensityMultiplier;
-            skyData.rotation = rotation;
-            skyData.skyContentHash = SkyManager.GetSkyTextureContentHash(cubemap);
-            var generatedCubemapResolution = 16;
-            var ambientProbeRebuildReason = ResolveAmbientProbeRebuildReason(skyHash, generatedCubemapResolution);
-            if (forceRebuild && ambientProbeRebuildReason == AmbientProbeRebuildReason.None)
-                ambientProbeRebuildReason = AmbientProbeRebuildReason.ParametersChanged;
-            if (ambientProbeRebuildReason != AmbientProbeRebuildReason.None && CanBakeAmbientProbe() && cmd != null)
-            {
-                EnsureAmbientProbeCubemap(generatedCubemapResolution);
-                using (new ProfilingScope(cmd, GetAmbientProbeRebuildSampler(ambientProbeRebuildReason)))
-                {
-                    if (RebuildAmbientProbeCubemap(cmd, cubemap, skyData.tint, skyData.exposure, skyData.rotation))
-                        m_AmbientProbeSkyHash = skyHash;
-                }
-            }
-
-            var useBakedAmbientProbe = CanBakeAmbientProbe()
-                && m_AmbientProbeCubemap != null
-                && m_AmbientProbeCubemap.IsCreated()
-                && m_AmbientProbeSkyHash == skyHash;
-            m_HasPendingAmbientProbeBake =
-                !useBakedAmbientProbe
-                && m_Material != null
-                && m_AmbientProbeBakingPass >= 0;
-
-            skyData.ambientProbeCubemap = useBakedAmbientProbe ? m_AmbientProbeCubemap : cubemap;
-            skyData.ambientProbeTint = useBakedAmbientProbe ? Color.white : skyData.tint;
-            skyData.ambientProbeExposure = useBakedAmbientProbe ? 1.0f : skyData.exposure;
-            skyData.ambientProbeRotation = useBakedAmbientProbe ? 0.0f : skyData.rotation;
-            skyData.skyHash = skyHash;
-            skyData.ambientProbeHash = skyHash;
         }
 
         internal void UpdateFromSpecifiedCubemap(
@@ -156,7 +68,6 @@ namespace VividRP.Runtime
             var resolvedCubemap = cubemap != null ? cubemap : HDRISkyVolume.GetDefaultSkyCubemap();
             if (resolvedCubemap == null)
             {
-                m_HasPendingAmbientProbeBake = false;
                 skyData.Reset();
                 return;
             }
@@ -208,10 +119,6 @@ namespace VividRP.Runtime
                 && m_AmbientProbeCubemap != null
                 && m_AmbientProbeCubemap.IsCreated()
                 && m_AmbientProbeSkyHash == skyHash;
-            m_HasPendingAmbientProbeBake =
-                !useBakedAmbientProbe
-                && m_Material != null
-                && m_AmbientProbeBakingPass >= 0;
 
             skyData.ambientProbeCubemap = useBakedAmbientProbe ? m_AmbientProbeCubemap : resolvedCubemap;
             skyData.ambientProbeTint = useBakedAmbientProbe ? Color.white : safeTint;
@@ -221,20 +128,16 @@ namespace VividRP.Runtime
             skyData.ambientProbeHash = skyHash;
         }
 
-        public void PrepareSkyRendering(
-            in SkyRendererContext context,
+        internal void PrepareSkyRendering(
+            VividCameraData cameraData,
             VividSkyData skyData,
             RenderGraphTexture colorTarget,
-            RenderGraphTexture depthTexture,
-            RenderGraphTexture skyViewLut,
-            RenderGraphTexture directionalShadowTexture,
-            RenderGraphTexture csmShadowAtlas,
-            bool hasConnectedCSMShadowAtlas)
+            RenderGraphTexture depthTexture)
         {
             m_ColorTarget = colorTarget;
             m_DepthTexture = depthTexture;
-            m_PixelCoordToViewDirMatrix = context.cameraData?.GetPixelCoordToViewDirWSMatrix() ?? Matrix4x4.identity;
-            m_RenderViewport = ResolveRenderViewport(context.cameraData, colorTarget);
+            m_PixelCoordToViewDirMatrix = cameraData?.GetPixelCoordToViewDirWSMatrix() ?? Matrix4x4.identity;
+            m_RenderViewport = ResolveRenderViewport(cameraData, colorTarget);
             m_ShouldRenderSky = m_Material != null
                                 && skyData != null
                                 && skyData.activeSkyType == SkyType.HDRI
@@ -294,7 +197,6 @@ namespace VividRP.Runtime
 
             m_AmbientProbeBakingPass = -1;
             m_AmbientProbeSkyHash = 0;
-            m_HasPendingAmbientProbeBake = false;
             m_ColorTarget = null;
             m_DepthTexture = null;
             m_RenderCubemap = null;
@@ -303,12 +205,6 @@ namespace VividRP.Runtime
             m_RenderRotation = 0.0f;
             m_RenderViewport = default;
             m_ShouldRenderSky = false;
-        }
-
-        private static Cubemap GetSkyCubemap()
-        {
-            return VividVolumeManagerUtility.GetHDRISkyVolume()?.GetSkyCubemapOrDefault()
-                   ?? HDRISkyVolume.GetDefaultSkyCubemap();
         }
 
         private bool CanBakeAmbientProbe()
@@ -423,11 +319,6 @@ namespace VividRP.Runtime
                 height = Mathf.Max(1, Screen.height);
 
             return new Rect(0.0f, 0.0f, width, height);
-        }
-
-        private static float ResolveSkyIntensityMultiplier(HDRISkyVolume sky)
-        {
-            return sky != null ? sky.GetIntensityFromSettings() : 1.0f;
         }
 
         private static int GetTextureEntityHash(Texture texture)

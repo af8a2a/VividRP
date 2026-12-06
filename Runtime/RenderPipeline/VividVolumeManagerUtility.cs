@@ -80,11 +80,6 @@ namespace VividRP.Runtime
                 && autoExposure.UpgradeUnrealDefaultProfileValuesIfNeeded();
         }
 
-        internal static HDRISkyVolume GetHDRISkyVolume()
-        {
-            return VolumeManager.instance.stack?.GetComponent<HDRISkyVolume>();
-        }
-
         internal static SkySettingsVolume GetSkySettingsVolume()
         {
             return VolumeManager.instance.stack?.GetComponent<SkySettingsVolume>();

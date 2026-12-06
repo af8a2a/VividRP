@@ -37,15 +37,6 @@ namespace VividRP.Runtime
         Multiplier,
     }
 
-    [Serializable]
-    public sealed class SkyIntensityParameter : VolumeParameter<SkyIntensityMode>
-    {
-        public SkyIntensityParameter(SkyIntensityMode value, bool overrideState = false)
-            : base(value, overrideState)
-        {
-        }
-    }
-
     internal static class SkyIntensityUtility
     {
         internal static float GetExposureMultiplier(float exposureValue)
@@ -83,7 +74,6 @@ namespace VividRP.Runtime
     public sealed class SkySettingsVolume : VolumeComponent
     {
         internal const float DefaultEarthRadius = 6.3781f * 1000000.0f;
-        internal const int DefaultSkyTextureResolution = 1024;
         internal const int DefaultSkyReflectionResolution = 256;
 
         public EnumParameter<SkyType> skyType = new(SkyType.HDRI);
@@ -121,59 +111,12 @@ namespace VividRP.Runtime
             return settings?.centerMode?.value ?? PlanetMode.Automatic;
         }
 
-        internal static bool GetIncludeSunInBaking(SkySettingsVolume settings = null)
-        {
-            return settings?.includeSunInBaking?.value ?? false;
-        }
-
         internal static Vector3 GetPlanetCenter(SkySettingsVolume settings = null, float planetRadius = DefaultEarthRadius)
         {
             if (GetPlanetCenterMode(settings) == PlanetMode.Manual)
                 return settings?.planetCenter?.value ?? new Vector3(0.0f, -planetRadius, 0.0f);
 
             return new Vector3(0.0f, -planetRadius, 0.0f);
-        }
-
-
-        internal static int GetGeneratedCubemapViewSampleCount(SkySettingsVolume settings = null)
-        {
-            var quality = settings?.generatedCubemapQuality?.value ?? SkyGeneratedCubemapQuality.PlatformDefault;
-            return quality switch
-            {
-                SkyGeneratedCubemapQuality.Low => 8,
-                SkyGeneratedCubemapQuality.High => 16,
-                SkyGeneratedCubemapQuality.Ultra => 24,
-                _ => 12
-            };
-        }
-
-        internal static int GetGeneratedCubemapLightSampleCount(SkySettingsVolume settings = null)
-        {
-            var quality = settings?.generatedCubemapQuality?.value ?? SkyGeneratedCubemapQuality.PlatformDefault;
-            return quality switch
-            {
-                SkyGeneratedCubemapQuality.Low => 4,
-                SkyGeneratedCubemapQuality.High => 8,
-                SkyGeneratedCubemapQuality.Ultra => 12,
-                _ => 6
-            };
-        }
-
-        internal static int GetGeneratedCubemapResolution(SkySettingsVolume settings = null)
-        {
-            var quality = settings?.generatedCubemapQuality?.value ?? SkyGeneratedCubemapQuality.PlatformDefault;
-            return quality switch
-            {
-                SkyGeneratedCubemapQuality.Low => 16,
-                SkyGeneratedCubemapQuality.High => 64,
-                SkyGeneratedCubemapQuality.Ultra => 128,
-                _ => 32
-            };
-        }
-
-        internal static int GetSkyTextureResolution(SkySettingsVolume settings = null)
-        {
-            return DefaultSkyTextureResolution;
         }
 
         internal static int GetSkyReflectionResolution(SkySettingsVolume settings = null)
@@ -193,7 +136,6 @@ namespace VividRP.Runtime
     internal readonly struct SkyPlanet
     {
         private const float MinimumPlanetRadius = 1000.0f;
-        private const float MinimumCameraAltitude = 1.0f;
 
         internal SkyPlanet(float radius, Vector3 center, RenderingSpace renderingSpace)
         {
@@ -231,45 +173,6 @@ namespace VividRP.Runtime
         internal Vector4 GetPlanetCenterRadius()
         {
             return new Vector4(center.x, center.y, center.z, radius);
-        }
-
-        internal Vector4 GetPlanetUpAltitude(Vector3 cameraPositionWS)
-        {
-            var cameraToPlanetCenter = cameraPositionWS - center;
-            if (cameraToPlanetCenter.sqrMagnitude <= 1e-6f)
-                cameraToPlanetCenter = Vector3.up * (radius + MinimumCameraAltitude);
-
-            var radialDistance = cameraToPlanetCenter.magnitude;
-            var planetUp = cameraToPlanetCenter / radialDistance;
-            var altitude = radialDistance - radius;
-
-            return new Vector4(planetUp.x, planetUp.y, planetUp.z, altitude);
-        }
-
-        internal Vector3 GetCameraPositionPS(Vector3 cameraPositionWS)
-        {
-            var planetUpAltitude = GetPlanetUpAltitude(cameraPositionWS);
-            var cameraPositionPS = cameraPositionWS - center;
-            if (planetUpAltitude.w < MinimumCameraAltitude)
-            {
-                var planetUp = new Vector3(planetUpAltitude.x, planetUpAltitude.y, planetUpAltitude.z);
-                cameraPositionPS -= (planetUpAltitude.w - MinimumCameraAltitude) * planetUp;
-            }
-
-            return cameraPositionPS;
-        }
-
-        internal int ComputeHashCode()
-        {
-            unchecked
-            {
-                var hash = 17;
-                hash = hash * 23 + radius.GetHashCode();
-                hash = hash * 23 + renderingSpace.GetHashCode();
-                if (renderingSpace != RenderingSpace.Camera)
-                    hash = hash * 23 + center.GetHashCode();
-                return hash;
-            }
         }
 
         private static Vector3 ResolveCenter(

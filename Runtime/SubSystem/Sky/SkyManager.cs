@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -7,10 +6,11 @@ namespace VividRP.Runtime
 {
     internal sealed class SkyManager : VividSubsystem<SkyManager>
     {
+        private const int DefaultSkyReflectionResolution = 128;
         private static readonly int SkyTextureId = Shader.PropertyToID("_SkyTexture");
         private static readonly int SkyTextureTintId = Shader.PropertyToID("_SkyTextureTint");
         private static readonly int SkyTextureParamsId = Shader.PropertyToID("_SkyTextureParams");
-        private static readonly Dictionary<SkyType, ISkyRenderer> s_Renderers = new(new SkyTypeComparer());
+        private static readonly HDRISkyRenderer s_HdriSkyRenderer = new();
         private static readonly VividSkyData s_CachedSkyData = new();
         private static readonly SkyAmbientProbeConvolution s_AmbientProbeConvolution = new();
         private static readonly SkySpecularCache s_SpecularCache = new();
@@ -19,9 +19,8 @@ namespace VividRP.Runtime
         private const bool ForceAmbientProbeConvolutionEveryFrame = true;
 
         private static bool s_UpdateRequested;
-        private static float s_LastUpdateTime;
-        private static ISkyRenderer s_ActiveRenderer;
-        private static ISkyRenderer s_PendingSkyRenderer;
+        private static bool s_ActiveHdriBackground;
+        private static bool s_PendingHdriBackground;
         private static Camera s_PendingSkyCamera;
         private static int s_SkyUpdateVersion;
         private static int s_PendingSkyUpdateVersion = -1;
@@ -38,16 +37,15 @@ namespace VividRP.Runtime
         protected override void OnInitialize()
         {
             var resources = PipelineResourceManager.Get<VividRPCoreResources>();
-            RegisterRenderer(new HDRISkyRenderer(), resources);
+            s_HdriSkyRenderer.Build(resources);
             s_AmbientProbeConvolution.Build(resources);
             s_SpecularCache.Build(resources);
             s_SkyAtmosphereSystem.Build(resources);
             s_FogSystem.Build(resources);
             s_CachedSkyData.Reset();
-            s_LastUpdateTime = float.NegativeInfinity;
             s_UpdateRequested = false;
-            s_ActiveRenderer = null;
-            s_PendingSkyRenderer = null;
+            s_ActiveHdriBackground = false;
+            s_PendingHdriBackground = false;
             s_PendingSkyCamera = null;
             s_SkyUpdateVersion = 0;
             s_PendingSkyUpdateVersion = -1;
@@ -61,19 +59,15 @@ namespace VividRP.Runtime
 
         protected override void OnDeinitialize()
         {
-            foreach (var renderer in s_Renderers.Values)
-                renderer.Dispose();
-
+            s_HdriSkyRenderer.Dispose();
             s_AmbientProbeConvolution.Cleanup();
             s_SpecularCache.Dispose();
             s_SkyAtmosphereSystem.Dispose();
             s_FogSystem.Dispose();
-            s_Renderers.Clear();
             s_CachedSkyData.Reset();
-            s_LastUpdateTime = float.NegativeInfinity;
             s_UpdateRequested = false;
-            s_ActiveRenderer = null;
-            s_PendingSkyRenderer = null;
+            s_ActiveHdriBackground = false;
+            s_PendingHdriBackground = false;
             s_PendingSkyCamera = null;
             s_SkyUpdateVersion = 0;
             s_PendingSkyUpdateVersion = -1;
@@ -204,7 +198,7 @@ namespace VividRP.Runtime
                 skyData.Reset();
 
                 s_SkyUpdateVersion++;
-                s_PendingSkyRenderer = null;
+                s_PendingHdriBackground = false;
                 s_PendingSkyCamera = null;
                 s_PendingSkyUpdateVersion = -1;
                 s_PendingUeAtmosData = null;
@@ -233,7 +227,7 @@ namespace VividRP.Runtime
             // Breaking UE5 cutover: scenes without VividSkyAtmosphere / VividSkyLight do not fall back
             // to deprecated legacy HDRP Volumes. Use Tools/VividRP/Environment/Migrate Legacy Sky & Fog to UE5 Components.
             s_UsingUeSkyEnvironment = false;
-            s_ActiveRenderer = null;
+            s_ActiveHdriBackground = false;
             if (frameData.Contains<VividSkyAtmosphereFrameData>())
                 frameData.Get<VividSkyAtmosphereFrameData>().Reset();
 
@@ -266,11 +260,7 @@ namespace VividRP.Runtime
         internal static bool PrepareSkyInjection(
             ContextContainer frameData,
             RenderGraphTexture colorTarget,
-            RenderGraphTexture depthTexture,
-            RenderGraphTexture skyViewLut,
-            RenderGraphTexture directionalShadowTexture,
-            RenderGraphTexture csmShadowAtlas,
-            bool hasConnectedCSMShadowAtlas)
+            RenderGraphTexture depthTexture)
         {
             if (frameData == null)
                 return false;
@@ -301,33 +291,23 @@ namespace VividRP.Runtime
                 s_PendingUeAtmosData = ueAtmosData;
                 s_PendingUeAtmosDepth = depthTexture;
                 s_PendingUeAtmosViewport = ResolveInjectionViewport(cameraData, colorTarget);
-                s_PendingSkyRenderer = null;
+                s_PendingHdriBackground = false;
                 s_PendingSkyCamera = camera;
                 s_PendingSkyUpdateVersion = s_SkyUpdateVersion;
                 return true;
             }
 
-            if (s_ActiveRenderer == null)
+            if (!s_ActiveHdriBackground)
                 return false;
 
             var skyData = frameData.GetOrCreate<VividSkyData>();
-            if (skyData.activeSkyType == SkyType.None)
+            if (skyData.activeSkyType != SkyType.HDRI)
                 return false;
 
-            var context = BuildRendererContext(frameData, cameraData, skyData.activeSkyType);
-            s_ActiveRenderer.PrepareSkyRendering(
-                context,
-                skyData,
-                colorTarget,
-                depthTexture,
-                skyViewLut,
-                directionalShadowTexture,
-                csmShadowAtlas,
-                hasConnectedCSMShadowAtlas);
-
+            s_HdriSkyRenderer.PrepareSkyRendering(cameraData, skyData, colorTarget, depthTexture);
             s_PendingUeAtmosData = null;
             s_PendingUeAtmosDepth = null;
-            s_PendingSkyRenderer = s_ActiveRenderer;
+            s_PendingHdriBackground = true;
             s_PendingSkyCamera = camera;
             s_PendingSkyUpdateVersion = s_SkyUpdateVersion;
             return true;
@@ -348,11 +328,11 @@ namespace VividRP.Runtime
                 return;
             }
 
-            if (s_PendingSkyRenderer == null)
+            if (!s_PendingHdriBackground)
                 return;
 
-            s_PendingSkyRenderer.RenderSky(context);
-            s_PendingSkyRenderer = null;
+            s_HdriSkyRenderer.RenderSky(context);
+            s_PendingHdriBackground = false;
         }
 
         internal static RTHandle GetSpecularCubemapHandle()
@@ -437,43 +417,6 @@ namespace VividRP.Runtime
                 PassRecorder.ImportTexture(texture, handle);
         }
 
-        private static void RegisterRenderer(ISkyRenderer renderer, VividRPCoreResources resources)
-        {
-            renderer.Build(resources);
-            s_Renderers[renderer.Type] = renderer;
-        }
-
-        private static SkyRendererContext BuildRendererContext(
-            ContextContainer frameData,
-            VividCameraData cameraData,
-            SkyType skyType)
-        {
-            if (skyType != SkyType.PhysicallyBased)
-                return new SkyRendererContext(cameraData, null);
-
-            var exposureData = frameData.Contains<VividExposureData>()
-                ? frameData.Get<VividExposureData>()
-                : null;
-
-            return new SkyRendererContext(
-                cameraData,
-                frameData.GetOrCreate<VividLightData>(),
-                exposureData);
-        }
-
-        private sealed class SkyTypeComparer : IEqualityComparer<SkyType>
-        {
-            public bool Equals(SkyType x, SkyType y)
-            {
-                return x == y;
-            }
-
-            public int GetHashCode(SkyType obj)
-            {
-                return (int)obj;
-            }
-        }
-
         private static bool ShouldUpdateGlobalSkyEnvironment(VividCameraData cameraData)
         {
             var camera = cameraData?.camera;
@@ -501,7 +444,7 @@ namespace VividRP.Runtime
             VividSkyData skyData)
         {
             s_UsingUeSkyEnvironment = true;
-            s_ActiveRenderer = null;
+            s_ActiveHdriBackground = false;
 
             var forceRebuild = s_UpdateRequested;
             VividSkyAtmosphereFrameData atmosData = null;
@@ -518,24 +461,17 @@ namespace VividRP.Runtime
             var useSpecifiedCubemap = ueSkyLight != null && ueSkyLight.sourceType == VividSkyLightSourceType.SpecifiedCubemap;
             if (useSpecifiedCubemap)
             {
-                if (s_Renderers.TryGetValue(SkyType.HDRI, out var baseRenderer) && baseRenderer is HDRISkyRenderer hdriRenderer)
-                {
-                    hdriRenderer.UpdateFromSpecifiedCubemap(
-                        cmd,
-                        ueSkyLight.cubemap,
-                        ueSkyLight.lightColor.linear,
-                        ueSkyLight.intensity,
-                        ueSkyLight.sourceCubemapAngleDeg,
-                        s_CachedSkyData,
-                        forceRebuild);
+                s_HdriSkyRenderer.UpdateFromSpecifiedCubemap(
+                    cmd,
+                    ueSkyLight.cubemap,
+                    ueSkyLight.lightColor.linear,
+                    ueSkyLight.intensity,
+                    ueSkyLight.sourceCubemapAngleDeg,
+                    s_CachedSkyData,
+                    forceRebuild);
 
-                    if (ueAtmosphere == null && ueSkyLight.renderCubemapAsSkyBackground)
-                        s_ActiveRenderer = hdriRenderer;
-                }
-                else
-                {
-                    s_CachedSkyData.Reset();
-                }
+                if (ueAtmosphere == null && ueSkyLight.renderCubemapAsSkyBackground)
+                    s_ActiveHdriBackground = true;
             }
             else if (atmosData != null && atmosData.isActive && atmosData.lutsReady)
             {
@@ -592,7 +528,6 @@ namespace VividRP.Runtime
                 s_CachedSkyData.Reset();
             }
 
-            s_LastUpdateTime = Time.realtimeSinceStartup;
             s_UpdateRequested = false;
 
             using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentMarker.Auto())
@@ -729,7 +664,7 @@ namespace VividRP.Runtime
         {
             var requestedResolution = skyLight != null
                 ? skyLight.GetClampedCubemapResolution()
-                : SkySettingsVolume.GetSkyReflectionResolution(VividVolumeManagerUtility.GetSkySettingsVolume());
+                : DefaultSkyReflectionResolution;
             return source != null
                 ? Mathf.Clamp(requestedResolution, 1, Mathf.Max(1, source.width))
                 : requestedResolution;

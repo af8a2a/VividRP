@@ -22,7 +22,6 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Name = "CSMShadowAtlas", Access = AccessFlags.Read)]
         private RenderGraphTexture m_CSMShadowAtlas;
 
-        private readonly RenderGraphTexture m_LocalCSMShadowAtlas;
         private bool m_ShouldInject;
         private ContextContainer m_FrameData;
         private VividFogFrameData m_UeFogData;
@@ -35,11 +34,10 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DepthTexture = RenderGraphTexture.CreateInput("CameraDepth", GraphicsFormat.None, DepthBits.Depth32);
             m_SkyViewLUT = RenderGraphTexture.CreateInput("SkyViewLUT", GraphicsFormat.R16G16B16A16_SFloat);
             m_DirectionalShadowTexture = RenderGraphTexture.CreateInput("DirectionalShadowTexture", GraphicsFormat.R16_SFloat);
-            m_LocalCSMShadowAtlas = RenderGraphTexture.CreateInput("CSMShadowAtlas", GraphicsFormat.None, DepthBits.Depth16);
-            m_LocalCSMShadowAtlas.desc.IsShadowMap = true;
-            m_LocalCSMShadowAtlas.desc.Dimension = TextureDimension.Tex2DArray;
-            m_LocalCSMShadowAtlas.desc.Slices = VividShadowData.MaxCascadeCount;
-            m_CSMShadowAtlas = m_LocalCSMShadowAtlas;
+            m_CSMShadowAtlas = RenderGraphTexture.CreateInput("CSMShadowAtlas", GraphicsFormat.None, DepthBits.Depth16);
+            m_CSMShadowAtlas.desc.IsShadowMap = true;
+            m_CSMShadowAtlas.desc.Dimension = TextureDimension.Tex2DArray;
+            m_CSMShadowAtlas.desc.Slices = VividShadowData.MaxCascadeCount;
         }
 
         public override void Create()
@@ -49,6 +47,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Dispose()
         {
+            m_FrameData = null;
+            m_UeFogData = null;
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -74,11 +74,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ShouldInject = SkyManager.PrepareSkyInjection(
                 frameData,
                 m_ColorTarget,
-                m_DepthTexture,
-                m_SkyViewLUT,
-                m_DirectionalShadowTexture,
-                m_CSMShadowAtlas,
-                !ReferenceEquals(m_CSMShadowAtlas, m_LocalCSMShadowAtlas));
+                m_DepthTexture);
         }
 
         public override void Record(UnsafePassContext context)

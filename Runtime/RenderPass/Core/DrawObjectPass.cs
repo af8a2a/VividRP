@@ -4,10 +4,11 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using VividRP.Runtime.VirtualShadowMap;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
-    public class DrawObjectPass : RasterPass, IDynamicPassResourceLayout
+    public class DrawObjectPass : RasterPass, IDynamicPassResourceLayout, IAllowGlobalStateModificationPass
     {
         public const int MaxColorAttachmentCount = 8;
 
@@ -15,6 +16,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly RenderGraphTexture m_DefaultDepthTarget;
         private readonly RenderGraphRenderList m_DefaultRenderList;
         private bool m_IsPassResourceLayoutDirty;
+        private VividShadowData m_ShadowData;
+        private bool m_VsmWorldSamplePrepared;
+        private TextureHandle m_VsmWorldPoolHandle;
 
         [RenderGraphResource(
             Name = "RenderList",
@@ -184,6 +188,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_DepthTarget.desc.Width = width;
                 m_DepthTarget.desc.Height = height;
             }
+
+            m_ShadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
+            m_VsmWorldSamplePrepared = VirtualShadowMapWorldSampleBinding.PrepareForPass(
+                this,
+                m_ShadowData,
+                out m_VsmWorldPoolHandle);
         }
 
         public override void Record(RasterPassContext context)
@@ -191,6 +201,11 @@ namespace VividRP.Runtime.RenderPass.Core
             if (m_RenderList == null || !m_RenderList.IsValid)
                 return;
 
+            VirtualShadowMapWorldSampleBinding.BindGlobal(
+                context.cmd,
+                m_ShadowData,
+                m_VsmWorldSamplePrepared,
+                m_VsmWorldPoolHandle);
             CoreUtils.DrawRendererList(context.cmd, m_RenderList);
         }
 

@@ -33,6 +33,48 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         internal const int ThinBrickWordCount = LevelCount * ThinBrickWordsPerLevel;
         internal const float DefaultVoxelSize = 0.125f;
 
+        internal static readonly Dictionary<EntityId, VividGlobalSdfCameraState> s_CommittedStates = new();
+
+        internal static void RecordCommittedState(Camera camera, VividGlobalSdfCameraState state)
+        {
+            if (camera == null || state == null || !state.Valid)
+                return;
+
+            s_CommittedStates[camera.GetEntityId()] = state;
+        }
+
+        internal static void UnregisterCommittedState(VividGlobalSdfCameraState state)
+        {
+            if (state == null || state.CommittedCameraId == EntityId.None)
+                return;
+
+            if (s_CommittedStates.TryGetValue(state.CommittedCameraId, out var existing)
+                && ReferenceEquals(existing, state))
+            {
+                s_CommittedStates.Remove(state.CommittedCameraId);
+            }
+            state.CommittedCameraId = EntityId.None;
+        }
+
+        internal static bool TryGetCommittedState(Camera camera, out VividGlobalSdfCameraState state)
+        {
+            state = null;
+            if (camera == null)
+                return false;
+
+            if (!s_CommittedStates.TryGetValue(camera.GetEntityId(), out var candidate)
+                || candidate == null
+                || !candidate.Valid
+                || candidate.Pages == null
+                || !candidate.Pages.IsValid())
+            {
+                return false;
+            }
+
+            state = candidate;
+            return true;
+        }
+
         internal struct Region
         {
             public int3 Min;
@@ -123,6 +165,9 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private static readonly uint[] s_EmptyThinBricks = new uint[VividGlobalSdfClipmap.ThinBrickWordCount];
         internal readonly RTHandle[] Textures = new RTHandle[VividGlobalSdfClipmap.LevelCount];
         internal readonly int3[] Origins = new int3[VividGlobalSdfClipmap.LevelCount];
+        internal readonly Vector4[] CommittedLevels = new Vector4[VividGlobalSdfClipmap.LevelCount];
+        internal readonly Vector4[] CommittedScroll = new Vector4[VividGlobalSdfClipmap.LevelCount];
+        internal EntityId CommittedCameraId;
         internal readonly int[] NewPageCounts = new int[VividGlobalSdfClipmap.LevelCount];
         internal readonly int[] NewPages = new int[VividGlobalSdfClipmap.PageCount];
         private readonly int[] m_Capacities = new int[VividGlobalSdfClipmap.LevelCount];
@@ -236,6 +281,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 
         public override void Dispose()
         {
+            VividGlobalSdfClipmap.UnregisterCommittedState(this);
             for (int i = 0; i < Textures.Length; i++)
             {
                 Textures[i]?.Release();
@@ -334,6 +380,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         internal readonly Vector4[] Scroll = new Vector4[VividGlobalSdfClipmap.LevelCount];
         internal readonly int3[] Origins = new int3[VividGlobalSdfClipmap.LevelCount];
         internal VividGlobalSdfCameraState State;
+        internal Camera Camera;
         internal RenderGraphTexture[] Outputs;
         internal RenderGraphTexture Mip;
         internal VividMeshSdfGpuScene MeshScene;
@@ -349,15 +396,23 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
             if (State == null || !Recorded)
                 return;
             System.Array.Copy(Origins, State.Origins, Origins.Length);
+            System.Array.Copy(Levels, State.CommittedLevels, Levels.Length);
+            System.Array.Copy(Scroll, State.CommittedScroll, Scroll.Length);
             State.SceneRevision = SceneRevision;
             State.LayerMask = LayerMask;
             State.BaseVoxelSize = BaseVoxelSize;
             State.Valid = true;
+            if (Camera != null)
+            {
+                State.CommittedCameraId = Camera.GetEntityId();
+                VividGlobalSdfClipmap.RecordCommittedState(Camera, State);
+            }
         }
 
         public override void Reset()
         {
             State = null;
+            Camera = null;
             Outputs = null;
             Mip = null;
             MeshScene = null;

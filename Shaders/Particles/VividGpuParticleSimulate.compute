@@ -1,0 +1,574 @@
+#pragma use_dxc
+
+#pragma kernel InitDeadList
+#pragma kernel EmitParticles
+#pragma kernel PrepareSimulateArgs
+#pragma kernel SimulateParticles
+#pragma kernel FinalizeDrawArgs
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Particles/GpuParticleCommon.hlsl"
+
+// Primary GPU particle state buffers
+RWStructuredBuffer<VividGpuParticle> _VividGpuParticles;
+RWStructuredBuffer<uint> _VividGpuParticleDeadList;
+StructuredBuffer<uint> _VividGpuParticleAliveListRead;
+RWStructuredBuffer<uint> _VividGpuParticleAliveListWrite;
+RWStructuredBuffer<uint> _VividGpuParticleCounters;
+RWStructuredBuffer<uint> _VividGpuParticleSimArgs;
+RWStructuredBuffer<uint> _VividGpuParticleDrawArgs;
+
+// Curve LUT buffer: [0..63] ColorOverLifetime (RGBA), [64..127] (SizeOverLifetime, VelX, VelY, VelZ)
+StructuredBuffer<float4> _VividGpuParticleLuts;
+
+// Previous-frame depth texture for screen-space depth collision fallback
+Texture2D<float> _VividGpuParticlePrevDepth;
+
+// System & simulation parameters
+uint _GpuParticleCapacity;
+uint _GpuParticleEmitCount;
+uint _GpuParticleFrameSeed;
+uint _GpuParticleSimulationSpace; // 0 = Local, 1 = World
+uint _GpuParticleMeshIndexCount;
+uint _GpuParticleFlags; // bit0: ColorOverLifetime, bit1: SizeOverLifetime, bit2: VelocityOverLifetime, bit3: ForceOverLifetime, bit4: LimitVelocity, bit5: Noise, bit6: ShapeEnabled
+
+float _GpuParticleDeltaTime;
+float _GpuParticleTime;
+float _GpuParticleStartLifetime;
+float _GpuParticleStartSpeed;
+float _GpuParticleStartSize;
+float _GpuParticleGravityModifier;
+float4 _GpuParticleStartColor;
+float4 _GpuParticleForce; // xyz = force, w = forceSpace (0 = Local, 1 = World)
+float4 _GpuParticleLimitVelocity; // x = speedLimit, y = dampen, z = drag, w = velocitySpace (0 = Local, 1 = World)
+float4 _GpuParticleNoiseParams; // x = strength, y = frequency, z = scrollSpeed, w = positionAmount
+float4 _GpuParticleShapeParams0; // x = shapeType, y = radius, z = angle (rad), w = radiusThickness
+float4 _GpuParticleShapeParams1; // x = arc (rad), y = donutRadius, z = boxScale.x, w = boxScale.y
+float4 _GpuParticleShapeParams2; // x = boxScale.z, y = unused, z = unused, w = unused
+float4 _GpuParticleRotationParams; // x = startRotationZ (rad), y = angularVelocityZ (rad/s), z = unused, w = unused
+
+float4x4 _GpuParticleLocalToWorld;
+float4x4 _GpuParticleWorldToLocal;
+
+// Collision parameters
+uint _GpuParticleCollisionMode; // 0 = None, 1 = Planes, 2 = GlobalSdf, 3 = ScreenSpaceDepth
+uint _GpuParticleCollisionPlaneCount;
+uint _GpuParticleHasGlobalSdf;
+uint _GpuParticleHasPrevDepth;
+float4 _GpuParticleCollisionParams0; // x = bounce, y = dampen, z = lifetimeLoss, w = radiusScale
+float4 _GpuParticleCollisionParams1; // x = minKillSpeed, y = maxKillSpeed, z = depthThickness, w = unused
+float4 _GpuParticleCollisionPlanes[VIVID_GPU_PARTICLE_MAX_COLLISION_PLANES]; // xyz = normalWS, w = -dot(normalWS, planePosWS)
+
+// Previous camera parameters for screen-space depth collision
+float4x4 _GpuParticlePrevViewProj;
+float4x4 _GpuParticlePrevInvViewProj;
+float4 _GpuParticlePrevDepthSize; // xy = valid width/height, zw = texture width/height
+float4 _GpuParticlePrevCameraPos; // xyz = camera world position
+
+float4 SampleColorOverLifetime(float normalizedAge)
+{
+    float idx = saturate(normalizedAge) * float(VIVID_GPU_PARTICLE_LUT_SAMPLES - 1u);
+    uint i0 = (uint)idx;
+    uint i1 = min(i0 + 1u, VIVID_GPU_PARTICLE_LUT_SAMPLES - 1u);
+    return lerp(_VividGpuParticleLuts[i0], _VividGpuParticleLuts[i1], frac(idx));
+}
+
+float4 SampleSizeVelOverLifetime(float normalizedAge)
+{
+    float idx = saturate(normalizedAge) * float(VIVID_GPU_PARTICLE_LUT_SAMPLES - 1u);
+    uint i0 = VIVID_GPU_PARTICLE_LUT_SAMPLES + (uint)idx;
+    uint i1 = VIVID_GPU_PARTICLE_LUT_SAMPLES + min((uint)idx + 1u, VIVID_GPU_PARTICLE_LUT_SAMPLES - 1u);
+    return lerp(_VividGpuParticleLuts[i0], _VividGpuParticleLuts[i1], frac(idx));
+}
+
+void SampleEmissionShape(inout uint rng, out float3 localPos, out float3 localDir)
+{
+    localPos = float3(0.0, 0.0, 0.0);
+    localDir = float3(0.0, 0.0, 1.0);
+
+    if ((_GpuParticleFlags & (1u << 6u)) == 0u)
+        return;
+
+    uint shapeType = (uint)_GpuParticleShapeParams0.x;
+    float radius = max(0.0, _GpuParticleShapeParams0.y);
+    float angleRad = clamp(_GpuParticleShapeParams0.z, 0.0, 1.553343); // up to 89 deg
+    float radiusThickness = saturate(_GpuParticleShapeParams0.w);
+    float arcRad = max(0.0001, _GpuParticleShapeParams1.x);
+    float donutRadius = max(0.0, _GpuParticleShapeParams1.y);
+    float3 boxScale = float3(_GpuParticleShapeParams1.z, _GpuParticleShapeParams1.w, _GpuParticleShapeParams2.x);
+
+    if (shapeType == 1u) // Sphere
+    {
+        float3 dir = VividGpuParticleRandUnitVector(rng);
+        float r = radius * lerp(1.0, pow(VividGpuParticleRand01(rng), 1.0 / 3.0), radiusThickness);
+        localPos = dir * r;
+        localDir = dir;
+    }
+    else if (shapeType == 2u) // Box
+    {
+        localPos = float3(
+            VividGpuParticleRandRange(rng, -0.5, 0.5) * boxScale.x,
+            VividGpuParticleRandRange(rng, -0.5, 0.5) * boxScale.y,
+            VividGpuParticleRandRange(rng, -0.5, 0.5) * boxScale.z);
+        localDir = float3(0.0, 0.0, 1.0);
+    }
+    else if (shapeType == 3u) // Cone
+    {
+        float2 disk = VividGpuParticleRandInsideUnitCircle(rng) * radius;
+        localPos = float3(disk.x, disk.y, 0.0);
+        float cosMax = cos(angleRad);
+        float cosTheta = lerp(cosMax, 1.0, VividGpuParticleRand01(rng));
+        float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+        float phi = VividGpuParticleRandRange(rng, 0.0, 6.28318530718);
+        localDir = float3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+    }
+    else if (shapeType == 4u) // Hemisphere
+    {
+        float3 dir = VividGpuParticleRandUnitVector(rng);
+        dir.z = abs(dir.z);
+        float r = radius * lerp(1.0, pow(VividGpuParticleRand01(rng), 1.0 / 3.0), radiusThickness);
+        localPos = dir * r;
+        localDir = SafeNormalize(dir);
+    }
+    else if (shapeType == 5u) // Circle
+    {
+        float theta = VividGpuParticleRandRange(rng, 0.0, arcRad);
+        float r = radius * lerp(1.0, sqrt(VividGpuParticleRand01(rng)), radiusThickness);
+        localPos = float3(cos(theta) * r, sin(theta) * r, 0.0);
+        localDir = length(localPos) > 1e-5 ? normalize(localPos) : float3(1.0, 0.0, 0.0);
+    }
+    else if (shapeType == 6u) // Edge
+    {
+        localPos = float3(VividGpuParticleRandRange(rng, -radius, radius), 0.0, 0.0);
+        localDir = float3(0.0, 1.0, 0.0);
+    }
+    else if (shapeType == 7u) // Donut
+    {
+        float theta = VividGpuParticleRandRange(rng, 0.0, arcRad);
+        float3 radial = float3(cos(theta), sin(theta), 0.0);
+        float2 tube = VividGpuParticleRandInsideUnitCircle(rng) * donutRadius;
+        float3 offset = radial * tube.x + float3(0.0, 0.0, tube.y);
+        localPos = radial * radius + offset;
+        localDir = length(offset) > 1e-5 ? normalize(offset) : radial;
+    }
+}
+
+float3 ReconstructWorldPosFromPrevDepth(float2 uv, float rawDepth)
+{
+    float2 ndcXY = uv * 2.0 - 1.0;
+    #if UNITY_UV_STARTS_AT_TOP
+    ndcXY.y = -ndcXY.y;
+    #endif
+    float4 clipPos = float4(ndcXY, rawDepth, 1.0);
+    float4 worldPos = mul(_GpuParticlePrevInvViewProj, clipPos);
+    return worldPos.xyz * rcp(max(abs(worldPos.w), 1e-6) * (worldPos.w < 0.0 ? -1.0 : 1.0));
+}
+
+bool TryScreenSpaceDepthCollision(
+    float3 prevPosWS,
+    float3 posWS,
+    float particleRadius,
+    out float3 hitPosWS,
+    out float3 hitNormalWS)
+{
+    hitPosWS = posWS;
+    hitNormalWS = float3(0.0, 1.0, 0.0);
+
+    if (_GpuParticleHasPrevDepth == 0u)
+        return false;
+
+    float4 clipPos = mul(_GpuParticlePrevViewProj, float4(posWS, 1.0));
+    if (clipPos.w <= 1e-4)
+        return false;
+
+    float3 ndc = clipPos.xyz / clipPos.w;
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    #if UNITY_UV_STARTS_AT_TOP
+    uv.y = 1.0 - uv.y;
+    #endif
+    if (any(uv < 0.002) || any(uv > 0.998))
+        return false;
+
+    int2 maxTexel = max(int2(1, 1), int2(_GpuParticlePrevDepthSize.xy) - 1);
+    int2 texel = clamp(int2(uv * _GpuParticlePrevDepthSize.xy), int2(0, 0), maxTexel);
+    float sceneDepth = _VividGpuParticlePrevDepth.Load(int3(texel, 0));
+
+    // Ignore sky / far plane pixels.
+    #if UNITY_REVERSED_Z
+    if (sceneDepth <= 1e-6)
+        return false;
+    #else
+    if (sceneDepth >= 1.0 - 1e-6)
+        return false;
+    #endif
+
+    float3 surfaceWS = ReconstructWorldPosFromPrevDepth(uv, sceneDepth);
+    float3 camPos = _GpuParticlePrevCameraPos.xyz;
+    float particleDist = length(posWS - camPos);
+    float surfaceDist = length(surfaceWS - camPos);
+    float penetration = particleDist - (surfaceDist - particleRadius);
+    float thickness = max(0.05, _GpuParticleCollisionParams1.z);
+
+    if (penetration <= 0.0 || penetration > thickness + particleRadius)
+        return false;
+
+    // Only collide when moving into the surface relative to camera ray.
+    float prevDist = length(prevPosWS - camPos);
+    if (particleDist + 1e-4 < prevDist && prevDist > surfaceDist + thickness)
+        return false;
+
+    // Estimate surface normal from adjacent depth texels.
+    int2 texelX = min(texel + int2(1, 0), maxTexel);
+    int2 texelY = min(texel + int2(0, 1), maxTexel);
+    float2 invSize = rcp(max(_GpuParticlePrevDepthSize.xy, float2(1.0, 1.0)));
+    float depthX = _VividGpuParticlePrevDepth.Load(int3(texelX, 0));
+    float depthY = _VividGpuParticlePrevDepth.Load(int3(texelY, 0));
+    float3 posX = ReconstructWorldPosFromPrevDepth((float2(texelX) + 0.5) * invSize, depthX);
+    float3 posY = ReconstructWorldPosFromPrevDepth((float2(texelY) + 0.5) * invSize, depthY);
+
+    float3 n = SafeNormalize(cross(posY - surfaceWS, posX - surfaceWS));
+    float3 toCam = SafeNormalize(camPos - surfaceWS);
+    if (dot(n, toCam) < 0.0)
+        n = -n;
+    if (dot(n, n) < 1e-4)
+        n = toCam;
+
+    hitNormalWS = n;
+    hitPosWS = surfaceWS + n * (particleRadius + 0.005);
+    return true;
+}
+
+void ApplyCollisionResponse(
+    float3 hitPosWS,
+    float3 hitNormalWS,
+    inout float3 posWS,
+    inout float3 velWS,
+    inout float age,
+    float lifetime,
+    out bool killed)
+{
+    killed = false;
+    float bounce = max(0.0, _GpuParticleCollisionParams0.x);
+    float dampen = saturate(_GpuParticleCollisionParams0.y);
+    float lifetimeLoss = saturate(_GpuParticleCollisionParams0.z);
+    float minKillSpeed = max(0.0, _GpuParticleCollisionParams1.x);
+    float maxKillSpeed = max(minKillSpeed, _GpuParticleCollisionParams1.y);
+
+    posWS = hitPosWS;
+    float vn = dot(velWS, hitNormalWS);
+    if (vn < 0.0)
+    {
+        float3 vNormal = hitNormalWS * vn;
+        float3 vTangent = velWS - vNormal;
+        velWS = vTangent * (1.0 - dampen) - vNormal * bounce;
+    }
+
+    age += lifetime * lifetimeLoss;
+    float speed = length(velWS);
+    if (age >= lifetime || speed < minKillSpeed || speed > maxKillSpeed)
+        killed = true;
+}
+
+[numthreads(64, 1, 1)]
+void InitDeadList(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint idx = dispatchThreadId.x;
+    if (idx < _GpuParticleCapacity)
+    {
+        _VividGpuParticleDeadList[idx] = idx;
+    }
+
+    if (idx == 0u)
+    {
+        _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_CURRENT] = 0u;
+        _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_NEXT] = 0u;
+        _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_DEAD_COUNT] = _GpuParticleCapacity;
+        _VividGpuParticleCounters[3u] = 0u;
+
+        _VividGpuParticleDrawArgs[0u] = _GpuParticleMeshIndexCount;
+        _VividGpuParticleDrawArgs[1u] = 0u;
+        _VividGpuParticleDrawArgs[2u] = 0u;
+        _VividGpuParticleDrawArgs[3u] = 0u;
+        _VividGpuParticleDrawArgs[4u] = 0u;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void EmitParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint emitIdx = dispatchThreadId.x;
+    if (emitIdx >= _GpuParticleEmitCount)
+        return;
+
+    uint prevDeadUint;
+    InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_DEAD_COUNT], 0xFFFFFFFFu, prevDeadUint);
+    int prevDeadInt = asint(prevDeadUint);
+    if (prevDeadInt <= 0)
+    {
+        InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_DEAD_COUNT], 1u);
+        return;
+    }
+
+    uint deadSlot = (uint)(prevDeadInt - 1);
+    uint particleIndex = _VividGpuParticleDeadList[deadSlot];
+
+    uint rng = VividGpuParticlePcgHash(_GpuParticleFrameSeed ^ (emitIdx * 1973u + particleIndex * 9277u + 26699u));
+    float3 localPos;
+    float3 localDir;
+    SampleEmissionShape(rng, localPos, localDir);
+
+    float3 pos = localPos;
+    float3 vel = localDir * _GpuParticleStartSpeed;
+    if (_GpuParticleSimulationSpace == 1u) // World space
+    {
+        pos = mul(_GpuParticleLocalToWorld, float4(localPos, 1.0)).xyz;
+        vel = mul((float3x3)_GpuParticleLocalToWorld, vel);
+    }
+
+    float lifetime = max(0.001, _GpuParticleStartLifetime);
+    float startSize = max(0.001, _GpuParticleStartSize);
+
+    VividGpuParticle p;
+    p.PositionSize = float4(pos, startSize);
+    p.VelocityAge = float4(vel, 0.0);
+    p.Color = _GpuParticleStartColor;
+    p.Params = float4(lifetime, startSize, _GpuParticleRotationParams.x, _GpuParticleRotationParams.y);
+    _VividGpuParticles[particleIndex] = p;
+
+    uint aliveSlot;
+    InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_CURRENT], 1u, aliveSlot);
+    if (aliveSlot < _GpuParticleCapacity)
+    {
+        _VividGpuParticleAliveListWrite[aliveSlot] = particleIndex;
+    }
+}
+
+[numthreads(1, 1, 1)]
+void PrepareSimulateArgs(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint aliveCount = min(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_CURRENT], _GpuParticleCapacity);
+    _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_CURRENT] = aliveCount;
+    _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_NEXT] = 0u;
+    _VividGpuParticleSimArgs[0u] = (aliveCount + 63u) / 64u;
+    _VividGpuParticleSimArgs[1u] = 1u;
+    _VividGpuParticleSimArgs[2u] = 1u;
+}
+
+[numthreads(64, 1, 1)]
+void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint threadIdx = dispatchThreadId.x;
+    uint aliveCount = _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_CURRENT];
+    if (threadIdx >= aliveCount)
+        return;
+
+    uint particleIndex = _VividGpuParticleAliveListRead[threadIdx];
+    VividGpuParticle p = _VividGpuParticles[particleIndex];
+
+    float dt = max(0.0, _GpuParticleDeltaTime);
+    float age = p.VelocityAge.w + dt;
+    float lifetime = max(0.001, p.Params.x);
+
+    if (age >= lifetime)
+    {
+        uint deadSlot;
+        InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_DEAD_COUNT], 1u, deadSlot);
+        if (deadSlot < _GpuParticleCapacity)
+            _VividGpuParticleDeadList[deadSlot] = particleIndex;
+        return;
+    }
+
+    float normalizedAge = saturate(age / lifetime);
+    float3 pos = p.PositionSize.xyz;
+    float3 prevPos = pos;
+    float3 vel = p.VelocityAge.xyz;
+
+    // Gravity (-9.81 m/s^2 in Y, transformed to local space when simulating in local space)
+    float3 gravityWorld = float3(0.0, -9.81 * _GpuParticleGravityModifier, 0.0);
+    float3 gravity = _GpuParticleSimulationSpace == 0u
+        ? mul((float3x3)_GpuParticleWorldToLocal, gravityWorld)
+        : gravityWorld;
+    vel += gravity * dt;
+
+    // Force Over Lifetime
+    if ((_GpuParticleFlags & (1u << 3u)) != 0u)
+    {
+        float3 force = _GpuParticleForce.xyz;
+        bool forceInWorld = _GpuParticleForce.w > 0.5;
+        if (_GpuParticleSimulationSpace == 0u && forceInWorld)
+            force = mul((float3x3)_GpuParticleWorldToLocal, force);
+        else if (_GpuParticleSimulationSpace == 1u && !forceInWorld)
+            force = mul((float3x3)_GpuParticleLocalToWorld, force);
+        vel += force * dt;
+    }
+
+    // Velocity Over Lifetime LUT
+    float4 sizeVelSample = SampleSizeVelOverLifetime(normalizedAge);
+    float3 animatedVel = float3(0.0, 0.0, 0.0);
+    if ((_GpuParticleFlags & (1u << 2u)) != 0u)
+    {
+        animatedVel = sizeVelSample.yzw;
+        bool velInWorld = _GpuParticleLimitVelocity.w > 0.5;
+        if (_GpuParticleSimulationSpace == 0u && velInWorld)
+            animatedVel = mul((float3x3)_GpuParticleWorldToLocal, animatedVel);
+        else if (_GpuParticleSimulationSpace == 1u && !velInWorld)
+            animatedVel = mul((float3x3)_GpuParticleLocalToWorld, animatedVel);
+    }
+
+    // Limit Velocity Over Lifetime (speed clamp + drag)
+    if ((_GpuParticleFlags & (1u << 4u)) != 0u)
+    {
+        float drag = max(0.0, _GpuParticleLimitVelocity.z);
+        if (drag > 0.0)
+            vel *= exp(-drag * dt);
+
+        float speedLimit = max(0.0, _GpuParticleLimitVelocity.x);
+        float dampen = saturate(_GpuParticleLimitVelocity.y);
+        float speed = length(vel);
+        if (speed > speedLimit && speed > 1e-5)
+        {
+            float targetSpeed = lerp(speed, speedLimit, dampen);
+            vel *= (targetSpeed / speed);
+        }
+    }
+
+    // 3D Noise Turbulence
+    float3 noiseVel = float3(0.0, 0.0, 0.0);
+    if ((_GpuParticleFlags & (1u << 5u)) != 0u)
+    {
+        float strength = _GpuParticleNoiseParams.x;
+        float freq = max(0.001, _GpuParticleNoiseParams.y);
+        float scroll = _GpuParticleNoiseParams.z;
+        float3 sampleCoord = pos * freq + float3(0.0, _GpuParticleTime * scroll, 0.0);
+        noiseVel = VividGpuParticleValueNoise3D(sampleCoord) * strength;
+    }
+
+    pos += (vel + animatedVel + noiseVel) * dt;
+
+    // Size & Color Over Lifetime
+    float size = max(0.001, p.Params.y);
+    if ((_GpuParticleFlags & (1u << 1u)) != 0u)
+        size = max(0.001, p.Params.y * max(0.0, sizeVelSample.x));
+
+    float4 color = _GpuParticleStartColor;
+    if ((_GpuParticleFlags & (1u << 0u)) != 0u)
+        color *= SampleColorOverLifetime(normalizedAge);
+
+    // Rotation integration
+    float rotationZ = p.Params.z + p.Params.w * dt;
+
+    // GPU Collision (Planes / Global SDF / Screen-Space Depth)
+    if (_GpuParticleCollisionMode != VIVID_GPU_COLLISION_NONE)
+    {
+        float3 posWS = _GpuParticleSimulationSpace == 0u
+            ? mul(_GpuParticleLocalToWorld, float4(pos, 1.0)).xyz
+            : pos;
+        float3 prevPosWS = _GpuParticleSimulationSpace == 0u
+            ? mul(_GpuParticleLocalToWorld, float4(prevPos, 1.0)).xyz
+            : prevPos;
+        float3 velWS = _GpuParticleSimulationSpace == 0u
+            ? mul((float3x3)_GpuParticleLocalToWorld, vel)
+            : vel;
+
+        float particleRadius = max(0.005, size * 0.5 * max(0.0, _GpuParticleCollisionParams0.w));
+        bool collided = false;
+        float3 hitPosWS = posWS;
+        float3 hitNormalWS = float3(0.0, 1.0, 0.0);
+
+        if (_GpuParticleCollisionMode == VIVID_GPU_COLLISION_PLANES)
+        {
+            uint planeCount = min(_GpuParticleCollisionPlaneCount, VIVID_GPU_PARTICLE_MAX_COLLISION_PLANES);
+            for (uint planeIdx = 0u; planeIdx < planeCount; planeIdx++)
+            {
+                float4 plane = _GpuParticleCollisionPlanes[planeIdx];
+                float signedDist = dot(plane.xyz, posWS) + plane.w;
+                if (signedDist < particleRadius)
+                {
+                    hitNormalWS = plane.xyz;
+                    hitPosWS = posWS + plane.xyz * (particleRadius - signedDist);
+                    collided = true;
+                    break;
+                }
+            }
+        }
+        else if (_GpuParticleCollisionMode == VIVID_GPU_COLLISION_GLOBAL_SDF)
+        {
+            bool sdfHandled = false;
+            if (_GpuParticleHasGlobalSdf != 0u)
+            {
+                float sdfDist;
+                uint sdfLevel;
+                if (VividGlobalSdfTrySample(posWS, sdfDist, sdfLevel))
+                {
+                    sdfHandled = true;
+                    if (sdfDist < particleRadius)
+                    {
+                        float3 sdfNormal = VividGlobalSdfNormal(posWS, sdfLevel);
+                        if (dot(sdfNormal, sdfNormal) < 1e-4)
+                            sdfNormal = SafeNormalize(-velWS);
+                        hitNormalWS = sdfNormal;
+                        hitPosWS = posWS + sdfNormal * (particleRadius - sdfDist + 0.002);
+                        collided = true;
+                    }
+                }
+            }
+
+            if (!sdfHandled && _GpuParticleHasPrevDepth != 0u)
+            {
+                collided = TryScreenSpaceDepthCollision(prevPosWS, posWS, particleRadius, hitPosWS, hitNormalWS);
+            }
+        }
+        else if (_GpuParticleCollisionMode == VIVID_GPU_COLLISION_SCREEN_SPACE_DEPTH)
+        {
+            collided = TryScreenSpaceDepthCollision(prevPosWS, posWS, particleRadius, hitPosWS, hitNormalWS);
+        }
+
+        if (collided)
+        {
+            bool killed;
+            ApplyCollisionResponse(hitPosWS, hitNormalWS, posWS, velWS, age, lifetime, killed);
+            if (killed)
+            {
+                uint deadSlot;
+                InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_DEAD_COUNT], 1u, deadSlot);
+                if (deadSlot < _GpuParticleCapacity)
+                    _VividGpuParticleDeadList[deadSlot] = particleIndex;
+                return;
+            }
+
+            pos = _GpuParticleSimulationSpace == 0u
+                ? mul(_GpuParticleWorldToLocal, float4(posWS, 1.0)).xyz
+                : posWS;
+            vel = _GpuParticleSimulationSpace == 0u
+                ? mul((float3x3)_GpuParticleWorldToLocal, velWS)
+                : velWS;
+        }
+    }
+
+    p.PositionSize = float4(pos, size);
+    p.VelocityAge = float4(vel, age);
+    p.Color = color;
+    p.Params.z = rotationZ;
+    _VividGpuParticles[particleIndex] = p;
+
+    uint nextAliveSlot;
+    InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_NEXT], 1u, nextAliveSlot);
+    if (nextAliveSlot < _GpuParticleCapacity)
+    {
+        _VividGpuParticleAliveListWrite[nextAliveSlot] = particleIndex;
+    }
+}
+
+[numthreads(1, 1, 1)]
+void FinalizeDrawArgs(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint aliveCount = min(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_NEXT], _GpuParticleCapacity);
+    _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_CURRENT] = aliveCount;
+    _VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_ALIVE_NEXT] = 0u;
+    _VividGpuParticleDrawArgs[0u] = _GpuParticleMeshIndexCount;
+    _VividGpuParticleDrawArgs[1u] = aliveCount;
+    _VividGpuParticleDrawArgs[2u] = 0u;
+    _VividGpuParticleDrawArgs[3u] = 0u;
+    _VividGpuParticleDrawArgs[4u] = 0u;
+}

@@ -377,7 +377,12 @@ namespace VividRP.Runtime.Particle.ECS
         public float StartSize;
         public float ShapeRadius;
         public float ShapeAngleRadians;
+        public float ShapeDonutRadius;
+        public float ShapeArcRadians;
+        public float ShapeRadiusThickness;
+        public int ShapeMeshShapeType;
         public float3 ShapeBoxSize;
+        public VividParticleNativeShapeMeshView ShapeMesh;
         public float4 StartColor;
         public float4x4 LocalToWorldMatrix;
         public quaternion WorldRotation;
@@ -2477,29 +2482,185 @@ namespace VividRP.Runtime.Particle.ECS
 
             switch (work.ShapeType)
             {
-                case 1:
-                    localPosition = SampleInsideUnitSphere(ref random) * work.ShapeRadius;
-                    localDirection = math.lengthsq(localPosition) > 0.000001f
-                        ? math.normalize(localPosition)
-                        : SampleUnitVector(ref random);
+                case 1: // Sphere
+                {
+                    float3 dir = SampleUnitVector(ref random);
+                    float r = SampleRadiusWithThickness(ref random, work.ShapeRadius, work.ShapeRadiusThickness, 3.0f);
+                    localPosition = dir * r;
+                    localDirection = dir;
                     break;
-                case 2:
+                }
+                case 2: // Box
                     localPosition = new float3(
                         random.NextFloat(-work.ShapeBoxSize.x * 0.5f, work.ShapeBoxSize.x * 0.5f),
                         random.NextFloat(-work.ShapeBoxSize.y * 0.5f, work.ShapeBoxSize.y * 0.5f),
                         random.NextFloat(-work.ShapeBoxSize.z * 0.5f, work.ShapeBoxSize.z * 0.5f));
                     localDirection = new float3(0.0f, 0.0f, 1.0f);
                     break;
-                case 3:
-                    float2 disk = SampleInsideUnitCircle(ref random) * math.max(0.0f, work.ShapeRadius);
+                case 3: // Cone
+                {
+                    float2 disk = SampleArcCircle(ref random, work.ShapeRadius, work.ShapeArcRadians, work.ShapeRadiusThickness);
                     localPosition = new float3(disk.x, disk.y, 0.0f);
                     localDirection = SampleConeDirection(ref random, work.ShapeAngleRadians);
                     break;
+                }
+                case 4: // Hemisphere (positive Z hemisphere matching Unity ParticleSystem)
+                {
+                    float3 dir = SampleUnitVector(ref random);
+                    dir.z = math.abs(dir.z);
+                    float r = SampleRadiusWithThickness(ref random, work.ShapeRadius, work.ShapeRadiusThickness, 3.0f);
+                    localPosition = dir * r;
+                    localDirection = math.lengthsq(dir) > 0.000001f ? math.normalize(dir) : new float3(0.0f, 0.0f, 1.0f);
+                    break;
+                }
+                case 5: // Circle (XY plane)
+                {
+                    float2 disk = SampleArcCircle(ref random, work.ShapeRadius, work.ShapeArcRadians, work.ShapeRadiusThickness);
+                    localPosition = new float3(disk.x, disk.y, 0.0f);
+                    localDirection = math.lengthsq(disk) > 0.000001f
+                        ? math.normalize(new float3(disk.x, disk.y, 0.0f))
+                        : new float3(1.0f, 0.0f, 0.0f);
+                    break;
+                }
+                case 6: // Edge (X axis segment [-radius, +radius])
+                {
+                    float halfLen = math.max(0.0f, work.ShapeRadius);
+                    localPosition = new float3(random.NextFloat(-halfLen, halfLen), 0.0f, 0.0f);
+                    localDirection = new float3(0.0f, 1.0f, 0.0f);
+                    break;
+                }
+                case 7: // Donut (torus in XY plane)
+                {
+                    float arcMax = math.clamp(work.ShapeArcRadians, 0.0001f, math.PI * 2.0f);
+                    float theta = random.NextFloat(0.0f, arcMax);
+                    math.sincos(theta, out float sinT, out float cosT);
+                    float3 ringCenter = new float3(cosT, sinT, 0.0f) * math.max(0.0f, work.ShapeRadius);
+                    float3 radial = new float3(cosT, sinT, 0.0f);
+                    float2 tube = SampleArcCircle(ref random, math.max(0.0f, work.ShapeDonutRadius), math.PI * 2.0f, work.ShapeRadiusThickness);
+                    float3 offset = radial * tube.x + new float3(0.0f, 0.0f, tube.y);
+                    localPosition = ringCenter + offset;
+                    localDirection = math.lengthsq(offset) > 0.000001f
+                        ? math.normalize(offset)
+                        : radial;
+                    break;
+                }
+                case 8: // Mesh
+                {
+                    SampleMeshShape(work.ShapeMesh, work.ShapeMeshShapeType, ref random, out localPosition, out localDirection);
+                    break;
+                }
                 default:
                     localPosition = float3.zero;
                     localDirection = new float3(0.0f, 0.0f, 1.0f);
                     break;
             }
+        }
+
+        private static float SampleRadiusWithThickness(ref Random random, float radius, float thickness, float dimension)
+        {
+            float maxR = math.max(0.0f, radius);
+            float t = math.saturate(thickness);
+            if (t <= 0.0001f)
+                return maxR;
+            float minFrac = 1.0f - t;
+            float minPow = math.pow(minFrac, dimension);
+            float u = random.NextFloat(minPow, 1.0f);
+            return maxR * math.pow(u, 1.0f / dimension);
+        }
+
+        private static float2 SampleArcCircle(ref Random random, float radius, float arcRadians, float thickness)
+        {
+            float arcMax = math.clamp(arcRadians, 0.0001f, math.PI * 2.0f);
+            float angle = random.NextFloat(0.0f, arcMax);
+            float r = SampleRadiusWithThickness(ref random, radius, thickness, 2.0f);
+            math.sincos(angle, out float s, out float c);
+            return new float2(c * r, s * r);
+        }
+
+        private static void SampleMeshShape(
+            VividParticleNativeShapeMeshView mesh,
+            int meshShapeType,
+            ref Random random,
+            out float3 localPosition,
+            out float3 localDirection)
+        {
+            if (!mesh.IsValid)
+            {
+                localPosition = float3.zero;
+                localDirection = new float3(0.0f, 0.0f, 1.0f);
+                return;
+            }
+
+            if (meshShapeType == (int)VividParticleMeshShapeType.Vertex || mesh.TriangleCount <= 0 || mesh.Triangles == null)
+            {
+                int vIdx = random.NextInt(0, mesh.VertexCount);
+                localPosition = mesh.Vertices[vIdx];
+                localDirection = mesh.Normals != null
+                    ? math.normalizesafe(mesh.Normals[vIdx], new float3(0.0f, 1.0f, 0.0f))
+                    : new float3(0.0f, 1.0f, 0.0f);
+                return;
+            }
+
+            int triIndex = SampleMeshTriangleIndex(mesh, ref random);
+            int3 tri = mesh.Triangles[triIndex];
+            float3 p0 = mesh.Vertices[tri.x];
+            float3 p1 = mesh.Vertices[tri.y];
+            float3 p2 = mesh.Vertices[tri.z];
+            float3 n0 = mesh.Normals != null ? mesh.Normals[tri.x] : new float3(0.0f, 1.0f, 0.0f);
+            float3 n1 = mesh.Normals != null ? mesh.Normals[tri.y] : new float3(0.0f, 1.0f, 0.0f);
+            float3 n2 = mesh.Normals != null ? mesh.Normals[tri.z] : new float3(0.0f, 1.0f, 0.0f);
+
+            if (meshShapeType == (int)VividParticleMeshShapeType.Edge)
+            {
+                int edge = random.NextInt(0, 3);
+                float t = random.NextFloat();
+                if (edge == 0)
+                {
+                    localPosition = math.lerp(p0, p1, t);
+                    localDirection = math.normalizesafe(math.lerp(n0, n1, t), new float3(0.0f, 1.0f, 0.0f));
+                }
+                else if (edge == 1)
+                {
+                    localPosition = math.lerp(p1, p2, t);
+                    localDirection = math.normalizesafe(math.lerp(n1, n2, t), new float3(0.0f, 1.0f, 0.0f));
+                }
+                else
+                {
+                    localPosition = math.lerp(p2, p0, t);
+                    localDirection = math.normalizesafe(math.lerp(n2, n0, t), new float3(0.0f, 1.0f, 0.0f));
+                }
+                return;
+            }
+
+            // Area-weighted uniform barycentric sampling on triangle
+            float r1 = math.sqrt(random.NextFloat());
+            float r2 = random.NextFloat();
+            float w0 = 1.0f - r1;
+            float w1 = r1 * (1.0f - r2);
+            float w2 = r1 * r2;
+            localPosition = p0 * w0 + p1 * w1 + p2 * w2;
+            float3 triNormal = math.normalizesafe(n0 * w0 + n1 * w1 + n2 * w2, math.normalizesafe(math.cross(p1 - p0, p2 - p0), new float3(0.0f, 1.0f, 0.0f)));
+            localDirection = triNormal;
+        }
+
+        private static int SampleMeshTriangleIndex(VividParticleNativeShapeMeshView mesh, ref Random random)
+        {
+            int count = mesh.TriangleCount;
+            if (count <= 1 || mesh.TriangleAreaCdf == null)
+                return 0;
+
+            float u = random.NextFloat();
+            int lo = 0;
+            int hi = count - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (mesh.TriangleAreaCdf[mid] < u)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return lo;
         }
 
         private static float3 SampleInsideUnitSphere(ref Random random)

@@ -1,9 +1,10 @@
 fileFormatVersion: 2
-guid: c60f423c5001c5345ad5a36b60a001bb
+guid: 26caab6072f1102449e25e7facc42422
 ShaderImporter:
   externalObjects: {}
   defaultTextures: []
   nonModifiableTextures: []
+  ignoreFastBuildMode: 0
   userData: 
   assetBundleName: 
   assetBundleVariant: 

@@ -138,6 +138,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_Outputs[1] = m_Middle;
             m_Outputs[2] = m_Far;
             m_Frame.State = state;
+            m_Frame.Camera = camera;
             m_Frame.Outputs = m_Outputs;
             m_Frame.Mip = m_Mip;
             m_Frame.MeshScene = m_Scene;

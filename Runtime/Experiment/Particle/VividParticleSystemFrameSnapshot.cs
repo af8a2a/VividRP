@@ -24,6 +24,10 @@ namespace VividRP.Runtime.Particle
         public float RateOverTime;
         public float ShapeRadius;
         public float ShapeAngleRadians;
+        public float ShapeDonutRadius;
+        public float ShapeArcRadians;
+        public float ShapeRadiusThickness;
+        public int ShapeMeshShapeType;
         public float3 ShapeBoxSize;
         public float3 ForceOverLifetime;
         public float4 StartColor;
@@ -297,6 +301,11 @@ namespace VividRP.Runtime.Particle
         public readonly float ShapeRadius;
         public readonly Vector3 ShapeBoxSize;
         public readonly float ShapeAngle;
+        public readonly float ShapeDonutRadius;
+        public readonly float ShapeArc;
+        public readonly float ShapeRadiusThickness;
+        public readonly Mesh ShapeMesh;
+        public readonly VividParticleMeshShapeType ShapeMeshShapeType;
         public readonly bool ForceOverLifetimeEnabled;
         public readonly Vector3 ForceOverLifetime;
         public readonly VividParticleForceSpace ForceOverLifetimeSpace;
@@ -362,7 +371,12 @@ namespace VividRP.Runtime.Particle
             Quaternion worldRotation,
             int entityHash,
             float[] rendererMeshWeightings = null,
-            int rendererMeshWeightingsHash = 0)
+            int rendererMeshWeightingsHash = 0,
+            float shapeDonutRadius = 0.2f,
+            float shapeArc = 360.0f,
+            float shapeRadiusThickness = 1.0f,
+            Mesh shapeMesh = null,
+            VividParticleMeshShapeType shapeMeshShapeType = VividParticleMeshShapeType.Triangle)
         {
             DeltaTime = Mathf.Max(0.0f, deltaTime);
             IsActiveAndEnabled = isActiveAndEnabled;
@@ -391,6 +405,11 @@ namespace VividRP.Runtime.Particle
                 Mathf.Max(0.0f, shapeBoxSize.y),
                 Mathf.Max(0.0f, shapeBoxSize.z));
             ShapeAngle = Mathf.Clamp(shapeAngle, 0.0f, 89.0f);
+            ShapeDonutRadius = Mathf.Max(VividParticleShapeModule.MinimumRadius, shapeDonutRadius);
+            ShapeArc = Mathf.Clamp(shapeArc, 0.0f, 360.0f);
+            ShapeRadiusThickness = Mathf.Clamp01(shapeRadiusThickness);
+            ShapeMesh = shapeMesh;
+            ShapeMeshShapeType = shapeMeshShapeType;
             ForceOverLifetimeEnabled = forceOverLifetimeEnabled;
             ForceOverLifetime = forceOverLifetime;
             ForceOverLifetimeSpace = forceOverLifetimeSpace;
@@ -468,7 +487,12 @@ namespace VividRP.Runtime.Particle
                 worldRotation,
                 EntityHash,
                 RendererMeshWeightings,
-                RendererMeshWeightingsHash);
+                RendererMeshWeightingsHash,
+                ShapeDonutRadius,
+                ShapeArc,
+                ShapeRadiusThickness,
+                ShapeMesh,
+                ShapeMeshShapeType);
         }
 
         public VividParticleSystemFrameSnapshot WithFrameState(VividParticleSimulationTimeStep timeStep)
@@ -517,7 +541,12 @@ namespace VividRP.Runtime.Particle
                 timeStep.ToQuaternion(),
                 EntityHash,
                 RendererMeshWeightings,
-                RendererMeshWeightingsHash);
+                RendererMeshWeightingsHash,
+                ShapeDonutRadius,
+                ShapeArc,
+                ShapeRadiusThickness,
+                ShapeMesh,
+                ShapeMeshShapeType);
         }
     }
 }

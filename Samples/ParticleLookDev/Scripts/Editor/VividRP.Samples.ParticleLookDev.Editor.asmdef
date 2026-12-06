@@ -1,0 +1,21 @@
+{
+    "name": "VividRP.Samples.ParticleLookDev.Editor",
+    "rootNamespace": "VividRP.Samples.ParticleLookDev.Editor",
+    "references": [
+        "VividRP.Runtime",
+        "VividRP.Editor",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.TextMeshPro"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -378,7 +378,12 @@ namespace VividRP.Runtime.Particle
                 transform.rotation,
                 GetEntityId().GetHashCode(),
                 rendererModule.meshWeightingsForSnapshot,
-                rendererModule.meshWeightingsHash);
+                rendererModule.meshWeightingsHash,
+                shape.donutRadius,
+                shape.arc,
+                shape.radiusThickness,
+                shape.mesh,
+                shape.meshShapeType);
         }
 
         private static VividParticleBurst[] CopyBurstsToSnapshotBuffer(
@@ -431,11 +436,104 @@ namespace VividRP.Runtime.Particle
                     localPosition = new Vector3(disk.x, disk.y, 0.0f);
                     localDirection = SampleConeDirection(random, shape.angle);
                     break;
+                case VividParticleShapeType.Hemisphere:
+                {
+                    Vector3 hemiDir = SampleUnitVector(random);
+                    hemiDir.z = Mathf.Abs(hemiDir.z);
+                    float hemiR = Mathf.Max(0.0f, shape.radius) * Mathf.Lerp(1.0f, Mathf.Pow((float)random.NextDouble(), 1.0f / 3.0f), Mathf.Clamp01(shape.radiusThickness));
+                    localPosition = hemiDir * hemiR;
+                    localDirection = hemiDir.sqrMagnitude > 0.000001f ? hemiDir.normalized : Vector3.forward;
+                    break;
+                }
+                case VividParticleShapeType.Circle:
+                {
+                    float arcRad = Mathf.Clamp(shape.arc, 0.0f, 360.0f) * Mathf.Deg2Rad;
+                    float theta = RandomRange(random, 0.0f, Mathf.Max(0.0001f, arcRad));
+                    float circR = Mathf.Max(0.0f, shape.radius) * Mathf.Lerp(1.0f, Mathf.Sqrt((float)random.NextDouble()), Mathf.Clamp01(shape.radiusThickness));
+                    localPosition = new Vector3(Mathf.Cos(theta) * circR, Mathf.Sin(theta) * circR, 0.0f);
+                    localDirection = localPosition.sqrMagnitude > 0.000001f ? localPosition.normalized : Vector3.right;
+                    break;
+                }
+                case VividParticleShapeType.Edge:
+                    float edgeHalf = Mathf.Max(0.0f, shape.radius);
+                    localPosition = new Vector3(RandomRange(random, -edgeHalf, edgeHalf), 0.0f, 0.0f);
+                    localDirection = Vector3.up;
+                    break;
+                case VividParticleShapeType.Donut:
+                {
+                    float arcRad = Mathf.Clamp(shape.arc, 0.0f, 360.0f) * Mathf.Deg2Rad;
+                    float theta = RandomRange(random, 0.0f, Mathf.Max(0.0001f, arcRad));
+                    float cosT = Mathf.Cos(theta);
+                    float sinT = Mathf.Sin(theta);
+                    Vector3 radial = new(cosT, sinT, 0.0f);
+                    Vector2 tube = SampleInsideUnitCircle(random) * Mathf.Max(0.0f, shape.donutRadius);
+                    Vector3 offset = radial * tube.x + new Vector3(0.0f, 0.0f, tube.y);
+                    localPosition = radial * Mathf.Max(0.0f, shape.radius) + offset;
+                    localDirection = offset.sqrMagnitude > 0.000001f ? offset.normalized : radial;
+                    break;
+                }
+                case VividParticleShapeType.Mesh:
+                    SampleManagedMeshShape(shape.mesh, shape.meshShapeType, random, out localPosition, out localDirection);
+                    break;
                 default:
                     localPosition = Vector3.zero;
                     localDirection = Vector3.forward;
                     break;
             }
+        }
+
+        private static unsafe void SampleManagedMeshShape(
+            Mesh mesh,
+            VividParticleMeshShapeType meshShapeType,
+            System.Random random,
+            out Vector3 localPosition,
+            out Vector3 localDirection)
+        {
+            VividParticleNativeShapeMeshView view = VividParticleShapeMeshCache.GetView(mesh);
+            if (!view.IsValid)
+            {
+                localPosition = Vector3.zero;
+                localDirection = Vector3.forward;
+                return;
+            }
+
+            if (meshShapeType == VividParticleMeshShapeType.Vertex || view.TriangleCount <= 0 || view.Triangles == null)
+            {
+                int idx = random.Next(0, view.VertexCount);
+                Unity.Mathematics.float3 p = view.Vertices[idx];
+                Unity.Mathematics.float3 n = view.Normals != null ? view.Normals[idx] : new Unity.Mathematics.float3(0.0f, 1.0f, 0.0f);
+                localPosition = new Vector3(p.x, p.y, p.z);
+                localDirection = new Vector3(n.x, n.y, n.z).normalized;
+                return;
+            }
+
+            float u = (float)random.NextDouble();
+            int lo = 0;
+            int hi = view.TriangleCount - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (view.TriangleAreaCdf[mid] < u)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            Unity.Mathematics.int3 tri = view.Triangles[lo];
+            Unity.Mathematics.float3 p0 = view.Vertices[tri.x];
+            Unity.Mathematics.float3 p1 = view.Vertices[tri.y];
+            Unity.Mathematics.float3 p2 = view.Vertices[tri.z];
+            Unity.Mathematics.float3 n0 = view.Normals[tri.x];
+            Unity.Mathematics.float3 n1 = view.Normals[tri.y];
+            Unity.Mathematics.float3 n2 = view.Normals[tri.z];
+            float r1 = Mathf.Sqrt((float)random.NextDouble());
+            float r2 = (float)random.NextDouble();
+            float w0 = 1.0f - r1;
+            float w1 = r1 * (1.0f - r2);
+            float w2 = r1 * r2;
+            Unity.Mathematics.float3 pos = p0 * w0 + p1 * w1 + p2 * w2;
+            Unity.Mathematics.float3 nrm = Unity.Mathematics.math.normalizesafe(n0 * w0 + n1 * w1 + n2 * w2, new Unity.Mathematics.float3(0.0f, 1.0f, 0.0f));
+            localPosition = new Vector3(pos.x, pos.y, pos.z);
+            localDirection = new Vector3(nrm.x, nrm.y, nrm.z);
         }
 
         private void Reset()

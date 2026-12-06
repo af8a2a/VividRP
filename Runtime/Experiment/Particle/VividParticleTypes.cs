@@ -12,6 +12,12 @@ namespace VividRP.Runtime.Particle
         World,
     }
 
+    public enum VividParticleSimulationBackend
+    {
+        Cpu,
+        GpuCompute,
+    }
+
     public enum VividParticleForceSpace
     {
         Local,
@@ -24,6 +30,18 @@ namespace VividRP.Runtime.Particle
         Sphere,
         Box,
         Cone,
+        Hemisphere,
+        Circle,
+        Edge,
+        Donut,
+        Mesh,
+    }
+
+    public enum VividParticleMeshShapeType
+    {
+        Vertex,
+        Edge,
+        Triangle,
     }
 
     public enum VividParticleSystemStopBehavior
@@ -52,6 +70,8 @@ namespace VividRP.Runtime.Particle
     {
         None,
         ByDistance,
+        OldestInFront,
+        YoungestInFront,
     }
 
     public enum VividParticleTrailMode
@@ -194,6 +214,22 @@ namespace VividRP.Runtime.Particle
 
         [SerializeField]
         private Vector3 m_CustomEmitterVelocity;
+
+        [SerializeField]
+        private VividParticleSimulationBackend m_SimulationBackend = VividParticleSimulationBackend.Cpu;
+
+        public VividParticleSimulationBackend simulationBackend
+        {
+            get => m_SimulationBackend;
+            set
+            {
+                if (m_SimulationBackend == value)
+                    return;
+
+                m_SimulationBackend = value;
+                NotifyChanged();
+            }
+        }
 
         public float duration
         {
@@ -424,6 +460,7 @@ namespace VividRP.Runtime.Particle
             m_UseAutoRandomSeed = source.m_UseAutoRandomSeed;
             m_EmitterVelocityMode = source.m_EmitterVelocityMode;
             m_CustomEmitterVelocity = source.m_CustomEmitterVelocity;
+            m_SimulationBackend = source.m_SimulationBackend;
             Validate();
         }
 
@@ -435,6 +472,8 @@ namespace VividRP.Runtime.Particle
             m_MaxParticles = Mathf.Max(MinimumMaxParticles, m_MaxParticles);
             if (!Enum.IsDefined(typeof(VividParticleEmitterVelocityMode), m_EmitterVelocityMode))
                 m_EmitterVelocityMode = VividParticleEmitterVelocityMode.Transform;
+            if (!Enum.IsDefined(typeof(VividParticleSimulationBackend), m_SimulationBackend))
+                m_SimulationBackend = VividParticleSimulationBackend.Cpu;
             m_CustomEmitterVelocity = new Vector3(
                 float.IsFinite(m_CustomEmitterVelocity.x) ? m_CustomEmitterVelocity.x : 0.0f,
                 float.IsFinite(m_CustomEmitterVelocity.y) ? m_CustomEmitterVelocity.y : 0.0f,
@@ -798,6 +837,23 @@ namespace VividRP.Runtime.Particle
         [SerializeField]
         private float m_Angle = 25.0f;
 
+        [SerializeField]
+        private float m_DonutRadius = 0.2f;
+
+        [SerializeField]
+        [Range(0.0f, 360.0f)]
+        private float m_Arc = 360.0f;
+
+        [SerializeField]
+        [Range(0.0f, 1.0f)]
+        private float m_RadiusThickness = 1.0f;
+
+        [SerializeField]
+        private Mesh m_Mesh;
+
+        [SerializeField]
+        private VividParticleMeshShapeType m_MeshShapeType = VividParticleMeshShapeType.Triangle;
+
         public bool enabled
         {
             get => m_Enabled;
@@ -866,6 +922,74 @@ namespace VividRP.Runtime.Particle
             }
         }
 
+        public float donutRadius
+        {
+            get => m_DonutRadius;
+            set
+            {
+                float clamped = Mathf.Max(MinimumRadius, value);
+                if (m_DonutRadius == clamped)
+                    return;
+
+                m_DonutRadius = clamped;
+                NotifyChanged();
+            }
+        }
+
+        public float arc
+        {
+            get => m_Arc;
+            set
+            {
+                float clamped = Mathf.Clamp(value, 0.0f, 360.0f);
+                if (m_Arc == clamped)
+                    return;
+
+                m_Arc = clamped;
+                NotifyChanged();
+            }
+        }
+
+        public float radiusThickness
+        {
+            get => m_RadiusThickness;
+            set
+            {
+                float clamped = Mathf.Clamp01(value);
+                if (m_RadiusThickness == clamped)
+                    return;
+
+                m_RadiusThickness = clamped;
+                NotifyChanged();
+            }
+        }
+
+        public Mesh mesh
+        {
+            get => m_Mesh;
+            set
+            {
+                if (m_Mesh == value)
+                    return;
+
+                m_Mesh = value;
+                NotifyChanged();
+            }
+        }
+
+        public VividParticleMeshShapeType meshShapeType
+        {
+            get => m_MeshShapeType;
+            set
+            {
+                if (m_MeshShapeType == value)
+                    return;
+
+                m_MeshShapeType = value;
+                NotifyChanged();
+            }
+        }
+
         internal void SetChangeCallback(Action onChanged)
         {
             m_OnChanged = onChanged;
@@ -893,6 +1017,11 @@ namespace VividRP.Runtime.Particle
             m_Radius = source.m_Radius;
             m_BoxSize = source.m_BoxSize;
             m_Angle = source.m_Angle;
+            m_DonutRadius = source.m_DonutRadius;
+            m_Arc = source.m_Arc;
+            m_RadiusThickness = source.m_RadiusThickness;
+            m_Mesh = source.m_Mesh;
+            m_MeshShapeType = source.m_MeshShapeType;
             Validate();
         }
 
@@ -901,6 +1030,9 @@ namespace VividRP.Runtime.Particle
             m_Radius = Mathf.Max(MinimumRadius, m_Radius);
             m_BoxSize = Max(m_BoxSize, Vector3.zero);
             m_Angle = Mathf.Clamp(m_Angle, 0.0f, 89.0f);
+            m_DonutRadius = Mathf.Max(MinimumRadius, m_DonutRadius);
+            m_Arc = Mathf.Clamp(m_Arc, 0.0f, 360.0f);
+            m_RadiusThickness = Mathf.Clamp01(m_RadiusThickness);
         }
 
         private static Vector3 Max(Vector3 value, Vector3 minimum)

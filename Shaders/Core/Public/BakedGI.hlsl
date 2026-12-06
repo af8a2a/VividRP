@@ -15,7 +15,11 @@ float3 VividSampleAmbientProbe(float3 normalWS)
 
 float2 TransformVividLightmapUV(float2 lightmapUV)
 {
+#if defined(DOTS_INSTANCING_ON)
+    return lightmapUV;
+#else
     return lightmapUV * unity_LightmapST.xy + unity_LightmapST.zw;
+#endif
 }
 
 float3 SampleVividBakedGI(float2 lightmapUV, float3 normalWS)
@@ -64,7 +68,7 @@ float4 SampleVividShadowMask(float2 lightmapUV, float3 positionWS)
 #if defined(SHADOWS_SHADOWMASK)
 #if defined(LIGHTMAP_ON)
     return SAMPLE_TEXTURE2D(unity_ShadowMask, samplerunity_ShadowMask, lightmapUV);
-#elif defined(PROBE_VOLUMES_L1) || defined(PROBE_VOLUMES_L2)
+#elif defined(PROBE_VOLUMES_L1) || defined(PROBE_VOLUMES_L2) || defined(DOTS_INSTANCING_ON)
     return 1.0;
 #else
     return unity_ProbesOcclusion;

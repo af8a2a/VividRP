@@ -9,6 +9,8 @@ namespace VividRP.Runtime.Particle
     {
         Planes,
         World,
+        GlobalSdf,
+        ScreenSpaceDepth,
     }
 
     public enum VividParticleCollisionMode
@@ -95,6 +97,9 @@ namespace VividRP.Runtime.Particle
         [SerializeField]
         private Transform[] m_Planes = Array.Empty<Transform>();
 
+        [SerializeField, Min(0.01f)]
+        private float m_DepthCollisionThickness = 0.5f;
+
         [NonSerialized]
         private Action m_OnChanged;
 
@@ -112,6 +117,7 @@ namespace VividRP.Runtime.Particle
         public int maxCollisionShapes { get => m_MaxCollisionShapes; set { m_MaxCollisionShapes = Mathf.Max(1, value); NotifyChanged(); } }
         public bool enableDynamicColliders { get => m_EnableDynamicColliders; set { m_EnableDynamicColliders = value; NotifyChanged(); } }
         public bool sendCollisionMessages { get => m_SendCollisionMessages; set { m_SendCollisionMessages = value; NotifyChanged(); } }
+        public float depthCollisionThickness { get => m_DepthCollisionThickness; set { m_DepthCollisionThickness = Mathf.Max(0.01f, value); NotifyChanged(); } }
         public int planeCount => m_Planes?.Length ?? 0;
 
         public Transform GetPlane(int index)
@@ -192,6 +198,7 @@ namespace VividRP.Runtime.Particle
             m_MaxCollisionShapes = source.m_MaxCollisionShapes;
             m_EnableDynamicColliders = source.m_EnableDynamicColliders;
             m_SendCollisionMessages = source.m_SendCollisionMessages;
+            m_DepthCollisionThickness = source.m_DepthCollisionThickness;
             m_Planes = source.m_Planes != null
                 ? (Transform[])source.m_Planes.Clone()
                 : Array.Empty<Transform>();
@@ -214,6 +221,7 @@ namespace VividRP.Runtime.Particle
             ValidateKillSpeeds();
             m_RadiusScale = Mathf.Max(0.0f, m_RadiusScale);
             m_MaxCollisionShapes = Mathf.Max(1, m_MaxCollisionShapes);
+            m_DepthCollisionThickness = Mathf.Max(0.01f, m_DepthCollisionThickness);
             m_Planes ??= Array.Empty<Transform>();
         }
 

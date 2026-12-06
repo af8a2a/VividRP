@@ -331,7 +331,7 @@ namespace VividRP.Editor.Tests
             storage.systemId = new VividParticleSystemId(17);
             storage.EnsureCapacity(300);
 
-            Assert.That(VividEcsConstants.PageEntryCount, Is.EqualTo(VividParticleStorage.PageSize));
+            Assert.That(VividEcsConstants.PageEntryCount, Is.EqualTo(256));
             Assert.That(storage.capacity, Is.EqualTo(512));
             Assert.That(storage.pageCount, Is.EqualTo(2));
             Assert.That(storage.tileStart, Is.EqualTo(0));
@@ -1050,40 +1050,43 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void Storage_ScheduleIntegrate_MatchesExistingStorage()
+        public void Storage_ScheduleIntegrate_AdvancesVelocityPositionAndLifetime()
         {
-            using var legacyStorage = new VividParticleStorage();
             using var ecsStorage = new VividParticleEcsStorage();
-            legacyStorage.EnsureCapacity(8);
             ecsStorage.EnsureCapacity(8);
+
+            const float deltaTime = 0.125f;
+            const float startLifetime = 5.0f;
+            Vector3 gravity = new(0.0f, -9.81f, 0.0f);
 
             for (int index = 0; index < 3; index++)
             {
                 Vector3 position = new(index, index + 2.0f, index + 4.0f);
                 Vector3 velocity = new(index + 0.25f, index + 0.5f, index + 0.75f);
                 Color color = new(0.1f * index, 0.2f, 0.3f, 1.0f);
-                Assert.That(legacyStorage.Add(position, velocity, 5.0f, 5.0f, index + 1.0f, color), Is.True);
-                Assert.That(ecsStorage.Add(position, velocity, 5.0f, 5.0f, index + 1.0f, color), Is.True);
+                Assert.That(ecsStorage.Add(position, velocity, startLifetime, startLifetime, index + 1.0f, color), Is.True);
             }
 
-            Vector3 gravity = new(0.0f, -9.81f, 0.0f);
-            Assert.That(legacyStorage.ScheduleIntegrate(0.125f, gravity, out JobHandle legacyHandle), Is.True);
-            Assert.That(ecsStorage.ScheduleIntegrate(0.125f, gravity, out JobHandle ecsHandle), Is.True);
+            Assert.That(ecsStorage.ScheduleIntegrate(deltaTime, gravity, out JobHandle ecsHandle), Is.True);
 
-            legacyHandle.Complete();
             ecsHandle.Complete();
-            legacyStorage.ApplyScheduledIntegrateResult();
             ecsStorage.ApplyScheduledIntegrateResult();
 
-            Assert.That(ecsStorage.activeCount, Is.EqualTo(legacyStorage.activeCount));
-            for (int index = 0; index < legacyStorage.activeCount; index++)
+            Assert.That(ecsStorage.activeCount, Is.EqualTo(3));
+            for (int index = 0; index < 3; index++)
             {
-                AssertVector3(legacyStorage.GetPosition(index), ecsStorage.GetPosition(index));
-                AssertVector3(legacyStorage.GetVelocity(index), ecsStorage.GetVelocity(index));
-                Assert.That(ecsStorage.GetStartLifetime(index), Is.EqualTo(legacyStorage.GetStartLifetime(index)));
-                Assert.That(ecsStorage.GetRemainingLifetime(index), Is.EqualTo(legacyStorage.GetRemainingLifetime(index)));
-                Assert.That(ecsStorage.GetSize(index), Is.EqualTo(legacyStorage.GetSize(index)));
-                AssertColor(legacyStorage.GetColor(index), ecsStorage.GetColor(index));
+                Vector3 initialPosition = new(index, index + 2.0f, index + 4.0f);
+                Vector3 initialVelocity = new(index + 0.25f, index + 0.5f, index + 0.75f);
+                Vector3 expectedVelocity = initialVelocity + gravity * deltaTime;
+                Vector3 expectedPosition = initialPosition + expectedVelocity * deltaTime;
+                Color expectedColor = new(0.1f * index, 0.2f, 0.3f, 1.0f);
+
+                AssertVector3(expectedPosition, ecsStorage.GetPosition(index));
+                AssertVector3(expectedVelocity, ecsStorage.GetVelocity(index));
+                Assert.That(ecsStorage.GetStartLifetime(index), Is.EqualTo(startLifetime));
+                Assert.That(ecsStorage.GetRemainingLifetime(index), Is.EqualTo(startLifetime - deltaTime).Within(0.0001f));
+                Assert.That(ecsStorage.GetSize(index), Is.EqualTo(index + 1.0f));
+                AssertColor(expectedColor, ecsStorage.GetColor(index));
             }
         }
 

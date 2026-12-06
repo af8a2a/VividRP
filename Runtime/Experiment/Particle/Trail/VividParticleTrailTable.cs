@@ -232,26 +232,39 @@ namespace VividRP.Runtime.Particle.Trail
             }
 
             int headDataIndex = baseIndex + header.HeadIndex;
-            float distance = math.distance(Positions[headDataIndex], position);
             float clampedMinimumDistance = math.max(0.0f, minimumVertexDistance);
-            if (distance < clampedMinimumDistance)
+            if (clampedMinimumDistance > 0.0f)
             {
-                Positions[headDataIndex] = position;
-                Times[headDataIndex] = time;
-                if (header.PointCount > 1)
+                if (header.PointCount == 1)
+                {
+                    float anchorDistance = math.distance(Positions[headDataIndex], position);
+                    if (anchorDistance < clampedMinimumDistance)
+                    {
+                        // Keep the initial anchor fixed so distance accumulates across high-FPS frames.
+                        return false;
+                    }
+                }
+                else
                 {
                     int previousIndex = PreviousRingIndex(header.HeadIndex, ControlPointCount);
                     int previousDataIndex = baseIndex + previousIndex;
-                    CumulativeLengths[headDataIndex] = CumulativeLengths[previousDataIndex]
-                        + math.distance(Positions[previousDataIndex], position);
+                    float distanceFromAnchor = math.distance(Positions[previousDataIndex], position);
+                    if (distanceFromAnchor < clampedMinimumDistance)
+                    {
+                        Positions[headDataIndex] = position;
+                        Times[headDataIndex] = time;
+                        CumulativeLengths[headDataIndex] = CumulativeLengths[previousDataIndex] + distanceFromAnchor;
+                        header.TotalLength = math.max(
+                            0.0f,
+                            CumulativeLengths[headDataIndex]
+                            - CumulativeLengths[baseIndex + header.TailIndex]);
+                        Headers[handle.Index] = header;
+                        return false;
+                    }
                 }
-                header.TotalLength = math.max(
-                    0.0f,
-                    CumulativeLengths[headDataIndex]
-                    - CumulativeLengths[baseIndex + header.TailIndex]);
-                Headers[handle.Index] = header;
-                return false;
             }
+
+            float distance = math.distance(Positions[headDataIndex], position);
 
             int nextHeadIndex = NextRingIndex(header.HeadIndex, ControlPointCount);
             int nextHeadDataIndex = baseIndex + nextHeadIndex;

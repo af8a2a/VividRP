@@ -1562,6 +1562,7 @@ namespace VividRP.Editor.Tests
         public void Manager_RendererBoundsRemainScheduled_UntilRenderingBoundary()
         {
             VividParticleSystem system = CreateActiveSystem();
+            system.rendererModule.enabled = true;
             system.main.maxParticles = 4;
             system.main.startLifetime = 10.0f;
             system.main.startSpeed = 0.0f;
@@ -1570,6 +1571,8 @@ namespace VividRP.Editor.Tests
 
             system.Emit(1);
             system.Play(withChildren: false);
+            VividParticleSystemManager.RunPlayerLoopForTests(0.25f);
+            VividParticleSystemManager.RunRendererUpdateForTests();
             VividParticleSystemManager.CompletePendingRendererUploadForTests();
 
             VividParticleSystemManager.RunPlayerLoopForTests(0.25f);
@@ -5039,7 +5042,7 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
-        public void Manager_RendererManager_NormalizesObjectMotionToCameraBatch()
+        public void Manager_RendererManager_SplitsCameraAndObjectMotionBatches()
         {
             VividParticleSystem first = CreateActiveSystem();
             VividParticleSystem second = CreateActiveSystem();
@@ -5060,11 +5063,11 @@ namespace VividRP.Editor.Tests
             VividParticleSystemManager.VividParticleRendererManagerStats rendererStats =
                 VividParticleSystemManager.GetRendererStatsForTests();
             Assert.That(rendererStats.RenderRecordCount, Is.EqualTo(2));
-            Assert.That(rendererStats.LineGroupCount, Is.EqualTo(1));
-            Assert.That(rendererStats.EcsLineGroupCount, Is.EqualTo(1));
-            Assert.That(rendererStats.DrawBatchCount, Is.EqualTo(1));
-            Assert.That(rendererStats.DrawCommandCount, Is.EqualTo(1));
-            Assert.That(rendererStats.DrawRangeCount, Is.EqualTo(1));
+            Assert.That(rendererStats.LineGroupCount, Is.EqualTo(2));
+            Assert.That(rendererStats.EcsLineGroupCount, Is.EqualTo(2));
+            Assert.That(rendererStats.DrawBatchCount, Is.EqualTo(2));
+            Assert.That(rendererStats.DrawCommandCount, Is.EqualTo(2));
+            Assert.That(rendererStats.DrawRangeCount, Is.EqualTo(2));
         }
 
         [Test]
@@ -5661,7 +5664,7 @@ namespace VividRP.Editor.Tests
             system.Emit(1024);
             Assert.That(VividParticleSystemManager.HasPendingCullingRecordBuildForTests(), Is.True);
             VividParticleSystemManager.CompletePendingRendererUploadForTests();
-            Assert.That(VividParticleSystemManager.HasPendingCullingRecordBuildForTests(), Is.True);
+            Assert.That(VividParticleSystemManager.HasPendingCullingRecordBuildForTests(), Is.False);
 
             VividParticleSystemManager.VividParticleRendererManagerStats rendererStats =
                 VividParticleSystemManager.GetRendererStatsForTests();
@@ -6964,7 +6967,7 @@ namespace VividRP.Editor.Tests
             Assert.That(
                 VividParticleSystemManager.ResolveSupportedParticleMotionMode(
                     MotionVectorGenerationMode.Object),
-                Is.EqualTo(MotionVectorGenerationMode.Camera));
+                Is.EqualTo(MotionVectorGenerationMode.Object));
         }
 
         [Test]
@@ -7795,6 +7798,198 @@ namespace VividRP.Editor.Tests
             };
             m_ToDestroy.Add(material);
             return material;
+        }
+
+        [Test]
+        public void SortMode_OldestAndYoungestInFront_ReordersParticlesByAgeInPlace()
+        {
+            Assert.That(VividParticleSystemManager.RequiresSortingPositions(VividParticleSortMode.None), Is.False);
+            Assert.That(VividParticleSystemManager.RequiresSortingPositions(VividParticleSortMode.ByDistance), Is.True);
+            Assert.That(VividParticleSystemManager.RequiresSortingPositions(VividParticleSortMode.OldestInFront), Is.False);
+            Assert.That(VividParticleSystemManager.RequiresSortingPositions(VividParticleSortMode.YoungestInFront), Is.False);
+
+            VividParticleSystem system = CreateActiveSystem();
+            system.rendererModule.enabled = true;
+            system.main.maxParticles = 8;
+            system.main.startLifetime = 10.0f;
+            system.main.startSpeed = 1.0f;
+            system.main.gravityModifier = 0.0f;
+            system.emission.enabled = false;
+            system.shape.enabled = false;
+
+            // Emit 3 particles staggered in time so each has a distinct age and z-position.
+            system.Emit(1);
+            system.Simulate(1.0f, withChildren: false, restart: false);
+            system.Emit(1);
+            system.Simulate(1.0f, withChildren: false, restart: false);
+            system.Emit(1);
+            Assert.That(system.particleCount, Is.EqualTo(3));
+
+            // OldestInFront: youngest (z ~ 0) drawn first, oldest (z ~ 2) drawn last (in front).
+            system.rendererModule.sortMode = VividParticleSortMode.OldestInFront;
+            VividParticleSystemManager.RunRendererUpdateForTests();
+            VividParticleSystemManager.CompletePendingRendererUploadForTests();
+            float z0Oldest = system.GetParticleObjectToWorldMatrix(0).GetColumn(3).z;
+            float z1Oldest = system.GetParticleObjectToWorldMatrix(1).GetColumn(3).z;
+            float z2Oldest = system.GetParticleObjectToWorldMatrix(2).GetColumn(3).z;
+            Assert.That(z0Oldest, Is.LessThan(z1Oldest));
+            Assert.That(z1Oldest, Is.LessThan(z2Oldest));
+
+            // YoungestInFront: oldest (z ~ 2) drawn first, youngest (z ~ 0) drawn last (in front).
+            system.rendererModule.sortMode = VividParticleSortMode.YoungestInFront;
+            VividParticleSystemManager.RunRendererUpdateForTests();
+            VividParticleSystemManager.CompletePendingRendererUploadForTests();
+            float z0Youngest = system.GetParticleObjectToWorldMatrix(0).GetColumn(3).z;
+            float z1Youngest = system.GetParticleObjectToWorldMatrix(1).GetColumn(3).z;
+            float z2Youngest = system.GetParticleObjectToWorldMatrix(2).GetColumn(3).z;
+            Assert.That(z0Youngest, Is.GreaterThan(z1Youngest));
+            Assert.That(z1Youngest, Is.GreaterThan(z2Youngest));
+        }
+
+        [Test]
+        public void ShapeModule_ExtendedShapes_EmitParticlesWithinExpectedGeometry()
+        {
+            const int sampleCount = 64;
+
+            // Hemisphere: z >= 0, distance <= radius
+            VividParticleSystem hemi = CreateActiveSystem();
+            hemi.main.maxParticles = sampleCount;
+            hemi.main.startSpeed = 0.0f;
+            hemi.emission.enabled = false;
+            hemi.shape.enabled = true;
+            hemi.shape.shapeType = VividParticleShapeType.Hemisphere;
+            hemi.shape.radius = 2.0f;
+            hemi.shape.radiusThickness = 1.0f;
+            hemi.Emit(sampleCount);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Vector3 p = hemi.GetParticleObjectToWorldMatrix(i).GetColumn(3);
+                Assert.That(p.z, Is.GreaterThanOrEqualTo(-0.001f));
+                Assert.That(p.magnitude, Is.LessThanOrEqualTo(2.001f));
+            }
+
+            // Circle: z == 0, distance <= radius
+            VividParticleSystem circle = CreateActiveSystem();
+            circle.main.maxParticles = sampleCount;
+            circle.main.startSpeed = 0.0f;
+            circle.emission.enabled = false;
+            circle.shape.enabled = true;
+            circle.shape.shapeType = VividParticleShapeType.Circle;
+            circle.shape.radius = 3.0f;
+            circle.shape.arc = 180.0f;
+            circle.shape.radiusThickness = 0.0f;
+            circle.Emit(sampleCount);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Vector3 p = circle.GetParticleObjectToWorldMatrix(i).GetColumn(3);
+                Assert.That(Mathf.Abs(p.z), Is.LessThan(0.001f));
+                Assert.That(p.y, Is.GreaterThanOrEqualTo(-0.001f));
+                Assert.That(p.magnitude, Is.EqualTo(3.0f).Within(0.01f));
+            }
+
+            // Edge: y == 0, z == 0, |x| <= radius
+            VividParticleSystem edge = CreateActiveSystem();
+            edge.main.maxParticles = sampleCount;
+            edge.main.startSpeed = 0.0f;
+            edge.emission.enabled = false;
+            edge.shape.enabled = true;
+            edge.shape.shapeType = VividParticleShapeType.Edge;
+            edge.shape.radius = 2.5f;
+            edge.Emit(sampleCount);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Vector3 p = edge.GetParticleObjectToWorldMatrix(i).GetColumn(3);
+                Assert.That(Mathf.Abs(p.y), Is.LessThan(0.001f));
+                Assert.That(Mathf.Abs(p.z), Is.LessThan(0.001f));
+                Assert.That(Mathf.Abs(p.x), Is.LessThanOrEqualTo(2.501f));
+            }
+
+            // Donut: tube distance from major ring <= donutRadius
+            VividParticleSystem donut = CreateActiveSystem();
+            donut.main.maxParticles = sampleCount;
+            donut.main.startSpeed = 0.0f;
+            donut.emission.enabled = false;
+            donut.shape.enabled = true;
+            donut.shape.shapeType = VividParticleShapeType.Donut;
+            donut.shape.radius = 4.0f;
+            donut.shape.donutRadius = 0.5f;
+            donut.shape.arc = 360.0f;
+            donut.Emit(sampleCount);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Vector3 p = donut.GetParticleObjectToWorldMatrix(i).GetColumn(3);
+                float ringRadial = Mathf.Sqrt(p.x * p.x + p.y * p.y);
+                float tubeDist = Mathf.Sqrt((ringRadial - 4.0f) * (ringRadial - 4.0f) + p.z * p.z);
+                Assert.That(tubeDist, Is.LessThanOrEqualTo(0.501f));
+            }
+
+            // Mesh (Triangle): lies in z == 0 plane and within triangle bounding box
+            Mesh triMesh = CreateTriangleMesh();
+            m_ToDestroy.Add(triMesh);
+            VividParticleSystem meshEmitter = CreateActiveSystem();
+            meshEmitter.main.maxParticles = sampleCount;
+            meshEmitter.main.startSpeed = 0.0f;
+            meshEmitter.emission.enabled = false;
+            meshEmitter.shape.enabled = true;
+            meshEmitter.shape.shapeType = VividParticleShapeType.Mesh;
+            meshEmitter.shape.mesh = triMesh;
+            meshEmitter.shape.meshShapeType = VividParticleMeshShapeType.Triangle;
+            meshEmitter.Emit(sampleCount);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                Vector3 p = meshEmitter.GetParticleObjectToWorldMatrix(i).GetColumn(3);
+                Assert.That(Mathf.Abs(p.z), Is.LessThan(0.001f));
+                Assert.That(Mathf.Abs(p.x), Is.LessThanOrEqualTo(0.501f));
+                Assert.That(Mathf.Abs(p.y), Is.LessThanOrEqualTo(0.501f));
+            }
+        }
+
+        [Test]
+        public void TrailRenderer_PerParticleAndRibbon_BuildsGeometryForCamera()
+        {
+            var camObj = new GameObject("Trail Test Camera");
+            m_ToDestroy.Add(camObj);
+            Camera camera = camObj.AddComponent<Camera>();
+            camera.transform.position = new Vector3(0.0f, 0.0f, -10.0f);
+            camera.transform.LookAt(Vector3.zero);
+
+            // PerParticle trail mode
+            VividParticleSystem perParticle = CreateActiveSystem();
+            perParticle.rendererModule.enabled = true;
+            perParticle.main.maxParticles = 8;
+            perParticle.main.startLifetime = 10.0f;
+            perParticle.main.startSpeed = 5.0f;
+            perParticle.main.gravityModifier = 0.0f;
+            perParticle.emission.enabled = false;
+            perParticle.shape.enabled = false;
+            perParticle.trails.enabled = true;
+            perParticle.trails.mode = VividParticleTrailMode.PerParticle;
+            perParticle.trails.minimumVertexDistance = 0.05f;
+            perParticle.trails.lifetimeMultiplier = 2.0f;
+
+            perParticle.Emit(2);
+            perParticle.Play(withChildren: false);
+            for (int step = 0; step < 4; step++)
+            {
+                VividParticleSystemManager.RunPlayerLoopForTests(0.1f);
+                VividParticleSystemManager.RunRendererUpdateForTests();
+                VividParticleSystemManager.CompletePendingRendererUploadForTests();
+            }
+
+            VividParticleSystemManager.RenderTrailsForCamera(camera);
+            Assert.That(VividParticleSystemManager.lastRenderedTrailMeshCountForTests, Is.EqualTo(1));
+            Assert.That(VividParticleSystemManager.lastRenderedTrailVertexCountForTests, Is.GreaterThanOrEqualTo(4));
+
+            // Ribbon trail mode
+            perParticle.trails.mode = VividParticleTrailMode.Ribbon;
+            perParticle.trails.ribbonCount = 1;
+            VividParticleSystemManager.RunPlayerLoopForTests(0.1f);
+            VividParticleSystemManager.RunRendererUpdateForTests();
+            VividParticleSystemManager.CompletePendingRendererUploadForTests();
+
+            VividParticleSystemManager.RenderTrailsForCamera(camera);
+            Assert.That(VividParticleSystemManager.lastRenderedTrailMeshCountForTests, Is.EqualTo(1));
+            Assert.That(VividParticleSystemManager.lastRenderedTrailVertexCountForTests, Is.GreaterThanOrEqualTo(4));
         }
 
         private static Mesh CreateTriangleMesh()

@@ -1,0 +1,90 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Particle_06_GpuGold
+  m_Shader: {fileID: 4800000, guid: e644afb39a4908845911cf796eace0fb, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords:
+  - _SURFACE_TYPE_TRANSPARENT
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 1
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 3000
+  stringTagMap:
+    RenderType: Transparent
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 2800000, guid: b71caa3d436bb0849a607b4b3f39bf5d, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _EmissionMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MainTex:
+        m_Texture: {fileID: 2800000, guid: b71caa3d436bb0849a607b4b3f39bf5d, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _UnlitColorMap:
+        m_Texture: {fileID: 2800000, guid: b71caa3d436bb0849a607b4b3f39bf5d, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _AlphaCutoff: 0.5
+    - _AlphaCutoffEnable: 0
+    - _AlphaDstBlend: 1
+    - _AlphaRemapMax: 1
+    - _AlphaRemapMin: 0
+    - _AlphaSrcBlend: 1
+    - _ApplyPreExposure: 1
+    - _BlendMode: 2
+    - _CullMode: 0
+    - _Cutoff: 0.5
+    - _DoubleSidedEnable: 1
+    - _DstBlend: 1
+    - _EmissionGroup: 0
+    - _FogEnabled: 1
+    - _QueueOffset: 0
+    - _ShadowOpacityScale: 1
+    - _SoftParticlesEnabled: 0
+    - _SoftParticlesFarFadeDistance: 0.2
+    - _SoftParticlesGroup: 0
+    - _SoftParticlesNearFadeDistance: 0
+    - _SrcBlend: 5
+    - _SurfaceInputs: 1
+    - _SurfaceOptions: 1
+    - _SurfaceType: 1
+    - _TransparentSortPriority: 0
+    - _TransparentZWrite: 0
+    - _VividParticleRenderMode: 0
+    - _ZWrite: 0
+    m_Colors:
+    - _BaseColor: {r: 1, g: 0.88, b: 0.62, a: 0.9}
+    - _Color: {r: 1, g: 0.88, b: 0.62, a: 0.9}
+    - _EmissionColor: {r: 2.35, g: 1.22, b: 0.24, a: 1}
+    - _UnlitColor: {r: 1, g: 0.88, b: 0.62, a: 0.9}
+    - _VividParticleCustomData1: {r: 0, g: 0, b: 0, a: 0}
+    - _VividParticleCustomData2: {r: 0, g: 0, b: 0, a: 0}
+    - _VividParticleMeshIndex: {r: 0, g: 0, b: 0, a: 0}
+    - _VividParticlePositionSize: {r: 0, g: 0, b: 0, a: 1}
+    - _VividParticleRotation: {r: 0, g: 0, b: 0, a: 1}
+    - _VividParticleScale: {r: 1, g: 1, b: 1, a: 1}
+    - _VividParticleSharedData: {r: 0, g: 0, b: 0, a: 0}
+    - _VividParticleSpanSharedData: {r: 0, g: 0, b: 0, a: 0}
+    - _VividParticleUV: {r: 0, g: 0, b: 1, a: 1}
+    - _VividParticleVelocityStretch: {r: 0, g: 1, b: 0, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

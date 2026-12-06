@@ -806,7 +806,14 @@ namespace VividRP.Runtime.Particle.ECS
                 StartSize = snapshot.StartSize,
                 ShapeRadius = snapshot.ShapeRadius,
                 ShapeAngleRadians = math.radians(snapshot.ShapeAngle),
+                ShapeDonutRadius = snapshot.ShapeDonutRadius,
+                ShapeArcRadians = math.radians(snapshot.ShapeArc),
+                ShapeRadiusThickness = snapshot.ShapeRadiusThickness,
+                ShapeMeshShapeType = (int)snapshot.ShapeMeshShapeType,
                 ShapeBoxSize = ToFloat3(snapshot.ShapeBoxSize),
+                ShapeMesh = snapshot.ShapeType == VividParticleShapeType.Mesh
+                    ? VividParticleShapeMeshCache.GetView(snapshot.ShapeMesh)
+                    : default,
                 StartColor = ToFloat4(snapshot.StartColor),
                 LocalToWorldMatrix = ToFloat4x4(snapshot.LocalToWorldMatrix),
                 WorldRotation = ToQuaternion(snapshot.WorldRotation),

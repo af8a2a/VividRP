@@ -77,6 +77,47 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
         }
 
+        internal static void BindGlobal(
+            RasterCommandBuffer cmd,
+            VividShadowData shadowData,
+            bool prepared,
+            TextureHandle poolHandle)
+        {
+            if (cmd == null)
+                return;
+
+            bool hasBuffers = VirtualShadowMapPrototypeRuntime.PageTable != null
+                && VirtualShadowMapPrototypeRuntime.PageTable.IsValid()
+                && VirtualShadowMapPrototypeRuntime.Projections.Buffer != null
+                && VirtualShadowMapPrototypeRuntime.Projections.Buffer.IsValid();
+
+            bool active = prepared
+                && hasBuffers
+                && poolHandle.IsValid()
+                && shadowData != null
+                && shadowData.virtualShadowMapRendered
+                && VirtualShadowMapPrototypeRuntime.Projections.Count > 0;
+
+            cmd.SetGlobalInt(WorldSampleEnabledId, active ? 1 : 0);
+            if (active)
+            {
+                cmd.SetGlobalInt(WorldProjectionCountId, VirtualShadowMapPrototypeRuntime.Projections.Count);
+                cmd.SetGlobalInt(WorldPageSizeId, VirtualShadowMapPrototypeRuntime.PageSize);
+                cmd.SetGlobalInt(WorldPagesPerAxisId, VirtualShadowMapPrototypeRuntime.PagesPerAxis);
+                cmd.SetGlobalInt(WorldVirtualResolutionId, VirtualShadowMapPrototypeRuntime.VirtualResolution);
+                cmd.SetGlobalTexture(WorldPhysicalPagePoolId, poolHandle);
+                cmd.SetGlobalBuffer(WorldPageTableId, VirtualShadowMapPrototypeRuntime.PageTable);
+                cmd.SetGlobalBuffer(VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
+            }
+            else if (hasBuffers && poolHandle.IsValid())
+            {
+                cmd.SetGlobalInt(WorldProjectionCountId, 0);
+                cmd.SetGlobalTexture(WorldPhysicalPagePoolId, poolHandle);
+                cmd.SetGlobalBuffer(WorldPageTableId, VirtualShadowMapPrototypeRuntime.PageTable);
+                cmd.SetGlobalBuffer(VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
+            }
+        }
+
         internal static void Bind(CommandBuffer cmd, ComputeShader shader, int kernel, VividShadowData shadowData)
         {
             bool active = shadowData != null

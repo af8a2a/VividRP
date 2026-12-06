@@ -2544,6 +2544,7 @@ namespace VividRP.Editor
             DrawRelative(module, "m_StartColor");
             DrawRelative(module, "m_GravityModifier");
             DrawRelative(module, "m_SimulationSpace");
+            DrawRelative(module, "m_SimulationBackend");
             DrawRelative(module, "m_MaxParticles");
             SerializedProperty emitterVelocityMode =
                 VividParticleSystemEditorUtility.FindRelative(module, "m_EmitterVelocityMode");
@@ -2659,14 +2660,46 @@ namespace VividRP.Editor
                     ? (VividParticleShapeType)shapeType.enumValueIndex
                     : VividParticleShapeType.Cone;
 
-                if (resolvedShape is VividParticleShapeType.Sphere or VividParticleShapeType.Cone)
+                if (resolvedShape is VividParticleShapeType.Sphere
+                    or VividParticleShapeType.Cone
+                    or VividParticleShapeType.Hemisphere
+                    or VividParticleShapeType.Circle
+                    or VividParticleShapeType.Edge
+                    or VividParticleShapeType.Donut)
+                {
                     DrawRelative(module, "m_Radius");
+                }
+
+                if (resolvedShape is VividParticleShapeType.Sphere
+                    or VividParticleShapeType.Cone
+                    or VividParticleShapeType.Hemisphere
+                    or VividParticleShapeType.Circle
+                    or VividParticleShapeType.Donut)
+                {
+                    DrawRelative(module, "m_RadiusThickness");
+                }
 
                 if (resolvedShape == VividParticleShapeType.Box)
                     DrawRelative(module, "m_BoxSize");
 
                 if (resolvedShape == VividParticleShapeType.Cone)
                     DrawRelative(module, "m_Angle");
+
+                if (resolvedShape == VividParticleShapeType.Donut)
+                    DrawRelative(module, "m_DonutRadius");
+
+                if (resolvedShape is VividParticleShapeType.Cone
+                    or VividParticleShapeType.Circle
+                    or VividParticleShapeType.Donut)
+                {
+                    DrawRelative(module, "m_Arc");
+                }
+
+                if (resolvedShape == VividParticleShapeType.Mesh)
+                {
+                    DrawRelative(module, "m_Mesh");
+                    DrawRelative(module, "m_MeshShapeType");
+                }
             }
         }
 
@@ -2743,15 +2776,18 @@ namespace VividRP.Editor
                 DrawRelative(module, "m_MaxKillSpeed");
                 DrawRelative(module, "m_RadiusScale");
 
-                bool drawsPlanes = type != null
-                    && !type.hasMultipleDifferentValues
-                    && (VividParticleCollisionType)type.enumValueIndex
-                        == VividParticleCollisionType.Planes;
-                if (drawsPlanes)
+                VividParticleCollisionType resolvedType = type != null && !type.hasMultipleDifferentValues
+                    ? (VividParticleCollisionType)type.enumValueIndex
+                    : VividParticleCollisionType.Planes;
+                if (resolvedType == VividParticleCollisionType.Planes)
                 {
                     EditorGUILayout.PropertyField(
                         VividParticleSystemEditorUtility.FindRelative(module, "m_Planes"),
                         includeChildren: true);
+                }
+                else if (resolvedType is VividParticleCollisionType.GlobalSdf or VividParticleCollisionType.ScreenSpaceDepth)
+                {
+                    DrawRelative(module, "m_DepthCollisionThickness");
                 }
                 else
                 {
@@ -3633,6 +3669,20 @@ namespace VividRP.Editor
                     break;
                 case VividParticleShapeType.Cone:
                     DrawConeWire(data.Radius, data.Angle);
+                    break;
+                case VividParticleShapeType.Hemisphere:
+                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
+                    Handles.DrawWireArc(Vector3.zero, Vector3.up, Vector3.right, -180.0f, data.Radius);
+                    Handles.DrawWireArc(Vector3.zero, Vector3.right, Vector3.up, 180.0f, data.Radius);
+                    break;
+                case VividParticleShapeType.Circle:
+                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
+                    break;
+                case VividParticleShapeType.Edge:
+                    Handles.DrawLine(new Vector3(-data.Radius, 0.0f, 0.0f), new Vector3(data.Radius, 0.0f, 0.0f));
+                    break;
+                case VividParticleShapeType.Donut:
+                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
                     break;
             }
         }

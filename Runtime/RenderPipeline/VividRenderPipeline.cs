@@ -264,6 +264,7 @@ namespace VividRP.Runtime
             }
 
             DecalSystem.ScheduleCullForCamera(camera);
+            Particle.VividParticleSubsystem.PrepareForCamera(camera, frameIndex);
             Lighting.VividLightSystem.ScheduleCullForCamera(camera, frameIndex);
 
             CommandBuffer cmdBuffer = null;
@@ -532,6 +533,7 @@ namespace VividRP.Runtime
             VividPreIntegratedFGDSystem.Initialize();
             VividReflectionProbeAtlasSystem.Initialize();
             VividGPUDrivenSystem.Initialize();
+            Particle.VividParticleSubsystem.Initialize();
 #if DLSS_PLUGIN_INTEGRATE
             DLSSExtension.Initialize();
 #endif
@@ -995,6 +997,7 @@ namespace VividRP.Runtime
             DecalSystem.Deinitialize();
             VividReflectionProbeAtlasSystem.Deinitialize();
             VividGPUDrivenSystem.Deinitialize();
+            Particle.VividParticleSubsystem.Deinitialize();
 #if DLSS_PLUGIN_INTEGRATE
             DLSSExtension.Shutdown();
 #endif

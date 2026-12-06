@@ -7,6 +7,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Editor.RenderGraph;
 using VividRP.Runtime;
+using VividRP.Runtime.Particle;
 using VividRP.Runtime.SubSystem.Decal;
 using Object = UnityEngine.Object;
 
@@ -450,6 +451,14 @@ namespace VividRP.Editor
                     AddFailure(result, "Adding DecalProjector failed to ensure DecalSystem.IsInitialized.");
                 else
                     DecalSystem.Unregister(projector);
+
+                // VividParticleSystem non-destructive subsystem wiring check
+                result.checkedCount++;
+                var particleSystem = tempRoot.AddComponent<VividParticleSystem>();
+                if (particleSystem == null || particleSystem.main == null || particleSystem.rendererModule == null)
+                    AddFailure(result, "Adding VividParticleSystem failed to initialize required particle modules.");
+                else if (VividParticleResources.ResolveParticleUnlitShader() == null)
+                    AddFailure(result, "VividParticleResources.ResolveParticleUnlitShader() returned null.");
             }
             finally
             {

@@ -143,7 +143,7 @@ Pass 通过字段上的 `[RenderGraphResource]` 特性自动生成图端口。�
 | **光线追踪与硬件加速** | • **基础光追**：可序列化 RTAS 描述符、`RTASBuildPass`、方向光光追阴影与调试 Pass<br>• **NVIDIA 集成**：NVAPI Shader Execution Reordering（SER）、RTX Texture Filtering（RTXTF） |
 | **参考路径追踪** | • **积分器**：基于 OpenPBR 的多反弹 DXR 原型，支持解析光源与 HDRI 的 MIS / NEE、矩形/圆盘光源 BSDF 段命中评估、着色点感知的混合光源选择与空间索引<br>• **透射与次表面**：随机 RGB 几何透明度、薄壁透射、四层介质栈 + Beer–Lambert 吸收的实体折射、面部次表面散射耳部透射<br>• **降噪与调试**：NRD REBLUR 预览降噪、Unity Open Image Denoise (OIDN) 离线收敛降噪、Rendering Debugger 传输视图、确定性像素捕获 |
 | **实时毛发与路径追踪毛发** | • **实时短毛（`FurSlab`）**：Hybrid Shells（稀疏壳 + 层内视线空间光线步进，保留壳级 Early-Z）、`VividFurShellRenderer` 实例化与距离壳 LOD、GPUDriven 动态壳放大与可编程 VSM/CSM 阴影、OpenPBR V2 / Karis Marschner + Dual Scattering + Yan 2017 Medulla 双光照模型、Houdini 22 FlowMap / 2D Pattern / 4×4 3D Flipbook 烘焙管线与 `Samples/FurLookDev` 室内物理验证摄影棚<br>• **实时发丝级毛发（Strand Hair）**：64×64 分块 32-bit 3-Layer Visibility Atlas + Additive Coverage、1024-Bin 全局屏幕 Tile 计数排序与零 LDS 原子 Wave32 双像素请求栈软光栅、HZB 自然序可见顶点压缩 + 早期 Async Compute 调度、Strand-Space `VividHairFurBSDF` 着色（Clustered Lights + 世界空间 CSM + Sky IBL）、GPU 96³ 体素 + 遮挡三角面 Biased L1 SH 烘焙器与 `Samples/HairLookDev` 同源验证摄影棚<br>• **毛发路径追踪**：基于 RTXCR Chiang 近场 BCSDF 的 `VividRP/Material/Hair` DXR 路径，共享 `.vividhair` / DOTS strand 几何、`HairDotsGpuStream` 持久 GPU 更新、动态运动向量、Reference PT、REBLUR 与 DLSS-RR 引导 |
-| **资源与子系统** | • **虚拟纹理（VT）**：通用 VT Core、SVT、GPU Driven 地形表面绑定、自适应 Mip Bias 与驻留过渡，支持 GPU Driven Border Size 依赖追踪<br>• **Per-Object Buffer**：免 `MaterialPropertyBlock` 的逐 Renderer 16B 对齐 SSBO 数据系统、集中生成的 HLSL 布局与 CPU 基准测试（支持 `VividPerObjectColorExample` 等灵活别名扩展）<br>• **其他子系统**：DBuffer Decal、实验性 ECS 页式粒子系统（模拟/裁剪/排序/Billboard/Mesh/Stretch/Trail/碰撞/子发射器） |
+| **资源与子系统** | • **虚拟纹理（VT）**：通用 VT Core、SVT、GPU Driven 地形表面绑定、自适应 Mip Bias 与驻留过渡，支持 GPU Driven Border Size 依赖追踪<br>• **Per-Object Buffer**：免 `MaterialPropertyBlock` 的逐 Renderer 16B 对齐 SSBO 数据系统、集中生成的 HLSL 布局与 CPU 基准测试（支持 `VividPerObjectColorExample` 等灵活别名扩展）<br>• **其他子系统**：DBuffer Decal、粒子子系统（CPU Burst ECS 页式模拟 + GPU Compute Indirect 模拟、裁剪/排序、Billboard/Mesh/Stretch/Trail、Lit+VSM 与扩展 Unlit VFX 着色器、碰撞/力场/子发射器与 `Samples/ParticleLookDev`） |
 | **编辑器与工具** | • **配置向导**：VividRP Wizard（DX12 / DXC 一键配置）<br>• **内存与安全诊断**：`VIVIDRP_STARTUP_SRP=minimal` 启动内存隔离模式与目录链接安全防护<br>• **性能与分析**：LWGUI + DXC Shader 静态性能分析后端、Roslyn Pass 节点生成器<br>• **诊断工具**：AgenticDebugger（PIX / Frame Debugger / GC Profiler 自动化诊断接口） |
 
 > [!TIP]
@@ -256,10 +256,9 @@ Packages/VividRP/
 │   ├── RenderGraph/        # 运行时图数据、可序列化描述符、History/Preview、PassRecorder
 │   ├── Core/               # Camera History 持久资源管理、HairGroom (.vividhair) / DOTS Hair 几何与 GPU 流式更新等
 │   ├── RenderPass/         # Core、Debug 与 Example 渲染 Pass（含 Strand Hair VisBuf/Shading、SDF、APV、VSM 等）
-│   ├── SubSystem/          # GPUDriven (Meshlet/SDF/LOD)、VirtualShadowMap、VirtualTexture、Volumetric、Sky、Decal、DLSS 等
+│   ├── SubSystem/          # GPUDriven (Meshlet/SDF/LOD)、VirtualShadowMap、VirtualTexture、Volumetric、Sky、Decal、Particle、DLSS 等
 │   ├── ComponentData/      # 相机、灯光、反射探针附加数据组件
-│   ├── PerObjectBuffer/    # 免 MPB 的逐 Renderer SSBO 数据系统与基准测试
-│   └── Experiment/Particle/# 实验性 ECS 页式粒子系统
+│   └── PerObjectBuffer/    # 免 MPB 的逐 Renderer SSBO 数据系统与基准测试
 ├── Editor/
 │   ├── RenderGraph/        # Graph Toolkit 编辑器、Importer、编译器、校验器与节点注册
 │   ├── PipelineResource/   # [PipelineResource] 引擎资源收集与同步工具
@@ -267,7 +266,7 @@ Packages/VividRP/
 │   ├── Lighting/           # Meshlet APV 烘焙工具与场景验证辅助
 │   └── AgenticDebugger/    # 面向 CLI/Agent 的 PIX、Frame Debugger 与 GC 诊断集成
 ├── Shaders/                # HLSL 着色器库（Core Public/Private、StandardLitSlab、SkinSlab、SubstrateEye、OpticalGlass、Fabric/Stocking/SheerFabric、FurSlab、StrandHair、OpenPBR、Archived）
-├── Samples/                # 验证与展示场景（SubsurfaceScatteringLookDev、EyeLookDev、GlassLookDev、FabricLookDev/Stocking/SheerFabric、FurLookDev、HairLookDev、SurfaceCacheCornellBox、MeshletAPV 等）
+├── Samples/                # 验证与展示场景（SubsurfaceScatteringLookDev、EyeLookDev、GlassLookDev、FabricLookDev/Stocking/SheerFabric、FurLookDev、HairLookDev、ParticleLookDev、SurfaceCacheCornellBox、MeshletAPV 等）
 ├── SourceGenerators~/      # 独立的 Roslyn Pass 节点增量生成器与 .NET 测试
 ├── Tools~/                 # Houdini 22 毛发导出/烘焙脚本、DXC / GPU 独立几何与材质校验脚本、PIX 与诊断 CLI 工具
 ├── Documentation~/         # 架构、子系统、合约与工作流文档（含分类索引）

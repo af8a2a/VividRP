@@ -88,7 +88,7 @@
 | [NVAPIShaderExecutionReordering.md](NVAPIShaderExecutionReordering.md) | 参考路径追踪中的 NVIDIA SER 硬件线程重排集成、`g_NvidiaExt` UAV 绑定与 `PluginSource~/NVAPINative~` 源码说明 |
 | [RTXTextureFiltering.md](RTXTextureFiltering.md) | 参考路径追踪中的 NVIDIA RTXTF 随机纹理过滤（Linear / Cubic / Gaussian）作用范围与收敛重置规则 |
 
-### 6. 虚拟纹理、天空与后处理
+### 6. 虚拟纹理、天空、流体体积与后处理
 
 | 文档 | 内容概要 |
 | --- | --- |
@@ -97,6 +97,7 @@
 | [FFTBloom.md](FFTBloom.md) | `BloomPass` 的 `Convolution FFT` 模式：2 的幂频域构造、Wave32/Wave64 与 LDS 兼容路径、频谱核缓存与性能边界 |
 | [LocalExposure.md](LocalExposure.md) | 基于双边网格（64×64 tile × 32 亮度切片）的 `LocalExposurePass` 后处理管线顺序、作用范围与 Volume 参数 |
 | [SkyAtmosphereAndVolumetricFogUEArchitecture.md](SkyAtmosphereAndVolumetricFogUEArchitecture.md) | 参考 UE 5.7.4 重构 `SkyAtmosphere` / `SkyLight` / `ExponentialHeightFog` / `VolumetricFog` / `LocalFogVolume` 的权威架构、组件契约、单位适配规范与分阶段路线 |
+| [FluidSmokeAndHeterogeneousVolumesUEArchitecture.md](FluidSmokeAndHeterogeneousVolumesUEArchitecture.md) | 实时交互烟雾（对标 UE `NiagaraFluids` `Grid3D_Gas`）与 UE 5.7.4 `HeterogeneousVolumes` 渲染管线的权威架构、组件与 GPU ABI 契约、Deviation 规范与分阶段路线 |
 | [SkySystemRoadmap.md](SkySystemRoadmap.md) | （历史）旧版基于 HDRP 参考的天空系统路线图与阶段记录 |
 | [PhysicallyBasedSkyHdrpGapInventory.md](PhysicallyBasedSkyHdrpGapInventory.md) | （历史）旧版 Physically Based Sky 相对 HDRP 17.5 的兼容层与差距清单 |
 

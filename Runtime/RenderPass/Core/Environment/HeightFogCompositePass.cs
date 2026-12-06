@@ -19,6 +19,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private RenderGraphTexture m_DepthTexture;
 
         private VividFogFrameData m_FogData;
+        private VividFluidSmokeFrameData m_FluidSmokeData;
 
         public HeightFogCompositePass()
         {
@@ -46,6 +47,10 @@ namespace VividRP.Runtime.RenderPass.Core
             if (fogData != null && fogData.isActive && !fogData.hasRenderedCompositeThisFrame)
                 m_FogData = fogData;
 
+            m_FluidSmokeData = VividFluidSmokeSceneRegistry.VolumeCount > 0
+                ? frameData.GetOrCreate<VividFluidSmokeFrameData>()
+                : null;
+
             if (m_FogData != null && m_FogData.hasLocalFogVolumes)
             {
                 var shadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
@@ -61,17 +66,24 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Record(RasterPassContext context)
         {
-            if (m_FogData == null || !m_FogData.isActive)
-                return;
+            if (m_FogData != null && m_FogData.isActive)
+            {
+                var depthTex = m_DepthTexture?.innerHandle.ResolveTexture() ?? Texture2D.whiteTexture;
+                var mpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
+                SkyManager.RecordHeightFogComposite(context.cmd, m_FogData, depthTex, mpb);
+            }
 
-            var depthTex = m_DepthTexture?.innerHandle.ResolveTexture() ?? Texture2D.whiteTexture;
-            var mpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
-            SkyManager.RecordHeightFogComposite(context.cmd, m_FogData, depthTex, mpb);
+            if (m_FluidSmokeData != null && m_FluidSmokeData.isActive && !m_FluidSmokeData.compositedThisFrame)
+            {
+                var hvMpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
+                VividHeterogeneousVolumeRenderer.RecordRasterComposite(context.cmd, m_FluidSmokeData, hvMpb);
+            }
         }
 
         public override void Dispose()
         {
             m_FogData = null;
+            m_FluidSmokeData = null;
         }
     }
 }

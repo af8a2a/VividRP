@@ -25,6 +25,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_ShouldInject;
         private ContextContainer m_FrameData;
         private VividFogFrameData m_UeFogData;
+        private VividFluidSmokeFrameData m_FluidSmokeData;
 
         public SkyInjectionPass()
         {
@@ -49,6 +50,7 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             m_FrameData = null;
             m_UeFogData = null;
+            m_FluidSmokeData = null;
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -62,6 +64,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_FrameData = frameData;
             m_UeFogData = null;
+            m_FluidSmokeData = null;
             if (frameData != null)
             {
                 if (!frameData.Contains<VividFogFrameData>() || frameData.Get<VividFogFrameData>().updatedFrameCount != Time.frameCount)
@@ -69,6 +72,23 @@ namespace VividRP.Runtime.RenderPass.Core
                 var fogData = frameData.Contains<VividFogFrameData>() ? frameData.Get<VividFogFrameData>() : null;
                 if (fogData != null && fogData.isActive)
                     m_UeFogData = fogData;
+
+                if (VividFluidSmokeSceneRegistry.VolumeCount > 0)
+                {
+                    var activeCam = cameraData?.camera;
+                    var camFrameIdx = cameraData != null ? cameraData.frameIndex : -1;
+                    if (!frameData.Contains<VividFluidSmokeFrameData>()
+                        || !frameData.Get<VividFluidSmokeFrameData>().IsPreparedFor(Time.frameCount, camFrameIdx, activeCam))
+                    {
+                        VividFluidSmokeSystem.PrepareFrame(frameData);
+                    }
+                    var smokeData = frameData.Contains<VividFluidSmokeFrameData>() ? frameData.Get<VividFluidSmokeFrameData>() : null;
+                    if (smokeData != null && smokeData.isActive)
+                    {
+                        m_FluidSmokeData = smokeData;
+                        VividHeterogeneousVolumeRenderer.Initialize();
+                    }
+                }
             }
 
             m_ShouldInject = SkyManager.PrepareSkyInjection(
@@ -79,31 +99,48 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Record(UnsafePassContext context)
         {
-            if (!m_ShouldInject && m_UeFogData == null)
+            if (!m_ShouldInject && m_UeFogData == null && m_FluidSmokeData == null)
                 return;
 
             var nativeCmd = context.GetNativeCommandBuffer();
             using (new ProfilingScope(nativeCmd, profilingSampler))
             {
+                var depthTex = m_DepthTexture?.innerHandle.IsValid() == true
+                    ? m_DepthTexture.innerHandle.ResolveTexture()
+                    : null;
+
                 if (m_UeFogData != null && m_UeFogData.isActive)
                 {
-                    var depthTex = m_DepthTexture?.innerHandle.IsValid() == true
-                        ? m_DepthTexture.innerHandle.ResolveTexture()
-                        : null;
                     if (!m_UeFogData.lfvCulledThisFrame)
                         SkyManager.DispatchLocalFogVolumeCulling(nativeCmd, m_UeFogData, null);
                     if (m_UeFogData.hasVolumetricFog && !m_UeFogData.volumetricComputedThisFrame)
                         SkyManager.DispatchVolumetricFog(nativeCmd, m_FrameData, m_UeFogData, depthTex);
                 }
 
-                if (!m_ShouldInject)
-                    return;
+                if (m_ShouldInject)
+                {
+                    if (SkyManager.PendingSkyInjectionUsesColorOnlyTarget)
+                        nativeCmd.SetRenderTarget(m_ColorTarget);
+                    else
+                        nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
+                    SkyManager.RenderSkyInjection(context);
+                }
 
-                if (SkyManager.PendingSkyInjectionUsesColorOnlyTarget)
-                    nativeCmd.SetRenderTarget(m_ColorTarget);
-                else
-                    nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
-                SkyManager.RenderSkyInjection(context);
+                if (m_FluidSmokeData != null && m_FluidSmokeData.isActive)
+                {
+                    if (!m_FluidSmokeData.simulatedThisFrame)
+                        VividFluidSmokeSystem.DispatchSimulation(nativeCmd, m_FrameData, m_FluidSmokeData);
+
+                    if (!m_FluidSmokeData.renderedThisFrame)
+                    {
+                        var colorTex = m_ColorTarget?.innerHandle.IsValid() == true
+                            ? m_ColorTarget.innerHandle.ResolveTexture()
+                            : null;
+                        var width = colorTex != null ? colorTex.width : (m_ColorTarget?.desc?.Width ?? Screen.width);
+                        var height = colorTex != null ? colorTex.height : (m_ColorTarget?.desc?.Height ?? Screen.height);
+                        VividHeterogeneousVolumeRenderer.RecordCompute(nativeCmd, m_FrameData, m_FluidSmokeData, width, height, depthTex);
+                    }
+                }
             }
         }
 

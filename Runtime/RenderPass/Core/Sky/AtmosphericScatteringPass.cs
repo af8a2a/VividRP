@@ -29,6 +29,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private RenderGraphTexture m_OutputTexture;
 
         private VividFogFrameData m_UeFogData;
+        private VividFluidSmokeFrameData m_FluidSmokeData;
 
         public AtmosphericScatteringPass()
         {
@@ -62,6 +63,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 var shadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
                 VividRP.Runtime.VirtualShadowMap.VirtualShadowMapWorldSampleBinding.PrepareForPass(this, shadowData);
             }
+
+            m_FluidSmokeData = frameData != null && VividFluidSmokeSceneRegistry.VolumeCount > 0
+                ? frameData.GetOrCreate<VividFluidSmokeFrameData>()
+                : null;
 
             SkyManager.ImportSpecularCubemap(m_SkyTexture, skyData);
 
@@ -101,16 +106,25 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 var ueMpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
                 SkyManager.RecordHeightFogCompositeCopy(context.cmd, m_UeFogData, inputColor, depthTexture, ueMpb);
-                return;
+            }
+            else
+            {
+                // Passthrough copy preserves .vrdg graph output when no UE5 fog composite is pending.
+                Blitter.BlitTexture(context.cmd, m_ColorInput.innerHandle, new Vector4(1.0f, 1.0f, 0.0f, 0.0f), 0.0f, false);
             }
 
-            // Passthrough copy preserves .vrdg graph output when no UE5 fog composite is pending.
-            Blitter.BlitTexture(context.cmd, m_ColorInput.innerHandle, new Vector4(1.0f, 1.0f, 0.0f, 0.0f), 0.0f, false);
+            // UE 5.7.4 HeterogeneousVolumes smoke raster composite (hardware Blend One SrcAlpha).
+            if (m_FluidSmokeData != null && m_FluidSmokeData.isActive && !m_FluidSmokeData.compositedThisFrame)
+            {
+                var hvMpb = context.renderGraphPool.GetTempMaterialPropertyBlock();
+                VividHeterogeneousVolumeRenderer.RecordRasterComposite(context.cmd, m_FluidSmokeData, hvMpb);
+            }
         }
 
         public override void Dispose()
         {
             m_UeFogData = null;
+            m_FluidSmokeData = null;
         }
 
         private void ConfigureOutputTexture(int width, int height, RenderGraphTextureDesc sourceDescriptor)

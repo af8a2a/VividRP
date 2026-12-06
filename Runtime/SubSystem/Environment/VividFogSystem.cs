@@ -520,7 +520,7 @@ namespace VividRP.Runtime
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, VBufferBId, m_VBufferB);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, LightScatteringHistoryId, prevScat);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, CameraDepthTextureId, cameraDepthTexture ?? m_FallbackDepthTex);
-                cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, FogInscatteringCubemapId, fogData.inscatteringColorCubemap ?? m_FallbackCubemap);
+                cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, FogInscatteringCubemapId, fogData.inscatteringColorCubemap != null ? (Texture)fogData.inscatteringColorCubemap : m_FallbackCubemap);
                 cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, DirectionalLightsId, m_DirectionalLightsBuffer);
                 cmd.SetComputeIntParam(m_VolFogCompute, DirectionalLightCountId, m_UploadedDirLightCount);
                 cmd.SetComputeIntParam(m_VolFogCompute, MainDirectionalLightIndexId, m_UploadedMainDirLightIndex);
@@ -739,7 +739,7 @@ namespace VividRP.Runtime
             mpb.SetTexture(
                 IntegratedLightScatteringTexId,
                 useIntegratedVolFog ? (Texture)m_IntegratedLightScattering : m_Fallback3DBlackAlphaOne);
-            mpb.SetTexture(FogInscatteringCubemapId, fogData.inscatteringColorCubemap ?? m_FallbackCubemap);
+            mpb.SetTexture(FogInscatteringCubemapId, fogData.inscatteringColorCubemap != null ? (Texture)fogData.inscatteringColorCubemap : m_FallbackCubemap);
             mpb.SetBuffer(LfvInstancesId, m_LfvInstancesBuffer);
             mpb.SetTexture(LfvTileDataId, m_LfvTileDataTex);
             mpb.SetBuffer(DistantSkyLightLutBufferId, m_ActiveDistantSkyLightBuffer ?? m_FallbackDistantSkyLightBuffer);

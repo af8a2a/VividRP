@@ -1,0 +1,922 @@
+// VividRP Real-Time 3D Fluid Smoke Solver (Phase 1)
+// Stage topology aligned with UE 5.7.4 NiagaraFluids Grid3D_Gas modules:
+//   1. BuildSolidBoundaryCS       (GlobalSDF static scene collision + dynamic VividFluidSmokeCollider + box domain walls)
+//   2. EmitAndForcesVelocityCS    (thermal +Y buoyancy, deferred ambient wind hook, emitter momentum, collider wakes)
+//   3. ComputeCurlCS + ApplyVorticityConfinementCS (vorticity confinement)
+//   4. AdvectVelocitySemiLagCS + MacCormackCorrectVelocityCS (clamped BFECC/MacCormack or Semi-Lagrangian)
+//   5. ComputeDivergenceCS -> PressureJacobiCS (anisotropic h^2) -> ProjectVelocityCS (divergence-free projection)
+//   6. AdvectDensityTempCS + MacCormackCorrectDensityCS + EmitAndDissipateDensityCS (scalar transport + dissipation)
+//   7. DebugSliceCS               (Phase 1 diagnostic 2D slice output)
+
+#pragma use_dxc
+#pragma kernel ClearVelocityGridCS
+#pragma kernel ClearDensityGridCS
+#pragma kernel BuildSolidBoundaryCS
+#pragma kernel EmitAndForcesVelocityCS
+#pragma kernel ComputeCurlCS
+#pragma kernel ApplyVorticityConfinementCS
+#pragma kernel AdvectVelocitySemiLagCS
+#pragma kernel MacCormackCorrectVelocityCS
+#pragma kernel ComputeDivergenceCS
+#pragma kernel PressureJacobiCS
+#pragma kernel ProjectVelocityCS
+#pragma kernel AdvectDensityTempCS
+#pragma kernel MacCormackCorrectDensityCS
+#pragma kernel EmitAndDissipateDensityCS
+#pragma kernel DebugSliceCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividFluidSmokeTypes.hlsl"
+
+#define VIVID_FLUID_GROUP_X 4
+#define VIVID_FLUID_GROUP_Y 4
+#define VIVID_FLUID_GROUP_Z 4
+
+// Structured inputs
+StructuredBuffer<VividFluidSmokeEmitterData> _FluidEmitters;
+StructuredBuffer<VividFluidSmokeColliderData> _FluidColliders;
+
+// Read textures
+Texture3D<float4> _VelocityRead;
+Texture3D<float4> _VelocityAuxReadA;
+Texture3D<float4> _VelocityAuxReadB;
+Texture3D<float4> _CurlRead;
+Texture3D<float4> _SolidSdfVelRead;
+Texture3D<float>  _DivergenceRead;
+Texture3D<float>  _PressureRead;
+Texture3D<float2> _DensityTempRead;
+Texture3D<float2> _DensityAuxReadA;
+Texture3D<float2> _DensityAuxReadB;
+
+// Write textures
+RWTexture3D<float4> _RWVelocity;
+RWTexture3D<float4> _RWSolidSdfVel;
+RWTexture3D<float4> _RWCurl;
+RWTexture3D<float>  _RWDivergence;
+RWTexture3D<float>  _RWPressure;
+RWTexture3D<float2> _RWDensityTemp;
+
+// Per-dispatch scalar overrides
+float _FluidAdvectDtSign; // +1.0 forward backtrace, -1.0 reverse backtrace for MacCormack
+
+// Debug slice outputs
+RWTexture2D<float4> _RWDebugSlice;
+float4 _FluidDebugSliceParams; // x: sliceAxis (0=X,1=Y,2=Z), y: sliceNormalized [0..1], z: mode (0=Density,1=Temp,2=Speed,3=Solid), w: scale
+
+// ============================================================================
+// Coordinate & Primitive SDF Helpers
+// ============================================================================
+
+float3 VelocityIdToUVW(uint3 id)
+{
+    return (float3(id) + 0.5) * _FluidInvVelocityResolution.xyz;
+}
+
+float3 DensityIdToUVW(uint3 id)
+{
+    return (float3(id) + 0.5) * _FluidInvDensityResolution.xyz;
+}
+
+float3 UVWToLocalMeters(float3 uvw)
+{
+    return (uvw * 2.0 - 1.0) * _FluidLocalBoundsExtentAndBias.xyz;
+}
+
+float3 LocalMetersToUVW(float3 localPos)
+{
+    return (localPos / max(_FluidLocalBoundsExtentAndBias.xyz, 1e-5)) * 0.5 + 0.5;
+}
+
+float3 LocalToWorldMeters(float3 localPos)
+{
+    return mul(_FluidLocalToWorld, float4(localPos, 1.0)).xyz;
+}
+
+float3 WorldDirToLocalDir(float3 worldDir)
+{
+    // _FluidLocalToWorld is rigid meter-space TRS (scale == 1), so inverse rotation is transpose.
+    float3x3 rot = (float3x3)_FluidLocalToWorld;
+    return mul(worldDir, rot);
+}
+
+float EvaluatePrimitiveSdf(
+    float3 localPos,
+    float3 center,
+    int shapeType,
+    float3 axisX,
+    float3 axisY,
+    float radius,
+    float capsuleHalfSeg,
+    float3 boxHalfExtents)
+{
+    float3 rel = localPos - center;
+    if (shapeType == VIVID_FLUID_SHAPE_SPHERE)
+    {
+        return length(rel) - max(radius, 1e-4);
+    }
+
+    float3 axisZ = normalize(cross(axisX, axisY));
+    float3 p = float3(dot(rel, axisX), dot(rel, axisY), dot(rel, axisZ));
+
+    if (shapeType == VIVID_FLUID_SHAPE_CAPSULE)
+    {
+        p.y -= clamp(p.y, -capsuleHalfSeg, capsuleHalfSeg);
+        return length(p) - max(radius, 1e-4);
+    }
+
+    // Box SDF
+    float3 q = abs(p) - max(boxHalfExtents, 1e-4);
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float EvaluateEmitterMask(float sdf, float shapeRadiusScale, float softness)
+{
+    if (sdf >= 0.0)
+        return 0.0;
+
+    float fadeWidth = max(shapeRadiusScale * clamp(softness, 0.02, 1.0), 1e-3);
+    return saturate(-sdf / fadeWidth);
+}
+
+float SimpleProceduralNoise3D(float3 p, float time)
+{
+    float3 q = p + float3(time * 0.61, -time * 0.83, time * 0.47);
+    float n0 = sin(q.x * 1.7 + cos(q.y * 2.1 + q.z * 1.3));
+    float n1 = cos(q.y * 1.9 - sin(q.z * 2.3 - q.x * 1.5));
+    float n2 = sin(q.z * 2.5 + cos(q.x * 1.8 - q.y * 2.2));
+    return (n0 + n1 + n2) * (1.0 / 3.0);
+}
+
+bool IsSolidVoxel(int3 id, int3 dim, out float3 solidVel)
+{
+    uint openMask = _FluidCountsAndFlags.x;
+
+    if (id.x < 0)
+    {
+        solidVel = 0.0;
+        return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_X) == 0u;
+    }
+    if (id.x >= dim.x)
+    {
+        solidVel = 0.0;
+        return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_X) == 0u;
+    }
+    if (id.y < 0)
+    {
+        solidVel = 0.0;
+        return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Y) == 0u;
+    }
+    if (id.y >= dim.y)
+    {
+        solidVel = 0.0;
+        return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Y) == 0u;
+    }
+    if (id.z < 0)
+    {
+        solidVel = 0.0;
+        return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Z) == 0u;
+    }
+    if (id.z >= dim.z)
+    {
+        solidVel = 0.0;
+        return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Z) == 0u;
+    }
+
+    float4 s = _SolidSdfVelRead.Load(int4(id, 0));
+    solidVel = s.xyz;
+    return s.w <= 0.0;
+}
+
+float LoadPressureWithBoundary(int3 id, int3 dim, float centerPressure)
+{
+    uint openMask = _FluidCountsAndFlags.x;
+
+    if (id.x < 0)      return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_X) != 0u ? 0.0 : centerPressure;
+    if (id.x >= dim.x) return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_X) != 0u ? 0.0 : centerPressure;
+    if (id.y < 0)      return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Y) != 0u ? 0.0 : centerPressure;
+    if (id.y >= dim.y) return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Y) != 0u ? 0.0 : centerPressure;
+    if (id.z < 0)      return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Z) != 0u ? 0.0 : centerPressure;
+    if (id.z >= dim.z) return (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Z) != 0u ? 0.0 : centerPressure;
+
+    float4 s = _SolidSdfVelRead.Load(int4(id, 0));
+    if (s.w <= 0.0)
+        return centerPressure;
+
+    return _PressureRead.Load(int4(id, 0));
+}
+
+float3 LoadVelocityWithBoundary(int3 id, int3 dim)
+{
+    float3 solidVel;
+    if (IsSolidVoxel(id, dim, solidVel))
+        return solidVel;
+
+    int3 clampedId = clamp(id, 0, dim - 1);
+    return _VelocityRead.Load(int4(clampedId, 0)).xyz;
+}
+
+// ============================================================================
+// 0. Clear Kernels
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void ClearVelocityGridCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidVelocityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    _RWVelocity[id] = float4(0.0, 0.0, 0.0, 0.0);
+    _RWPressure[id] = 0.0;
+    _RWSolidSdfVel[id] = float4(0.0, 0.0, 0.0, 1000.0);
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void ClearDensityGridCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidDensityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    _RWDensityTemp[id] = float2(0.0, _FluidBuoyancyAndDissipation.y);
+}
+
+// ============================================================================
+// 1. BuildSolidBoundaryCS (GlobalSDF + Dynamic Colliders + Domain Walls)
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void BuildSolidBoundaryCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidVelocityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    float3 uvw = VelocityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+    float3 worldPos = LocalToWorldMeters(localPos);
+
+    float solidSdf = 1000.0;
+    float3 solidVel = 0.0;
+
+    // 1a. Static scene obstacles via VividRP GlobalSDF clipmap
+    if ((_FluidCountsAndFlags.w & VIVID_FLUID_SIM_FLAG_GLOBAL_SDF_COLLISION) != 0u)
+    {
+        float sdfDist = 0.0;
+        uint sdfLevel = 0u;
+        if (VividGlobalSdfTrySample(worldPos, sdfDist, sdfLevel))
+        {
+            float adjusted = sdfDist - _FluidLocalBoundsExtentAndBias.w;
+            if (adjusted < solidSdf)
+            {
+                solidSdf = adjusted;
+                solidVel = 0.0;
+            }
+        }
+    }
+
+    // 1b. Dynamic interactive colliders (rigid obstacles)
+    uint colliderCount = _FluidCountsAndFlags.z;
+    for (uint i = 0u; i < colliderCount; i++)
+    {
+        VividFluidSmokeColliderData c = _FluidColliders[i];
+        if (c.flagsAndMisc.x < 0.5)
+            continue;
+
+        float d = EvaluatePrimitiveSdf(
+            localPos,
+            c.localCenterAndShape.xyz,
+            (int)(c.localCenterAndShape.w + 0.5),
+            c.localAxisXAndRadius.xyz,
+            c.localAxisYAndHalfHeight.xyz,
+            c.localAxisXAndRadius.w,
+            c.localAxisYAndHalfHeight.w,
+            c.localHalfExtentsAndPadding.xyz);
+
+        if (d < solidSdf)
+        {
+            solidSdf = d;
+            solidVel = c.localVelocityAndVelocityScale.xyz * c.localVelocityAndVelocityScale.w;
+        }
+    }
+
+    // 1c. Closed domain boundary cells
+    uint openMask = _FluidCountsAndFlags.x;
+    float minVoxel = min(_FluidVelocityVoxelSizeAndPad.x, min(_FluidVelocityVoxelSizeAndPad.y, _FluidVelocityVoxelSizeAndPad.z));
+    bool closedWall =
+        (id.x == 0u         && (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_X) == 0u) ||
+        (id.x == dim.x - 1u && (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_X) == 0u) ||
+        (id.y == 0u         && (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Y) == 0u) ||
+        (id.y == dim.y - 1u && (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Y) == 0u) ||
+        (id.z == 0u         && (openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Z) == 0u) ||
+        (id.z == dim.z - 1u && (openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Z) == 0u);
+
+    if (closedWall && solidSdf > 0.0)
+    {
+        solidSdf = -0.5 * minVoxel;
+        solidVel = 0.0;
+    }
+
+    _RWSolidSdfVel[id] = float4(solidVel, solidSdf);
+}
+
+// ============================================================================
+// 2. EmitAndForcesVelocityCS (Buoyancy + Ambient Wind Hook + Emitters + Collider Wakes)
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void EmitAndForcesVelocityCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidVelocityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    float4 solidData = _SolidSdfVelRead.Load(int4(id, 0));
+    if (solidData.w <= 0.0)
+    {
+        _RWVelocity[id] = float4(solidData.xyz, 0.0);
+        return;
+    }
+
+    float dt = _FluidInvDensityResolution.w;
+    float simTime = _FluidVelocityResolution.w;
+    float3 uvw = VelocityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+    float3 worldPos = LocalToWorldMeters(localPos);
+
+    float3 v = _VelocityRead.Load(int4(id, 0)).xyz;
+    float2 densityTemp = _DensityTempRead.SampleLevel(sampler_LinearClamp, uvw, 0.0);
+    float density = max(densityTemp.x, 0.0);
+    float temperature = densityTemp.y;
+
+    // 2a. Thermal buoyancy along Unity +Y axis
+    float buoyancy = _FluidBuoyancyAndDissipation.x;
+    float ambientTemp = _FluidBuoyancyAndDissipation.y;
+    v.y += dt * buoyancy * (temperature - ambientTemp);
+
+    // 2b. Deferred wind field hook + exponential velocity drag
+    float3 ambientWindWS = VividSampleSmokeAmbientWindWS(
+        worldPos,
+        simTime,
+        _FluidAmbientWindWS.xyz,
+        _FluidAmbientWindWS.w,
+        _FluidDensityResolution.w);
+    float3 ambientWindLocal = WorldDirToLocalDir(ambientWindWS);
+    float velDissipation = max(_FluidDynamicsParams.x, 0.0);
+    float windSpeedSq = dot(ambientWindLocal, ambientWindLocal);
+    float effectiveDrag = windSpeedSq > 1e-6 ? max(velDissipation, 0.35) : velDissipation;
+    float dragFactor = exp(-effectiveDrag * dt);
+    v = ambientWindLocal + (v - ambientWindLocal) * dragFactor;
+
+    // 2c. Emitter momentum injection
+    uint emitterCount = _FluidCountsAndFlags.y;
+    for (uint i = 0u; i < emitterCount; i++)
+    {
+        VividFluidSmokeEmitterData e = _FluidEmitters[i];
+        int shapeType = (int)(e.localCenterAndShape.w + 0.5);
+        float d = EvaluatePrimitiveSdf(
+            localPos,
+            e.localCenterAndShape.xyz,
+            shapeType,
+            e.localAxisXAndRadius.xyz,
+            e.localAxisYAndHalfHeight.xyz,
+            e.localAxisXAndRadius.w,
+            e.localAxisYAndHalfHeight.w,
+            e.localHalfExtentsAndSoftness.xyz);
+
+        if (d >= 0.0)
+            continue;
+
+        float refScale = shapeType == VIVID_FLUID_SHAPE_BOX
+            ? min(e.localHalfExtentsAndSoftness.x, min(e.localHalfExtentsAndSoftness.y, e.localHalfExtentsAndSoftness.z))
+            : e.localAxisXAndRadius.w;
+        float mask = EvaluateEmitterMask(d, refScale, e.localHalfExtentsAndSoftness.w);
+
+        float3 targetVel = e.localVelocityAndDensityRate.xyz;
+        float noiseAmp = e.tempAndNoiseParams.y;
+        float noiseFreq = e.tempAndNoiseParams.z;
+        if (noiseAmp > 1e-5 && noiseFreq > 1e-5)
+        {
+            float3 np = localPos * noiseFreq;
+            float3 swirl = float3(
+                SimpleProceduralNoise3D(np + float3(3.1, 0.0, 0.0), simTime),
+                SimpleProceduralNoise3D(np + float3(0.0, 7.3, 0.0), simTime),
+                SimpleProceduralNoise3D(np + float3(0.0, 0.0, 11.7), simTime));
+            targetVel += swirl * noiseAmp;
+        }
+
+        float blend = saturate(mask * e.tempAndNoiseParams.w * saturate(dt * 12.0));
+        v = lerp(v, targetVel, blend);
+    }
+
+    // 2d. Dynamic collider wake stirring (both solid wake bands and non-solid agitators)
+    uint colliderCount = _FluidCountsAndFlags.z;
+    for (uint cIdx = 0u; cIdx < colliderCount; cIdx++)
+    {
+        VividFluidSmokeColliderData c = _FluidColliders[cIdx];
+        float pad = max(c.localHalfExtentsAndPadding.w, 1e-4);
+        float d = EvaluatePrimitiveSdf(
+            localPos,
+            c.localCenterAndShape.xyz,
+            (int)(c.localCenterAndShape.w + 0.5),
+            c.localAxisXAndRadius.xyz,
+            c.localAxisYAndHalfHeight.xyz,
+            c.localAxisXAndRadius.w,
+            c.localAxisYAndHalfHeight.w,
+            c.localHalfExtentsAndPadding.xyz);
+
+        if (d >= pad)
+            continue;
+
+        float wakeWeight = saturate(1.0 - max(d, 0.0) / pad);
+        float3 wakeVel = c.localVelocityAndVelocityScale.xyz * c.localVelocityAndVelocityScale.w;
+        float coupling = saturate(wakeWeight * c.flagsAndMisc.y);
+        v = lerp(v, wakeVel, coupling);
+    }
+
+    // Clamp extreme velocities for numerical hygiene (NaN/Inf guard)
+    float speedSq = dot(v, v);
+    if (!all(isfinite(v)))
+        v = 0.0;
+    else if (speedSq > 2500.0) // 50 m/s safety cap
+        v *= 50.0 * rsqrt(speedSq);
+
+    _RWVelocity[id] = float4(v, density);
+}
+
+// ============================================================================
+// 3. Vorticity Confinement (ComputeCurlCS + ApplyVorticityConfinementCS)
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void ComputeCurlCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidVelocityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    int3 p = (int3)id;
+    float3 inv2H = 0.5 / max(_FluidVelocityVoxelSizeAndPad.xyz, 1e-4);
+
+    float3 vR = LoadVelocityWithBoundary(p + int3(1, 0, 0), dim);
+    float3 vL = LoadVelocityWithBoundary(p - int3(1, 0, 0), dim);
+    float3 vU = LoadVelocityWithBoundary(p + int3(0, 1, 0), dim);
+    float3 vD = LoadVelocityWithBoundary(p - int3(0, 1, 0), dim);
+    float3 vF = LoadVelocityWithBoundary(p + int3(0, 0, 1), dim);
+    float3 vB = LoadVelocityWithBoundary(p - int3(0, 0, 1), dim);
+
+    float3 curl;
+    curl.x = (vU.z - vD.z) * inv2H.y - (vF.y - vB.y) * inv2H.z;
+    curl.y = (vF.x - vB.x) * inv2H.z - (vR.z - vL.z) * inv2H.x;
+    curl.z = (vR.y - vL.y) * inv2H.x - (vU.x - vD.x) * inv2H.y;
+
+    _RWCurl[id] = float4(curl, length(curl));
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void ApplyVorticityConfinementCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidVelocityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    int3 p = (int3)id;
+    float4 solidData = _SolidSdfVelRead.Load(int4(p, 0));
+    float3 v = _VelocityRead.Load(int4(p, 0)).xyz;
+    if (solidData.w <= 0.0 || any(p == 0) || any(p == dim - 1))
+    {
+        _RWVelocity[id] = float4(solidData.w <= 0.0 ? solidData.xyz : v, 0.0);
+        return;
+    }
+
+    float3 inv2H = 0.5 / max(_FluidVelocityVoxelSizeAndPad.xyz, 1e-4);
+    float wR = _CurlRead.Load(int4(p + int3(1, 0, 0), 0)).w;
+    float wL = _CurlRead.Load(int4(p - int3(1, 0, 0), 0)).w;
+    float wU = _CurlRead.Load(int4(p + int3(0, 1, 0), 0)).w;
+    float wD = _CurlRead.Load(int4(p - int3(0, 1, 0), 0)).w;
+    float wF = _CurlRead.Load(int4(p + int3(0, 0, 1), 0)).w;
+    float wB = _CurlRead.Load(int4(p - int3(0, 0, 1), 0)).w;
+
+    float3 eta = float3((wR - wL) * inv2H.x, (wU - wD) * inv2H.y, (wF - wB) * inv2H.z);
+    float etaLen = length(eta);
+    if (etaLen > 1e-5)
+    {
+        float3 N = eta / etaLen;
+        float3 omega = _CurlRead.Load(int4(p, 0)).xyz;
+        float h = (_FluidVelocityVoxelSizeAndPad.x + _FluidVelocityVoxelSizeAndPad.y + _FluidVelocityVoxelSizeAndPad.z) * (1.0 / 3.0);
+        float dt = _FluidInvDensityResolution.w;
+        float eps = _FluidDynamicsParams.y;
+        v += dt * eps * h * cross(N, omega);
+    }
+
+    _RWVelocity[id] = float4(v, 0.0);
+}
+
+// ============================================================================
+// 4. Velocity Advection (Semi-Lagrangian & Clamped MacCormack)
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void AdvectVelocitySemiLagCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidVelocityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    float4 solidData = _SolidSdfVelRead.Load(int4(id, 0));
+    if (solidData.w <= 0.0)
+    {
+        _RWVelocity[id] = float4(solidData.xyz, 0.0);
+        return;
+    }
+
+    float dt = _FluidInvDensityResolution.w * _FluidAdvectDtSign;
+    float3 uvw = VelocityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+    float3 vel = _VelocityRead.Load(int4(id, 0)).xyz;
+
+    float3 prevLocal = localPos - vel * dt;
+    float3 prevUVW = LocalMetersToUVW(prevLocal);
+
+    // If backtraced outside an open domain, sample ambient boundary velocity cleanly
+    float3 advected = _VelocityAuxReadA.SampleLevel(sampler_LinearClamp, prevUVW, 0.0).xyz;
+    if (any(prevUVW < 0.0) || any(prevUVW > 1.0))
+        advected *= 0.95;
+
+    _RWVelocity[id] = float4(advected, 0.0);
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void MacCormackCorrectVelocityCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidVelocityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    float4 solidData = _SolidSdfVelRead.Load(int4(id, 0));
+    if (solidData.w <= 0.0)
+    {
+        _RWVelocity[id] = float4(solidData.xyz, 0.0);
+        return;
+    }
+
+    float dt = _FluidInvDensityResolution.w;
+    float3 uvw = VelocityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+
+    float3 phiN = _VelocityRead.Load(int4(id, 0)).xyz;
+    float3 phiHat = _VelocityAuxReadA.Load(int4(id, 0)).xyz;
+    float3 phiTilde = _VelocityAuxReadB.Load(int4(id, 0)).xyz;
+
+    float3 prevLocal = localPos - phiN * dt;
+    float3 prevUVW = LocalMetersToUVW(prevLocal);
+
+    // Fall back to Semi-Lagrangian near domain boundaries
+    if (any(prevUVW < _FluidInvVelocityResolution.xyz) || any(prevUVW > 1.0 - _FluidInvVelocityResolution.xyz))
+    {
+        _RWVelocity[id] = float4(phiHat, 0.0);
+        return;
+    }
+
+    float3 corrected = phiHat + 0.5 * (phiN - phiTilde);
+
+    // Unconditional stability clamp to 8-neighbor min/max around backtraced position
+    float3 gridCoord = prevUVW * _FluidVelocityResolution.xyz - 0.5;
+    int3 baseCell = clamp((int3)floor(gridCoord), 0, dim - 2);
+    float3 minVal = float3(1e9, 1e9, 1e9);
+    float3 maxVal = float3(-1e9, -1e9, -1e9);
+
+    [unroll]
+    for (int dz = 0; dz <= 1; dz++)
+    {
+        [unroll]
+        for (int dy = 0; dy <= 1; dy++)
+        {
+            [unroll]
+            for (int dx = 0; dx <= 1; dx++)
+            {
+                float3 s = _VelocityRead.Load(int4(baseCell + int3(dx, dy, dz), 0)).xyz;
+                minVal = min(minVal, s);
+                maxVal = max(maxVal, s);
+            }
+        }
+    }
+
+    _RWVelocity[id] = float4(clamp(corrected, minVal, maxVal), 0.0);
+}
+
+// ============================================================================
+// 5. Pressure Projection (Divergence -> Anisotropic Jacobi -> Project)
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void ComputeDivergenceCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidVelocityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    int3 p = (int3)id;
+    float4 solidData = _SolidSdfVelRead.Load(int4(p, 0));
+    if (solidData.w <= 0.0)
+    {
+        _RWDivergence[id] = 0.0;
+        return;
+    }
+
+    float3 inv2H = 0.5 / max(_FluidVelocityVoxelSizeAndPad.xyz, 1e-4);
+    float3 vR = LoadVelocityWithBoundary(p + int3(1, 0, 0), dim);
+    float3 vL = LoadVelocityWithBoundary(p - int3(1, 0, 0), dim);
+    float3 vU = LoadVelocityWithBoundary(p + int3(0, 1, 0), dim);
+    float3 vD = LoadVelocityWithBoundary(p - int3(0, 1, 0), dim);
+    float3 vF = LoadVelocityWithBoundary(p + int3(0, 0, 1), dim);
+    float3 vB = LoadVelocityWithBoundary(p - int3(0, 0, 1), dim);
+
+    float div = (vR.x - vL.x) * inv2H.x + (vU.y - vD.y) * inv2H.y + (vF.z - vB.z) * inv2H.z;
+    _RWDivergence[id] = div;
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void PressureJacobiCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidVelocityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    int3 p = (int3)id;
+    float4 solidData = _SolidSdfVelRead.Load(int4(p, 0));
+    if (solidData.w <= 0.0)
+    {
+        _RWPressure[id] = 0.0;
+        return;
+    }
+
+    float pC = _PressureRead.Load(int4(p, 0));
+    float pR = LoadPressureWithBoundary(p + int3(1, 0, 0), dim, pC);
+    float pL = LoadPressureWithBoundary(p - int3(1, 0, 0), dim, pC);
+    float pU = LoadPressureWithBoundary(p + int3(0, 1, 0), dim, pC);
+    float pD = LoadPressureWithBoundary(p - int3(0, 1, 0), dim, pC);
+    float pF = LoadPressureWithBoundary(p + int3(0, 0, 1), dim, pC);
+    float pB = LoadPressureWithBoundary(p - int3(0, 0, 1), dim, pC);
+
+    float div = _DivergenceRead.Load(int4(p, 0));
+    float3 h = max(_FluidVelocityVoxelSizeAndPad.xyz, 1e-4);
+    float3 invH2 = 1.0 / (h * h);
+    float diag = 2.0 * (invH2.x + invH2.y + invH2.z);
+
+    float rhs = (pL + pR) * invH2.x + (pD + pU) * invH2.y + (pB + pF) * invH2.z - div;
+    float pNext = rhs / max(diag, 1e-6);
+    _RWPressure[id] = isfinite(pNext) ? pNext : 0.0;
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void ProjectVelocityCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidVelocityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    int3 p = (int3)id;
+    float4 solidData = _SolidSdfVelRead.Load(int4(p, 0));
+    if (solidData.w <= 0.0)
+    {
+        _RWVelocity[id] = float4(solidData.xyz, 0.0);
+        return;
+    }
+
+    float pC = _PressureRead.Load(int4(p, 0));
+    float pR = LoadPressureWithBoundary(p + int3(1, 0, 0), dim, pC);
+    float pL = LoadPressureWithBoundary(p - int3(1, 0, 0), dim, pC);
+    float pU = LoadPressureWithBoundary(p + int3(0, 1, 0), dim, pC);
+    float pD = LoadPressureWithBoundary(p - int3(0, 1, 0), dim, pC);
+    float pF = LoadPressureWithBoundary(p + int3(0, 0, 1), dim, pC);
+    float pB = LoadPressureWithBoundary(p - int3(0, 0, 1), dim, pC);
+
+    float3 inv2H = 0.5 / max(_FluidVelocityVoxelSizeAndPad.xyz, 1e-4);
+    float3 gradP = float3((pR - pL) * inv2H.x, (pU - pD) * inv2H.y, (pF - pB) * inv2H.z);
+
+    float3 v = _VelocityRead.Load(int4(p, 0)).xyz - gradP;
+    _RWVelocity[id] = float4(all(isfinite(v)) ? v : 0.0, 0.0);
+}
+
+// ============================================================================
+// 6. Scalar Density & Temperature Advection + Emission + Dissipation
+// ============================================================================
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void AdvectDensityTempCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidDensityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    float dt = _FluidInvDensityResolution.w * _FluidAdvectDtSign;
+    float3 uvw = DensityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+
+    float3 vel = _VelocityRead.SampleLevel(sampler_LinearClamp, uvw, 0.0).xyz;
+    float3 prevLocal = localPos - vel * dt;
+    float3 prevUVW = LocalMetersToUVW(prevLocal);
+
+    float ambientTemp = _FluidBuoyancyAndDissipation.y;
+    if (any(prevUVW < 0.0) || any(prevUVW > 1.0))
+    {
+        _RWDensityTemp[id] = float2(0.0, ambientTemp);
+        return;
+    }
+
+    float2 sampleDT = _DensityAuxReadA.SampleLevel(sampler_LinearClamp, prevUVW, 0.0);
+    _RWDensityTemp[id] = sampleDT;
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void MacCormackCorrectDensityCS(uint3 id : SV_DispatchThreadID)
+{
+    int3 dim = (int3)_FluidDensityResolution.xyz;
+    if (any((int3)id >= dim))
+        return;
+
+    float dt = _FluidInvDensityResolution.w;
+    float3 uvw = DensityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+    float3 vel = _VelocityRead.SampleLevel(sampler_LinearClamp, uvw, 0.0).xyz;
+
+    float2 phiN = _DensityTempRead.Load(int4(id, 0));
+    float2 phiHat = _DensityAuxReadA.Load(int4(id, 0));
+    float2 phiTilde = _DensityAuxReadB.Load(int4(id, 0));
+
+    float3 prevLocal = localPos - vel * dt;
+    float3 prevUVW = LocalMetersToUVW(prevLocal);
+    if (any(prevUVW < _FluidInvDensityResolution.xyz) || any(prevUVW > 1.0 - _FluidInvDensityResolution.xyz))
+    {
+        _RWDensityTemp[id] = phiHat;
+        return;
+    }
+
+    float2 corrected = phiHat + 0.5 * (phiN - phiTilde);
+
+    float3 gridCoord = prevUVW * _FluidDensityResolution.xyz - 0.5;
+    int3 baseCell = clamp((int3)floor(gridCoord), 0, dim - 2);
+    float2 minVal = float2(1e9, 1e9);
+    float2 maxVal = float2(-1e9, -1e9);
+
+    [unroll]
+    for (int dz = 0; dz <= 1; dz++)
+    {
+        [unroll]
+        for (int dy = 0; dy <= 1; dy++)
+        {
+            [unroll]
+            for (int dx = 0; dx <= 1; dx++)
+            {
+                float2 s = _DensityTempRead.Load(int4(baseCell + int3(dx, dy, dz), 0));
+                minVal = min(minVal, s);
+                maxVal = max(maxVal, s);
+            }
+        }
+    }
+
+    _RWDensityTemp[id] = clamp(corrected, minVal, maxVal);
+}
+
+[numthreads(VIVID_FLUID_GROUP_X, VIVID_FLUID_GROUP_Y, VIVID_FLUID_GROUP_Z)]
+void EmitAndDissipateDensityCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_FluidDensityResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    float dt = _FluidInvDensityResolution.w;
+    float simTime = _FluidVelocityResolution.w;
+    float3 uvw = DensityIdToUVW(id);
+    float3 localPos = UVWToLocalMeters(uvw);
+
+    float2 dtVal = _DensityTempRead.Load(int4(id, 0));
+    float density = max(dtVal.x, 0.0);
+    float temperature = dtVal.y;
+
+    float ambientTemp = _FluidBuoyancyAndDissipation.y;
+    float densityDiss = max(_FluidBuoyancyAndDissipation.z, 0.0);
+    float tempDiss = max(_FluidBuoyancyAndDissipation.w, 0.0);
+
+    density *= exp(-densityDiss * dt);
+    temperature = ambientTemp + (temperature - ambientTemp) * exp(-tempDiss * dt);
+
+    // Mask out smoke inside solid obstacles
+    float solidSdf = _SolidSdfVelRead.SampleLevel(sampler_LinearClamp, uvw, 0.0).w;
+    float minDensityVoxel = min(_FluidDensityVoxelSizeAndScale.x, min(_FluidDensityVoxelSizeAndScale.y, _FluidDensityVoxelSizeAndScale.z));
+    if (solidSdf < -0.5 * minDensityVoxel)
+    {
+        density = 0.0;
+        temperature = ambientTemp;
+    }
+
+    // Emitter density & temperature injection
+    uint emitterCount = _FluidCountsAndFlags.y;
+    for (uint i = 0u; i < emitterCount; i++)
+    {
+        VividFluidSmokeEmitterData e = _FluidEmitters[i];
+        int shapeType = (int)(e.localCenterAndShape.w + 0.5);
+        float d = EvaluatePrimitiveSdf(
+            localPos,
+            e.localCenterAndShape.xyz,
+            shapeType,
+            e.localAxisXAndRadius.xyz,
+            e.localAxisYAndHalfHeight.xyz,
+            e.localAxisXAndRadius.w,
+            e.localAxisYAndHalfHeight.w,
+            e.localHalfExtentsAndSoftness.xyz);
+
+        if (d >= 0.0)
+            continue;
+
+        float refScale = shapeType == VIVID_FLUID_SHAPE_BOX
+            ? min(e.localHalfExtentsAndSoftness.x, min(e.localHalfExtentsAndSoftness.y, e.localHalfExtentsAndSoftness.z))
+            : e.localAxisXAndRadius.w;
+        float mask = EvaluateEmitterMask(d, refScale, e.localHalfExtentsAndSoftness.w);
+
+        float noiseFactor = 1.0;
+        float noiseAmp = e.tempAndNoiseParams.y;
+        float noiseFreq = e.tempAndNoiseParams.z;
+        if (noiseAmp > 1e-5 && noiseFreq > 1e-5)
+        {
+            float n = SimpleProceduralNoise3D(localPos * noiseFreq, simTime);
+            noiseFactor = saturate(1.0 + n * clamp(noiseAmp, 0.0, 0.85));
+        }
+
+        float rate = e.localVelocityAndDensityRate.w;
+        density += rate * dt * mask * noiseFactor;
+
+        float targetTemp = e.tempAndNoiseParams.x;
+        float tempBlend = saturate(mask * saturate(dt * 10.0));
+        temperature = lerp(temperature, targetTemp, tempBlend);
+    }
+
+    // Clean fade at open domain boundary edges so raymarching sees zero hard box seams
+    uint openMask = _FluidCountsAndFlags.x;
+    float edgeFade = 1.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_X) != 0u && id.x == 0u) edgeFade = 0.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_X) != 0u && id.x == dim.x - 1u) edgeFade = 0.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Y) != 0u && id.y == 0u) edgeFade = 0.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Y) != 0u && id.y == dim.y - 1u) edgeFade = 0.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MIN_Z) != 0u && id.z == 0u) edgeFade = 0.0;
+    if ((openMask & VIVID_FLUID_BOUNDARY_OPEN_MAX_Z) != 0u && id.z == dim.z - 1u) edgeFade = 0.0;
+
+    density = isfinite(density) ? clamp(density * edgeFade, 0.0, 64.0) : 0.0;
+    temperature = isfinite(temperature) ? clamp(temperature, -100.0, 100.0) : ambientTemp;
+
+    _RWDensityTemp[id] = float2(density, temperature);
+}
+
+// ============================================================================
+// 7. DebugSliceCS (Phase 1 Diagnostic 2D Slice Output)
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void DebugSliceCS(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    _RWDebugSlice.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height)
+        return;
+
+    float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
+    int axis = (int)(_FluidDebugSliceParams.x + 0.5);
+    float sliceCoord = saturate(_FluidDebugSliceParams.y);
+    int mode = (int)(_FluidDebugSliceParams.z + 0.5);
+    float visScale = max(_FluidDebugSliceParams.w, 1e-4);
+
+    float3 uvw;
+    if (axis == 0)      uvw = float3(sliceCoord, uv.y, uv.x);
+    else if (axis == 1) uvw = float3(uv.x, sliceCoord, uv.y);
+    else                uvw = float3(uv.x, uv.y, sliceCoord);
+
+    float2 dtVal = _DensityTempRead.SampleLevel(sampler_LinearClamp, uvw, 0.0);
+    float3 vel = _VelocityRead.SampleLevel(sampler_LinearClamp, uvw, 0.0).xyz;
+    float4 solid = _SolidSdfVelRead.SampleLevel(sampler_LinearClamp, uvw, 0.0);
+
+    float4 outColor = float4(0.0, 0.0, 0.0, 1.0);
+    if (mode == 0)
+    {
+        float d = saturate(dtVal.x * visScale);
+        outColor = float4(d, d, d, 1.0);
+    }
+    else if (mode == 1)
+    {
+        float t = saturate(dtVal.y * visScale);
+        outColor = float4(t, t * 0.45, t * 0.1, 1.0);
+    }
+    else if (mode == 2)
+    {
+        float3 absVel = saturate(abs(vel) * visScale);
+        outColor = float4(absVel, length(vel));
+    }
+    else
+    {
+        float isSolidMask = solid.w <= 0.0 ? 1.0 : 0.0;
+        outColor = float4(isSolidMask, saturate(solid.w * visScale), 0.0, 1.0);
+    }
+
+    _RWDebugSlice[id.xy] = outColor;
+}

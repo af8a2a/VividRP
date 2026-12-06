@@ -1,0 +1,21 @@
+{
+    "name": "VividRP.Samples.FluidSmokeLookDev.Editor",
+    "rootNamespace": "VividRP.Samples.FluidSmokeLookDev.Editor",
+    "references": [
+        "VividRP.Runtime",
+        "VividRP.Editor",
+        "VividRP.Samples.FluidSmokeLookDev",
+        "Unity.RenderPipelines.Core.Runtime"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

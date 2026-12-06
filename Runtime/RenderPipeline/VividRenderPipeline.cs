@@ -991,6 +991,7 @@ namespace VividRP.Runtime
             CameraHistorySystem.Dispose();
             VirtualTextureSystem.Deinitialize();
             SkyManager.Deinitialize();
+            VividFluidSmokeSystem.Deinitialize();
             LTCAreaLightSystem.Deinitialize();
             VividPreIntegratedFGDSystem.Deinitialize();
             VividVolumeManagerUtility.Deinitialize();

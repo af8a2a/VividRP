@@ -1,0 +1,184 @@
+// Verbatim Logic Port of UE 5.7.4 HeterogeneousVolumesComposite.usf (SHA256: B4B31951CBF2813D)
+// Kernels:
+//   1. HeterogeneousVolumesUpsampleCS  (Nearest / Bilinear upsampling when DownsampleFactor > 1)
+//   2. HeterogeneousVolumesFilterCS    (Bilateral / Gaussian 3x3 / Gaussian 5x5 spatial smoothing)
+//   3. HeterogeneousVolumesCompositeCS (in-place premultiplied transmittance blend onto UAV SceneColor)
+
+#pragma use_dxc
+#pragma kernel HeterogeneousVolumesUpsampleCS
+#pragma kernel HeterogeneousVolumesFilterCS
+#pragma kernel HeterogeneousVolumesCompositeCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividFluidSmokeTypes.hlsl"
+
+#define VIVID_HV_COMPOSITE_GROUP_2D 8
+
+Texture2D<float4> _HVInputRadiance;
+RWTexture2D<float4> _RWUpsampledTexture;
+RWTexture2D<float4> _RWFilteredTexture;
+RWTexture2D<float4> _RWColorTexture;
+
+// ============================================================================
+// Kernel 1: HeterogeneousVolumesUpsampleCS (UE Composite.usf:45-67)
+// ============================================================================
+
+[numthreads(VIVID_HV_COMPOSITE_GROUP_2D, VIVID_HV_COMPOSITE_GROUP_2D, 1)]
+void HeterogeneousVolumesUpsampleCS(uint2 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 fullRect = (uint2)_HVViewportAndDownsample.xy;
+    if (any(dispatchThreadId >= fullRect))
+        return;
+
+    uint upsampleMode = _HVIntegerParams.z & 0xFFu;
+    uint downsampleFactor = max((uint)(_HVInvViewportAndFrame.z + 0.5f), 1u);
+
+    float4 result;
+    if (upsampleMode == VIVID_HV_UPSAMPLE_BILINEAR)
+    {
+        float2 uv = (float2(dispatchThreadId) + 0.5f) * rcp(max((float2)fullRect, 1.0f));
+        float2 maxUV = (float2(_HVViewportAndDownsample.zw) - 0.5f) * rcp(max(_HVViewportAndDownsample.zw, 1.0f));
+        float2 minUV = 0.5f * rcp(max(_HVViewportAndDownsample.zw, 1.0f));
+        result = _HVInputRadiance.SampleLevel(sampler_LinearClamp, clamp(uv, minUV, maxUV), 0.0f);
+    }
+    else
+    {
+        uint2 scaledRect = (uint2)_HVViewportAndDownsample.zw;
+        uint2 downsampledCoord = min(dispatchThreadId / downsampleFactor, scaledRect - 1u);
+        result = _HVInputRadiance[downsampledCoord];
+    }
+
+    _RWUpsampledTexture[dispatchThreadId] = result;
+}
+
+// ============================================================================
+// Kernel 2: HeterogeneousVolumesFilterCS (UE Composite.usf:72-183)
+// ============================================================================
+
+[numthreads(VIVID_HV_COMPOSITE_GROUP_2D, VIVID_HV_COMPOSITE_GROUP_2D, 1)]
+void HeterogeneousVolumesFilterCS(uint2 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 fullRect = (uint2)_HVViewportAndDownsample.xy;
+    if (any(dispatchThreadId >= fullRect))
+        return;
+
+    int2 pixelCoord = (int2)dispatchThreadId;
+    int2 maxCoord = (int2)fullRect - 1;
+    uint filterMode = (_HVIntegerParams.z >> 8u) & 0xFFu;
+
+    float4 centerValue = _HVInputRadiance[pixelCoord];
+    float4 radiance = centerValue;
+    float centerTransmittance = centerValue.a;
+
+    if (filterMode == VIVID_HV_FILTER_BILATERAL)
+    {
+        // Verbatim UE bilateral filter weighted by spatial distance, radiance delta, and transmittance delta
+        int filterWidth = clamp((int)(_HVFogAndFilterParams.w + 0.5f), 3, 5);
+        int filterHalfWidth = filterWidth / 2;
+        float filterRadius2 = max(2.0f * filterWidth * filterWidth, 1.0f);
+
+        radiance = 0.0f;
+        float weightSum = 0.0f;
+
+        for (int x = 0; x < filterWidth; ++x)
+        {
+            for (int y = 0; y < filterWidth; ++y)
+            {
+                int2 offset = int2(x, y) - filterHalfWidth;
+                int2 sampleCoord = clamp(pixelCoord + offset, int2(0, 0), maxCoord);
+                float filterWeight = max(filterRadius2 - dot((float2)offset, (float2)offset), 0.0f);
+
+                float4 value = _HVInputRadiance[sampleCoord];
+                float3 radianceDelta = centerValue.rgb - value.rgb;
+                float radianceWeight = saturate(1.0f - dot(radianceDelta, radianceDelta));
+
+                float tauDelta = centerTransmittance - value.a;
+                float tauWeight = max(1.0f - tauDelta * tauDelta, 0.0f);
+
+                float w = filterWeight * radianceWeight * tauWeight;
+                radiance += value * w;
+                weightSum += w;
+            }
+        }
+
+        radiance = weightSum > 1e-6f ? (radiance / weightSum) : centerValue;
+    }
+    else if (filterMode == VIVID_HV_FILTER_GAUSSIAN_3X3)
+    {
+        static const float Gaussian3x3Weights[9] =
+        {
+            1.0f, 2.0f, 1.0f,
+            2.0f, 4.0f, 2.0f,
+            1.0f, 2.0f, 1.0f
+        };
+
+        radiance = 0.0f;
+        float weightSum = 0.0f;
+
+        [unroll]
+        for (int x = 0; x < 3; ++x)
+        {
+            [unroll]
+            for (int y = 0; y < 3; ++y)
+            {
+                int2 sampleCoord = clamp(pixelCoord + int2(x - 1, y - 1), int2(0, 0), maxCoord);
+                float w = Gaussian3x3Weights[y * 3 + x];
+                radiance += _HVInputRadiance[sampleCoord] * w;
+                weightSum += w;
+            }
+        }
+
+        radiance /= weightSum;
+    }
+    else if (filterMode == VIVID_HV_FILTER_GAUSSIAN_5X5)
+    {
+        static const float Gaussian5x5Weights[25] =
+        {
+            1.0f,  4.0f,  7.0f,  4.0f, 1.0f,
+            4.0f, 16.0f, 26.0f, 16.0f, 4.0f,
+            7.0f, 26.0f, 41.0f, 26.0f, 7.0f,
+            4.0f, 16.0f, 26.0f, 16.0f, 4.0f,
+            1.0f,  4.0f,  7.0f,  4.0f, 1.0f
+        };
+
+        radiance = 0.0f;
+        float weightSum = 0.0f;
+
+        for (int x = 0; x < 5; ++x)
+        {
+            for (int y = 0; y < 5; ++y)
+            {
+                int2 sampleCoord = clamp(pixelCoord + int2(x - 2, y - 2), int2(0, 0), maxCoord);
+                float w = Gaussian5x5Weights[y * 5 + x];
+                radiance += _HVInputRadiance[sampleCoord] * w;
+                weightSum += w;
+            }
+        }
+
+        radiance /= weightSum;
+    }
+
+    _RWFilteredTexture[pixelCoord] = radiance;
+}
+
+// ============================================================================
+// Kernel 3: HeterogeneousVolumesCompositeCS (UE Composite.usf:195-228)
+// ============================================================================
+
+[numthreads(VIVID_HV_COMPOSITE_GROUP_2D, VIVID_HV_COMPOSITE_GROUP_2D, 1)]
+void HeterogeneousVolumesCompositeCS(uint2 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 fullRect = (uint2)_HVViewportAndDownsample.xy;
+    if (any(dispatchThreadId >= fullRect))
+        return;
+
+    float4 radiance = _HVInputRadiance[dispatchThreadId];
+    float transmittance = saturate(radiance.a);
+
+    float4 dstColor = _RWColorTexture[dispatchThreadId];
+    float4 result;
+    result.rgb = radiance.rgb + dstColor.rgb * transmittance;
+    result.a = dstColor.a * transmittance;
+
+    _RWColorTexture[dispatchThreadId] = result;
+}

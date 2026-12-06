@@ -1,0 +1,16 @@
+{
+    "name": "VividRP.Samples.FluidSmokeLookDev",
+    "rootNamespace": "VividRP.Samples.FluidSmokeLookDev",
+    "references": [
+        "VividRP.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

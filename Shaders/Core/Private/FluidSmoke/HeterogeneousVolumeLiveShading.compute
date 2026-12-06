@@ -1,0 +1,271 @@
+// Verbatim Logic Port of UE 5.7.4 HeterogeneousVolumesLiveShadingPipeline.usf (SHA256: 9A71A5EB2B77B28D)
+// Kernels:
+//   1. ClearLightingRadianceCS              (initializes Radiance = 0, Transmittance = 1)
+//   2. BuildExistenceMaskCS                 (conservative 2x2x2 max occupancy mask for empty-air culling)
+//   3. RenderLightingCacheWithLiveShadingCS (UE LIGHTING_CACHE_INSCATTERING: VSM + SelfShadow + Punctual + SkyLight SH)
+//   4. RenderSingleScatteringWithLiveShadingCS (primary camera raymarch + depth clipping + BlueNoise jitter + fog fusion)
+
+#pragma use_dxc
+#pragma kernel ClearLightingRadianceCS
+#pragma kernel BuildExistenceMaskCS
+#pragma kernel RenderLightingCacheWithLiveShadingCS
+#pragma kernel RenderSingleScatteringWithLiveShadingCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividHeterogeneousVolumeRayMarch.hlsl"
+
+#define VIVID_HV_THREADGROUP_2D 8
+#define VIVID_HV_THREADGROUP_3D 4
+
+// Screen depth & explicit clip-to-world-relative matrix for deterministic Reversed-Z ray reconstruction
+Texture2D<float> _HVCameraDepthTexture;
+float4x4 _HVClipToRelWorld;
+float4 _HVZBufferParams;
+
+// Outputs
+RWTexture3D<float>  _RWExistenceMask;
+RWTexture3D<float4> _RWLightingCacheTexture;
+RWTexture2D<float4> _RWLightingTexture;
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+float VividHVBlueNoiseScalar(uint2 pixelCoord, uint frameMod8)
+{
+    // Interleaved Gradient Noise + R2 temporal offset (deterministic, zero extra LUT dependency)
+    float2 p = float2(pixelCoord) + 5.588238f * float(frameMod8);
+    return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+float VividHVDeviceZToLinearEyeDepth(float deviceZ)
+{
+    return rcp(max(_HVZBufferParams.z * deviceZ + _HVZBufferParams.w, 1e-6f));
+}
+
+float3 VividHVReconstructWorldRayEnd(float2 pixelCoord, float2 fullViewportSize, float deviceZ)
+{
+    float2 uv = (pixelCoord + 0.5f) * rcp(max(fullViewportSize, 1.0f));
+    float2 ndcXY = uv * 2.0f - 1.0f;
+#if UNITY_UV_STARTS_AT_TOP
+    ndcXY.y = -ndcXY.y;
+#endif
+    float4 hClip = float4(ndcXY, deviceZ, 1.0f);
+    float4 relWorld = mul(_HVClipToRelWorld, hClip);
+    float3 relWS = relWorld.xyz * rcp(abs(relWorld.w) > 1e-7f ? relWorld.w : 1e-7f);
+    return _HVCameraPositionWSAndNear.xyz + relWS;
+}
+
+// ============================================================================
+// Kernel 1: ClearLightingRadianceCS
+// ============================================================================
+
+[numthreads(VIVID_HV_THREADGROUP_2D, VIVID_HV_THREADGROUP_2D, 1)]
+void ClearLightingRadianceCS(uint2 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 scaledRect = (uint2)_HVViewportAndDownsample.zw;
+    if (any(dispatchThreadId >= scaledRect))
+        return;
+
+    _RWLightingTexture[dispatchThreadId] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+}
+
+// ============================================================================
+// Kernel 2: BuildExistenceMaskCS (conservative max over cell neighborhood)
+// ============================================================================
+
+[numthreads(VIVID_HV_THREADGROUP_3D, VIVID_HV_THREADGROUP_3D, VIVID_HV_THREADGROUP_3D)]
+void BuildExistenceMaskCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint3 cacheRes = (uint3)VividHVGetLightingCacheRes();
+    if (any(dispatchThreadId >= cacheRes))
+        return;
+
+    float3 invCache = rcp(max((float3)cacheRes, 1.0f));
+    float3 baseUVW = (float3(dispatchThreadId) + 0.5f) * invCache;
+    float3 halfStep = 0.5f * invCache;
+
+    float maxDensity = 0.0f;
+    [unroll]
+    for (int dz = -1; dz <= 1; dz += 2)
+    {
+        [unroll]
+        for (int dy = -1; dy <= 1; dy += 2)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 1; dx += 2)
+            {
+                float3 sampleUVW = saturate(baseUVW + float3(dx, dy, dz) * halfStep);
+                float d = _FluidDensityTemp.SampleLevel(sampler_LinearClamp, sampleUVW, 0.0f).x;
+                maxDensity = max(maxDensity, d);
+            }
+        }
+    }
+
+    _RWExistenceMask[dispatchThreadId] = maxDensity > 1e-5f ? 1.0f : 0.0f;
+}
+
+// ============================================================================
+// Kernel 3: RenderLightingCacheWithLiveShadingCS (UE LiveShadingPipeline.usf:438-526)
+// ============================================================================
+
+[numthreads(VIVID_HV_THREADGROUP_3D, VIVID_HV_THREADGROUP_3D, VIVID_HV_THREADGROUP_3D)]
+void RenderLightingCacheWithLiveShadingCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint3 cacheRes = (uint3)VividHVGetLightingCacheRes();
+    if (any(dispatchThreadId >= cacheRes))
+        return;
+
+    float3 uvw = (float3(dispatchThreadId) + 0.5f) * rcp(max((float3)cacheRes, 1.0f));
+    float3 localBoundsMin = VividHVGetLocalBoundsOrigin() - VividHVGetLocalBoundsExtent();
+    float3 localPos = uvw * (2.0f * VividHVGetLocalBoundsExtent()) + localBoundsMin;
+    float3 worldPos = mul(VividHVGetLocalToWorld(), float4(localPos, 1.0f)).xyz;
+
+    // Existence culling (UE LiveShadingPipeline.usf:458-470)
+    if (VividHVHasFlag(VIVID_HV_FLAG_USE_EXISTENCE_MASK))
+    {
+        float existence = _HVExistenceMask.SampleLevel(sampler_LinearClamp, uvw, 0.0f);
+        if (existence <= 0.0f)
+        {
+            _RWLightingCacheTexture[dispatchThreadId] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            return;
+        }
+    }
+
+    FVividVolumeSampleContext sampleContext = VividHVCreateVolumeSampleContext(localPos, worldPos, 0.0f);
+    float3 extinction = VividHVSampleExtinction(sampleContext);
+    const float epsilon = 1.0e-7f;
+    if (all(extinction < epsilon))
+    {
+        _RWLightingCacheTexture[dispatchThreadId] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    bool bApplyShadowTransmittance = VividHVHasFlag(VIVID_HV_FLAG_APPLY_SHADOW_TRANSMITTANCE);
+    bool bHasVsm = (_HVIntegerParams.w != 0u);
+    uint maxShadowSteps = min(_HVIntegerParams.x, 128u);
+
+    float3 inscattering = VividHVComputeAllLightsInscattering(
+        worldPos,
+        maxShadowSteps,
+        VividHVCalcShadowBias(),
+        bApplyShadowTransmittance,
+        bHasVsm);
+
+    float preExposure = VividGetPreExposure();
+    float3 preExposed = min(max(inscattering * preExposure, 0.0f), 64000.0f);
+    _RWLightingCacheTexture[dispatchThreadId] = float4(preExposed, 1.0f);
+}
+
+// ============================================================================
+// Kernel 4: RenderSingleScatteringWithLiveShadingCS (UE LiveShadingPipeline.usf:636-889)
+// ============================================================================
+
+[numthreads(VIVID_HV_THREADGROUP_2D, VIVID_HV_THREADGROUP_2D, 1)]
+void RenderSingleScatteringWithLiveShadingCS(uint2 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 scaledRect = (uint2)_HVViewportAndDownsample.zw;
+    if (any(dispatchThreadId >= scaledRect))
+        return;
+
+    uint2 fullRect = (uint2)_HVViewportAndDownsample.xy;
+    uint downsample = max((uint)(_HVInvViewportAndFrame.z + 0.5f), 1u);
+    uint2 viewPixelCoord = min(dispatchThreadId * downsample + (downsample >> 1u), fullRect - 1u);
+
+    float4 prevValue = _RWLightingTexture[dispatchThreadId];
+    float prevTransmittance = prevValue.a;
+    if (prevTransmittance <= 1.0e-5f)
+        return;
+
+    // Extract Reversed-Z scene depth and clip against MaxTraceDistance
+    float deviceZ = _HVCameraDepthTexture.Load(int3(viewPixelCoord, 0));
+    float farClipRaw = UNITY_RAW_FAR_CLIP_VALUE;
+    bool isSkyDepth = abs(deviceZ - farClipRaw) < 1e-7f;
+
+    float3 worldRayOrigin = _HVCameraPositionWSAndNear.xyz;
+    float3 worldRayEnd;
+    if (isSkyDepth)
+    {
+        // Reconstruct direction from a safe finite mid-plane depth, then extend to MaxTraceDistance
+        float midDeviceZ = abs(farClipRaw) < 0.5f ? 0.5f : 0.5f;
+        float3 midPos = VividHVReconstructWorldRayEnd((float2)viewPixelCoord, (float2)fullRect, midDeviceZ);
+        float3 dir = SafeNormalize(midPos - worldRayOrigin);
+        worldRayEnd = worldRayOrigin + dir * VividHVGetMaxTraceDistance();
+    }
+    else
+    {
+        worldRayEnd = VividHVReconstructWorldRayEnd((float2)viewPixelCoord, (float2)fullRect, deviceZ);
+        float3 toEnd = worldRayEnd - worldRayOrigin;
+        float dist = length(toEnd);
+        float maxDist = VividHVGetMaxTraceDistance();
+        if (dist > maxDist)
+            worldRayEnd = worldRayOrigin + toEnd * (maxDist / dist);
+    }
+
+    float3 worldRayDelta = worldRayEnd - worldRayOrigin;
+    float worldRayLength = length(worldRayDelta);
+    if (worldRayLength <= 1e-5f)
+        return;
+    float3 worldRayDirection = worldRayDelta / worldRayLength;
+
+    float3 localRayOrigin = mul(VividHVGetWorldToLocal(), float4(worldRayOrigin, 1.0f)).xyz;
+    float3 localRayEnd = mul(VividHVGetWorldToLocal(), float4(worldRayEnd, 1.0f)).xyz;
+    float3 localRayDelta = localRayEnd - localRayOrigin;
+    float localRayLength = length(localRayDelta);
+    if (localRayLength <= 1e-5f)
+        return;
+    float3 localRayDirection = localRayDelta / localRayLength;
+
+    float3 localBoundsMin = VividHVGetLocalBoundsOrigin() - VividHVGetLocalBoundsExtent();
+    float3 localBoundsMax = VividHVGetLocalBoundsOrigin() + VividHVGetLocalBoundsExtent();
+
+    // Intersect bounding volume (UE LiveShadingPipeline.usf:706)
+    float2 hitT = VividHVIntersectAABB(localRayOrigin, localRayDirection, 0.0f, localRayLength, localBoundsMin, localBoundsMax);
+    float hitSpan = hitT.y - hitT.x;
+    if (hitSpan <= 0.0f)
+        return;
+
+    uint frameMod8 = (uint)(_HVInvViewportAndFrame.w + 0.5f);
+    float jitter = VividHVHasFlag(VIVID_HV_FLAG_JITTER)
+        ? VividHVBlueNoiseScalar(viewPixelCoord, frameMod8)
+        : 0.0f;
+
+    FVividRayMarchingContext rayCtx = VividHVCreateRayMarchingContext(
+        localRayOrigin,
+        localRayDirection,
+        hitT.x,
+        hitT.y,
+        worldRayOrigin,
+        worldRayDirection,
+        jitter,
+        VividHVCalcStepSize(localRayDirection),
+        _HVIntegerParams.x,
+        VividHVHasFlag(VIVID_HV_FLAG_APPLY_EMISSION_AND_TRANSMIT),
+        VividHVHasFlag(VIVID_HV_FLAG_APPLY_DIRECT_LIGHTING),
+        VividHVHasFlag(VIVID_HV_FLAG_APPLY_SHADOW_TRANSMITTANCE));
+
+    uint stepCount = VividHVCalcStepCount(rayCtx);
+    float scatterHitT = hitT.y;
+    float3 radiance = 0.0f;
+    float3 transmittance = float3(prevTransmittance, prevTransmittance, prevTransmittance);
+
+    VividHVRayMarchSingleScattering(
+        rayCtx,
+        (float2)viewPixelCoord,
+        stepCount,
+        scatterHitT,
+        radiance,
+        transmittance);
+
+    float preExposure = VividGetPreExposure();
+    float3 finalRadiance = prevValue.rgb + radiance * preExposure;
+    float finalTransmittance = rayCtx.bApplyEmissionAndTransmittance
+        ? saturate(Luminance(transmittance))
+        : prevTransmittance;
+
+    if (!all(isfinite(finalRadiance)))
+        finalRadiance = prevValue.rgb;
+    if (!isfinite(finalTransmittance))
+        finalTransmittance = prevTransmittance;
+
+    _RWLightingTexture[dispatchThreadId] = float4(min(max(finalRadiance, 0.0f), 64000.0f), finalTransmittance);
+}

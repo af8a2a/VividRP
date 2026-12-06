@@ -130,6 +130,8 @@ flowchart LR
 - **Phase 2（UE 5.7.4 `HeterogeneousVolumes` 核心渲染管线 `HeterogeneousVolumePass`）**：
   - [x] 对齐移植 `ExistenceMask`、`RenderLightingCacheWithLiveShadingCS`（方向光/局部光 + Vivid VSM + 自阴影透射 + SkyLight SH）、`RenderSingleScatteringWithLiveShadingCS`（BlueNoise 抖动 + Reversed-Z 深度截断 + `FOG_INSCATTERING_MODE_LINEAR_APPROX` 融合）与 `HeterogeneousVolumeComposite.compute` / `.shader`（Upsample / Bilateral / Gaussian 3×3 & 5×5 / UAV 与硬件 `Blend One SrcAlpha` 双路合成）。
   - [x] Live Editor D3D12 端到端渲染与回读验收通过（`320×180` 半分辨率 + 双线性上采样 + 双边滤波：`NaNInf=0`、`TopHits=2163 vs BotHits=141` 验证 D3D12 RT Y 朝向正确、向光右半 `0.362` vs 背光自阴影左半 `0.208`、UAV/Raster 合成最大偏差 `0.0015`、近墙 Reversed-Z 遮挡 `0.00021`、稳态 30× 渲染 **0 B** GC）。
-- **Phase 3（交互增强与管线融合）**：
+- **Phase 3（风场、交互增强与管线融合）**：
+  - [x] 实现全局与局部共享风场系统 `VividWindSystem`（`VividGlobalWind` + `VividLocalWindZone` + 零分配 `VividWindSceneRegistry` + 相机中心 2 级 3D Clipmap 与 `GlobalSDF` 绕流 + 统一 `VividWindSampling.hlsl`），并接入 `SkyInjectionPass`、`WindFieldSimPass`、`FluidSmokeSim` 与 `VividGpuParticleManager`。
+  - [x] 搭建实时交互烟雾 + 风场 LookDev 示例场景（`Samples/FluidSmokeLookDev/FluidSmokeLookDev.unity`）。
   - [ ] 接入 `BeerShadowMap` / `AVSM` 实现粒子与半透明的深度穿插遮挡，及可选 `VolumetricFogPass` 低频体素化注入。
-  - [ ] 补齐自定义 Inspector、SceneView 可视化手柄与实时交互烟雾示例场景。
+  - [ ] 补齐自定义 Inspector 与更多 SceneView 交互手柄。

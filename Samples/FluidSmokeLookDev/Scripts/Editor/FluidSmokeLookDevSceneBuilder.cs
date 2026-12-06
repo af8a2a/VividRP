@@ -87,6 +87,35 @@ namespace VividRP.Samples.FluidSmokeLookDev.Editor
             heightFog.enableVolumetricFog = true;
             heightFog.volumetricFogViewDistanceMeters = 60.0f;
 
+            var windGo = new GameObject("Global Wind (Gentle Cross-Breeze)");
+            windGo.transform.SetParent(envRoot.transform, false);
+            windGo.transform.position = new Vector3(0.0f, 3.0f, 0.0f);
+            windGo.transform.rotation = Quaternion.Euler(0.0f, 90.0f, 0.0f); // +X breeze
+            var globalWind = windGo.AddComponent<VividGlobalWind>();
+            globalWind.windSpeed = 0.85f;
+            globalWind.gustStrength = 0.55f;
+            globalWind.gustFrequency = 0.25f;
+            globalWind.gustSpatialScale = 14.0f;
+            globalWind.turbulenceStrength = 0.35f;
+            globalWind.turbulenceFrequency = 0.45f;
+            globalWind.turbulenceScale = 4.0f;
+            globalWind.enableDynamicClipmap = true;
+            globalWind.enableGlobalSdfDeflection = true;
+
+            var vortexGo = new GameObject("Local Vortex Wind Zone (Toggle On to Swirl)");
+            vortexGo.transform.SetParent(envRoot.transform, false);
+            vortexGo.transform.position = new Vector3(-2.0f, 3.2f, 0.0f);
+            var vortex = vortexGo.AddComponent<VividLocalWindZone>();
+            vortex.mode = VividLocalWindMode.Vortex;
+            vortex.shape = VividLocalWindShape.Sphere;
+            vortex.radius = 2.6f;
+            vortex.edgeFalloff = 0.45f;
+            vortex.strength = 4.5f;
+            vortex.vortexInwardPull = 1.2f;
+            vortex.vortexUpdraft = 1.0f;
+            vortex.turbulence = 0.4f;
+            vortexGo.SetActive(false);
+
             var sunGo = new GameObject("Directional Sun Key");
             sunGo.transform.SetParent(envRoot.transform, false);
             sunGo.transform.rotation = Quaternion.Euler(36.0f, -44.0f, 0.0f);
@@ -139,8 +168,9 @@ namespace VividRP.Samples.FluidSmokeLookDev.Editor
             vol1.vorticityStrength = 2.4f;
             vol1.pressureIterations = 20;
             vol1.enableGlobalSdfCollision = true;
-            vol1.ambientWindVelocity = new Vector3(0.22f, 0.0f, 0.0f);
-            vol1.windTurbulenceAmplitude = 0.30f;
+            vol1.windInfluence = 1.0f;
+            vol1.ambientWindVelocity = Vector3.zero;
+            vol1.windTurbulenceAmplitude = 0.15f;
             vol1.windTurbulenceFrequency = 0.35f;
             vol1.smokeAlbedo = new Color(0.88f, 0.90f, 0.93f, 1.0f);
             vol1.extinctionScale = 3.8f;
@@ -216,8 +246,9 @@ namespace VividRP.Samples.FluidSmokeLookDev.Editor
             vol2.vorticityStrength = 2.8f;
             vol2.pressureIterations = 20;
             vol2.enableGlobalSdfCollision = true;
-            vol2.ambientWindVelocity = new Vector3(0.18f, 0.0f, 0.0f);
-            vol2.windTurbulenceAmplitude = 0.35f;
+            vol2.windInfluence = 0.85f;
+            vol2.ambientWindVelocity = Vector3.zero;
+            vol2.windTurbulenceAmplitude = 0.20f;
             vol2.windTurbulenceFrequency = 0.45f;
             vol2.smokeAlbedo = new Color(0.28f, 0.27f, 0.27f, 1.0f);
             vol2.extinctionScale = 4.6f;

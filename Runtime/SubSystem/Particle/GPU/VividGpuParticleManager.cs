@@ -48,6 +48,7 @@ namespace VividRP.Runtime.Particle.GPU
         private static readonly int s_StartSpeedId = Shader.PropertyToID("_GpuParticleStartSpeed");
         private static readonly int s_StartSizeId = Shader.PropertyToID("_GpuParticleStartSize");
         private static readonly int s_GravityModifierId = Shader.PropertyToID("_GpuParticleGravityModifier");
+        private static readonly int s_WindMultiplierId = Shader.PropertyToID("_GpuParticleWindMultiplier");
         private static readonly int s_StartColorId = Shader.PropertyToID("_GpuParticleStartColor");
         private static readonly int s_ForceId = Shader.PropertyToID("_GpuParticleForce");
         private static readonly int s_LimitVelocityId = Shader.PropertyToID("_GpuParticleLimitVelocity");
@@ -299,6 +300,18 @@ namespace VividRP.Runtime.Particle.GPU
 
                 float dt = Application.isPlaying ? Time.deltaTime : 0.0f;
                 int currentFrame = Time.frameCount;
+
+                if (VividWindSceneRegistry.HasAnyWind && frameData != null)
+                {
+                    if (!frameData.Contains<VividWindFrameData>()
+                        || frameData.Get<VividWindFrameData>().updatedFrameCount != currentFrame)
+                    {
+                        VividWindSystem.PrepareFrame(frameData);
+                    }
+                    VividWindFrameData windData = frameData.Get<VividWindFrameData>();
+                    if (windData != null && windData.isActive && !windData.simulatedThisFrame)
+                        VividWindSystem.DispatchSimulation(cmd, frameData, windData);
+                }
 
                 for (int i = 0; i < s_SystemList.Count; i++)
                 {
@@ -579,6 +592,11 @@ namespace VividRP.Runtime.Particle.GPU
             cmd.SetComputeFloatParam(s_SimShader, s_StartSpeedId, main.startSpeed);
             cmd.SetComputeFloatParam(s_SimShader, s_StartSizeId, Mathf.Max(0.001f, main.startSize));
             cmd.SetComputeFloatParam(s_SimShader, s_GravityModifierId, main.gravityModifier);
+            VividParticleExternalForcesModule extForces = system.externalForces;
+            float windMultiplier = extForces.enabled && extForces.multiplier != null
+                ? Mathf.Max(0.0f, extForces.multiplier.Evaluate(0.5f))
+                : 0.0f;
+            cmd.SetComputeFloatParam(s_SimShader, s_WindMultiplierId, windMultiplier);
             cmd.SetComputeVectorParam(s_SimShader, s_StartColorId, main.startColor.linear);
 
             VividParticleForceOverLifetimeModule forceMod = system.forceOverLifetime;
@@ -671,6 +689,7 @@ namespace VividRP.Runtime.Particle.GPU
                 prevCameraPos);
 
             // 8. SimulateParticles (indirect dispatch over alive particles)
+            VividWindSystem.BindToCompute(cmd, s_SimShader, s_SimulateKernel);
             cmd.SetComputeBufferParam(s_SimShader, s_SimulateKernel, s_ParticlesId, state.ParticleBuffer);
             cmd.SetComputeBufferParam(s_SimShader, s_SimulateKernel, s_DeadListId, state.DeadListBuffer);
             cmd.SetComputeBufferParam(s_SimShader, s_SimulateKernel, s_AliveListReadId, state.CurrentAliveBuffer);

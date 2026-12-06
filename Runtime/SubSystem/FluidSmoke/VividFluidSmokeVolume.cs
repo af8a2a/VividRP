@@ -125,8 +125,12 @@ namespace VividRP.Runtime
         [Tooltip("Surface distance bias (meters) when rasterizing GlobalSDF into the fluid obstacle grid.")]
         public float globalSdfSurfaceBiasMeters = 0.05f;
 
-        [Header("Ambient Wind Hook (Wind System Placeholder)")]
-        [Tooltip("Constant ambient world-space wind velocity (m/s). Replaced automatically when VividWindSystem is added.")]
+        [Header("Wind Coupling (VividWindSystem + Local Override)")]
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Influence multiplier for scene-wide VividWindSystem (VividGlobalWind & VividLocalWindZone).")]
+        public float windInfluence = 1.0f;
+
+        [Tooltip("Additional constant per-volume ambient world-space wind velocity (m/s).")]
         public Vector3 ambientWindVelocity = Vector3.zero;
 
         [Min(0.0f)]

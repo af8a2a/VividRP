@@ -8,6 +8,7 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Particles/GpuParticleCommon.hlsl"
 
 // Primary GPU particle state buffers
@@ -39,6 +40,7 @@ float _GpuParticleStartLifetime;
 float _GpuParticleStartSpeed;
 float _GpuParticleStartSize;
 float _GpuParticleGravityModifier;
+float _GpuParticleWindMultiplier;
 float4 _GpuParticleStartColor;
 float4 _GpuParticleForce; // xyz = force, w = forceSpace (0 = Local, 1 = World)
 float4 _GpuParticleLimitVelocity; // x = speedLimit, y = dampen, z = drag, w = velocitySpace (0 = Local, 1 = World)
@@ -442,6 +444,19 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
         float scroll = _GpuParticleNoiseParams.z;
         float3 sampleCoord = pos * freq + float3(0.0, _GpuParticleTime * scroll, 0.0);
         noiseVel = VividGpuParticleValueNoise3D(sampleCoord) * strength;
+    }
+
+    // VividWindSystem external force coupling (L1 2-cascade clipmap / L0 analytic wind)
+    if (_GpuParticleWindMultiplier > 1e-5)
+    {
+        float3 posWS = _GpuParticleSimulationSpace == 0u
+            ? mul(_GpuParticleLocalToWorld, float4(pos, 1.0)).xyz
+            : pos;
+        float3 windWS = VividSampleWindVelocityWS(posWS);
+        float3 windLocal = _GpuParticleSimulationSpace == 0u
+            ? mul((float3x3)_GpuParticleWorldToLocal, windWS)
+            : windWS;
+        vel += windLocal * (_GpuParticleWindMultiplier * dt);
     }
 
     pos += (vel + animatedVel + noiseVel) * dt;

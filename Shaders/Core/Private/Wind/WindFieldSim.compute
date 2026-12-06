@@ -1,0 +1,97 @@
+// VividRP Dynamic 3D World Wind Velocity Clipmap Compute Shader
+// Runs lightweight camera-centered 2-cascade Semi-Lagrangian advection + analytic wind relaxation
+// + GlobalSDF static obstacle tangential deflection (wind shadows & wake wrap-around).
+
+#pragma use_dxc
+#pragma kernel UpdateWindCascadeCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
+
+Texture3D<float4>   _WindPrevCascade;
+RWTexture3D<float4> _RWWindCascade;
+
+[numthreads(4, 4, 4)]
+void UpdateWindCascadeCS(uint3 id : SV_DispatchThreadID)
+{
+    uint3 dim = (uint3)_WindClipmapResolution.xyz;
+    if (any(id >= dim))
+        return;
+
+    bool isFar = (_WindCountsAndFlags.z != 0u);
+    float3 center = isFar ? _WindFarCenterAndVoxel.xyz : _WindNearCenterAndVoxel.xyz;
+    float3 extent = isFar ? _WindFarExtentAndPad.xyz : _WindNearExtentAndPad.xyz;
+    float3 prevCenter = isFar ? _WindFarPrevCenterAndPad.xyz : _WindNearPrevCenterAndPad.xyz;
+
+    float3 uvw = (float3(id) + 0.5f) * _WindInvClipmapResolution.xyz;
+    float3 worldPos = center + (uvw * 2.0f - 1.0f) * extent;
+
+    // 1. Evaluate L0 analytic target wind (Global Wind + Gusts + Turbulence + Local Wind Zones)
+    float3 targetWind = VividEvaluateAnalyticWindWS(worldPos);
+
+    // 2. Semi-Lagrangian self-advection from previous cascade frame (propagates wakes & gusts downwind)
+    float dt = max(_WindTurbulenceParams.w, 0.0f);
+    float advectionRate = max(_WindSimParams.x, 0.0f);
+    float relaxationRate = max(_WindSimParams.y, 0.25f);
+    bool hasHistory = (_WindCountsAndFlags.y & VIVID_WIND_FLAG_HAS_VALID_HISTORY) != 0u;
+
+    float3 wind = targetWind;
+    if (hasHistory && dt > 1e-5f)
+    {
+        float3 prevUVWAtSelf = (worldPos - prevCenter) / max(2.0f * extent, 1e-4f) + 0.5f;
+        if (all(prevUVWAtSelf > 0.01f) && all(prevUVWAtSelf < 0.99f))
+        {
+            float3 prevVel = _WindPrevCascade.SampleLevel(sampler_LinearClamp, prevUVWAtSelf, 0.0f).xyz;
+            float3 backPos = worldPos - prevVel * (dt * advectionRate);
+            float3 backUVW = (backPos - prevCenter) / max(2.0f * extent, 1e-4f) + 0.5f;
+            float3 advected = (all(backUVW > 0.005f) && all(backUVW < 0.995f))
+                ? _WindPrevCascade.SampleLevel(sampler_LinearClamp, backUVW, 0.0f).xyz
+                : targetWind;
+
+            float relaxAlpha = 1.0f - exp(-relaxationRate * dt);
+            wind = lerp(advected, targetWind, relaxAlpha);
+        }
+    }
+
+    // 3. GlobalSDF obstacle deflection (wind shadows & tangential slip around walls/pillars)
+    float occlusion = 0.0f;
+    if ((_WindCountsAndFlags.y & VIVID_WIND_FLAG_HAS_GLOBAL_SDF) != 0u)
+    {
+        float sdfDist = 0.0f;
+        uint sdfLevel = 0u;
+        if (VividGlobalSdfTrySample(worldPos, sdfDist, sdfLevel))
+        {
+            float margin = max(_WindSimParams.z, 0.05f);
+            if (sdfDist <= 0.0f)
+            {
+                wind = float3(0.0f, 0.0f, 0.0f);
+                occlusion = 1.0f;
+            }
+            else if (sdfDist < margin)
+            {
+                float bandWeight = saturate(1.0f - sdfDist / margin);
+                float3 normal = VividGlobalSdfNormal(worldPos, sdfLevel);
+                if (dot(normal, normal) > 1e-4f)
+                {
+                    // Remove inward normal velocity so wind flows smoothly around solid surfaces
+                    float vn = min(dot(wind, normal), 0.0f);
+                    wind -= normal * (vn * bandWeight);
+                }
+                wind *= lerp(1.0f, 0.65f, bandWeight);
+                occlusion = bandWeight;
+            }
+        }
+    }
+
+    if (!all(isfinite(wind)))
+        wind = float3(0.0f, 0.0f, 0.0f);
+    else
+    {
+        float speedSq = dot(wind, wind);
+        if (speedSq > 2500.0f) // 50 m/s safety cap
+            wind *= 50.0f * rsqrt(speedSq);
+    }
+
+    _RWWindCascade[id] = float4(wind, occlusion);
+}

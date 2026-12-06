@@ -27,6 +27,7 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividFluidSmokeTypes.hlsl"
 
 #define VIVID_FLUID_GROUP_X 4
@@ -355,17 +356,23 @@ void EmitAndForcesVelocityCS(uint3 id : SV_DispatchThreadID)
     float ambientTemp = _FluidBuoyancyAndDissipation.y;
     v.y += dt * buoyancy * (temperature - ambientTemp);
 
-    // 2b. Deferred wind field hook + exponential velocity drag
+    // 2b. VividWindSystem (2-cascade 3D clipmap / analytic field) + per-volume ambient wind + exponential velocity drag
     float3 ambientWindWS = VividSampleSmokeAmbientWindWS(
         worldPos,
         simTime,
         _FluidAmbientWindWS.xyz,
         _FluidAmbientWindWS.w,
         _FluidDensityResolution.w);
+    float windInfluence = max(_FluidDynamicsParams.z, 0.0);
+    if (windInfluence > 1e-5)
+    {
+        ambientWindWS += VividSampleWindVelocityWS(worldPos) * windInfluence;
+    }
     float3 ambientWindLocal = WorldDirToLocalDir(ambientWindWS);
     float velDissipation = max(_FluidDynamicsParams.x, 0.0);
     float windSpeedSq = dot(ambientWindLocal, ambientWindLocal);
-    float effectiveDrag = windSpeedSq > 1e-6 ? max(velDissipation, 0.35) : velDissipation;
+    float windDrag = lerp(0.35, 1.40, saturate(sqrt(windSpeedSq) * 0.15));
+    float effectiveDrag = windSpeedSq > 1e-6 ? max(velDissipation, windDrag) : velDissipation;
     float dragFactor = exp(-effectiveDrag * dt);
     v = ambientWindLocal + (v - ambientWindLocal) * dragFactor;
 

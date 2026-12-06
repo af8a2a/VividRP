@@ -71,7 +71,7 @@ namespace VividRP.Runtime
         public Vector4 _FluidVelocityVoxelSizeAndPad;
         // Offset 112: x = buoyancy, y = ambientTemperature, z = densityDissipation, w = temperatureDissipation
         public Vector4 _FluidBuoyancyAndDissipation;
-        // Offset 128: x = velocityDissipation, y = vorticityStrength, z = reserved, w = reserved
+        // Offset 128: x = velocityDissipation, y = vorticityStrength, z = windInfluence (VividWindSystem), w = reserved
         public Vector4 _FluidDynamicsParams;
         // Offset 144: xyz = ambientWindVelocity (world space m/s), w = windTurbulenceAmplitude
         public Vector4 _FluidAmbientWindWS;

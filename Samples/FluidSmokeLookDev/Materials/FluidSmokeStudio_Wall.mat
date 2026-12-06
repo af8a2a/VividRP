@@ -113,7 +113,7 @@ Material:
     - _ZWrite: 1
     m_Colors:
     - _BaseColor: {r: 0.065, g: 0.075, b: 0.095, a: 1}
-    - _Color: {r: 1, g: 1, b: 1, a: 1}
+    - _Color: {r: 0.064999975, g: 0.07499998, b: 0.09499996, a: 1}
     - _EmissionColor: {r: 0, g: 0, b: 0, a: 0}
     - _SubsurfaceColor: {r: 1, g: 1, b: 1, a: 1}
     - _SubsurfaceRadiusScale: {r: 1, g: 0.5, b: 0.24999997, a: 1}

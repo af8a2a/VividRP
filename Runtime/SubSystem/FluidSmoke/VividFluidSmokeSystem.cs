@@ -679,6 +679,7 @@ namespace VividRP.Runtime
                     cmd.DispatchCompute(s_SimCompute, s_BuildSolidKernel, velGroupsX, velGroupsY, velGroupsZ);
 
                     // 2. EmitAndForcesVelocityCS
+                    VividWindSystem.BindToCompute(cmd, s_SimCompute, s_EmitVelKernel);
                     cmd.SetComputeBufferParam(s_SimCompute, s_EmitVelKernel, FluidEmittersId, s_EmitterBuffer);
                     cmd.SetComputeBufferParam(s_SimCompute, s_EmitVelKernel, FluidCollidersId, s_ColliderBuffer);
                     cmd.SetComputeTextureParam(s_SimCompute, s_EmitVelKernel, VelocityReadId, state.CurrentVelocity);
@@ -838,7 +839,7 @@ namespace VividRP.Runtime
                 _FluidDensityVoxelSizeAndScale = new Vector4(densityVoxelSize.x, densityVoxelSize.y, densityVoxelSize.z, (float)volume.velocityResolutionScale),
                 _FluidVelocityVoxelSizeAndPad = new Vector4(velVoxelSize.x, velVoxelSize.y, velVoxelSize.z, 0.0f),
                 _FluidBuoyancyAndDissipation = new Vector4(volume.buoyancy, volume.ambientTemperature, Mathf.Max(volume.densityDissipation, 0.0f), Mathf.Max(volume.temperatureDissipation, 0.0f)),
-                _FluidDynamicsParams = new Vector4(Mathf.Max(volume.velocityDissipation, 0.0f), Mathf.Max(volume.vorticityStrength, 0.0f), 0.0f, 0.0f),
+                _FluidDynamicsParams = new Vector4(Mathf.Max(volume.velocityDissipation, 0.0f), Mathf.Max(volume.vorticityStrength, 0.0f), Mathf.Max(volume.windInfluence, 0.0f), 0.0f),
                 _FluidAmbientWindWS = new Vector4(volume.ambientWindVelocity.x, volume.ambientWindVelocity.y, volume.ambientWindVelocity.z, Mathf.Max(volume.windTurbulenceAmplitude, 0.0f)),
                 _FluidOpenBoundaryMask = (uint)volume.openBoundaries,
                 _FluidEmitterCount = emitterCount,

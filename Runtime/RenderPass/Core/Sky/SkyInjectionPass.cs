@@ -25,6 +25,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_ShouldInject;
         private ContextContainer m_FrameData;
         private VividFogFrameData m_UeFogData;
+        private VividWindFrameData m_WindData;
         private VividFluidSmokeFrameData m_FluidSmokeData;
 
         public SkyInjectionPass()
@@ -50,6 +51,7 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             m_FrameData = null;
             m_UeFogData = null;
+            m_WindData = null;
             m_FluidSmokeData = null;
         }
 
@@ -64,6 +66,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_FrameData = frameData;
             m_UeFogData = null;
+            m_WindData = null;
             m_FluidSmokeData = null;
             if (frameData != null)
             {
@@ -72,6 +75,18 @@ namespace VividRP.Runtime.RenderPass.Core
                 var fogData = frameData.Contains<VividFogFrameData>() ? frameData.Get<VividFogFrameData>() : null;
                 if (fogData != null && fogData.isActive)
                     m_UeFogData = fogData;
+
+                if (VividWindSceneRegistry.HasAnyWind)
+                {
+                    if (!frameData.Contains<VividWindFrameData>()
+                        || frameData.Get<VividWindFrameData>().updatedFrameCount != Time.frameCount)
+                    {
+                        VividWindSystem.PrepareFrame(frameData);
+                    }
+                    var windData = frameData.Contains<VividWindFrameData>() ? frameData.Get<VividWindFrameData>() : null;
+                    if (windData != null && windData.isActive)
+                        m_WindData = windData;
+                }
 
                 if (VividFluidSmokeSceneRegistry.VolumeCount > 0)
                 {
@@ -99,7 +114,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Record(UnsafePassContext context)
         {
-            if (!m_ShouldInject && m_UeFogData == null && m_FluidSmokeData == null)
+            if (!m_ShouldInject && m_UeFogData == null && m_WindData == null && m_FluidSmokeData == null)
                 return;
 
             var nativeCmd = context.GetNativeCommandBuffer();
@@ -124,6 +139,16 @@ namespace VividRP.Runtime.RenderPass.Core
                     else
                         nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
                     SkyManager.RenderSkyInjection(context);
+                }
+
+                if (m_WindData != null && m_WindData.isActive)
+                {
+                    if (!m_WindData.simulatedThisFrame)
+                        VividWindSystem.DispatchSimulation(nativeCmd, m_FrameData, m_WindData);
+                }
+                else if (m_FluidSmokeData != null && m_FluidSmokeData.isActive)
+                {
+                    VividWindSystem.BindGlobals(nativeCmd);
                 }
 
                 if (m_FluidSmokeData != null && m_FluidSmokeData.isActive)

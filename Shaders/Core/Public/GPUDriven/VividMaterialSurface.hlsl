@@ -138,24 +138,19 @@ VividEvaluatedSlabSurface VividEvaluateSlabSurfaceGrad(
     const float2 uvDdy,
     const float4 positionCS)
 {
-    const float2 uv = uv0 * slabData.TextureTilingOffset.xy
-        + slabData.TextureTilingOffset.zw;
-    const float2 tiledUVDdx = uvDdx * slabData.TextureTilingOffset.xy;
-    const float2 tiledUVDdy = uvDdy * slabData.TextureTilingOffset.xy;
-    const VividSurfaceSampleContext context = VividCreateSurfaceSampleContextGrad(
+    const VividSurfaceSampler surface = VividSurface::CreateTiled(
         surfaceBindingData,
-        uv,
-        tiledUVDdx,
-        tiledUVDdy,
+        slabData.TextureTilingOffset,
+        uv0,
+        uvDdx,
+        uvDdy,
         positionCS);
 
-    const float3 baseColor = (
-        VividSampleBaseColorGrad(surfaceBindingData, context)
-        * slabData.AlbedoColor).rgb;
+    const float3 baseColor = (surface.BaseColor() * slabData.AlbedoColor).rgb;
     return VividEvaluateSlabSurfaceDetail(
         slabData,
-        surfaceBindingData,
-        context,
+        surface.binding,
+        surface.context,
         baseColor,
         slabData.Roughness,
         slabData.Metallic);

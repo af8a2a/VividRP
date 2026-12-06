@@ -68,6 +68,7 @@ namespace VividRP.Editor.GPUDriven
             "Shaders/Core/Public/GPUDriven/VirtualTextureSurfaceSampling.hlsl",
             "Shaders/Core/Public/GPUDriven/BindlessSurfaceSampling.hlsl",
             "Shaders/Core/Public/VirtualTexture/VirtualTexture.hlsl",
+            "Shaders/Core/Public/VirtualTexture/VividVirtualTextureSampling.hlsl",
             "Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl",
             "Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl",
             "Shaders/Core/Public/GPUDriven/VividBarycentric.hlsl",

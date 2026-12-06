@@ -38,7 +38,7 @@ Shader "VividRP/Material/Archived/VirtualTextureDemo (Archived)"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Input.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
-                #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VirtualTexture.hlsl"
+                #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VividVirtualTextureSampling.hlsl"
 
                 CBUFFER_START(UnityPerMaterial)
                     float4 _BaseTint;
@@ -129,15 +129,9 @@ Shader "VividRP/Material/Archived/VirtualTextureDemo (Archived)"
                     UNITY_SETUP_INSTANCE_ID(input);
                     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
-                    VTMipRange requestedMips = VTComputeRequestedMipRange(input.uv);
-                    VTResolvedAddress lowerResolved = VTResolveAddress(input.uv, requestedMips.lowerMip);
-                    VTResolvedAddress upperResolved = VTResolveAddress(input.uv, requestedMips.upperMip);
-                    float4 sampledColor = VTSampleBaseColor(
-                        input.uv,
-                        lowerResolved,
-                        upperResolved,
-                        requestedMips.blend) * _BaseTint;
-                    sampledColor.rgb = ResolveDebugColor(requestedMips.level, lowerResolved, sampledColor);
+                    VividVTPageSample vtSample = VividVT::Resolve(input.uv);
+                    float4 sampledColor = vtSample.SampleBaseColor() * _BaseTint;
+                    sampledColor.rgb = ResolveDebugColor(vtSample.mipRange.level, vtSample.lower, sampledColor);
                     return sampledColor;
                 }
             ENDHLSL

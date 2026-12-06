@@ -17,7 +17,7 @@ Shader "Hidden/VividRP/VirtualTextureVisualization"
             #pragma fragment Frag
 
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
-            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VirtualTexture.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VividVirtualTextureSampling.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/TerrainRuntimeVirtualTextureSampling.hlsl"
 
             #define VIVID_VT_VISUALIZATION_NONE 0
@@ -540,27 +540,22 @@ Shader "Hidden/VividRP/VirtualTextureVisualization"
                     float2(1.0, 1.0));
                 float2 unwrappedVirtualUv = worldPosition.xz / (worldPageSize * virtualPageCount);
                 float2 virtualUv = frac(unwrappedVirtualUv);
-                VTMipRange mipRange = VTComputeRequestedMipRangeGrad(
+                VividVTPageSample vtSample = VividVT::ResolveGradLod0(
                     virtualUv,
                     ddx(unwrappedVirtualUv),
-                    ddy(unwrappedVirtualUv),
-                    (uint)max(VT_MIP_COUNT - 1, 0));
-                VTResolvedAddress lowerResolved = VTResolveAddress(virtualUv, mipRange.lowerMip);
-                VTResolvedAddress upperResolved = VTResolveAddress(virtualUv, mipRange.upperMip);
+                    ddy(unwrappedVirtualUv));
 
-                uint2 requestedPageCoord = VTGetPageCoord(virtualUv, mipRange.lowerMip);
+                uint2 requestedPageCoord = VTGetPageCoord(virtualUv, vtSample.mipRange.lowerMip);
                 uint requestedPackedEntry = ReadPackedPageTableEntry(
                     requestedPageCoord,
-                    mipRange.lowerMip);
-                uint borderMip = lowerResolved.valid
-                    ? lowerResolved.resolvedMip
-                    : (upperResolved.valid ? upperResolved.resolvedMip : mipRange.lowerMip);
+                    vtSample.mipRange.lowerMip);
+                uint borderMip = vtSample.BorderMip();
                 float2 resolvedPageCount = float2(
                     VTGetPageCount((uint)VT_VIRTUAL_PAGE_COUNT_X, borderMip),
                     VTGetPageCount((uint)VT_VIRTUAL_PAGE_COUNT_Y, borderMip));
                 float borderMask = GridBorderMask(frac(virtualUv * resolvedPageCount));
 
-                if (!lowerResolved.valid && !upperResolved.valid)
+                if (!vtSample.IsValid())
                 {
                     float3 stateColor = EvaluatePageStateColor(requestedPackedEntry);
                     return float4(lerp(stateColor, 1.0, borderMask * 0.65), 1.0);
@@ -576,19 +571,12 @@ Shader "Hidden/VividRP/VirtualTextureVisualization"
                 }
 
                 uint layerIndex = VTResolveLayerIndex(configuredLayerIndex, 0u);
-                float4 pageColor = VTSamplePhysicalCacheTrilinearLayer(
-                    virtualUv,
-                    lowerResolved,
-                    upperResolved,
-                    mipRange.blend,
-                    layerIndex);
+                float4 pageColor = vtSample.SampleLayer(layerIndex);
                 pageColor = ApplyResolvedLayerDisplay(pageColor, layerIndex);
 
-                bool fallback = lowerResolved.fallback || upperResolved.fallback;
-                bool pendingUpload = lowerResolved.pendingUpload || upperResolved.pendingUpload;
-                if (fallback)
+                if (vtSample.IsFallback())
                     pageColor.rgb = lerp(pageColor.rgb, float3(1.0, 0.68, 0.08), 0.22);
-                if (pendingUpload)
+                if (vtSample.IsPendingUpload())
                     pageColor.rgb = lerp(pageColor.rgb, float3(0.10, 0.72, 1.0), 0.38);
 
                 pageColor.rgb = lerp(pageColor.rgb, float3(1.0, 1.0, 1.0), borderMask * 0.8);

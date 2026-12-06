@@ -248,37 +248,35 @@ VividSurfaceSummaryData VividBuildMultiClosureTopLayerSummary(
 
 #if defined(VIVID_SLAB_TARGET_GPUDRIVEN_COMPUTE) || defined(VIVID_SLAB_TARGET_VISIBILITY_RASTER)
 
+VividSurfaceSampler VividSlabCreateResourceSampler(
+    const VividSlabEvalContext ctx,
+    const uint resourceSlot,
+    const float2 uv)
+{
+    #if defined(VIVID_SLAB_TARGET_GPUDRIVEN_COMPUTE)
+    return VividSurface::FromResourceSlot(
+        ctx.resourceAddress,
+        resourceSlot,
+        uv,
+        ctx.uv0Ddx,
+        ctx.uv0Ddy,
+        ctx.positionCS);
+    #else
+    return VividSurface::FromResourceSlot(
+        ctx.resourceAddress,
+        resourceSlot,
+        uv,
+        ctx.uv0Ddx,
+        ctx.uv0Ddy);
+    #endif
+}
+
 float4 VividSlabSampleResourceColor(
     const VividSlabEvalContext ctx,
     const uint resourceSlot,
     const float2 uv)
 {
-    const VividMaterialResourceData res = PullMaterialResourceData(ctx.resourceAddress + resourceSlot);
-    VividSurfaceBindingData binding;
-    binding.BaseColorResource = res.BaseColorResource;
-    binding.NormalResource = res.NormalResource;
-    binding.MaskResource = res.MaskResource;
-    binding.Flags = res.SurfaceBindingFlags;
-    binding.UVScaleBias = res.UVScaleBias;
-
-    const float2 tiledUv = uv * res.TextureTilingOffset.xy + res.TextureTilingOffset.zw;
-    const float2 tiledDdx = ctx.uv0Ddx * res.TextureTilingOffset.xy;
-    const float2 tiledDdy = ctx.uv0Ddy * res.TextureTilingOffset.xy;
-    #if defined(VIVID_SLAB_TARGET_GPUDRIVEN_COMPUTE)
-    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(
-        binding,
-        tiledUv,
-        tiledDdx,
-        tiledDdy,
-        ctx.positionCS);
-    #else
-    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(
-        binding,
-        tiledUv,
-        tiledDdx,
-        tiledDdy);
-    #endif
-    return VividSampleBaseColorGrad(binding, sampleCtx);
+    return VividSlabCreateResourceSampler(ctx, resourceSlot, uv).BaseColor();
 }
 
 float4 VividSlabSampleResourceNormal(
@@ -286,32 +284,15 @@ float4 VividSlabSampleResourceNormal(
     const uint resourceSlot,
     const float2 uv)
 {
-    const VividMaterialResourceData res = PullMaterialResourceData(ctx.resourceAddress + resourceSlot);
-    VividSurfaceBindingData binding;
-    binding.BaseColorResource = res.BaseColorResource;
-    binding.NormalResource = res.NormalResource;
-    binding.MaskResource = res.MaskResource;
-    binding.Flags = res.SurfaceBindingFlags;
-    binding.UVScaleBias = res.UVScaleBias;
+    return VividSlabCreateResourceSampler(ctx, resourceSlot, uv).Normal();
+}
 
-    const float2 tiledUv = uv * res.TextureTilingOffset.xy + res.TextureTilingOffset.zw;
-    const float2 tiledDdx = ctx.uv0Ddx * res.TextureTilingOffset.xy;
-    const float2 tiledDdy = ctx.uv0Ddy * res.TextureTilingOffset.xy;
-    #if defined(VIVID_SLAB_TARGET_GPUDRIVEN_COMPUTE)
-    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(
-        binding,
-        tiledUv,
-        tiledDdx,
-        tiledDdy,
-        ctx.positionCS);
-    #else
-    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(
-        binding,
-        tiledUv,
-        tiledDdx,
-        tiledDdy);
-    #endif
-    return VividSampleNormalGrad(binding, sampleCtx);
+float4 VividSlabSampleResourceMask(
+    const VividSlabEvalContext ctx,
+    const uint resourceSlot,
+    const float2 uv)
+{
+    return VividSlabCreateResourceSampler(ctx, resourceSlot, uv).Mask();
 }
 
 #define VIVID_SLAB_SAMPLE_2D(texPropName, resourceSlot, uv) \

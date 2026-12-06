@@ -17,7 +17,7 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/MetaPass.hlsl"
 #endif
 #if defined(_VIRTUAL_TEXTURE_BASE_COLOR)
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VirtualTexture.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VividVirtualTextureSampling.hlsl"
 #endif
 #if defined(VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER)
 #include "Packages/com.vivid.render-pipelines/Shaders/Material/ShaderPass/GPUDrivenDecalGBuffer.hlsl"
@@ -104,25 +104,12 @@ float3 UnpackVividNormalScale(float4 packedNormal, float scale)
 #if defined(_VIRTUAL_TEXTURE_BASE_COLOR)
 float4 SampleVirtualTextureBase(float2 uv, float4 positionSS)
 {
-    VTMipRange requestedMips = VTComputeRequestedMipRange(uv);
-    VTResolvedAddress lowerResolved = VTResolveAddress(uv, requestedMips.lowerMip);
-    VTResolvedAddress upperResolved = VTResolveAddress(uv, requestedMips.upperMip);
-
-    VTWriteAccessFeedback(uv, requestedMips.lowerMip, lowerResolved, positionSS);
-
-    if (requestedMips.upperMip != requestedMips.lowerMip)
-        VTWriteAccessFeedback(uv, requestedMips.upperMip, upperResolved, positionSS);
-
-    VTWriteResolvedSampleStatus(uv, requestedMips.lowerMip, lowerResolved, positionSS);
-    if (!VTResolvedAddressMatches(lowerResolved, upperResolved))
-        VTWriteResolvedSampleStatus(uv, requestedMips.upperMip, upperResolved, positionSS);
-
-    return VTSampleBaseColor(uv, lowerResolved, upperResolved, requestedMips.blend);
+    return VividVT::SampleBaseColor(uv, positionSS);
 }
 
 float4 SampleVirtualTextureBase(float2 uv)
 {
-    return SampleVirtualTextureBase(uv, float4(0.0, 0.0, 0.0, 0.0));
+    return VividVT::SampleBaseColor(uv);
 }
 #endif
 

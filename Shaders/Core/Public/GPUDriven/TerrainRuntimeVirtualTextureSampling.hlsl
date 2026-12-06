@@ -1,6 +1,8 @@
 #ifndef VIVIDRP_TERRAIN_RUNTIME_VIRTUAL_TEXTURE_SAMPLING_INCLUDED
 #define VIVIDRP_TERRAIN_RUNTIME_VIRTUAL_TEXTURE_SAMPLING_INCLUDED
 
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VirtualTexture/VividVirtualTextureSampling.hlsl"
+
 struct TerrainRuntimeVirtualTextureRecordGPUData
 {
     uint LevelStartIndex;
@@ -77,18 +79,13 @@ bool VividTrySampleTerrainRVTLevel(
     const uint2 atlasPage = levelData.AtlasPageOrigin + ringPage;
     const float2 virtualUv =
         (float2(atlasPage) + frac(scaledPage)) / float2(VT_VIRTUAL_PAGE_COUNT_X, VT_VIRTUAL_PAGE_COUNT_Y);
-    const VTResolvedAddress resolved = VTResolveAddress(virtualUv, 0u);
-    VTWriteAccessFeedback(virtualUv, 0u, resolved, positionCS);
-    VTWriteResolvedSampleStatus(virtualUv, 0u, resolved, positionCS);
-    if (!resolved.resident || !resolved.valid || resolved.resolvedMip != 0u)
+    const VividVTPageSample vtSample = VividVT::ResolveLevel(virtualUv, 0u, positionCS);
+    if (!vtSample.IsResidentAtRequestedMip())
         return false;
 
-    float4 packedBaseColor = VTSamplePhysicalCacheLayer(virtualUv, resolved, 0u);
-    packedBaseColor.rgb = VTApplyLayerColorSpace(packedBaseColor.rgb, 0u);
-    baseColor = packedBaseColor.rgb;
-    normalTS = VividDecodeTerrainRVTNormal(
-        VTSamplePhysicalCacheLayer(virtualUv, resolved, 1u));
-    mask = VTSamplePhysicalCacheLayer(virtualUv, resolved, 2u);
+    baseColor = VTApplyLayerColorSpace(vtSample.SampleLayerDirectLod0(0u).rgb, 0u);
+    normalTS = VividDecodeTerrainRVTNormal(vtSample.SampleLayerDirectLod0(1u));
+    mask = vtSample.SampleLayerDirectLod0(2u);
     return true;
 }
 

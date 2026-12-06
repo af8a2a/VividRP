@@ -13,6 +13,7 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Input.hlsl"
 #define VIVID_REALTIME_DIFFUSE_GI 1
+#define VIVID_DEFERRED_COMPUTE_WAVE_SCALARIZE 1
 // Deferred opaque lighting never evaluates refractive translucency; Tier 0/1 also have no Coat or Fuzz lobes.
 #define VIVIDRP_OPENPBR_FEATURE_EnableTranslucency false
 #if defined(VIVID_DEFERRED_TIER_0) || defined(VIVID_DEFERRED_TIER_1)

@@ -11,6 +11,11 @@
 #include "VividEyeBSDF.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapAddressing.hlsl"
 
+#if defined(VIVID_DEFERRED_COMPUTE_WAVE_SCALARIZE) \
+    && (defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS) || defined(UNITY_COMPILER_DXC) || defined(UNITY_HW_SUPPORTS_WAVE))
+#define VIVID_DEFERRED_WAVE_INTRINSICS 1
+#endif
+
 // Shared 2D Deferred input contract for compute and retained raster entrypoints.
 // GBuffer contains TopLayer Surface Summary, never a legacy material ID.
 // Substrate Closure Buffer stores authoritative OpenPBR/multi-closure payloads;
@@ -248,6 +253,7 @@ struct VividDeferredLocalShadowContext
     uint4 maskBits;
     uint prunedOffset;
     uint prunedCount;
+    uint rawPrunedCount;
     uint areaPrunedOffset;
     uint areaPrunedCount;
 };
@@ -263,6 +269,7 @@ VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
         return ctx;
 
     uint punctualCount = 0u;
+    uint rawPunctualCount = 0u;
     uint punctualOffset = 0u;
     if (_ClusteredPunctualLightGridEnabled != 0u)
     {
@@ -270,9 +277,8 @@ VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
             LIGHTCATEGORY_PUNCTUAL, tileCoord, sliceIndex);
         uint packed = _VSMPrunedLightOffsetCount[clusterIndex];
         punctualOffset = packed & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
-        punctualCount = min(
-            (packed >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK,
-            VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS);
+        rawPunctualCount = (packed >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
+        punctualCount = min(rawPunctualCount, VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS);
     }
 
     uint areaCount = 0u;
@@ -296,6 +302,7 @@ VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
     ctx.maskBits = _VSMLocalShadowMaskBits.Load(int3(pixelCoord, 0));
     ctx.prunedOffset = punctualOffset;
     ctx.prunedCount = punctualCount;
+    ctx.rawPrunedCount = rawPunctualCount;
     ctx.areaPrunedOffset = areaOffset;
     ctx.areaPrunedCount = areaCount;
     return ctx;
@@ -320,25 +327,215 @@ VividDeferredLocalShadowContext CreateDeferredLocalShadowContext(
     return CreateDeferredLocalShadowContext(pixelCoord, tileCoord, sliceIndex);
 }
 
+bool CanUseDirectPrunedLocalShadowSlots(
+    bool shadowActive,
+    uint prunedOffset,
+    uint prunedCount,
+    uint rawPrunedCount,
+    uint shadowedOffset,
+    uint shadowedCount)
+{
+    // VSMPruneLightGridCS retains a subset of [shadowedOffset .. shadowedOffset + shadowedCount)
+    // with each shadowed light emitted at most once. When rawPrunedCount == shadowedCount <= 32
+    // and offsets match, _VSMPrunedLightIndices[prunedOffset + slot] is a 1:1 bijection with
+    // the shadowed bucket and bit-slot `slot` directly maps to maskBits without any search.
+    return shadowActive
+        && shadowedCount > 0u
+        && prunedOffset == shadowedOffset
+        && rawPrunedCount == shadowedCount
+        && prunedCount == shadowedCount;
+}
+
+float EvaluateDeferredLocalShadowAttenuationIndexed(
+    bool shadowActive,
+    uint4 maskBits,
+    uint prunedOffset,
+    uint prunedCount,
+    bool directPruned,
+    uint directSlot,
+    uint punctualLightIndex,
+    float shadowStrength)
+{
+    if (!shadowActive || prunedCount == 0u || shadowStrength <= 0.0f)
+        return 1.0f;
+
+    if (directPruned)
+    {
+        float shadow = VividVSMUnpackShadowMask4Bit(maskBits, directSlot);
+        return lerp(1.0f, shadow, saturate(shadowStrength));
+    }
+
+    [loop]
+    for (uint slot = 0u; slot < prunedCount; ++slot)
+    {
+        if (_VSMPrunedLightIndices[prunedOffset + slot] == punctualLightIndex)
+        {
+            float shadow = VividVSMUnpackShadowMask4Bit(maskBits, slot);
+            return lerp(1.0f, shadow, saturate(shadowStrength));
+        }
+    }
+
+    return 1.0f;
+}
+
 float EvaluateDeferredLocalShadowAttenuation(
     VividDeferredLocalShadowContext ctx,
     uint punctualLightIndex,
     PunctualLightData light)
 {
-    if (!ctx.active || ctx.prunedCount == 0u || light.shadowStrength <= 0.0)
-        return 1.0;
+    return EvaluateDeferredLocalShadowAttenuationIndexed(
+        ctx.active,
+        ctx.maskBits,
+        ctx.prunedOffset,
+        ctx.prunedCount,
+        false,
+        0u,
+        punctualLightIndex,
+        light.shadowStrength);
+}
 
-    [loop]
-    for (uint slot = 0u; slot < ctx.prunedCount; ++slot)
+void EvaluateDeferredOpenPBRRawPunctualLight(
+    VividOpenPBROpaqueInputs inputs,
+    OpenPBR_PreparedBsdf prepared,
+    float3 positionWS,
+    float3 unitNormalWS,
+    VividLocalLightShadingGpuData rawLight,
+    uint punctualLightIndex,
+    bool isShadowed,
+    bool shadowActive,
+    uint4 shadowMaskBits,
+    uint prunedOffset,
+    uint prunedCount,
+    bool directPruned,
+    uint directSlot,
+    inout VividSimpleSlabDeferredLighting result,
+    inout float3 diffuseBounce)
+{
+    uint kind = VividGetLocalLightKind(rawLight.typeAndFlags);
+    float3 direction;
+    float atten;
+    if (kind != VIVID_LOCAL_LIGHT_KIND_BOX)
     {
-        if (_VSMPrunedLightIndices[ctx.prunedOffset + slot] == punctualLightIndex)
+        float3 unL = rawLight.positionWS - positionWS;
+        float distSq = dot(unL, unL);
+        float NdotUnL = dot(unitNormalWS, unL);
+        float winArg = distSq * rawLight.rangeAttenuationScale;
+        float win = saturate(rawLight.rangeAttenuationBias - winArg * winArg);
+        if (NdotUnL <= 0.0f || distSq <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ || win <= 0.0f)
+            return;
+
+        float invDist = rsqrt(distSq);
+        direction = unL * invDist;
+        float shapeRadiusSq = rawLight.shapeParams.y;
+        float attenInvDist = shapeRadiusSq > 0.0f ? rsqrt(distSq + shapeRadiusSq) : invDist;
+        atten = min(attenInvDist, 1.0f / PUNCTUAL_LIGHT_THRESHOLD) * win;
+        if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
         {
-            float shadow = VividVSMUnpackShadowMask4Bit(ctx.maskBits, slot);
-            return lerp(1.0, shadow, saturate(light.shadowStrength));
+            float spotCos = dot(-direction, rawLight.directionWS);
+            atten *= AngleAttenuation(spotCos, rawLight.shapeParams.z, rawLight.shapeParams.w);
         }
+        atten *= atten;
+        if (atten <= 0.0f)
+            return;
+    }
+    else
+    {
+        direction = -rawLight.directionWS;
+        if (dot(unitNormalWS, direction) <= 0.0f)
+            return;
+        float3 lightToSample = positionWS - rawLight.positionWS;
+        float z = dot(lightToSample, rawLight.directionWS);
+        float distSq = z * z;
+        if (distSq <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
+            return;
+        float x = dot(lightToSample, rawLight.rightWS * rawLight.shapeParams.z);
+        float y = dot(lightToSample, rawLight.upWS * rawLight.shapeParams.w);
+        float boundsDist = max(max(abs(x), abs(y)), abs(z - 0.5f * rawLight.range) - 0.5f * rawLight.range + 1.0f);
+        if (boundsDist > 1.0f)
+            return;
+        float winArg = distSq * rawLight.rangeAttenuationScale;
+        float win = saturate(rawLight.rangeAttenuationBias - winArg * winArg);
+        atten = win * win;
+        if (atten <= 0.0f)
+            return;
     }
 
-    return 1.0;
+    if (isShadowed)
+    {
+        atten *= EvaluateDeferredLocalShadowAttenuationIndexed(
+            shadowActive,
+            shadowMaskBits,
+            prunedOffset,
+            prunedCount,
+            directPruned,
+            directSlot,
+            punctualLightIndex,
+            rawLight.shadowStrength);
+        if (atten <= 0.0f)
+            return;
+    }
+
+    float3 radiance = max(rawLight.color, 0.0f) * atten;
+    #if defined(VIVID_SSGI_SOURCE)
+        diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, direction, radiance);
+    #endif
+    VividAccumulateOpenPBROpaqueLight(
+        openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
+}
+
+void EvaluateDeferredOpenPBRClusterPunctuals(
+    VividOpenPBROpaqueInputs inputs,
+    OpenPBR_PreparedBsdf prepared,
+    float3 positionWS,
+    float3 unitNormalWS,
+    uint shadowedOffset,
+    uint shadowedCount,
+    uint unshadowedOffset,
+    uint unshadowedCount,
+    bool shadowActive,
+    uint4 shadowMaskBits,
+    uint prunedOffset,
+    uint prunedCount,
+    uint rawPrunedCount,
+    inout VividSimpleSlabDeferredLighting result,
+    inout float3 diffuseBounce)
+{
+    bool directPruned = CanUseDirectPrunedLocalShadowSlots(
+        shadowActive, prunedOffset, prunedCount, rawPrunedCount, shadowedOffset, shadowedCount);
+
+    [loop]
+    for (uint s = 0u; s < shadowedCount; ++s)
+    {
+        uint lightSlot = directPruned
+            ? _VSMPrunedLightIndices[prunedOffset + s]
+            : _CulledLightDataGrid[shadowedOffset + s];
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            lightSlot = WaveReadLaneFirst(lightSlot);
+        #endif
+        if (_VividLocalLightTotalCapacity != 0u && lightSlot >= _VividLocalLightTotalCapacity)
+            continue;
+        VividLocalLightShadingGpuData rawLight = _VividLocalLightShadingData[lightSlot];
+        EvaluateDeferredOpenPBRRawPunctualLight(
+            inputs, prepared, positionWS, unitNormalWS, rawLight, lightSlot,
+            true, shadowActive, shadowMaskBits, prunedOffset, prunedCount, directPruned, s,
+            result, diffuseBounce);
+    }
+
+    [loop]
+    for (uint u = 0u; u < unshadowedCount; ++u)
+    {
+        uint lightSlot = _CulledLightDataGrid[unshadowedOffset + u];
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            lightSlot = WaveReadLaneFirst(lightSlot);
+        #endif
+        if (_VividLocalLightTotalCapacity != 0u && lightSlot >= _VividLocalLightTotalCapacity)
+            continue;
+        VividLocalLightShadingGpuData rawLight = _VividLocalLightShadingData[lightSlot];
+        EvaluateDeferredOpenPBRRawPunctualLight(
+            inputs, prepared, positionWS, unitNormalWS, rawLight, lightSlot,
+            false, false, 0u, 0u, 0u, false, 0u,
+            result, diffuseBounce);
+    }
 }
 
 float EvaluateDeferredAreaShadowAttenuation(
@@ -449,83 +646,44 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
                 openpbr_scale_diffuse_specular(openpbr_eval(prepared, dirL), radiance), result);
         }
 
-        VividLocalLightShadingGpuData rawLight;
-        uint punctualLightIndex;
-        bool isShadowed;
-        [loop]
-        while (punctuals.NextRaw(rawLight, punctualLightIndex, isShadowed))
+        if (punctuals.HasAny())
         {
-            uint kind = VividGetLocalLightKind(rawLight.typeAndFlags);
-            float3 direction;
-            float atten;
-            if (kind != VIVID_LOCAL_LIGHT_KIND_BOX)
+            #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            [loop]
+            for (;;)
             {
-                float3 unL = rawLight.positionWS - positionWS;
-                float distSq = dot(unL, unL);
-                float NdotUnL = dot(unitNormalWS, unL);
-                float winArg = distSq * rawLight.rangeAttenuationScale;
-                float win = saturate(rawLight.rangeAttenuationBias - winArg * winArg);
-                if (NdotUnL <= 0.0f || distSq <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ || win <= 0.0f)
-                    continue;
-
-                float invDist = rsqrt(distSq);
-                direction = unL * invDist;
-                float shapeRadiusSq = rawLight.shapeParams.y;
-                float attenInvDist = shapeRadiusSq > 0.0f ? rsqrt(distSq + shapeRadiusSq) : invDist;
-                atten = min(attenInvDist, 1.0f / PUNCTUAL_LIGHT_THRESHOLD) * win;
-                if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+                uint scalarCluster = WaveReadLaneFirst(cluster.flatCellIndex);
+                if (cluster.flatCellIndex == scalarCluster)
                 {
-                    float spotCos = dot(-direction, rawLight.directionWS);
-                    atten *= AngleAttenuation(spotCos, rawLight.shapeParams.z, rawLight.shapeParams.w);
+                    EvaluateDeferredOpenPBRClusterPunctuals(
+                        inputs, prepared, positionWS, unitNormalWS,
+                        WaveReadLaneFirst(punctuals.shadowedOffset),
+                        WaveReadLaneFirst(punctuals.shadowedCount),
+                        WaveReadLaneFirst(punctuals.unshadowedOffset),
+                        WaveReadLaneFirst(punctuals.unshadowedCount),
+                        WaveReadLaneFirst(localShadowCtx.active ? 1u : 0u) != 0u,
+                        localShadowCtx.maskBits,
+                        WaveReadLaneFirst(localShadowCtx.prunedOffset),
+                        WaveReadLaneFirst(localShadowCtx.prunedCount),
+                        WaveReadLaneFirst(localShadowCtx.rawPrunedCount),
+                        result, diffuseBounce);
+                    break;
                 }
-                atten *= atten;
-                if (atten <= 0.0f)
-                    continue;
             }
-            else
-            {
-                direction = -rawLight.directionWS;
-                if (dot(unitNormalWS, direction) <= 0.0f)
-                    continue;
-                float3 lightToSample = positionWS - rawLight.positionWS;
-                float z = dot(lightToSample, rawLight.directionWS);
-                float distSq = z * z;
-                if (distSq <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
-                    continue;
-                float x = dot(lightToSample, rawLight.rightWS * rawLight.shapeParams.z);
-                float y = dot(lightToSample, rawLight.upWS * rawLight.shapeParams.w);
-                float boundsDist = max(max(abs(x), abs(y)), abs(z - 0.5f * rawLight.range) - 0.5f * rawLight.range + 1.0f);
-                if (boundsDist > 1.0f)
-                    continue;
-                float winArg = distSq * rawLight.rangeAttenuationScale;
-                float win = saturate(rawLight.rangeAttenuationBias - winArg * winArg);
-                atten = win * win;
-                if (atten <= 0.0f)
-                    continue;
-            }
-
-            if (isShadowed && localShadowCtx.active && localShadowCtx.prunedCount > 0u && rawLight.shadowStrength > 0.0f)
-            {
-                [loop]
-                for (uint s = 0u; s < localShadowCtx.prunedCount; ++s)
-                {
-                    if (_VSMPrunedLightIndices[localShadowCtx.prunedOffset + s] == punctualLightIndex)
-                    {
-                        float shadow = VividVSMUnpackShadowMask4Bit(localShadowCtx.maskBits, s);
-                        atten *= lerp(1.0f, shadow, saturate(rawLight.shadowStrength));
-                        break;
-                    }
-                }
-                if (atten <= 0.0f)
-                    continue;
-            }
-
-            float3 radiance = max(rawLight.color, 0.0f) * atten;
-            #if defined(VIVID_SSGI_SOURCE)
-                diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, direction, radiance);
+            #else
+            EvaluateDeferredOpenPBRClusterPunctuals(
+                inputs, prepared, positionWS, unitNormalWS,
+                punctuals.shadowedOffset,
+                punctuals.shadowedCount,
+                punctuals.unshadowedOffset,
+                punctuals.unshadowedCount,
+                localShadowCtx.active,
+                localShadowCtx.maskBits,
+                localShadowCtx.prunedOffset,
+                localShadowCtx.prunedCount,
+                localShadowCtx.rawPrunedCount,
+                result, diffuseBounce);
             #endif
-            VividAccumulateOpenPBROpaqueLight(
-                openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
         }
     }
     VividLocalLightRange areas = cluster.Areas();
@@ -622,6 +780,132 @@ float3 EvaluateVividTwoSidedFoliageTransmission(
     return max(lightColor, 0.0f) * (shadowTransmission * wrapNoL * scatter) * subsurfaceColor;
 }
 
+void EvaluateDeferredOpenPBRV2SinglePunctualLight(
+    VividOpenPBRV2Inputs v2Inputs,
+    OpenPBR_ResolvedInputs resolved,
+    OpenPBR_PreparedBsdf prepared,
+    float3 positionWS,
+    float3 baseNormal,
+    float3 coatNormal,
+    float3 viewDirectionWS,
+    float surfaceAO,
+    bool twoSidedFoliage,
+    bool thinWalledTransmissive,
+    PunctualLightData light,
+    uint punctualLightIndex,
+    bool isShadowed,
+    bool shadowActive,
+    uint4 shadowMaskBits,
+    uint prunedOffset,
+    uint prunedCount,
+    bool directPruned,
+    uint directSlot,
+    inout VividSimpleSlabDeferredLighting result,
+    inout float3 diffuseBounce)
+{
+    float3 direction;
+    float4 distances;
+    GetVividPunctualLightVectors(positionWS, light, direction, distances);
+    if (distances.y <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
+        return;
+    bool frontLit = dot(baseNormal, direction) > 0.0f
+        || (resolved.coat_weight > 0.0f && dot(coatNormal, direction) > 0.0f);
+    if (!frontLit && !twoSidedFoliage && !thinWalledTransmissive)
+        return;
+    float attenuation = VividPunctualLightAttenuationWithDistanceModification(
+        light, positionWS - light.positionWS, distances);
+    if (attenuation > 0.0f)
+    {
+        float localShadow = isShadowed
+            ? EvaluateDeferredLocalShadowAttenuationIndexed(
+                shadowActive, shadowMaskBits, prunedOffset, prunedCount,
+                directPruned, directSlot, punctualLightIndex, light.shadowStrength)
+            : 1.0f;
+        if (localShadow > 0.0f && frontLit)
+        {
+            float3 radiance = max(light.color, 0.0f) * (attenuation * localShadow);
+            #if defined(VIVID_SSGI_SOURCE)
+                diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(v2Inputs.core, direction, radiance);
+            #endif
+            VividAccumulateOpenPBROpaqueLight(
+                openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
+        }
+        if (twoSidedFoliage)
+        {
+            result.diffuseLighting += EvaluateVividTwoSidedFoliageTransmission(
+                v2Inputs, baseNormal, viewDirectionWS, direction, light.color * attenuation, localShadow, surfaceAO);
+        }
+        else if (thinWalledTransmissive)
+        {
+            result.diffuseLighting += EvaluateVividThinWalledTransmission(
+                v2Inputs, baseNormal, viewDirectionWS, direction, light.color * attenuation, localShadow, surfaceAO);
+        }
+    }
+}
+
+void EvaluateDeferredOpenPBRV2ClusterPunctuals(
+    VividOpenPBRV2Inputs v2Inputs,
+    OpenPBR_ResolvedInputs resolved,
+    OpenPBR_PreparedBsdf prepared,
+    float3 positionWS,
+    float3 baseNormal,
+    float3 coatNormal,
+    float3 viewDirectionWS,
+    float surfaceAO,
+    bool twoSidedFoliage,
+    bool thinWalledTransmissive,
+    uint shadowedOffset,
+    uint shadowedCount,
+    uint unshadowedOffset,
+    uint unshadowedCount,
+    bool shadowActive,
+    uint4 shadowMaskBits,
+    uint prunedOffset,
+    uint prunedCount,
+    uint rawPrunedCount,
+    inout VividSimpleSlabDeferredLighting result,
+    inout float3 diffuseBounce)
+{
+    bool directPruned = CanUseDirectPrunedLocalShadowSlots(
+        shadowActive, prunedOffset, prunedCount, rawPrunedCount, shadowedOffset, shadowedCount);
+
+    [loop]
+    for (uint s = 0u; s < shadowedCount; ++s)
+    {
+        uint lightSlot = directPruned
+            ? _VSMPrunedLightIndices[prunedOffset + s]
+            : _CulledLightDataGrid[shadowedOffset + s];
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            lightSlot = WaveReadLaneFirst(lightSlot);
+        #endif
+        if (_VividLocalLightTotalCapacity != 0u && lightSlot >= _VividLocalLightTotalCapacity)
+            continue;
+        PunctualLightData light = GetPunctualLight((int)lightSlot);
+        EvaluateDeferredOpenPBRV2SinglePunctualLight(
+            v2Inputs, resolved, prepared, positionWS, baseNormal, coatNormal, viewDirectionWS,
+            surfaceAO, twoSidedFoliage, thinWalledTransmissive, light, lightSlot,
+            true, shadowActive, shadowMaskBits, prunedOffset, prunedCount, directPruned, s,
+            result, diffuseBounce);
+    }
+
+    [loop]
+    for (uint u = 0u; u < unshadowedCount; ++u)
+    {
+        uint lightSlot = _CulledLightDataGrid[unshadowedOffset + u];
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            lightSlot = WaveReadLaneFirst(lightSlot);
+        #endif
+        if (_VividLocalLightTotalCapacity != 0u && lightSlot >= _VividLocalLightTotalCapacity)
+            continue;
+        PunctualLightData light = GetPunctualLight((int)lightSlot);
+        EvaluateDeferredOpenPBRV2SinglePunctualLight(
+            v2Inputs, resolved, prepared, positionWS, baseNormal, coatNormal, viewDirectionWS,
+            surfaceAO, twoSidedFoliage, thinWalledTransmissive, light, lightSlot,
+            false, false, 0u, 0u, 0u, false, 0u,
+            result, diffuseBounce);
+    }
+}
+
 bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
     uint2 pixelCoord, float3 positionWS, out VividSimpleSlabDeferredLighting result,
     out float3 diffuseBounce)
@@ -696,46 +980,47 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
     }
     VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
     VividLocalLightRange punctuals = cluster.Punctuals();
-    PunctualLightData light;
-    uint punctualLightIndex;
     bool isShadowed;
-    [loop]
-    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
+    if (punctuals.HasAny())
     {
-        float3 direction;
-        float4 distances;
-        GetVividPunctualLightVectors(positionWS, light, direction, distances);
-        if (distances.y <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
-            continue;
-        bool frontLit = dot(baseNormal, direction) > 0.0f
-            || (resolved.coat_weight > 0.0f && dot(coatNormal, direction) > 0.0f);
-        if (!frontLit && !twoSidedFoliage && !thinWalledTransmissive)
-            continue;
-        float attenuation = VividPunctualLightAttenuationWithDistanceModification(
-            light, positionWS - light.positionWS, distances);
-        if (attenuation > 0.0f)
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+        [loop]
+        for (;;)
         {
-            float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
-            if (localShadow > 0.0f && frontLit)
+            uint scalarCluster = WaveReadLaneFirst(cluster.flatCellIndex);
+            if (cluster.flatCellIndex == scalarCluster)
             {
-                float3 radiance = max(light.color, 0.0f) * (attenuation * localShadow);
-                #if defined(VIVID_SSGI_SOURCE)
-                    diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(v2Inputs.core, direction, radiance);
-                #endif
-                VividAccumulateOpenPBROpaqueLight(
-                    openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
-            }
-            if (twoSidedFoliage)
-            {
-                result.diffuseLighting += EvaluateVividTwoSidedFoliageTransmission(
-                    v2Inputs, baseNormal, viewDirectionWS, direction, light.color * attenuation, localShadow, surfaceAO);
-            }
-            else if (thinWalledTransmissive)
-            {
-                result.diffuseLighting += EvaluateVividThinWalledTransmission(
-                    v2Inputs, baseNormal, viewDirectionWS, direction, light.color * attenuation, localShadow, surfaceAO);
+                EvaluateDeferredOpenPBRV2ClusterPunctuals(
+                    v2Inputs, resolved, prepared, positionWS, baseNormal, coatNormal, viewDirectionWS,
+                    surfaceAO, twoSidedFoliage, thinWalledTransmissive,
+                    WaveReadLaneFirst(punctuals.shadowedOffset),
+                    WaveReadLaneFirst(punctuals.shadowedCount),
+                    WaveReadLaneFirst(punctuals.unshadowedOffset),
+                    WaveReadLaneFirst(punctuals.unshadowedCount),
+                    WaveReadLaneFirst(localShadowCtx.active ? 1u : 0u) != 0u,
+                    localShadowCtx.maskBits,
+                    WaveReadLaneFirst(localShadowCtx.prunedOffset),
+                    WaveReadLaneFirst(localShadowCtx.prunedCount),
+                    WaveReadLaneFirst(localShadowCtx.rawPrunedCount),
+                    result, diffuseBounce);
+                break;
             }
         }
+        #else
+        EvaluateDeferredOpenPBRV2ClusterPunctuals(
+            v2Inputs, resolved, prepared, positionWS, baseNormal, coatNormal, viewDirectionWS,
+            surfaceAO, twoSidedFoliage, thinWalledTransmissive,
+            punctuals.shadowedOffset,
+            punctuals.shadowedCount,
+            punctuals.unshadowedOffset,
+            punctuals.unshadowedCount,
+            localShadowCtx.active,
+            localShadowCtx.maskBits,
+            localShadowCtx.prunedOffset,
+            localShadowCtx.prunedCount,
+            localShadowCtx.rawPrunedCount,
+            result, diffuseBounce);
+        #endif
     }
     VividLocalLightRange areas = cluster.Areas();
     if (areas.HasAny())
@@ -963,6 +1248,65 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
     return true;
 }
 
+void EvaluateDeferredFastSlabClusterPunctuals(
+    VividSimpleSlabData slab,
+    VividSimpleSlabEnergy energy,
+    float3 positionWS,
+    float3 viewDirectionWS,
+    uint shadowedOffset,
+    uint shadowedCount,
+    uint unshadowedOffset,
+    uint unshadowedCount,
+    bool shadowActive,
+    uint4 shadowMaskBits,
+    uint prunedOffset,
+    uint prunedCount,
+    uint rawPrunedCount,
+    inout VividSimpleSlabDirectLighting directLighting)
+{
+    bool directPruned = CanUseDirectPrunedLocalShadowSlots(
+        shadowActive, prunedOffset, prunedCount, rawPrunedCount, shadowedOffset, shadowedCount);
+
+    [loop]
+    for (uint s = 0u; s < shadowedCount; ++s)
+    {
+        uint lightSlot = directPruned
+            ? _VSMPrunedLightIndices[prunedOffset + s]
+            : _CulledLightDataGrid[shadowedOffset + s];
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            lightSlot = WaveReadLaneFirst(lightSlot);
+        #endif
+        if (_VividLocalLightTotalCapacity != 0u && lightSlot >= _VividLocalLightTotalCapacity)
+            continue;
+        PunctualLightData light = GetPunctualLight((int)lightSlot);
+        float localShadow = EvaluateDeferredLocalShadowAttenuationIndexed(
+            shadowActive, shadowMaskBits, prunedOffset, prunedCount,
+            directPruned, s, lightSlot, light.shadowStrength);
+        if (localShadow <= 0.0f)
+            continue;
+        VividAccumulateSimpleSlabDirectLighting(
+            VividScaleSimpleSlabDirectLighting(
+                VividEvaluateSimpleSlabPunctualLight(slab, energy, positionWS, viewDirectionWS, light),
+                localShadow.xxx),
+            directLighting);
+    }
+
+    [loop]
+    for (uint u = 0u; u < unshadowedCount; ++u)
+    {
+        uint lightSlot = _CulledLightDataGrid[unshadowedOffset + u];
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+            lightSlot = WaveReadLaneFirst(lightSlot);
+        #endif
+        if (_VividLocalLightTotalCapacity != 0u && lightSlot >= _VividLocalLightTotalCapacity)
+            continue;
+        PunctualLightData light = GetPunctualLight((int)lightSlot);
+        VividAccumulateSimpleSlabDirectLighting(
+            VividEvaluateSimpleSlabPunctualLight(slab, energy, positionWS, viewDirectionWS, light),
+            directLighting);
+    }
+}
+
 VividSimpleSlabDeferredLighting EvaluateDeferredFastSlabLighting(
     VividSurfaceSummaryData summary, uint2 pixelCoord, float3 positionWS)
 {
@@ -993,20 +1337,45 @@ VividSimpleSlabDeferredLighting EvaluateDeferredFastSlabLighting(
 
     VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
     VividLocalLightRange punctuals = cluster.Punctuals();
-    PunctualLightData light;
-    uint punctualLightIndex;
     bool isShadowed;
-    [loop]
-    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
+    if (punctuals.HasAny())
     {
-        float localShadow = isShadowed ? EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light) : 1.0f;
-        if (localShadow <= 0.0f)
-            continue;
-        VividAccumulateSimpleSlabDirectLighting(
-            VividScaleSimpleSlabDirectLighting(
-                VividEvaluateSimpleSlabPunctualLight(slab, preLight.energy, positionWS, viewDirectionWS, light),
-                localShadow.xxx),
+        #if defined(VIVID_DEFERRED_WAVE_INTRINSICS)
+        [loop]
+        for (;;)
+        {
+            uint scalarCluster = WaveReadLaneFirst(cluster.flatCellIndex);
+            if (cluster.flatCellIndex == scalarCluster)
+            {
+                EvaluateDeferredFastSlabClusterPunctuals(
+                    slab, preLight.energy, positionWS, viewDirectionWS,
+                    WaveReadLaneFirst(punctuals.shadowedOffset),
+                    WaveReadLaneFirst(punctuals.shadowedCount),
+                    WaveReadLaneFirst(punctuals.unshadowedOffset),
+                    WaveReadLaneFirst(punctuals.unshadowedCount),
+                    WaveReadLaneFirst(localShadowCtx.active ? 1u : 0u) != 0u,
+                    localShadowCtx.maskBits,
+                    WaveReadLaneFirst(localShadowCtx.prunedOffset),
+                    WaveReadLaneFirst(localShadowCtx.prunedCount),
+                    WaveReadLaneFirst(localShadowCtx.rawPrunedCount),
+                    directLighting);
+                break;
+            }
+        }
+        #else
+        EvaluateDeferredFastSlabClusterPunctuals(
+            slab, preLight.energy, positionWS, viewDirectionWS,
+            punctuals.shadowedOffset,
+            punctuals.shadowedCount,
+            punctuals.unshadowedOffset,
+            punctuals.unshadowedCount,
+            localShadowCtx.active,
+            localShadowCtx.maskBits,
+            localShadowCtx.prunedOffset,
+            localShadowCtx.prunedCount,
+            localShadowCtx.rawPrunedCount,
             directLighting);
+        #endif
     }
 
     VividLocalLightRange areas = cluster.Areas();

@@ -21,7 +21,18 @@ RWTexture2D<float4> _SdfDirectionalGuideOutput;
 
 bool FindDirectionalWorldProbe(float3 position, float3 normal, out int3 cell);
 float DirectionalWorldImportance(int3 cell, float3 offset, float3 direction);
-groupshared float4 SphereReceiverNormals[64];
+groupshared uint SharedProbeValid;
+groupshared uint2 SharedProbePixel;
+groupshared float3 SharedProbePosition;
+groupshared float3 SharedProbeNormal;
+groupshared float SharedProbeEyeDepth;
+groupshared uint SharedProbeWorldLevel;
+groupshared float2 SharedProbeTexelCenter;
+groupshared uint2 SharedHistoryNeighbors[4];
+groupshared uint SharedHistoryNeighborCount;
+groupshared float4 SphereShM1[64];     // xyz = sum(w * n), w = sum(w)
+groupshared float3 SphereShM2Diag[64]; // sum(w * (nx^2, ny^2, nz^2))
+groupshared float3 SphereShM2Off[64];  // sum(w * (nx*ny, nx*nz, ny*nz))
 groupshared float SphereLighting[64];
 groupshared float SphereLuminanceSum[64];
 groupshared float SphereScore[64];
@@ -41,57 +52,98 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
 {
     uint2 tile = group.xy;
     uint2 grid = DirectionalGrid();
-    float3 position, normal;
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
-    uint2 receiverPixel = 0u;
-    position = normal = 0.0;
-    bool valid = LoadProbeReceiverPixel(tile, size, receiverPixel) && LoadReceiver(receiverPixel, position, normal);
-    float eyeDepth = max(dot(float4(position, 1.0), _SdfProbeCameraForward), 0.1);
+
+    // Group-uniform probe setup computed once on lane 0 and broadcast via LDS,
+    // avoiding 63x redundant receiver loads, inverse-VP multiplies, history geometry checks, and clipmap lookups.
+    if (lane == 0u)
+    {
+        uint2 receiverPixel = 0u;
+        float3 position = 0.0;
+        float3 normal = 0.0;
+        bool valid = LoadProbeReceiverPixel(tile, size, receiverPixel) && LoadReceiver(receiverPixel, position, normal);
+        SharedProbeValid = valid ? 1u : 0u;
+        SharedProbePixel = receiverPixel;
+        SharedProbePosition = position;
+        SharedProbeNormal = normal;
+        float eyeDepth = max(dot(float4(position, 1.0), _SdfProbeCameraForward), 0.1);
+        SharedProbeEyeDepth = eyeDepth;
+        SharedProbeTexelCenter = GetScreenProbeTexelCenter(tile, ProbeSeed(tile));
+
+        uint neighborCount = 0u;
+        if (valid && _SdfDirectionalHasHistory != 0u)
+        {
+            float2 uv;
+            if (GetDirectionalHistoryUV(tile, position, uv))
+            {
+                int2 lower = int2(floor(ProbeHistoryGridPosition(uv)));
+                [unroll]
+                for (uint tap = 0u; tap < 4u; ++tap)
+                {
+                    uint2 neighbor = uint2(clamp(lower + int2(tap & 1u, tap >> 1u), 0, int2(grid) - 1));
+                    float4 g = _SdfDiffusePreviousGeometry.Load(int3(neighbor, 0));
+                    float plane = dot(g.xyz - position, normal) / eyeDepth;
+                    if (g.w < 0.0 || exp2(-10000.0 * plane * plane) <= 0.1)
+                        continue;
+                    SharedHistoryNeighbors[neighborCount++] = neighbor;
+                }
+            }
+        }
+        SharedHistoryNeighborCount = neighborCount;
+
+        uint worldLevel = WorldClipmaps;
+        if (valid && neighborCount < 4u && _SdfDirectionalWorldGuide != 0u)
+            worldLevel = GetWorldCoverage(position + normal * _SdfDiffuseRayBias);
+        SharedProbeWorldLevel = worldLevel;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (SharedProbeValid == 0u)
+    {
+        _SdfDirectionalGuideOutput[ProbeTraceAddress(tile, lane)] = float4(lane, 1.0 / 64.0, 0.0, 0.0);
+        return;
+    }
+
+    uint2 receiverPixel = SharedProbePixel;
+    float3 position = SharedProbePosition;
+    float3 normal = SharedProbeNormal;
+    float eyeDepth = SharedProbeEyeDepth;
     uint2 coord = uint2(lane & 7u, lane >> 3u);
     int2 offset = all(coord == 4u) ? 0 : int2(coord) * 4 - 14;
     uint2 pixel = uint2(clamp(int2(receiverPixel) + offset, 0, int2(size) - 1));
     float3 samplePosition, sampleNormal;
     bool visible = LoadReceiver(pixel, samplePosition, sampleNormal);
     float relativePlane = dot(position - samplePosition, sampleNormal) / eyeDepth;
-    bool supported = valid && visible && (all(coord == 4u) || exp2(-10000.0 * relativePlane * relativePlane) > 0.1);
-    SphereReceiverNormals[lane] = supported ? float4(sampleNormal, 1.0) : 0.0;
-    float3 direction = ProbeSphereDirection((float2(lane & 7u, lane >> 3u) + 0.5) / 8.0);
+    bool supported = visible && (all(coord == 4u) || exp2(-10000.0 * relativePlane * relativePlane) > 0.1);
+    float3 m = supported ? sampleNormal : 0.0;
+    float mw = supported ? 1.0 : 0.0;
+    SphereShM1[lane] = float4(m * mw, mw);
+    SphereShM2Diag[lane] = (m * m) * mw;
+    SphereShM2Off[lane] = float3(m.x * m.y, m.x * m.z, m.y * m.z) * mw;
+
+    float3 direction = ProbeSphereDirection((float2(coord) + 0.5) / 8.0);
     float lighting = 0.0;
     float lightingSq = 0.0;
-    float count = 0.0;
-    if (valid && _SdfDirectionalHasHistory != 0u)
+    uint neighborCount = SharedHistoryNeighborCount;
+    [loop]
+    for (uint tap = 0u; tap < neighborCount; ++tap)
     {
-        float2 uv;
-        if (GetDirectionalHistoryUV(tile, position, uv))
-        {
-            int2 lower = int2(floor(ProbeHistoryGridPosition(uv)));
-            [unroll]
-            for (uint tap = 0u; tap < 4u; ++tap)
-            {
-                uint2 neighbor = uint2(clamp(lower + int2(tap & 1u, tap >> 1u), 0, int2(grid) - 1));
-                float4 g = _SdfDiffusePreviousGeometry.Load(int3(neighbor, 0));
-                float plane = dot(g.xyz - position, normal) / eyeDepth;
-                if (g.w < 0.0 || exp2(-10000.0 * plane * plane) <= 0.1)
-                    continue;
-                float3 L = _SdfDirectionalPrevious.Load(int3(ProbeTraceAddress(neighbor, lane), 0)).rgb;
-                float lum = max(dot(L * _SdfHistoryLightScale.rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
-                lighting += lum;
-                lightingSq += lum * lum;
-                count++;
-            }
-        }
+        float3 L = _SdfDirectionalPrevious.Load(int3(ProbeTraceAddress(SharedHistoryNeighbors[tap], lane), 0)).rgb;
+        float lum = max(dot(L * _SdfHistoryLightScale.rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
+        lighting += lum;
+        lightingSq += lum * lum;
     }
+    float count = float(neighborCount);
     float historyCount = count;
     lighting /= max(count, 1.0);
-    float temporalVar = count >= 2.0 ? max(lightingSq / count - lighting * lighting, 0.0) : 0.0;
-    if (count < 4.0)
+    float temporalVar = neighborCount >= 2u ? max(lightingSq / count - lighting * lighting, 0.0) : 0.0;
+    if (neighborCount < 4u)
     {
         float3 worldLight;
         float worldDistance;
-        float2 offsetInTexel = GetScreenProbeTexelCenter(tile, ProbeSeed(tile));
-        float3 worldDirection = ProbeSphereDirection((float2(coord) + offsetInTexel) / 8.0);
+        float3 worldDirection = ProbeSphereDirection((float2(coord) + SharedProbeTexelCenter) / 8.0);
         float3 worldCachePos = position + normal * _SdfDiffuseRayBias;
-        uint worldLevel = _SdfDirectionalWorldGuide != 0u && valid ? GetWorldCoverage(worldCachePos) : WorldClipmaps;
+        uint worldLevel = SharedProbeWorldLevel;
         if (worldLevel < WorldClipmaps
             && SampleWorldCache(worldCachePos, worldDirection, worldLevel, worldLight, worldDistance))
             lighting += (1.0 - count * 0.25) * max(dot(worldLight, float3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -100,6 +152,20 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     }
     SphereLighting[lane] = lighting;
     GroupMemoryBarrierWithGroupSync();
+
+    // Reduce exact quadratic SH normal moments across the 64 receiver samples in 6 parallel steps,
+    // replacing the O(64^2) per-lane normal loop with an algebraically identical 10-FMA evaluation.
+    [unroll]
+    for (uint shStep = 32u; shStep > 0u; shStep >>= 1u)
+    {
+        if (lane < shStep)
+        {
+            SphereShM1[lane] += SphereShM1[lane + shStep];
+            SphereShM2Diag[lane] += SphereShM2Diag[lane + shStep];
+            SphereShM2Off[lane] += SphereShM2Off[lane + shStep];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     // Estimate self-gated angular edge contrast across the four equal-area octahedral neighbors
     // plus temporal cross-probe variance. Bounding angular contrast by local radiance prevents
@@ -117,17 +183,15 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     float stdDev = sqrt(temporalVar + angularStd * angularStd);
     float importance = adaptive ? (lighting + _SdfImportanceVarianceWeight * stdDev) : lighting;
 
-    // SH projection is linear. Average the diffuse transfer of the supported material normals.
-    float brdf = 0.0, normalCount = 0.0;
-    [loop]
-    for (uint n = 0u; n < 64u; ++n)
-    {
-        float4 material = SphereReceiverNormals[n];
-        float cosine = dot(material.xyz, direction);
-        brdf += material.w * (0.09375 + 0.5 * cosine + 0.46875 * cosine * cosine);
-        normalCount += material.w;
-    }
-    brdf = max(brdf / max(normalCount, 1.0), 0.0);
+    // Exact algebraic factorization of sum_n w_n * (0.09375 + 0.5*(m_n.d) + 0.46875*(m_n.d)^2).
+    float4 shM1 = SphereShM1[0];
+    float3 shM2d = SphereShM2Diag[0];
+    float3 shM2o = SphereShM2Off[0];
+    float brdfSum = 0.09375 * shM1.w
+        + 0.5 * dot(shM1.xyz, direction)
+        + 0.46875 * (dot(shM2d, direction * direction)
+            + 2.0 * dot(shM2o, float3(direction.x * direction.y, direction.x * direction.z, direction.y * direction.z)));
+    float brdf = max(brdfSum / max(shM1.w, 1.0), 0.0);
     bool activeCell = brdf >= 0.1;
 
     SphereLuminanceSum[lane] = importance;
@@ -176,7 +240,10 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
             float preExpStd = probeStd * VividGetPreExposure();
             float avgHistoryCount = stats.w / actN;
             float energyFactor = smoothstep(0.12, 0.90, preExpStd);
-            float contrastFactor = smoothstep(1.6, 3.0, probeCV);
+            // Gate high relative CV by perceptible pre-exposed variance so pitch-black night shadow
+            // corners do not inflate ray budgets over near-zero noise blips.
+            float contrastGate = smoothstep(0.015, 0.08, preExpStd);
+            float contrastFactor = smoothstep(1.6, 3.0, probeCV) * contrastGate;
             probeImportance = saturate(max(energyFactor, 0.85 * contrastFactor));
             if (_SdfDirectionalHasHistory == 0u || avgHistoryCount < 3.0)
                 probeImportance = 1.0;
@@ -207,7 +274,7 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
             else
                 p1++;
         }
-        SphereSubdivisionPlan = uint4(culledCount, p1, p2, asuint(valid ? probeImportance : 0.0));
+        SphereSubdivisionPlan = uint4(culledCount, p1, p2, asuint(probeImportance));
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -216,41 +283,38 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     uint p2 = SphereSubdivisionPlan.z;
     float probeImportance = asfloat(SphereSubdivisionPlan.w);
     uint code = lane;
-    if (valid)
+    if (rank >= 64u - p1)
     {
-        if (rank >= 64u - p1)
-        {
-            uint k = 63u - rank;
-            uint parent = SphereSorted[63u - k];
-            uint l1Idx = k << 2u;
-            code = l1Idx < p2
-                ? PackSphereRayCode(parent, 2u, PackSphereLevel2Sub(0u, 0u))
-                : PackSphereRayCode(parent, 1u, 0u);
-        }
-        else if (rank < 3u * p1)
-        {
-            uint k = rank / 3u;
-            uint c1 = 1u + (rank % 3u);
-            uint parent = SphereSorted[63u - k];
-            uint l1Idx = (k << 2u) + c1;
-            code = l1Idx < p2
-                ? PackSphereRayCode(parent, 2u, PackSphereLevel2Sub(c1, 0u))
-                : PackSphereRayCode(parent, 1u, c1);
-        }
-        else if (rank < 3u * (p1 + p2))
-        {
-            uint local = rank - 3u * p1;
-            uint l1Idx = local / 3u;
-            uint c2 = 1u + (local % 3u);
-            uint k = l1Idx >> 2u;
-            uint c1 = l1Idx & 3u;
-            uint parent = SphereSorted[63u - k];
-            code = PackSphereRayCode(parent, 2u, PackSphereLevel2Sub(c1, c2));
-        }
-        else if (rank < culledCount && adaptive)
-        {
-            code = SphereRayCulled;
-        }
+        uint k = 63u - rank;
+        uint parent = SphereSorted[63u - k];
+        uint l1Idx = k << 2u;
+        code = l1Idx < p2
+            ? PackSphereRayCode(parent, 2u, PackSphereLevel2Sub(0u, 0u))
+            : PackSphereRayCode(parent, 1u, 0u);
+    }
+    else if (rank < 3u * p1)
+    {
+        uint k = rank / 3u;
+        uint c1 = 1u + (rank % 3u);
+        uint parent = SphereSorted[63u - k];
+        uint l1Idx = (k << 2u) + c1;
+        code = l1Idx < p2
+            ? PackSphereRayCode(parent, 2u, PackSphereLevel2Sub(c1, 0u))
+            : PackSphereRayCode(parent, 1u, c1);
+    }
+    else if (rank < 3u * (p1 + p2))
+    {
+        uint local = rank - 3u * p1;
+        uint l1Idx = local / 3u;
+        uint c2 = 1u + (local % 3u);
+        uint k = l1Idx >> 2u;
+        uint c1 = l1Idx & 3u;
+        uint parent = SphereSorted[63u - k];
+        code = PackSphereRayCode(parent, 2u, PackSphereLevel2Sub(c1, c2));
+    }
+    else if (rank < culledCount && adaptive)
+    {
+        code = SphereRayCulled;
     }
     _SdfDirectionalGuideOutput[ProbeTraceAddress(tile, lane)] = float4(code, probability, score, probeImportance);
 }

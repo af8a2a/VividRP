@@ -29,12 +29,24 @@ Material:
         m_Texture: {fileID: 2800000, guid: 6692385a5fe100e44864431205d4eb4b, type: 3}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
+    - _DetailColorMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _DissolveMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     - _EmissionMap:
         m_Texture: {fileID: 0}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
     - _MainTex:
         m_Texture: {fileID: 2800000, guid: 6692385a5fe100e44864431205d4eb4b, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _NoiseMap:
+        m_Texture: {fileID: 0}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
     - _UnlitColorMap:
@@ -53,12 +65,30 @@ Material:
     - _BlendMode: 2
     - _CullMode: 0
     - _Cutoff: 0.5
+    - _DetailAlphaMode: 0
+    - _DetailBlendMode: 0
+    - _DetailBlendWeight: 1
+    - _DetailEnabled: 0
+    - _DetailGroup: 0
+    - _DissolveEdgeWidth: 0.08
+    - _DissolveEnabled: 0
+    - _DissolveGroup: 0
+    - _DissolveProgress: 0
+    - _DissolveSoftness: 0.05
+    - _DissolveUseCustomData: 0
     - _DoubleSidedEnable: 1
     - _DstBlend: 1
     - _EmissionGroup: 0
     - _FogEnabled: 1
+    - _NoiseAffectDetail: 1
+    - _NoiseAffectDissolve: 0
+    - _NoiseColorStrength: 0
+    - _NoiseDistortionEnabled: 0
+    - _NoiseGroup: 0
+    - _NoiseUVDistortion: 0.08
     - _QueueOffset: 0
     - _ShadowOpacityScale: 1
+    - _SoftParticlesContrast: 1
     - _SoftParticlesEnabled: 1
     - _SoftParticlesFarFadeDistance: 0.45
     - _SoftParticlesGroup: 0
@@ -74,7 +104,14 @@ Material:
     m_Colors:
     - _BaseColor: {r: 1, g: 0.92, b: 0.76, a: 0.9}
     - _Color: {r: 1, g: 0.92, b: 0.76, a: 0.9}
+    - _DetailColor: {r: 1, g: 1, b: 1, a: 1}
+    - _DetailUVScroll: {r: 0, g: 0, b: 0, a: 0}
+    - _DissolveEdgeColor: {r: 2, g: 0.8, b: 0.2, a: 1}
+    - _DissolveUVScroll: {r: 0, g: 0, b: 0, a: 0}
     - _EmissionColor: {r: 3.4, g: 1.25, b: 0.22, a: 1}
+    - _MainUVScroll: {r: 0, g: 0, b: 0, a: 0}
+    - _NoiseColorTint: {r: 1, g: 1, b: 1, a: 1}
+    - _NoiseUVScroll: {r: 0, g: 0.25, b: 0, a: 0}
     - _UnlitColor: {r: 1, g: 0.92, b: 0.76, a: 0.9}
     - _VividParticleCustomData1: {r: 0, g: 0, b: 0, a: 0}
     - _VividParticleCustomData2: {r: 0, g: 0, b: 0, a: 0}

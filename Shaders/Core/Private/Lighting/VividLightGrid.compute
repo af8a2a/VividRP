@@ -11,8 +11,14 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightGridCommon.hlsl"
 
-// Padded stride = 66 uint16_t = 132 bytes = 33 x 4B (coprime to 32-bank LDS -> zero bank conflicts!)
-#define VIVID_LIGHT_GRID_LDS_SLOT_STRIDE 66u
+// Fast-path LDS cache holds up to 128 light slots per slice (zero extra passes for <=128 lights/cell).
+// Padded stride = 130 uint16_t = 260 bytes = 65 x 4B (coprime to 32-bank LDS -> zero bank conflicts!).
+//   - 32 slices: 32 x 260B = 8.1 KB TGSM
+//   - 64 slices: 64 x 260B = 16.25 KB TGSM (well within D3D12 32 KB limit)
+// Cells exceeding 128 lights (up to VIVID_LIGHT_GRID_MAX_LIGHTS_PER_CELL = 255) run an exact per-thread
+// spill-write pass starting at spillResumeC directly into _CulledLightDataGridRW with zero tile artifacts.
+#define VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY 128u
+#define VIVID_LIGHT_GRID_LDS_SLOT_STRIDE    130u
 
 // Compact 64-byte (exact 1 cache line) view-space culling proxy produced per visible light.
 // World/view positions & radii stay FP32; strictly bounded unit axes [-1,1], cone cos/sin [0,1],
@@ -542,8 +548,9 @@ void BuildClusterFrustumBounds(
 }
 
 // ============================================================================
-// Kernel 3A: Tile-Wave Inject 32 Z-Slices (4.2 KB Bank-Conflict-Free uint16 LDS,
-// Zero Barriers on Wave32/Wave64 GPUs, 1 Global InterlockedAdd per 32x32 Tile!)
+// Kernel 3A: Tile-Wave Inject 32 Z-Slices (8.1 KB Bank-Conflict-Free uint16 LDS
+// for <=128 lights/cell + exact spill-write up to 255 lights/cell,
+// Zero Barriers on Wave32/Wave64 GPUs, 1 Global InterlockedAdd per Tile!)
 // ============================================================================
 groupshared uint16_t s_TileCellSlots32[32][VIVID_LIGHT_GRID_LDS_SLOT_STRIDE];
 groupshared uint     s_WaveTotals32[4];
@@ -588,6 +595,7 @@ void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId :
     uint up = 0u;
     uint ua = 0u;
     uint total = 0u;
+    uint spillResumeC = 0u;
 
     [loop]
     for (uint c = 0u; c < candidateCount; c++)
@@ -617,7 +625,15 @@ void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId :
             continue;
         }
 
-        s_TileCellSlots32[sliceIdx][total++] = (uint16_t)light.localLightSlot;
+        if (total < VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY)
+        {
+            s_TileCellSlots32[sliceIdx][total] = (uint16_t)light.localLightSlot;
+        }
+        else if (total == VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY)
+        {
+            spillResumeC = c;
+        }
+        total++;
         uint bucketId = VividGetLocalLightBucket(light.typeAndFlags);
         if (bucketId == VIVID_LIGHT_BUCKET_SHADOWED_PUNCTUAL)
             sp++;
@@ -685,10 +701,44 @@ void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId :
         ua = min(ua, rem);
     }
 
+    uint ldsWriteCount = min(writableCount, VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY);
     [loop]
-    for (uint k = 0u; k < writableCount; k++)
+    for (uint k = 0u; k < ldsWriteCount; k++)
     {
         _CulledLightDataGridRW[cellBaseOffset + k] = (uint)s_TileCellSlots32[sliceIdx][k];
+    }
+
+    if (writableCount > VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY)
+    {
+        uint writeIdx = VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY;
+        [loop]
+        for (uint c = spillResumeC; c < candidateCount && writeIdx < writableCount; c++)
+        {
+            uint visibleIdx = (useCoarse != 0u) ? _CoarseTileLightIndices[coarseBase + c] : c;
+
+            uint4 tb = _ViewLightTileBounds[visibleIdx];
+            uint minTX = tb.x & 0xFFFFu;
+            uint maxTX = tb.x >> 16u;
+            uint minTY = tb.y & 0xFFFFu;
+            uint maxTY = tb.y >> 16u;
+            if (tileX < minTX || tileX > maxTX || tileY < minTY || tileY > maxTY)
+                continue;
+
+            uint minS = tb.z & 0xFFFFu;
+            uint maxS = tb.z >> 16u;
+            if (sliceIdx < minS || sliceIdx > maxS)
+                continue;
+
+            VividViewLightCullProxy light = _ViewLightCullProxies[visibleIdx];
+            if (!TestViewLightIntersectsCluster(
+                    light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS))
+            {
+                continue;
+            }
+
+            _CulledLightDataGridRW[cellBaseOffset + writeIdx] = light.localLightSlot;
+            writeIdx++;
+        }
     }
 
     uint flatCellIdx = VividFlattenLightGridCellIndex(uint2(tileX, tileY), sliceIdx, _LightGridDims.x, _LightGridDims.y);
@@ -698,8 +748,9 @@ void LightGridTileWaveInject32(uint3 groupId : SV_GroupID, uint3 groupThreadId :
 }
 
 // ============================================================================
-// Kernel 3B: Tile-Wave Inject 64 Z-Slices (8.4 KB Bank-Conflict-Free uint16 LDS,
-// Wave-Reduced Prefix Sum, 1 Global InterlockedAdd per 32x32 Tile!)
+// Kernel 3B: Tile-Wave Inject 64 Z-Slices (16.25 KB Bank-Conflict-Free uint16 LDS
+// for <=128 lights/cell + exact spill-write up to 255 lights/cell,
+// Wave-Reduced Prefix Sum, 1 Global InterlockedAdd per Tile!)
 // ============================================================================
 groupshared uint16_t s_TileCellSlots64[64][VIVID_LIGHT_GRID_LDS_SLOT_STRIDE];
 groupshared uint     s_WaveTotals64[4];
@@ -744,6 +795,7 @@ void LightGridTileWaveInject64(uint3 groupId : SV_GroupID, uint3 groupThreadId :
     uint up = 0u;
     uint ua = 0u;
     uint total = 0u;
+    uint spillResumeC = 0u;
 
     [loop]
     for (uint c = 0u; c < candidateCount; c++)
@@ -773,7 +825,15 @@ void LightGridTileWaveInject64(uint3 groupId : SV_GroupID, uint3 groupThreadId :
             continue;
         }
 
-        s_TileCellSlots64[sliceIdx][total++] = (uint16_t)light.localLightSlot;
+        if (total < VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY)
+        {
+            s_TileCellSlots64[sliceIdx][total] = (uint16_t)light.localLightSlot;
+        }
+        else if (total == VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY)
+        {
+            spillResumeC = c;
+        }
+        total++;
         uint bucketId = VividGetLocalLightBucket(light.typeAndFlags);
         if (bucketId == VIVID_LIGHT_BUCKET_SHADOWED_PUNCTUAL)
             sp++;
@@ -840,10 +900,44 @@ void LightGridTileWaveInject64(uint3 groupId : SV_GroupID, uint3 groupThreadId :
         ua = min(ua, rem);
     }
 
+    uint ldsWriteCount = min(writableCount, VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY);
     [loop]
-    for (uint k = 0u; k < writableCount; k++)
+    for (uint k = 0u; k < ldsWriteCount; k++)
     {
         _CulledLightDataGridRW[cellBaseOffset + k] = (uint)s_TileCellSlots64[sliceIdx][k];
+    }
+
+    if (writableCount > VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY)
+    {
+        uint writeIdx = VIVID_LIGHT_GRID_LDS_CACHE_CAPACITY;
+        [loop]
+        for (uint c = spillResumeC; c < candidateCount && writeIdx < writableCount; c++)
+        {
+            uint visibleIdx = (useCoarse != 0u) ? _CoarseTileLightIndices[coarseBase + c] : c;
+
+            uint4 tb = _ViewLightTileBounds[visibleIdx];
+            uint minTX = tb.x & 0xFFFFu;
+            uint maxTX = tb.x >> 16u;
+            uint minTY = tb.y & 0xFFFFu;
+            uint maxTY = tb.y >> 16u;
+            if (tileX < minTX || tileX > maxTX || tileY < minTY || tileY > maxTY)
+                continue;
+
+            uint minS = tb.z & 0xFFFFu;
+            uint maxS = tb.z >> 16u;
+            if (sliceIdx < minS || sliceIdx > maxS)
+                continue;
+
+            VividViewLightCullProxy light = _ViewLightCullProxies[visibleIdx];
+            if (!TestViewLightIntersectsCluster(
+                    light, clusterMinVS, clusterMaxVS, clusterCenterVS, clusterHalfExtentsVS))
+            {
+                continue;
+            }
+
+            _CulledLightDataGridRW[cellBaseOffset + writeIdx] = light.localLightSlot;
+            writeIdx++;
+        }
     }
 
     uint flatCellIdx = VividFlattenLightGridCellIndex(uint2(tileX, tileY), sliceIdx, _LightGridDims.x, _LightGridDims.y);

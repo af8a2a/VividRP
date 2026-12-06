@@ -12,7 +12,7 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
     public sealed class VividLightGridGpuTests
     {
         private const int ViewLightCullProxyStride = 64; // Exact 64B VividViewLightCullProxy (FP16 axes) in VividLightGrid.compute
-        private const int CoarseTileMaxLights = 512;
+        private const int CoarseTileMaxLights = 1024;
 
         [Test]
         public void ZParams_ForwardAndInverseSlicesAreExactAndMonotonic()
@@ -139,8 +139,8 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
             if (cs == null)
                 Assert.Ignore("VividLightGrid.compute not found in PipelineResources or AssetDatabase.");
 
-            const int totalSlots = 128;
-            const int visibleCount = 80;
+            const int totalSlots = 320;
+            const int visibleCount = 270;
             const int width = 256;
             const int height = 256;
             const int tileSize = 32;
@@ -155,7 +155,8 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
             float3 lightPos = new float3(0.0f, 0.0f, 10.0f);
             float4 identityRot = new float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-            // 2 Shadowed Punctual (slots 5, 11), 2 Shadowed Area (slots 17, 23), 76 Unshadowed Punctual (slots 30..105)
+            // 2 Shadowed Punctual (slots 5, 11), 2 Shadowed Area (slots 17, 23), 266 Unshadowed Punctual (slots 30..295)
+            // Exercises >128 LDS spill-write path and 255-light per-cell cap.
             uint[] shadowedSlots = { 5u, 11u, 17u, 23u };
             cullPool[5] = MakeCullEntry(lightPos, 5.0f, identityRot, VividLocalLightKind.Point, (uint)VividLocalLightFlags.CastShadows, 0.0f, 0.0f, 0.0f, 0u);
             cullPool[11] = MakeCullEntry(lightPos, 5.0f, identityRot, VividLocalLightKind.Point, (uint)VividLocalLightFlags.CastShadows, 0.0f, 0.0f, 0.0f, 0u);
@@ -197,10 +198,10 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
             uint ua = (centerHeader.y >> 24) & 0xFFu;
             uint total = sp + sa + up + ua;
 
-            Assert.AreEqual(64u, total, "Overlapping 80 lights must clamp to 64-light cell cap.");
+            Assert.AreEqual((uint)LightGridPass.ClusterMaxLightsPerCluster, total, "Overlapping 270 lights must clamp to 255-light cell cap.");
             Assert.AreEqual(2u, sp, "All 2 shadowed punctual lights must survive cell cap.");
             Assert.AreEqual(2u, sa, "All 2 shadowed area lights must survive cell cap.");
-            Assert.AreEqual(60u, up, "Remaining 60 slots must be filled by unshadowed punctual lights.");
+            Assert.AreEqual((uint)(LightGridPass.ClusterMaxLightsPerCluster - 4), up, "Remaining 251 slots must be filled by unshadowed punctual lights.");
             Assert.AreEqual(0u, ua);
 
             uint baseOff = centerHeader.x;
@@ -208,6 +209,10 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
             Assert.AreEqual(11u, culledDataGrid[baseOff + 1]);
             Assert.AreEqual(17u, culledDataGrid[baseOff + 2]);
             Assert.AreEqual(23u, culledDataGrid[baseOff + 3]);
+            // Verify exact order across the 128-entry LDS fast-path / spill-write boundary
+            Assert.AreEqual(30u + 123u, culledDataGrid[baseOff + 127], "Last LDS entry (index 127) must match exact visible order.");
+            Assert.AreEqual(30u + 124u, culledDataGrid[baseOff + 128], "First spill-write entry (index 128) must match exact visible order.");
+            Assert.AreEqual(30u + 250u, culledDataGrid[baseOff + 254], "Last capped spill-write entry (index 254) must match exact visible order.");
         }
 
         private static VividLocalLightCullGpuData MakeCullEntry(
@@ -267,7 +272,7 @@ namespace VividRP.Editor.Tests.SubSystem.Lighting
             int coarseCountX = Mathf.Max(1, Mathf.CeilToInt(tileCountX * 0.5f));
             int coarseCountY = Mathf.Max(1, Mathf.CeilToInt(tileCountY * 0.5f));
             int coarseTileCount = coarseCountX * coarseCountY;
-            int maxDataEntries = clusterCount * 64;
+            int maxDataEntries = clusterCount * LightGridPass.ClusterMaxLightsPerCluster;
 
             // Camera at origin looking down +Z: Unity worldToCameraMatrix flips Z.
             Matrix4x4 worldToView = Matrix4x4.Scale(new Vector3(1.0f, 1.0f, -1.0f));

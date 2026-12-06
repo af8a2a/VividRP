@@ -35,11 +35,11 @@ namespace VividRP.Runtime
         // - 32x32x64 @ E=4.5 (m_Use64DepthSlices = true) minimizes pure LightGrid + DeferredLighting (-5.5%, -13.3% lights/px)
         //   when VSM local-light grid budget permits 2x cluster cells.
         internal const float ClusterDistributionExponent = 4.5f;
-        internal const int ClusterMaxLightsPerCluster = 64;
+        internal const int ClusterMaxLightsPerCluster = 255;
         internal const int CoarseTileBinningThreshold = 64;
-        internal const int MaxLightsPerCoarseTile = 512;
-        private const int AvgLightsPerClusterCapacity = 16;
-        private const int MaxCulledLightDataCapacity = 4 * 1024 * 1024;
+        internal const int MaxLightsPerCoarseTile = 1024;
+        private const int AvgLightsPerClusterCapacity = 32;
+        private const int MaxCulledLightDataCapacity = 8 * 1024 * 1024;
         private const int AvgProbesPerClusterCapacity = 4;
         private const int MaxCulledProbeDataCapacity = 1 * 1024 * 1024;
         private const int ViewLightCullProxyStride = 64; // Exact sizeof(VividViewLightCullProxy) in VividLightGrid.compute (FP16 axes)

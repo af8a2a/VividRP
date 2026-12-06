@@ -34,6 +34,23 @@
 #define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) SAMPLE_TEXTURE2D_LOD(texName, sampler##texName, (uv), (lod))
 #endif
 
+#ifndef VIVID_SLAB_TEX_CACHE_DECL
+#define VIVID_SLAB_TEX_CACHE_DECL(cacheName) uint cacheName = 0u
+#endif
+
+#ifndef VIVID_SLAB_SAMPLE_TEX2D_CACHED
+#define VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, cacheName, texName, uv) VIVID_SLAB_SAMPLE_TEX2D(ctx, texName, uv)
+#endif
+
+#ifndef VIVID_SLAB_SAMPLE_TEX2D_TRIPLET
+#define VIVID_SLAB_SAMPLE_TEX2D_TRIPLET(ctx, tex0, uv0, out0, tex1, uv1, out1, tex2, uv2, out2) \
+    do { \
+        out0 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex0, uv0); \
+        out1 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex1, uv1); \
+        out2 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex2, uv2); \
+    } while (0)
+#endif
+
 #endif // !VIVID_SLAB_TARGET_*
 
 #endif // VIVIDRP_SLAB_IDE_CONTRACT_INCLUDED

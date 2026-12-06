@@ -573,13 +573,47 @@ bool VividTryLoadSubstrateOpenPBROpaqueSingle(
         inputs);
 }
 
-// Writes an OpenPBR V2 single-closure record (6 uints when Simple, up to 13 uints = 52 B/px
-// when Coat + independent normal + Fuzz + Anisotropy are all active).
+void VividPackSubstrateOpenPBRCoreWordsPreEncoded(
+    VividOpenPBROpaqueInputs inputs,
+    float closureWeight,
+    uint closureFeatureBits,
+    uint extensionUintCount,
+    float3 srgbBaseColor,
+    float2 octNormal01,
+    out uint word0,
+    out uint word1,
+    out uint word2,
+    out uint word3,
+    out uint word4)
+{
+    word0 = ((VIVID_SUBSTRATE_CLOSURE_TYPE_OPENPBR_SLAB & VIVID_SUBSTRATE_CLOSURE_TYPE_MASK) << VIVID_SUBSTRATE_CLOSURE_TYPE_SHIFT)
+        | ((closureFeatureBits & VIVID_SUBSTRATE_CLOSURE_FEATURES_MASK) << VIVID_SUBSTRATE_CLOSURE_FEATURES_SHIFT)
+        | ((VividSubstratePackUNorm(closureWeight, VIVID_SUBSTRATE_CLOSURE_WEIGHT_MASK)) << VIVID_SUBSTRATE_CLOSURE_WEIGHT_SHIFT)
+        | ((VividSubstratePackUNorm(inputs.baseWeight, VIVID_SUBSTRATE_CLOSURE_BASE_WEIGHT_MASK)) << VIVID_SUBSTRATE_CLOSURE_BASE_WEIGHT_SHIFT)
+        | ((extensionUintCount & VIVID_SUBSTRATE_CLOSURE_EXT_UINTS_MASK) << VIVID_SUBSTRATE_CLOSURE_EXT_UINTS_SHIFT);
+
+    word1 = VividSubstratePackRGBA8(float4(srgbBaseColor, saturate(inputs.baseDiffuseRoughness)));
+    word2 = VividSubstratePackRGBA8(float4(saturate(inputs.specularColor), saturate(inputs.specularWeight)));
+
+    uint roughnessBits = VividSubstratePackUNorm(inputs.specularRoughness, VIVID_SUBSTRATE_ROUGHNESS_MASK);
+    uint metalnessBits = VividSubstratePackUNorm(inputs.baseMetalness, VIVID_SUBSTRATE_METALNESS_MASK);
+    uint iorBits = VividSubstratePackSpecularIor(inputs.specularIor);
+    word3 = (roughnessBits << VIVID_SUBSTRATE_ROUGHNESS_SHIFT)
+        | (metalnessBits << VIVID_SUBSTRATE_METALNESS_SHIFT)
+        | (iorBits << VIVID_SUBSTRATE_IOR_SHIFT);
+
+    uint nx = VividSubstratePackUNorm(octNormal01.x, 0xFFFFu);
+    uint ny = VividSubstratePackUNorm(octNormal01.y, 0xFFFFu);
+    word4 = nx | (ny << 16u);
+}
+
 void VividWriteSubstrateOpenPBRV2Single(
     RWTexture2DArray<uint> closureBuffer,
     uint2 pixelCoord,
     VividOpenPBRV2Inputs inputs,
-    uint headerFlags)
+    uint headerFlags,
+    float3 preEncodedSrgbBaseColor,
+    float2 preEncodedOctNormal01)
 {
     uint featureMask = VividSubstrateGetOpenPBRV2FeatureMask(inputs);
     uint extUints = VividSubstrateComputeOpenPBRV2ExtensionUints(featureMask);
@@ -595,11 +629,13 @@ void VividWriteSubstrateOpenPBRV2Single(
     header.abiVersion = VIVID_SUBSTRATE_ABI_VERSION;
 
     uint word0, word1, word2, word3, word4;
-    VividPackSubstrateOpenPBRCoreWords(
+    VividPackSubstrateOpenPBRCoreWordsPreEncoded(
         inputs.core,
         1.0f,
         featureMask,
         extUints,
+        preEncodedSrgbBaseColor,
+        preEncodedOctNormal01,
         word0,
         word1,
         word2,
@@ -667,6 +703,25 @@ void VividWriteSubstrateOpenPBRV2Single(
         closureBuffer[uint3(pixelCoord, sliceCursor++)] = sss0;
         closureBuffer[uint3(pixelCoord, sliceCursor++)] = sss1;
     }
+}
+
+// Writes an OpenPBR V2 single-closure record (6 uints when Simple, up to 13 uints = 52 B/px
+// when Coat + independent normal + Fuzz + Anisotropy are all active).
+void VividWriteSubstrateOpenPBRV2Single(
+    RWTexture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    VividOpenPBRV2Inputs inputs,
+    uint headerFlags)
+{
+    float3 srgbBaseColor = LinearToSRGB(saturate(inputs.core.baseColor));
+    float2 octNormal01 = VividEncodeSurfaceSummaryNormal(inputs.core.normalWS);
+    VividWriteSubstrateOpenPBRV2Single(
+        closureBuffer,
+        pixelCoord,
+        inputs,
+        headerFlags,
+        srgbBaseColor,
+        octNormal01);
 }
 
 bool VividTryLoadSubstrateOpenPBRClosureAt(

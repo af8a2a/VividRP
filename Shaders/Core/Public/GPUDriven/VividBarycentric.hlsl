@@ -47,9 +47,11 @@ VividBarycentricDerivatives CalculateFullBarycentric(
     float interpInvW = invW.x + deltaVec.x * ddxSum + deltaVec.y * ddySum;
     float interpW = rcp(interpInvW);
 
-    result.lambda.x = interpW * (invW.x + deltaVec.x * result.ddx.x + deltaVec.y * result.ddy.x);
-    result.lambda.y = interpW * (deltaVec.x * result.ddx.y + deltaVec.y * result.ddy.y);
-    result.lambda.z = interpW * (deltaVec.x * result.ddx.z + deltaVec.y * result.ddy.z);
+    float3 rawLambda;
+    rawLambda.x = invW.x + deltaVec.x * result.ddx.x + deltaVec.y * result.ddy.x;
+    rawLambda.y = deltaVec.x * result.ddx.y + deltaVec.y * result.ddy.y;
+    rawLambda.z = deltaVec.x * result.ddx.z + deltaVec.y * result.ddy.z;
+    result.lambda = interpW * rawLambda;
 
     float2 pixelStepNDC = 2.0f * invWinSize;
     #ifdef UNITY_UV_STARTS_AT_TOP
@@ -63,8 +65,8 @@ VividBarycentricDerivatives CalculateFullBarycentric(
     float interpW_ddx = rcp(interpInvW + ddxSum);
     float interpW_ddy = rcp(interpInvW + ddySum);
 
-    result.ddx = interpW_ddx * (result.lambda * interpInvW + result.ddx) - result.lambda;
-    result.ddy = interpW_ddy * (result.lambda * interpInvW + result.ddy) - result.lambda;
+    result.ddx = interpW_ddx * (rawLambda + result.ddx) - result.lambda;
+    result.ddy = interpW_ddy * (rawLambda + result.ddy) - result.lambda;
 
     return result;
 }
@@ -167,9 +169,20 @@ float3 VividClosestPointBarycentrics(
     const float3 v1,
     const float3 v2)
 {
-    // Project onto triangle along triangle normal
-    const float3 TriNormal = cross(v2 - v0, v1 - v0);
-    return VividRayTriangleIntersectBarycentrics(p, TriNormal, v0, v1, v2);
+    // Project onto triangle along triangle normal using Det = dot(TriNormal, TriNormal)
+    // and scalar triple product identity dot(O, cross(N, E2)) == dot(N, cross(E2, O)).
+    const float3 Edge01 = v1 - v0;
+    const float3 Edge02 = v2 - v0;
+    const float3 Origin0 = p - v0;
+    const float3 TriNormal = cross(Edge02, Edge01);
+    const float Det = dot(TriNormal, TriNormal);
+    const float InvDet = Det > 1e-20f ? rcp(Det) : 0.0f;
+
+    float3 UVW;
+    UVW.y = InvDet * dot(TriNormal, cross(Edge02, Origin0));
+    UVW.z = InvDet * dot(TriNormal, cross(Origin0, Edge01));
+    UVW.x = 1.0f - UVW.y - UVW.z;
+    return UVW;
 }
 
 VividBarycentricDerivatives VividCalculateDisplacedTriangleBarycentrics(
@@ -207,9 +220,42 @@ VividBarycentricDerivatives VividCalculateDisplacedTriangleBarycentrics(
     }
 
     VividBarycentricDerivatives Barycentrics;
-    Barycentrics.lambda = VividClosestPointBarycentrics(PositionPixel, Position0, Position1, Position2);
-    Barycentrics.ddx = VividRayTriangleIntersectBarycentrics(CameraPos, PositionPixelX - CameraPos, Position0, Position1, Position2) - Barycentrics.lambda;
-    Barycentrics.ddy = VividRayTriangleIntersectBarycentrics(CameraPos, PositionPixelY - CameraPos, Position0, Position1, Position2) - Barycentrics.lambda;
+    const float3 Edge01 = Position1 - Position0;
+    const float3 Edge02 = Position2 - Position0;
+    const float3 TriNormal = cross(Edge02, Edge01);
+    {
+        const float3 Origin0 = PositionPixel - Position0;
+        const float Det = dot(TriNormal, TriNormal);
+        const float InvDet = Det > 1e-20f ? rcp(Det) : 0.0f;
+        Barycentrics.lambda.y = InvDet * dot(TriNormal, cross(Edge02, Origin0));
+        Barycentrics.lambda.z = InvDet * dot(TriNormal, cross(Origin0, Edge01));
+        Barycentrics.lambda.x = 1.0f - Barycentrics.lambda.y - Barycentrics.lambda.z;
+    }
+
+    const float3 CamOrigin0 = CameraPos - Position0;
+    const float3 CamOrigin0xEdge01 = cross(CamOrigin0, Edge01);
+    {
+        const float3 rdX = PositionPixelX - CameraPos;
+        const float3 Dirx02 = cross(rdX, Edge02);
+        const float Det = dot(Edge01, Dirx02);
+        const float InvDet = abs(Det) > 1e-20f ? rcp(Det) : 0.0f;
+        float3 uvwX;
+        uvwX.y = InvDet * dot(CamOrigin0, Dirx02);
+        uvwX.z = InvDet * dot(rdX, CamOrigin0xEdge01);
+        uvwX.x = 1.0f - uvwX.y - uvwX.z;
+        Barycentrics.ddx = uvwX - Barycentrics.lambda;
+    }
+    {
+        const float3 rdY = PositionPixelY - CameraPos;
+        const float3 Dirx02 = cross(rdY, Edge02);
+        const float Det = dot(Edge01, Dirx02);
+        const float InvDet = abs(Det) > 1e-20f ? rcp(Det) : 0.0f;
+        float3 uvwY;
+        uvwY.y = InvDet * dot(CamOrigin0, Dirx02);
+        uvwY.z = InvDet * dot(rdY, CamOrigin0xEdge01);
+        uvwY.x = 1.0f - uvwY.y - uvwY.z;
+        Barycentrics.ddy = uvwY - Barycentrics.lambda;
+    }
     return Barycentrics;
 }
 

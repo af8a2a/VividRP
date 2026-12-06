@@ -875,6 +875,7 @@ namespace VividRP.Runtime
         public static readonly int _VTPhysicalCache1 = Shader.PropertyToID(nameof(_VTPhysicalCache1));
         public static readonly int _VTPhysicalCache2 = Shader.PropertyToID(nameof(_VTPhysicalCache2));
         public static readonly int _VTPhysicalCache3 = Shader.PropertyToID(nameof(_VTPhysicalCache3));
+        public static readonly int _VTPhysicalCacheParams = Shader.PropertyToID(nameof(_VTPhysicalCacheParams));
         public static readonly int _VTFeedbackRequests = Shader.PropertyToID(nameof(_VTFeedbackRequests));
         public static readonly int _VTFeedbackCounter = Shader.PropertyToID(nameof(_VTFeedbackCounter));
         public static readonly int _VTFeedbackResidentHash = Shader.PropertyToID(nameof(_VTFeedbackResidentHash));

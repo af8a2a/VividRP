@@ -6,14 +6,18 @@
 #define VIVID_GPU_DRIVEN_VT_RESOURCE_LAYER_MASK 0xFFu
 #define VIVID_GPU_DRIVEN_VT_RESOURCE_MIP_SHIFT 8u
 
+#define VIVID_VT_INVALID_PHYSICAL_PAGE_ID 0xFFFFFFFFu
+
 struct VividSurfaceSampleContext
 {
-    float2 virtualUv;
-    float2 virtualUvDdx;
-    float2 virtualUvDdy;
-    VTMipRange requestedMips;
-    VTResolvedAddress lowerResolved;
-    VTResolvedAddress upperResolved;
+    float2 lowerPhysicalUv;
+    float2 upperPhysicalUv;
+    float2 lowerTexelDdx;
+    float2 lowerTexelDdy;
+    uint lowerPageId;
+    uint upperPageId;
+    float upperGradScale;
+    float mipBlend; // < 0 means singleTap (avoid extra uint field)
 };
 
 bool VividSurfaceHasBaseColor(const VividSurfaceBindingData bindingData)
@@ -69,31 +73,107 @@ uint VividGetSurfaceVirtualTextureMaxMip(const VividSurfaceBindingData bindingDa
     return 0u;
 }
 
+VividSurfaceSampleContext VividBuildCompactSurfaceSampleContext(
+    const float2 virtualUv,
+    const float2 virtualUvDdx,
+    const float2 virtualUvDdy,
+    const VTMipRange requestedMips,
+    VTResolvedAddress lowerResolved,
+    VTResolvedAddress upperResolved,
+    bool singleTap)
+{
+    VividSurfaceSampleContext context = (VividSurfaceSampleContext)0;
+    context.lowerPageId = VIVID_VT_INVALID_PHYSICAL_PAGE_ID;
+    context.upperPageId = VIVID_VT_INVALID_PHYSICAL_PAGE_ID;
+    context.upperGradScale = 1.0f;
+    context.mipBlend = -1.0f;
+
+    lowerResolved = VTResolveTransitionedAddress(virtualUv, lowerResolved);
+    if (singleTap)
+    {
+        upperResolved = lowerResolved;
+    }
+    else
+    {
+        upperResolved = VTResolveTransitionedAddress(virtualUv, upperResolved);
+        if (VTResolvedAddressMatches(lowerResolved, upperResolved))
+            singleTap = true;
+    }
+
+    if (lowerResolved.valid)
+    {
+        context.lowerPageId = lowerResolved.physicalPageId;
+        context.lowerPhysicalUv = VTComputePageLocalPhysicalUv(virtualUv, lowerResolved.resolvedMip);
+        context.lowerTexelDdx = VTComputeResolvedTexelGradient(virtualUvDdx, lowerResolved.resolvedMip);
+        context.lowerTexelDdy = VTComputeResolvedTexelGradient(virtualUvDdy, lowerResolved.resolvedMip);
+    }
+
+    if (!singleTap && upperResolved.valid)
+    {
+        context.upperPageId = upperResolved.physicalPageId;
+        context.upperPhysicalUv = VTComputePageLocalPhysicalUv(virtualUv, upperResolved.resolvedMip);
+        if (lowerResolved.valid)
+        {
+            context.upperGradScale = exp2((float)lowerResolved.resolvedMip - (float)upperResolved.resolvedMip);
+        }
+        else
+        {
+            context.lowerTexelDdx = VTComputeResolvedTexelGradient(virtualUvDdx, upperResolved.resolvedMip);
+            context.lowerTexelDdy = VTComputeResolvedTexelGradient(virtualUvDdy, upperResolved.resolvedMip);
+            context.upperGradScale = 1.0f;
+        }
+        context.mipBlend = saturate(requestedMips.blend);
+    }
+    else
+    {
+        context.upperPageId = context.lowerPageId;
+        context.upperPhysicalUv = context.lowerPhysicalUv;
+        context.mipBlend = -1.0f;
+    }
+
+    return context;
+}
+
 VividSurfaceSampleContext VividCreateSurfaceSampleContextGrad(
     const VividSurfaceBindingData bindingData,
     const float2 uv,
     const float2 uvDdx,
     const float2 uvDdy)
 {
-    VividSurfaceSampleContext context;
-    context.virtualUv = VividApplySurfaceBindingUV(bindingData, uv);
-    float2 bindingScale = VividGetSurfaceBindingUVScale(bindingData);
-    context.virtualUvDdx = uvDdx * bindingScale;
-    context.virtualUvDdy = uvDdy * bindingScale;
-    context.requestedMips = (VTMipRange)0;
-    context.lowerResolved = (VTResolvedAddress)0;
-    context.upperResolved = (VTResolvedAddress)0;
+    VividSurfaceSampleContext context = (VividSurfaceSampleContext)0;
+    context.lowerPageId = VIVID_VT_INVALID_PHYSICAL_PAGE_ID;
+    context.upperPageId = VIVID_VT_INVALID_PHYSICAL_PAGE_ID;
+    context.upperGradScale = 1.0f;
+    context.mipBlend = -1.0f;
     if (bindingData.Flags == 0u)
         return context;
 
-    context.requestedMips = VTComputeRequestedMipRangeGrad(
-        context.virtualUv,
-        context.virtualUvDdx,
-        context.virtualUvDdy,
+    float2 virtualUv = VividApplySurfaceBindingUV(bindingData, uv);
+    float2 bindingScale = VividGetSurfaceBindingUVScale(bindingData);
+    float2 virtualUvDdx = uvDdx * bindingScale;
+    float2 virtualUvDdy = uvDdy * bindingScale;
+    VTMipRange requestedMips = VTComputeRequestedMipRangeGrad(
+        virtualUv,
+        virtualUvDdx,
+        virtualUvDdy,
         VividGetSurfaceVirtualTextureMaxMip(bindingData));
-    context.lowerResolved = VTResolveAddress(context.virtualUv, context.requestedMips.lowerMip);
-    context.upperResolved = VTResolveAddress(context.virtualUv, context.requestedMips.upperMip);
-    return context;
+    VTResolvedAddress lowerResolved = VTResolveAddress(virtualUv, requestedMips.lowerMip);
+    VTResolvedAddress upperResolved = lowerResolved;
+    bool singleTap = true;
+    if (requestedMips.upperMip != requestedMips.lowerMip)
+    {
+        upperResolved = VTResolveAddress(virtualUv, requestedMips.upperMip);
+        singleTap = VTResolvedAddressMatches(lowerResolved, upperResolved);
+    }
+
+    return VividBuildCompactSurfaceSampleContext(
+        virtualUv,
+        virtualUvDdx,
+        virtualUvDdy,
+        requestedMips,
+        lowerResolved,
+        upperResolved,
+        singleTap);
 }
 
 VividSurfaceSampleContext VividCreateSurfaceSampleContextGrad(
@@ -103,41 +183,132 @@ VividSurfaceSampleContext VividCreateSurfaceSampleContextGrad(
     const float2 uvDdy,
     const float4 positionCS)
 {
-    VividSurfaceSampleContext context = VividCreateSurfaceSampleContextGrad(bindingData, uv, uvDdx, uvDdy);
+    VividSurfaceSampleContext context = (VividSurfaceSampleContext)0;
+    context.lowerPageId = VIVID_VT_INVALID_PHYSICAL_PAGE_ID;
+    context.upperPageId = VIVID_VT_INVALID_PHYSICAL_PAGE_ID;
+    context.upperGradScale = 1.0f;
+    context.mipBlend = -1.0f;
+    if (bindingData.Flags == 0u)
+        return context;
 
-    if (bindingData.Flags != 0u)
+    float2 virtualUv = VividApplySurfaceBindingUV(bindingData, uv);
+    float2 bindingScale = VividGetSurfaceBindingUVScale(bindingData);
+    float2 virtualUvDdx = uvDdx * bindingScale;
+    float2 virtualUvDdy = uvDdy * bindingScale;
+    VTMipRange requestedMips = VTComputeRequestedMipRangeGrad(
+        virtualUv,
+        virtualUvDdx,
+        virtualUvDdy,
+        VividGetSurfaceVirtualTextureMaxMip(bindingData));
+    VTResolvedAddress lowerResolved = VTResolveAddress(virtualUv, requestedMips.lowerMip);
+    VTResolvedAddress upperResolved = lowerResolved;
+    bool singleTap = true;
+    if (requestedMips.upperMip != requestedMips.lowerMip)
     {
-        VTWriteAccessFeedback(
-            context.virtualUv,
-            context.requestedMips.lowerMip,
-            context.lowerResolved,
-            positionCS);
-
-        if (context.requestedMips.upperMip != context.requestedMips.lowerMip)
-        {
-            VTWriteAccessFeedback(
-                context.virtualUv,
-                context.requestedMips.upperMip,
-                context.upperResolved,
-                positionCS);
-        }
-
-        VTWriteResolvedSampleStatus(
-            context.virtualUv,
-            context.requestedMips.lowerMip,
-            context.lowerResolved,
-            positionCS);
-        if (!VTResolvedAddressMatches(context.lowerResolved, context.upperResolved))
-        {
-            VTWriteResolvedSampleStatus(
-                context.virtualUv,
-                context.requestedMips.upperMip,
-                context.upperResolved,
-                positionCS);
-        }
+        upperResolved = VTResolveAddress(virtualUv, requestedMips.upperMip);
+        singleTap = VTResolvedAddressMatches(lowerResolved, upperResolved);
     }
 
-    return context;
+#if defined(VIVID_VT_ENABLE_FEEDBACK_RW)
+    UNITY_BRANCH
+    if (_VTFeedbackEnabled != 0)
+    {
+        uint maxMipIndex = (uint)max(VT_MIP_COUNT - 1, 0);
+        uint clampedLowerMip = min(requestedMips.lowerMip, maxMipIndex);
+        if (VTShouldWriteFeedback(positionCS, virtualUv, clampedLowerMip))
+        {
+            uint sampleRate = (uint)max(_VTFeedbackSampleRate, 1);
+            VTWriteFeedbackRequest(virtualUv, clampedLowerMip, lowerResolved.resident);
+            VTWriteResolvedSampleStatusWeighted(sampleRate, lowerResolved);
+
+            if (requestedMips.upperMip != requestedMips.lowerMip)
+            {
+                uint clampedUpperMip = min(requestedMips.upperMip, maxMipIndex);
+                if (_VTFeedbackViewParams.w != 0.0 || VTShouldWriteFeedback(positionCS, virtualUv, clampedUpperMip))
+                {
+                    VTWriteFeedbackRequest(virtualUv, clampedUpperMip, upperResolved.resident);
+                    if (!singleTap)
+                        VTWriteResolvedSampleStatusWeighted(sampleRate, upperResolved);
+                }
+            }
+        }
+    }
+#endif
+
+    return VividBuildCompactSurfaceSampleContext(
+        virtualUv,
+        virtualUvDdx,
+        virtualUvDdy,
+        requestedMips,
+        lowerResolved,
+        upperResolved,
+        singleTap);
+}
+
+float4 VividSampleVirtualTextureLayerPreparedRaw(
+    const uint physicalPageId,
+    const float2 physicalUv,
+    const float2 texelDdx,
+    const float2 texelDdy,
+    const uint layerIndex,
+    const uint physicalGroup,
+    const uint groupLayerCount,
+    const uint physicalLayer)
+{
+    if (physicalPageId == VIVID_VT_INVALID_PHYSICAL_PAGE_ID)
+        return VTGetLayerFallback(layerIndex);
+
+    uint physicalSlice = physicalPageId * groupLayerCount + physicalLayer;
+    return VTSamplePhysicalCacheGroupGradPrepared(
+        physicalGroup,
+        physicalUv,
+        physicalSlice,
+        texelDdx,
+        texelDdy);
+}
+
+float4 VividSampleVirtualTextureLayerRaw(
+    uint resource,
+    const VividSurfaceSampleContext context,
+    float4 fallback)
+{
+    if (resource == 0xFFFFFFFFu)
+        return fallback;
+
+    uint layerIndex = VividGetVirtualTextureResourceLayer(resource);
+    uint physicalGroup = VTGetLayerPhysicalGroup(layerIndex);
+    uint groupLayerCount = VTGetPhysicalGroupLayerCount(physicalGroup);
+    uint physicalLayer = min(VTGetLayerPhysicalLayer(layerIndex), groupLayerCount - 1u);
+
+    float4 lowerColor = VividSampleVirtualTextureLayerPreparedRaw(
+        context.lowerPageId,
+        context.lowerPhysicalUv,
+        context.lowerTexelDdx,
+        context.lowerTexelDdy,
+        layerIndex,
+        physicalGroup,
+        groupLayerCount,
+        physicalLayer);
+
+    if (context.mipBlend < 0.0f)
+        return lowerColor;
+
+    float4 upperColor = VividSampleVirtualTextureLayerPreparedRaw(
+        context.upperPageId,
+        context.upperPhysicalUv,
+        context.lowerTexelDdx * context.upperGradScale,
+        context.lowerTexelDdy * context.upperGradScale,
+        layerIndex,
+        physicalGroup,
+        groupLayerCount,
+        physicalLayer);
+
+    if (context.lowerPageId == VIVID_VT_INVALID_PHYSICAL_PAGE_ID)
+        lowerColor = upperColor;
+    if (context.upperPageId == VIVID_VT_INVALID_PHYSICAL_PAGE_ID)
+        upperColor = lowerColor;
+
+    return lerp(lowerColor, upperColor, context.mipBlend);
 }
 
 float4 VividSampleVirtualTextureLayer(
@@ -148,14 +319,9 @@ float4 VividSampleVirtualTextureLayer(
     if (resource == 0xFFFFFFFFu)
         return fallback;
 
-    return VTSamplePhysicalCacheTrilinearLayerGrad(
-        context.virtualUv,
-        context.virtualUvDdx,
-        context.virtualUvDdy,
-        context.lowerResolved,
-        context.upperResolved,
-        context.requestedMips.blend,
-        VividGetVirtualTextureResourceLayer(resource));
+    uint layerIndex = VividGetVirtualTextureResourceLayer(resource);
+    float4 value = VividSampleVirtualTextureLayerRaw(resource, context, fallback);
+    return VTApplyLayerEncoding(value, layerIndex);
 }
 
 float4 VividSampleBaseColorGrad(
@@ -166,7 +332,7 @@ float4 VividSampleBaseColorGrad(
         return 1.0f.xxxx;
 
     uint layerIndex = VividGetVirtualTextureResourceLayer(bindingData.BaseColorResource);
-    float4 color = VividSampleVirtualTextureLayer(bindingData.BaseColorResource, context, 1.0f.xxxx);
+    float4 color = VividSampleVirtualTextureLayerRaw(bindingData.BaseColorResource, context, 1.0f.xxxx);
     color.rgb = VTApplyLayerColorSpace(color.rgb, layerIndex);
     return color;
 }
@@ -176,7 +342,7 @@ float4 VividSampleNormalGrad(
     const VividSurfaceSampleContext context)
 {
     float4 normalRG = VividSurfaceHasNormal(bindingData)
-        ? VividSampleVirtualTextureLayer(
+        ? VividSampleVirtualTextureLayerRaw(
             bindingData.NormalResource,
             context,
             float4(0.5f, 0.5f, 1.0f, 0.5f))
@@ -185,7 +351,7 @@ float4 VividSampleNormalGrad(
     // The VT cache stores normals as NormalRG/BC5. Preserve the surface
     // sampling contract used by bindless textures, where X is read from A
     // and Y from G by the shared StandardLit normal unpack path.
-    return float4(1.0f, normalRG.g, normalRG.b, normalRG.r);
+    return float4(1.0f, normalRG.g, 1.0f, normalRG.r);
 }
 
 float4 VividSampleMaskGrad(
@@ -193,7 +359,7 @@ float4 VividSampleMaskGrad(
     const VividSurfaceSampleContext context)
 {
     return VividSurfaceHasMask(bindingData)
-        ? VividSampleVirtualTextureLayer(bindingData.MaskResource, context, 1.0f.xxxx)
+        ? VividSampleVirtualTextureLayerRaw(bindingData.MaskResource, context, 1.0f.xxxx)
         : 1.0f.xxxx;
 }
 

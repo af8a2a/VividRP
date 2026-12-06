@@ -1,4 +1,5 @@
 #pragma use_dxc
+#pragma require wavebasic waveballot wavemath
 #pragma kernel ResolveVisibilityBuffer
 #pragma kernel ClearMaterialBinningArgs
 #pragma kernel BinVisibilityTilesByProgram
@@ -23,6 +24,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
 #if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
     #define VIVID_VT_ENABLE_FEEDBACK_RW_COMPUTE 1
+    #define VIVID_VT_ENABLE_FEEDBACK_WAVE_OPS 1
 #else
     #define VIVID_GPU_DRIVEN_TEXTURE_BACKEND_BINDLESS 1
 #endif

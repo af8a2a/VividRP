@@ -140,7 +140,7 @@ float3 DecodeVividMeshletNormal(VividMeshletVertex vertex)
     return normalize(normal);
 }
 
-float4 DecodeVividMeshletTangent(VividMeshletVertex vertex)
+float4 DecodeVividMeshletTangentWithNormal(VividMeshletVertex vertex, float3 normal)
 {
     if ((vertex.UVAndFlags & (1u << 30)) == 0u) return 0.0f;
     if ((vertex.UVAndFlags & (1u << 29)) == 0u)
@@ -148,7 +148,6 @@ float4 DecodeVividMeshletTangent(VividMeshletVertex vertex)
         return float4(DecodeVividMeshletOctahedral15(vertex.TangentFrame),
             (vertex.TangentFrame & VIVID_MESHLET_TANGENT_NEGATIVE_HANDEDNESS_BIT) != 0u ? -1.0f : 1.0f);
     }
-    float3 normal = DecodeVividMeshletNormal(vertex);
     float3 tangent, bitangent;
     if (normal.z < -0.99998796f)
     {
@@ -157,16 +156,27 @@ float4 DecodeVividMeshletTangent(VividMeshletVertex vertex)
     }
     else
     {
-        float a = 1.0f / (1.0f + normal.z);
+        float a = rcp(1.0f + normal.z);
         float b = -normal.x * normal.y * a;
         tangent = float3(1.0f - normal.x * normal.x * a, b, -normal.x);
         bitangent = float3(b, 1.0f - normal.y * normal.y * a, -normal.y);
     }
     uint frame = vertex.TangentFrame >> 22;
-    float angle = ((frame >> 1) / 511.0f * 2.0f - 1.0f) * 3.14159265358979323846f;
+    float angle = ((frame >> 1) * (2.0f / 511.0f) - 1.0f) * 3.14159265358979323846f;
     float sine, cosine;
     sincos(angle, sine, cosine);
     return float4(cosine * bitangent + sine * tangent, (frame & 1u) != 0u ? 1.0f : -1.0f);
+}
+
+float4 DecodeVividMeshletTangent(VividMeshletVertex vertex)
+{
+    if ((vertex.UVAndFlags & (1u << 30)) == 0u) return 0.0f;
+    if ((vertex.UVAndFlags & (1u << 29)) == 0u)
+    {
+        return float4(DecodeVividMeshletOctahedral15(vertex.TangentFrame),
+            (vertex.TangentFrame & VIVID_MESHLET_TANGENT_NEGATIVE_HANDEDNESS_BIT) != 0u ? -1.0f : 1.0f);
+    }
+    return DecodeVividMeshletTangentWithNormal(vertex, DecodeVividMeshletNormal(vertex));
 }
 
 VividDecodedMeshletVertex DecodeVividMeshletVertex(const VividMeshletVertex packedVertex)

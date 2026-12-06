@@ -353,13 +353,10 @@ void VividSlabEvaluateStandardLitFromMaterialData(
         ctx.uv0Ddy,
         ctx.positionCS);
 
-    float3 normalWS = SafeNormalize(ctx.geometryNormalWS);
-    const float tangentLenSq = dot(ctx.geometryTangentWS.xyz, ctx.geometryTangentWS.xyz);
-    const float3 tangentWS = tangentLenSq > 1e-8f
-        ? ctx.geometryTangentWS.xyz * rsqrt(tangentLenSq)
-        : float3(1.0f, 0.0f, 0.0f);
+    float3 normalWS = ctx.geometryNormalWS;
+    const float3 tangentWS = ctx.geometryTangentWS.xyz;
     const float tangentSign = ctx.geometryTangentWS.w < 0.0f ? -1.0f : 1.0f;
-    if (evalSurf.HasNormal != 0u && tangentLenSq > 1e-8f)
+    if (evalSurf.HasNormal != 0u)
     {
         const float3 bitangentWS = cross(normalWS, tangentWS) * tangentSign;
         normalWS = SafeNormalize(

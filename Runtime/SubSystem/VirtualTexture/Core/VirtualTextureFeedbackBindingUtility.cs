@@ -205,6 +205,7 @@ namespace VividRP.Runtime
         private static ComputeBuffer s_DummyFeedbackCounter;
         private static ComputeBuffer s_DummyFeedbackHash;
         private static bool s_DummyCleanupRegistered;
+        private static readonly Vector4[] s_PhysicalCacheParams = new Vector4[4];
 
         private static void ReleaseDummyFeedbackBuffers()
         {
@@ -301,6 +302,33 @@ namespace VividRP.Runtime
                 Array.Clear(values, 0, values.Length);
         }
 
+        private static void PopulatePhysicalCacheParams(in VirtualTextureSpaceBinding binding, Vector4[] outputParams)
+        {
+            Texture2D fallback = binding.PhysicalCache;
+            var physicalCaches = binding.PhysicalCaches;
+            int physicalPageSize = Mathf.Max(binding.ShaderParams.PhysicalPageSize, 1);
+            for (int physicalGroup = 0; physicalGroup < outputParams.Length; physicalGroup++)
+            {
+                Texture2D cache = physicalCaches != null && physicalGroup < physicalCaches.Count
+                    ? physicalCaches[physicalGroup]
+                    : null;
+                Texture2D resolved = cache != null ? cache : fallback;
+                if (resolved != null && resolved.width > 0 && resolved.height > 0)
+                {
+                    int tileCountX = Mathf.Max(resolved.width / physicalPageSize, 1);
+                    outputParams[physicalGroup] = new Vector4(
+                        1.0f / resolved.width,
+                        1.0f / resolved.height,
+                        tileCountX,
+                        1.0f / tileCountX);
+                }
+                else
+                {
+                    outputParams[physicalGroup] = Vector4.zero;
+                }
+            }
+        }
+
         private static void BindPhysicalCaches(CommandBuffer cmd, in VirtualTextureSpaceBinding binding)
         {
             Texture2D fallback = binding.PhysicalCache;
@@ -313,6 +341,8 @@ namespace VividRP.Runtime
                     : null;
                 cmd.SetGlobalTexture(shaderIds[physicalGroup], cache != null ? cache : fallback);
             }
+            PopulatePhysicalCacheParams(in binding, s_PhysicalCacheParams);
+            cmd.SetGlobalVectorArray(VirtualTextureShaderIDs._VTPhysicalCacheParams, s_PhysicalCacheParams);
         }
 
         private static void BindPhysicalCachesToCompute(
@@ -335,6 +365,11 @@ namespace VividRP.Runtime
                     shaderIds[physicalGroup],
                     cache != null ? cache : fallback);
             }
+            PopulatePhysicalCacheParams(in binding, s_PhysicalCacheParams);
+            cmd.SetComputeVectorArrayParam(
+                computeShader,
+                VirtualTextureShaderIDs._VTPhysicalCacheParams,
+                s_PhysicalCacheParams);
         }
 
         private static int PositiveModulo(int value, int divisor)

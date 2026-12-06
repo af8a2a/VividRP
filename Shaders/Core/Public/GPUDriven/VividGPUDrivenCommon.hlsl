@@ -780,6 +780,55 @@ bool TryPullInstanceResolveData(
     return true;
 }
 
+bool TryPullInstanceResolveDataWithMaterial(
+    const uint instanceIndex,
+    out VividInstanceResolveData data,
+    out uint materialIndex)
+{
+    data = (VividInstanceResolveData) 0;
+    materialIndex = 0xffffffffu;
+    if (_VividPrimitiveSceneDirectEnabled != 0u)
+    {
+        if (instanceIndex >= _VividPrimitiveDrawSectionCount)
+            return false;
+
+        const VividPrimitiveDrawSectionData section = _VividPrimitiveDrawSectionData[instanceIndex];
+        if ((section.Flags & VIVIDPRIMITIVEDRAWSECTIONFLAGS_VALID) == 0u
+            || section.PrimitiveIndex >= _VividPrimitiveCount
+            || section.MaterialIndex >= _VividPrimitiveMaterialCount)
+        {
+            return false;
+        }
+
+        const VividPrimitiveData primitive = _VividPrimitiveData[section.PrimitiveIndex];
+        const VividPrimitiveMaterialData material = _VividPrimitiveMaterialData[section.MaterialIndex];
+        if (primitive.Generation != section.PrimitiveGeneration
+            || material.Generation != section.MaterialGeneration
+            || (primitive.Flags & VIVIDPRIMITIVEFLAGS_VALID) == 0u
+            || material.LegacyMaterialIndex == 0xffffffffu)
+        {
+            return false;
+        }
+
+        const VividPrimitiveTransformData transformData = _VividPrimitiveTransformData[primitive.TransformIndex];
+        data.ObjectToWorldMatrix = transformData.ObjectToWorldMatrix;
+        data.WorldToObjectMatrix = transformData.WorldToObjectMatrix;
+        data.BaseRendererListID = (uint) material.RendererListID;
+        data.InstanceFlags = ExtractPrimitiveInstanceFlags(primitive.Flags);
+        materialIndex = material.LegacyMaterialIndex;
+        return true;
+    }
+
+    const VividInstanceData instanceData = _InstanceData[instanceIndex];
+    materialIndex = instanceData.MaterialIndex;
+    const VividMaterialData materialData = _MaterialData[materialIndex];
+    data.ObjectToWorldMatrix = instanceData.ObjectToWorldMatrix;
+    data.WorldToObjectMatrix = instanceData.WorldToObjectMatrix;
+    data.BaseRendererListID = (uint) materialData.RendererListID;
+    data.InstanceFlags = (uint) instanceData.Flags;
+    return true;
+}
+
 VividMaterialData PullMaterialData(const uint materialIndex)
 {
     return _MaterialData[materialIndex];
@@ -836,11 +885,20 @@ float4 VividLoadMaterialFloat4(
     const uint parameterAddress,
     const uint wordOffset)
 {
-    return asfloat(uint4(
-        VividLoadMaterialParameterWord(parameterAddress, wordOffset),
-        VividLoadMaterialParameterWord(parameterAddress, wordOffset + 1u),
-        VividLoadMaterialParameterWord(parameterAddress, wordOffset + 2u),
-        VividLoadMaterialParameterWord(parameterAddress, wordOffset + 3u)));
+    if ((wordOffset & 3u) == 0u)
+    {
+        return asfloat(_MaterialParameterData[parameterAddress + (wordOffset >> 2u)]);
+    }
+
+    const uint baseLane = parameterAddress + (wordOffset >> 2u);
+    const uint4 lane0 = _MaterialParameterData[baseLane];
+    const uint4 lane1 = _MaterialParameterData[baseLane + 1u];
+    const uint r = wordOffset & 3u;
+    if (r == 1u)
+        return asfloat(uint4(lane0.y, lane0.z, lane0.w, lane1.x));
+    if (r == 2u)
+        return asfloat(uint4(lane0.z, lane0.w, lane1.x, lane1.y));
+    return asfloat(uint4(lane0.w, lane1.x, lane1.y, lane1.z));
 }
 
 VividMaterialResourceData PullMaterialResourceData(const uint resourceIndex)
@@ -935,6 +993,20 @@ uint VividGetMaterialProgramStatus(
 
     programData = PullMaterialProgramData(runtimeHeader.ProgramID);
     return VIVID_MATERIAL_PROGRAM_KNOWN;
+}
+
+bool VividTryPullMaterialRuntimeHeader(
+    const uint materialIndex,
+    out VividMaterialRuntimeHeader runtimeHeader)
+{
+    runtimeHeader = (VividMaterialRuntimeHeader) 0;
+    runtimeHeader.ProgramID = VIVIDMATERIALPROGRAMID_INVALID;
+    if (materialIndex >= _MaterialRuntimeHeaderCount)
+        return false;
+
+    runtimeHeader = PullMaterialRuntimeHeader(materialIndex);
+    return runtimeHeader.ProgramID != VIVIDMATERIALPROGRAMID_INVALID
+        && runtimeHeader.ProgramID < _MaterialProgramCount;
 }
 
 VividSurfaceBindingData PullSurfaceBindingData(const uint surfaceBindingIndex)

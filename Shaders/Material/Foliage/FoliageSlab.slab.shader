@@ -310,8 +310,9 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float4 baseMapST = VIVID_SLAB_PARAM(ctx, _BaseMap_ST);
         float2 uv = ctx.uv0 * baseMapST.xy + baseMapST.zw;
 
-        float4 baseSample = VIVID_SLAB_SAMPLE_TEX2D(ctx, _BaseMap, uv);
-        float4 packedNormal = VIVID_SLAB_SAMPLE_TEX2D(ctx, _BumpMap, uv);
+        VIVID_SLAB_TEX_CACHE_DECL(vtSampleCache);
+        float4 baseSample = VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, vtSampleCache, _BaseMap, uv);
+        float4 packedNormal = VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, vtSampleCache, _BumpMap, uv);
         float3 baseTint = saturate(VIVID_SLAB_PARAM(ctx, _BaseColor).rgb);
         float bumpScale = clamp(VIVID_SLAB_PARAM(ctx, _BumpScale), 0.0f, 2.0f);
         bool useSpecMap = VIVID_SLAB_PARAM(ctx, _UseSpecMap) > 0.5f;
@@ -379,7 +380,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float effectiveRoughness = baseRoughness;
         if (useSpecMap)
         {
-            float4 orm = VIVID_SLAB_SAMPLE_TEX2D(ctx, _SpecMap, uv);
+            float4 orm = VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, vtSampleCache, _SpecMap, uv);
             if (specMapHasAO)
                 ambientOcclusion *= lerp(1.0f, saturate(orm.r), occlusionStrength);
             effectiveRoughness = clamp(orm.g * roughnessScale, 0.12f, 0.98f);
@@ -397,7 +398,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
             effectiveRoughness = clamp(sqrt(saturate(effectiveRoughness * effectiveRoughness + variance)), 0.12f, 0.98f);
         }
 
-        float thicknessMask = saturate(VIVID_SLAB_SAMPLE_TEX2D(ctx, _ThicknessMap, uv).r);
+        float thicknessMask = saturate(VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, vtSampleCache, _ThicknessMap, uv).r);
 
         // OpenPBR V2 Core (leaf diffuse + waxy cuticle specular)
         v2.core.baseWeight = 1.0f;

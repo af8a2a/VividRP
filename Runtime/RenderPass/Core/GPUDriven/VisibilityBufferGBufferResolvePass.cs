@@ -12,6 +12,16 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.SubstrateClosureBufferName, AccessFlags.ReadWrite, Optional = true)]
     public sealed class VisibilityBufferGBufferResolvePass : UnsafePass, IAllowGlobalStateModificationPass
     {
+        private static readonly ProfilingSampler s_ClearBinArgsSampler = new("VBufferResolve.ClearBinArgs");
+        private static readonly ProfilingSampler s_BinTilesSampler = new("VBufferResolve.BinTiles");
+        private static readonly ProfilingSampler s_BinEmptySampler = new("VBufferResolve.Empty");
+        private static readonly ProfilingSampler s_BinAotSpecializedSampler = new("VBufferResolve.AotSpecialized");
+        private static readonly ProfilingSampler s_BinGenericSampler = new("VBufferResolve.GenericBinned");
+        private static readonly ProfilingSampler s_UnbinnedResolveSampler = new("VBufferResolve.Unbinned");
+        private const string ResolveDisplacedBarycentricsKeywordName = "VIVID_RESOLVE_DISPLACED_BARYCENTRICS";
+        private readonly List<(ComputeShader shader, ProfilingSampler sampler)> m_DynamicSlabSamplers = new();
+        private readonly List<(ComputeShader shader, LocalKeywordSpace space, LocalKeyword displacedKeyword)> m_DynamicSlabDisplacedKeywords = new();
+
         internal const int DualSlabSidecarTileSize = 8;
         internal const int ComputeResolveGroupSize = 8;
         internal const string VisibilityBufferGBufferResolveShaderName = "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve";
@@ -598,6 +608,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_MaterialBinIndirectArgsBuffer = null;
             }
             m_MaterialBinTileStride = 1;
+            m_DynamicSlabSamplers.Clear();
+            m_DynamicSlabDisplacedKeywords.Clear();
             m_SubstrateFrameData = null;
             m_SubstrateClosureBufferHandle = default;
             m_RequiresSubstrateBuffer = false;
@@ -835,20 +847,26 @@ namespace VividRP.Runtime.RenderPass.Core
             EnsureMaterialBinningBuffers(m_ResolveWidth, m_ResolveHeight);
 
             // 1. Reset indirect dispatch args for all 66 bins (Empty + 64 direct ProgramIDs + Overflow)
-            cmd.SetComputeBufferParam(
-                m_ResolveCompute,
-                m_ClearMaterialBinningArgsKernel,
-                MaterialBinIndirectArgsId,
-                m_MaterialBinIndirectArgsBuffer);
-            int clearGroups = (VividMaterialBinningContract.TotalBinCount + 63) / 64;
-            cmd.DispatchCompute(m_ResolveCompute, m_ClearMaterialBinningArgsKernel, clearGroups, 1, 1);
+            using (new ProfilingScope(cmd, s_ClearBinArgsSampler))
+            {
+                cmd.SetComputeBufferParam(
+                    m_ResolveCompute,
+                    m_ClearMaterialBinningArgsKernel,
+                    MaterialBinIndirectArgsId,
+                    m_MaterialBinIndirectArgsBuffer);
+                int clearGroups = (VividMaterialBinningContract.TotalBinCount + 63) / 64;
+                cmd.DispatchCompute(m_ResolveCompute, m_ClearMaterialBinningArgsKernel, clearGroups, 1, 1);
+            }
 
             // 2. Classify 8x8 tiles by ProgramID into compact per-program tile lists
-            cmd.SetComputeIntParam(m_ResolveCompute, MaterialBinTileStrideId, m_MaterialBinTileStride);
-            cmd.SetComputeTextureParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, VisibilityBufferId, visibilityTexture);
-            cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinTileListId, m_MaterialBinTileListBuffer);
-            cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinIndirectArgsId, m_MaterialBinIndirectArgsBuffer);
-            cmd.DispatchCompute(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, tileCountX, tileCountY, 1);
+            using (new ProfilingScope(cmd, s_BinTilesSampler))
+            {
+                cmd.SetComputeIntParam(m_ResolveCompute, MaterialBinTileStrideId, m_MaterialBinTileStride);
+                cmd.SetComputeTextureParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, VisibilityBufferId, visibilityTexture);
+                cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinTileListId, m_MaterialBinTileListBuffer);
+                cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinIndirectArgsId, m_MaterialBinIndirectArgsBuffer);
+                cmd.DispatchCompute(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, tileCountX, tileCountY, 1);
+            }
 
             // 3. DispatchIndirect only for active bins, using specialized low-VGPR kernels for Bin 0 and built-in AOT Programs 1..5.
             VividGPUDrivenSceneData sceneData = system?.SceneData;
@@ -865,31 +883,34 @@ namespace VividRP.Runtime.RenderPass.Core
             // preserves raster-drawn MeshRenderers alongside GPUDriven MeshletRenderers.
             if (!HasUpstreamGBuffer())
             {
-                if (m_ResolveVisibilityBufferBinEmptyKernel >= 0)
+                using (new ProfilingScope(cmd, s_BinEmptySampler))
                 {
-                    BindResolveComputeOutputs(
-                        cmd,
-                        m_ResolveVisibilityBufferBinEmptyKernel,
-                        visibilityTexture,
-                        substrateOutputId,
-                        hasVtBinding: false,
-                        in vtBinding);
-                    cmd.DispatchCompute(
-                        m_ResolveCompute,
-                        m_ResolveVisibilityBufferBinEmptyKernel,
-                        m_MaterialBinIndirectArgsBuffer,
-                        (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.EmptyBinIndex));
-                }
-                else
-                {
-                    EnsureBaseBinnedOutputsBound(
-                        cmd,
-                        ref baseBinnedOutputsBound,
-                        visibilityTexture,
-                        substrateOutputId,
-                        hasVtBinding,
-                        in vtBinding);
-                    RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.EmptyBinIndex);
+                    if (m_ResolveVisibilityBufferBinEmptyKernel >= 0)
+                    {
+                        BindResolveComputeOutputs(
+                            cmd,
+                            m_ResolveVisibilityBufferBinEmptyKernel,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding: false,
+                            in vtBinding);
+                        cmd.DispatchCompute(
+                            m_ResolveCompute,
+                            m_ResolveVisibilityBufferBinEmptyKernel,
+                            m_MaterialBinIndirectArgsBuffer,
+                            (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.EmptyBinIndex));
+                    }
+                    else
+                    {
+                        EnsureBaseBinnedOutputsBound(
+                            cmd,
+                            ref baseBinnedOutputsBound,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding,
+                            in vtBinding);
+                        RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.EmptyBinIndex);
+                    }
                 }
                 dispatchedBins++;
             }
@@ -910,43 +931,52 @@ namespace VividRP.Runtime.RenderPass.Core
                         binIndex,
                         out VividDynamicSlabProgramBinding dynamicBinding))
                 {
-                    RecordDynamicSlabBinnedResolveDispatch(
-                        cmd,
-                        in dynamicBinding,
-                        binIndex,
-                        visibilityTexture,
-                        substrateOutputId,
-                        visibilityScaleBias,
-                        resolveOutputSize,
-                        writeSubstrate,
-                        hasVtBinding,
-                        in vtBinding);
+                    using (new ProfilingScope(cmd, GetDynamicSlabSampler(dynamicBinding.ComputeShader)))
+                    {
+                        RecordDynamicSlabBinnedResolveDispatch(
+                            cmd,
+                            in dynamicBinding,
+                            binIndex,
+                            visibilityTexture,
+                            substrateOutputId,
+                            visibilityScaleBias,
+                            resolveOutputSize,
+                            writeSubstrate,
+                            hasVtBinding,
+                            in vtBinding);
+                    }
                 }
                 else if (TryGetSpecializedAotProgramKernel(binIndex, out int specializedKernel))
                 {
-                    BindResolveComputeOutputs(
-                        cmd,
-                        specializedKernel,
-                        visibilityTexture,
-                        substrateOutputId,
-                        hasVtBinding,
-                        in vtBinding);
-                    cmd.DispatchCompute(
-                        m_ResolveCompute,
-                        specializedKernel,
-                        m_MaterialBinIndirectArgsBuffer,
-                        (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(binIndex));
+                    using (new ProfilingScope(cmd, s_BinAotSpecializedSampler))
+                    {
+                        BindResolveComputeOutputs(
+                            cmd,
+                            specializedKernel,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding,
+                            in vtBinding);
+                        cmd.DispatchCompute(
+                            m_ResolveCompute,
+                            specializedKernel,
+                            m_MaterialBinIndirectArgsBuffer,
+                            (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(binIndex));
+                    }
                 }
                 else
                 {
-                    EnsureBaseBinnedOutputsBound(
-                        cmd,
-                        ref baseBinnedOutputsBound,
-                        visibilityTexture,
-                        substrateOutputId,
-                        hasVtBinding,
-                        in vtBinding);
-                    RecordBaseBinnedResolveDispatch(cmd, binIndex);
+                    using (new ProfilingScope(cmd, s_BinGenericSampler))
+                    {
+                        EnsureBaseBinnedOutputsBound(
+                            cmd,
+                            ref baseBinnedOutputsBound,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding,
+                            in vtBinding);
+                        RecordBaseBinnedResolveDispatch(cmd, binIndex);
+                    }
                 }
 
                 dispatchedBins++;
@@ -967,6 +997,43 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             m_LastRecordedBinnedDispatchCount = dispatchedBins;
+        }
+
+        private ProfilingSampler GetDynamicSlabSampler(ComputeShader shader)
+        {
+            for (int i = 0; i < m_DynamicSlabSamplers.Count; i++)
+            {
+                if (ReferenceEquals(m_DynamicSlabSamplers[i].shader, shader))
+                    return m_DynamicSlabSamplers[i].sampler;
+            }
+
+            string label = shader != null ? shader.name : "DynamicSlab";
+            var sampler = new ProfilingSampler("VBufferResolve." + label);
+            m_DynamicSlabSamplers.Add((shader, sampler));
+            return sampler;
+        }
+
+        private void ConfigureDynamicSlabDisplacedKeyword(CommandBuffer cmd, ComputeShader slabCs, bool enabled)
+        {
+            if (slabCs == null)
+                return;
+
+            LocalKeywordSpace space = slabCs.keywordSpace;
+            for (int i = 0; i < m_DynamicSlabDisplacedKeywords.Count; i++)
+            {
+                var entry = m_DynamicSlabDisplacedKeywords[i];
+                if (ReferenceEquals(entry.shader, slabCs) && entry.space == space)
+                {
+                    if (entry.displacedKeyword.isValid)
+                        cmd.SetKeyword(slabCs, in entry.displacedKeyword, enabled);
+                    return;
+                }
+            }
+
+            LocalKeyword kw = space.FindKeyword(ResolveDisplacedBarycentricsKeywordName);
+            m_DynamicSlabDisplacedKeywords.Add((slabCs, space, kw));
+            if (kw.isValid)
+                cmd.SetKeyword(slabCs, in kw, enabled);
         }
 
         private bool TryGetSpecializedAotProgramKernel(int binIndex, out int kernel)
@@ -1076,6 +1143,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 bool useDisplacedBary = m_NaniteTessellationEnabled
                     && dynamicBinding.Descriptor.SupportsNaniteTessellation
                     && m_VisibilityDepth?.innerHandle.IsValid() == true;
+                ConfigureDynamicSlabDisplacedKeyword(cmd, slabCs, useDisplacedBary);
                 cmd.SetComputeIntParam(
                     slabCs,
                     VividGPUDrivenShaderIDs._VividResolveUseDisplacedBarycentrics,

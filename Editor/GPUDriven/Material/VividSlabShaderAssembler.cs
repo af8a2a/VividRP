@@ -1133,6 +1133,15 @@ namespace VividRP.Editor.GPUDriven
                 + "#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD\n"
                 + "#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) SAMPLE_TEXTURE2D_LOD(texName, sampler##texName, (uv), (lod))\n"
                 + "#endif\n"
+                + "#ifndef VIVID_SLAB_TEX_CACHE_DECL\n"
+                + "#define VIVID_SLAB_TEX_CACHE_DECL(cacheName) uint cacheName = 0u\n"
+                + "#endif\n"
+                + "#ifndef VIVID_SLAB_SAMPLE_TEX2D_CACHED\n"
+                + "#define VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, cacheName, texName, uv) VIVID_SLAB_SAMPLE_TEX2D(ctx, texName, uv)\n"
+                + "#endif\n"
+                + "#ifndef VIVID_SLAB_SAMPLE_TEX2D_TRIPLET\n"
+                + "#define VIVID_SLAB_SAMPLE_TEX2D_TRIPLET(ctx, tex0, uv0, out0, tex1, uv1, out1, tex2, uv2, out2) do { out0 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex0, uv0); out1 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex1, uv1); out2 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex2, uv2); } while (0)\n"
+                + "#endif\n"
                 + "#ifndef VIVID_SLAB_EVALUATE_RECEIVE_DECALS\n"
                 + receiveDecalsMacro
                 + "#endif";
@@ -1190,6 +1199,70 @@ namespace VividRP.Editor.GPUDriven
 
             if (resSlots != null)
             {
+                if (isCompute)
+                {
+                    sb.AppendLine("#if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)");
+                    sb.AppendLine("struct VividSlabTexSampleCache");
+                    sb.AppendLine("{");
+                    sb.AppendLine("    bool valid;");
+                    sb.AppendLine("    uint maxMip;");
+                    sb.AppendLine("    float4 uvScaleBias;");
+                    sb.AppendLine("    float2 uv;");
+                    sb.AppendLine("    VividSurfaceSampleContext sampleCtx;");
+                    sb.AppendLine("};");
+                    sb.AppendLine("void VividSampleSlabTripletVT(");
+                    sb.AppendLine("    const VividSlabEvalContext ctx,");
+                    sb.AppendLine("    const uint slot0, const uint kind0, const float4 def0, const float2 uv0,");
+                    sb.AppendLine("    const uint slot1, const uint kind1, const float4 def1, const float2 uv1,");
+                    sb.AppendLine("    const uint slot2, const uint kind2, const float4 def2, const float2 uv2,");
+                    sb.AppendLine("    out float4 out0, out float4 out1, out float4 out2)");
+                    sb.AppendLine("{");
+                    sb.AppendLine("    out0 = def0; out1 = def1; out2 = def2;");
+                    sb.AppendLine("    VividSlabTexSampleCache cache = (VividSlabTexSampleCache)0;");
+                    sb.AppendLine("    [loop]");
+                    sb.AppendLine("    for (uint s = 0u; s < 3u; ++s)");
+                    sb.AppendLine("    {");
+                    sb.AppendLine("        uint slot = s == 0u ? slot0 : (s == 1u ? slot1 : slot2);");
+                    sb.AppendLine("        uint kind = s == 0u ? kind0 : (s == 1u ? kind1 : kind2);");
+                    sb.AppendLine("        float2 uv = s == 0u ? uv0 : (s == 1u ? uv1 : uv2);");
+                    sb.AppendLine("        const VividMaterialResourceData res = PullMaterialResourceData(ctx.resourceAddress + slot);");
+                    sb.AppendLine("        VividSurfaceBindingData binding;");
+                    sb.AppendLine("        binding.BaseColorResource = res.BaseColorResource;");
+                    sb.AppendLine("        binding.NormalResource = res.NormalResource;");
+                    sb.AppendLine("        binding.MaskResource = res.MaskResource;");
+                    sb.AppendLine("        binding.Flags = res.SurfaceBindingFlags;");
+                    sb.AppendLine("        binding.UVScaleBias = res.UVScaleBias;");
+                    sb.AppendLine("        bool hasTex = kind == 1u ? VividSurfaceHasNormal(binding) : (kind == 2u ? VividSurfaceHasMask(binding) : VividSurfaceHasBaseColor(binding));");
+                    sb.AppendLine("        if (!hasTex) continue;");
+                    sb.AppendLine("        const uint maxMip = VividGetSurfaceVirtualTextureMaxMip(binding);");
+                    sb.AppendLine("        VividSurfaceSampleContext sampleCtx;");
+                    sb.AppendLine("        if (cache.valid && cache.maxMip == maxMip && all(binding.UVScaleBias == cache.uvScaleBias) && all(uv == cache.uv))");
+                    sb.AppendLine("        {");
+                    sb.AppendLine("            sampleCtx = cache.sampleCtx;");
+                    sb.AppendLine("        }");
+                    sb.AppendLine("        else");
+                    sb.AppendLine("        {");
+                    sb.AppendLine("            sampleCtx = VividCreateSurfaceSampleContextGrad(binding, uv, ctx.uv0Ddx, ctx.uv0Ddy, ctx.positionCS);");
+                    sb.AppendLine("            cache.valid = true;");
+                    sb.AppendLine("            cache.maxMip = maxMip;");
+                    sb.AppendLine("            cache.uvScaleBias = binding.UVScaleBias;");
+                    sb.AppendLine("            cache.uv = uv;");
+                    sb.AppendLine("            cache.sampleCtx = sampleCtx;");
+                    sb.AppendLine("        }");
+                    sb.AppendLine("        uint resource = kind == 1u ? binding.NormalResource : (kind == 2u ? binding.MaskResource : binding.BaseColorResource);");
+                    sb.AppendLine("        float4 sampled = VividSampleVirtualTextureLayerRaw(resource, sampleCtx, float4(1.0f, 1.0f, 1.0f, 1.0f));");
+                    sb.AppendLine("        if (kind == 0u)");
+                    sb.AppendLine("            sampled.rgb = VTApplyLayerColorSpace(sampled.rgb, VividGetVirtualTextureResourceLayer(resource));");
+                    sb.AppendLine("        else if (kind == 1u)");
+                    sb.AppendLine("            sampled = float4(1.0f, sampled.g, 1.0f, sampled.r);");
+                    sb.AppendLine("        if (s == 0u) out0 = sampled;");
+                    sb.AppendLine("        else if (s == 1u) out1 = sampled;");
+                    sb.AppendLine("        else out2 = sampled;");
+                    sb.AppendLine("    }");
+                    sb.AppendLine("}");
+                    sb.AppendLine("#endif");
+                }
+
                 for (int i = 0; i < resSlots.Length; i++)
                 {
                     VividSlabResourceSlot slot = resSlots[i];
@@ -1228,6 +1301,16 @@ namespace VividRP.Editor.GPUDriven
                         _ => "float4(1.0f, 1.0f, 1.0f, 1.0f)",
                     };
 
+                    int sampleKindCode = slot.SampleKind == VividSlabTextureSampleKind.Normal
+                        ? 1
+                        : (slot.SampleKind == VividSlabTextureSampleKind.Mask || slot.SampleKind == VividSlabTextureSampleKind.Raw ? 2 : 0);
+                    sb.Append("#define VIVID_SLAB_TEX_SLOT_").Append(slot.PropertyName).Append(' ')
+                        .Append(slot.SlotIndex.ToString(CultureInfo.InvariantCulture)).AppendLine("u");
+                    sb.Append("#define VIVID_SLAB_TEX_KIND_").Append(slot.PropertyName).Append(' ')
+                        .Append(sampleKindCode.ToString(CultureInfo.InvariantCulture)).AppendLine("u");
+                    sb.Append("#define VIVID_SLAB_TEX_DEF_").Append(slot.PropertyName).Append(' ')
+                        .AppendLine(defaultLiteral);
+
                     sb.Append("float4 VividSampleSlabTex_")
                         .Append(slot.PropertyName)
                         .AppendLine("(const VividSlabEvalContext ctx, const float2 uv, const float2 uvDdx, const float2 uvDdy)");
@@ -1249,6 +1332,45 @@ namespace VividRP.Editor.GPUDriven
                         sb.AppendLine("    const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(binding, uv, uvDdx, uvDdy);");
                     sb.Append("    return ").Append(sampleFn).AppendLine("(binding, sampleCtx);");
                     sb.AppendLine("}");
+
+                    if (isCompute)
+                    {
+                        sb.AppendLine("#if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)");
+                        sb.Append("float4 VividSampleSlabTexCached_")
+                            .Append(slot.PropertyName)
+                            .AppendLine("(const VividSlabEvalContext ctx, inout VividSlabTexSampleCache cache, const float2 uv, const float2 uvDdx, const float2 uvDdy)");
+                        sb.AppendLine("{");
+                        sb.Append("    const VividMaterialResourceData res = PullMaterialResourceData(ctx.resourceAddress + ")
+                            .Append(slot.SlotIndex.ToString(CultureInfo.InvariantCulture))
+                            .AppendLine("u);");
+                        sb.AppendLine("    VividSurfaceBindingData binding;");
+                        sb.AppendLine("    binding.BaseColorResource = res.BaseColorResource;");
+                        sb.AppendLine("    binding.NormalResource = res.NormalResource;");
+                        sb.AppendLine("    binding.MaskResource = res.MaskResource;");
+                        sb.AppendLine("    binding.Flags = res.SurfaceBindingFlags;");
+                        sb.AppendLine("    binding.UVScaleBias = res.UVScaleBias;");
+                        sb.Append("    if (!").Append(hasFn).AppendLine("(binding))");
+                        sb.Append("        return ").Append(defaultLiteral).AppendLine(";");
+                        sb.AppendLine("    const uint maxMip = VividGetSurfaceVirtualTextureMaxMip(binding);");
+                        sb.AppendLine("    VividSurfaceSampleContext sampleCtx;");
+                        sb.AppendLine("    UNITY_BRANCH");
+                        sb.AppendLine("    if (cache.valid && cache.maxMip == maxMip && all(binding.UVScaleBias == cache.uvScaleBias) && all(uv == cache.uv))");
+                        sb.AppendLine("    {");
+                        sb.AppendLine("        sampleCtx = cache.sampleCtx;");
+                        sb.AppendLine("    }");
+                        sb.AppendLine("    else");
+                        sb.AppendLine("    {");
+                        sb.AppendLine("        sampleCtx = VividCreateSurfaceSampleContextGrad(binding, uv, uvDdx, uvDdy, ctx.positionCS);");
+                        sb.AppendLine("        cache.valid = true;");
+                        sb.AppendLine("        cache.maxMip = maxMip;");
+                        sb.AppendLine("        cache.uvScaleBias = binding.UVScaleBias;");
+                        sb.AppendLine("        cache.uv = uv;");
+                        sb.AppendLine("        cache.sampleCtx = sampleCtx;");
+                        sb.AppendLine("    }");
+                        sb.Append("    return ").Append(sampleFn).AppendLine("(binding, sampleCtx);");
+                        sb.AppendLine("}");
+                        sb.AppendLine("#endif");
+                    }
 
                     sb.Append("float4 VividSampleSlabTexLod_")
                         .Append(slot.PropertyName)
@@ -1284,6 +1406,42 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_LOD");
             sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_LOD(ctx, texName, uv, lod) VividSampleSlabTexLod_##texName((ctx).resourceAddress, (uv), (lod))");
             sb.AppendLine("#endif");
+            if (isCompute)
+            {
+                sb.AppendLine("#if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)");
+                sb.AppendLine("#ifndef VIVID_SLAB_TEX_CACHE_DECL");
+                sb.AppendLine("#define VIVID_SLAB_TEX_CACHE_DECL(cacheName) VividSlabTexSampleCache cacheName = (VividSlabTexSampleCache)0");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_CACHED");
+                sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, cacheName, texName, uv) VividSampleSlabTexCached_##texName((ctx), (cacheName), (uv), (ctx).uv0Ddx, (ctx).uv0Ddy)");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_TRIPLET");
+                sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_TRIPLET(ctx, tex0, uv0, out0, tex1, uv1, out1, tex2, uv2, out2) VividSampleSlabTripletVT((ctx), VIVID_SLAB_TEX_SLOT_##tex0, VIVID_SLAB_TEX_KIND_##tex0, VIVID_SLAB_TEX_DEF_##tex0, (uv0), VIVID_SLAB_TEX_SLOT_##tex1, VIVID_SLAB_TEX_KIND_##tex1, VIVID_SLAB_TEX_DEF_##tex1, (uv1), VIVID_SLAB_TEX_SLOT_##tex2, VIVID_SLAB_TEX_KIND_##tex2, VIVID_SLAB_TEX_DEF_##tex2, (uv2), (out0), (out1), (out2))");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#else");
+                sb.AppendLine("#ifndef VIVID_SLAB_TEX_CACHE_DECL");
+                sb.AppendLine("#define VIVID_SLAB_TEX_CACHE_DECL(cacheName) uint cacheName = 0u");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_CACHED");
+                sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, cacheName, texName, uv) VIVID_SLAB_SAMPLE_TEX2D(ctx, texName, uv)");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_TRIPLET");
+                sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_TRIPLET(ctx, tex0, uv0, out0, tex1, uv1, out1, tex2, uv2, out2) do { out0 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex0, uv0); out1 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex1, uv1); out2 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex2, uv2); } while (0)");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#endif");
+            }
+            else
+            {
+                sb.AppendLine("#ifndef VIVID_SLAB_TEX_CACHE_DECL");
+                sb.AppendLine("#define VIVID_SLAB_TEX_CACHE_DECL(cacheName) uint cacheName = 0u");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_CACHED");
+                sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, cacheName, texName, uv) VIVID_SLAB_SAMPLE_TEX2D(ctx, texName, uv)");
+                sb.AppendLine("#endif");
+                sb.AppendLine("#ifndef VIVID_SLAB_SAMPLE_TEX2D_TRIPLET");
+                sb.AppendLine("#define VIVID_SLAB_SAMPLE_TEX2D_TRIPLET(ctx, tex0, uv0, out0, tex1, uv1, out1, tex2, uv2, out2) do { out0 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex0, uv0); out1 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex1, uv1); out2 = VIVID_SLAB_SAMPLE_TEX2D(ctx, tex2, uv2); } while (0)");
+                sb.AppendLine("#endif");
+            }
             sb.AppendLine("#ifndef VIVID_SLAB_EVALUATE_RECEIVE_DECALS");
             if (hasReceiveDecalsParam)
                 sb.AppendLine("#define VIVID_SLAB_EVALUATE_RECEIVE_DECALS(ctx) (VIVID_SLAB_PARAM(ctx, _ReceiveDecals) > 0.5f)");
@@ -1556,8 +1714,11 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine(graphSummary);
             sb.AppendLine("// Standalone per-material GPUDriven VisibilityBuffer Binned Resolve ComputeShader (zero switch divergence).");
             sb.AppendLine("#pragma use_dxc");
+            sb.AppendLine("#pragma require wavebasic waveballot wavemath");
             sb.Append("#pragma kernel ").AppendLine(kernelName);
             sb.AppendLine("#pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE");
+            if (hasDisplacement)
+                sb.AppendLine("#pragma multi_compile_local _ VIVID_RESOLVE_DISPLACED_BARYCENTRICS");
             sb.AppendLine();
             sb.AppendLine("#define VIVID_SLAB_TARGET_GPUDRIVEN_COMPUTE 1");
             if (hasDisplacement)
@@ -1571,6 +1732,7 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("#include \"Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl\"");
             sb.AppendLine("#if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)");
             sb.AppendLine("    #define VIVID_VT_ENABLE_FEEDBACK_RW_COMPUTE 1");
+            sb.AppendLine("    #define VIVID_VT_ENABLE_FEEDBACK_WAVE_OPS 1");
             sb.AppendLine("#else");
             sb.AppendLine("    #define VIVID_GPU_DRIVEN_TEXTURE_BACKEND_BINDLESS 1");
             sb.AppendLine("#endif");
@@ -1630,12 +1792,21 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine();
             sb.AppendLine(userSurfaceHook);
             sb.AppendLine();
-            sb.AppendLine("uint VividSlabPullIndex(const VividDecodedMeshlet meshlet, const uint indexID)");
+            sb.AppendLine("uint3 VividSlabPullIndex3(const VividDecodedMeshlet meshlet, const uint indexID)");
             sb.AppendLine("{");
-            sb.AppendLine("    const uint absoluteIndexID = meshlet.TriangleOffset + indexID;");
-            sb.AppendLine("    const uint packedIndices = _SharedIndexBuffer.Load((absoluteIndexID / 4u) * 4u);");
-            sb.AppendLine("    const uint shiftAmount = (absoluteIndexID % 4u) * 8u;");
-            sb.AppendLine("    return (packedIndices >> shiftAmount) & 0xFFu;");
+            sb.AppendLine("    const uint baseByte = meshlet.TriangleOffset + indexID;");
+            sb.AppendLine("    const uint alignedAddr = baseByte & ~3u;");
+            sb.AppendLine("    const uint byteOffset = baseByte & 3u;");
+            sb.AppendLine("    const uint word0 = _SharedIndexBuffer.Load(alignedAddr);");
+            sb.AppendLine("    if (byteOffset <= 1u)");
+            sb.AppendLine("    {");
+            sb.AppendLine("        const uint shifted = word0 >> (byteOffset * 8u);");
+            sb.AppendLine("        return uint3(shifted & 0xFFu, (shifted >> 8u) & 0xFFu, (shifted >> 16u) & 0xFFu);");
+            sb.AppendLine("    }");
+            sb.AppendLine("    const uint word1 = _SharedIndexBuffer.Load(alignedAddr + 4u);");
+            sb.AppendLine("    const uint shift0 = byteOffset * 8u;");
+            sb.AppendLine("    const uint combined = (word0 >> shift0) | (word1 << (32u - shift0));");
+            sb.AppendLine("    return uint3(combined & 0xFFu, (combined >> 8u) & 0xFFu, (combined >> 16u) & 0xFFu);");
             sb.AppendLine("}");
             sb.AppendLine();
             sb.AppendLine("[numthreads(VIVID_SLAB_RESOLVE_GROUP_SIZE, VIVID_SLAB_RESOLVE_GROUP_SIZE, 1)]");
@@ -1658,9 +1829,7 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    VividVisibilityBufferValue vis = UnpackVisibilityBufferValue(packedVis);");
             sb.AppendLine("    const uint materialIndex = PullInstanceMaterialIndex(vis.InstanceID);");
             sb.AppendLine("    VividMaterialRuntimeHeader runtimeHeader;");
-            sb.AppendLine("    VividMaterialProgramData programData;");
-            sb.AppendLine("    const uint programStatus = VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData);");
-            sb.AppendLine("    if (programStatus != VIVID_MATERIAL_PROGRAM_KNOWN || runtimeHeader.ProgramID != _TargetMaterialBin)");
+            sb.AppendLine("    if (!VividTryPullMaterialRuntimeHeader(materialIndex, runtimeHeader) || runtimeHeader.ProgramID != _TargetMaterialBin)");
             sb.AppendLine("        return;");
             sb.AppendLine();
             sb.AppendLine("    VividInstanceResolveData instanceData;");
@@ -1688,48 +1857,106 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("    #endif");
             sb.AppendLine();
             sb.AppendLine("    VividDecodedMeshlet meshlet = PullMeshletData(vis.MeshletID);");
-            sb.AppendLine("    uint i0 = VividSlabPullIndex(meshlet, vis.IndexID + 0u);");
-            sb.AppendLine("    uint i1 = VividSlabPullIndex(meshlet, vis.IndexID + 1u);");
-            sb.AppendLine("    uint i2 = VividSlabPullIndex(meshlet, vis.IndexID + 2u);");
-            sb.AppendLine("    uint sv0 = meshlet.VertexOffset + i0;");
-            sb.AppendLine("    uint sv1 = meshlet.VertexOffset + i1;");
-            sb.AppendLine("    uint sv2 = meshlet.VertexOffset + i2;");
-            sb.AppendLine("    VividMeshletVertex v0 = _SharedVertexBuffer[sv0];");
-            sb.AppendLine("    VividMeshletVertex v1 = _SharedVertexBuffer[sv1];");
-            sb.AppendLine("    VividMeshletVertex v2 = _SharedVertexBuffer[sv2];");
-            sb.AppendLine("    float4 vColor0; float2 vUV1_0; PullMeshletVertexAux(sv0, vColor0, vUV1_0);");
-            sb.AppendLine("    float4 vColor1; float2 vUV1_1; PullMeshletVertexAux(sv1, vColor1, vUV1_1);");
-            sb.AppendLine("    float4 vColor2; float2 vUV1_2; PullMeshletVertexAux(sv2, vColor2, vUV1_2);");
-            sb.AppendLine();
-            sb.AppendLine("    float3 posOS0 = DecodeVividMeshletPosition(v0);");
-            sb.AppendLine("    float3 posOS1 = DecodeVividMeshletPosition(v1);");
-            sb.AppendLine("    float3 posOS2 = DecodeVividMeshletPosition(v2);");
-            sb.AppendLine("    float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS0);");
-            sb.AppendLine("    float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS1);");
-            sb.AppendLine("    float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS2);");
-            sb.AppendLine("    float3 nOS0 = SafeNormalize(DecodeVividMeshletNormal(v0));");
-            sb.AppendLine("    float3 nOS1 = SafeNormalize(DecodeVividMeshletNormal(v1));");
-            sb.AppendLine("    float3 nOS2 = SafeNormalize(DecodeVividMeshletNormal(v2));");
-            sb.AppendLine("    float3 n0 = SafeNormalize(mul(nOS0, (float3x3)instanceData.WorldToObjectMatrix));");
-            sb.AppendLine("    float3 n1 = SafeNormalize(mul(nOS1, (float3x3)instanceData.WorldToObjectMatrix));");
-            sb.AppendLine("    float3 n2 = SafeNormalize(mul(nOS2, (float3x3)instanceData.WorldToObjectMatrix));");
-            sb.AppendLine("    #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
+            sb.AppendLine("    uint3 triIdx = VividSlabPullIndex3(meshlet, vis.IndexID);");
+            sb.AppendLine("    uint sv0 = meshlet.VertexOffset + triIdx.x;");
+            sb.AppendLine("    uint sv1 = meshlet.VertexOffset + triIdx.y;");
+            sb.AppendLine("    uint sv2 = meshlet.VertexOffset + triIdx.z;");
             if (hasDisplacement)
+            {
+                sb.AppendLine("    VividMeshletVertex v0 = _SharedVertexBuffer[sv0];");
+                sb.AppendLine("    VividMeshletVertex v1 = _SharedVertexBuffer[sv1];");
+                sb.AppendLine("    VividMeshletVertex v2 = _SharedVertexBuffer[sv2];");
+                sb.AppendLine("    float3 posOS0 = DecodeVividMeshletPosition(v0);");
+                sb.AppendLine("    float3 posOS1 = DecodeVividMeshletPosition(v1);");
+                sb.AppendLine("    float3 posOS2 = DecodeVividMeshletPosition(v2);");
+                sb.AppendLine("    float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS0);");
+                sb.AppendLine("    float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS1);");
+                sb.AppendLine("    float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS2);");
+                sb.AppendLine("    float3 nOS0 = DecodeVividMeshletNormal(v0);");
+                sb.AppendLine("    float3 nOS1 = DecodeVividMeshletNormal(v1);");
+                sb.AppendLine("    float3 nOS2 = DecodeVividMeshletNormal(v2);");
+                sb.AppendLine("    float3 n0 = SafeNormalize(mul(nOS0, (float3x3)instanceData.WorldToObjectMatrix));");
+                sb.AppendLine("    float3 n1 = SafeNormalize(mul(nOS1, (float3x3)instanceData.WorldToObjectMatrix));");
+                sb.AppendLine("    float3 n2 = SafeNormalize(mul(nOS2, (float3x3)instanceData.WorldToObjectMatrix));");
+                sb.AppendLine("    #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET) && !defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)");
                 sb.AppendLine("    if (_VividResolveUseDisplacedBarycentrics == 0u)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        VividSlabVertexContext vctx0 = { posOS0, posWS0, nOS0, n0, DecodeVividMeshletUV(v0), vUV1_0, vColor0, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
-            sb.AppendLine("        VividSlabVertexContext vctx1 = { posOS1, posWS1, nOS1, n1, DecodeVividMeshletUV(v1), vUV1_1, vColor1, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
-            sb.AppendLine("        VividSlabVertexContext vctx2 = { posOS2, posWS2, nOS2, n2, DecodeVividMeshletUV(v2), vUV1_2, vColor2, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
-            sb.AppendLine("        posWS0 += VividSlabEvaluateVertexOffset(vctx0);");
-            sb.AppendLine("        posWS1 += VividSlabEvaluateVertexOffset(vctx1);");
-            sb.AppendLine("        posWS2 += VividSlabEvaluateVertexOffset(vctx2);");
-            sb.AppendLine("    }");
-            sb.AppendLine("    #endif");
+                sb.AppendLine("    {");
+                sb.AppendLine("        float4 vColor0; float2 vUV1_0; PullMeshletVertexAux(sv0, vColor0, vUV1_0);");
+                sb.AppendLine("        float4 vColor1; float2 vUV1_1; PullMeshletVertexAux(sv1, vColor1, vUV1_1);");
+                sb.AppendLine("        float4 vColor2; float2 vUV1_2; PullMeshletVertexAux(sv2, vColor2, vUV1_2);");
+                sb.AppendLine("        VividSlabVertexContext vctx0 = { posOS0, posWS0, nOS0, n0, DecodeVividMeshletUV(v0), vUV1_0, vColor0, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+                sb.AppendLine("        VividSlabVertexContext vctx1 = { posOS1, posWS1, nOS1, n1, DecodeVividMeshletUV(v1), vUV1_1, vColor1, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+                sb.AppendLine("        VividSlabVertexContext vctx2 = { posOS2, posWS2, nOS2, n2, DecodeVividMeshletUV(v2), vUV1_2, vColor2, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+                sb.AppendLine("        posWS0 += VividSlabEvaluateVertexOffset(vctx0);");
+                sb.AppendLine("        posWS1 += VividSlabEvaluateVertexOffset(vctx1);");
+                sb.AppendLine("        posWS2 += VividSlabEvaluateVertexOffset(vctx2);");
+                sb.AppendLine("    }");
+                sb.AppendLine("    #endif");
+            }
+            else
+            {
+                sb.AppendLine("    float3 posWS0, posWS1, posWS2;");
+                sb.AppendLine("    float3 n0, n1, n2;");
+                sb.AppendLine("    float2 uv0_0, uv0_1, uv0_2;");
+                sb.AppendLine("    float4 tWS0, tWS1, tWS2;");
+                sb.AppendLine("    float flipWindingSign = (instanceData.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -1.0f : 1.0f;");
+                sb.AppendLine("    {");
+                sb.AppendLine("        VividMeshletVertex v0 = _SharedVertexBuffer[sv0];");
+                sb.AppendLine("        float3 posOS0 = DecodeVividMeshletPosition(v0);");
+                sb.AppendLine("        posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS0);");
+                sb.AppendLine("        float3 nOS0 = DecodeVividMeshletNormal(v0);");
+                sb.AppendLine("        n0 = SafeNormalize(mul(nOS0, (float3x3)instanceData.WorldToObjectMatrix));");
+                sb.AppendLine("        uv0_0 = DecodeVividMeshletUV(v0);");
+                sb.AppendLine("        float4 tOS0 = DecodeVividMeshletTangentWithNormal(v0, nOS0);");
+                sb.AppendLine("        tWS0 = float4(mul((float3x3)instanceData.ObjectToWorldMatrix, tOS0.xyz), tOS0.w * flipWindingSign);");
+                sb.AppendLine("        #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            float4 vColor0; float2 vUV1_0; PullMeshletVertexAux(sv0, vColor0, vUV1_0);");
+                sb.AppendLine("            VividSlabVertexContext vctx0 = { posOS0, posWS0, nOS0, n0, uv0_0, vUV1_0, vColor0, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+                sb.AppendLine("            posWS0 += VividSlabEvaluateVertexOffset(vctx0);");
+                sb.AppendLine("        }");
+                sb.AppendLine("        #endif");
+                sb.AppendLine("    }");
+                sb.AppendLine("    {");
+                sb.AppendLine("        VividMeshletVertex v1 = _SharedVertexBuffer[sv1];");
+                sb.AppendLine("        float3 posOS1 = DecodeVividMeshletPosition(v1);");
+                sb.AppendLine("        posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS1);");
+                sb.AppendLine("        float3 nOS1 = DecodeVividMeshletNormal(v1);");
+                sb.AppendLine("        n1 = SafeNormalize(mul(nOS1, (float3x3)instanceData.WorldToObjectMatrix));");
+                sb.AppendLine("        uv0_1 = DecodeVividMeshletUV(v1);");
+                sb.AppendLine("        float4 tOS1 = DecodeVividMeshletTangentWithNormal(v1, nOS1);");
+                sb.AppendLine("        tWS1 = float4(mul((float3x3)instanceData.ObjectToWorldMatrix, tOS1.xyz), tOS1.w * flipWindingSign);");
+                sb.AppendLine("        #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            float4 vColor1; float2 vUV1_1; PullMeshletVertexAux(sv1, vColor1, vUV1_1);");
+                sb.AppendLine("            VividSlabVertexContext vctx1 = { posOS1, posWS1, nOS1, n1, uv0_1, vUV1_1, vColor1, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+                sb.AppendLine("            posWS1 += VividSlabEvaluateVertexOffset(vctx1);");
+                sb.AppendLine("        }");
+                sb.AppendLine("        #endif");
+                sb.AppendLine("    }");
+                sb.AppendLine("    {");
+                sb.AppendLine("        VividMeshletVertex v2 = _SharedVertexBuffer[sv2];");
+                sb.AppendLine("        float3 posOS2 = DecodeVividMeshletPosition(v2);");
+                sb.AppendLine("        posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, posOS2);");
+                sb.AppendLine("        float3 nOS2 = DecodeVividMeshletNormal(v2);");
+                sb.AppendLine("        n2 = SafeNormalize(mul(nOS2, (float3x3)instanceData.WorldToObjectMatrix));");
+                sb.AppendLine("        uv0_2 = DecodeVividMeshletUV(v2);");
+                sb.AppendLine("        float4 tOS2 = DecodeVividMeshletTangentWithNormal(v2, nOS2);");
+                sb.AppendLine("        tWS2 = float4(mul((float3x3)instanceData.ObjectToWorldMatrix, tOS2.xyz), tOS2.w * flipWindingSign);");
+                sb.AppendLine("        #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            float4 vColor2; float2 vUV1_2; PullMeshletVertexAux(sv2, vColor2, vUV1_2);");
+                sb.AppendLine("            VividSlabVertexContext vctx2 = { posOS2, posWS2, nOS2, n2, uv0_2, vUV1_2, vColor2, runtimeHeader.ParameterAddress, runtimeHeader.ResourceBindingAddress, materialIndex, instancePosWS, shellHeight, shellStep, shellIndex, maxShellCount };");
+                sb.AppendLine("            posWS2 += VividSlabEvaluateVertexOffset(vctx2);");
+                sb.AppendLine("        }");
+                sb.AppendLine("        #endif");
+                sb.AppendLine("    }");
+            }
             sb.AppendLine("    float normalFlipSign = 1.0f;");
             sb.AppendLine("    {");
             sb.AppendLine("        if ((ResolveRendererListID(instanceData.BaseRendererListID, instanceData.InstanceFlags, VIVIDINSTANCEPASSMASK_MAIN) & VIVIDRENDERERLISTID_CULL_OFF) != 0u)");
             sb.AppendLine("        {");
-            sb.AppendLine("            float3 autoNormalWS = cross(SafeNormalize(posWS0 - posWS1), SafeNormalize(posWS2 - posWS0));");
+            sb.AppendLine("            float3 autoNormalWS = cross(posWS0 - posWS1, posWS2 - posWS0);");
             sb.AppendLine("            float3 viewDirWS = GetViewForwardDir(UNITY_MATRIX_V);");
             sb.AppendLine("            if (unity_OrthoParams.w == 0.0f)");
             sb.AppendLine("            {");
@@ -1748,50 +1975,44 @@ namespace VividRP.Editor.GPUDriven
             if (hasDisplacement)
             {
                 sb.AppendLine("    VividBarycentricDerivatives bary;");
-                sb.AppendLine("    float3 displacedPixelWS = 0.0f.xxx;");
-                sb.AppendLine("    float3 displacedPixelWSDdx = 0.0f.xxx;");
-                sb.AppendLine("    float3 displacedPixelWSDdy = 0.0f.xxx;");
-                sb.AppendLine("    bool usedDisplacedBary = false;");
-                sb.AppendLine("    const float pixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;");
-                sb.AppendLine("    if (_VividResolveUseDisplacedBarycentrics != 0u && pixelDepth > 0.0f && pixelDepth < 1.0f)");
-                sb.AppendLine("    {");
-                sb.AppendLine("        const float2 ndcDx = float2(_ResolveOutputSize.z * 2.0f, 0.0f);");
-                sb.AppendLine("        #ifdef UNITY_UV_STARTS_AT_TOP");
-                sb.AppendLine("        const float2 ndcDy = float2(0.0f, -_ResolveOutputSize.w * 2.0f);");
-                sb.AppendLine("        #else");
-                sb.AppendLine("        const float2 ndcDy = float2(0.0f, _ResolveOutputSize.w * 2.0f);");
-                sb.AppendLine("        #endif");
-                sb.AppendLine("        const float4 h0 = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc, pixelDepth, 1.0f));");
-                sb.AppendLine("        const float4 hx = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc + ndcDx, pixelDepth, 1.0f));");
-                sb.AppendLine("        const float4 hy = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc + ndcDy, pixelDepth, 1.0f));");
-                sb.AppendLine("        const float3 pixelWS = h0.xyz * (rcp(max(abs(h0.w), 1e-6f)) * (h0.w < 0.0f ? -1.0f : 1.0f));");
-                sb.AppendLine("        const float3 pixelWS_dx = hx.xyz * (rcp(max(abs(hx.w), 1e-6f)) * (hx.w < 0.0f ? -1.0f : 1.0f));");
-                sb.AppendLine("        const float3 pixelWS_dy = hy.xyz * (rcp(max(abs(hy.w), 1e-6f)) * (hy.w < 0.0f ? -1.0f : 1.0f));");
-                sb.AppendLine("        bary = VividCalculateDisplacedTriangleBarycentrics(");
-                sb.AppendLine("            _WorldSpaceCameraPos,");
-                sb.AppendLine("            pixelWS,");
-                sb.AppendLine("            pixelWS_dx,");
-                sb.AppendLine("            pixelWS_dy,");
-                sb.AppendLine("            posWS0,");
-                sb.AppendLine("            posWS1,");
-                sb.AppendLine("            posWS2,");
-                sb.AppendLine("            n0,");
-                sb.AppendLine("            n1,");
-                sb.AppendLine("            n2);");
-                sb.AppendLine("        displacedPixelWS = pixelWS;");
-                sb.AppendLine("        displacedPixelWSDdx = pixelWS_dx - pixelWS;");
-                sb.AppendLine("        displacedPixelWSDdy = pixelWS_dy - pixelWS;");
-                sb.AppendLine("        usedDisplacedBary = true;");
-                sb.AppendLine("    }");
-                sb.AppendLine("    else");
-                sb.AppendLine("    {");
-                sb.AppendLine("        bary = CalculateFullBarycentric(");
-                sb.AppendLine("            TransformWorldToHClip(posWS0),");
-                sb.AppendLine("            TransformWorldToHClip(posWS1),");
-                sb.AppendLine("            TransformWorldToHClip(posWS2),");
-                sb.AppendLine("            pixelNdc,");
-                sb.AppendLine("            _ResolveOutputSize.zw);");
-                sb.AppendLine("    }");
+                sb.AppendLine("    #if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)");
+                sb.AppendLine("    const float rawPixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;");
+                sb.AppendLine("    const float pixelDepth = clamp(rawPixelDepth, 1e-6f, 1.0f - 1e-6f);");
+                sb.AppendLine("    const float ndcDxStep = _ResolveOutputSize.z * 2.0f;");
+                sb.AppendLine("    #ifdef UNITY_UV_STARTS_AT_TOP");
+                sb.AppendLine("    const float ndcDyStep = -_ResolveOutputSize.w * 2.0f;");
+                sb.AppendLine("    #else");
+                sb.AppendLine("    const float ndcDyStep = _ResolveOutputSize.w * 2.0f;");
+                sb.AppendLine("    #endif");
+                sb.AppendLine("    const float4 h0 = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc, pixelDepth, 1.0f));");
+                sb.AppendLine("    const float4 col0 = float4(_VividResolveInvViewProjMatrix[0][0], _VividResolveInvViewProjMatrix[1][0], _VividResolveInvViewProjMatrix[2][0], _VividResolveInvViewProjMatrix[3][0]);");
+                sb.AppendLine("    const float4 col1 = float4(_VividResolveInvViewProjMatrix[0][1], _VividResolveInvViewProjMatrix[1][1], _VividResolveInvViewProjMatrix[2][1], _VividResolveInvViewProjMatrix[3][1]);");
+                sb.AppendLine("    const float4 hx = h0 + col0 * ndcDxStep;");
+                sb.AppendLine("    const float4 hy = h0 + col1 * ndcDyStep;");
+                sb.AppendLine("    const float3 displacedPixelWS = h0.xyz * (rcp(max(abs(h0.w), 1e-6f)) * (h0.w < 0.0f ? -1.0f : 1.0f));");
+                sb.AppendLine("    const float3 pixelWS_dx = hx.xyz * (rcp(max(abs(hx.w), 1e-6f)) * (hx.w < 0.0f ? -1.0f : 1.0f));");
+                sb.AppendLine("    const float3 pixelWS_dy = hy.xyz * (rcp(max(abs(hy.w), 1e-6f)) * (hy.w < 0.0f ? -1.0f : 1.0f));");
+                sb.AppendLine("    bary = VividCalculateDisplacedTriangleBarycentrics(");
+                sb.AppendLine("        _WorldSpaceCameraPos,");
+                sb.AppendLine("        displacedPixelWS,");
+                sb.AppendLine("        pixelWS_dx,");
+                sb.AppendLine("        pixelWS_dy,");
+                sb.AppendLine("        posWS0,");
+                sb.AppendLine("        posWS1,");
+                sb.AppendLine("        posWS2,");
+                sb.AppendLine("        n0,");
+                sb.AppendLine("        n1,");
+                sb.AppendLine("        n2);");
+                sb.AppendLine("    const float3 displacedPixelWSDdx = pixelWS_dx - displacedPixelWS;");
+                sb.AppendLine("    const float3 displacedPixelWSDdy = pixelWS_dy - displacedPixelWS;");
+                sb.AppendLine("    #else");
+                sb.AppendLine("    bary = CalculateFullBarycentric(");
+                sb.AppendLine("        TransformWorldToHClip(posWS0),");
+                sb.AppendLine("        TransformWorldToHClip(posWS1),");
+                sb.AppendLine("        TransformWorldToHClip(posWS2),");
+                sb.AppendLine("        pixelNdc,");
+                sb.AppendLine("        _ResolveOutputSize.zw);");
+                sb.AppendLine("    #endif");
             }
             else
             {
@@ -1803,31 +2024,61 @@ namespace VividRP.Editor.GPUDriven
                 sb.AppendLine("        _ResolveOutputSize.zw);");
             }
             sb.AppendLine();
-            sb.AppendLine("    float3 uInterp = InterpolateWithBarycentric(bary, DecodeVividMeshletUV(v0).x, DecodeVividMeshletUV(v1).x, DecodeVividMeshletUV(v2).x);");
-            sb.AppendLine("    float3 vInterp = InterpolateWithBarycentric(bary, DecodeVividMeshletUV(v0).y, DecodeVividMeshletUV(v1).y, DecodeVividMeshletUV(v2).y);");
-            sb.AppendLine("    float3 geometryNormalWS = SafeNormalize(InterpolateWithBarycentricNoDerivatives(bary, n0, n1, n2) * normalFlipSign);");
-            sb.AppendLine("    float4 tangentOS = InterpolateWithBarycentricNoDerivatives(bary, DecodeVividMeshletTangent(v0), DecodeVividMeshletTangent(v1), DecodeVividMeshletTangent(v2));");
-            sb.AppendLine("    float3 tangentWS = mul((float3x3)instanceData.ObjectToWorldMatrix, tangentOS.xyz);");
-            sb.AppendLine("    float tangentSign = ((instanceData.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -tangentOS.w : tangentOS.w) * normalFlipSign;");
-            sb.AppendLine("    float4 geometryTangentWS = dot(tangentWS, tangentWS) > 1e-8f ? float4(normalize(tangentWS), tangentSign) : float4(1.0f, 0.0f, 0.0f, 1.0f);");
-            sb.AppendLine();
-            sb.AppendLine("    VividBarycentricDerivatives posWSInterp = InterpolateWithBarycentric(bary, posWS0, posWS1, posWS2);");
-            sb.AppendLine("    VividSlabEvalContext evalCtx;");
-            sb.AppendLine("    evalCtx.uv0 = float2(uInterp.x, vInterp.x);");
-            sb.AppendLine("    evalCtx.uv0Ddx = float2(uInterp.y, vInterp.y);");
-            sb.AppendLine("    evalCtx.uv0Ddy = float2(uInterp.z, vInterp.z);");
-            sb.AppendLine("    evalCtx.uv1 = InterpolateWithBarycentricNoDerivatives(bary, vUV1_0, vUV1_1, vUV1_2);");
-            sb.AppendLine("    evalCtx.vertexColor = InterpolateWithBarycentricNoDerivatives(bary, vColor0, vColor1, vColor2);");
-            sb.AppendLine("    evalCtx.geometryNormalWS = geometryNormalWS;");
-            sb.AppendLine("    evalCtx.geometryTangentWS = geometryTangentWS;");
             if (hasDisplacement)
             {
-                sb.AppendLine("    evalCtx.positionWS = usedDisplacedBary ? displacedPixelWS : posWSInterp.lambda;");
-                sb.AppendLine("    evalCtx.positionWSDdx = usedDisplacedBary ? displacedPixelWSDdx : posWSInterp.ddx;");
-                sb.AppendLine("    evalCtx.positionWSDdy = usedDisplacedBary ? displacedPixelWSDdy : posWSInterp.ddy;");
+                sb.AppendLine("    float3 uInterp = InterpolateWithBarycentric(bary, DecodeVividMeshletUV(v0).x, DecodeVividMeshletUV(v1).x, DecodeVividMeshletUV(v2).x);");
+                sb.AppendLine("    float3 vInterp = InterpolateWithBarycentric(bary, DecodeVividMeshletUV(v0).y, DecodeVividMeshletUV(v1).y, DecodeVividMeshletUV(v2).y);");
+                sb.AppendLine("    float3 geometryNormalWS = SafeNormalize(InterpolateWithBarycentricNoDerivatives(bary, n0, n1, n2) * normalFlipSign);");
+                sb.AppendLine("    float4 tangentOS = InterpolateWithBarycentricNoDerivatives(bary, DecodeVividMeshletTangentWithNormal(v0, nOS0), DecodeVividMeshletTangentWithNormal(v1, nOS1), DecodeVividMeshletTangentWithNormal(v2, nOS2));");
+                sb.AppendLine("    float3 tangentWS = mul((float3x3)instanceData.ObjectToWorldMatrix, tangentOS.xyz);");
+                sb.AppendLine("    float tangentSign = ((instanceData.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -tangentOS.w : tangentOS.w) * normalFlipSign;");
+                sb.AppendLine("    float4 geometryTangentWS = dot(tangentWS, tangentWS) > 1e-8f ? float4(normalize(tangentWS), tangentSign) : float4(1.0f, 0.0f, 0.0f, 1.0f);");
             }
             else
             {
+                sb.AppendLine("    float3 uInterp = InterpolateWithBarycentric(bary, uv0_0.x, uv0_1.x, uv0_2.x);");
+                sb.AppendLine("    float3 vInterp = InterpolateWithBarycentric(bary, uv0_0.y, uv0_1.y, uv0_2.y);");
+                sb.AppendLine("    float3 geometryNormalWS = SafeNormalize(InterpolateWithBarycentricNoDerivatives(bary, n0, n1, n2) * normalFlipSign);");
+                sb.AppendLine("    float4 tangentWSInterp = InterpolateWithBarycentricNoDerivatives(bary, tWS0, tWS1, tWS2);");
+                sb.AppendLine("    float tangentLenSq = dot(tangentWSInterp.xyz, tangentWSInterp.xyz);");
+                sb.AppendLine("    float4 geometryTangentWS = tangentLenSq > 1e-8f ? float4(tangentWSInterp.xyz * rsqrt(tangentLenSq), tangentWSInterp.w * normalFlipSign) : float4(1.0f, 0.0f, 0.0f, 1.0f);");
+            }
+            sb.AppendLine("    float4 vColor0; float2 vUV1_0; PullMeshletVertexAux(sv0, vColor0, vUV1_0);");
+            sb.AppendLine("    float4 vColor1; float2 vUV1_1; PullMeshletVertexAux(sv1, vColor1, vUV1_1);");
+            sb.AppendLine("    float4 vColor2; float2 vUV1_2; PullMeshletVertexAux(sv2, vColor2, vUV1_2);");
+            sb.AppendLine();
+            if (hasDisplacement)
+            {
+                sb.AppendLine("    VividSlabEvalContext evalCtx;");
+                sb.AppendLine("    evalCtx.uv0 = float2(uInterp.x, vInterp.x);");
+                sb.AppendLine("    evalCtx.uv0Ddx = float2(uInterp.y, vInterp.y);");
+                sb.AppendLine("    evalCtx.uv0Ddy = float2(uInterp.z, vInterp.z);");
+                sb.AppendLine("    evalCtx.uv1 = InterpolateWithBarycentricNoDerivatives(bary, vUV1_0, vUV1_1, vUV1_2);");
+                sb.AppendLine("    evalCtx.vertexColor = InterpolateWithBarycentricNoDerivatives(bary, vColor0, vColor1, vColor2);");
+                sb.AppendLine("    evalCtx.geometryNormalWS = geometryNormalWS;");
+                sb.AppendLine("    evalCtx.geometryTangentWS = geometryTangentWS;");
+                sb.AppendLine("    #if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)");
+                sb.AppendLine("    evalCtx.positionWS = displacedPixelWS;");
+                sb.AppendLine("    evalCtx.positionWSDdx = displacedPixelWSDdx;");
+                sb.AppendLine("    evalCtx.positionWSDdy = displacedPixelWSDdy;");
+                sb.AppendLine("    #else");
+                sb.AppendLine("    VividBarycentricDerivatives posWSInterp = InterpolateWithBarycentric(bary, posWS0, posWS1, posWS2);");
+                sb.AppendLine("    evalCtx.positionWS = posWSInterp.lambda;");
+                sb.AppendLine("    evalCtx.positionWSDdx = posWSInterp.ddx;");
+                sb.AppendLine("    evalCtx.positionWSDdy = posWSInterp.ddy;");
+                sb.AppendLine("    #endif");
+            }
+            else
+            {
+                sb.AppendLine("    VividBarycentricDerivatives posWSInterp = InterpolateWithBarycentric(bary, posWS0, posWS1, posWS2);");
+                sb.AppendLine("    VividSlabEvalContext evalCtx;");
+                sb.AppendLine("    evalCtx.uv0 = float2(uInterp.x, vInterp.x);");
+                sb.AppendLine("    evalCtx.uv0Ddx = float2(uInterp.y, vInterp.y);");
+                sb.AppendLine("    evalCtx.uv0Ddy = float2(uInterp.z, vInterp.z);");
+                sb.AppendLine("    evalCtx.uv1 = InterpolateWithBarycentricNoDerivatives(bary, vUV1_0, vUV1_1, vUV1_2);");
+                sb.AppendLine("    evalCtx.vertexColor = InterpolateWithBarycentricNoDerivatives(bary, vColor0, vColor1, vColor2);");
+                sb.AppendLine("    evalCtx.geometryNormalWS = geometryNormalWS;");
+                sb.AppendLine("    evalCtx.geometryTangentWS = geometryTangentWS;");
                 sb.AppendLine("    evalCtx.positionWS = posWSInterp.lambda;");
                 sb.AppendLine("    evalCtx.positionWSDdx = posWSInterp.ddx;");
                 sb.AppendLine("    evalCtx.positionWSDdy = posWSInterp.ddy;");
@@ -1928,7 +2179,13 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("            #if defined(VIVID_SLAB_THIN_WALLED_TRANSMISSION)");
             sb.AppendLine("                headerFlags |= VIVID_SUBSTRATE_FLAG_THIN_WALLED;");
             sb.AppendLine("            #endif");
-            sb.AppendLine("            VividWriteSubstrateOpenPBRV2Single(_OutSubstrateClosureBuffer, pixelCoord, v2Inputs, headerFlags);");
+            sb.AppendLine("            float3 preSrgbBase = (v2Inputs.core.baseMetalness <= 0.0f && v2Inputs.core.baseWeight >= 1.0f)");
+            sb.AppendLine("                ? packedSummary.rt0.rgb");
+            sb.AppendLine("                : LinearToSRGB(saturate(v2Inputs.core.baseColor));");
+            sb.AppendLine("            float2 preOctNormal = (v2Inputs.hasIndependentCoatNormal != 0u && v2Inputs.coatWeight >= 0.5f)");
+            sb.AppendLine("                ? VividEncodeSurfaceSummaryNormal(v2Inputs.core.normalWS)");
+            sb.AppendLine("                : packedSummary.rt1.xy;");
+            sb.AppendLine("            VividWriteSubstrateOpenPBRV2Single(_OutSubstrateClosureBuffer, pixelCoord, v2Inputs, headerFlags, preSrgbBase, preOctNormal);");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine("    #endif");

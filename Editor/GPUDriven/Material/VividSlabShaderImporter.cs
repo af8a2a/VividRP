@@ -49,7 +49,7 @@ namespace VividRP.Editor.GPUDriven
     /// </list>
     /// Automatically reimports when linked <c>.vmatg</c> MaterialGraphs or base templates change.
     /// </summary>
-    [ScriptedImporter(19, Extension)]
+    [ScriptedImporter(23, Extension)]
     internal sealed class VividSlabShaderImporter : ScriptedImporter
     {
         internal const string Extension = "slab.shader";
@@ -63,12 +63,18 @@ namespace VividRP.Editor.GPUDriven
             "Runtime/SubSystem/GPUDriven/VividGPUDrivenStructs.cs.hlsl",
             "Runtime/SubSystem/PrimitiveScene/VividPrimitiveSceneTypes.cs.hlsl",
             "Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl",
+            "Shaders/Core/Public/GPUDriven/VividMeshletDecode.hlsl",
             "Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl",
+            "Shaders/Core/Public/GPUDriven/VirtualTextureSurfaceSampling.hlsl",
+            "Shaders/Core/Public/GPUDriven/BindlessSurfaceSampling.hlsl",
+            "Shaders/Core/Public/VirtualTexture/VirtualTexture.hlsl",
             "Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl",
             "Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl",
             "Shaders/Core/Public/GPUDriven/VividBarycentric.hlsl",
             "Shaders/Core/Public/GPUDriven/VividNaniteTessellation.hlsl",
             "Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl",
+            "Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl",
+            "Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl",
             "Shaders/Core/Public/VividSlabSurfaceContract.hlsl",
             "Shaders/Core/Public/VividSubstrateBuffer.hlsl",
             "Shaders/Core/Public/VividHairFurBSDF.hlsl",

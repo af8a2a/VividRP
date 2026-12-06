@@ -16,6 +16,7 @@ TEXTURE2D(_VTPhysicalCache2);
 TEXTURE2D(_VTPhysicalCache3);
 SAMPLER(sampler_VTPhysicalCache);
 float4 _VTLayerFallbacks[4];
+float4 _VTPhysicalCacheParams[4]; // xy = invAtlasSize, z = tileCountX, w = invTileCountX
 
 #if defined(VIVID_VT_ENABLE_FEEDBACK_RW_COMPUTE)
 #ifndef VIVID_VT_ENABLE_FEEDBACK_RW
@@ -90,6 +91,8 @@ float _VTAdaptiveMipBias;
 #define VT_FEEDBACK_RESIDENT_HASH_EPOCH_MASK 0x7FFFFFFFu
 #define VT_FEEDBACK_RESIDENT_HASH_MAX_PROBES 16u
 #define VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL 0xFFFFFFFFu
+#define VT_FEEDBACK_HASH_RESIDENT_PUBLISHED_BIT 0x80000000u
+#define VT_FEEDBACK_HASH_OUTPUT_INDEX_MASK 0x7FFFFFFFu
 #define VT_PAGE_TABLE_PHYSICAL_PAGE_ID_BITS 20u
 #define VT_PAGE_TABLE_RESOLVED_MIP_BITS 6u
 #define VT_PAGE_TABLE_PHYSICAL_PAGE_ID_MASK ((1u << VT_PAGE_TABLE_PHYSICAL_PAGE_ID_BITS) - 1u)
@@ -204,7 +207,18 @@ VTMipRange VTComputeRequestedMipRange(float2 virtualUv)
     range.level = mipLevel;
     range.lowerMip = lowerMip;
     range.upperMip = upperMip;
-    range.blend = upperMip == lowerMip ? 0.0 : saturate(mipLevel - (float)lowerMip);
+    float blend = upperMip == lowerMip ? 0.0 : saturate(mipLevel - (float)lowerMip);
+    if (blend <= 1e-4)
+    {
+        range.upperMip = lowerMip;
+        blend = 0.0;
+    }
+    else if (blend >= 1.0 - 1e-4)
+    {
+        range.lowerMip = upperMip;
+        blend = 0.0;
+    }
+    range.blend = blend;
     return range;
 }
 
@@ -223,7 +237,18 @@ VTMipRange VTComputeRequestedMipRangeGrad(
     range.level = mipLevel;
     range.lowerMip = lowerMip;
     range.upperMip = upperMip;
-    range.blend = upperMip == lowerMip ? 0.0 : saturate(mipLevel - (float)lowerMip);
+    float blend = upperMip == lowerMip ? 0.0 : saturate(mipLevel - (float)lowerMip);
+    if (blend <= 1e-4)
+    {
+        range.upperMip = lowerMip;
+        blend = 0.0;
+    }
+    else if (blend >= 1.0 - 1e-4)
+    {
+        range.lowerMip = upperMip;
+        blend = 0.0;
+    }
+    range.blend = blend;
     return range;
 }
 
@@ -251,40 +276,37 @@ VTResolvedAddress VTResolveAddress(float2 virtualUv, uint requestedMip)
 uint VTGetPhysicalGroupLayerCount(uint physicalGroup)
 {
     uint clampedGroup = min(physicalGroup, 3u);
-    if (clampedGroup == 0u)
-        return max((uint)VT_PHYSICAL_GROUP0_LAYER_COUNT, 1u);
-    if (clampedGroup == 1u)
-        return max((uint)VT_PHYSICAL_GROUP1_LAYER_COUNT, 1u);
-    if (clampedGroup == 2u)
-        return max((uint)VT_PHYSICAL_GROUP2_LAYER_COUNT, 1u);
-
-    return max((uint)VT_PHYSICAL_GROUP3_LAYER_COUNT, 1u);
+    return max((uint)(int)_VTSpaceParams[20u + clampedGroup], 1u);
 }
 
 uint VTGetLayerPhysicalGroup(uint layerIndex)
 {
     uint clampedLayer = min(layerIndex, 3u);
-    if (clampedLayer == 0u)
-        return (uint)max(VT_LAYER0_PHYSICAL_GROUP, 0);
-    if (clampedLayer == 1u)
-        return (uint)max(VT_LAYER1_PHYSICAL_GROUP, 0);
-    if (clampedLayer == 2u)
-        return (uint)max(VT_LAYER2_PHYSICAL_GROUP, 0);
-
-    return (uint)max(VT_LAYER3_PHYSICAL_GROUP, 0);
+    return (uint)max((int)_VTSpaceParams[24u + clampedLayer], 0);
 }
 
 uint VTGetLayerPhysicalLayer(uint layerIndex)
 {
     uint clampedLayer = min(layerIndex, 3u);
-    if (clampedLayer == 0u)
-        return (uint)max(VT_LAYER0_PHYSICAL_LAYER, 0);
-    if (clampedLayer == 1u)
-        return (uint)max(VT_LAYER1_PHYSICAL_LAYER, 0);
-    if (clampedLayer == 2u)
-        return (uint)max(VT_LAYER2_PHYSICAL_LAYER, 0);
+    return (uint)max((int)_VTSpaceParams[28u + clampedLayer], 0);
+}
 
-    return (uint)max(VT_LAYER3_PHYSICAL_LAYER, 0);
+float2 VTComputePageLocalPhysicalUv(float2 virtualUv, uint resolvedMip)
+{
+    uint2 resolvedPageCoord = VTGetPageCoord(virtualUv, resolvedMip);
+    float2 localUv = VTComputePageLocalUv(virtualUv, resolvedMip, resolvedPageCoord);
+    // Hardware texture filtering already applies the half-texel center convention.
+    // Address page edges on the gutter boundary so bilinear sampling spans baked borders.
+    float2 texelCoord = localUv * (float)VT_PAGE_SIZE + (float)VT_BORDER_SIZE;
+    return texelCoord * rcp(max((float)VT_PHYSICAL_PAGE_SIZE, 1.0));
+}
+
+float2 VTComputeResolvedTexelGradient(float2 virtualUvGradient, uint resolvedMip)
+{
+    float2 pageCount = float2(
+        VTGetPageCount((uint)VT_VIRTUAL_PAGE_COUNT_X, resolvedMip),
+        VTGetPageCount((uint)VT_VIRTUAL_PAGE_COUNT_Y, resolvedMip));
+    return virtualUvGradient * pageCount * (float)VT_PAGE_SIZE;
 }
 
 float3 VTComputePhysicalUVWLayer(float2 virtualUv, VTResolvedAddress resolved, uint layerIndex)
@@ -292,12 +314,7 @@ float3 VTComputePhysicalUVWLayer(float2 virtualUv, VTResolvedAddress resolved, u
     if (!resolved.valid)
         return float3(0.0, 0.0, 0.0);
 
-    uint2 resolvedPageCoord = VTGetPageCoord(virtualUv, resolved.resolvedMip);
-    float2 localUv = VTComputePageLocalUv(virtualUv, resolved.resolvedMip, resolvedPageCoord);
-    // Hardware texture filtering already applies the half-texel center convention.
-    // Address page edges on the gutter boundary so bilinear sampling spans baked borders.
-    float2 texelCoord = localUv * VT_PAGE_SIZE + VT_BORDER_SIZE;
-    float2 physicalUv = texelCoord / max((float)VT_PHYSICAL_PAGE_SIZE, 1.0);
+    float2 physicalUv = VTComputePageLocalPhysicalUv(virtualUv, resolved.resolvedMip);
     uint physicalGroup = VTGetLayerPhysicalGroup(layerIndex);
     uint groupLayerCount = VTGetPhysicalGroupLayerCount(physicalGroup);
     uint physicalLayer = min(VTGetLayerPhysicalLayer(layerIndex), groupLayerCount - 1u);
@@ -316,53 +333,88 @@ float2 VTComputePhysicalAtlasUv(float3 uvw, uint2 atlasDimensions)
     return atlasTexelCoord / max(float2(atlasDimensions), float2(1.0, 1.0));
 }
 
+float2 VTComputePhysicalAtlasUvFast(float2 physicalUv, uint tileIndex, float4 cacheParams)
+{
+    float physicalPageSize = max((float)VT_PHYSICAL_PAGE_SIZE, 1.0);
+    uint tileCountX = max((uint)cacheParams.z, 1u);
+    uint tileY = (uint)((float)tileIndex * cacheParams.w);
+    if ((tileY + 1u) * tileCountX <= tileIndex)
+        tileY++;
+    uint tileX = tileIndex - tileY * tileCountX;
+    float2 atlasTexelCoord = (float2((float)tileX, (float)tileY) + saturate(physicalUv)) * physicalPageSize;
+    return atlasTexelCoord * cacheParams.xy;
+}
+
 float2 VTComputePhysicalAtlasGradient(
     float2 virtualUvGradient,
     uint resolvedMip,
     uint2 atlasDimensions)
 {
-    float2 pageCount = float2(
-        VTGetPageCount((uint)VT_VIRTUAL_PAGE_COUNT_X, resolvedMip),
-        VTGetPageCount((uint)VT_VIRTUAL_PAGE_COUNT_Y, resolvedMip));
-    return virtualUvGradient
-        * pageCount
-        * (float)VT_PAGE_SIZE
+    return VTComputeResolvedTexelGradient(virtualUvGradient, resolvedMip)
         / max(float2(atlasDimensions), float2(1.0, 1.0));
+}
+
+float4 VTSamplePhysicalCacheGroupPreparedLod0(
+    uint physicalGroup,
+    float2 physicalUv,
+    uint physicalSlice)
+{
+    uint clampedGroup = min(physicalGroup, 3u);
+    float4 cacheParams = _VTPhysicalCacheParams[clampedGroup];
+    float2 atlasUv;
+    if (cacheParams.z > 0.0)
+    {
+        atlasUv = VTComputePhysicalAtlasUvFast(physicalUv, physicalSlice, cacheParams);
+    }
+    else
+    {
+        uint width = 1u;
+        uint height = 1u;
+        if (clampedGroup == 1u)
+            _VTPhysicalCache1.GetDimensions(width, height);
+        else if (clampedGroup == 2u)
+            _VTPhysicalCache2.GetDimensions(width, height);
+        else if (clampedGroup == 3u)
+            _VTPhysicalCache3.GetDimensions(width, height);
+        else
+            _VTPhysicalCache.GetDimensions(width, height);
+        atlasUv = VTComputePhysicalAtlasUv(float3(physicalUv, (float)physicalSlice), uint2(width, height));
+    }
+
+    if (clampedGroup == 1u)
+        return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache1, sampler_VTPhysicalCache, atlasUv, 0.0);
+    if (clampedGroup == 2u)
+        return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache2, sampler_VTPhysicalCache, atlasUv, 0.0);
+    if (clampedGroup == 3u)
+        return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache3, sampler_VTPhysicalCache, atlasUv, 0.0);
+    return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache, sampler_VTPhysicalCache, atlasUv, 0.0);
 }
 
 float4 VTSamplePhysicalCacheGroup(uint physicalGroup, float3 uvw)
 {
-    uint clampedGroup = min(physicalGroup, 3u);
-    if (clampedGroup == 1u)
-    {
-        uint width;
-        uint height;
-        _VTPhysicalCache1.GetDimensions(width, height);
-        float2 atlasUv = VTComputePhysicalAtlasUv(uvw, uint2(width, height));
-        return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache1, sampler_VTPhysicalCache, atlasUv, 0.0);
-    }
-    if (clampedGroup == 2u)
-    {
-        uint width;
-        uint height;
-        _VTPhysicalCache2.GetDimensions(width, height);
-        float2 atlasUv = VTComputePhysicalAtlasUv(uvw, uint2(width, height));
-        return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache2, sampler_VTPhysicalCache, atlasUv, 0.0);
-    }
-    if (clampedGroup == 3u)
-    {
-        uint width;
-        uint height;
-        _VTPhysicalCache3.GetDimensions(width, height);
-        float2 atlasUv = VTComputePhysicalAtlasUv(uvw, uint2(width, height));
-        return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache3, sampler_VTPhysicalCache, atlasUv, 0.0);
-    }
+    return VTSamplePhysicalCacheGroupPreparedLod0(physicalGroup, uvw.xy, (uint)max(uvw.z, 0.0));
+}
 
-    uint width;
-    uint height;
-    _VTPhysicalCache.GetDimensions(width, height);
-    float2 atlasUv = VTComputePhysicalAtlasUv(uvw, uint2(width, height));
-    return SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache, sampler_VTPhysicalCache, atlasUv, 0.0);
+float4 VTSamplePhysicalCacheGroupGradPrepared(
+    uint physicalGroup,
+    float2 physicalUv,
+    uint physicalSlice,
+    float2 texelDdx,
+    float2 texelDdy)
+{
+    uint clampedGroup = min(physicalGroup, 3u);
+    float4 cacheParams = _VTPhysicalCacheParams[clampedGroup];
+    float2 atlasUv = VTComputePhysicalAtlasUvFast(physicalUv, physicalSlice, cacheParams);
+    float2 atlasDdx = texelDdx * cacheParams.xy;
+    float2 atlasDdy = texelDdy * cacheParams.xy;
+
+    if (clampedGroup == 1u)
+        return _VTPhysicalCache1.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
+    if (clampedGroup == 2u)
+        return _VTPhysicalCache2.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
+    if (clampedGroup == 3u)
+        return _VTPhysicalCache3.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
+    return _VTPhysicalCache.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
 }
 
 float4 VTSamplePhysicalCacheGroupGrad(
@@ -373,47 +425,41 @@ float4 VTSamplePhysicalCacheGroupGrad(
     uint resolvedMip)
 {
     uint clampedGroup = min(physicalGroup, 3u);
-    if (clampedGroup == 1u)
+    float4 cacheParams = _VTPhysicalCacheParams[clampedGroup];
+    float2 texelDdx = VTComputeResolvedTexelGradient(virtualUvDdx, resolvedMip);
+    float2 texelDdy = VTComputeResolvedTexelGradient(virtualUvDdy, resolvedMip);
+    if (cacheParams.z > 0.0)
     {
-        uint width;
-        uint height;
-        _VTPhysicalCache1.GetDimensions(width, height);
-        uint2 dimensions = uint2(width, height);
-        float2 atlasUv = VTComputePhysicalAtlasUv(uvw, dimensions);
-        float2 atlasDdx = VTComputePhysicalAtlasGradient(virtualUvDdx, resolvedMip, dimensions);
-        float2 atlasDdy = VTComputePhysicalAtlasGradient(virtualUvDdy, resolvedMip, dimensions);
-        return _VTPhysicalCache1.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
-    }
-    if (clampedGroup == 2u)
-    {
-        uint width;
-        uint height;
-        _VTPhysicalCache2.GetDimensions(width, height);
-        uint2 dimensions = uint2(width, height);
-        float2 atlasUv = VTComputePhysicalAtlasUv(uvw, dimensions);
-        float2 atlasDdx = VTComputePhysicalAtlasGradient(virtualUvDdx, resolvedMip, dimensions);
-        float2 atlasDdy = VTComputePhysicalAtlasGradient(virtualUvDdy, resolvedMip, dimensions);
-        return _VTPhysicalCache2.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
-    }
-    if (clampedGroup == 3u)
-    {
-        uint width;
-        uint height;
-        _VTPhysicalCache3.GetDimensions(width, height);
-        uint2 dimensions = uint2(width, height);
-        float2 atlasUv = VTComputePhysicalAtlasUv(uvw, dimensions);
-        float2 atlasDdx = VTComputePhysicalAtlasGradient(virtualUvDdx, resolvedMip, dimensions);
-        float2 atlasDdy = VTComputePhysicalAtlasGradient(virtualUvDdy, resolvedMip, dimensions);
-        return _VTPhysicalCache3.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
+        return VTSamplePhysicalCacheGroupGradPrepared(
+            clampedGroup,
+            uvw.xy,
+            (uint)max(uvw.z, 0.0),
+            texelDdx,
+            texelDdy);
     }
 
-    uint width;
-    uint height;
-    _VTPhysicalCache.GetDimensions(width, height);
+    uint width = 1u;
+    uint height = 1u;
+    if (clampedGroup == 1u)
+        _VTPhysicalCache1.GetDimensions(width, height);
+    else if (clampedGroup == 2u)
+        _VTPhysicalCache2.GetDimensions(width, height);
+    else if (clampedGroup == 3u)
+        _VTPhysicalCache3.GetDimensions(width, height);
+    else
+        _VTPhysicalCache.GetDimensions(width, height);
     uint2 dimensions = uint2(width, height);
+    float2 invDims = rcp(max(float2(dimensions), float2(1.0, 1.0)));
     float2 atlasUv = VTComputePhysicalAtlasUv(uvw, dimensions);
-    float2 atlasDdx = VTComputePhysicalAtlasGradient(virtualUvDdx, resolvedMip, dimensions);
-    float2 atlasDdy = VTComputePhysicalAtlasGradient(virtualUvDdy, resolvedMip, dimensions);
+    float2 atlasDdx = texelDdx * invDims;
+    float2 atlasDdy = texelDdy * invDims;
+
+    if (clampedGroup == 1u)
+        return _VTPhysicalCache1.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
+    if (clampedGroup == 2u)
+        return _VTPhysicalCache2.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
+    if (clampedGroup == 3u)
+        return _VTPhysicalCache3.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
     return _VTPhysicalCache.SampleGrad(sampler_VTPhysicalCache, atlasUv, atlasDdx, atlasDdy);
 }
 
@@ -439,14 +485,7 @@ float4 VTGetLayerFallback(uint layerIndex)
 int VTGetLayerSRGB(uint layerIndex)
 {
     uint clampedLayer = min(layerIndex, 3u);
-    if (clampedLayer == 0u)
-        return VT_LAYER0_SRGB;
-    if (clampedLayer == 1u)
-        return VT_LAYER1_SRGB;
-    if (clampedLayer == 2u)
-        return VT_LAYER2_SRGB;
-
-    return VT_LAYER3_SRGB;
+    return (int)_VTSpaceParams[16u + clampedLayer];
 }
 
 uint VTGetLayerEncoding(uint layerIndex)
@@ -547,6 +586,28 @@ VTResolvedAddress VTFindStableTransitionAncestor(
         {
             break;
         }
+    }
+
+    return ancestor;
+}
+
+VTResolvedAddress VTResolveTransitionedAddress(
+    float2 virtualUv,
+    VTResolvedAddress resolved)
+{
+    if (!resolved.valid
+        || resolved.locked
+        || resolved.transitionPhase >= VT_PAGE_TABLE_TRANSITION_PHASE_MASK)
+    {
+        return resolved;
+    }
+
+    VTResolvedAddress ancestor = VTFindStableTransitionAncestor(virtualUv, resolved);
+    if (!ancestor.valid
+        || (ancestor.physicalPageId == resolved.physicalPageId
+            && ancestor.resolvedMip == resolved.resolvedMip))
+    {
+        return resolved;
     }
 
     return ancestor;
@@ -850,6 +911,9 @@ void VTAccumulateCompactedFeedback(uint outputIndex, bool residentAccess)
 #if defined(VIVID_VT_ENABLE_FEEDBACK_RW)
     if (residentAccess)
     {
+        if (_VTFeedbackRequests[outputIndex].w != 0u)
+            return;
+
         uint previousResidentAccess = 0u;
         InterlockedCompareExchange(
             _VTFeedbackRequests[outputIndex].w,
@@ -904,13 +968,24 @@ void VTWriteCompactedFeedback(uint2 key, bool residentAccess)
         if (state == epoch)
         {
             DeviceMemoryBarrier();
-            if (all(_VTFeedbackResidentHash[slot].xy == key))
+            uint4 entry = _VTFeedbackResidentHash[slot];
+            if (all(entry.xy == key))
             {
-                uint outputIndexPlusOne = _VTFeedbackResidentHash[slot].w;
-                if (outputIndexPlusOne == VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL)
+                uint rawW = entry.w;
+                if (rawW == VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL)
+                {
                     VTRecordFeedbackOverflow(residentAccess);
-                else if (outputIndexPlusOne > 0u)
-                    VTAccumulateCompactedFeedback(outputIndexPlusOne - 1u, residentAccess);
+                }
+                else if (residentAccess && (rawW & VT_FEEDBACK_HASH_RESIDENT_PUBLISHED_BIT) != 0u)
+                {
+                    return;
+                }
+                else
+                {
+                    uint outputIndexPlusOne = rawW & VT_FEEDBACK_HASH_OUTPUT_INDEX_MASK;
+                    if (outputIndexPlusOne > 0u)
+                        VTAccumulateCompactedFeedback(outputIndexPlusOne - 1u, residentAccess);
+                }
                 return;
             }
 
@@ -954,7 +1029,10 @@ void VTWriteCompactedFeedback(uint2 key, bool residentAccess)
                     residentAccess ? 0u : 1u,
                     residentAccess ? 1u : 0u);
             }
-            _VTFeedbackResidentHash[slot].w = outputIndexPlusOne;
+            uint encodedOutputW = outputIndexPlusOne == VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL
+                ? VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL
+                : (outputIndexPlusOne | (residentAccess ? VT_FEEDBACK_HASH_RESIDENT_PUBLISHED_BIT : 0u));
+            _VTFeedbackResidentHash[slot].w = encodedOutputW;
             DeviceMemoryBarrier();
             uint publishedState = 0u;
             InterlockedCompareExchange(
@@ -990,17 +1068,25 @@ void VTWriteCompactedFeedback(uint2 key, bool residentAccess)
         // keep every fault through a fallback record rather than risking a lock-dependent
         // loss. CPU aggregation removes these rare duplicates.
         DeviceMemoryBarrier();
-        uint resolvedState = _VTFeedbackResidentHash[slot].z;
-        if (resolvedState == epoch)
+        uint4 resolvedEntry = _VTFeedbackResidentHash[slot];
+        if (resolvedEntry.z == epoch)
         {
-            if (all(_VTFeedbackResidentHash[slot].xy == key))
+            if (all(resolvedEntry.xy == key))
             {
-                uint outputIndexPlusOne = _VTFeedbackResidentHash[slot].w;
-                if (outputIndexPlusOne == VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL)
-                    VTRecordFeedbackOverflow(residentAccess);
-                else if (outputIndexPlusOne > 0u)
+                uint rawW = resolvedEntry.w;
+                if (rawW == VT_FEEDBACK_OUTPUT_OVERFLOW_SENTINEL)
                 {
-                    VTAccumulateCompactedFeedback(outputIndexPlusOne - 1u, residentAccess);
+                    VTRecordFeedbackOverflow(residentAccess);
+                }
+                else if (residentAccess && (rawW & VT_FEEDBACK_HASH_RESIDENT_PUBLISHED_BIT) != 0u)
+                {
+                    return;
+                }
+                else
+                {
+                    uint outputIndexPlusOne = rawW & VT_FEEDBACK_HASH_OUTPUT_INDEX_MASK;
+                    if (outputIndexPlusOne > 0u)
+                        VTAccumulateCompactedFeedback(outputIndexPlusOne - 1u, residentAccess);
                 }
                 return;
             }
@@ -1056,6 +1142,13 @@ void VTWriteFeedbackRequest(float2 virtualUv, uint clampedMip, bool deduplicateR
 #if defined(VIVID_VT_ENABLE_FEEDBACK_RW)
     uint2 pageCoord = VTGetPageCoord(virtualUv, clampedMip);
     uint2 key = VTEncodeFeedbackKey(pageCoord, clampedMip);
+#if defined(VIVID_VT_ENABLE_FEEDBACK_WAVE_OPS)
+    uint2 firstKey = WaveReadLaneFirst(key);
+    bool firstIsResident = WaveReadLaneFirst(deduplicateResidentAccess);
+    bool matchesFirstResident = firstIsResident && deduplicateResidentAccess && all(key == firstKey);
+    if (matchesFirstResident && !WaveIsFirstLane())
+        return;
+#endif
     VTWriteCompactedFeedback(key, deduplicateResidentAccess);
 #endif
 }
@@ -1111,6 +1204,33 @@ void VTWriteAccessFeedback(
 void VTWriteResolvedSampleStatusWeighted(uint sampleRate, VTResolvedAddress resolved)
 {
 #if defined(VIVID_VT_ENABLE_FEEDBACK_RW)
+#if defined(VIVID_VT_ENABLE_FEEDBACK_WAVE_OPS)
+    uint waveResolved = WaveActiveSum(sampleRate);
+    uint waveFallback = WaveActiveSum(resolved.fallback ? sampleRate : 0u);
+    uint waveResidentFallback = WaveActiveSum((resolved.fallback && resolved.resident) ? sampleRate : 0u);
+    if (WaveIsFirstLane())
+    {
+        uint prev = 0u;
+        InterlockedAdd(
+            _VTFeedbackCounter[VT_FEEDBACK_WEIGHTED_RESOLVED_SAMPLE_COUNTER_INDEX],
+            waveResolved,
+            prev);
+        if (waveFallback > 0u)
+        {
+            InterlockedAdd(
+                _VTFeedbackCounter[VT_FEEDBACK_FALLBACK_SAMPLE_COUNTER_INDEX],
+                waveFallback,
+                prev);
+        }
+        if (waveResidentFallback > 0u)
+        {
+            InterlockedAdd(
+                _VTFeedbackCounter[VT_FEEDBACK_RESIDENT_FALLBACK_COUNTER_INDEX],
+                waveResidentFallback,
+                prev);
+        }
+    }
+#else
     uint previousResolvedSampleCount = 0u;
     InterlockedAdd(
         _VTFeedbackCounter[VT_FEEDBACK_WEIGHTED_RESOLVED_SAMPLE_COUNTER_INDEX],
@@ -1133,6 +1253,7 @@ void VTWriteResolvedSampleStatusWeighted(uint sampleRate, VTResolvedAddress reso
             sampleRate,
             previousResidentFallbackSampleCount);
     }
+#endif
 #endif
 }
 

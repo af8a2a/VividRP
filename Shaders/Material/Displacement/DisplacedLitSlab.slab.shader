@@ -216,12 +216,21 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
         float2 baseUv = ctx.uv0 * baseMapST.xy + baseMapST.zw;
 
         float4 heightST = VIVID_SLAB_PARAM(ctx, _HeightMap_ST);
-        float2 heightSrcUv = VIVID_SLAB_PARAM(ctx, _UseUV1ForHeight) > 0.5f ? ctx.uv1 : ctx.uv0;
+        float2 heightSrcUv = ctx.uv0;
+        UNITY_BRANCH
+        if (VIVID_SLAB_PARAM(ctx, _UseUV1ForHeight) > 0.5f)
+            heightSrcUv = ctx.uv1;
         float2 heightUv = heightSrcUv * heightST.xy + heightST.zw;
 
-        float4 baseSample = VIVID_SLAB_SAMPLE_TEX2D(ctx, _BaseMap, baseUv);
-        float4 packedNormal = VIVID_SLAB_SAMPLE_TEX2D(ctx, _BumpMap, baseUv);
-        float heightSample = VIVID_SLAB_SAMPLE_TEX2D(ctx, _HeightMap, heightUv).r;
+        float4 baseSample;
+        float4 packedNormal;
+        float4 heightSampleVec;
+        VIVID_SLAB_SAMPLE_TEX2D_TRIPLET(
+            ctx,
+            _BaseMap, baseUv, baseSample,
+            _BumpMap, baseUv, packedNormal,
+            _HeightMap, heightUv, heightSampleVec);
+        float heightSample = heightSampleVec.r;
 
         float3 baseTint = saturate(VIVID_SLAB_PARAM(ctx, _BaseColor).rgb);
         float bumpScale = clamp(VIVID_SLAB_PARAM(ctx, _BumpScale), 0.0f, 2.0f);
@@ -277,15 +286,18 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
         {
             float uvStep = sqrt(max(uvFootprintSq, 1e-10f));
             float grainFade1 = saturate(1.0f - uvStep * 110.0f);
-            float grainFade2 = saturate(1.0f - uvStep * 260.0f);
-            float3 g1 = VividDisplacedSoilNoiseDeriv(baseUv * 72.0f) * grainFade1;
-            float3 g2 = VividDisplacedSoilNoiseDeriv(baseUv * 185.0f) * grainFade2;
-            float grainVal = (g1.x - 0.5f * grainFade1) * 0.65f + (g2.x - 0.5f * grainFade2) * 0.35f;
-            float2 grainGrad = (g1.yz * 0.65f + g2.yz * 0.35f) * (creviceMicroGrain * creviceMask * 0.24f);
+            if (grainFade1 > 0.0f)
+            {
+                float grainFade2 = saturate(1.0f - uvStep * 260.0f);
+                float3 g1 = VividDisplacedSoilNoiseDeriv(baseUv * 72.0f) * grainFade1;
+                float3 g2 = grainFade2 > 0.0f ? (VividDisplacedSoilNoiseDeriv(baseUv * 185.0f) * grainFade2) : 0.0f.xxx;
+                float grainVal = (g1.x - 0.5f * grainFade1) * 0.65f + (g2.x - 0.5f * grainFade2) * 0.35f;
+                float2 grainGrad = (g1.yz * 0.65f + g2.yz * 0.35f) * (creviceMicroGrain * creviceMask * 0.24f);
 
-            albedo = saturate(albedo * (1.0f + grainVal * creviceMicroGrain * creviceMask * 0.26f));
-            worldN = SafeNormalize(worldN - T * grainGrad.x - B * grainGrad.y);
-            roughness = saturate(roughness + abs(grainVal) * creviceMicroGrain * creviceMask * 0.08f);
+                albedo = saturate(albedo * (1.0f + grainVal * creviceMicroGrain * creviceMask * 0.26f));
+                worldN = SafeNormalize(worldN - T * grainGrad.x - B * grainGrad.y);
+                roughness = saturate(roughness + abs(grainVal) * creviceMicroGrain * creviceMask * 0.08f);
+            }
         }
 
         // Optional crevice rain puddles (off by default when _PuddleLevel == 0)

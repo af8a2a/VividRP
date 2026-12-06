@@ -132,6 +132,8 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             properties.SetInt(VirtualTextureShaderIDs._VTDebugMode, (int) VirtualTextureDebugMode.None);
         }
 
+        private static readonly Vector4[] s_PropertyBlockPhysicalCacheParams = new Vector4[4];
+
         private static void BindPhysicalCaches(
             MaterialPropertyBlock properties,
             in VirtualTextureSpaceBinding binding)
@@ -139,13 +141,31 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             Texture2D fallback = binding.PhysicalCache;
             var physicalCaches = binding.PhysicalCaches;
             int[] shaderIds = VirtualTextureShaderIDs.PhysicalCaches;
+            int physicalPageSize = Mathf.Max(binding.ShaderParams.PhysicalPageSize, 1);
             for (int physicalGroup = 0; physicalGroup < shaderIds.Length; physicalGroup++)
             {
                 Texture2D cache = physicalCaches != null && physicalGroup < physicalCaches.Count
                     ? physicalCaches[physicalGroup]
                     : null;
-                properties.SetTexture(shaderIds[physicalGroup], cache != null ? cache : fallback);
+                Texture2D resolved = cache != null ? cache : fallback;
+                properties.SetTexture(shaderIds[physicalGroup], resolved);
+                if (resolved != null && resolved.width > 0 && resolved.height > 0)
+                {
+                    int tileCountX = Mathf.Max(resolved.width / physicalPageSize, 1);
+                    s_PropertyBlockPhysicalCacheParams[physicalGroup] = new Vector4(
+                        1.0f / resolved.width,
+                        1.0f / resolved.height,
+                        tileCountX,
+                        1.0f / tileCountX);
+                }
+                else
+                {
+                    s_PropertyBlockPhysicalCacheParams[physicalGroup] = Vector4.zero;
+                }
             }
+            properties.SetVectorArray(
+                VirtualTextureShaderIDs._VTPhysicalCacheParams,
+                s_PropertyBlockPhysicalCacheParams);
         }
 
         private static void CopyMipOffsets(int[] source, float[] destination)

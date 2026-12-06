@@ -72,6 +72,7 @@ namespace VividRP.Runtime
         public const string LumenSpecularReflectionName = "Vivid.Frame.LumenSpecularReflection";
         public const string DebugViewOutputName = "Vivid.Frame.DebugViewOutput";
         public const string SceneColorPrePostProcessName = "Vivid.Frame.SceneColorPrePostProcess";
+        public const string OpaqueDepthTextureName = "Vivid.Frame.OpaqueDepthTexture";
         public const string ClusteredLightGridName = "Vivid.Frame.ClusteredLightGrid";
         public const string ClusteredDecalGridName = "Vivid.Frame.ClusteredDecalGrid";
         public const string VirtualShadowMapLocalMaskName = "Vivid.Frame.VirtualShadowMapLocalMask";
@@ -96,6 +97,9 @@ namespace VividRP.Runtime
 
         public static readonly FrameResourceSlotId SceneColorPrePostProcess =
             FrameResourceSlotId.Create(SceneColorPrePostProcessName);
+
+        public static readonly FrameResourceSlotId OpaqueDepthTexture =
+            FrameResourceSlotId.Create(OpaqueDepthTextureName);
     }
 
     /// <summary>

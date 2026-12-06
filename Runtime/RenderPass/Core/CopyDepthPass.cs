@@ -19,6 +19,8 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Name = "DepthTexture", Access = AccessFlags.Write)]
         private RenderGraphTexture m_DepthTexture;
 
+        internal RenderGraphTexture DepthTexture => m_DepthTexture;
+
         private readonly int[] m_DstOffsetAndSize = new int[4];
 
         private ComputeShader m_ComputeShader;

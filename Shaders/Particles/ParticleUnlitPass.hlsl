@@ -1,20 +1,7 @@
 #ifndef VIVIDRP_PARTICLE_UNLIT_PASS_INCLUDED
 #define VIVIDRP_PARTICLE_UNLIT_PASS_INCLUDED
 
-#include "Packages/com.vivid.render-pipelines/Shaders/Particles/ParticleCommon.hlsl"
-
-CBUFFER_START(UnityPerMaterial)
-    float4 _UnlitColor;
-    float4 _UnlitColorMap_ST;
-    float4 _EmissionColor;
-    float4 _EmissionMap_ST;
-    VIVID_PARTICLE_COMMON_CBUFFER_FIELDS
-CBUFFER_END
-
-TEXTURE2D(_UnlitColorMap);
-SAMPLER(sampler_UnlitColorMap);
-TEXTURE2D(_EmissionMap);
-SAMPLER(sampler_EmissionMap);
+#include "Packages/com.vivid.render-pipelines/Shaders/Particles/ParticleUnlitVfx.hlsl"
 
 VIVID_PARTICLE_DECLARE_DOTS_INSTANCING()
 VIVID_PARTICLE_DEFINE_LOADERS()
@@ -40,30 +27,10 @@ struct Varyings
     float4 positionCSNoJitter : TEXCOORD4;
     float4 previousPositionCSNoJitter : TEXCOORD5;
     float motionMode : TEXCOORD6;
+    float4 customData1 : TEXCOORD7;
     UNITY_VERTEX_INPUT_INSTANCE_ID
     UNITY_VERTEX_OUTPUT_STEREO
 };
-
-float2 TransformParticleUnlitUV(float2 uv)
-{
-    return uv * _UnlitColorMap_ST.xy + _UnlitColorMap_ST.zw;
-}
-
-float4 SampleParticleUnlitColor(float2 uv)
-{
-    float4 colorSample = SAMPLE_TEXTURE2D(_UnlitColorMap, sampler_UnlitColorMap, uv);
-    float alpha = lerp(_AlphaRemapMin, _AlphaRemapMax, colorSample.a) * _UnlitColor.a;
-    return float4(colorSample.rgb * _UnlitColor.rgb, alpha);
-}
-
-float3 SampleParticleUnlitEmission(float2 uv)
-{
-    if (all(_EmissionColor.rgb <= 0.0))
-        return 0.0;
-
-    float2 emissionUV = uv * _EmissionMap_ST.xy + _EmissionMap_ST.zw;
-    return max(_EmissionColor.rgb * SAMPLE_TEXTURE2D(_EmissionMap, sampler_EmissionMap, emissionUV).rgb, 0.0);
-}
 
 void ApplyParticleUnlitAlphaClip(float alpha)
 {
@@ -92,9 +59,10 @@ Varyings Vert(Attributes input)
 
     output.particleVisible = geom.visible;
     output.instanceColor = particle.instanceColor;
-    output.uv = TransformParticleUnlitUV(geom.uv);
+    output.uv = geom.uv;
     output.positionWS = geom.positionRWS;
     output.motionMode = geom.motionMode;
+    output.customData1 = particle.customData1;
 
     if (geom.visible <= 0.0)
     {
@@ -119,24 +87,25 @@ float4 Frag(Varyings input) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
     clip(input.particleVisible - 0.5);
-    float4 color = SampleParticleUnlitColor(input.uv) * input.instanceColor;
-    ApplyParticleUnlitAlphaClip(color.a);
+    VividParticleUnlitVfxResult vfx = VividEvaluateParticleUnlitVfx(
+        input.uv,
+        input.instanceColor,
+        input.customData1);
+    ApplyParticleUnlitAlphaClip(vfx.alpha);
 
     float softFade = VividEvaluateSoftParticleFade(
         input.positionCS,
         input.positionWS,
         _SoftParticlesEnabled,
         _SoftParticlesNearFadeDistance,
-        _SoftParticlesFarFadeDistance);
+        _SoftParticlesFarFadeDistance,
+        _SoftParticlesContrast);
 
-    bool isTransparent = _SurfaceType > 0.5;
-    bool isAdditive = isTransparent && _BlendMode > 1.5 && _BlendMode <= 2.5;
-    bool isPremultiply = isTransparent && _BlendMode > 0.5 && _BlendMode <= 1.5;
-
-    float alpha = color.a * softFade;
-    float3 linearRgb = color.rgb + SampleParticleUnlitEmission(input.uv) * input.instanceColor.rgb;
-    if (isAdditive || isPremultiply)
-        linearRgb *= softFade;
+    float alpha = vfx.alpha;
+    float3 linearRgb = vfx.rgb
+        + vfx.dissolveGlow
+        + VividSampleParticleUnlitEmission(input.uv, vfx.uvDistortion) * input.instanceColor.rgb;
+    VividApplySoftParticleBlend(linearRgb, alpha, softFade, _SurfaceType, _BlendMode);
 
     float3 finalRgb = VividApplyParticleExposureAndFog(
         linearRgb,
@@ -160,8 +129,11 @@ float4 FragShadow(Varyings input) : SV_Target
 {
     UNITY_SETUP_INSTANCE_ID(input);
     clip(input.particleVisible - 0.5);
-    float4 color = SampleParticleUnlitColor(input.uv) * input.instanceColor;
-    VividApplyParticleShadowAlpha(color.a, input.positionCS.xy, _SurfaceType, _AlphaCutoff, _ShadowOpacityScale);
+    VividParticleUnlitVfxResult vfx = VividEvaluateParticleUnlitVfx(
+        input.uv,
+        input.instanceColor,
+        input.customData1);
+    VividApplyParticleShadowAlpha(vfx.alpha, input.positionCS.xy, _SurfaceType, _AlphaCutoff, _ShadowOpacityScale);
 #if defined(VIVID_VSM_CASTER)
     VividWriteVSMDepth(input.positionCS);
 #else
@@ -176,8 +148,11 @@ float4 FragPicking(Varyings input) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
     clip(input.particleVisible - 0.5);
-    float4 color = SampleParticleUnlitColor(input.uv) * input.instanceColor;
-    ApplyParticleUnlitAlphaClip(color.a);
+    VividParticleUnlitVfxResult vfx = VividEvaluateParticleUnlitVfx(
+        input.uv,
+        input.instanceColor,
+        input.customData1);
+    ApplyParticleUnlitAlphaClip(vfx.alpha);
     return _SelectionID;
 }
 
@@ -187,8 +162,11 @@ float4 FragSceneSelection(Varyings input) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
     clip(input.particleVisible - 0.5);
-    float4 color = SampleParticleUnlitColor(input.uv) * input.instanceColor;
-    ApplyParticleUnlitAlphaClip(color.a);
+    VividParticleUnlitVfxResult vfx = VividEvaluateParticleUnlitVfx(
+        input.uv,
+        input.instanceColor,
+        input.customData1);
+    ApplyParticleUnlitAlphaClip(vfx.alpha);
     return float4(_ObjectId, _PassValue, 1.0, 1.0);
 }
 
@@ -198,8 +176,11 @@ float4 FragMotionVectors(Varyings input) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
     clip(input.particleVisible - 0.5);
-    float4 color = SampleParticleUnlitColor(input.uv) * input.instanceColor;
-    ApplyParticleUnlitAlphaClip(color.a);
+    VividParticleUnlitVfxResult vfx = VividEvaluateParticleUnlitVfx(
+        input.uv,
+        input.instanceColor,
+        input.customData1);
+    ApplyParticleUnlitAlphaClip(vfx.alpha);
     if (input.motionMode > 1.5)
         return 0.0;
 

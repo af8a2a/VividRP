@@ -8,9 +8,10 @@ using VividRP.Runtime.VirtualShadowMap;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
-    public class DrawObjectPass : RasterPass, IDynamicPassResourceLayout, IAllowGlobalStateModificationPass
+    public class DrawObjectPass : RasterPass, IDynamicPassResourceLayout, IAllowGlobalStateModificationPass, IRenderGraphPreparePass
     {
         public const int MaxColorAttachmentCount = 8;
+        private static readonly int OpaqueDepthTextureId = Shader.PropertyToID("_OpaqueDepthTexture");
 
         private readonly RenderGraphTexture m_DefaultColorTarget;
         private readonly RenderGraphTexture m_DefaultDepthTarget;
@@ -19,6 +20,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private VividShadowData m_ShadowData;
         private bool m_VsmWorldSamplePrepared;
         private TextureHandle m_VsmWorldPoolHandle;
+        private bool m_HasOpaqueDepth;
+        private TextureHandle m_OpaqueDepthHandle;
 
         [RenderGraphResource(
             Name = "RenderList",
@@ -194,6 +197,25 @@ namespace VividRP.Runtime.RenderPass.Core
                 this,
                 m_ShadowData,
                 out m_VsmWorldPoolHandle);
+            m_HasOpaqueDepth = false;
+            m_OpaqueDepthHandle = default;
+        }
+
+        public void PrepareRenderGraph(ContextContainer frameData)
+        {
+            m_HasOpaqueDepth = false;
+            m_OpaqueDepthHandle = default;
+
+            if (m_RenderList?.desc != null
+                && m_RenderList.desc.RenderQueueRange != RenderGraphRenderQueueRange.Opaque
+                && FrameResourceTable.TryGet(frameData, out var frameResources))
+            {
+                m_HasOpaqueDepth = frameResources.UseTextureSlotForPass(
+                    this,
+                    FrameResourceSlots.OpaqueDepthTexture,
+                    AccessFlags.Read,
+                    out m_OpaqueDepthHandle);
+            }
         }
 
         public override void Record(RasterPassContext context)
@@ -206,6 +228,11 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_ShadowData,
                 m_VsmWorldSamplePrepared,
                 m_VsmWorldPoolHandle);
+            context.cmd.SetGlobalTexture(
+                OpaqueDepthTextureId,
+                m_HasOpaqueDepth && m_OpaqueDepthHandle.IsValid()
+                    ? m_OpaqueDepthHandle
+                    : context.renderGraphContext.defaultResources.blackTexture);
             CoreUtils.DrawRendererList(context.cmd, m_RenderList);
         }
 

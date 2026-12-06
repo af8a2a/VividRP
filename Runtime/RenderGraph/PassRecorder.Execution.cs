@@ -1956,9 +1956,7 @@ namespace VividRP.Runtime
             var renderListCache = s_RecordGraphRenderListCache;
             var accelerationStructureCache = s_RecordGraphAccelerationStructureCache;
             var recordedPreImageEffectGizmos = false;
-            var frameResources = s_FrameData.Contains<FrameResourceTable>()
-                ? s_FrameData.Get<FrameResourceTable>()
-                : null;
+            var frameResources = FrameResourceTable.GetOrCreate(s_FrameData);
 
             using (RenderPassProfilingUtility.RecordRenderGraphRecordPassesMarker.Auto())
             {
@@ -2071,6 +2069,24 @@ namespace VividRP.Runtime
                             bufferCache,
                             renderListCache,
                             accelerationStructureCache);
+
+                        if (frameResources != null)
+                        {
+                            if (computePass is RenderPass.Core.CopyDepthPass copyDepthPass
+                                && copyDepthPass.DepthTexture != null
+                                && textureCache.TryGetValue(copyDepthPass.DepthTexture, out var copiedDepthHandle)
+                                && copiedDepthHandle.IsValid())
+                            {
+                                frameResources.PublishTexture(FrameResourceSlots.OpaqueDepthTexture, copiedDepthHandle);
+                            }
+                            else if (computePass is RenderPass.Core.HZBGeneratePass hzbPass
+                                && hzbPass.HzbTexture != null
+                                && textureCache.TryGetValue(hzbPass.HzbTexture, out var hzbDepthHandle)
+                                && hzbDepthHandle.IsValid())
+                            {
+                                frameResources.PublishTexture(FrameResourceSlots.OpaqueDepthTexture, hzbDepthHandle);
+                            }
+                        }
                     }
                     else if (pass is RasterPass rasterPass)
                     {

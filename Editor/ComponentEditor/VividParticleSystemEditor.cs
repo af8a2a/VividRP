@@ -15,6 +15,10 @@ namespace VividRP.Editor
         public float Radius;
         public Vector3 BoxSize;
         public float Angle;
+        public float DonutRadius;
+        public float Arc;
+        public float RadiusThickness;
+        public Mesh Mesh;
     }
 
     [Flags]
@@ -433,6 +437,11 @@ namespace VividRP.Editor
             if (enabled == null || shapeType == null || radius == null || boxSize == null || angle == null)
                 return false;
 
+            SerializedProperty donutRadius = FindRelative(shape, "m_DonutRadius");
+            SerializedProperty arc = FindRelative(shape, "m_Arc");
+            SerializedProperty radiusThickness = FindRelative(shape, "m_RadiusThickness");
+            SerializedProperty mesh = FindRelative(shape, "m_Mesh");
+
             data = new VividParticleShapeSceneData
             {
                 Enabled = enabled.boolValue,
@@ -440,6 +449,10 @@ namespace VividRP.Editor
                 Radius = ClampShapeRadius(radius.floatValue),
                 BoxSize = ClampShapeBoxSize(boxSize.vector3Value),
                 Angle = ClampShapeAngle(angle.floatValue),
+                DonutRadius = donutRadius != null ? Mathf.Max(0.01f, donutRadius.floatValue) : 0.2f,
+                Arc = arc != null ? Mathf.Clamp(arc.floatValue, 0.01f, 360.0f) : 360.0f,
+                RadiusThickness = radiusThickness != null ? Mathf.Clamp01(radiusThickness.floatValue) : 1.0f,
+                Mesh = mesh != null ? mesh.objectReferenceValue as Mesh : null,
             };
             return true;
         }
@@ -459,6 +472,10 @@ namespace VividRP.Editor
                 Radius = ClampShapeRadius(shape.radius),
                 BoxSize = ClampShapeBoxSize(shape.boxSize),
                 Angle = ClampShapeAngle(shape.angle),
+                DonutRadius = Mathf.Max(0.01f, shape.donutRadius),
+                Arc = Mathf.Clamp(shape.arc, 0.01f, 360.0f),
+                RadiusThickness = Mathf.Clamp01(shape.radiusThickness),
+                Mesh = shape.mesh,
             };
             return true;
         }
@@ -3375,7 +3392,6 @@ namespace VividRP.Editor
         private static readonly GUIContent s_ApplyTemplateLabel = EditorGUIUtility.TrTextContent("Apply Template");
         private static readonly GUIContent s_SaveTemplateLabel = EditorGUIUtility.TrTextContent("Save Template...");
         private static readonly Color s_ShapeHandleColor = new(0.24f, 0.72f, 1.0f, 0.9f);
-        private static readonly Color s_ShapeHandleColorBehind = new(0.24f, 0.72f, 1.0f, 0.25f);
         private SerializedProperty m_Asset;
         private SerializedProperty m_Shape;
 
@@ -3641,13 +3657,8 @@ namespace VividRP.Editor
             Color previousColor = Handles.color;
             using (new Handles.DrawingScope(s_ShapeHandleColor, matrix))
             {
-                Handles.zTest = CompareFunction.Greater;
-                Handles.color = s_ShapeHandleColorBehind;
-                DrawShapeWire(data);
-
                 Handles.zTest = CompareFunction.LessEqual;
                 Handles.color = s_ShapeHandleColor;
-                DrawShapeWire(data);
                 DrawShapeEditHandles(ref data);
             }
 
@@ -3655,46 +3666,38 @@ namespace VividRP.Editor
             Handles.zTest = previousZTest;
         }
 
-        private static void DrawShapeWire(VividParticleShapeSceneData data)
-        {
-            switch (data.ShapeType)
-            {
-                case VividParticleShapeType.Sphere:
-                    Handles.DrawWireDisc(Vector3.zero, Vector3.right, data.Radius);
-                    Handles.DrawWireDisc(Vector3.zero, Vector3.up, data.Radius);
-                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
-                    break;
-                case VividParticleShapeType.Box:
-                    Handles.DrawWireCube(Vector3.zero, data.BoxSize);
-                    break;
-                case VividParticleShapeType.Cone:
-                    DrawConeWire(data.Radius, data.Angle);
-                    break;
-                case VividParticleShapeType.Hemisphere:
-                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
-                    Handles.DrawWireArc(Vector3.zero, Vector3.up, Vector3.right, -180.0f, data.Radius);
-                    Handles.DrawWireArc(Vector3.zero, Vector3.right, Vector3.up, 180.0f, data.Radius);
-                    break;
-                case VividParticleShapeType.Circle:
-                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
-                    break;
-                case VividParticleShapeType.Edge:
-                    Handles.DrawLine(new Vector3(-data.Radius, 0.0f, 0.0f), new Vector3(data.Radius, 0.0f, 0.0f));
-                    break;
-                case VividParticleShapeType.Donut:
-                    Handles.DrawWireDisc(Vector3.zero, Vector3.forward, data.Radius);
-                    break;
-            }
-        }
-
         private static void DrawShapeEditHandles(ref VividParticleShapeSceneData data)
         {
             switch (data.ShapeType)
             {
                 case VividParticleShapeType.Sphere:
+                case VividParticleShapeType.Hemisphere:
+                case VividParticleShapeType.Circle:
+                case VividParticleShapeType.Donut:
                     data.Radius = VividParticleSystemEditorUtility.ClampShapeRadius(
-                        Handles.RadiusHandle(Quaternion.identity, Vector3.zero, data.Radius));
+                        Handles.RadiusHandle(Quaternion.identity, Vector3.zero, data.Radius, handlesOnly: true));
                     break;
+                case VividParticleShapeType.Edge:
+                {
+                    Vector3 rightPos = Vector3.right * data.Radius;
+                    Vector3 leftPos = Vector3.left * data.Radius;
+                    float rightSize = HandleUtility.GetHandleSize(rightPos) * 0.06f;
+                    float leftSize = HandleUtility.GetHandleSize(leftPos) * 0.06f;
+
+                    EditorGUI.BeginChangeCheck();
+                    Vector3 movedRight = Handles.Slider(rightPos, Vector3.right, rightSize, Handles.DotHandleCap, 0.0f);
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        data.Radius = VividParticleSystemEditorUtility.ClampShapeRadius(Mathf.Abs(movedRight.x));
+                        break;
+                    }
+
+                    EditorGUI.BeginChangeCheck();
+                    Vector3 movedLeft = Handles.Slider(leftPos, Vector3.left, leftSize, Handles.DotHandleCap, 0.0f);
+                    if (EditorGUI.EndChangeCheck())
+                        data.Radius = VividParticleSystemEditorUtility.ClampShapeRadius(Mathf.Abs(movedLeft.x));
+                    break;
+                }
                 case VividParticleShapeType.Box:
                     float handleSize = HandleUtility.GetHandleSize(Vector3.zero);
                     data.BoxSize = VividParticleSystemEditorUtility.ClampShapeBoxSize(
@@ -3702,7 +3705,7 @@ namespace VividRP.Editor
                     break;
                 case VividParticleShapeType.Cone:
                     data.Radius = VividParticleSystemEditorUtility.ClampShapeRadius(
-                        Handles.RadiusHandle(Quaternion.identity, Vector3.zero, data.Radius));
+                        Handles.RadiusHandle(Quaternion.identity, Vector3.zero, data.Radius, handlesOnly: true));
                     Vector3 angleHandlePosition = VividParticleSystemEditorUtility.GetConeAngleHandlePosition(
                         data.Radius,
                         data.Angle);
@@ -3715,30 +3718,10 @@ namespace VividRP.Editor
                         coneHandleSize,
                         Handles.DotHandleCap,
                         Vector2.zero);
-                    Handles.DrawLine(Vector3.zero, movedAngleHandlePosition);
+                    Handles.DrawLine(Vector3.right * data.Radius, movedAngleHandlePosition);
                     data.Angle = VividParticleSystemEditorUtility.GetConeAngleFromHandlePosition(movedAngleHandlePosition);
                     break;
             }
-        }
-
-        private static void DrawConeWire(float radius, float angle)
-        {
-            radius = VividParticleSystemEditorUtility.ClampShapeRadius(radius);
-            float length = VividParticleSystemEditorUtility.GetConePreviewLength(radius, angle);
-            float endRadius = Mathf.Tan(Mathf.Deg2Rad * VividParticleSystemEditorUtility.ClampShapeAngle(angle)) * length;
-            Handles.DrawWireDisc(Vector3.zero, Vector3.forward, radius);
-            Handles.DrawWireDisc(Vector3.forward * length, Vector3.forward, endRadius);
-
-            Vector3[] directions =
-            {
-                Vector3.right,
-                Vector3.left,
-                Vector3.up,
-                Vector3.down,
-            };
-
-            for (int index = 0; index < directions.Length; index++)
-                Handles.DrawLine(Vector3.zero, Vector3.forward * length + directions[index] * endRadius);
         }
     }
 

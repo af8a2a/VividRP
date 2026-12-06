@@ -683,17 +683,41 @@ VividParticleGeometry VividEvaluateParticleGeometry(
     return geom;
 }
 
+float VividLinearizeParticleDepth(float rawDepth)
+{
+    if (unity_OrthoParams.w > 0.5)
+    {
+#if UNITY_REVERSED_Z
+        return lerp(_ProjectionParams.y, _ProjectionParams.z, 1.0 - rawDepth);
+#else
+        return lerp(_ProjectionParams.y, _ProjectionParams.z, rawDepth);
+#endif
+    }
+
+    return LinearEyeDepth(rawDepth, _ZBufferParams);
+}
+
 float VividEvaluateSoftParticleFade(
     float4 positionCS,
     float3 positionWS,
     float softEnabled,
     float nearFade,
-    float farFade)
+    float farFade,
+    float contrast)
 {
     if (softEnabled <= 0.5)
         return 1.0;
 
-    int2 pixelCoord = int2(positionCS.xy);
+    uint depthWidth = 0u;
+    uint depthHeight = 0u;
+    _OpaqueDepthTexture.GetDimensions(depthWidth, depthHeight);
+    if (depthWidth <= 1u || depthHeight <= 1u)
+        return 1.0;
+
+    int2 pixelCoord = clamp(
+        int2(positionCS.xy),
+        int2(0, 0),
+        int2((int)depthWidth - 1, (int)depthHeight - 1));
     float rawSceneDepth = _OpaqueDepthTexture.Load(int3(pixelCoord, 0));
 #if UNITY_REVERSED_Z
     // Unbound texture (0.0) or sky far plane: do not fade out particles.
@@ -704,11 +728,27 @@ float VividEvaluateSoftParticleFade(
         return 1.0;
 #endif
 
-    float sceneEyeDepth = LinearEyeDepth(rawSceneDepth, _ZBufferParams);
-    float particleEyeDepth = max(-TransformWorldToView(positionWS).z, 1e-4);
+    // Linearize both scene depth and particle fragment depth in the exact same hardware Z space
+    // so camera-relative world space (RWS) never double-subtracts camera translation.
+    float sceneEyeDepth = VividLinearizeParticleDepth(rawSceneDepth);
+    float particleEyeDepth = VividLinearizeParticleDepth(positionCS.z);
     float depthDiff = sceneEyeDepth - particleEyeDepth;
     float fadeRange = max(farFade - nearFade, 1e-4);
-    return saturate((depthDiff - nearFade) / fadeRange);
+    float fade = saturate((depthDiff - nearFade) / fadeRange);
+    float safeContrast = max(contrast, 1e-4);
+    if (abs(safeContrast - 1.0) > 1e-4)
+        fade = fade <= 0.0 ? 0.0 : pow(fade, safeContrast);
+    return fade;
+}
+
+float VividEvaluateSoftParticleFade(
+    float4 positionCS,
+    float3 positionWS,
+    float softEnabled,
+    float nearFade,
+    float farFade)
+{
+    return VividEvaluateSoftParticleFade(positionCS, positionWS, softEnabled, nearFade, farFade, 1.0);
 }
 
 float3 VividApplyParticleExposureAndFog(

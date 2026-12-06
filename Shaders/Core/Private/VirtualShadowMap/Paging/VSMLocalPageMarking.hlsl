@@ -632,8 +632,15 @@ bool VividVSMIsBackfaceToAreaLight(VSMAreaLightData light, float3 positionWS, fl
 }
 
 // UE VirtualShadowMapCalcPixelFootprintLocal + GetMipLevelLocal.
-uint VividVSMSelectLocalMipLevel(VividVSMProjection proj, float3 positionWS, float viewDepth, out float4 shadowUVz)
+// Also returns fractional mip position in [0, 1) so marking/resolve can dither mip seams cleanly.
+uint VividVSMSelectLocalMipLevelWithFrac(
+    VividVSMProjection proj,
+    float3 positionWS,
+    float viewDepth,
+    out float4 shadowUVz,
+    out float fracLod)
 {
+    fracLod = 0.0;
     shadowUVz = mul(proj.worldToShadow, float4(positionWS, 1.0));
     if (shadowUVz.w <= 1e-6)
         return proj.addressing.w;
@@ -651,7 +658,16 @@ uint VividVSMSelectLocalMipLevel(VividVSMProjection proj, float3 positionWS, flo
     float lod = log2(max(footprintTexels, 1.0)) + proj.parameters.z + _VSMCameraViewParams.w + pressureBias;
     int minMip = (int)proj.meta.z;
     int maxMip = max((int)proj.addressing.w - 1, minMip);
-    return (uint)clamp((int)floor(lod), minMip, maxMip);
+    float clampedLod = clamp(lod, (float)minMip, (float)maxMip);
+    int mip = (int)floor(clampedLod);
+    fracLod = clampedLod - (float)mip;
+    return (uint)mip;
+}
+
+uint VividVSMSelectLocalMipLevel(VividVSMProjection proj, float3 positionWS, float viewDepth, out float4 shadowUVz)
+{
+    float fracLod;
+    return VividVSMSelectLocalMipLevelWithFrac(proj, positionWS, viewDepth, shadowUVz, fracLod);
 }
 
 void VividVSMMarkLocalPage(VividVSMProjection proj, uint mipLevel, float4 shadowUVz, uint groupIndex)
@@ -770,8 +786,12 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
 
         VividVSMProjection proj = _VSMProjections[vsmId];
         float4 shadowUVz;
-        uint mipLevel = VividVSMSelectLocalMipLevel(proj, positionWS, viewDepth, shadowUVz);
+        float fracLod;
+        uint mipLevel = VividVSMSelectLocalMipLevelWithFrac(proj, positionWS, viewDepth, shadowUVz, fracLod);
         VividVSMMarkLocalPage(proj, mipLevel, shadowUVz, groupIndex);
+        // Ensure next coarser mip is also resident across the [0.75, 1.0) spatial mip-dither band.
+        if (fracLod >= 0.75 && mipLevel + 1u < proj.addressing.w)
+            VividVSMMarkLocalPage(proj, mipLevel + 1u, shadowUVz, groupIndex);
     }
 
     // Mark Full-VSM LTC AreaLights (Rectangle / Tube, 6-face cubemap) from pruned Category 1 list.
@@ -836,8 +856,11 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
 
             VividVSMProjection proj = _VSMProjections[vsmId];
             float4 shadowUVz;
-            uint mipLevel = VividVSMSelectLocalMipLevel(proj, positionWS, viewDepth, shadowUVz);
+            float fracLod;
+            uint mipLevel = VividVSMSelectLocalMipLevelWithFrac(proj, positionWS, viewDepth, shadowUVz, fracLod);
             VividVSMMarkLocalPage(proj, mipLevel, shadowUVz, groupIndex);
+            if (fracLod >= 0.75 && mipLevel + 1u < proj.addressing.w)
+                VividVSMMarkLocalPage(proj, mipLevel + 1u, shadowUVz, groupIndex);
         }
     }
 }

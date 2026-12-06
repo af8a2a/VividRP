@@ -180,6 +180,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal GraphicsBuffer PhysicalPageDescriptors => m_PhysicalPageDescriptors;
         internal GraphicsBuffer AllocatorCounters => m_AllocatorCounters;
         internal GraphicsBuffer PagePressure => m_PagePressure;
+        internal bool PagePressureEnabled => m_PagePressureEnabled;
         internal GraphicsBuffer UnifiedActiveViews => m_UnifiedActiveViews;
         internal VirtualShadowMapRegistry Registry => m_Registry;
         internal int PhysicalPagesPerRow => m_PhysicalPagesPerRow;

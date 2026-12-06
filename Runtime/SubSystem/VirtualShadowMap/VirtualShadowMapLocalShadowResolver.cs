@@ -178,6 +178,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if (m_ResolveDispatchArgs != null && m_ResolveDispatchArgs.IsValid())
                     m_ResolveDispatchArgsHandle = PassRecorder.ImportBufferForPass(pass, m_ResolveDispatchArgs, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, localPipeline.PageTable, AccessFlags.Read);
+                if (localPipeline.PagePressure != null && localPipeline.PagePressure.IsValid())
+                    PassRecorder.ImportBufferForPass(pass, localPipeline.PagePressure, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.UnifiedProjections, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.PrunedLightOffsetCount, AccessFlags.Read);
                 PassRecorder.ImportBufferForPass(pass, localGrid.PrunedLightIndices, AccessFlags.Read);
@@ -284,7 +286,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.AreaLightCountId, localGrid.AreaLightCount);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.UseResidentLightGridId, localGrid.UsesResidentLightGrid ? 1 : 0);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.ResidentLocalLightCapacityId, localGrid.ResidentLocalLightCapacity);
-                cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.LocalPagePressureEnabledId, 0);
+                bool bindLocalPressure = localPipeline.PagePressureEnabled
+                    && localPipeline.PagePressure != null
+                    && localPipeline.PagePressure.IsValid();
+                if (bindLocalPressure)
+                    cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapReceiverQuality.PressureId, localPipeline.PagePressure);
+                else if (VirtualShadowMapPrototypeRuntime.PagePressure != null && VirtualShadowMapPrototypeRuntime.PagePressure.IsValid())
+                    cmd.SetComputeBufferParam(shader, activeKernel, VirtualShadowMapReceiverQuality.PressureId, VirtualShadowMapPrototypeRuntime.PagePressure);
+                cmd.SetComputeIntParam(shader, VirtualShadowMapLocalLightGrid.LocalPagePressureEnabledId, bindLocalPressure ? 1 : 0);
                 cmd.SetComputeIntParam(shader, FrameIndexId, frameIndex);
 
                 cmd.SetComputeMatrixParam(shader, InvViewProjMatrixId, invViewProjection);

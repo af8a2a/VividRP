@@ -125,7 +125,9 @@ void VSMUpdatePhysicalPagesUnified(uint3 id : SV_DispatchThreadID)
         }
     }
     if (owner != 0u) InterlockedAdd(_VSMPrototypeAllocatorCounters[0], 1u);
-    if (isLocalRetained) InterlockedAdd(_VSMPrototypeAllocatorCounters[VIVID_VSM_ALLOC_COUNTER_LOCAL_PAGES], 1u);
+    // Count only currently requested retained local pages toward active local quota so
+    // evictable unrequested LRU pages never deadlock new fine-page allocations.
+    if (requested && isLocalRetained) InterlockedAdd(_VSMPrototypeAllocatorCounters[VIVID_VSM_ALLOC_COUNTER_LOCAL_PAGES], 1u);
     if (requested) VSMPushPhysicalPageList(2u * capacity, 4u * capacity + 1u, slot);
     if (owner == 0u) VSMPushPhysicalPageList(3u * capacity, 4u * capacity + 2u, slot);
     _VSMPhysicalPageLists[id.x] = requested || owner == 0u ? 0xffffffffu : slot;
@@ -208,6 +210,8 @@ void VSMAllocateNewPageMappingsUnified(uint3 id : SV_DispatchThreadID)
             {
                 InterlockedAdd(_VSMPrototypeAllocatorCounters[0], 1u);
             }
+            if (!isDirectional && isEssential)
+                InterlockedAdd(_VSMPrototypeAllocatorCounters[VIVID_VSM_ALLOC_COUNTER_LOCAL_PAGES], 1u);
             metadata.x = kVSMPageAllocated | kVSMPageDirty | kVSMPageDynamicDirty | kVSMPageStatic | kVSMPageDynamic;
             metadata.y = slot + 1u;
             metadata.z = (uint)_VSMPrototypeFeedbackFrameIndex;
@@ -259,18 +263,21 @@ void VSMUpdateLocalPagePressure(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        float effectiveDemand = (float)max(requested, resident + overflow);
+        // Drive pressure from active frame demand (requested + overflow), not total LRU cache
+        // occupancy (which stays near 100% in steady state). Hold steady in [0.70, 0.85] deadband
+        // and damp rise/decay so local mip boundaries never pump or oscillate frame-to-frame.
+        float effectiveDemand = (float)(requested + overflow);
         float allocation = effectiveDemand / (float)capacity;
         float target = max(0.0, previous + log2(max(allocation / 0.85, 1e-20)));
         if (allocation > 0.85 || overflow > 0u)
         {
             state.y = frame;
             float pushedTarget = overflow > 0u ? max(target, previous + 0.5) : target;
-            bias = lerp(bias, pushedTarget, 0.5);
+            bias = lerp(bias, pushedTarget, 0.35);
         }
-        else if (frame >= state.y && (frame - state.y) > 10u)
+        else if (allocation < 0.70 && frame >= state.y && (frame - state.y) > 10u)
         {
-            bias = lerp(bias, target, 0.1);
+            bias = lerp(bias, target, 0.05);
         }
         bias = clamp(bias, 0.0, 4.0);
         state = uint4(asuint(bias), state.y, requested, overflow);

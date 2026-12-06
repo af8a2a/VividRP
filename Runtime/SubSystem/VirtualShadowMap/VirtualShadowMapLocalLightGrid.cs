@@ -56,10 +56,21 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly ProfilingSampler PruneSampler = new("VSM.PruneLightGrid");
         private static readonly ProfilingSampler MarkLocalSampler = new("VSM.MarkLocalReceivers");
 
+        private const int MaxStickyCameras = 4;
+        private const float FullVsmStickySortBoost = 1.25f;
+        private const float FullVsmDemoteThresholdScale = 0.80f;
+        private const float FullVsmPromoteThresholdScale = 1.10f;
+
         private VividVSMLocalLightDescriptor[] m_CollectedDescriptors = new VividVSMLocalLightDescriptor[16];
         private int[] m_CandidateLightIndices = new int[32];
         private bool[] m_CandidateIsAreaLight = new bool[32];
         private float[] m_CandidateScreenDiameters = new float[32];
+        private float[] m_CandidateSortScores = new float[32];
+        private bool[] m_CandidateWasFull = new bool[32];
+        private readonly ulong[] m_StickyCameraIds = new ulong[MaxStickyCameras];
+        private readonly int[] m_StickyFullCounts = new int[MaxStickyCameras];
+        private readonly ulong[] m_StickyFullLightIds = new ulong[MaxStickyCameras * MaxFullLocalVSMs];
+        private int m_StickyNextEvictSlot;
         private int2[] m_PunctualVSMInfoUpload = new int2[16];
         private int4[] m_AreaVSMInfoUpload = new int4[16];
         private GraphicsBuffer m_PunctualLightVSMInfo;
@@ -176,6 +187,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
 
             Camera camera = cameraData.camera;
+            ulong cameraId = EntityId.ToULong(camera.GetEntityId());
             int viewportHeight = cameraData.actualHeight > 0 ? cameraData.actualHeight : camera.pixelHeight;
 
             if (VividRP.Runtime.Lighting.VividLightSystem.CompleteCullForCamera(
@@ -199,7 +211,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                         distantThresholdPx,
                         useReceiverMask,
                         maxFullLocalFaces,
-                        adaptiveDistantThreshold);
+                        adaptiveDistantThreshold,
+                        cameraId);
                 }
             }
 
@@ -224,7 +237,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 distantThresholdPx,
                 useReceiverMask,
                 maxFullLocalFaces,
-                adaptiveDistantThreshold);
+                adaptiveDistantThreshold,
+                cameraId);
         }
 
         internal static float ResolveEffectiveDistantThresholdPx(
@@ -232,10 +246,72 @@ namespace VividRP.Runtime.VirtualShadowMap
             int candidateCount,
             bool adaptive)
         {
-            if (!adaptive || baseDistantThresholdPx <= 0.0f || candidateCount <= 12)
+            if (!adaptive || baseDistantThresholdPx <= 0.0f || candidateCount <= 16)
                 return baseDistantThresholdPx;
-            float densityScale = Mathf.Min(2.5f, 1.0f + (candidateCount - 12) * 0.04f);
+            // Quantize excess candidate count into buckets of 8 lights so +/-1 light entering or
+            // leaving the frustum does not jitter the threshold for all other lights.
+            int bucket = (candidateCount - 16) / 8;
+            float densityScale = Mathf.Min(1.6f, 1.0f + bucket * 0.12f);
             return baseDistantThresholdPx * densityScale;
+        }
+
+        private int FindStickyCameraSlot(ulong cameraId)
+        {
+            if (cameraId == 0ul)
+                return -1;
+            for (int i = 0; i < MaxStickyCameras; i++)
+            {
+                if (m_StickyCameraIds[i] == cameraId)
+                    return i;
+            }
+            return -1;
+        }
+
+        private bool WasPreviouslyFull(int stickySlot, ulong lightEntityId)
+        {
+            if (stickySlot < 0 || lightEntityId == 0ul)
+                return false;
+            int baseIdx = stickySlot * MaxFullLocalVSMs;
+            int count = m_StickyFullCounts[stickySlot];
+            for (int i = 0; i < count; i++)
+            {
+                if (m_StickyFullLightIds[baseIdx + i] == lightEntityId)
+                    return true;
+            }
+            return false;
+        }
+
+        private void CommitStickyFullLights(ulong cameraId)
+        {
+            if (cameraId == 0ul)
+                return;
+            int slot = FindStickyCameraSlot(cameraId);
+            if (slot < 0)
+            {
+                for (int i = 0; i < MaxStickyCameras; i++)
+                {
+                    if (m_StickyCameraIds[i] == 0ul)
+                    {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0)
+                {
+                    slot = m_StickyNextEvictSlot;
+                    m_StickyNextEvictSlot = (m_StickyNextEvictSlot + 1) % MaxStickyCameras;
+                }
+                m_StickyCameraIds[slot] = cameraId;
+            }
+
+            int baseIdx = slot * MaxFullLocalVSMs;
+            int count = 0;
+            for (int i = 0; i < m_CollectedCount && count < MaxFullLocalVSMs; i++)
+            {
+                if (!m_CollectedDescriptors[i].IsSinglePage && m_CollectedDescriptors[i].LightEntityId != 0ul)
+                    m_StickyFullLightIds[baseIdx + count++] = m_CollectedDescriptors[i].LightEntityId;
+            }
+            m_StickyFullCounts[slot] = count;
         }
 
         private int CollectLocalLightsFromCullState(
@@ -247,7 +323,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             float distantThresholdPx,
             bool useReceiverMask,
             int maxFullLocalFaces = MaxFullLocalVSMs,
-            bool adaptiveDistantThreshold = false)
+            bool adaptiveDistantThreshold = false,
+            ulong cameraId = 0ul)
         {
             m_UseResidentLightGrid = true;
             m_ResidentLocalLightCapacity = Mathf.Max(totalSlotCapacity, 1);
@@ -272,6 +349,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 localMaxResolution > 0 ? localMaxResolution : VirtualShadowMapRegistry.DefaultLocalMaxResolution,
                 VirtualShadowMapRegistry.DefaultLocalMaxResolution);
 
+            int stickySlot = FindStickyCameraSlot(cameraId);
             int candidateCount = 0;
             EnsureCandidateCapacity(Mathf.Max(rawCandidateCount, 1));
             for (int i = 0; i < rawCandidateCount; i++)
@@ -298,29 +376,41 @@ namespace VividRP.Runtime.VirtualShadowMap
                         continue;
                 }
 
+                bool wasFull = WasPreviouslyFull(stickySlot, cand.lightEntityId);
                 m_CandidateLightIndices[candidateCount] = i;
                 m_CandidateIsAreaLight[candidateCount] = isArea;
                 m_CandidateScreenDiameters[candidateCount] = cand.projectedScreenDiameterPx;
+                m_CandidateWasFull[candidateCount] = wasFull;
+                m_CandidateSortScores[candidateCount] = wasFull
+                    ? cand.projectedScreenDiameterPx * FullVsmStickySortBoost
+                    : cand.projectedScreenDiameterPx;
                 candidateCount++;
             }
 
-            // Stable descending insertion sort (0B GC) so closest/largest lights receive Full VSM slots first.
+            // Stable descending insertion sort (0B GC) with sticky priority boost so borderline
+            // Full VSM lights do not flip-flop to Single-Page on small camera movements.
             for (int i = 1; i < candidateCount; i++)
             {
                 int idx = m_CandidateLightIndices[i];
                 bool isArea = m_CandidateIsAreaLight[i];
-                float score = m_CandidateScreenDiameters[i];
+                float diam = m_CandidateScreenDiameters[i];
+                float score = m_CandidateSortScores[i];
+                bool wasFull = m_CandidateWasFull[i];
                 int j = i - 1;
-                while (j >= 0 && m_CandidateScreenDiameters[j] < score)
+                while (j >= 0 && m_CandidateSortScores[j] < score)
                 {
                     m_CandidateLightIndices[j + 1] = m_CandidateLightIndices[j];
                     m_CandidateIsAreaLight[j + 1] = m_CandidateIsAreaLight[j];
                     m_CandidateScreenDiameters[j + 1] = m_CandidateScreenDiameters[j];
+                    m_CandidateSortScores[j + 1] = m_CandidateSortScores[j];
+                    m_CandidateWasFull[j + 1] = m_CandidateWasFull[j];
                     j--;
                 }
                 m_CandidateLightIndices[j + 1] = idx;
                 m_CandidateIsAreaLight[j + 1] = isArea;
-                m_CandidateScreenDiameters[j + 1] = score;
+                m_CandidateScreenDiameters[j + 1] = diam;
+                m_CandidateSortScores[j + 1] = score;
+                m_CandidateWasFull[j + 1] = wasFull;
             }
 
             int fullFaceBudget = Mathf.Clamp(maxFullLocalFaces, 1, MaxFullLocalVSMs);
@@ -335,6 +425,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 var cand = candidates[m_CandidateLightIndices[c]];
                 bool isArea = m_CandidateIsAreaLight[c];
                 float projectedDiameterPx = m_CandidateScreenDiameters[c];
+                bool wasFull = m_CandidateWasFull[c];
                 var kind = (VividRP.Runtime.Lighting.VividLocalLightKind)(cand.typeAndFlags & (uint)VividRP.Runtime.Lighting.VividLocalLightFlags.KindMask);
 
                 VividVSMLightType vsmLightType;
@@ -354,7 +445,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                     faceCost = vsmLightType == VividVSMLightType.Point ? VirtualShadowMapRegistry.PointFaceCount : 1;
                 }
 
-                bool isSinglePage = effectiveDistantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= effectiveDistantThresholdPx;
+                float lightThresholdPx = wasFull
+                    ? effectiveDistantThresholdPx * FullVsmDemoteThresholdScale
+                    : (stickySlot >= 0 ? effectiveDistantThresholdPx * FullVsmPromoteThresholdScale : effectiveDistantThresholdPx);
+                bool isSinglePage = effectiveDistantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= lightThresholdPx;
                 if (!isSinglePage && fullVsmUsed + faceCost > fullFaceBudget)
                 {
                     if (distantThresholdPx > 0.0f)
@@ -399,6 +493,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 };
             }
 
+            CommitStickyFullLights(cameraId);
             return m_CollectedCount;
         }
 
@@ -412,7 +507,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             float distantThresholdPx,
             bool useReceiverMask,
             int maxFullLocalFaces = MaxFullLocalVSMs,
-            bool adaptiveDistantThreshold = false)
+            bool adaptiveDistantThreshold = false,
+            ulong cameraId = 0ul)
         {
             m_UseResidentLightGrid = false;
             m_ResidentLocalLightCapacity = 0;
@@ -447,6 +543,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 VirtualShadowMapRegistry.DefaultLocalMaxResolution);
 
             // 1. Gather shadow-casting Point/Spot & LTC AreaLight (Rectangle/Tube) candidates scored by screen diameter.
+            int stickySlot = FindStickyCameraSlot(cameraId);
             int candidateCount = 0;
             EnsureCandidateCapacity(Mathf.Max(punctualIterCount + areaIterCount, 1));
             for (int i = 0; i < punctualIterCount; i++)
@@ -461,10 +558,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if (light.lightType != PunctualTypePoint && light.lightType != PunctualTypeSpot)
                     continue;
 
+                float diam = VirtualShadowMapRegistry.CalculateProjectedScreenDiameter(
+                    light.positionWS, light.range, cameraPosWS, cameraFovDeg, viewportHeight);
+                bool wasFull = WasPreviouslyFull(stickySlot, EntityId.ToULong(meta.lightEntityId));
                 m_CandidateLightIndices[candidateCount] = i;
                 m_CandidateIsAreaLight[candidateCount] = false;
-                m_CandidateScreenDiameters[candidateCount] = VirtualShadowMapRegistry.CalculateProjectedScreenDiameter(
-                    light.positionWS, light.range, cameraPosWS, cameraFovDeg, viewportHeight);
+                m_CandidateScreenDiameters[candidateCount] = diam;
+                m_CandidateWasFull[candidateCount] = wasFull;
+                m_CandidateSortScores[candidateCount] = wasFull ? diam * FullVsmStickySortBoost : diam;
                 candidateCount++;
             }
 
@@ -487,30 +588,40 @@ namespace VividRP.Runtime.VirtualShadowMap
                 float effectiveRange = VirtualShadowMapRegistry.CalculateAreaEffectiveRange(
                     light.range, light.width, light.height, isTube);
                 m_AreaVSMInfoUpload[i] = new int4(-1, 0, math.asint(Mathf.Clamp01(meta.shadowStrength)), 0);
+                float diam = VirtualShadowMapRegistry.CalculateProjectedScreenDiameter(
+                    light.positionWS, effectiveRange, cameraPosWS, cameraFovDeg, viewportHeight);
+                bool wasFull = WasPreviouslyFull(stickySlot, EntityId.ToULong(meta.lightEntityId));
                 m_CandidateLightIndices[candidateCount] = i;
                 m_CandidateIsAreaLight[candidateCount] = true;
-                m_CandidateScreenDiameters[candidateCount] = VirtualShadowMapRegistry.CalculateProjectedScreenDiameter(
-                    light.positionWS, effectiveRange, cameraPosWS, cameraFovDeg, viewportHeight);
+                m_CandidateScreenDiameters[candidateCount] = diam;
+                m_CandidateWasFull[candidateCount] = wasFull;
+                m_CandidateSortScores[candidateCount] = wasFull ? diam * FullVsmStickySortBoost : diam;
                 candidateCount++;
             }
 
-            // 2. Stable descending sort (zero-GC insertion sort) so closest/largest lights receive Full VSM slots first.
+            // 2. Stable descending sort (zero-GC insertion sort) with sticky boost so borderline lights stay stable.
             for (int i = 1; i < candidateCount; i++)
             {
                 int idx = m_CandidateLightIndices[i];
                 bool isArea = m_CandidateIsAreaLight[i];
-                float score = m_CandidateScreenDiameters[i];
+                float diam = m_CandidateScreenDiameters[i];
+                float score = m_CandidateSortScores[i];
+                bool wasFull = m_CandidateWasFull[i];
                 int j = i - 1;
-                while (j >= 0 && m_CandidateScreenDiameters[j] < score)
+                while (j >= 0 && m_CandidateSortScores[j] < score)
                 {
                     m_CandidateLightIndices[j + 1] = m_CandidateLightIndices[j];
                     m_CandidateIsAreaLight[j + 1] = m_CandidateIsAreaLight[j];
                     m_CandidateScreenDiameters[j + 1] = m_CandidateScreenDiameters[j];
+                    m_CandidateSortScores[j + 1] = m_CandidateSortScores[j];
+                    m_CandidateWasFull[j + 1] = m_CandidateWasFull[j];
                     j--;
                 }
                 m_CandidateLightIndices[j + 1] = idx;
                 m_CandidateIsAreaLight[j + 1] = isArea;
-                m_CandidateScreenDiameters[j + 1] = score;
+                m_CandidateScreenDiameters[j + 1] = diam;
+                m_CandidateSortScores[j + 1] = score;
+                m_CandidateWasFull[j + 1] = wasFull;
             }
 
             // 3. Assign Full VSM slots up to fullFaceBudget, automatically downgrading distant/overflow lights to Single-Page.
@@ -526,6 +637,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 int i = m_CandidateLightIndices[c];
                 bool isArea = m_CandidateIsAreaLight[c];
                 float projectedDiameterPx = m_CandidateScreenDiameters[c];
+                bool wasFull = m_CandidateWasFull[c];
 
                 VividVSMLightType vsmLightType;
                 int faceCost;
@@ -542,7 +654,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                     faceCost = vsmLightType == VividVSMLightType.Point ? VirtualShadowMapRegistry.PointFaceCount : 1;
                 }
 
-                bool isSinglePage = effectiveDistantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= effectiveDistantThresholdPx;
+                float lightThresholdPx = wasFull
+                    ? effectiveDistantThresholdPx * FullVsmDemoteThresholdScale
+                    : (stickySlot >= 0 ? effectiveDistantThresholdPx * FullVsmPromoteThresholdScale : effectiveDistantThresholdPx);
+                bool isSinglePage = effectiveDistantThresholdPx > 0.0f && viewportHeight > 0 && projectedDiameterPx <= lightThresholdPx;
                 if (!isSinglePage && fullVsmUsed + faceCost > fullFaceBudget)
                 {
                     if (distantThresholdPx > 0.0f)
@@ -632,6 +747,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 }
             }
 
+            CommitStickyFullLights(cameraId);
             return m_CollectedCount;
         }
 
@@ -931,6 +1047,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             Array.Resize(ref m_CandidateLightIndices, next);
             Array.Resize(ref m_CandidateIsAreaLight, next);
             Array.Resize(ref m_CandidateScreenDiameters, next);
+            Array.Resize(ref m_CandidateSortScores, next);
+            Array.Resize(ref m_CandidateWasFull, next);
         }
 
         private void EnsurePunctualUploadCapacity(int required)
@@ -1052,6 +1170,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_UnifiedProjections?.Dispose(); m_UnifiedProjections = null;
             m_LocalPageRequestFlags?.Dispose(); m_LocalPageRequestFlags = null;
             m_LocalPageReceiverMasks?.Dispose(); m_LocalPageReceiverMasks = null;
+            Array.Clear(m_StickyCameraIds, 0, m_StickyCameraIds.Length);
+            Array.Clear(m_StickyFullCounts, 0, m_StickyFullCounts.Length);
+            m_StickyNextEvictSlot = 0;
         }
     }
 }

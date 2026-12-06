@@ -3,6 +3,7 @@
 #pragma kernel ScreenProbeTemporalReprojectionCS VIVID_SDF_SCREEN_PROBE_TEMPORAL
 #pragma kernel ScreenProbeTemporalReprojectionWithMomentsCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_MOMENTS
 #pragma kernel ScreenProbeTemporalReprojectionWithAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_AO
+#pragma kernel ScreenProbeTemporalReprojectionStaticAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_AO VIVID_SDF_TEMPORAL_STATIC_FAST
 #pragma kernel ScreenProbeTemporalReprojectionWithMomentsAndAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_MOMENTS VIVID_SDF_SCREEN_PROBE_AO
 #pragma kernel TemporalSdfRestirDiffuseGI VIVID_SDF_RESTIR_PIXEL_HISTORY
 #pragma kernel TemporalSdfRestirVariance VIVID_SDF_RESTIR_PIXEL_HISTORY VIVID_SDF_RESTIR_VARIANCE_HISTORY
@@ -647,6 +648,7 @@ float3 InverseTonemapSdfHistory(float3 rgb)
     return clamped * rcp(max(1.0f - luma, 1e-4f));
 }
 
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
 // LumenScreenProbeGatherTemporal.usf::ClampHistory
 float3 ClampScreenProbeHistory(
     uint2 ScreenCoord,
@@ -861,6 +863,7 @@ float3 ClampRoughSpecularHistory(
     float3 clampedRgb = InverseTonemapSdfHistory(max(SdfHistoryRgb(clampedYCoCg), 0.0f));
     return lerp(HistoryPreExposed, clampedRgb, clampStrength);
 }
+#endif
 
 // Parity-balanced geometry-aware bilateral filter executed for freshly disoccluded / low-age pixels
 // (numFramesAccumulated < 4) or uncovered silhouette pixels to suppress single-frame stochastic
@@ -1457,7 +1460,9 @@ float ScreenProbeCurrentSampleWeight(bool bLightingIsValid, float NewNumFramesAc
 }
 
 [numthreads(8, 8, 1)]
-#if defined(VIVID_SDF_SCREEN_PROBE_MOMENTS) && defined(VIVID_SDF_SCREEN_PROBE_AO)
+#if defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
+void ScreenProbeTemporalReprojectionStaticAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#elif defined(VIVID_SDF_SCREEN_PROBE_MOMENTS) && defined(VIVID_SDF_SCREEN_PROBE_AO)
 void ScreenProbeTemporalReprojectionWithMomentsAndAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
 #elif defined(VIVID_SDF_SCREEN_PROBE_AO)
 void ScreenProbeTemporalReprojectionWithAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
@@ -1475,6 +1480,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     int2 reconBase, aoBase;
     PreloadShortRangeAOTile(group, lane, screenSize, reconBase, aoBase);
 #endif
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
     // Only preload the 10x10 rough-specular neighborhood when view translation can produce
     // non-zero parallax clamping; static cameras skip 200 RGBA16F loads + 100 tonemaps per tile.
     float3 camDelta = _SdfProbeCameraPosition.xyz - _SdfProbePreviousCameraPosition.xyz;
@@ -1486,6 +1492,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
         && dot(camDelta, camDelta) > 1e-10f;
     if (needRoughSpecClamp)
         PreloadRoughSpecularTile(group, lane, maxScreenCoord, currentPreExposure);
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     if (any(id.xy >= uint2(screenSize)))
@@ -1618,6 +1625,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
         float3 historyLighting = history.coveredLighting / max(history.coverage, 1e-5);
         float3 rectified = historyLighting;
         float coherentBoost = 0.0f;
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
         if (fullSphere)
         {
             [branch]
@@ -1656,6 +1664,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
             rectified = RectifyPixelHistory(id.xy, position, normal, result,
                 historyLighting * invCurrentPreExposure, fastUpdate) * currentPreExposure;
         }
+#endif
         // Only apply the 4x fallback slowdown when static; under camera motion or coherent shifts,
         // protruding thin edges (capitals/brackets) must converge at normal speed instead of freezing for 40+ frames.
         effectiveLightingValid = bLightingIsValid || (hasLighting && (!history.staticSubpixelOnly || coherentBoost > 0.0f));
@@ -1707,6 +1716,8 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
         {
             float roughSpecMaxAge = lerp(4.0f, _SdfPixelHistoryMaxAge, roughness);
             float specPriorFrames = min(numFramesAccumulated, roughSpecMaxAge);
+            float3 clampedRoughSpecHistory = history.roughSpecular;
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
             float parallaxAmount = 0.0f;
             if (needRoughSpecClamp)
             {
@@ -1718,8 +1729,10 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
                 specPriorFrames *= parallaxRetention;
                 parallaxAmount = 1.0f - parallaxRetention;
             }
+#endif
             if (steadyStaticPixel)
                 specPriorFrames = min(specPriorFrames * 2.0f, 24.0f);
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
             else if ((_SdfTemporalReprojectionFlags & 4u) != 0u)
                 specPriorFrames = min(specPriorFrames, lerp(4.0f, 8.0f, roughness));
             // Only engage 3x3 neighborhood clamping on real view parallax (where reflections move across surfaces).
@@ -1727,7 +1740,6 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
             // 3x3 neighborhood together; hard-clamping history to a single-frame box turns curved metallic props into
             // violent single-frame flicker. Lighting responsiveness is instead driven smoothly via specPriorFrames.
             float coherentClampGate = smoothstep(0.02f, 0.12f, parallaxAmount);
-            float3 clampedRoughSpecHistory = history.roughSpecular;
             [branch]
             if (needRoughSpecClamp && parallaxAmount > 0.0f)
             {
@@ -1740,6 +1752,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
                     parallaxAmount,
                     coherentClampGate);
             }
+#endif
             float roughSpecWeight = ScreenProbeCurrentSampleWeight(effectiveLightingValid, specPriorFrames);
             blendedRoughSpecPreExposed = lerp(clampedRoughSpecHistory, currentRoughSpecPreExposed, roughSpecWeight);
             // Sky visibility is geometric occlusion (view-independent), so accumulate with Diffuse GI weight.

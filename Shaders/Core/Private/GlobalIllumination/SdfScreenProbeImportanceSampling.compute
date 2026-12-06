@@ -55,6 +55,8 @@ groupshared float SphereLighting[64];
 groupshared float SphereScore[64];
 groupshared uint SphereSorted[64];
 groupshared uint4 SphereSubdivisionPlan;
+groupshared uint2 SharedProbeOwner;
+groupshared uint SharedSteadyDefer;
 
 uint WrapSphereBin(int2 q)
 {
@@ -84,6 +86,8 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
         SharedProbeNormal = normal;
         SharedProbeEyeDepth = max(dot(float4(position, 1.0), _SdfProbeCameraForward), 0.1);
         SharedProbeTexelCenter = GetScreenProbeTexelCenter(tile, ProbeSeed(tile));
+        SharedProbeOwner = GetScreenProbeTileCoord(tile);
+        SharedSteadyDefer = 0u;
 
         uint hasHistoryUv = 0u;
         int2 lower = 0;
@@ -330,11 +334,12 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
 
             float minFrac = clamp(_SdfImportanceMinRayFraction, 0.25, 1.0);
             float targetRays = lerp(64.0 * minFrac, 64.0, probeImportance);
-            if ((_SdfImportanceBudgetFlags & 2u) != 0u)
+            if ((_SdfImportanceBudgetFlags & 2u) != 0u && _SdfDirectionalHasHistory != 0u && avgHistoryCount >= 3.0)
             {
-                // Converged static steady-state: 32-frame temporal accumulation absorbs higher per-frame
-                // variance cleanly, so trim extra subdivision packets while keeping all active hemisphere rays intact.
-                targetRays = max(64.0 * minFrac, targetRays * 0.68);
+                // Converged static steady-state: 32-frame temporal accumulation and alternating-parity spatial
+                // neighbors reconstruct deferred Level-0 bins without darkening while keeping hottest subdivided rays full-rate.
+                targetRays = max(64.0 * minFrac, targetRays * 0.55);
+                SharedSteadyDefer = 1u;
             }
             uint desiredExtra = targetRays > float(activeCount) ? uint(floor(targetRays - float(activeCount))) : 0u;
             budgetPackets = min(maxPackets, desiredExtra / 3u);
@@ -399,6 +404,13 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     else if (rank < culledCount && adaptive)
     {
         code = SphereRayCulled;
+    }
+    else if (SharedSteadyDefer != 0u)
+    {
+        uint bx = lane & 7u;
+        uint by = lane >> 3u;
+        if (((bx ^ by ^ SharedProbeOwner.x ^ SharedProbeOwner.y ^ _SdfDiffuseFrame) & 1u) != 0u)
+            code = SphereRayDeferred;
     }
     _SdfDirectionalGuideOutput[ProbeTraceAddress(tile, lane)] = float4(code, probability, score, probeImportance);
 }

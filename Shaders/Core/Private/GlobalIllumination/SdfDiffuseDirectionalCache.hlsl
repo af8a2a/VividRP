@@ -248,9 +248,11 @@ float2 GetScreenProbeTexelCenter(uint2 tile, uint seed)
 //   [0,    63]   -> Level 0 (8x8,   1x):  bin = code,           subIndex = 0,              invPdf = 1.0
 //   [64,   319]  -> Level 1 (16x16, 4x):  bin = (code-64)&63,   subIndex = (code-64)>>6,   invPdf = 0.25
 //   [320,  1343] -> Level 2 (32x32, 16x): bin = (code-320)&63,  subIndex = (code-320)>>6,  invPdf = 0.0625
-//   2047         -> Culled ray (skipped in tracing and compositing)
+//   2046         -> Temporally deferred active bin (skipped in tracing, reconstructed from temporal/spatial history)
+//   2047         -> Culled ray (backfacing/unused, skipped in tracing and compositing)
 static const uint SphereRayLevel1Base = 64u;
 static const uint SphereRayLevel2Base = 320u;
+static const uint SphereRayDeferred = 2046u;
 static const uint SphereRayCulled = 2047u;
 
 uint PackSphereLevel2Sub(uint level1Child, uint level2Child)
@@ -272,7 +274,7 @@ uint PackSphereRayCode(uint bin, uint level, uint subIndex)
 
 bool UnpackSphereRayCode(uint code, out uint bin, out uint level, out uint subIndex)
 {
-    if (code >= SphereRayCulled)
+    if (code >= SphereRayDeferred)
     {
         bin = 0u;
         level = 0u;
@@ -306,7 +308,7 @@ bool IsSphereRayCulled(uint2 tile, uint ray)
     if (_SdfScreenProbeFullSphere == 0u || _SdfDirectionalGuideEnabled == 0u)
         return false;
     uint code = uint(round(_SdfDirectionalGuide.Load(int3(ProbeTraceAddress(tile, ray), 0)).x));
-    return code >= SphereRayCulled;
+    return code >= SphereRayDeferred;
 }
 
 float2 SphereRayTexel(uint2 tile, uint ray, uint seed, out uint bin, out float inverseRelativePdf)

@@ -1,3 +1,4 @@
+#pragma use_dxc
 #pragma kernel FilterSdfDiffuseProbes
 #pragma kernel FilterSdfDirectionalHits
 
@@ -273,6 +274,21 @@ uint _SdfDirectionalHasHistory;
 groupshared float4 SharedTraceRadiance[64];
 groupshared float4 SharedTraceMetadata[64];
 groupshared float4 SharedTracePlane[64];
+groupshared uint SharedBinDeferred[64];
+groupshared float4 SharedTemporalGeometry;
+groupshared uint SharedTemporalHasUv;
+groupshared int2 SharedTemporalLower;
+groupshared uint2 SharedTemporalOldTiles[4];
+groupshared float4 SharedTemporalOldGeometry[4];
+groupshared uint SharedTemporalOldValid[4];
+groupshared uint SharedSpatialValid;
+groupshared uint2 SharedSpatialTileCoord;
+groupshared float3 SharedSpatialWorldPos;
+groupshared float SharedSpatialSceneDepth;
+groupshared float SharedSpatialMoving;
+groupshared float2 SharedSpatialTexelCenter;
+groupshared float4 SharedSpatialNeighborPosWeight[12]; // xyz = neighbor world pos, w = PositionWeight
+groupshared uint2 SharedSpatialNeighborTile[12];
 Texture2D<float2> _SdfScatterNoise;
 Texture2D<float> _SdfSpatialFilterScalarNoise;
 Texture2D<float2> _SdfSpatialFilterVectorNoise;
@@ -303,12 +319,19 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
     uint2 tile = group.xy;
     uint2 offset = DirectionalMetadataOffset(DirectionalGrid());
     float4 geometry = _SdfDiffuseGeometry[tile];
-    if (bin < ProbeRayCount())
+    uint rayCount = ProbeRayCount();
+    uint guideCode = (_SdfScreenProbeFullSphere != 0u && _SdfDirectionalGuideEnabled != 0u && bin < rayCount)
+        ? uint(round(_SdfDirectionalGuide.Load(int3(ProbeTraceAddress(tile, bin), 0)).x)) : bin;
+    SharedBinDeferred[bin] = (geometry.w >= 0.0 && _SdfScreenProbeFullSphere != 0u && _SdfDirectionalGuideEnabled != 0u
+        && guideCode == SphereRayDeferred) ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (bin < rayCount)
     {
         float4 sample = 0.0;
         float4 metadata = float4(SphereRayCulled, 0.0, 0.0, 0.0);
         float4 plane = 0.0;
-        if (geometry.w >= 0.0 && !IsSphereRayCulled(tile, bin))
+        if (geometry.w >= 0.0 && (_SdfScreenProbeFullSphere == 0u || _SdfDirectionalGuideEnabled == 0u || guideCode < SphereRayDeferred))
         {
             uint2 address = DirectionalAddress(tile, bin);
             sample = _SdfDirectionalRays.Load(int3(address, 0));
@@ -318,10 +341,14 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
             if (_SdfScreenProbeFullSphere == 0u)
                 metadata.x = DirectionalGatherBin(direction, GetLocalFrame(UnpackProbeNormal(geometry.w)));
             else if (_SdfDitherTraceDirections != 0u)
-                metadata.x = DitherSphereBin(tile, bin);
+            {
+                uint ditheredBin = DitherSphereBin(tile, bin);
+                if (SharedBinDeferred[ditheredBin] == 0u)
+                    metadata.x = ditheredBin;
+            }
             if (_SdfProbeMaxRayIntensity > 0.0)
             {
-                float mass = metadata.y * (float(DirectionalGatherBinCount) / ProbeRayCount());
+                float mass = metadata.y * (float(DirectionalGatherBinCount) / rayCount);
                 float peak = Max3(sample.r, sample.g, sample.b) * mass * VividGetPreExposure();
                 float softKnee = 0.35 * _SdfProbeMaxRayIntensity;
                 if (peak > softKnee)
@@ -354,7 +381,7 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
     float4 firstPlane = 0.0;
     bool planeConsistent = true;
     [loop]
-    for (uint ray = 0u; ray < ProbeRayCount(); ++ray)
+    for (uint ray = 0u; ray < rayCount; ++ray)
     {
         float4 metadata = SharedTraceMetadata[ray];
         if (uint(metadata.x) != bin)
@@ -391,6 +418,13 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
     }
     hit.y = drawWeight;
     uint2 output = DirectionalGatherAddress(tile, bin);
+    if (coveredWeight <= 0.0 && drawWeight <= 0.0 && SharedBinDeferred[bin] != 0u)
+    {
+        _SdfDirectionalCompositeOutput[output] = float4(0.0, 0.0, 0.0, -1.0);
+        _SdfDirectionalCompositeOutput[output + offset] = float4(0.0, -1.0, 0.0, 0.0);
+        _SdfDirectionalCompositeOutput[output + 2u * offset] = 0.0;
+        return;
+    }
     _SdfDirectionalCompositeOutput[output] = float4(radiance / max(coveredWeight, 1e-5), coveredWeight);
     _SdfDirectionalCompositeOutput[output + offset] = hit;
     hitPlane.w *= planeConsistent ? 1.0 : 0.0;
@@ -604,40 +638,111 @@ float3 CompositedDirectionalRadiance(float4 sample)
     return sample.rgb * (sample.a * float(DirectionalGatherBinCount) / float(ProbeRayCount()));
 }
 
+float DecodeSpatialFilterSkyVisibility(float SignedDistance)
+{
+    if (SignedDistance < 0.0f)
+        return 1.0f;
+    // World Radiance Cache sky misses store hitDistance = _SdfFarTraceDistance (trilinearly interpolated at sky edges).
+    if (_SdfFarTraceDistance > 0.0f && SignedDistance >= 0.90f * _SdfFarTraceDistance)
+        return saturate((SignedDistance - 0.90f * _SdfFarTraceDistance) / max(0.08f * _SdfFarTraceDistance, 1e-4f));
+    return 0.0f;
+}
+
+float DecodeSpatialFilterHitDistance(float SignedDistance)
+{
+    // Map Vivid's signed metre storage onto the reference PF_R8 hit distance.
+    // Zero is undrawn, and a resolved sky trace uses its configured range.
+    const float ProbeMaxHitDistance = 65504.0f;
+    float DistanceInCentimeters = (SignedDistance < 0.0f
+        ? max(_SdfDiffuseSkyTraceDistance, _SdfDiffuseMaxDistance) : SignedDistance) * 100.0f;
+    float Encoded = SignedDistance == 0.0f ? 0.0f
+        : sqrt(DistanceInCentimeters / ProbeMaxHitDistance) * 254.0f / 255.0f + 1.0f / 255.0f;
+    Encoded = round(saturate(Encoded) * 255.0f) / 255.0f;
+    float Linear = Encoded * Encoded * ProbeMaxHitDistance;
+    return ((Linear - 1.0f / 255.0f) * 255.0f / 254.0f) * 0.01f;
+}
+
 [numthreads(64, 1, 1)]
 void ScreenProbeTemporallyAccumulateTraceRadianceCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
 {
-    if (bin >= DirectionalGatherBinCount)
-        return;
     uint2 tile = group.xy;
-    uint2 address = DirectionalGatherAddress(tile, bin);
-    float4 geometry = _SdfDiffuseGeometry[tile];
+    uint2 grid = DirectionalGrid();
+    if (bin == 0u)
+    {
+        float4 geometry = _SdfDiffuseGeometry[tile];
+        SharedTemporalGeometry = geometry;
+        uint hasUv = 0u;
+        int2 lower = 0;
+        if (geometry.w >= 0.0 && _SdfDirectionalHasHistory != 0u)
+        {
+            float2 uv;
+            if (GetDirectionalHistoryUV(tile, geometry.xyz, uv))
+            {
+                lower = int2(floor(ProbeHistoryGridPosition(uv)));
+                hasUv = 1u;
+            }
+        }
+        SharedTemporalHasUv = hasUv;
+        SharedTemporalLower = lower;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float4 geometry = SharedTemporalGeometry;
     if (geometry.w < 0.0)
     {
-        _SdfDirectionalTemporalOutput[address] = 0.0;
+        if (bin < DirectionalGatherBinCount)
+            _SdfDirectionalTemporalOutput[DirectionalGatherAddress(tile, bin)] = 0.0;
         return;
     }
 
-    float3 radiance = CompositedDirectionalRadiance(_SdfDirectionalComposite.Load(int3(address, 0)));
-    float2 uv;
-    if (_SdfDirectionalHasHistory != 0u && GetDirectionalHistoryUV(tile, geometry.xyz, uv))
+    if (bin < 4u)
     {
-        uint2 grid = DirectionalGrid();
-        int2 lower = int2(floor(ProbeHistoryGridPosition(uv)));
-        float3 normal = UnpackProbeNormal(geometry.w);
-        float3 direction = DirectionalGatherDirection(bin, GetLocalFrame(normal));
-        float eyeDepth = max(0.1, dot(float4(geometry.xyz, 1.0), _SdfProbeCameraForward));
+        uint valid = 0u;
+        uint2 oldTile = 0u;
+        float4 other = 0.0;
+        if (SharedTemporalHasUv != 0u)
+        {
+            // Lumen averages supported regular probes equally, including clamped border taps.
+            oldTile = uint2(clamp(SharedTemporalLower + int2(bin & 1u, bin >> 1u), 0, int2(grid) - 1));
+            other = _SdfDiffusePreviousGeometry.Load(int3(oldTile, 0));
+            float3 normal = UnpackProbeNormal(geometry.w);
+            float eyeDepth = max(0.1, dot(float4(geometry.xyz, 1.0), _SdfProbeCameraForward));
+            float relativePlane = dot(other.xyz - geometry.xyz, normal) / eyeDepth;
+            if (other.w >= 0.0 && exp2(-10000.0 * relativePlane * relativePlane) > 0.1)
+                valid = 1u;
+        }
+        SharedTemporalOldTiles[bin] = oldTile;
+        SharedTemporalOldGeometry[bin] = other;
+        SharedTemporalOldValid[bin] = valid;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (bin >= DirectionalGatherBinCount)
+        return;
+
+    uint2 address = DirectionalGatherAddress(tile, bin);
+    float4 comp = _SdfDirectionalComposite.Load(int3(address, 0));
+    bool deferred = comp.a < 0.0;
+    float3 radiance = deferred ? 0.0 : CompositedDirectionalRadiance(comp);
+    float historySkyVis = 0.0;
+    uint count = 0u;
+
+    bool readHistory = SharedTemporalHasUv != 0u
+        && (deferred ? ((_SdfDirectionalHasHistory & 2u) != 0u) : ((_SdfDirectionalHasHistory & 1u) != 0u));
+    if (readHistory)
+    {
+        uint2 offset = DirectionalMetadataOffset(grid);
+        float3 direction = 0.0;
+        if (_SdfScreenProbeFullSphere == 0u)
+            direction = DirectionalGatherDirection(bin, GetLocalFrame(UnpackProbeNormal(geometry.w)));
         float3 history = 0.0;
-        uint count = 0u;
         [unroll]
         for (uint tap = 0u; tap < 4u; ++tap)
         {
-            // Lumen averages supported regular probes equally, including clamped border taps.
-            uint2 oldTile = uint2(clamp(lower + int2(tap & 1u, tap >> 1u), 0, int2(grid) - 1));
-            float4 other = _SdfDiffusePreviousGeometry.Load(int3(oldTile, 0));
-            float relativePlane = dot(other.xyz - geometry.xyz, normal) / eyeDepth;
-            if (other.w < 0.0 || exp2(-10000.0 * relativePlane * relativePlane) <= 0.1)
+            if (SharedTemporalOldValid[tap] == 0u)
                 continue;
+            uint2 oldTile = SharedTemporalOldTiles[tap];
+            float4 other = SharedTemporalOldGeometry[tap];
 
             // VividRP stores a receiver-local hemisphere. Match the same world direction.
             uint oldBin = bin;
@@ -648,15 +753,26 @@ void ScreenProbeTemporallyAccumulateTraceRadianceCS(uint3 group : SV_GroupID, ui
                     continue;
                 oldBin = DirectionalGatherBin(direction, GetLocalFrame(oldNormal));
             }
-            float4 old = _SdfDirectionalPrevious.Load(int3(DirectionalGatherAddress(oldTile, oldBin), 0));
+            uint2 oldAddress = DirectionalGatherAddress(oldTile, oldBin);
+            float4 old = _SdfDirectionalPrevious.Load(int3(oldAddress, 0));
+            if (old.a < 0.0)
+                continue;
             history += CompositedDirectionalRadiance(old);
+            if (deferred)
+                historySkyVis += DecodeSpatialFilterSkyVisibility(_SdfDirectionalPrevious.Load(int3(oldAddress + offset, 0)).x);
             ++count;
         }
         if (count > 0u)
-            radiance = lerp(radiance, (history / float(count)) * _SdfHistoryLightScale.rgb, 0.5);
+        {
+            float3 avgHistory = (history / float(count)) * _SdfHistoryLightScale.rgb;
+            radiance = deferred ? avgHistory : lerp(radiance, avgHistory, 0.5);
+        }
     }
 
-    _SdfDirectionalTemporalOutput[address] = float4(QuantizeRadianceHistory(radiance, address), 1.0);
+    float outAlpha = deferred
+        ? (count > 0u ? (1.0 + saturate(historySkyVis / float(count))) : 0.0)
+        : 1.0;
+    _SdfDirectionalTemporalOutput[address] = float4(QuantizeRadianceHistory(radiance, address), outAlpha);
 }
 
 
@@ -744,32 +860,6 @@ float GetSpatialFilterProbeDepth(float4 Geometry)
     return Geometry.w >= 0.0f ? dot(float4(Geometry.xyz, 1.0), _SdfProbeCameraForward) : -1.0f;
 }
 
-float GetSpatialFilterHitDistance(uint2 Address, uint2 MetadataOffset)
-{
-    // Map Vivid's signed metre storage onto the reference PF_R8 hit distance.
-    // Zero is undrawn, and a resolved sky trace uses its configured range.
-    float SignedDistance = _SdfDirectionalComposite.Load(int3(Address + MetadataOffset, 0)).x;
-    const float ProbeMaxHitDistance = 65504.0f;
-    float DistanceInCentimeters = (SignedDistance < 0.0f
-        ? max(_SdfDiffuseSkyTraceDistance, _SdfDiffuseMaxDistance) : SignedDistance) * 100.0f;
-    float Encoded = SignedDistance == 0.0f ? 0.0f
-        : sqrt(DistanceInCentimeters / ProbeMaxHitDistance) * 254.0f / 255.0f + 1.0f / 255.0f;
-    Encoded = round(saturate(Encoded) * 255.0f) / 255.0f;
-    float Linear = Encoded * Encoded * ProbeMaxHitDistance;
-    return ((Linear - 1.0f / 255.0f) * 255.0f / 254.0f) * 0.01f;
-}
-
-float GetSpatialFilterSkyVisibility(uint2 Address, uint2 MetadataOffset)
-{
-    float SignedDistance = _SdfDirectionalComposite.Load(int3(Address + MetadataOffset, 0)).x;
-    if (SignedDistance < 0.0f)
-        return 1.0f;
-    // World Radiance Cache sky misses store hitDistance = _SdfFarTraceDistance (trilinearly interpolated at sky edges).
-    if (_SdfFarTraceDistance > 0.0f && SignedDistance >= 0.90f * _SdfFarTraceDistance)
-        return saturate((SignedDistance - 0.90f * _SdfFarTraceDistance) / max(0.08f * _SdfFarTraceDistance, 1e-4f));
-    return 0.0f;
-}
-
 uint3 SpatialFilterBlueNoiseCoord(uint2 Coordinate, uint FrameIndex)
 {
     uint3 WrappedCoordinate = uint3(Coordinate, FrameIndex) & uint3(127u, 127u, 63u);
@@ -792,156 +882,200 @@ float GetFilterPositionWeight(float ProbeDepth, float SceneDepth)
     return ProbeDepth >= 0 ? exp2(-SpatialFilterPositionWeightScale * (RelativeDepthDifference * RelativeDepthDifference)) : 0;
 }
 
-void GatherNeighborRadiance(
-    int2 NeighborScreenTileCoord,
+void GatherNeighborRadiancePreloaded(
+    uint NeighborSlot,
     uint ProbeTexelIndex,
     float3 WorldPosition,
     float3 WorldConeDirection,
-    float SceneDepth,
     float HitDistance,
     float ScreenProbeTracesMoving,
-    uint2 ScreenProbeViewSize,
     uint2 MetadataOffset,
     inout float3 TotalRadiance,
     inout float TotalSkyVisibility,
     inout float TotalWeight)
 {
-    if (all(NeighborScreenTileCoord >= 0) && all(NeighborScreenTileCoord < int2(ScreenProbeViewSize)))
+    float4 NeighborPosWeight = SharedSpatialNeighborPosWeight[NeighborSlot];
+    float PositionWeight = NeighborPosWeight.w;
+    if (PositionWeight <= 0.0f)
+        return;
+
+    uint2 NeighborTraceCoord = DirectionalGatherAddress(SharedSpatialNeighborTile[NeighborSlot], ProbeTexelIndex);
+    float NeighborSignedDistance = _SdfDirectionalComposite.Load(int3(NeighborTraceCoord + MetadataOffset, 0)).x;
+    float NeighborRadianceDepth = DecodeSpatialFilterHitDistance(NeighborSignedDistance);
+    bool validNeighbor = NeighborRadianceDepth >= 0.0f;
+    float4 NeighborSample = 0.0f;
+    bool loadedSample = false;
+
+    if (!validNeighbor && _SdfSpatialFilterPassIndex > 0u)
     {
-        uint2 NeighborScreenProbeAtlasCoord = uint2(NeighborScreenTileCoord);
-        float4 NeighborGeometry = _SdfDiffuseGeometry[NeighborScreenProbeAtlasCoord];
-        float NeighborSceneDepth = GetSpatialFilterProbeDepth(NeighborGeometry);
-        float PositionWeight = GetFilterPositionWeight(NeighborSceneDepth, SceneDepth);
-
-        // FILTER_SEARCH_ADAPTIVE_PROBES is disabled in the reference shader.
-        if (PositionWeight > 0.0f)
+        NeighborSample = _SdfDirectionalSpatialInput.Load(int3(NeighborTraceCoord, 0));
+        loadedSample = true;
+        if (NeighborSample.a >= 1.0f)
         {
-            uint2 NeighborTraceCoord = DirectionalGatherAddress(NeighborScreenProbeAtlasCoord, ProbeTexelIndex);
-            float NeighborRadianceDepth = GetSpatialFilterHitDistance(NeighborTraceCoord, MetadataOffset);
-
-            if (NeighborRadianceDepth >= 0)
-            {
-                float AngleWeight = 1.0f;
-
-                // Increase spatial filtering when temporal filter will be reduced.
-                if (ScreenProbeTracesMoving <= .01f)
-                {
-                    if (HitDistance >= 0.0f)
-                    {
-                        NeighborRadianceDepth = min(NeighborRadianceDepth, HitDistance);
-                    }
-                    float3 NeighborWorldPosition = NeighborGeometry.xyz;
-                    float3 NeighborHitPosition = NeighborWorldPosition + WorldConeDirection * NeighborRadianceDepth;
-                    float3 ToNeighborHit = NeighborHitPosition - WorldPosition;
-                    float NeighborAngle = acosFast(dot(ToNeighborHit, WorldConeDirection) / length(ToNeighborHit));
-                    float maxHitAngle = _SdfSpatialFilterWideMode != 0u ? (25.0f * PI / 180.0f) : (10.0f * PI / 180.0f);
-                    AngleWeight = 1.0f - saturate(NeighborAngle / maxHitAngle);
-                }
-
-                float Weight = PositionWeight * AngleWeight;
-                float4 NeighborSample = _SdfDirectionalSpatialInput.Load(int3(NeighborTraceCoord, 0));
-                float NeighborSkyVis = _SdfSpatialFilterPassIndex == 0u
-                    ? GetSpatialFilterSkyVisibility(NeighborTraceCoord, MetadataOffset)
-                    : saturate(NeighborSample.a - 1.0f);
-                TotalRadiance += NeighborSample.xyz * Weight;
-                TotalSkyVisibility += NeighborSkyVis * Weight;
-                TotalWeight += Weight;
-            }
+            validNeighbor = true;
+            NeighborRadianceDepth = HitDistance;
         }
+    }
+
+    if (validNeighbor)
+    {
+        float AngleWeight = 1.0f;
+
+        // Increase spatial filtering when temporal filter will be reduced.
+        if (ScreenProbeTracesMoving <= .01f && NeighborRadianceDepth >= 0.0f)
+        {
+            if (HitDistance >= 0.0f)
+            {
+                NeighborRadianceDepth = min(NeighborRadianceDepth, HitDistance);
+            }
+            float3 NeighborWorldPosition = NeighborPosWeight.xyz;
+            float3 NeighborHitPosition = NeighborWorldPosition + WorldConeDirection * NeighborRadianceDepth;
+            float3 ToNeighborHit = NeighborHitPosition - WorldPosition;
+            float NeighborAngle = acosFast(dot(ToNeighborHit, WorldConeDirection) / max(length(ToNeighborHit), 1e-6f));
+            float maxHitAngle = _SdfSpatialFilterWideMode != 0u ? (25.0f * PI / 180.0f) : (10.0f * PI / 180.0f);
+            AngleWeight = 1.0f - saturate(NeighborAngle / maxHitAngle);
+        }
+
+        float Weight = PositionWeight * AngleWeight;
+        if (!loadedSample)
+            NeighborSample = _SdfDirectionalSpatialInput.Load(int3(NeighborTraceCoord, 0));
+        float NeighborSkyVis = _SdfSpatialFilterPassIndex == 0u
+            ? DecodeSpatialFilterSkyVisibility(NeighborSignedDistance)
+            : saturate(NeighborSample.a - 1.0f);
+        TotalRadiance += NeighborSample.xyz * Weight;
+        TotalSkyVisibility += NeighborSkyVis * Weight;
+        TotalWeight += Weight;
     }
 }
 
 [numthreads(8, 8, 1)]
-void ScreenProbeFilterGatherTracesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void ScreenProbeFilterGatherTracesCS(uint3 DispatchThreadId : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
+    static const int2 AllOffsets[12] =
+    {
+        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+        int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+        int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)
+    };
+
     uint2 ScreenProbeAtlasCoord = DispatchThreadId.xy / 8u;
     uint2 ScreenProbeViewSize = DirectionalGrid();
     uint2 ProbeTexelCoord = DispatchThreadId.xy - ScreenProbeAtlasCoord * 8u;
     uint ProbeTexelIndex = ProbeTexelCoord.x + ProbeTexelCoord.y * 8u;
     uint2 Address = DispatchThreadId.xy;
     uint2 MetadataOffset = DirectionalMetadataOffset(ScreenProbeViewSize);
-    uint2 ScreenTileCoord = ScreenProbeAtlasCoord;
-    bool bValidProbe = true;
-    if (ScreenProbeAtlasCoord.y >= ScreenProbeViewSize.y)
+    uint StateFrameIndexMod64 = _SdfDiffuseFrame & 63u;
+
+    if (lane == 0u)
     {
-        uint2 ScreenProbeScreenPosition;
-        bValidProbe = CompactReceiver(ScreenProbeAtlasCoord, ScreenProbeViewSize,
-            ScreenTileCoord, ScreenProbeScreenPosition);
+        uint2 ScreenTileCoord = ScreenProbeAtlasCoord;
+        bool bValidProbe = true;
+        if (ScreenProbeAtlasCoord.y >= ScreenProbeViewSize.y)
+        {
+            uint2 ScreenProbeScreenPosition;
+            bValidProbe = CompactReceiver(ScreenProbeAtlasCoord, ScreenProbeViewSize,
+                ScreenTileCoord, ScreenProbeScreenPosition);
+        }
+        float4 Geometry = _SdfDiffuseGeometry[ScreenProbeAtlasCoord];
+        float SceneDepth = GetSpatialFilterProbeDepth(Geometry);
+        bool valid = bValidProbe && SceneDepth > 0.0f;
+        SharedSpatialValid = valid ? 1u : 0u;
+        SharedSpatialTileCoord = ScreenTileCoord;
+        SharedSpatialWorldPos = Geometry.xyz;
+        SharedSpatialSceneDepth = SceneDepth;
+        SharedSpatialMoving = valid ? (round(saturate(_SdfProbeMoving[ScreenProbeAtlasCoord]) * 255.0f) / 255.0f) : 0.0f;
+        SharedSpatialTexelCenter = valid
+            ? _SdfSpatialFilterVectorNoise.Load(SpatialFilterBlueNoiseCoord(ScreenTileCoord, StateFrameIndexMod64))
+            : 0.0f;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (SharedSpatialValid == 0u)
+    {
+        _SdfDirectionalFilteredOutput[Address] = 0.0f;
+        return;
     }
 
-    float4 Geometry = _SdfDiffuseGeometry[ScreenProbeAtlasCoord];
-    float SceneDepth = GetSpatialFilterProbeDepth(Geometry);
-    if (bValidProbe && SceneDepth > 0.0f)
+    float ScreenProbeTracesMoving = SharedSpatialMoving;
+    uint neighborCount = (ScreenProbeTracesMoving > .01f || _SdfSpatialFilterWideMode != 0u) ? 12u : 4u;
+    if (lane < neighborCount)
     {
-        uint StateFrameIndexMod64 = _SdfDiffuseFrame & 63u;
-        float E = _SdfSpatialFilterScalarNoise.Load(
-            SpatialFilterBlueNoiseCoord(Address, StateFrameIndexMod64 + _SdfSpatialFilterPassIndex + 11u));
-        float ScreenProbeTracesMoving = round(saturate(_SdfProbeMoving[ScreenProbeAtlasCoord]) * 255.0f) / 255.0f;
-        float3 WorldPosition = Geometry.xyz;
-        float2 ProbeTexelCenter = _SdfSpatialFilterVectorNoise.Load(SpatialFilterBlueNoiseCoord(ScreenTileCoord, StateFrameIndexMod64));
-        float2 ProbeUV = (ProbeTexelCoord + ProbeTexelCenter) / 8.0f;
-        float3 WorldConeDirection = ProbeSphereDirection(ProbeUV);
-        float HitDistance = GetSpatialFilterHitDistance(Address, MetadataOffset);
-
-        float3 TotalRadiance = 0.0f;
-        float TotalSkyVisibility = 0.0f;
-        float TotalWeight = 0.0f;
-
-        if (HitDistance >= 0.0f)
+        int2 NeighborScreenTileCoord = int2(SharedSpatialTileCoord) + AllOffsets[lane];
+        float4 posWeight = 0.0f;
+        uint2 neighborTile = 0u;
+        if (all(NeighborScreenTileCoord >= 0) && all(NeighborScreenTileCoord < int2(ScreenProbeViewSize)))
         {
-            float4 CenterSample = _SdfDirectionalSpatialInput.Load(int3(Address, 0));
+            neighborTile = uint2(NeighborScreenTileCoord);
+            float4 NeighborGeometry = _SdfDiffuseGeometry[neighborTile];
+            float NeighborSceneDepth = GetSpatialFilterProbeDepth(NeighborGeometry);
+            posWeight = float4(NeighborGeometry.xyz, GetFilterPositionWeight(NeighborSceneDepth, SharedSpatialSceneDepth));
+        }
+        SharedSpatialNeighborPosWeight[lane] = posWeight;
+        SharedSpatialNeighborTile[lane] = neighborTile;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float E = _SdfSpatialFilterScalarNoise.Load(
+        SpatialFilterBlueNoiseCoord(Address, StateFrameIndexMod64 + _SdfSpatialFilterPassIndex + 11u));
+    float3 WorldPosition = SharedSpatialWorldPos;
+    float2 ProbeUV = (ProbeTexelCoord + SharedSpatialTexelCenter) / 8.0f;
+    float3 WorldConeDirection = ProbeSphereDirection(ProbeUV);
+    float SignedDistance = _SdfDirectionalComposite.Load(int3(Address + MetadataOffset, 0)).x;
+    float HitDistance = DecodeSpatialFilterHitDistance(SignedDistance);
+
+    float3 TotalRadiance = 0.0f;
+    float TotalSkyVisibility = 0.0f;
+    float TotalWeight = 0.0f;
+
+    float4 CenterSample = _SdfDirectionalSpatialInput.Load(int3(Address, 0));
+    if (HitDistance >= 0.0f)
+    {
+        TotalRadiance = CenterSample.xyz;
+        TotalSkyVisibility = _SdfSpatialFilterPassIndex == 0u
+            ? DecodeSpatialFilterSkyVisibility(SignedDistance)
+            : saturate(CenterSample.a - 1.0f);
+        TotalWeight = 1.0f;
+    }
+    else if (_SdfSpatialFilterPassIndex > 0u)
+    {
+        if (CenterSample.a >= 1.0f)
+        {
             TotalRadiance = CenterSample.xyz;
-            TotalSkyVisibility = _SdfSpatialFilterPassIndex == 0u
-                ? GetSpatialFilterSkyVisibility(Address, MetadataOffset)
-                : saturate(CenterSample.a - 1.0f);
+            TotalSkyVisibility = saturate(CenterSample.a - 1.0f);
             TotalWeight = 1.0f;
         }
+    }
+    else if (CenterSample.a >= 1.0f && _SdfDirectionalComposite.Load(int3(Address, 0)).a < 0.0f)
+    {
+        // Temporally deferred front-hemisphere bin: let the 4 freshly traced cardinal neighbors dominate
+        // on continuous surfaces while preserving exact temporal history on isolated thin geometry.
+        TotalRadiance = CenterSample.xyz * 0.5f;
+        TotalSkyVisibility = saturate(CenterSample.a - 1.0f) * 0.5f;
+        TotalWeight = 0.5f;
+    }
 
-        const int2 Offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-        [loop]
-        for (uint OffsetIndex = 0; OffsetIndex < 4; OffsetIndex++)
-        {
-            GatherNeighborRadiance(int2(ScreenTileCoord) + Offsets[OffsetIndex], ProbeTexelIndex, WorldPosition,
-                WorldConeDirection, SceneDepth, HitDistance, ScreenProbeTracesMoving, ScreenProbeViewSize,
-                MetadataOffset, TotalRadiance, TotalSkyVisibility, TotalWeight);
-        }
+    [loop]
+    for (uint OffsetIndex = 0u; OffsetIndex < neighborCount; OffsetIndex++)
+    {
+        GatherNeighborRadiancePreloaded(OffsetIndex, ProbeTexelIndex, WorldPosition,
+            WorldConeDirection, HitDistance, ScreenProbeTracesMoving,
+            MetadataOffset, TotalRadiance, TotalSkyVisibility, TotalWeight);
+    }
 
-        // Increase spatial filtering when temporal filter will be reduced (object motion, camera motion, or dynamic lighting).
-        if (ScreenProbeTracesMoving > .01f || _SdfSpatialFilterWideMode != 0u)
-        {
-            const int2 MovingOffsets[8] =
-            {
-                int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
-                int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)
-            };
-            [loop]
-            for (uint OffsetIndex = 0; OffsetIndex < 8; OffsetIndex++)
-            {
-                GatherNeighborRadiance(int2(ScreenTileCoord) + MovingOffsets[OffsetIndex], ProbeTexelIndex, WorldPosition,
-                    WorldConeDirection, SceneDepth, HitDistance, ScreenProbeTracesMoving, ScreenProbeViewSize,
-                    MetadataOffset, TotalRadiance, TotalSkyVisibility, TotalWeight);
-            }
-        }
-
-        if (TotalWeight > 0.0f)
-        {
-            TotalRadiance /= TotalWeight;
-            TotalSkyVisibility /= TotalWeight;
-            // Lumen's QuantizeFloatColor, with the mantissa width of Vivid's RGBA16F atlas.
-            // Alpha encoding: 0 = invalid probe, 0.5 = valid probe untraced bin, [1, 2] = traced bin + sky visibility.
-            float3 Error = asfloat(asuint(TotalRadiance * (1.0f / 1024.0f)) & ~0x007FFFFFu);
-            _SdfDirectionalFilteredOutput[Address] = float4(min(TotalRadiance + Error * E, 65504.0f), 1.0f + saturate(TotalSkyVisibility));
-        }
-        else
-        {
-            // Keep alpha > 0 so FullSphere SH conversion preserves full probe coverage (1.0) without leaking sky IBL,
-            // while alpha < 1.0 still lets rough specular skip untraced/backfacing octahedral bins.
-            _SdfDirectionalFilteredOutput[Address] = float4(0.0f, 0.0f, 0.0f, 0.5f);
-        }
+    if (TotalWeight > 0.0f)
+    {
+        TotalRadiance /= TotalWeight;
+        TotalSkyVisibility /= TotalWeight;
+        // Lumen's QuantizeFloatColor, with the mantissa width of Vivid's RGBA16F atlas.
+        // Alpha encoding: 0 = invalid probe, 0.5 = valid probe untraced bin, [1, 2] = traced bin + sky visibility.
+        float3 Error = asfloat(asuint(TotalRadiance * (1.0f / 1024.0f)) & ~0x007FFFFFu);
+        _SdfDirectionalFilteredOutput[Address] = float4(min(TotalRadiance + Error * E, 65504.0f), 1.0f + saturate(TotalSkyVisibility));
     }
     else
     {
-        _SdfDirectionalFilteredOutput[Address] = 0.0f;
+        // Keep alpha > 0 so FullSphere SH conversion preserves full probe coverage (1.0) without leaking sky IBL,
+        // while alpha < 1.0 still lets rough specular skip untraced/backfacing octahedral bins.
+        _SdfDirectionalFilteredOutput[Address] = float4(0.0f, 0.0f, 0.0f, 0.5f);
     }
 }
 
@@ -1341,9 +1475,10 @@ void ScreenProbeConvertToIrradianceCS(uint3 id : SV_DispatchThreadID)
             if (_SdfProbeAnchorDiagnostics != 0u)
             {
                 float4 traced = _SdfDirectionalComposite.Load(int3(address, 0));
-                rawAnchor += float4(traced.rgb * traced.a, traced.a);
+                float tracedWeight = max(traced.a, 0.0);
+                rawAnchor += float4(traced.rgb * tracedWeight, tracedWeight);
                 float4 unfiltered = _SdfDirectionalTemporal.Load(int3(address, 0));
-                float weight = cellMass * max(unfiltered.a, 0.0);
+                float weight = cellMass * max(min(unfiltered.a, 1.0), 0.0);
                 ProjectSdfProbeIrradiance(unfilteredSh,
                     unfiltered.rgb * weight * (_SdfScreenProbeFullSphere != 0u ? 4.0 : rcp(max(dot(normal, direction), 0.25))), direction);
                 unfilteredCovered += weight;

@@ -1136,6 +1136,7 @@ groupshared int3 SharedWorldLower;
 groupshared float3 SharedWorldAlpha;
 groupshared uint SharedCompactQueueCount[2];
 groupshared uint SharedCompactQueueBase[2];
+groupshared uint SharedCompactEmptyMeshCell;
 
 uint CompactZOrderRay(uint lane)
 {
@@ -1269,6 +1270,12 @@ void CompactScreenProbeTracesCS(uint2 tile : SV_GroupID, uint lane : SV_GroupInd
 #if defined(VIVID_MESH_SDF_CARD_GRID)
             probe.meshCardGridList = VividMeshSdfCardGridList(probe.position);
 #endif
+#if defined(VIVID_SKIP_EMPTY_MESH_INTERVAL) && defined(VIVID_MESH_SDF_CARD_GRID)
+            uint2 cardGridRange = VividMeshSdfCardGridRange(probe.meshCardGridList);
+            SharedCompactEmptyMeshCell = (cardGridRange.x != 0u && cardGridRange.x == cardGridRange.y) ? 1u : 0u;
+#else
+            SharedCompactEmptyMeshCell = 0u;
+#endif
 #if defined(VIVID_SDF_RECEIVER)
             if (_SdfCorrectReceiverSelfHits != 0u)
             {
@@ -1339,8 +1346,9 @@ void CompactScreenProbeTracesCS(uint2 tile : SV_GroupID, uint lane : SV_GroupInd
                 float limit = useWorld ? WorldNearDistance(SharedCompactProbe.worldLevel)
                     : max(_SdfFarTraceDistance, _SdfDiffuseMaxDistance);
                 float detailEnd = min(limit, _SdfMeshDetailDistance);
-                // Rays whose screen trace already cleared the Mesh SDF detail interval go directly to Global SDF.
-                if (!(ProbeSdfStart(screen.HitDistance) < detailEnd)
+                // Rays whose screen trace already cleared the Mesh SDF detail interval, or whose probe sits in
+                // an empty in-bounds Mesh SDF Card Grid cell, skip Mesh SDF tracing and go directly to Global SDF.
+                if ((!(ProbeSdfStart(screen.HitDistance) < detailEnd) || SharedCompactEmptyMeshCell != 0u)
                     && (detailEnd < limit || useWorld))
                 {
                     emitQueue = 2u;
@@ -2007,12 +2015,24 @@ float HitVignette(float2 screenPosition)
     return saturate(1.0 - dot(vignette, vignette));
 }
 
+groupshared uint SharedLumenProbeValid;
+groupshared uint2 SharedLumenProbePixel;
+groupshared float3 SharedLumenProbePosition;
+groupshared float3 SharedLumenProbeNormal;
+groupshared float3 SharedLumenProbeOrigin;
+groupshared float SharedLumenProbeTraceDistance;
+groupshared float SharedLumenProbeThicknessScale;
+groupshared float SharedLumenProbeReceiverSpeed;
+groupshared uint SharedLumenProbeWorldLevel;
+groupshared uint SharedLumenProbeSeed;
+groupshared float3x3 SharedLumenProbeBasis;
+
 // LumenScreenProbeTracing.usf, ScreenProbeTraceScreenTexturesCS, desktop opaque path.
 [numthreads(8, 8, 1)]
 #if defined(VIVID_SDF_RECEIVER)
-void TraceLumenScreenRaysWithSdf(uint3 id : SV_DispatchThreadID)
+void TraceLumenScreenRaysWithSdf(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 #else
-void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID)
+void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 #endif
 {
     uint2 tile = id.xy / 8u;
@@ -2021,31 +2041,69 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID)
     uint2 grid = ProbeGridSize(size);
     if (tile.x >= grid.x || tile.y >= ProbeAtlasHeight(grid)) return;
     _SdfScreenRaysOutput[id.xy] = 0.0;
-    uint2 pixel;
-    float3 position, normal;
-    if (!LoadProbeReceiverPixel(tile, size, pixel) || !LoadReceiver(pixel, position, normal)) return;
+
+    float maxDistance = max(_SdfDiffuseMaxDistance, _SdfFarTraceDistance);
+    if (lane == 0u)
+    {
+        uint valid = 0u;
+        uint2 pixel = 0u;
+        float3 position = 0.0;
+        float3 normal = 0.0;
+        float3 origin = 0.0;
+        float traceDistance = maxDistance;
+        float thicknessScale = 1.0;
+        float receiverSpeed = 0.0;
+        uint level = WorldClipmaps;
+        float3x3 basis = (float3x3)0;
+        if (LoadProbeReceiverPixel(tile, size, pixel) && LoadReceiver(pixel, position, normal))
+        {
+            float2 uv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw;
+            float depth = _SdfDiffuseDepth.Load(int3(pixel, 0));
+            float3 corner = ComputeWorldSpacePosition(uv + 0.5 * _SdfDiffuseScreenSize.zw, depth, _SdfDiffuseInverseVP);
+            float normalBias = abs(dot(corner - position, normal)) * 2;
+            origin = position + normalBias * normal;
+            float4 startClip = mul(_SdfDiffuseVP, float4(origin, 1.0));
+            if (!any(startClip.xy < -startClip.w) && !any(startClip.xy > startClip.w))
+            {
+                valid = 1u;
+                // Match MarkWorldProbeDemand's normal-biased query position so ScreenTrace and WorldCache share identical coverage.
+                level = GetWorldCoverage(position + normal * _SdfDiffuseRayBias);
+                traceDistance = level < WorldClipmaps ? min(maxDistance, WorldNearDistance(level)) : maxDistance;
+                receiverSpeed = ScreenObjectSpeed(pixel, position);
+                basis = DiffuseProbeFrame(normal);
+#if defined(VIVID_SDF_RECEIVER)
+                uint index = UnpackVisibilityBufferInstanceID(_SdfReceiverVisibility.Load(int3(pixel, 0)).x);
+                thicknessScale = index < _SdfReceiverCount && _SdfReceiverEntities[index].z != 0xffffffffu ? 1.0 : 2.0;
+#endif
+            }
+        }
+        SharedLumenProbeValid = valid;
+        SharedLumenProbePixel = pixel;
+        SharedLumenProbePosition = position;
+        SharedLumenProbeNormal = normal;
+        SharedLumenProbeOrigin = origin;
+        SharedLumenProbeTraceDistance = traceDistance;
+        SharedLumenProbeThicknessScale = thicknessScale;
+        SharedLumenProbeReceiverSpeed = receiverSpeed;
+        SharedLumenProbeWorldLevel = level;
+        SharedLumenProbeSeed = ProbeSeed(tile);
+        SharedLumenProbeBasis = basis;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (SharedLumenProbeValid == 0u) return;
     if (IsSphereRayCulled(tile, ray)) return;
+
+    float3 position = SharedLumenProbePosition;
+    float3 origin = SharedLumenProbeOrigin;
+    float traceDistance = SharedLumenProbeTraceDistance;
+    float thicknessScale = SharedLumenProbeThicknessScale;
+    uint level = SharedLumenProbeWorldLevel;
 
     uint bin;
     float inverseRelativePdf;
-    float3 direction = SampleDiffuseProbeRay(tile, ray, ProbeSeed(tile), DiffuseProbeFrame(normal), bin, inverseRelativePdf);
-    float2 uv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw;
-    float depth = _SdfDiffuseDepth.Load(int3(pixel, 0));
-    float3 corner = ComputeWorldSpacePosition(uv + 0.5 * _SdfDiffuseScreenSize.zw, depth, _SdfDiffuseInverseVP);
-    float normalBias = abs(dot(corner - position, normal)) * 2;
-    float3 origin = position + normalBias * normal;
-    float4 startClip = mul(_SdfDiffuseVP, float4(origin, 1.0));
-    if (any(startClip.xy < -startClip.w) || any(startClip.xy > startClip.w)) return;
+    float3 direction = SampleDiffuseProbeRay(tile, ray, SharedLumenProbeSeed, SharedLumenProbeBasis, bin, inverseRelativePdf);
 
-    // Match MarkWorldProbeDemand's normal-biased query position so ScreenTrace and WorldCache share identical coverage.
-    uint level = GetWorldCoverage(position + normal * _SdfDiffuseRayBias);
-    float maxDistance = max(_SdfDiffuseMaxDistance, _SdfFarTraceDistance);
-    float traceDistance = level < WorldClipmaps ? min(maxDistance, WorldNearDistance(level)) : maxDistance;
-    float thicknessScale = 1.0;
-#if defined(VIVID_SDF_RECEIVER)
-    uint index = UnpackVisibilityBufferInstanceID(_SdfReceiverVisibility.Load(int3(pixel, 0)).x);
-    thicknessScale = index < _SdfReceiverCount && _SdfReceiverEntities[index].z != 0xffffffffu ? 1.0 : 2.0;
-#endif
     float2 hzbFactor = _SdfDiffuseScreenSize.xy / (2.0 * _SdfClosestHzbSize.xy);
     bool hit = false, uncertain = false;
     float3 hitUVz = 0.0, lastVisible = 0.0;
@@ -2095,7 +2153,7 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID)
                 float hitSpeed = hitHasObjectVelocity
                     ? distance(hitPosition, ComputeWorldSpacePosition(prevUV, prevNdc.z, _SdfScreenPreviousInverseVP))
                     : 0.0;
-                moving = RelativeHitMotion(ScreenObjectSpeed(pixel, position), hitSpeed, position) > 0.0;
+                moving = RelativeHitMotion(SharedLumenProbeReceiverSpeed, hitSpeed, position) > 0.0;
             }
         }
     }

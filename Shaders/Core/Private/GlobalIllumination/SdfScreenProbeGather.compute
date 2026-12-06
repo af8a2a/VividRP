@@ -1,6 +1,7 @@
 #pragma use_dxc
 #pragma kernel ResolveSdfDiffuseGI
 #pragma kernel ScreenProbeIntegrateCS VIVID_SDF_PROBE_IRRADIANCE
+#pragma kernel ScreenProbeIntegrateFastCS VIVID_SDF_PROBE_IRRADIANCE VIVID_SDF_INTEGRATE_FAST
 #pragma kernel ResolveSdfRestirOpenPBR VIVID_SDF_RESTIR_OPENPBR
 #pragma require wavebasic : VIVID_SDF_RESTIR_OPENPBR
 #pragma kernel PlaceSdfAdaptiveProbes
@@ -1117,12 +1118,18 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         moving = !usedCurvatureFallback && totalWeight >= MinProbeInterpolationWeight && coveredWeight > 0.0
             ? max(moving, 0.004f) : 0.0f;
     }
-    if (coveredWeight <= 0.0 && _SdfProbeResolveRepairMode == 0u)
+    if (coveredWeight <= 0.0
+#if !defined(VIVID_SDF_INTEGRATE_FAST)
+        && _SdfProbeResolveRepairMode == 0u
+#endif
+        )
         return 0.0;
 
+#if !defined(VIVID_SDF_INTEGRATE_FAST)
     float4 contact = float4(0.0, 0.0, 0.0, 1.0);
     if (_SdfNearOcclusion.z > 0.0)
         contact = EvaluateNearDiffuseVisibility(pixel, position, normal, true);
+#endif
 
     float4 bentNormalAO = float4(normal, 1.0);
     if (_SdfNearOcclusion.w == 2.0)
@@ -1139,7 +1146,13 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
     float4 result = 0.0;
     if (coveredWeight > 0.0)
     {
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+        float3 irradiance = _SdfNearOcclusion.w == 2.0
+            ? EvaluateSHIrradiance(normalize(lerp(bentNormalAO.xyz, normal, bentNormalAO.w)), bentNormalAO.w, sh)
+            : max(0.0, EvaluateSdfProbeIrradiance(sh, normal));
+#else
         float3 irradiance = ResolveScreenProbeIrradiance(sh, normal, contact, bentNormalAO);
+#endif
         if (isFoliage)
             irradiance += ResolveScreenProbeBackfaceIrradiance(sh, normal) * foliageBackfaceRatio;
         // Covered black still contributes its full share of the coverage.
@@ -1147,12 +1160,17 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         // valid covered radiance; validity (totalWeight >= MinProbeInterpolationWeight) is tracked separately
         // via moving (LightIsMoving). Clamping coverageDenom up to MinProbeInterpolationWeight in the
         // [0.0001, 0.01) band creates a non-monotonic coverage cliff on curved surfaces as probe jitter moves.
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+        float coverageDenom = max(interpolationWeight, 1e-5);
+#else
         float coverageDenom = (usedCurvatureFallback || _SdfScreenProbeFullSphere != 0u)
             ? max(interpolationWeight, 1e-5)
             : max(interpolationWeight, MinProbeInterpolationWeight);
+#endif
         float coverage = saturate(coveredWeight / coverageDenom);
         result = float4(min(irradiance / coveredWeight, 65000.0), coverage);
     }
+#if !defined(VIVID_SDF_INTEGRATE_FAST)
     if (_SdfProbeResolveRepairMode != 0u && (totalWeight < MinProbeInterpolationWeight || result.a < 0.08))
     {
         uint2 tile;
@@ -1172,6 +1190,7 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
             result = BlendProbeResolveRepair(result, TraceProbeResolveRepair(pixel, position, normal, eyeDepth, contact),
                 1.0 - smoothstep(0.0, 0.08, result.a));
     }
+#endif
     if (computeRoughSpecular)
     {
         if (!needRoughSpecularEval)
@@ -1236,7 +1255,11 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
 }
 
 [numthreads(8, 8, 1)]
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+void ScreenProbeIntegrateFastCS(uint3 id : SV_DispatchThreadID)
+#else
 void ScreenProbeIntegrateCS(uint3 id : SV_DispatchThreadID)
+#endif
 {
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
     if (any(id.xy >= size))

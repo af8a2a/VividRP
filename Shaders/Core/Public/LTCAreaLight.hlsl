@@ -66,6 +66,43 @@ float4 EvaluateLTC_Area(
     return ltcValue;
 }
 
+// Scalar-Z edge integral matching CoreRP ComputeEdgeFactor().z identically,
+// while skipping cross.xy and skipping rsqrt() whenever V1oV2 >= 0 (acute edges).
+float VividComputeEdgeFactorZ(float3 V1, float3 V2)
+{
+    float V1oV2 = dot(V1, V2);
+    float crossZ = V1.x * V2.y - V1.y * V2.x;
+    float x = abs(V1oV2);
+    float y = HALF_PI + x * (-0.99991f + x * (0.783393f + x * (-0.649178f + x * (0.510589f + x * (-0.326137f + x * (0.137528f + x * -0.0270813f))))));
+    if (V1oV2 < 0.0f)
+    {
+        float sqLen = saturate(1.0f - V1oV2 * V1oV2);
+        y = rsqrt(max(FLT_EPS, sqLen)) * PI - y;
+    }
+    return crossZ * y;
+}
+
+// Fast unclipped 4-vertex scalar-Z quad irradiance when all corners are above horizon,
+// falling back to CoreRP PolygonIrradiance when horizon clipping is required.
+float VividEvaluateQuadIrradiance(float4x3 L)
+{
+    if (min(min(L[0].z, L[1].z), min(L[2].z, L[3].z)) > 0.0f)
+    {
+        float3 v0 = normalize(L[0]);
+        float3 v1 = normalize(L[1]);
+        float3 v2 = normalize(L[2]);
+        float3 v3 = normalize(L[3]);
+        float fz = VividComputeEdgeFactorZ(v0, v1)
+                 + VividComputeEdgeFactorZ(v1, v2)
+                 + VividComputeEdgeFactorZ(v2, v3)
+                 + VividComputeEdgeFactorZ(v3, v0);
+        return max(0.0f, INV_TWO_PI * fz);
+    }
+
+    float3 formFactor;
+    return PolygonIrradiance(L, formFactor);
+}
+
 // Joint diffuse (identity LTC) + specular LTC evaluation sharing horizon culling and
 // ortho cross-product, skipping identity matrix multiplies and zero-weight lobes.
 void EvaluateLTC_AreaPair(
@@ -102,8 +139,7 @@ void EvaluateLTC_AreaPair(
             lightVerts[2] = lightVerts[1] + (2.0 * halfLength) * right;
             lightVerts[3] = lightVerts[2] - (2.0 * halfHeight) * up;
 
-            float3 formFactor;
-            diffuseIntegral = PolygonIrradiance(lightVerts, formFactor);
+            diffuseIntegral = VividEvaluateQuadIrradiance(lightVerts);
         }
         else
         {
@@ -128,8 +164,7 @@ void EvaluateLTC_AreaPair(
                 lightVerts[2] = lightVerts[1] + (2.0 * halfLength) * A;
                 lightVerts[3] = lightVerts[2] - (2.0 * halfHeight) * B;
 
-                float3 formFactor;
-                specularIntegral = PolygonIrradiance(lightVerts, formFactor);
+                specularIntegral = VividEvaluateQuadIrradiance(lightVerts);
             }
             else
             {

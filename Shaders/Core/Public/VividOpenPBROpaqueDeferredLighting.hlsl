@@ -172,6 +172,93 @@ OpenPBR_DiffuseSpecular VividEvaluateOpenPBROpaqueAreaLight(
         specularIntegral * color * albedo.specular);
 }
 
+OpenPBR_DiffuseSpecular VividEvaluateOpenPBROpaqueAreaLightRaw(
+    VividOpenPBROpaqueInputs inputs,
+    OpenPBR_DiffuseSpecular albedo,
+    VividOpenPBRAreaPreLight preLight,
+    float3 positionWS,
+    VividLocalLightShadingGpuData rawLight,
+    out float3 diffuseBounce)
+{
+    diffuseBounce = 0.0f;
+    if (preLight.nDotV <= 0.0f)
+        return openpbr_make_zero_diffuse_specular();
+
+    uint kind = VividGetLocalLightKind(rawLight.typeAndFlags);
+    bool isRectangle = kind != VIVID_LOCAL_LIGHT_KIND_TUBE;
+    float3 lightPos = rawLight.positionWS;
+    float3 unL = lightPos - positionWS;
+    if (isRectangle && dot(unL, rawLight.directionWS) >= 0.0f)
+        return openpbr_make_zero_diffuse_specular();
+
+    float width = rawLight.shapeParams.x;
+    float height = isRectangle ? rawLight.shapeParams.y : 0.0f;
+
+    // Optional rectangular barn-door clipping (skipped immediately when disabled — common case).
+    if (isRectangle && rawLight.shapeParams.z > 0.017f && rawLight.shapeParams.w > 0.05f)
+    {
+        AreaLightData barnLight = (AreaLightData)0;
+        barnLight.lightType = VIVID_AREA_LIGHT_TYPE_RECTANGLE;
+        barnLight.positionWS = lightPos;
+        barnLight.rightWS = rawLight.rightWS;
+        barnLight.upWS = rawLight.upWS;
+        barnLight.forwardWS = rawLight.directionWS;
+        barnLight.width = width;
+        barnLight.height = height;
+        barnLight.cosBarnDoorAngle = rawLight.shapeParams.z;
+        barnLight.barnDoorLength = rawLight.shapeParams.w;
+        ApplyRectangularAreaLightBarnDoor(barnLight, positionWS);
+        lightPos = barnLight.positionWS;
+        width = barnLight.width;
+        height = barnLight.height;
+        unL = lightPos - positionWS;
+    }
+
+    float halfW = width * 0.5f;
+    float halfH = height * 0.5f;
+    float intensity = PillowWindowing(
+        unL,
+        rawLight.rightWS,
+        rawLight.upWS,
+        halfW,
+        halfH,
+        rawLight.rangeAttenuationScale,
+        rawLight.rangeAttenuationBias);
+    if (intensity <= 0.0f)
+        return openpbr_make_zero_diffuse_specular();
+
+    float3 center = mul(preLight.viewNormalBasis, unL);
+    float3 right = mul(preLight.viewNormalBasis, rawLight.rightWS);
+    float3 up = mul(preLight.viewNormalBasis, rawLight.upWS);
+    bool evalDiffuse = any(albedo.diffuse > 0.0f);
+    bool evalSpecular = any(albedo.specular > 0.0f);
+    #if defined(VIVID_SSGI_SOURCE)
+        evalDiffuse = true;
+    #endif
+    float diffuseIntegral;
+    float specularIntegral;
+    EvaluateLTC_AreaPair(
+        isRectangle,
+        center,
+        right,
+        up,
+        halfW,
+        halfH,
+        preLight.ltcSpecularTranspose,
+        evalDiffuse,
+        evalSpecular,
+        diffuseIntegral,
+        specularIntegral);
+
+    float3 color = max(rawLight.color, 0.0f) * intensity;
+    #if defined(VIVID_SSGI_SOURCE)
+        diffuseBounce = diffuseIntegral * color * saturate(VividOpenPBROpaqueDiffuseColor(inputs));
+    #endif
+    return openpbr_make_diffuse_specular(
+        diffuseIntegral * color * albedo.diffuse,
+        specularIntegral * color * albedo.specular);
+}
+
 OpenPBR_DiffuseSpecular VividEvaluateOpenPBROpaqueAreaLight(
     VividOpenPBROpaqueInputs inputs, OpenPBR_DiffuseSpecular albedo,
     float3 positionWS, float3 viewDirectionWS, AreaLightData light, out float3 diffuseBounce)

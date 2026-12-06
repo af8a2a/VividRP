@@ -397,15 +397,18 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
     }
     if (!loadedInputs)
         return false;
-    OpenPBR_ResolvedInputs resolved;
-    if (!VividTryResolveOpenPBROpaqueInputs(inputs, 0u, resolved))
+    if (VividValidateOpenPBROpaqueInputs(inputs, 0u) != 0u)
         return false;
+    float3 unitNormalWS = normalize(inputs.normalWS);
+    inputs.normalWS = unitNormalWS;
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
-    if (dot(inputs.normalWS, viewDirectionWS) <= 0.0)
+    if (dot(unitNormalWS, viewDirectionWS) <= 0.0f)
         return true;
-    OpenPBR_PreparedBsdf prepared = VividPrepareOpenPBROpaque(resolved, viewDirectionWS);
+
+    // Split live ranges into 3 non-overlapping phases (Indirect -> Directional/Punctual -> Area)
+    // so OpenPBR_ResolvedInputs and OpenPBR_PreparedBsdf never stay live across IBL/Lumen or LTC loops.
     OpenPBR_DiffuseSpecular albedo = VividEvaluateOpenPBROpaqueAlbedo(
-        inputs, resolved.geometry_basis.n, viewDirectionWS);
+        inputs, unitNormalWS, viewDirectionWS);
     VividLightCluster cluster = VividLight::Cluster(pixelCoord, positionWS);
     VividLightingLoopContext lightLoop = VividLightingLoop::CreateFromCluster(cluster);
     bool realtimeOpenPbrDiffuse = false;
@@ -417,72 +420,131 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
         LoadVividRealtimeDiffuseGI(pixelCoord, summary.diffuseAlbedo), realtimeOpenPbrDiffuse,
         LoadVividRealtimeRoughSpecular(pixelCoord), VividHasRealtimeRoughSpecular(),
         LoadVividRealtimeLumenReflections(pixelCoord), VividHasRealtimeLumenReflections());
-    VividDirectionalLightRange dirLights = VividLight::Directionals();
-    DirectionalLightData dirLight;
-    uint dirIndex;
-    [loop]
-    while (dirLights.Next(dirLight, dirIndex))
-    {
-        float3 dirL = SafeNormalize(dirLight.directionWS);
-        if (dot(inputs.normalWS, dirL) <= 0.0f)
-            continue;
-        float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
-        if (shadow <= 0.0f)
-            continue;
-        float3 radiance = max(dirLight.color, 0.0f) * shadow;
-        #if defined(VIVID_SSGI_SOURCE)
-            diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, dirL, radiance);
-        #endif
-        VividAccumulateOpenPBROpaqueLight(
-            openpbr_scale_diffuse_specular(openpbr_eval(prepared, dirL), radiance), result);
-    }
+
     VividDeferredLocalShadowContext localShadowCtx = CreateDeferredLocalShadowContext(pixelCoord, cluster);
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
     VividLocalLightRange punctuals = cluster.Punctuals();
-    PunctualLightData light;
-    uint punctualLightIndex;
-    bool isShadowed;
-    [loop]
-    while (punctuals.NextPunctual(light, punctualLightIndex, isShadowed))
+    if (dirLights.HasAny() || punctuals.HasAny())
     {
-        float3 direction;
-        float4 distances;
-        GetVividPunctualLightVectors(positionWS, light, direction, distances);
-        if (distances.y <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
-            continue;
-        if (dot(inputs.normalWS, direction) <= 0.0f)
-            continue;
-        float attenuation = VividPunctualLightAttenuationWithDistanceModification(
-            light, positionWS - light.positionWS, distances);
-        if (attenuation <= 0.0f)
-            continue;
-        if (isShadowed)
+        OpenPBR_ResolvedInputs resolved;
+        VividTryResolveOpenPBROpaqueInputs(inputs, 0u, resolved);
+        OpenPBR_PreparedBsdf prepared = VividPrepareOpenPBROpaque(resolved, viewDirectionWS);
+
+        DirectionalLightData dirLight;
+        uint dirIndex;
+        [loop]
+        while (dirLights.Next(dirLight, dirIndex))
         {
-            attenuation *= EvaluateDeferredLocalShadowAttenuation(localShadowCtx, punctualLightIndex, light);
-            if (attenuation <= 0.0f)
+            float3 dirL = SafeNormalize(dirLight.directionWS);
+            if (dot(unitNormalWS, dirL) <= 0.0f)
                 continue;
+            float shadow = EvaluateDeferredDirectionalShadowAttenuation(pixelCoord, dirIndex, dirLight);
+            if (shadow <= 0.0f)
+                continue;
+            float3 radiance = max(dirLight.color, 0.0f) * shadow;
+            #if defined(VIVID_SSGI_SOURCE)
+                diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, dirL, radiance);
+            #endif
+            VividAccumulateOpenPBROpaqueLight(
+                openpbr_scale_diffuse_specular(openpbr_eval(prepared, dirL), radiance), result);
         }
-        float3 radiance = max(light.color, 0.0f) * attenuation;
-        #if defined(VIVID_SSGI_SOURCE)
-            diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, direction, radiance);
-        #endif
-        VividAccumulateOpenPBROpaqueLight(
-            openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
+
+        VividLocalLightShadingGpuData rawLight;
+        uint punctualLightIndex;
+        bool isShadowed;
+        [loop]
+        while (punctuals.NextRaw(rawLight, punctualLightIndex, isShadowed))
+        {
+            uint kind = VividGetLocalLightKind(rawLight.typeAndFlags);
+            float3 direction;
+            float atten;
+            if (kind != VIVID_LOCAL_LIGHT_KIND_BOX)
+            {
+                float3 unL = rawLight.positionWS - positionWS;
+                float distSq = dot(unL, unL);
+                float NdotUnL = dot(unitNormalWS, unL);
+                float winArg = distSq * rawLight.rangeAttenuationScale;
+                float win = saturate(rawLight.rangeAttenuationBias - winArg * winArg);
+                if (NdotUnL <= 0.0f || distSq <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ || win <= 0.0f)
+                    continue;
+
+                float invDist = rsqrt(distSq);
+                direction = unL * invDist;
+                float shapeRadiusSq = rawLight.shapeParams.y;
+                float attenInvDist = shapeRadiusSq > 0.0f ? rsqrt(distSq + shapeRadiusSq) : invDist;
+                atten = min(attenInvDist, 1.0f / PUNCTUAL_LIGHT_THRESHOLD) * win;
+                if (kind == VIVID_LOCAL_LIGHT_KIND_SPOT)
+                {
+                    float spotCos = dot(-direction, rawLight.directionWS);
+                    atten *= AngleAttenuation(spotCos, rawLight.shapeParams.z, rawLight.shapeParams.w);
+                }
+                atten *= atten;
+                if (atten <= 0.0f)
+                    continue;
+            }
+            else
+            {
+                direction = -rawLight.directionWS;
+                if (dot(unitNormalWS, direction) <= 0.0f)
+                    continue;
+                float3 lightToSample = positionWS - rawLight.positionWS;
+                float z = dot(lightToSample, rawLight.directionWS);
+                float distSq = z * z;
+                if (distSq <= VIVID_SIMPLE_SLAB_MIN_PUNCTUAL_DISTANCE_SQ)
+                    continue;
+                float x = dot(lightToSample, rawLight.rightWS * rawLight.shapeParams.z);
+                float y = dot(lightToSample, rawLight.upWS * rawLight.shapeParams.w);
+                float boundsDist = max(max(abs(x), abs(y)), abs(z - 0.5f * rawLight.range) - 0.5f * rawLight.range + 1.0f);
+                if (boundsDist > 1.0f)
+                    continue;
+                float winArg = distSq * rawLight.rangeAttenuationScale;
+                float win = saturate(rawLight.rangeAttenuationBias - winArg * winArg);
+                atten = win * win;
+                if (atten <= 0.0f)
+                    continue;
+            }
+
+            if (isShadowed && localShadowCtx.active && localShadowCtx.prunedCount > 0u && rawLight.shadowStrength > 0.0f)
+            {
+                [loop]
+                for (uint s = 0u; s < localShadowCtx.prunedCount; ++s)
+                {
+                    if (_VSMPrunedLightIndices[localShadowCtx.prunedOffset + s] == punctualLightIndex)
+                    {
+                        float shadow = VividVSMUnpackShadowMask4Bit(localShadowCtx.maskBits, s);
+                        atten *= lerp(1.0f, shadow, saturate(rawLight.shadowStrength));
+                        break;
+                    }
+                }
+                if (atten <= 0.0f)
+                    continue;
+            }
+
+            float3 radiance = max(rawLight.color, 0.0f) * atten;
+            #if defined(VIVID_SSGI_SOURCE)
+                diffuseBounce += VividEvaluateOpenPBROpaqueDiffuseBounce(inputs, direction, radiance);
+            #endif
+            VividAccumulateOpenPBROpaqueLight(
+                openpbr_scale_diffuse_specular(openpbr_eval(prepared, direction), radiance), result);
+        }
     }
     VividLocalLightRange areas = cluster.Areas();
     if (areas.HasAny())
     {
         VividOpenPBRAreaPreLight areaPreLight = VividPrepareOpenPBRAreaLight(
-            inputs.normalWS, viewDirectionWS, inputs.specularRoughness);
+            unitNormalWS, viewDirectionWS, inputs.specularRoughness);
+        VividLocalLightShadingGpuData rawArea;
         uint areaLightIndex;
+        bool areaIsShadowed;
         [loop]
-        while (areas.NextSlot(areaLightIndex, isShadowed))
+        while (areas.NextRaw(rawArea, areaLightIndex, areaIsShadowed))
         {
-            float areaShadow = isShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
+            float areaShadow = areaIsShadowed ? EvaluateDeferredAreaShadowAttenuation(localShadowCtx, areaLightIndex) : 1.0f;
             if (areaShadow > 0.0f)
             {
                 float3 areaBounce;
-                OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBROpaqueAreaLight(inputs,
-                    albedo, areaPreLight, positionWS, VividLight::FetchArea(areaLightIndex), areaBounce);
+                OpenPBR_DiffuseSpecular contrib = VividEvaluateOpenPBROpaqueAreaLightRaw(
+                    inputs, albedo, areaPreLight, positionWS, rawArea, areaBounce);
                 contrib.diffuse *= areaShadow;
                 contrib.specular *= areaShadow;
                 VividAccumulateOpenPBROpaqueLight(contrib, result);

@@ -238,6 +238,38 @@ namespace VividRP.Runtime
         private static bool s_Initialized;
         private static int s_NextFrameVersion = 1;
         private static int s_LastPruneFrame = -1;
+#if UNITY_EDITOR
+        private static int s_EditorUpdateTick;
+        private static bool s_EditorTickHooked;
+        private static readonly UnityEditor.EditorApplication.CallbackFunction s_EditorTickDelegate = OnEditorUpdateTick;
+
+        private static void OnEditorUpdateTick()
+        {
+            s_EditorUpdateTick++;
+        }
+
+        private static void EnsureEditorTickHooked()
+        {
+            if (s_EditorTickHooked)
+                return;
+            s_EditorTickHooked = true;
+            UnityEditor.EditorApplication.update += s_EditorTickDelegate;
+        }
+#endif
+
+        private static int ResolveCurrentFrame(int explicitFrameClock)
+        {
+            if (explicitFrameClock >= 0)
+                return explicitFrameClock;
+            if (Application.isPlaying)
+                return Time.frameCount;
+#if UNITY_EDITOR
+            EnsureEditorTickHooked();
+            return s_EditorUpdateTick > 0 ? s_EditorUpdateTick : Time.frameCount;
+#else
+            return Time.frameCount;
+#endif
+        }
 
         public static bool IsReady =>
             s_UploadCompute != null
@@ -311,9 +343,9 @@ namespace VividRP.Runtime
         /// Reclaims finer Mip bricks from resident frames whose active camera demand is coarser.
         /// Pass <paramref name="immediate"/> = true to bypass <see cref="MipTrimDelayFrames"/> hysteresis.
         /// </summary>
-        public static int TrimUnusedFinerMips(bool immediate = false)
+        public static int TrimUnusedFinerMips(bool immediate = false, int explicitFrameClock = -1)
         {
-            int currentFrame = Time.frameCount;
+            int currentFrame = ResolveCurrentFrame(explicitFrameClock);
             int totalFreed = 0;
             for (int i = 0; i < s_ResidentList.Count; i++)
             {
@@ -350,6 +382,9 @@ namespace VividRP.Runtime
             EnsureAsyncSlots();
             EnsureFreePoolInitialized();
             EnsureGpuResources();
+#if UNITY_EDITOR
+            EnsureEditorTickHooked();
+#endif
             s_Initialized = true;
         }
 
@@ -461,7 +496,8 @@ namespace VividRP.Runtime
             VividSparseVolumeComponent component,
             int requestedMinMip,
             out SvtRenderBinding binding,
-            bool allowSyncLoad = true)
+            bool allowSyncLoad = true,
+            int frameClock = -1)
         {
             binding = default;
             if (cmd == null || component == null || component.asset == null || !component.asset.HasValidStream)
@@ -477,7 +513,7 @@ namespace VividRP.Runtime
             EnsureGpuResources();
             EnsureNullTileCleared(cmd);
 
-            int currentFrame = Time.frameCount;
+            int currentFrame = ResolveCurrentFrame(frameClock);
             component.AdvancePlaybackIfNeeded(currentFrame);
 
             // 1. Drain any completed async background reads into the GPU tile pool first
@@ -620,11 +656,12 @@ namespace VividRP.Runtime
                 // Already satisfies requested mip range: check zoom-out hysteresis trim on frame boundary
                 if (existing.ResidentMinMip <= requestedMinMip)
                 {
-                    if (existing.ResidentMinMip < existing.CurrentFrameMinRequestedMip
+                    int safeTrimTarget = Mathf.Min(existing.LastRequestedMinMip, existing.CurrentFrameMinRequestedMip);
+                    if (existing.ResidentMinMip < safeTrimTarget
                         && MipTrimDelayFrames >= 0
                         && currentFrame - existing.LastFineMipDemandFrame >= MipTrimDelayFrames)
                     {
-                        TrimEntryFinerMips(existing, existing.CurrentFrameMinRequestedMip);
+                        TrimEntryFinerMips(existing, safeTrimTarget);
                     }
                     return existing;
                 }

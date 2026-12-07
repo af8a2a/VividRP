@@ -532,7 +532,8 @@ namespace VividRP.Runtime
                 preExposureBuf: preExp,
                 applyFog: false,
                 bindFallbackAmbientProbe: true,
-                smokeData: null);
+                smokeData: null,
+                allowSyncLoad: true);
 
             return true;
         }
@@ -552,7 +553,8 @@ namespace VividRP.Runtime
             float farClip,
             Vector3 dirLightToLightWS,
             Color dirLightColorLinear,
-            int frameIndex = 0)
+            int frameIndex = 0,
+            bool allowSyncLoad = true)
         {
             if (cmd == null || sparseVolumes == null || sparseVolumes.Count == 0 || colorTarget == null)
                 return false;
@@ -599,7 +601,9 @@ namespace VividRP.Runtime
                 preExposureBuf: preExp,
                 applyFog: false,
                 bindFallbackAmbientProbe: true,
-                smokeData: null);
+                smokeData: null,
+                allowSyncLoad: allowSyncLoad,
+                svtFrameClock: frameIndex);
 
             return true;
         }
@@ -632,7 +636,9 @@ namespace VividRP.Runtime
             GraphicsBuffer preExposureBuf,
             bool applyFog,
             bool bindFallbackAmbientProbe,
-            VividFluidSmokeFrameData smokeData)
+            VividFluidSmokeFrameData smokeData,
+            bool allowSyncLoad = true,
+            int svtFrameClock = -1)
         {
             // Collect and sort contributing simulated volumes FRONT-TO-BACK (zero-alloc insertion sort).
             // UE 5.7.4 RenderSingleScatteringWithLiveShading accumulates front-to-back using prevTransmittance:
@@ -711,7 +717,7 @@ namespace VividRP.Runtime
                         requestedMinMip = Mathf.Clamp(Mathf.FloorToInt(desiredLod), 0, highestMip);
                     }
 
-                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, requestedMinMip, out var svtBinding, allowSyncLoad: true) || !svtBinding.Valid)
+                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, requestedMinMip, out var svtBinding, allowSyncLoad: allowSyncLoad, frameClock: svtFrameClock) || !svtBinding.Valid)
                         continue;
 
                     sv.LastRequestedMinMip = svtBinding.RequestedMinMipLevel;

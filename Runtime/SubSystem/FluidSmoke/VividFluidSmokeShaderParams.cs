@@ -106,6 +106,7 @@ namespace VividRP.Runtime
         public const uint FlagApplyShadowTransmittance = 1u << 4;
         public const uint FlagCreateBeerShadowMap = 1u << 5;
         public const uint FlagUseLightingCache = 1u << 6;
+        public const uint FlagUseSparseVolume = 1u << 7;
 
         // Offset 0: meter-space LocalToWorld (64 B)
         public Matrix4x4 _HVLocalToWorld;
@@ -165,6 +166,7 @@ namespace VividRP.Runtime
         public EntityId updatedCameraId = EntityId.None;
 
         public readonly List<VividFluidSmokeVolume> activeVolumes = new(8);
+        public readonly List<VividSparseVolumeComponent> activeSparseVolumes = new(8);
 
         internal RenderTexture compositeRadianceTex;
         internal RenderTexture beerShadowMapTex;
@@ -187,6 +189,7 @@ namespace VividRP.Runtime
             updatedCameraFrameIndex = -1;
             updatedCameraId = EntityId.None;
             activeVolumes.Clear();
+            activeSparseVolumes.Clear();
             compositeRadianceTex = null;
             beerShadowMapTex = null;
         }

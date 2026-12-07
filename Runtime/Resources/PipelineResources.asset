@@ -269,6 +269,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 4800000, guid: 64841116a6d79b24dbfed90622285926, type: 3}
   - ResourceName: Shaders/Core/Private/SkyAtmosphere/SkyAtmosphereLUTs.compute
     ResourceObject: {fileID: 7200000, guid: 0576406b51268dc43a26ce4fb7498338, type: 3}
+  - ResourceName: Shaders/Core/Private/SparseVolume/SparseVolumeUpload.compute
+    ResourceObject: {fileID: 7200000, guid: f0aa18740c29f214f9d8df141a52ca93, type: 3}
   - ResourceName: Shaders/Core/Private/StopNaN
     ResourceObject: {fileID: 4800000, guid: 6b3c8738bb72ff64e8769b709dc62246, type: 3}
   - ResourceName: Shaders/Core/Private/SubsurfaceScattering.compute

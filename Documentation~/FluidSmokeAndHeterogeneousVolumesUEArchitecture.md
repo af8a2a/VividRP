@@ -136,3 +136,8 @@ flowchart LR
   - [x] 按 UE 5.7.4 `HeterogeneousVolumesBeerShadowMapUtils.ush` 与 `INTERPOLANT_TYPE_EXPONENTIAL_FIT` 落地相机空间 `BeerShadowMap`（`VividBeerShadowMap.hlsl`、4-tap 双线性透射率滤波），接入粒子（`ParticleUnlit`/`ParticleLit`/`ParticleTrailUnlit`）、透明 `Unlit`、`SheerFabric` 与 `Glass` 实现深度穿插遮挡。
   - [x] 接入可选 `VolumetricFogPass` 低频烟雾体素化注入（`MaterialSetupCS` 支持最多 4 个开启 `injectIntoVolumetricFog` 的烟雾体积写入 `VBufferA/B`，并在 `SkyInjectionPass` 中将风场与烟雾模拟前置至 `VolumetricFog` 之前）。
   - [x] 补齐自定义 Inspector 与 SceneView 交互手柄（`VividFluidSmokeEditors.cs`、`VividWindEditors.cs`）。
+- **Phase 4（离线 Sparse Volume Texture / OpenVDB 流式加载与渲染）**：
+  - [x] 严格按 UE 5.7.4 `SparseVolumeTextureCommon.ush`（`16³` 活跃 Brick + 1 体素邻域边界 = `18³` Padded Brick + `R32_UInt` PageTable）落地 `VividSparseVolumeSampling.hlsl` 与 `SparseVolumeUpload.compute`（`6×6×6` 满载线程组直接散射至固定显存 `RWTexture3D<float2>` 物理 Brick 池）。
+  - [x] 落地随机访问分帧 Deflate 压缩 `.vividsvt` 容器、`VividSparseVolumeAsset`、`VividSparseVolumeComponent`、零分配 `VividSparseVolumeSceneRegistry` 与带 LRU 淘汰和后台异步预取的 `VividSparseVolumeStreamingManager`（支持 `PageTableA/B` 子帧时间插值）。
+  - [x] 通过 `FVolumeSampleContext`（`VividHVSampleMediumDensityTemperature`）将 SVT 与实时 `VividFluidSmokeVolume` 无缝统一至同一 `VividHeterogeneousVolumeRenderer`（共用前向排序、`ExistenceMask`、`LightingCache`、`SingleScattering`、`BeerShadowMap` 与合成）。
+  - [x] 补齐纯 C# OpenVDB `.vdb` 序列读取器（`VividOpenVdbReader.cs`）、SVT 烘焙器（支持 OpenVDB / Live `VividFluidSmokeVolume` / Procedural Demo）与自定义时间轴 Inspector（`VividSparseVolumeEditor.cs`）。

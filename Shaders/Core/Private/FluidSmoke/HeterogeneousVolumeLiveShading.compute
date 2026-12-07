@@ -99,7 +99,7 @@ void BuildExistenceMaskCS(uint3 dispatchThreadId : SV_DispatchThreadID)
             for (int dx = -1; dx <= 1; dx += 2)
             {
                 float3 sampleUVW = saturate(baseUVW + float3(dx, dy, dz) * halfStep);
-                float d = _FluidDensityTemp.SampleLevel(sampler_LinearClamp, sampleUVW, 0.0f).x;
+                float d = VividHVSampleMediumDensityTemperature(sampleUVW, 0.0f).x;
                 maxDensity = max(maxDensity, d);
             }
         }

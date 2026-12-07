@@ -32,6 +32,7 @@
 #define VIVID_HV_FLAG_APPLY_SHADOW_TRANSMITTANCE     (1u << 4)
 #define VIVID_HV_FLAG_CREATE_BEER_SHADOW_MAP         (1u << 5)
 #define VIVID_HV_FLAG_USE_LIGHTING_CACHE             (1u << 6)
+#define VIVID_HV_FLAG_USE_SPARSE_VOLUME              (1u << 7)
 
 // UE 5.7.4 HeterogeneousVolumes mode constants
 #define VIVID_HV_UPSAMPLE_OFF      0u

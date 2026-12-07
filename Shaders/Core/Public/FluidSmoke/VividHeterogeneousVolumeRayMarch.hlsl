@@ -30,6 +30,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividParticipatingMediaCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividFluidSmokeTypes.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/SparseVolume/VividSparseVolumeSampling.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
 
 #define VIVID_HV_MAX_DIRECTIONAL_LIGHTS 4u
@@ -99,6 +100,14 @@ struct FVividVolumeSampleContext
     float  MipLevel;
 };
 
+float2 VividHVSampleMediumDensityTemperature(float3 uvw, float mipLevel)
+{
+    if (VividHVHasFlag(VIVID_HV_FLAG_USE_SPARSE_VOLUME))
+        return VividSVTSampleDensityTemperature(uvw, mipLevel);
+
+    return _FluidDensityTemp.SampleLevel(sampler_LinearClamp, uvw, mipLevel);
+}
+
 FVividVolumeSampleContext VividHVCreateVolumeSampleContext(float3 LocalPosition, float3 WorldPosition, float MipLevel)
 {
     FVividVolumeSampleContext ctx;
@@ -117,7 +126,7 @@ FVividVolumeSampleContext VividHVCreateVolumeSampleContext(float3 LocalPosition,
     }
     else
     {
-        float2 dt = _FluidDensityTemp.SampleLevel(sampler_LinearClamp, ctx.UVW, MipLevel);
+        float2 dt = VividHVSampleMediumDensityTemperature(ctx.UVW, MipLevel);
         ctx.Density = max(dt.x, 0.0f);
         ctx.Temperature = dt.y;
     }

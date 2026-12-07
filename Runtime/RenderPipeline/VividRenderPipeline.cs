@@ -992,6 +992,7 @@ namespace VividRP.Runtime
             VirtualTextureSystem.Deinitialize();
             SkyManager.Deinitialize();
             VividWindSystem.Deinitialize();
+            VividSparseVolumeStreamingManager.Deinitialize();
             VividFluidSmokeSystem.Deinitialize();
             LTCAreaLightSystem.Deinitialize();
             VividPreIntegratedFGDSystem.Deinitialize();

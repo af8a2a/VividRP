@@ -54,6 +54,16 @@ namespace VividRP.Editor
             return gameObject;
         }
 
+        [MenuItem("GameObject/Rendering/VividRP Fluid Smoke/Sparse Volume (SVT / OpenVDB)", false, 44)]
+        private static void CreateSparseVolume(MenuCommand menuCommand)
+        {
+            var go = CreateChildWithComponent<VividSparseVolumeComponent>(
+                "Vivid Sparse Volume (SVT)",
+                menuCommand.context as GameObject);
+            Undo.RegisterCreatedObjectUndo(go, "Create Vivid Sparse Volume");
+            Selection.activeGameObject = go;
+        }
+
         private static GameObject CreateChildWithComponent<T>(string childName, GameObject parent) where T : Component
         {
             var child = new GameObject(childName);

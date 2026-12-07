@@ -32,9 +32,13 @@ namespace VividRP.Runtime
 
         // Constant buffer & parameter IDs
         private static readonly int HvCBId = Shader.PropertyToID("VividHeterogeneousVolumeCB");
+        private static readonly int SvtCBId = Shader.PropertyToID("VividSparseVolumeCB");
         private static readonly int HvClipToRelWorldId = Shader.PropertyToID("_HVClipToRelWorld");
         private static readonly int HvZBufferParamsId = Shader.PropertyToID("_HVZBufferParams");
         private static readonly int FluidDensityTempId = Shader.PropertyToID("_FluidDensityTemp");
+        private static readonly int SvtPageTableAId = Shader.PropertyToID("_SVTPageTableA");
+        private static readonly int SvtPageTableBId = Shader.PropertyToID("_SVTPageTableB");
+        private static readonly int SvtPhysicalTileDataId = Shader.PropertyToID("_SVTPhysicalTileData");
         private static readonly int HvExistenceMaskId = Shader.PropertyToID("_HVExistenceMask");
         private static readonly int HvLightingCacheId = Shader.PropertyToID("_HVLightingCache");
         private static readonly int HvAmbientProbeBufferId = Shader.PropertyToID("_VividEnvAmbientProbeBuffer");
@@ -98,6 +102,9 @@ namespace VividRP.Runtime
         private struct VolumeSortEntry
         {
             public VividFluidSmokeVolume Volume;
+            public VividSparseVolumeComponent SparseVolume;
+            public bool IsSparse;
+            public VividSparseVolumeStreamingManager.SvtRenderBinding SvtBinding;
             public int Priority;
             public float NearDistanceSq;
             public float CenterDistanceSq;
@@ -146,6 +153,8 @@ namespace VividRP.Runtime
         private static Texture2D s_FallbackFarDepthTex;
         private static Texture2D s_FallbackBeerShadowMapTex;
         private static Texture2D s_FallbackScreenRadianceTex;
+        private static RenderTexture s_FallbackSvtPageTable;
+        private static Texture3D s_FallbackSvtTileData;
 
         private static bool s_Initialized;
         private static int s_LastPruneFrame = -1;
@@ -256,6 +265,14 @@ namespace VividRP.Runtime
                 s_FallbackScreenRadianceTex = null;
             }
 
+            DestroyRT(ref s_FallbackSvtPageTable);
+
+            if (s_FallbackSvtTileData != null)
+            {
+                CoreUtils.Destroy(s_FallbackSvtTileData);
+                s_FallbackSvtTileData = null;
+            }
+
             if (s_CompositeMaterial != null)
             {
                 CoreUtils.Destroy(s_CompositeMaterial);
@@ -289,7 +306,8 @@ namespace VividRP.Runtime
             int fullHeight,
             Texture depthTexture)
         {
-            if (cmd == null || smokeData == null || !smokeData.isActive || smokeData.activeVolumes.Count == 0
+            if (cmd == null || smokeData == null || !smokeData.isActive
+                || (smokeData.activeVolumes.Count == 0 && smokeData.activeSparseVolumes.Count == 0)
                 || smokeData.renderedThisFrame || fullWidth <= 0 || fullHeight <= 0)
             {
                 return;
@@ -347,6 +365,7 @@ namespace VividRP.Runtime
             ExecutePipeline(
                 cmd,
                 smokeData.activeVolumes,
+                smokeData.activeSparseVolumes,
                 colorTarget: null,
                 depthTexture ?? s_FallbackFarDepthTex,
                 fullWidth,
@@ -410,7 +429,9 @@ namespace VividRP.Runtime
             RenderTexture colorTarget,
             Texture depthTexture)
         {
-            if (cmd == null || smokeData == null || !smokeData.isActive || smokeData.activeVolumes.Count == 0 || colorTarget == null)
+            if (cmd == null || smokeData == null || !smokeData.isActive
+                || (smokeData.activeVolumes.Count == 0 && smokeData.activeSparseVolumes.Count == 0)
+                || colorTarget == null)
                 return;
 
             if (!smokeData.renderedThisFrame)
@@ -486,6 +507,74 @@ namespace VividRP.Runtime
             ExecutePipeline(
                 cmd,
                 volumes,
+                sparseVolumes: null,
+                colorTarget,
+                depthTexture ?? s_FallbackFarDepthTex,
+                Mathf.Max(1, colorTarget.width),
+                Mathf.Max(1, colorTarget.height),
+                cameraPosWS,
+                worldToCameraMatrix,
+                projectionMatrix,
+                Mathf.Max(nearClip, 0.01f),
+                Mathf.Max(farClip, nearClip + 0.1f),
+                frameIndex,
+                uploadedDirCount: 0,
+                mainDirIndex: -1,
+                primaryDirWS: dirVec,
+                primaryDirColor: dirCol,
+                hasPrimaryDir: dirCol.sqrMagnitude > 1e-6f,
+                localLightPool: s_FallbackLocalLightShadingBuffer,
+                visibleLocalSlots: s_FallbackUintBuffer,
+                localLightCap: 0,
+                visibleLocalCount: 0,
+                shadowData: null,
+                hasVsm: false,
+                preExposureBuf: preExp,
+                applyFog: false,
+                bindFallbackAmbientProbe: true,
+                smokeData: null);
+
+            return true;
+        }
+
+        /// <summary>
+        /// Standalone render entrypoint for deterministic GPU verification of offline Sparse Volume Textures (SVT / OpenVDB).
+        /// </summary>
+        public static bool RenderSparseVolumesStandalone(
+            CommandBuffer cmd,
+            List<VividSparseVolumeComponent> sparseVolumes,
+            RenderTexture colorTarget,
+            Texture depthTexture,
+            Vector3 cameraPosWS,
+            Matrix4x4 worldToCameraMatrix,
+            Matrix4x4 projectionMatrix,
+            float nearClip,
+            float farClip,
+            Vector3 dirLightToLightWS,
+            Color dirLightColorLinear,
+            int frameIndex = 0)
+        {
+            if (cmd == null || sparseVolumes == null || sparseVolumes.Count == 0 || colorTarget == null)
+                return false;
+
+            if (!IsReady)
+            {
+                Initialize();
+                if (!IsReady)
+                    return false;
+            }
+
+            VividSparseVolumeStreamingManager.Initialize();
+            EnsureSharedBuffers();
+
+            var preExp = VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var dirVec = dirLightToLightWS.sqrMagnitude > 1e-6f ? dirLightToLightWS.normalized : Vector3.up;
+            var dirCol = new Vector3(dirLightColorLinear.r, dirLightColorLinear.g, dirLightColorLinear.b);
+
+            ExecutePipeline(
+                cmd,
+                volumes: null,
+                sparseVolumes: sparseVolumes,
                 colorTarget,
                 depthTexture ?? s_FallbackFarDepthTex,
                 Mathf.Max(1, colorTarget.width),
@@ -518,6 +607,7 @@ namespace VividRP.Runtime
         private static void ExecutePipeline(
             CommandBuffer cmd,
             List<VividFluidSmokeVolume> volumes,
+            List<VividSparseVolumeComponent> sparseVolumes,
             RenderTexture colorTarget,
             Texture depthTexture,
             int fullWidth,
@@ -552,29 +642,66 @@ namespace VividRP.Runtime
             var upsampleMode = VividHvUpsampleMode.Bilinear;
             var filterMode = VividHvFilterMode.Off;
 
-            for (int i = 0; i < volumes.Count && count < MaxSortedVolumes; i++)
+            if (volumes != null)
             {
-                var v = volumes[i];
-                if (v == null || !v.isActiveAndEnabled || !v.IsContributing())
-                    continue;
-                if (VividFluidSmokeSystem.GetDensityTempTexture(v) == null)
-                    continue;
-
-                var d = v.transform.position - cameraPosWS;
-                var nearDistSq = ComputeCameraToObbDistanceSq(v, cameraPosWS);
-                s_SortScratch[count++] = new VolumeSortEntry
+                for (int i = 0; i < volumes.Count && count < MaxSortedVolumes; i++)
                 {
-                    Volume = v,
-                    Priority = v.sortPriority,
-                    NearDistanceSq = nearDistSq,
-                    CenterDistanceSq = d.sqrMagnitude
-                };
+                    var v = volumes[i];
+                    if (v == null || !v.isActiveAndEnabled || !v.IsContributing())
+                        continue;
+                    if (VividFluidSmokeSystem.GetDensityTempTexture(v) == null)
+                        continue;
 
-                downsampleFactor = Mathf.Max(downsampleFactor, (int)v.downsampleFactor);
-                if (v.upsampleMode != VividHvUpsampleMode.Off)
-                    upsampleMode = v.upsampleMode;
-                if (v.filterMode != VividHvFilterMode.Off)
-                    filterMode = v.filterMode;
+                    var d = v.transform.position - cameraPosWS;
+                    var nearDistSq = ComputeCameraToObbDistanceSq(v.GetMeterWorldToLocalMatrix(), v.GetLocalBoundsExtentMeters(), cameraPosWS);
+                    s_SortScratch[count++] = new VolumeSortEntry
+                    {
+                        Volume = v,
+                        SparseVolume = null,
+                        IsSparse = false,
+                        SvtBinding = default,
+                        Priority = v.sortPriority,
+                        NearDistanceSq = nearDistSq,
+                        CenterDistanceSq = d.sqrMagnitude
+                    };
+
+                    downsampleFactor = Mathf.Max(downsampleFactor, (int)v.downsampleFactor);
+                    if (v.upsampleMode != VividHvUpsampleMode.Off)
+                        upsampleMode = v.upsampleMode;
+                    if (v.filterMode != VividHvFilterMode.Off)
+                        filterMode = v.filterMode;
+                }
+            }
+
+            if (sparseVolumes != null)
+            {
+                for (int i = 0; i < sparseVolumes.Count && count < MaxSortedVolumes; i++)
+                {
+                    var sv = sparseVolumes[i];
+                    if (sv == null || !sv.isActiveAndEnabled || !sv.IsContributing())
+                        continue;
+                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, out var svtBinding, allowSyncLoad: true) || !svtBinding.Valid)
+                        continue;
+
+                    var d = sv.transform.position - cameraPosWS;
+                    var nearDistSq = ComputeCameraToObbDistanceSq(sv.GetMeterWorldToLocalMatrix(), sv.GetLocalBoundsExtentMeters(), cameraPosWS);
+                    s_SortScratch[count++] = new VolumeSortEntry
+                    {
+                        Volume = null,
+                        SparseVolume = sv,
+                        IsSparse = true,
+                        SvtBinding = svtBinding,
+                        Priority = sv.sortPriority,
+                        NearDistanceSq = nearDistSq,
+                        CenterDistanceSq = d.sqrMagnitude
+                    };
+
+                    downsampleFactor = Mathf.Max(downsampleFactor, (int)sv.downsampleFactor);
+                    if (sv.upsampleMode != VividHvUpsampleMode.Off)
+                        upsampleMode = sv.upsampleMode;
+                    if (sv.filterMode != VividHvFilterMode.Off)
+                        filterMode = sv.filterMode;
+                }
             }
 
             if (count == 0)
@@ -612,7 +739,12 @@ namespace VividRP.Runtime
             // 1. Clear scaled radiance RT (rgb = 0, a = 1 transmittance) & BeerShadowMap (T0 = maxTrace, T1 = 0, Tau = 1)
             float maxTraceDist = 300.0f;
             for (int i = 0; i < count; i++)
-                maxTraceDist = Mathf.Max(maxTraceDist, s_SortScratch[i].Volume.maxTraceDistanceMeters);
+            {
+                float volMaxTrace = s_SortScratch[i].IsSparse
+                    ? s_SortScratch[i].SparseVolume.maxTraceDistanceMeters
+                    : s_SortScratch[i].Volume.maxTraceDistanceMeters;
+                maxTraceDist = Mathf.Max(maxTraceDist, volMaxTrace);
+            }
 
             var clearCb = new VividHeterogeneousVolumeCB
             {
@@ -632,15 +764,57 @@ namespace VividRP.Runtime
                     1);
             }
 
-            // 2. Per-volume ExistenceMask -> LightingCache -> SingleScattering
+            // 2. Per-volume ExistenceMask -> LightingCache -> SingleScattering (unified for FluidSmoke & SVT)
             for (int i = 0; i < count; i++)
             {
-                var volume = s_SortScratch[i].Volume;
-                var densityTex = VividFluidSmokeSystem.GetDensityTempTexture(volume);
-                if (densityTex == null)
-                    continue;
+                var entry = s_SortScratch[i];
+                EntityId volId;
+                Vector3Int cacheRes;
+                bool useExistenceMask;
+                Texture densityTex;
+                Texture svtPageA;
+                Texture svtPageB;
+                Texture svtTilePool;
+                VividHeterogeneousVolumeCB cb;
+                VividSparseVolumeCB svtCb;
 
-                var volId = volume.GetEntityId();
+                if (entry.IsSparse)
+                {
+                    var sv = entry.SparseVolume;
+                    volId = sv.GetEntityId();
+                    cacheRes = sv.GetClampedLightingCacheResolution();
+                    useExistenceMask = sv.useExistenceMask;
+                    densityTex = s_FallbackSvtTileData;
+                    svtPageA = entry.SvtBinding.PageTableA;
+                    svtPageB = entry.SvtBinding.PageTableB;
+                    svtTilePool = entry.SvtBinding.PhysicalTileData;
+                    svtCb = entry.SvtBinding.ConstantBuffer;
+                    cb = BuildSparseVolumeCB(
+                        sv, cacheRes, fullWidth, fullHeight, scaledWidth, scaledHeight,
+                        downsampleFactor, upsampleMode, filterMode, cameraPosWS, nearClip, frameIndex,
+                        primaryDirWS, primaryDirColor, hasPrimaryDir, hasVsm, applyFog);
+                }
+                else
+                {
+                    var volume = entry.Volume;
+                    var fluidTex = VividFluidSmokeSystem.GetDensityTempTexture(volume);
+                    if (fluidTex == null)
+                        continue;
+
+                    volId = volume.GetEntityId();
+                    cacheRes = volume.GetClampedLightingCacheResolution();
+                    useExistenceMask = volume.useExistenceMask;
+                    densityTex = fluidTex;
+                    svtPageA = s_FallbackSvtPageTable;
+                    svtPageB = s_FallbackSvtPageTable;
+                    svtTilePool = s_FallbackSvtTileData;
+                    svtCb = default;
+                    cb = BuildVolumeCB(
+                        volume, cacheRes, fullWidth, fullHeight, scaledWidth, scaledHeight,
+                        downsampleFactor, upsampleMode, filterMode, cameraPosWS, nearClip, frameIndex,
+                        primaryDirWS, primaryDirColor, hasPrimaryDir, hasVsm, applyFog);
+                }
+
                 if (!s_RenderStates.TryGetValue(volId, out var rState))
                 {
                     rState = new VolumeRenderState();
@@ -648,40 +822,21 @@ namespace VividRP.Runtime
                 }
 
                 rState.LastTouchedFrame = currentFrame;
-                var cacheRes = volume.GetClampedLightingCacheResolution();
                 rState.EnsureTextures(cacheRes);
 
-                var cb = BuildVolumeCB(
-                    volume,
-                    cacheRes,
-                    fullWidth,
-                    fullHeight,
-                    scaledWidth,
-                    scaledHeight,
-                    downsampleFactor,
-                    upsampleMode,
-                    filterMode,
-                    cameraPosWS,
-                    nearClip,
-                    frameIndex,
-                    primaryDirWS,
-                    primaryDirColor,
-                    hasPrimaryDir,
-                    hasVsm,
-                    applyFog);
-
                 ConstantBuffer.Push(cmd, cb, s_LiveShadingCompute, HvCBId);
+                ConstantBuffer.Push(cmd, svtCb, s_LiveShadingCompute, SvtCBId);
 
                 int cacheGroupsX = CoreUtils.DivRoundUp(cacheRes.x, 4);
                 int cacheGroupsY = CoreUtils.DivRoundUp(cacheRes.y, 4);
                 int cacheGroupsZ = CoreUtils.DivRoundUp(cacheRes.z, 4);
 
                 // 2a. ExistenceMask
-                if (volume.useExistenceMask)
+                if (useExistenceMask)
                 {
                     using (new ProfilingScope(cmd, s_ExistenceSampler))
                     {
-                        cmd.SetComputeTextureParam(s_LiveShadingCompute, s_BuildExistenceKernel, FluidDensityTempId, densityTex);
+                        BindVolumeMediumTextures(cmd, s_LiveShadingCompute, s_BuildExistenceKernel, densityTex, svtPageA, svtPageB, svtTilePool);
                         cmd.SetComputeTextureParam(s_LiveShadingCompute, s_BuildExistenceKernel, RwExistenceMaskId, rState.ExistenceMask);
                         cmd.DispatchCompute(s_LiveShadingCompute, s_BuildExistenceKernel, cacheGroupsX, cacheGroupsY, cacheGroupsZ);
                     }
@@ -702,7 +857,7 @@ namespace VividRP.Runtime
                         cmd.SetComputeBufferParam(s_LiveShadingCompute, s_LightingCacheKernel, HvAmbientProbeBufferId, s_FallbackAmbientProbeBuffer);
                     VirtualShadowMapWorldSampleBinding.Bind(cmd, s_LiveShadingCompute, s_LightingCacheKernel, shadowData);
 
-                    cmd.SetComputeTextureParam(s_LiveShadingCompute, s_LightingCacheKernel, FluidDensityTempId, densityTex);
+                    BindVolumeMediumTextures(cmd, s_LiveShadingCompute, s_LightingCacheKernel, densityTex, svtPageA, svtPageB, svtTilePool);
                     cmd.SetComputeTextureParam(s_LiveShadingCompute, s_LightingCacheKernel, HvExistenceMaskId, rState.ExistenceMask);
                     cmd.SetComputeTextureParam(s_LiveShadingCompute, s_LightingCacheKernel, RwLightingCacheTextureId, rState.LightingCache);
                     cmd.DispatchCompute(s_LiveShadingCompute, s_LightingCacheKernel, cacheGroupsX, cacheGroupsY, cacheGroupsZ);
@@ -725,7 +880,7 @@ namespace VividRP.Runtime
                         cmd.SetComputeBufferParam(s_LiveShadingCompute, s_SingleScatteringKernel, HvAmbientProbeBufferId, s_FallbackAmbientProbeBuffer);
                     VirtualShadowMapWorldSampleBinding.Bind(cmd, s_LiveShadingCompute, s_SingleScatteringKernel, shadowData);
 
-                    cmd.SetComputeTextureParam(s_LiveShadingCompute, s_SingleScatteringKernel, FluidDensityTempId, densityTex);
+                    BindVolumeMediumTextures(cmd, s_LiveShadingCompute, s_SingleScatteringKernel, densityTex, svtPageA, svtPageB, svtTilePool);
                     cmd.SetComputeTextureParam(s_LiveShadingCompute, s_SingleScatteringKernel, HvLightingCacheId, rState.LightingCache);
                     SetDepthTextureParam(cmd, s_LiveShadingCompute, s_SingleScatteringKernel, HvCameraDepthTextureId, depthTexture);
                     cmd.SetComputeTextureParam(s_LiveShadingCompute, s_SingleScatteringKernel, RwLightingTextureId, s_ScaledRadianceRT);
@@ -964,10 +1119,92 @@ namespace VividRP.Runtime
             }
         }
 
-        private static float ComputeCameraToObbDistanceSq(VividFluidSmokeVolume volume, Vector3 cameraPosWS)
+        private static void BindVolumeMediumTextures(
+            CommandBuffer cmd,
+            ComputeShader shader,
+            int kernel,
+            Texture fluidDensity,
+            Texture svtPageA,
+            Texture svtPageB,
+            Texture svtTilePool)
         {
-            var localCam = volume.GetMeterWorldToLocalMatrix().MultiplyPoint3x4(cameraPosWS);
-            var ext = volume.GetLocalBoundsExtentMeters();
+            cmd.SetComputeTextureParam(shader, kernel, FluidDensityTempId, fluidDensity);
+            cmd.SetComputeTextureParam(shader, kernel, SvtPageTableAId, svtPageA);
+            cmd.SetComputeTextureParam(shader, kernel, SvtPageTableBId, svtPageB);
+            cmd.SetComputeTextureParam(shader, kernel, SvtPhysicalTileDataId, svtTilePool);
+        }
+
+        private static VividHeterogeneousVolumeCB BuildSparseVolumeCB(
+            VividSparseVolumeComponent volume,
+            Vector3Int cacheRes,
+            int fullWidth,
+            int fullHeight,
+            int scaledWidth,
+            int scaledHeight,
+            int downsampleFactor,
+            VividHvUpsampleMode upsampleMode,
+            VividHvFilterMode filterMode,
+            Vector3 cameraPosWS,
+            float nearClip,
+            int frameIndex,
+            Vector3 primaryDirWS,
+            Vector3 primaryDirColor,
+            bool hasPrimaryDir,
+            bool hasVsm,
+            bool applyFog)
+        {
+            var localToWorld = volume.GetMeterLocalToWorldMatrix();
+            var worldToLocal = volume.GetMeterWorldToLocalMatrix();
+            var extent = volume.GetLocalBoundsExtentMeters();
+            var volumeRes = volume.GetVolumeResolution();
+
+            uint flags = VividHeterogeneousVolumeCB.FlagApplyEmissionAndTransmittance
+                       | VividHeterogeneousVolumeCB.FlagApplyDirectLighting
+                       | VividHeterogeneousVolumeCB.FlagApplyShadowTransmittance
+                       | VividHeterogeneousVolumeCB.FlagCreateBeerShadowMap
+                       | VividHeterogeneousVolumeCB.FlagUseLightingCache
+                       | VividHeterogeneousVolumeCB.FlagUseSparseVolume;
+            if (volume.jitter)
+                flags |= VividHeterogeneousVolumeCB.FlagJitter;
+            if (volume.useExistenceMask)
+                flags |= VividHeterogeneousVolumeCB.FlagUseExistenceMask;
+
+            var albedoLin = volume.smokeAlbedo.linear;
+            var emissionLin = volume.emissionColor.linear;
+
+            return new VividHeterogeneousVolumeCB
+            {
+                _HVLocalToWorld = localToWorld,
+                _HVWorldToLocal = worldToLocal,
+                _HVLocalBoundsOriginAndScale = new Vector4(0.0f, 0.0f, 0.0f, 1.0f),
+                _HVLocalBoundsExtentAndStepFactor = new Vector4(extent.x, extent.y, extent.z, Mathf.Clamp(volume.stepFactor, 0.25f, 4.0f)),
+                _HVVolumeResolutionAndShadowStep = new Vector4(volumeRes.x, volumeRes.y, volumeRes.z, Mathf.Clamp(volume.shadowStepFactor, 0.5f, 8.0f)),
+                _HVLightingCacheResAndMaxTrace = new Vector4(cacheRes.x, cacheRes.y, cacheRes.z, Mathf.Max(volume.maxTraceDistanceMeters, 1.0f)),
+                _HVRayParams = new Vector4(0.0f, 0.0f, Mathf.Max(volume.maxShadowTraceDistanceMeters, 1.0f), DefaultLightingCacheVoxelBias),
+                _HVAlbedoAndExtinction = new Vector4(albedoLin.r, albedoLin.g, albedoLin.b, Mathf.Max(volume.extinctionScale, 0.0f)),
+                _HVEmissionAndTempScale = new Vector4(emissionLin.r, emissionLin.g, emissionLin.b, Mathf.Max(volume.emissionTemperatureScale, 0.0f)),
+                _HVScatteringParams = new Vector4(
+                    Mathf.Clamp(volume.scatteringPhaseG, -0.9f, 0.9f),
+                    Mathf.Max(volume.emissionTemperatureThreshold, 0.0f),
+                    Mathf.Max(volume.indirectInscatteringFactor, 0.0f),
+                    1.0f),
+                _HVDirLightColorAndIntensity = new Vector4(primaryDirColor.x, primaryDirColor.y, primaryDirColor.z, hasPrimaryDir ? 1.0f : 0.0f),
+                _HVDirLightDirAndPad = new Vector4(primaryDirWS.x, primaryDirWS.y, primaryDirWS.z, 0.0f),
+                _HVViewportAndDownsample = new Vector4(fullWidth, fullHeight, scaledWidth, scaledHeight),
+                _HVInvViewportAndFrame = new Vector4(1.0f / fullWidth, 1.0f / fullHeight, downsampleFactor, frameIndex & 7),
+                _HVCameraPositionWSAndNear = new Vector4(cameraPosWS.x, cameraPosWS.y, cameraPosWS.z, nearClip),
+                _HVMaxStepCount = (uint)Mathf.Clamp(volume.maxStepCount, 16, 512),
+                _HVFlags = flags,
+                _HVUpsampleAndFilterMode = ((uint)upsampleMode & 0xFFu) | (((uint)filterMode & 0xFFu) << 8),
+                _HVVsmHandle = hasVsm ? 1u : 0u,
+                _HVFogAndFilterParams = new Vector4(applyFog ? 2.0f : 0.0f, applyFog ? 1.0f : 0.0f, applyFog ? 1.0f : 0.0f, 3.0f),
+                _HVReserved = Vector4.zero
+            };
+        }
+
+        private static float ComputeCameraToObbDistanceSq(Matrix4x4 worldToLocal, Vector3 ext, Vector3 cameraPosWS)
+        {
+            var localCam = worldToLocal.MultiplyPoint3x4(cameraPosWS);
             float dx = Mathf.Max(Mathf.Abs(localCam.x) - ext.x, 0.0f);
             float dy = Mathf.Max(Mathf.Abs(localCam.y) - ext.y, 0.0f);
             float dz = Mathf.Max(Mathf.Abs(localCam.z) - ext.z, 0.0f);
@@ -1105,6 +1342,26 @@ namespace VividRP.Runtime
                 };
                 s_FallbackScreenRadianceTex.SetPixel(0, 0, new Color(0.0f, 0.0f, 0.0f, 1.0f));
                 s_FallbackScreenRadianceTex.Apply(false, true);
+            }
+
+            if (s_FallbackSvtPageTable == null || !s_FallbackSvtPageTable.IsCreated())
+            {
+                DestroyRT(ref s_FallbackSvtPageTable);
+                s_FallbackSvtPageTable = Create3D(Vector3Int.one, GraphicsFormat.R32_UInt, "VividHVFallbackSvtPageTable");
+                s_FallbackSvtPageTable.filterMode = FilterMode.Point;
+            }
+
+            if (s_FallbackSvtTileData == null)
+            {
+                s_FallbackSvtTileData = new Texture3D(1, 1, 1, TextureFormat.RGHalf, false)
+                {
+                    name = "VividHVFallbackSvtTileData",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                s_FallbackSvtTileData.SetPixel(0, 0, 0, Color.black);
+                s_FallbackSvtTileData.Apply(false, true);
             }
         }
 

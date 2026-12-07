@@ -328,6 +328,7 @@ namespace VividRP.Runtime
             var camera = cameraData?.camera;
 
             smokeData.activeVolumes.Clear();
+            smokeData.activeSparseVolumes.Clear();
             smokeData.simulatedThisFrame = false;
             smokeData.renderedThisFrame = false;
             smokeData.compositedThisFrame = false;
@@ -344,15 +345,18 @@ namespace VividRP.Runtime
             }
 
             var count = VividFluidSmokeSceneRegistry.CollectVolumes(camera, smokeData.activeVolumes);
-            smokeData.isActive = count > 0;
+            var sparseCount = VividSparseVolumeSceneRegistry.CollectVolumes(camera, smokeData.activeSparseVolumes);
+            smokeData.isActive = count > 0 || sparseCount > 0;
             smokeData.updatedFrameCount = Time.frameCount;
             smokeData.updatedCameraFrameIndex = camFrameIndex;
             smokeData.updatedCameraId = camera != null ? camera.GetEntityId() : EntityId.None;
 
-            if (smokeData.isActive)
+            if (count > 0)
                 Initialize();
+            if (sparseCount > 0)
+                VividSparseVolumeStreamingManager.Initialize();
 
-            return smokeData.isActive && IsReady;
+            return smokeData.isActive && (count == 0 || IsReady);
         }
 
         /// <summary>

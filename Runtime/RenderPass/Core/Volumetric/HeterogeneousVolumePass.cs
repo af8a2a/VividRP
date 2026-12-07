@@ -51,7 +51,8 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             var smokeData = frameData.Contains<VividFluidSmokeFrameData>() ? frameData.Get<VividFluidSmokeFrameData>() : null;
-            if (smokeData == null || !smokeData.isActive || smokeData.activeVolumes.Count == 0)
+            if (smokeData == null || !smokeData.isActive
+                || (smokeData.activeVolumes.Count == 0 && smokeData.activeSparseVolumes.Count == 0))
                 return;
 
             m_SmokeData = smokeData;

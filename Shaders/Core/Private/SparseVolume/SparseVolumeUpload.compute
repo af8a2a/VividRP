@@ -1,0 +1,82 @@
+// VividRP Sparse Volume Texture (SVT) Streaming Upload Compute Shader
+// Scatters streamed 18x18x18 padded R16G16_SFloat bricks directly into the shared physical tile pool
+// and updates 3D R32_UInt page tables without main-thread Texture3D.Apply stalls.
+
+#pragma use_dxc
+#pragma kernel ClearSvtPageTableCS
+#pragma kernel ClearSvtNullTileCS
+#pragma kernel UploadSvtBricksCS
+#pragma kernel WriteSvtPageTableCS
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+
+#define VIVID_SVT_TILE_RES_PADDED 18u
+#define VIVID_SVT_BRICK_VOXELS    5832u // 18 * 18 * 18
+
+uint4 _SvtUploadParams; // x = brickCount / pageResX, y = pageResY, z = pageResZ, w = reserved
+
+// Brick upload staging buffers
+StructuredBuffer<uint> _SvtUploadPageCoords;   // packed (pageX | pageY<<8 | pageZ<<16)
+StructuredBuffer<uint> _SvtUploadPhysCoords;   // packed (physX | physY<<8 | physZ<<16 | mip<<24)
+StructuredBuffer<uint> _SvtUploadBrickVoxels;  // brickCount * 5832 packed half2 (density, temperature)
+
+RWTexture3D<uint>   _RWSvtPageTable;
+RWTexture3D<float2> _RWSvtPhysicalTileData;
+
+[numthreads(4, 4, 4)]
+void ClearSvtPageTableCS(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= _SvtUploadParams.xyz))
+        return;
+
+    _RWSvtPageTable[id] = 0u;
+}
+
+// Clears physical tile (0,0,0) (18x18x18 = 3x3x3 groups of 6x6x6) to serve as the UE Null Tile.
+[numthreads(6, 6, 6)]
+void ClearSvtNullTileCS(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= VIVID_SVT_TILE_RES_PADDED))
+        return;
+
+    _RWSvtPhysicalTileData[id] = float2(0.0f, 0.0f);
+}
+
+// Scatters active 18x18x18 padded bricks into the shared physical tile pool.
+// Dispatch (3 * brickCount, 3, 3) with [numthreads(6, 6, 6)] -> 100% active lanes, 0 wasted threads.
+[numthreads(6, 6, 6)]
+void UploadSvtBricksCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint brickIndex = groupId.x / 3u;
+    if (brickIndex >= _SvtUploadParams.x)
+        return;
+
+    uint subBlockX = groupId.x % 3u;
+    uint3 localVoxel = uint3(subBlockX * 6u, groupId.y * 6u, groupId.z * 6u) + groupThreadId;
+
+    uint packedPhys = _SvtUploadPhysCoords[brickIndex];
+    uint3 physTile = uint3(packedPhys & 0xFFu, (packedPhys >> 8u) & 0xFFu, (packedPhys >> 16u) & 0xFFu);
+    uint3 atlasCoord = physTile * VIVID_SVT_TILE_RES_PADDED + localVoxel;
+
+    uint flatVoxel = localVoxel.x + VIVID_SVT_TILE_RES_PADDED * (localVoxel.y + VIVID_SVT_TILE_RES_PADDED * localVoxel.z);
+    uint packedHalf2 = _SvtUploadBrickVoxels[brickIndex * VIVID_SVT_BRICK_VOXELS + flatVoxel];
+    float density = f16tof32(packedHalf2 & 0xFFFFu);
+    float temperature = f16tof32(packedHalf2 >> 16u);
+
+    _RWSvtPhysicalTileData[atlasCoord] = float2(
+        isfinite(density) ? max(density, 0.0f) : 0.0f,
+        isfinite(temperature) ? temperature : 0.0f);
+}
+
+// Populates the 3D R32_UInt page table for a resident frame (called on frame switch or after brick upload).
+[numthreads(64, 1, 1)]
+void WriteSvtPageTableCS(uint3 id : SV_DispatchThreadID)
+{
+    uint brickIndex = id.x;
+    if (brickIndex >= _SvtUploadParams.x)
+        return;
+
+    uint packedPage = _SvtUploadPageCoords[brickIndex];
+    uint3 pageCoord = uint3(packedPage & 0xFFu, (packedPage >> 8u) & 0xFFu, (packedPage >> 16u) & 0xFFu);
+    _RWSvtPageTable[pageCoord] = _SvtUploadPhysCoords[brickIndex];
+}

@@ -88,7 +88,7 @@ namespace VividRP.Runtime.RenderPass.Core
                         m_WindData = windData;
                 }
 
-                if (VividFluidSmokeSceneRegistry.VolumeCount > 0)
+                if (VividFluidSmokeSceneRegistry.VolumeCount > 0 || VividSparseVolumeSceneRegistry.VolumeCount > 0)
                 {
                     var activeCam = cameraData?.camera;
                     var camFrameIdx = cameraData != null ? cameraData.frameIndex : -1;

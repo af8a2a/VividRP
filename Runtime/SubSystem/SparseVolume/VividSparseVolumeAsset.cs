@@ -26,6 +26,10 @@ namespace VividRP.Runtime
 
         public Vector3Int pageTableResolution = new Vector3Int(4, 4, 4);
 
+        [Min(1)]
+        [Tooltip("Number of 3D sparse mip levels baked into the .vividsvt stream (Mip 0 = full resolution).")]
+        public int mipLevelCount = 1;
+
         [Tooltip("Full world-space bounding box dimensions (meters) baked from OpenVDB / FluidSmoke.")]
         public Vector3 boundsSizeMeters = new Vector3(6.0f, 6.0f, 6.0f);
 

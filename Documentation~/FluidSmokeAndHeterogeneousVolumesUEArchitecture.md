@@ -141,3 +141,4 @@ flowchart LR
   - [x] 落地随机访问分帧 Deflate 压缩 `.vividsvt` 容器、`VividSparseVolumeAsset`、`VividSparseVolumeComponent`、零分配 `VividSparseVolumeSceneRegistry` 与带 LRU 淘汰和后台异步预取的 `VividSparseVolumeStreamingManager`（支持 `PageTableA/B` 子帧时间插值）。
   - [x] 通过 `FVolumeSampleContext`（`VividHVSampleMediumDensityTemperature`）将 SVT 与实时 `VividFluidSmokeVolume` 无缝统一至同一 `VividHeterogeneousVolumeRenderer`（共用前向排序、`ExistenceMask`、`LightingCache`、`SingleScattering`、`BeerShadowMap` 与合成）。
   - [x] 补齐纯 C# OpenVDB `.vdb` 序列读取器（`VividOpenVdbReader.cs`）、SVT 烘焙器（支持 OpenVDB / Live `VividFluidSmokeVolume` / Procedural Demo）与自定义时间轴 Inspector（`VividSparseVolumeEditor.cs`）。
+  - [x] 升级 `.vividsvt` 至 v2（向后兼容 v1）并补齐 2×2×2 体积守恒盒滤波 3D Mip 金字塔烘焙（最多 6 级 Mip）、多 Mip 级 `R32_UInt` PageTable 流式上传（`TileMipLevel` 编码防无符号下溢 + 非 2 的幂页表硬件尺寸对齐）、UE 5.7.4 软件三线性 Mip 混合（`VividSVTSampleFrameTrilinearMip`）与 `HeterogeneousVolumes::CalcLOD` 屏幕投影距离自动 LOD / `2^LOD` 步长缩放。

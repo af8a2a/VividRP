@@ -13,10 +13,10 @@
 #define VIVID_SVT_TILE_RES_PADDED 18u
 #define VIVID_SVT_BRICK_VOXELS    5832u // 18 * 18 * 18
 
-uint4 _SvtUploadParams; // x = brickCount / pageResX, y = pageResY, z = pageResZ, w = reserved
+uint4 _SvtUploadParams; // Clear: (mipResX, mipResY, mipResZ, targetMip); Upload: (brickCount, 0, 0, 0); WritePT: (brickCount, targetMip, 0, 0)
 
 // Brick upload staging buffers
-StructuredBuffer<uint> _SvtUploadPageCoords;   // packed (pageX | pageY<<8 | pageZ<<16)
+StructuredBuffer<uint> _SvtUploadPageCoords;   // packed (pageX | pageY<<8 | pageZ<<16 | mip<<24)
 StructuredBuffer<uint> _SvtUploadPhysCoords;   // packed (physX | physY<<8 | physZ<<16 | mip<<24)
 StructuredBuffer<uint> _SvtUploadBrickVoxels;  // brickCount * 5832 packed half2 (density, temperature)
 
@@ -29,7 +29,9 @@ void ClearSvtPageTableCS(uint3 id : SV_DispatchThreadID)
     if (any(id >= _SvtUploadParams.xyz))
         return;
 
-    _RWSvtPageTable[id] = 0u;
+    // Encode targetMip in bits 24..31 even on Null Tile (0,0,0) so UE's
+    // (TileMipLevel - uint(MipLevel)) never underflows on higher mip levels.
+    _RWSvtPageTable[id] = (_SvtUploadParams.w << 24u);
 }
 
 // Clears physical tile (0,0,0) (18x18x18 = 3x3x3 groups of 6x6x6) to serve as the UE Null Tile.
@@ -68,7 +70,8 @@ void UploadSvtBricksCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Grou
         isfinite(temperature) ? temperature : 0.0f);
 }
 
-// Populates the 3D R32_UInt page table for a resident frame (called on frame switch or after brick upload).
+// Populates one mip slice of the 3D R32_UInt page table for a resident frame.
+// Filters bricks by targetMip (_SvtUploadParams.y) and tags TileMipLevel in bits 24..31.
 [numthreads(64, 1, 1)]
 void WriteSvtPageTableCS(uint3 id : SV_DispatchThreadID)
 {
@@ -77,6 +80,11 @@ void WriteSvtPageTableCS(uint3 id : SV_DispatchThreadID)
         return;
 
     uint packedPage = _SvtUploadPageCoords[brickIndex];
+    uint targetMip = _SvtUploadParams.y;
+    if ((packedPage >> 24u) != targetMip)
+        return;
+
     uint3 pageCoord = uint3(packedPage & 0xFFu, (packedPage >> 8u) & 0xFFu, (packedPage >> 16u) & 0xFFu);
-    _RWSvtPageTable[pageCoord] = _SvtUploadPhysCoords[brickIndex];
+    uint packedPhys = _SvtUploadPhysCoords[brickIndex];
+    _RWSvtPageTable[pageCoord] = (packedPhys & 0x00FFFFFFu) | (targetMip << 24u);
 }

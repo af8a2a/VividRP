@@ -28,6 +28,7 @@ namespace VividRP.Editor
             public string AssetPath;
             public string StreamPath;
             public int FrameCount;
+            public int MipLevelCount;
             public int MaxActiveBricks;
             public float AverageOccupancy;
             public long DiskBytes;
@@ -377,7 +378,8 @@ namespace VividRP.Editor
             bool compressDeflate,
             string sourceDescription,
             Func<int, VoxelSampler> frameSamplerFactory,
-            float densityThreshold = 1e-3f)
+            float densityThreshold = 1e-3f,
+            bool generateMipChain = true)
         {
             if (string.IsNullOrEmpty(outputAssetPath))
                 throw new ArgumentException("Output asset path is required.", nameof(outputAssetPath));
@@ -393,19 +395,31 @@ namespace VividRP.Editor
             if (!string.IsNullOrEmpty(assetDir) && !Directory.Exists(assetDir))
                 Directory.CreateDirectory(assetDir);
 
-            Vector3Int pageRes = new Vector3Int(
+            Vector3Int pageRes0 = new Vector3Int(
                 Mathf.Max(1, (volumeResolution.x + VividSparseVolumeFormat.TileRes - 1) / VividSparseVolumeFormat.TileRes),
                 Mathf.Max(1, (volumeResolution.y + VividSparseVolumeFormat.TileRes - 1) / VividSparseVolumeFormat.TileRes),
                 Mathf.Max(1, (volumeResolution.z + VividSparseVolumeFormat.TileRes - 1) / VividSparseVolumeFormat.TileRes));
 
-            int totalPossibleBricks = pageRes.x * pageRes.y * pageRes.z;
+            int mipLevelCount = generateMipChain ? VividSparseVolumeFormat.ComputeMipLevelCount(pageRes0) : 1;
+            int totalPossibleMip0Bricks = pageRes0.x * pageRes0.y * pageRes0.z;
             var directory = new VividSparseVolumeFormat.FrameDirectoryEntry[frameCount];
 
             int maxActiveBricks = 0;
-            long totalActiveBricksAcrossFrames = 0;
-            var activePageCoords = new List<uint>(Mathf.Min(totalPossibleBricks, 512));
-            var brickVoxels = new List<uint>(Mathf.Min(totalPossibleBricks, 128) * VividSparseVolumeFormat.VoxelsPerPaddedBrick);
+            long totalMip0ActiveBricks = 0;
+            var activePageCoords = new List<uint>(Mathf.Min(totalPossibleMip0Bricks * 2, 1024));
+            var brickVoxels = new List<uint>(Mathf.Min(totalPossibleMip0Bricks, 128) * VividSparseVolumeFormat.VoxelsPerPaddedBrick);
             var singleBrickScratch = new uint[VividSparseVolumeFormat.VoxelsPerPaddedBrick];
+
+            // Preallocate reusable dense mip buffers per level for fast 2x2x2 box-filter downsampling
+            var mipRes = new Vector3Int[mipLevelCount];
+            var mipPageRes = new Vector3Int[mipLevelCount];
+            var mipData = new Vector2[mipLevelCount][];
+            for (int m = 0; m < mipLevelCount; m++)
+            {
+                mipRes[m] = VividSparseVolumeFormat.GetMipResolution(volumeResolution, m);
+                mipPageRes[m] = VividSparseVolumeFormat.GetMipResolution(pageRes0, m);
+                mipData[m] = new Vector2[mipRes[m].x * mipRes[m].y * mipRes[m].z];
+            }
 
             uint frameTableOffset = VividSparseVolumeFormat.HeaderSizeBytes;
             long firstPayloadOffset = frameTableOffset + (long)frameCount * VividSparseVolumeFormat.FrameEntrySizeBytes;
@@ -422,49 +436,84 @@ namespace VividRP.Editor
                     activePageCoords.Clear();
                     brickVoxels.Clear();
 
-                    for (int pz = 0; pz < pageRes.z; pz++)
+                    // 1. Populate Mip 0 dense working grid once
+                    var res0 = mipRes[0];
+                    var data0 = mipData[0];
+                    int idx0 = 0;
+                    for (int z = 0; z < res0.z; z++)
                     {
-                        for (int py = 0; py < pageRes.y; py++)
+                        for (int y = 0; y < res0.y; y++)
                         {
-                            for (int px = 0; px < pageRes.x; px++)
+                            for (int x = 0; x < res0.x; x++)
                             {
-                                bool hasActive = false;
-                                int baseX = px * VividSparseVolumeFormat.TileRes - VividSparseVolumeFormat.TileBorder;
-                                int baseY = py * VividSparseVolumeFormat.TileRes - VividSparseVolumeFormat.TileBorder;
-                                int baseZ = pz * VividSparseVolumeFormat.TileRes - VividSparseVolumeFormat.TileBorder;
+                                var dt = sampler(x, y, z);
+                                data0[idx0++] = new Vector2(Mathf.Max(dt.x, 0.0f), dt.y);
+                            }
+                        }
+                    }
 
-                                int flat = 0;
-                                for (int lz = 0; lz < VividSparseVolumeFormat.TileResPadded; lz++)
+                    // 2. Build 2x2x2 box-filtered 3D mip pyramid (Mip 1 .. mipLevelCount-1)
+                    for (int m = 1; m < mipLevelCount; m++)
+                    {
+                        DownsampleBox2x2x2(mipData[m - 1], mipRes[m - 1], mipData[m], mipRes[m]);
+                    }
+
+                    // 3. Extract sparse 18x18x18 padded bricks for every mip level
+                    int mip0BricksThisFrame = 0;
+                    for (int m = 0; m < mipLevelCount; m++)
+                    {
+                        var curRes = mipRes[m];
+                        var curPageRes = mipPageRes[m];
+                        var curData = mipData[m];
+                        // Scale threshold down gently for coarser mips so faint plumes never vanish early
+                        float mipThreshold = densityThreshold * Mathf.Pow(0.25f, m);
+
+                        for (int pz = 0; pz < curPageRes.z; pz++)
+                        {
+                            for (int py = 0; py < curPageRes.y; py++)
+                            {
+                                for (int px = 0; px < curPageRes.x; px++)
                                 {
-                                    int vz = Mathf.Clamp(baseZ + lz, 0, volumeResolution.z - 1);
-                                    for (int ly = 0; ly < VividSparseVolumeFormat.TileResPadded; ly++)
+                                    bool hasActive = false;
+                                    int baseX = px * VividSparseVolumeFormat.TileRes - VividSparseVolumeFormat.TileBorder;
+                                    int baseY = py * VividSparseVolumeFormat.TileRes - VividSparseVolumeFormat.TileBorder;
+                                    int baseZ = pz * VividSparseVolumeFormat.TileRes - VividSparseVolumeFormat.TileBorder;
+
+                                    int flat = 0;
+                                    for (int lz = 0; lz < VividSparseVolumeFormat.TileResPadded; lz++)
                                     {
-                                        int vy = Mathf.Clamp(baseY + ly, 0, volumeResolution.y - 1);
-                                        for (int lx = 0; lx < VividSparseVolumeFormat.TileResPadded; lx++)
+                                        int vz = Mathf.Clamp(baseZ + lz, 0, curRes.z - 1);
+                                        int zStride = vz * curRes.y;
+                                        for (int ly = 0; ly < VividSparseVolumeFormat.TileResPadded; ly++)
                                         {
-                                            int vx = Mathf.Clamp(baseX + lx, 0, volumeResolution.x - 1);
-                                            var dt = sampler(vx, vy, vz);
-                                            float d = Mathf.Max(dt.x, 0.0f);
-                                            float t = dt.y;
-                                            if (d > densityThreshold || t > densityThreshold)
-                                                hasActive = true;
-                                            singleBrickScratch[flat++] = VividSparseVolumeFormat.PackHalf2(d, t);
+                                            int vy = Mathf.Clamp(baseY + ly, 0, curRes.y - 1);
+                                            int yzOffset = (zStride + vy) * curRes.x;
+                                            for (int lx = 0; lx < VividSparseVolumeFormat.TileResPadded; lx++)
+                                            {
+                                                int vx = Mathf.Clamp(baseX + lx, 0, curRes.x - 1);
+                                                var dt = curData[yzOffset + vx];
+                                                if (dt.x > mipThreshold || dt.y > mipThreshold)
+                                                    hasActive = true;
+                                                singleBrickScratch[flat++] = VividSparseVolumeFormat.PackHalf2(dt.x, dt.y);
+                                            }
                                         }
                                     }
+
+                                    if (!hasActive)
+                                        continue;
+
+                                    activePageCoords.Add(VividSparseVolumeFormat.PackPageCoord(px, py, pz, m));
+                                    brickVoxels.AddRange(singleBrickScratch);
+                                    if (m == 0)
+                                        mip0BricksThisFrame++;
                                 }
-
-                                if (!hasActive)
-                                    continue;
-
-                                activePageCoords.Add(VividSparseVolumeFormat.PackPageCoord(px, py, pz, 0));
-                                brickVoxels.AddRange(singleBrickScratch);
                             }
                         }
                     }
 
                     int brickCount = activePageCoords.Count;
                     maxActiveBricks = Mathf.Max(maxActiveBricks, brickCount);
-                    totalActiveBricksAcrossFrames += brickCount;
+                    totalMip0ActiveBricks += mip0BricksThisFrame;
 
                     int coordsBytes = brickCount * sizeof(uint);
                     int voxelsBytes = brickVoxels.Count * sizeof(uint);
@@ -502,12 +551,12 @@ namespace VividRP.Editor
                         CompressedPayloadBytes = writtenBytes,
                         UncompressedPayloadBytes = uncompressedBytes,
                         ActiveBrickCount = brickCount,
-                        Reserved0 = 0,
+                        Reserved0 = mip0BricksThisFrame,
                         Reserved1 = 0UL
                     };
                 }
 
-                // Write final header & frame directory at file start
+                // Write final v2 header & frame directory at file start
                 fs.Seek(0, SeekOrigin.Begin);
                 bw.Write(VividSparseVolumeFormat.Magic);
                 bw.Write(VividSparseVolumeFormat.Version);
@@ -516,14 +565,14 @@ namespace VividRP.Editor
                 bw.Write(volumeResolution.x);
                 bw.Write(volumeResolution.y);
                 bw.Write(volumeResolution.z);
-                bw.Write(pageRes.x);
-                bw.Write(pageRes.y);
-                bw.Write(pageRes.z);
+                bw.Write(pageRes0.x);
+                bw.Write(pageRes0.y);
+                bw.Write(pageRes0.z);
                 bw.Write(boundsSizeMeters.x);
                 bw.Write(boundsSizeMeters.y);
                 bw.Write(boundsSizeMeters.z);
                 bw.Write((uint)maxActiveBricks);
-                bw.Write(compressDeflate ? VividSparseVolumeFormat.FlagDeflateCompressed : 0u);
+                bw.Write(VividSparseVolumeFormat.PackHeaderFlags(compressDeflate, mipLevelCount));
                 bw.Write(frameTableOffset);
 
                 for (int f = 0; f < frameCount; f++)
@@ -538,8 +587,8 @@ namespace VividRP.Editor
             }
 
             long diskBytes = new FileInfo(streamFullPath).Length;
-            float avgOcc = totalPossibleBricks > 0 && frameCount > 0
-                ? (float)((double)totalActiveBricksAcrossFrames / ((double)totalPossibleBricks * frameCount))
+            float avgOcc = totalPossibleMip0Bricks > 0 && frameCount > 0
+                ? (float)((double)totalMip0ActiveBricks / ((double)totalPossibleMip0Bricks * frameCount))
                 : 0.0f;
 
             // Create or update companion VividSparseVolumeAsset ScriptableObject
@@ -552,7 +601,8 @@ namespace VividRP.Editor
             asset.frameCount = frameCount;
             asset.frameRate = fps;
             asset.volumeResolution = volumeResolution;
-            asset.pageTableResolution = pageRes;
+            asset.pageTableResolution = pageRes0;
+            asset.mipLevelCount = mipLevelCount;
             asset.boundsSizeMeters = boundsSizeMeters;
             asset.maxActiveBricksPerFrame = maxActiveBricks;
             asset.totalDiskBytes = diskBytes;
@@ -573,10 +623,45 @@ namespace VividRP.Editor
                 AssetPath = normalizedAssetPath,
                 StreamPath = streamAssetPath,
                 FrameCount = frameCount,
+                MipLevelCount = mipLevelCount,
                 MaxActiveBricks = maxActiveBricks,
                 AverageOccupancy = avgOcc,
                 DiskBytes = diskBytes
             };
+        }
+
+        private static void DownsampleBox2x2x2(Vector2[] src, Vector3Int srcRes, Vector2[] dst, Vector3Int dstRes)
+        {
+            int dstIdx = 0;
+            for (int z = 0; z < dstRes.z; z++)
+            {
+                int sz0 = Mathf.Min(z * 2, srcRes.z - 1);
+                int sz1 = Mathf.Min(z * 2 + 1, srcRes.z - 1);
+                int z0Off = sz0 * srcRes.y;
+                int z1Off = sz1 * srcRes.y;
+
+                for (int y = 0; y < dstRes.y; y++)
+                {
+                    int sy0 = Mathf.Min(y * 2, srcRes.y - 1);
+                    int sy1 = Mathf.Min(y * 2 + 1, srcRes.y - 1);
+                    int r00 = (z0Off + sy0) * srcRes.x;
+                    int r01 = (z0Off + sy1) * srcRes.x;
+                    int r10 = (z1Off + sy0) * srcRes.x;
+                    int r11 = (z1Off + sy1) * srcRes.x;
+
+                    for (int x = 0; x < dstRes.x; x++)
+                    {
+                        int sx0 = Mathf.Min(x * 2, srcRes.x - 1);
+                        int sx1 = Mathf.Min(x * 2 + 1, srcRes.x - 1);
+
+                        Vector2 sum = src[r00 + sx0] + src[r00 + sx1]
+                                    + src[r01 + sx0] + src[r01 + sx1]
+                                    + src[r10 + sx0] + src[r10 + sx1]
+                                    + src[r11 + sx0] + src[r11 + sx1];
+                        dst[dstIdx++] = sum * 0.125f;
+                    }
+                }
+            }
         }
 
         private static string ResolveProjectPath(string projectRoot, string assetPath)

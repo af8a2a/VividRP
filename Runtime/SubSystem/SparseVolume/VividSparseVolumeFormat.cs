@@ -14,9 +14,11 @@ namespace VividRP.Runtime
     public static class VividSparseVolumeFormat
     {
         public const uint Magic = 0x54565356u; // "VSVT"
-        public const uint Version = 1u;
+        public const uint VersionV1 = 1u;
+        public const uint Version = 2u;
         public const int HeaderSizeBytes = 64;
         public const int FrameEntrySizeBytes = 32;
+        public const int MaxMipLevels = 6;
 
         // Verbatim UE 5.7.4 SparseVolumeTextureCommon.ush constants
         public const int TileRes = 16;
@@ -26,6 +28,85 @@ namespace VividRP.Runtime
         public const int BytesPerPaddedBrick = VoxelsPerPaddedBrick * sizeof(uint); // 23328 B (packed half2)
 
         public const uint FlagDeflateCompressed = 1u << 0;
+        public const uint FlagHasMipChain = 1u << 1;
+        private const int MipCountShift = 16;
+        private const uint MipCountMask = 0xFFu;
+
+        public static uint PackHeaderFlags(bool deflateCompressed, int mipLevelCount)
+        {
+            uint flags = deflateCompressed ? FlagDeflateCompressed : 0u;
+            int clampedMips = Mathf.Clamp(mipLevelCount, 1, MaxMipLevels);
+            if (clampedMips > 1)
+                flags |= FlagHasMipChain;
+            flags |= ((uint)clampedMips & MipCountMask) << MipCountShift;
+            return flags;
+        }
+
+        public static int GetMipLevelCount(in FileHeader header)
+        {
+            if (header.Version <= VersionV1)
+                return 1;
+            int count = (int)((header.Flags >> MipCountShift) & MipCountMask);
+            return Mathf.Clamp(count > 0 ? count : 1, 1, MaxMipLevels);
+        }
+
+        public static int ComputeMipLevelCount(Vector3Int pageRes0)
+        {
+            int maxPage = Mathf.Max(pageRes0.x, Mathf.Max(pageRes0.y, pageRes0.z));
+            int mips = 1;
+            while (maxPage > 1 && mips < MaxMipLevels)
+            {
+                maxPage = (maxPage + 1) >> 1;
+                mips++;
+            }
+            return mips;
+        }
+
+        /// <summary>
+        /// Ceiling-divided resolution at <paramref name="mipLevel"/> so non-power-of-two volumes
+        /// (e.g. 48^3 / 96^3) keep every trailing voxel and brick aligned with UE SVT page addressing.
+        /// </summary>
+        public static Vector3Int GetMipResolution(Vector3Int baseRes, int mipLevel)
+        {
+            if (mipLevel <= 0)
+                return new Vector3Int(Mathf.Max(baseRes.x, 1), Mathf.Max(baseRes.y, 1), Mathf.Max(baseRes.z, 1));
+            int add = (1 << mipLevel) - 1;
+            return new Vector3Int(
+                Mathf.Max((baseRes.x + add) >> mipLevel, 1),
+                Mathf.Max((baseRes.y + add) >> mipLevel, 1),
+                Mathf.Max((baseRes.z + add) >> mipLevel, 1));
+        }
+
+        /// <summary>
+        /// Hardware 3D RenderTexture mip dimensions (D3D12 floor-shift rule: max(1, dim >> mip)).
+        /// </summary>
+        public static Vector3Int GetHardwareMipResolution(Vector3Int texBaseDims, int mipLevel)
+        {
+            if (mipLevel <= 0)
+                return new Vector3Int(Mathf.Max(texBaseDims.x, 1), Mathf.Max(texBaseDims.y, 1), Mathf.Max(texBaseDims.z, 1));
+            return new Vector3Int(
+                Mathf.Max(texBaseDims.x >> mipLevel, 1),
+                Mathf.Max(texBaseDims.y >> mipLevel, 1),
+                Mathf.Max(texBaseDims.z >> mipLevel, 1));
+        }
+
+        /// <summary>
+        /// Computes 3D PageTable RenderTexture mip-0 dimensions so every hardware mip level
+        /// satisfies <c>hwMipDim >= CeilDiv(pageRes0, 1 &lt;&lt; mip)</c> (no out-of-bounds page loads on NPOT volumes).
+        /// </summary>
+        public static Vector3Int GetPageTableTextureDimensions(Vector3Int pageRes0, int mipLevelCount)
+        {
+            int px = Mathf.Max(pageRes0.x, 1);
+            int py = Mathf.Max(pageRes0.y, 1);
+            int pz = Mathf.Max(pageRes0.z, 1);
+            if (mipLevelCount <= 1)
+                return new Vector3Int(px, py, pz);
+
+            return new Vector3Int(
+                Mathf.NextPowerOfTwo(px),
+                Mathf.NextPowerOfTwo(py),
+                Mathf.NextPowerOfTwo(pz));
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct FileHeader
@@ -99,7 +180,7 @@ namespace VividRP.Runtime
             using var br = new BinaryReader(fs);
             header.Magic = br.ReadUInt32();
             header.Version = br.ReadUInt32();
-            if (header.Magic != Magic || header.Version != Version)
+            if (header.Magic != Magic || (header.Version != VersionV1 && header.Version != Version))
                 return false;
 
             header.FrameCount = br.ReadInt32();

@@ -88,6 +88,7 @@ void BuildExistenceMaskCS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 baseUVW = (float3(dispatchThreadId) + 0.5f) * invCache;
     float3 halfStep = 0.5f * invCache;
 
+    float lodMip = VividHVGetLodMipLevel();
     float maxDensity = 0.0f;
     [unroll]
     for (int dz = -1; dz <= 1; dz += 2)
@@ -99,7 +100,7 @@ void BuildExistenceMaskCS(uint3 dispatchThreadId : SV_DispatchThreadID)
             for (int dx = -1; dx <= 1; dx += 2)
             {
                 float3 sampleUVW = saturate(baseUVW + float3(dx, dy, dz) * halfStep);
-                float d = VividHVSampleMediumDensityTemperature(sampleUVW, 0.0f).x;
+                float d = VividHVSampleMediumDensityTemperature(sampleUVW, lodMip).x;
                 maxDensity = max(maxDensity, d);
             }
         }
@@ -135,7 +136,7 @@ void RenderLightingCacheWithLiveShadingCS(uint3 dispatchThreadId : SV_DispatchTh
         }
     }
 
-    FVividVolumeSampleContext sampleContext = VividHVCreateVolumeSampleContext(localPos, worldPos, 0.0f);
+    FVividVolumeSampleContext sampleContext = VividHVCreateVolumeSampleContext(localPos, worldPos, VividHVGetLodMipLevel());
     float3 extinction = VividHVSampleExtinction(sampleContext);
     const float epsilon = 1.0e-7f;
     if (all(extinction < epsilon))

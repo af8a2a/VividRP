@@ -790,8 +790,8 @@ namespace VividRP.Runtime
                     svtTilePool = entry.SvtBinding.PhysicalTileData;
                     svtCb = entry.SvtBinding.ConstantBuffer;
                     cb = BuildSparseVolumeCB(
-                        sv, cacheRes, fullWidth, fullHeight, scaledWidth, scaledHeight,
-                        downsampleFactor, upsampleMode, filterMode, cameraPosWS, nearClip, frameIndex,
+                        sv, entry.SvtBinding.HighestMipLevel, cacheRes, fullWidth, fullHeight, scaledWidth, scaledHeight,
+                        downsampleFactor, upsampleMode, filterMode, cameraPosWS, projectionMatrix, nearClip, frameIndex,
                         primaryDirWS, primaryDirColor, hasPrimaryDir, hasVsm, applyFog);
                 }
                 else
@@ -1134,8 +1134,60 @@ namespace VividRP.Runtime
             cmd.SetComputeTextureParam(shader, kernel, SvtPhysicalTileDataId, svtTilePool);
         }
 
+        /// <summary>
+        /// Verbatim port of UE 5.7.4 <c>HeterogeneousVolumes::CalcLOD</c>
+        /// (<c>HeterogeneousVolumes.cpp:790-839</c>): computes continuous 3D SVT MipLevel from the
+        /// ratio of volume voxel resolution to screen-projected pixel coverage at the camera-nearest bound.
+        /// </summary>
+        public static float ComputeProjectedLodMipLevel(
+            Vector3 worldCenter,
+            Vector3 localExtent,
+            Vector3Int volumeRes,
+            int highestMipLevel,
+            Vector3 cameraPosWS,
+            Matrix4x4 projectionMatrix,
+            int fullWidth,
+            int fullHeight,
+            int downsampleFactor,
+            float nearClip,
+            bool enableAutoLod,
+            float mipBias)
+        {
+            if (highestMipLevel <= 0)
+                return 0.0f;
+
+            if (!enableAutoLod)
+                return Mathf.Clamp(mipBias, 0.0f, highestMipLevel);
+
+            float maxExtent = Mathf.Max(localExtent.x, Mathf.Max(localExtent.y, localExtent.z));
+            float voxelResMin = Mathf.Max(Mathf.Min(volumeRes.x, Mathf.Min(volumeRes.y, volumeRes.z)), 1);
+            float halfViewWidth = Mathf.Max((fullWidth * 0.5f) / Mathf.Max(downsampleFactor, 1), 1.0f);
+
+            float m00 = Mathf.Abs(projectionMatrix.m00);
+            float projectedPixelWidth;
+            bool isOrtho = Mathf.Abs(projectionMatrix.m33 - 1.0f) < 1e-3f;
+            if (isOrtho)
+            {
+                float halfWorldWidth = m00 > 1e-4f ? (1.0f / m00) : 1.0f;
+                projectedPixelWidth = halfWorldWidth / halfViewWidth;
+            }
+            else
+            {
+                float tanHalfHorizFov = m00 > 1e-4f ? (1.0f / m00) : 1.0f;
+                float pixelWidth = tanHalfHorizFov / halfViewWidth;
+                float sphereRadius = localExtent.magnitude;
+                float distance = Mathf.Max(Vector3.Distance(worldCenter, cameraPosWS) - sphereRadius, Mathf.Max(nearClip, 0.01f));
+                projectedPixelWidth = distance * pixelWidth;
+            }
+
+            float pixelWidthCoverage = (2.0f * maxExtent) / Mathf.Max(projectedPixelWidth, 1e-6f);
+            float viewLod = Mathf.Max(Mathf.Log(voxelResMin / Mathf.Max(pixelWidthCoverage, 1e-4f), 2.0f), 0.0f);
+            return Mathf.Clamp(viewLod + mipBias, 0.0f, highestMipLevel);
+        }
+
         private static VividHeterogeneousVolumeCB BuildSparseVolumeCB(
             VividSparseVolumeComponent volume,
+            int highestMipLevel,
             Vector3Int cacheRes,
             int fullWidth,
             int fullHeight,
@@ -1145,6 +1197,7 @@ namespace VividRP.Runtime
             VividHvUpsampleMode upsampleMode,
             VividHvFilterMode filterMode,
             Vector3 cameraPosWS,
+            Matrix4x4 projectionMatrix,
             float nearClip,
             int frameIndex,
             Vector3 primaryDirWS,
@@ -1157,6 +1210,22 @@ namespace VividRP.Runtime
             var worldToLocal = volume.GetMeterWorldToLocalMatrix();
             var extent = volume.GetLocalBoundsExtentMeters();
             var volumeRes = volume.GetVolumeResolution();
+
+            float resolvedMip = ComputeProjectedLodMipLevel(
+                volume.transform.position,
+                extent,
+                volumeRes,
+                highestMipLevel,
+                cameraPosWS,
+                projectionMatrix,
+                fullWidth,
+                fullHeight,
+                downsampleFactor,
+                nearClip,
+                volume.enableAutoLod,
+                volume.mipBias);
+            volume.LastResolvedMipLevel = resolvedMip;
+            float lodStepScale = volume.scaleStepSizeWithLod ? Mathf.Pow(2.0f, resolvedMip) : 1.0f;
 
             uint flags = VividHeterogeneousVolumeCB.FlagApplyEmissionAndTransmittance
                        | VividHeterogeneousVolumeCB.FlagApplyDirectLighting
@@ -1198,7 +1267,7 @@ namespace VividRP.Runtime
                 _HVUpsampleAndFilterMode = ((uint)upsampleMode & 0xFFu) | (((uint)filterMode & 0xFFu) << 8),
                 _HVVsmHandle = hasVsm ? 1u : 0u,
                 _HVFogAndFilterParams = new Vector4(applyFog ? 2.0f : 0.0f, applyFog ? 1.0f : 0.0f, applyFog ? 1.0f : 0.0f, 3.0f),
-                _HVReserved = Vector4.zero
+                _HVReserved = new Vector4(resolvedMip, lodStepScale, 0.0f, 0.0f)
             };
         }
 

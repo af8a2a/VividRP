@@ -36,6 +36,7 @@ namespace VividRP.Editor
                     EditorGUILayout.LabelField("Source", string.IsNullOrEmpty(asset.sourceDescription) ? asset.streamAssetPath : asset.sourceDescription);
                     EditorGUILayout.LabelField("Sequence", $"{asset.frameCount} frame(s) @ {asset.frameRate:F1} fps  ({asset.totalDiskBytes / (1024.0f * 1024.0f):F2} MB on disk)");
                     EditorGUILayout.LabelField("Volume / PageTable", $"{res.x}x{res.y}x{res.z} voxels  ->  {pageRes.x}x{pageRes.y}x{pageRes.z} pages (16³ bricks)");
+                    EditorGUILayout.LabelField("3D Mip Chain / LOD", $"{Mathf.Max(asset.mipLevelCount, 1)} mip level(s)  |  Active MipLevel: {comp.LastResolvedMipLevel:F2}  ({(comp.enableAutoLod ? "Auto CalcLOD" : "Manual Bias")})");
                     EditorGUILayout.LabelField("Sparsity", $"Max {asset.maxActiveBricksPerFrame} bricks/frame  (Avg Occupancy: {asset.averageOccupancyRatio * 100.0f:F1}%)");
                     EditorGUILayout.LabelField("World Bounds", $"{worldSize.x:F2} x {worldSize.y:F2} x {worldSize.z:F2} m");
                     EditorGUILayout.LabelField(

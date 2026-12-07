@@ -112,9 +112,25 @@ namespace VividRP.Runtime
         [Tooltip("Build an ExistenceMask to skip empty air voxels during LightingCache evaluation.")]
         public bool useExistenceMask = true;
 
+        [Header("3D Mip Chain & Screen-Space LOD (UE 5.7.4 CalcLOD)")]
+        [Tooltip("Automatically select 3D SVT MipLevel from screen-space voxel projection distance (UE 5.7.4 HeterogeneousVolumes::CalcLOD) to eliminate distant oversampling shimmer.")]
+        public bool enableAutoLod = true;
+
+        [Range(-2.0f, 6.0f)]
+        [Tooltip("Manual MipLevel bias added on top of Auto LOD (or used directly as MipLevel when Auto LOD is disabled).")]
+        public float mipBias = 0.0f;
+
+        [Tooltip("Scale primary raymarch step size by 2^MipLevel at coarse LODs (matches UE CalcLODFactor) for faster distant rendering.")]
+        public bool scaleStepSizeWithLod = true;
+
         [Range(-127, 127)]
         [Tooltip("Sorting priority when multiple volumes overlap. Higher values draw in front of lower values.")]
         public int sortPriority = 0;
+
+        /// <summary>
+        /// Most recently resolved continuous 3D MipLevel computed for this component (diagnostic / Inspector display).
+        /// </summary>
+        public float LastResolvedMipLevel { get; internal set; }
 
         private int m_LastPlaybackFrame = -1;
         private double m_LastRealtimeSeconds = -1.0;
@@ -294,6 +310,7 @@ namespace VividRP.Runtime
             maxStepCount = Mathf.Clamp(maxStepCount, 16, 512);
             maxTraceDistanceMeters = Mathf.Max(1.0f, maxTraceDistanceMeters);
             maxShadowTraceDistanceMeters = Mathf.Max(1.0f, maxShadowTraceDistanceMeters);
+            mipBias = Mathf.Clamp(mipBias, -2.0f, 6.0f);
             if (asset != null && asset.frameCount > 0)
                 currentFrame = Mathf.Clamp(currentFrame, 0.0f, asset.frameCount);
             else

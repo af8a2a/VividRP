@@ -61,6 +61,8 @@ float    VividHVGetLightingCacheVoxelBias(){ return _HVRayParams.w; }
 float    VividHVGetIndirectFactor()        { return _HVScatteringParams.z; }
 int      VividHVGetFogInscatteringMode()   { return (int)(_HVFogAndFilterParams.x + 0.5f); }
 bool     VividHVHasFlag(uint flag)         { return (_HVIntegerParams.y & flag) != 0u; }
+float    VividHVGetLodMipLevel()           { return max(_HVReserved.x, 0.0f); }
+float    VividHVGetLodStepScale()          { return max(_HVReserved.y, 1.0f); }
 
 // ============================================================================
 // Verbatim UE HeterogeneousVolumesTracingUtils.ush: IntersectAABB
@@ -217,7 +219,7 @@ FVividRayMarchingContext VividHVCreateRayMarchingContext(
     float3 WorldRayHit = mul(VividHVGetLocalToWorld(), float4(LocalRayHit, 1.0f)).xyz;
     float WorldRayTMax = length(WorldRayHit - WorldRayOrigin);
     ctx.LocalToWorldScale = LocalRayTMax > 1e-6f ? (WorldRayTMax / LocalRayTMax) : 1.0f;
-    ctx.MipLevel = 0.0f;
+    ctx.MipLevel = VividHVGetLodMipLevel();
     return ctx;
 }
 
@@ -232,7 +234,7 @@ float VividHVCalcStepSize(float3 LocalRayDirection, float LocalStepSize, float L
         float3 SafeDir = max(abs(LocalRayDirection), 1e-5f);
         float3 tValues = VoxelSize / SafeDir;
         float VoxelStepSize = min(tValues.x, min(tValues.y, tValues.z));
-        LocalStepSize = VoxelStepSize * LocalStepFactor;
+        LocalStepSize = VoxelStepSize * LocalStepFactor * VividHVGetLodStepScale();
     }
     return max(LocalStepSize, 0.002f);
 }

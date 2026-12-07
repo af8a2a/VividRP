@@ -53,6 +53,8 @@ namespace VividRP.Runtime
             public int FrameB;
             public int ActiveBricksA;
             public int ActiveBricksB;
+            public int MipLevelCount;
+            public int HighestMipLevel;
         }
 
         private readonly struct FrameCacheKey : IEquatable<FrameCacheKey>
@@ -75,6 +77,7 @@ namespace VividRP.Runtime
         {
             public string FilePath;
             public VividSparseVolumeFormat.FileHeader Header;
+            public int MipLevelCount;
             public VividSparseVolumeFormat.FrameDirectoryEntry[] Directory;
             public FileStream SyncStream;
             public bool Valid;
@@ -103,7 +106,8 @@ namespace VividRP.Runtime
 
         private sealed class ComponentPageTableState : IDisposable
         {
-            public Vector3Int PageResolution;
+            public Vector3Int TexturePageDims;
+            public int MipLevelCount;
             public RenderTexture PageTableA;
             public RenderTexture PageTableB;
             public EntityId BoundAssetId;
@@ -113,9 +117,11 @@ namespace VividRP.Runtime
             public int BoundVersionB = -1;
             public int LastTouchedFrame = -1;
 
-            public void EnsureTextures(Vector3Int pageRes)
+            public void EnsureTextures(Vector3Int pageRes0, int mipLevelCount)
             {
-                if (PageResolution == pageRes
+                var texDims = VividSparseVolumeFormat.GetPageTableTextureDimensions(pageRes0, mipLevelCount);
+                if (TexturePageDims == texDims
+                    && MipLevelCount == mipLevelCount
                     && PageTableA != null && PageTableA.IsCreated()
                     && PageTableB != null && PageTableB.IsCreated())
                 {
@@ -123,9 +129,10 @@ namespace VividRP.Runtime
                 }
 
                 Dispose();
-                PageTableA = CreatePageTableRT(pageRes, "VividSVTPageTableA");
-                PageTableB = CreatePageTableRT(pageRes, "VividSVTPageTableB");
-                PageResolution = pageRes;
+                PageTableA = CreatePageTableRT(texDims, mipLevelCount, "VividSVTPageTableA");
+                PageTableB = CreatePageTableRT(texDims, mipLevelCount, "VividSVTPageTableB");
+                TexturePageDims = texDims;
+                MipLevelCount = mipLevelCount;
                 BoundFrameA = -1;
                 BoundVersionA = -1;
                 BoundFrameB = -1;
@@ -136,7 +143,8 @@ namespace VividRP.Runtime
             {
                 DestroyRT(ref PageTableA);
                 DestroyRT(ref PageTableB);
-                PageResolution = Vector3Int.zero;
+                TexturePageDims = Vector3Int.zero;
+                MipLevelCount = 0;
                 BoundFrameA = -1;
                 BoundVersionA = -1;
                 BoundFrameB = -1;
@@ -403,12 +411,14 @@ namespace VividRP.Runtime
                 Mathf.Max(streamState.Header.PageResX, 1),
                 Mathf.Max(streamState.Header.PageResY, 1),
                 Mathf.Max(streamState.Header.PageResZ, 1));
-            compState.EnsureTextures(pageRes);
+            int mipLevelCount = Mathf.Clamp(streamState.MipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
+            int highestMipLevel = Mathf.Max(mipLevelCount - 1, 0);
+            compState.EnsureTextures(pageRes, mipLevelCount);
             compState.LastTouchedFrame = currentFrame;
 
             if (compState.BoundAssetId != assetId || compState.BoundFrameA != frameA || compState.BoundVersionA != entryA.Version)
             {
-                UpdatePageTableTexture(cmd, compState.PageTableA, pageRes, entryA);
+                UpdatePageTableTexture(cmd, compState.PageTableA, compState.TexturePageDims, mipLevelCount, entryA);
                 compState.BoundAssetId = assetId;
                 compState.BoundFrameA = frameA;
                 compState.BoundVersionA = entryA.Version;
@@ -418,7 +428,7 @@ namespace VividRP.Runtime
             {
                 if (compState.BoundAssetId != assetId || compState.BoundFrameB != frameB || compState.BoundVersionB != entryB.Version)
                 {
-                    UpdatePageTableTexture(cmd, compState.PageTableB, pageRes, entryB);
+                    UpdatePageTableTexture(cmd, compState.PageTableB, compState.TexturePageDims, mipLevelCount, entryB);
                     compState.BoundFrameB = frameB;
                     compState.BoundVersionB = entryB.Version;
                 }
@@ -436,11 +446,13 @@ namespace VividRP.Runtime
                     frameA,
                     needFrameB,
                     blendAlpha,
-                    highestMipLevel: 0),
+                    highestMipLevel: highestMipLevel),
                 FrameA = frameA,
                 FrameB = needFrameB ? frameB : frameA,
                 ActiveBricksA = entryA.BrickCount,
-                ActiveBricksB = needFrameB && entryB != null ? entryB.BrickCount : entryA.BrickCount
+                ActiveBricksB = needFrameB && entryB != null ? entryB.BrickCount : entryA.BrickCount,
+                MipLevelCount = mipLevelCount,
+                HighestMipLevel = highestMipLevel
             };
 
             PruneStaleComponentsIfNeeded(currentFrame);
@@ -533,9 +545,10 @@ namespace VividRP.Runtime
                         Array.Copy(entry.PageCoords, offset, s_ChunkPageScratch, 0, chunk);
                         Array.Copy(entry.PhysCoords, offset, s_ChunkPhysScratch, 0, chunk);
 
-                        s_UploadPageCoordsBuffer.SetData(s_ChunkPageScratch, 0, 0, chunk);
-                        s_UploadPhysCoordsBuffer.SetData(s_ChunkPhysScratch, 0, 0, chunk);
-                        s_UploadBrickVoxelsBuffer.SetData(
+                        cmd.SetBufferData(s_UploadPageCoordsBuffer, s_ChunkPageScratch, 0, 0, chunk);
+                        cmd.SetBufferData(s_UploadPhysCoordsBuffer, s_ChunkPhysScratch, 0, 0, chunk);
+                        cmd.SetBufferData(
+                            s_UploadBrickVoxelsBuffer,
                             srcBrickVoxels,
                             offset * VividSparseVolumeFormat.VoxelsPerPaddedBrick,
                             0,
@@ -561,40 +574,42 @@ namespace VividRP.Runtime
         private static void UpdatePageTableTexture(
             CommandBuffer cmd,
             RenderTexture pageTable,
-            Vector3Int pageRes,
+            Vector3Int texPageDims,
+            int mipLevelCount,
             ResidentFrameEntry entry)
         {
             using (new ProfilingScope(cmd, s_PageTableSampler))
             {
-                cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, pageRes.x, pageRes.y, pageRes.z, 0);
-                cmd.SetComputeTextureParam(s_UploadCompute, s_ClearPageTableKernel, RwSvtPageTableId, pageTable);
-                cmd.DispatchCompute(
-                    s_UploadCompute,
-                    s_ClearPageTableKernel,
-                    CoreUtils.DivRoundUp(pageRes.x, 4),
-                    CoreUtils.DivRoundUp(pageRes.y, 4),
-                    CoreUtils.DivRoundUp(pageRes.z, 4));
+                bool hasBricks = entry != null && entry.BrickCount > 0;
+                int brickCount = hasBricks ? entry.BrickCount : 0;
 
-                if (entry == null || entry.BrickCount <= 0)
-                    return;
-
-                int offset = 0;
-                while (offset < entry.BrickCount)
+                // Upload all frame page/phys coords once in CommandBuffer order (capacity = TotalPoolBricks)
+                if (hasBricks)
                 {
-                    int chunk = Mathf.Min(MaxUploadBricksPerDispatch, entry.BrickCount - offset);
-                    Array.Copy(entry.PageCoords, offset, s_ChunkPageScratch, 0, chunk);
-                    Array.Copy(entry.PhysCoords, offset, s_ChunkPhysScratch, 0, chunk);
+                    cmd.SetBufferData(s_UploadPageCoordsBuffer, entry.PageCoords, 0, 0, brickCount);
+                    cmd.SetBufferData(s_UploadPhysCoordsBuffer, entry.PhysCoords, 0, 0, brickCount);
+                }
 
-                    s_UploadPageCoordsBuffer.SetData(s_ChunkPageScratch, 0, 0, chunk);
-                    s_UploadPhysCoordsBuffer.SetData(s_ChunkPhysScratch, 0, 0, chunk);
+                for (int mip = 0; mip < mipLevelCount; mip++)
+                {
+                    var hwMipRes = VividSparseVolumeFormat.GetHardwareMipResolution(texPageDims, mip);
+                    cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, hwMipRes.x, hwMipRes.y, hwMipRes.z, mip);
+                    cmd.SetComputeTextureParam(s_UploadCompute, s_ClearPageTableKernel, RwSvtPageTableId, pageTable, mip);
+                    cmd.DispatchCompute(
+                        s_UploadCompute,
+                        s_ClearPageTableKernel,
+                        CoreUtils.DivRoundUp(hwMipRes.x, 4),
+                        CoreUtils.DivRoundUp(hwMipRes.y, 4),
+                        CoreUtils.DivRoundUp(hwMipRes.z, 4));
 
-                    cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, chunk, 0, 0, 0);
+                    if (!hasBricks)
+                        continue;
+
+                    cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, brickCount, mip, 0, 0);
                     cmd.SetComputeBufferParam(s_UploadCompute, s_WritePageTableKernel, SvtUploadPageCoordsId, s_UploadPageCoordsBuffer);
                     cmd.SetComputeBufferParam(s_UploadCompute, s_WritePageTableKernel, SvtUploadPhysCoordsId, s_UploadPhysCoordsBuffer);
-                    cmd.SetComputeTextureParam(s_UploadCompute, s_WritePageTableKernel, RwSvtPageTableId, pageTable);
-                    cmd.DispatchCompute(s_UploadCompute, s_WritePageTableKernel, CoreUtils.DivRoundUp(chunk, 64), 1, 1);
-
-                    offset += chunk;
+                    cmd.SetComputeTextureParam(s_UploadCompute, s_WritePageTableKernel, RwSvtPageTableId, pageTable, mip);
+                    cmd.DispatchCompute(s_UploadCompute, s_WritePageTableKernel, CoreUtils.DivRoundUp(brickCount, 64), 1, 1);
                 }
             }
         }
@@ -737,6 +752,7 @@ namespace VividRP.Runtime
             {
                 FilePath = fullPath,
                 Header = header,
+                MipLevelCount = VividSparseVolumeFormat.GetMipLevelCount(header),
                 Directory = directory,
                 SyncStream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read),
                 Valid = true
@@ -797,7 +813,7 @@ namespace VividRP.Runtime
             if (s_UploadPageCoordsBuffer == null || !s_UploadPageCoordsBuffer.IsValid())
             {
                 ReleaseBuffer(ref s_UploadPageCoordsBuffer);
-                s_UploadPageCoordsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxUploadBricksPerDispatch, sizeof(uint))
+                s_UploadPageCoordsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, TotalPoolBricks, sizeof(uint))
                 {
                     name = "VividSVTUploadPageCoords"
                 };
@@ -806,7 +822,7 @@ namespace VividRP.Runtime
             if (s_UploadPhysCoordsBuffer == null || !s_UploadPhysCoordsBuffer.IsValid())
             {
                 ReleaseBuffer(ref s_UploadPhysCoordsBuffer);
-                s_UploadPhysCoordsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxUploadBricksPerDispatch, sizeof(uint))
+                s_UploadPhysCoordsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, TotalPoolBricks, sizeof(uint))
                 {
                     name = "VividSVTUploadPhysCoords"
                 };
@@ -850,18 +866,22 @@ namespace VividRP.Runtime
             }
         }
 
-        private static RenderTexture CreatePageTableRT(Vector3Int pageRes, string name)
+        private static RenderTexture CreatePageTableRT(Vector3Int texPageDims, int mipLevelCount, string name)
         {
-            var rt = new RenderTexture(pageRes.x, pageRes.y, 0)
+            int clampedMips = Mathf.Clamp(mipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
+            var desc = new RenderTextureDescriptor(texPageDims.x, texPageDims.y, GraphicsFormat.R32_UInt, 0, clampedMips)
+            {
+                dimension = TextureDimension.Tex3D,
+                volumeDepth = texPageDims.z,
+                enableRandomWrite = true,
+                useMipMap = clampedMips > 1,
+                autoGenerateMips = false,
+                msaaSamples = 1
+            };
+            var rt = new RenderTexture(desc)
             {
                 name = name,
                 hideFlags = HideFlags.HideAndDontSave,
-                dimension = TextureDimension.Tex3D,
-                volumeDepth = pageRes.z,
-                graphicsFormat = GraphicsFormat.R32_UInt,
-                enableRandomWrite = true,
-                useMipMap = false,
-                autoGenerateMips = false,
                 filterMode = FilterMode.Point,
                 wrapMode = TextureWrapMode.Clamp
             };

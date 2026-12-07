@@ -123,23 +123,45 @@ float3 VividSVTSamplePageTable(
     return VoxelCoord * Uniforms.TileDataTexelSize;
 }
 
+// Verbatim UE 5.7.4 software trilinear mip blending (SparseVolumeTextureCommon.ush:149-174)
+float2 VividSVTSampleFrameTrilinearMip(
+    Texture3D<uint> PageTable,
+    FVividSparseVolumeUniforms Uniforms,
+    float3 UVW,
+    uint AddressMode,
+    float MipLevel)
+{
+    const float ClampedMip = clamp(MipLevel, 0.0f, (float)Uniforms.HighestMipLevel);
+    const int LowerMip = (int)floor(ClampedMip);
+    const float MipFrac = ClampedMip - (float)LowerMip;
+
+    const float3 VoxelUvw0 = VividSVTSamplePageTable(PageTable, Uniforms, UVW, AddressMode, AddressMode, AddressMode, LowerMip);
+    const float2 Sample0 = _SVTPhysicalTileData.SampleLevel(sampler_LinearClamp, VoxelUvw0, 0.0f);
+
+    if (MipFrac > 1e-4f && LowerMip < Uniforms.HighestMipLevel)
+    {
+        const float3 VoxelUvw1 = VividSVTSamplePageTable(PageTable, Uniforms, UVW, AddressMode, AddressMode, AddressMode, LowerMip + 1);
+        const float2 Sample1 = _SVTPhysicalTileData.SampleLevel(sampler_LinearClamp, VoxelUvw1, 0.0f);
+        return lerp(Sample0, Sample1, MipFrac);
+    }
+
+    return Sample0;
+}
+
 // Unified FVolumeSampleContext hook: samples (Density, Temperature) from resident SVT page tables + physical tile pool.
 float2 VividSVTSampleDensityTemperature(float3 uvw, float mipLevel)
 {
     uint addrMode = (uint)(_SVTBlendAndParams.z + 0.5f);
-    int mip = max((int)floor(mipLevel), 0);
 
     FVividSparseVolumeUniforms uniformsA = VividSVTUnpackUniforms(_SVTPackedUniformsA0, _SVTPackedUniformsA1);
-    float3 voxelUvwA = VividSVTSamplePageTable(_SVTPageTableA, uniformsA, uvw, addrMode, addrMode, addrMode, mip);
-    float2 sampleA = _SVTPhysicalTileData.SampleLevel(sampler_LinearClamp, voxelUvwA, 0.0f);
+    float2 sampleA = VividSVTSampleFrameTrilinearMip(_SVTPageTableA, uniformsA, uvw, addrMode, mipLevel);
 
     float blendAlpha = saturate(_SVTBlendAndParams.x);
     if (_SVTBlendAndParams.y > 0.5f && blendAlpha > 1e-4f)
     {
         uint4 packedB1 = uint4(_SVTPackedUniformsA1.xyz, ((uint)_SVTBlendAndParams.w) << 16u);
         FVividSparseVolumeUniforms uniformsB = VividSVTUnpackUniforms(_SVTPackedUniformsB0, packedB1);
-        float3 voxelUvwB = VividSVTSamplePageTable(_SVTPageTableB, uniformsB, uvw, addrMode, addrMode, addrMode, mip);
-        float2 sampleB = _SVTPhysicalTileData.SampleLevel(sampler_LinearClamp, voxelUvwB, 0.0f);
+        float2 sampleB = VividSVTSampleFrameTrilinearMip(_SVTPageTableB, uniformsB, uvw, addrMode, mipLevel);
         return lerp(sampleA, sampleB, blendAlpha);
     }
 

@@ -80,6 +80,7 @@ Shader "VividRP/Material/Fabric/SheerFabric"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
         #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividBeerShadowMap.hlsl"
         #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
 
         CBUFFER_START(UnityPerMaterial)
@@ -714,6 +715,13 @@ Shader "VividRP/Material/Fabric/SheerFabric"
                 effectiveAlpha,
                 input.positionWS,
                 input.positionCS.xy);
+            VividApplyHeterogeneousVolumeOcclusionToTransparent(
+                finalSheer,
+                effectiveAlpha,
+                input.positionWS,
+                input.positionCS.xy,
+                1.0f,
+                1.0f);
             return float4(finalSheer, effectiveAlpha);
         }
         ENDHLSL

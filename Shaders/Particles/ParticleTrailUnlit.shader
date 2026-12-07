@@ -228,6 +228,14 @@ Shader "VividRP/Particles/TrailUnlit"
                         _ApplyPreExposure,
                         _FogEnabled);
 
+                    VividApplyParticleHeterogeneousVolumeOcclusion(
+                        finalRgb,
+                        finalAlpha,
+                        input.positionWS,
+                        input.positionCS.xy,
+                        _SurfaceType,
+                        _BlendMode);
+
                     return float4(finalRgb, finalAlpha);
                 }
             ENDHLSL
@@ -311,6 +319,14 @@ Shader "VividRP/Particles/TrailUnlit"
                         _BlendMode,
                         _ApplyPreExposure,
                         _FogEnabled);
+
+                    VividApplyParticleHeterogeneousVolumeOcclusion(
+                        finalRgb,
+                        finalAlpha,
+                        input.positionWS,
+                        input.positionCS.xy,
+                        _SurfaceType,
+                        _BlendMode);
 
                     return float4(finalRgb, finalAlpha);
                 }

@@ -124,23 +124,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     ? m_DepthTexture.innerHandle.ResolveTexture()
                     : null;
 
-                if (m_UeFogData != null && m_UeFogData.isActive)
-                {
-                    if (!m_UeFogData.lfvCulledThisFrame)
-                        SkyManager.DispatchLocalFogVolumeCulling(nativeCmd, m_UeFogData, null);
-                    if (m_UeFogData.hasVolumetricFog && !m_UeFogData.volumetricComputedThisFrame)
-                        SkyManager.DispatchVolumetricFog(nativeCmd, m_FrameData, m_UeFogData, depthTex);
-                }
-
-                if (m_ShouldInject)
-                {
-                    if (SkyManager.PendingSkyInjectionUsesColorOnlyTarget)
-                        nativeCmd.SetRenderTarget(m_ColorTarget);
-                    else
-                        nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
-                    SkyManager.RenderSkyInjection(context);
-                }
-
+                // 1. Advance shared 3D Wind + FluidSmoke simulation BEFORE VolumetricFog so
+                //    optional VolumetricFog low-frequency smoke injection samples fresh densities.
                 if (m_WindData != null && m_WindData.isActive)
                 {
                     if (!m_WindData.simulatedThisFrame)
@@ -151,11 +136,31 @@ namespace VividRP.Runtime.RenderPass.Core
                     VividWindSystem.BindGlobals(nativeCmd);
                 }
 
+                if (m_FluidSmokeData != null && m_FluidSmokeData.isActive && !m_FluidSmokeData.simulatedThisFrame)
+                    VividFluidSmokeSystem.DispatchSimulation(nativeCmd, m_FrameData, m_FluidSmokeData);
+
+                // 2. LocalFogVolume culling & VolumetricFog (now able to voxelize opt-in FluidSmoke volumes)
+                if (m_UeFogData != null && m_UeFogData.isActive)
+                {
+                    if (!m_UeFogData.lfvCulledThisFrame)
+                        SkyManager.DispatchLocalFogVolumeCulling(nativeCmd, m_UeFogData, null);
+                    if (m_UeFogData.hasVolumetricFog && !m_UeFogData.volumetricComputedThisFrame)
+                        SkyManager.DispatchVolumetricFog(nativeCmd, m_FrameData, m_UeFogData, depthTex);
+                }
+
+                // 3. Sky background injection
+                if (m_ShouldInject)
+                {
+                    if (SkyManager.PendingSkyInjectionUsesColorOnlyTarget)
+                        nativeCmd.SetRenderTarget(m_ColorTarget);
+                    else
+                        nativeCmd.SetRenderTarget(m_ColorTarget, m_DepthTexture);
+                    SkyManager.RenderSkyInjection(context);
+                }
+
+                // 4. HeterogeneousVolumes live shading + camera-space BeerShadowMap publish
                 if (m_FluidSmokeData != null && m_FluidSmokeData.isActive)
                 {
-                    if (!m_FluidSmokeData.simulatedThisFrame)
-                        VividFluidSmokeSystem.DispatchSimulation(nativeCmd, m_FrameData, m_FluidSmokeData);
-
                     if (!m_FluidSmokeData.renderedThisFrame)
                     {
                         var colorTex = m_ColorTarget?.innerHandle.IsValid() == true
@@ -165,6 +170,10 @@ namespace VividRP.Runtime.RenderPass.Core
                         var height = colorTex != null ? colorTex.height : (m_ColorTarget?.desc?.Height ?? Screen.height);
                         VividHeterogeneousVolumeRenderer.RecordCompute(nativeCmd, m_FrameData, m_FluidSmokeData, width, height, depthTex);
                     }
+                }
+                else
+                {
+                    VividHeterogeneousVolumeRenderer.BindInactiveBeerShadowMapGlobals(nativeCmd);
                 }
             }
         }

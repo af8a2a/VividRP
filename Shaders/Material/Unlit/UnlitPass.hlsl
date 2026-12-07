@@ -17,6 +17,7 @@
 #if defined(VIVIDRP_UNLIT_FORWARD_PASS)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividBeerShadowMap.hlsl"
 #endif
 
 #if defined(VIVIDRP_UNLIT_SHADOW_CASTER_PASS)
@@ -275,6 +276,14 @@ float4 FragForward(Varyings input) : SV_Target
             finalPreExposed *= envFog.a;
         else
             finalPreExposed = finalPreExposed * envFog.a + envFog.rgb;
+
+        VividApplyHeterogeneousVolumeOcclusionToTransparent(
+            finalPreExposed,
+            colorSample.a,
+            input.positionWS,
+            input.positionCS.xy,
+            _SurfaceType,
+            _BlendMode);
     }
 #endif
     return float4(finalPreExposed, colorSample.a);

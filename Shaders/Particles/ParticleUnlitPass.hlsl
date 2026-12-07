@@ -117,6 +117,14 @@ float4 Frag(Varyings input) : SV_Target
         _ApplyPreExposure,
         _FogEnabled);
 
+    VividApplyParticleHeterogeneousVolumeOcclusion(
+        finalRgb,
+        alpha,
+        input.positionWS,
+        input.positionCS.xy,
+        _SurfaceType,
+        _BlendMode);
+
     return float4(finalRgb, alpha);
 }
 

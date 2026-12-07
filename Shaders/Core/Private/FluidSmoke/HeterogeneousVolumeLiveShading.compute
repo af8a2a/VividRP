@@ -12,6 +12,7 @@
 #pragma kernel RenderSingleScatteringWithLiveShadingCS
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividHeterogeneousVolumeRayMarch.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividBeerShadowMap.hlsl"
 
 #define VIVID_HV_THREADGROUP_2D 8
 #define VIVID_HV_THREADGROUP_3D 4
@@ -25,6 +26,7 @@ float4 _HVZBufferParams;
 RWTexture3D<float>  _RWExistenceMask;
 RWTexture3D<float4> _RWLightingCacheTexture;
 RWTexture2D<float4> _RWLightingTexture;
+RWTexture2D<float4> _RWBeerShadowMapTexture;
 
 // ============================================================================
 // Helpers
@@ -67,6 +69,8 @@ void ClearLightingRadianceCS(uint2 dispatchThreadId : SV_DispatchThreadID)
         return;
 
     _RWLightingTexture[dispatchThreadId] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    _RWBeerShadowMapTexture[dispatchThreadId] = VividPackBeerShadowMapData(
+        VividInitializeBeerShadowMapData(1.0f, max(VividHVGetMaxTraceDistance(), 1.0f)));
 }
 
 // ============================================================================
@@ -268,4 +272,23 @@ void RenderSingleScatteringWithLiveShadingCS(uint2 dispatchThreadId : SV_Dispatc
         finalTransmittance = prevTransmittance;
 
     _RWLightingTexture[dispatchThreadId] = float4(min(max(finalRadiance, 0.0f), 64000.0f), finalTransmittance);
+
+    // UE 5.7.4 BeerShadowMap write (HeterogeneousVolumesLiveShadingPipeline.usf:856-875)
+    if (VividHVHasFlag(VIVID_HV_FLAG_CREATE_BEER_SHADOW_MAP))
+    {
+        FVividBeerShadowMapData bsmData = VividInitializeBeerShadowMapData(prevTransmittance, VividHVGetMaxTraceDistance());
+        if (rayCtx.LocalScatterT1 > rayCtx.LocalScatterT0)
+        {
+            bsmData.T[0] = rayCtx.LocalScatterT0 * rayCtx.LocalToWorldScale;
+            bsmData.T[1] = rayCtx.LocalScatterT1 * rayCtx.LocalToWorldScale;
+            bsmData.Tau[0] = saturate(Luminance(rayCtx.Transmittance0));
+            bsmData.Tau[1] = finalTransmittance;
+        }
+
+        _RWBeerShadowMapTexture[dispatchThreadId] = VividPackBeerShadowMapData(
+            VividCombineBeerShadowMapData(
+                VividUnpackBeerShadowMapData(_RWBeerShadowMapTexture[dispatchThreadId]),
+                bsmData,
+                VIVID_BEER_SHADOW_MAP_COMBINE_METHOD_EXPAND));
+    }
 }

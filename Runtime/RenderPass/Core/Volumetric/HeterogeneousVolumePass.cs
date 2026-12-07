@@ -68,8 +68,12 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Record(UnsafePassContext context)
         {
+            var cmd = context.GetNativeCommandBuffer();
             if (m_SmokeData == null || !m_SmokeData.isActive)
+            {
+                VividHeterogeneousVolumeRenderer.BindInactiveBeerShadowMapGlobals(cmd);
                 return;
+            }
 
             var colorTex = m_ColorTarget?.innerHandle.IsValid() == true
                 ? m_ColorTarget.innerHandle.ResolveTexture() as RenderTexture
@@ -81,7 +85,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 ? m_DepthTexture.innerHandle.ResolveTexture()
                 : null;
 
-            var cmd = context.GetNativeCommandBuffer();
             using (new ProfilingScope(cmd, profilingSampler))
             {
                 if (!m_SmokeData.simulatedThisFrame)

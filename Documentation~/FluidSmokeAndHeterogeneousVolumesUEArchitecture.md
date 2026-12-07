@@ -133,5 +133,6 @@ flowchart LR
 - **Phase 3（风场、交互增强与管线融合）**：
   - [x] 实现全局与局部共享风场系统 `VividWindSystem`（`VividGlobalWind` + `VividLocalWindZone` + 零分配 `VividWindSceneRegistry` + 相机中心 2 级 3D Clipmap 与 `GlobalSDF` 绕流 + 统一 `VividWindSampling.hlsl`），并接入 `SkyInjectionPass`、`WindFieldSimPass`、`FluidSmokeSim` 与 `VividGpuParticleManager`。
   - [x] 搭建实时交互烟雾 + 风场 LookDev 示例场景（`Samples/FluidSmokeLookDev/FluidSmokeLookDev.unity`）。
-  - [ ] 接入 `BeerShadowMap` / `AVSM` 实现粒子与半透明的深度穿插遮挡，及可选 `VolumetricFogPass` 低频体素化注入。
-  - [ ] 补齐自定义 Inspector 与更多 SceneView 交互手柄。
+  - [x] 按 UE 5.7.4 `HeterogeneousVolumesBeerShadowMapUtils.ush` 与 `INTERPOLANT_TYPE_EXPONENTIAL_FIT` 落地相机空间 `BeerShadowMap`（`VividBeerShadowMap.hlsl`、4-tap 双线性透射率滤波），接入粒子（`ParticleUnlit`/`ParticleLit`/`ParticleTrailUnlit`）、透明 `Unlit`、`SheerFabric` 与 `Glass` 实现深度穿插遮挡。
+  - [x] 接入可选 `VolumetricFogPass` 低频烟雾体素化注入（`MaterialSetupCS` 支持最多 4 个开启 `injectIntoVolumetricFog` 的烟雾体积写入 `VBufferA/B`，并在 `SkyInjectionPass` 中将风场与烟雾模拟前置至 `VolumetricFog` 之前）。
+  - [x] 补齐自定义 Inspector 与 SceneView 交互手柄（`VividFluidSmokeEditors.cs`、`VividWindEditors.cs`）。

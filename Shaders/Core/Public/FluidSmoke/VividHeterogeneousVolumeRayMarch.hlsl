@@ -587,7 +587,7 @@ void VividHVRayMarchSingleScattering(
 
         if (any(Extinction > 0.0f))
         {
-            RayMarchingContext.LocalScatterT1 = RayMarchingContext.LocalRayTMax;
+            RayMarchingContext.LocalScatterT1 = min(LocalHitT + StepSize, RayMarchingContext.LocalRayTMax);
             if (bFirstScatterEvent)
             {
                 RayMarchingContext.LocalScatterT0 = LocalScatterTMin = LocalHitT;

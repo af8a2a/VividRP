@@ -212,6 +212,10 @@ namespace VividRP.Runtime
         [Tooltip("Optionally inject low-frequency density into UE VolumetricFogPass Froxel grid.")]
         public bool injectIntoVolumetricFog = false;
 
+        [Range(0.0f, 2.0f)]
+        [Tooltip("Extinction multiplier when injecting this volume into VolumetricFogPass (keeps atmospheric god-rays balanced alongside HV).")]
+        public float volumetricFogInjectionScale = 0.35f;
+
         [Range(-127, 127)]
         [Tooltip("Sorting priority when multiple volumes overlap. Higher values draw in front of lower values.")]
         public int sortPriority = 0;

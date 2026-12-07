@@ -62,6 +62,27 @@ namespace VividRP.Runtime
     }
 
     /// <summary>
+    /// Low-frequency FluidSmoke volume injection descriptor for <c>VolumetricFog.compute</c> (<c>MaterialSetupCS</c>).
+    /// 128 bytes (1 x float4x4 + 4 x float4), byte-for-byte mirror of <c>VividVolFogFluidSmokeData</c>.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VividVolFogFluidSmokeGpuData
+    {
+        public const int ExpectedStride = 128;
+
+        public Matrix4x4 worldToLocal;
+        // xyz = local half-extents (m), w = extinctionScale * volumetricFogInjectionScale
+        public Vector4 localBoundsExtentAndExtScale;
+        // rgb = linear smoke albedo, w = emissionTemperatureScale
+        public Vector4 albedoAndTempScale;
+        // rgb = linear emission color, w = emissionTemperatureThreshold
+        public Vector4 emissionAndTempThreshold;
+        public Vector4 reserved;
+
+        public static int Stride => Marshal.SizeOf<VividVolFogFluidSmokeGpuData>();
+    }
+
+    /// <summary>
     /// Per-frame UE 5.7.4 HeightFog + VolumetricFog + LocalFogVolume state published into
     /// <see cref="ContextContainer"/> for dedicated RenderGraph passes and translucent/forward consumers.
     /// </summary>

@@ -230,6 +230,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Decal/VividClusteredDecalForward.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividBeerShadowMap.hlsl"
 
             VIVIDRP_GLASS_DECLARE_UNITY_PER_MATERIAL_CBUFFER
 
@@ -859,6 +860,7 @@ Shader "VividRP/Material/Glass/OpticalGlass"
                 float4 envFog = VividEvaluateEnvironmentAerialPerspectiveAndFog(input.positionWS, input.positionCS.xy);
                 float opaqueSurfaceWeight = saturate(1.0f - dot(transFactor, float3(0.333333f, 0.333333f, 0.333333f)));
                 float3 foggedGlass = surfacePreExposed * envFog.a + transmittedPreExposed + envFog.rgb * opaqueSurfaceWeight;
+                foggedGlass = VividApplyHeterogeneousVolumeToOpaqueRefraction(foggedGlass, input.positionWS, input.positionCS.xy);
 
                 return float4(max(foggedGlass, 0.0f.xxx), 1.0f);
             }

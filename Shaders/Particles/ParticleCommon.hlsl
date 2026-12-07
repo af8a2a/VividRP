@@ -20,6 +20,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividBeerShadowMap.hlsl"
 #if defined(VIVIDRP_SHADERPASS_SHADOW_CASTER)
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapCaster.hlsl"
 #endif
@@ -785,6 +786,23 @@ float3 VividApplyParticleExposureAndFog(
     }
 
     return finalColor;
+}
+
+void VividApplyParticleHeterogeneousVolumeOcclusion(
+    inout float3 rgb,
+    inout float alpha,
+    float3 positionRWS,
+    float2 screenPixelCoord,
+    float surfaceType,
+    float blendMode)
+{
+    VividApplyHeterogeneousVolumeOcclusionToTransparent(
+        rgb,
+        alpha,
+        positionRWS,
+        screenPixelCoord,
+        surfaceType,
+        blendMode);
 }
 
 #if defined(VIVIDRP_SHADERPASS_SHADOW_CASTER)

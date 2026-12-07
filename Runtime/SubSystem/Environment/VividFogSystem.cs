@@ -28,6 +28,7 @@ namespace VividRP.Runtime
         private const int CompositeCopyInputPassIndex = 1;
         private const int MaxPunctualLightsUpload = 64;
         private const int MaxDirectionalLightsUpload = 4;
+        private const int MaxVolFogFluidSmokeVolumes = 4;
 
         private static readonly ProfilingSampler s_LfvCullSampler = new("LocalFogVolume.TiledCulling");
         private static readonly ProfilingSampler s_VolFogMaterialSampler = new("VolumetricFog.MaterialSetup");
@@ -40,6 +41,16 @@ namespace VividRP.Runtime
         private static readonly int LfvTileDataUavId = Shader.PropertyToID("_LocalFogVolumeTileDataUAV");
         private static readonly int LfvTileDataId = Shader.PropertyToID("_LocalFogVolumeTileData");
         private static readonly int LfvInstancesId = Shader.PropertyToID("_LocalFogVolumeInstances");
+
+        private static readonly int VolFogFluidSmokeVolumesId = Shader.PropertyToID("_VolFogFluidSmokeVolumes");
+        private static readonly int VolFogFluidSmokeCountId = Shader.PropertyToID("_VolFogFluidSmokeCount");
+        private static readonly int[] VolFogFluidSmokeDensityIds =
+        {
+            Shader.PropertyToID("_VolFogFluidSmokeDensity0"),
+            Shader.PropertyToID("_VolFogFluidSmokeDensity1"),
+            Shader.PropertyToID("_VolFogFluidSmokeDensity2"),
+            Shader.PropertyToID("_VolFogFluidSmokeDensity3")
+        };
 
         private static readonly int RwVBufferAId = Shader.PropertyToID("_RWVBufferA");
         private static readonly int RwVBufferBId = Shader.PropertyToID("_RWVBufferB");
@@ -164,6 +175,9 @@ namespace VividRP.Runtime
         private readonly LfvSortEntry[] m_LfvSortScratch = new LfvSortEntry[LfvMaxInstances];
         private readonly VividLocalFogVolumeGpuInstance[] m_LfvGpuScratch = new VividLocalFogVolumeGpuInstance[LfvMaxInstances];
         private readonly Vector4[] m_LfvSphereScratch = new Vector4[LfvMaxInstances];
+        private readonly List<VividFluidSmokeVolume> m_SmokeScratchComponents = new(16);
+        private readonly VividVolFogFluidSmokeGpuData[] m_SmokeGpuScratch = new VividVolFogFluidSmokeGpuData[MaxVolFogFluidSmokeVolumes];
+        private readonly Texture[] m_SmokeDensitySlotScratch = new Texture[MaxVolFogFluidSmokeVolumes];
         private readonly VividLightData.DirectionalLightData[] m_DirLightScratch = new VividLightData.DirectionalLightData[MaxDirectionalLightsUpload];
         private readonly Vector4[] m_FallbackSdfLevels = new Vector4[VividGlobalSdfClipmap.LevelCount];
         private readonly Vector4[] m_FallbackSdfScroll = new Vector4[VividGlobalSdfClipmap.LevelCount];
@@ -179,6 +193,7 @@ namespace VividRP.Runtime
 
         private GraphicsBuffer m_LfvInstancesBuffer;
         private GraphicsBuffer m_LfvCullingSpheresBuffer;
+        private GraphicsBuffer m_VolFogFluidSmokeBuffer;
         private GraphicsBuffer m_DirectionalLightsBuffer;
         private GraphicsBuffer m_FallbackLocalLightShadingBuffer;
         private GraphicsBuffer m_FallbackUintBuffer;
@@ -187,6 +202,7 @@ namespace VividRP.Runtime
         private Cubemap m_FallbackCubemap;
         private Texture3D m_Fallback3DBlackAlphaOne;
         private Texture3D m_Fallback3DZero;
+        private Texture3D m_Fallback3DZeroRG;
         private Texture2D m_FallbackDepthTex;
         private GraphicsBuffer m_FallbackDistantSkyLightBuffer;
         private GraphicsBuffer m_FallbackGlobalSdfPagesBuffer;
@@ -495,11 +511,16 @@ namespace VividRP.Runtime
             var groupsY4 = CoreUtils.DivRoundUp(grid.y, 4);
             var groupsZ4 = CoreUtils.DivRoundUp(grid.z, 4);
 
-            // Stage 1: MaterialSetupCS (dual-layer HeightFog + culled LFV voxelization)
+            // Stage 1: MaterialSetupCS (dual-layer HeightFog + culled LFV + optional FluidSmoke voxelization)
+            int injectedSmokeCount = PrepareFluidSmokeInjection(camera);
             using (new ProfilingScope(cmd, s_VolFogMaterialSampler))
             {
                 cmd.SetComputeBufferParam(m_VolFogCompute, m_MaterialSetupKernel, LfvInstancesId, m_LfvInstancesBuffer);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_MaterialSetupKernel, LfvTileDataId, m_LfvTileDataTex);
+                cmd.SetComputeBufferParam(m_VolFogCompute, m_MaterialSetupKernel, VolFogFluidSmokeVolumesId, m_VolFogFluidSmokeBuffer);
+                cmd.SetComputeIntParam(m_VolFogCompute, VolFogFluidSmokeCountId, injectedSmokeCount);
+                for (int s = 0; s < MaxVolFogFluidSmokeVolumes; s++)
+                    cmd.SetComputeTextureParam(m_VolFogCompute, m_MaterialSetupKernel, VolFogFluidSmokeDensityIds[s], m_SmokeDensitySlotScratch[s]);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_MaterialSetupKernel, RwVBufferAId, m_VBufferA);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_MaterialSetupKernel, RwVBufferBId, m_VBufferB);
                 cmd.DispatchCompute(m_VolFogCompute, m_MaterialSetupKernel, groupsX4, groupsY4, groupsZ4);
@@ -692,6 +713,7 @@ namespace VividRP.Runtime
 
             ReleaseBuffer(ref m_LfvInstancesBuffer);
             ReleaseBuffer(ref m_LfvCullingSpheresBuffer);
+            ReleaseBuffer(ref m_VolFogFluidSmokeBuffer);
             ReleaseBuffer(ref m_DirectionalLightsBuffer);
             ReleaseBuffer(ref m_FallbackLocalLightShadingBuffer);
             ReleaseBuffer(ref m_FallbackUintBuffer);
@@ -704,6 +726,7 @@ namespace VividRP.Runtime
             DestroyObject(ref m_FallbackCubemap);
             DestroyObject(ref m_Fallback3DBlackAlphaOne);
             DestroyObject(ref m_Fallback3DZero);
+            DestroyObject(ref m_Fallback3DZeroRG);
             DestroyObject(ref m_FallbackDepthTex);
             DestroyObject(ref m_CompositeMaterial);
 
@@ -1286,6 +1309,29 @@ namespace VividRP.Runtime
                 m_Fallback3DZero.Apply(false, true);
             }
 
+            if (m_Fallback3DZeroRG == null)
+            {
+                m_Fallback3DZeroRG = new Texture3D(1, 1, 1, TextureFormat.RGHalf, false)
+                {
+                    name = "VividFogFallback3DSmokeZero",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                m_Fallback3DZeroRG.SetPixel(0, 0, 0, Color.black);
+                m_Fallback3DZeroRG.Apply(false, true);
+            }
+
+            if (m_VolFogFluidSmokeBuffer == null || !m_VolFogFluidSmokeBuffer.IsValid())
+            {
+                ReleaseBuffer(ref m_VolFogFluidSmokeBuffer);
+                m_VolFogFluidSmokeBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    MaxVolFogFluidSmokeVolumes,
+                    VividVolFogFluidSmokeGpuData.Stride)
+                {
+                    name = "VividVolFogFluidSmokeVolumes"
+                };
+            }
+
             if (m_FallbackDepthTex == null)
             {
                 m_FallbackDepthTex = new Texture2D(1, 1, TextureFormat.RFloat, false)
@@ -1296,6 +1342,51 @@ namespace VividRP.Runtime
                 m_FallbackDepthTex.SetPixel(0, 0, Color.black);
                 m_FallbackDepthTex.Apply(false, true);
             }
+        }
+
+        private int PrepareFluidSmokeInjection(Camera camera)
+        {
+            for (int i = 0; i < MaxVolFogFluidSmokeVolumes; i++)
+                m_SmokeDensitySlotScratch[i] = m_Fallback3DZeroRG;
+
+            if (VividFluidSmokeSceneRegistry.VolumeCount == 0)
+                return 0;
+
+            m_SmokeScratchComponents.Clear();
+            int total = VividFluidSmokeSceneRegistry.CollectVolumes(camera, m_SmokeScratchComponents);
+            int count = 0;
+            for (int i = 0; i < total && count < MaxVolFogFluidSmokeVolumes; i++)
+            {
+                var vol = m_SmokeScratchComponents[i];
+                if (vol == null || !vol.isActiveAndEnabled || !vol.injectIntoVolumetricFog || vol.volumetricFogInjectionScale <= 1e-4f)
+                    continue;
+                var densTex = VividFluidSmokeSystem.GetDensityTempTexture(vol);
+                if (densTex == null)
+                    continue;
+
+                var ext = vol.GetLocalBoundsExtentMeters();
+                var albedoLin = vol.smokeAlbedo.linear;
+                var emLin = vol.emissionColor.linear;
+                m_SmokeGpuScratch[count] = new VividVolFogFluidSmokeGpuData
+                {
+                    worldToLocal = vol.GetMeterWorldToLocalMatrix(),
+                    localBoundsExtentAndExtScale = new Vector4(
+                        ext.x,
+                        ext.y,
+                        ext.z,
+                        Mathf.Max(vol.extinctionScale, 0.0f) * Mathf.Max(vol.volumetricFogInjectionScale, 0.0f)),
+                    albedoAndTempScale = new Vector4(albedoLin.r, albedoLin.g, albedoLin.b, Mathf.Max(vol.emissionTemperatureScale, 0.0f)),
+                    emissionAndTempThreshold = new Vector4(emLin.r, emLin.g, emLin.b, Mathf.Max(vol.emissionTemperatureThreshold, 0.0f)),
+                    reserved = Vector4.zero
+                };
+                m_SmokeDensitySlotScratch[count] = densTex;
+                count++;
+            }
+
+            if (count > 0)
+                m_VolFogFluidSmokeBuffer.SetData(m_SmokeGpuScratch, 0, 0, count);
+
+            return count;
         }
 
         private static RenderTexture Create3DVolume(Vector3Int size, string name)

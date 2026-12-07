@@ -43,6 +43,12 @@ namespace VividRP.Runtime
         private static readonly int RwExistenceMaskId = Shader.PropertyToID("_RWExistenceMask");
         private static readonly int RwLightingCacheTextureId = Shader.PropertyToID("_RWLightingCacheTexture");
         private static readonly int RwLightingTextureId = Shader.PropertyToID("_RWLightingTexture");
+        private static readonly int RwBeerShadowMapTextureId = Shader.PropertyToID("_RWBeerShadowMapTexture");
+
+        // Camera-space BeerShadowMap global bindings (for Particles / Transparent Unlit / SheerFabric / Glass)
+        private static readonly int VividHvBeerShadowMapParamsId = Shader.PropertyToID("_VividHvBeerShadowMapParams");
+        private static readonly int VividHvBeerShadowMapId = Shader.PropertyToID("_VividHvBeerShadowMap");
+        private static readonly int VividHvScreenRadianceId = Shader.PropertyToID("_VividHvScreenRadiance");
 
         private static readonly int HvInputRadianceId = Shader.PropertyToID("_HVInputRadiance");
         private static readonly int RwUpsampledTextureId = Shader.PropertyToID("_RWUpsampledTexture");
@@ -127,6 +133,7 @@ namespace VividRP.Runtime
         private static MaterialPropertyBlock s_CompositeMpb;
 
         private static RenderTexture s_ScaledRadianceRT;
+        private static RenderTexture s_BeerShadowMapRT;
         private static RenderTexture s_UpsampledRadianceRT;
         private static RenderTexture s_FilteredRadianceRT;
         private static Vector2Int s_ScaledRadianceSize;
@@ -137,6 +144,8 @@ namespace VividRP.Runtime
         private static GraphicsBuffer s_FallbackUintBuffer;
         private static GraphicsBuffer s_FallbackAmbientProbeBuffer;
         private static Texture2D s_FallbackFarDepthTex;
+        private static Texture2D s_FallbackBeerShadowMapTex;
+        private static Texture2D s_FallbackScreenRadianceTex;
 
         private static bool s_Initialized;
         private static int s_LastPruneFrame = -1;
@@ -152,6 +161,26 @@ namespace VividRP.Runtime
             && s_FilterKernel >= 0
             && s_CompositeKernel >= 0
             && s_CompositeMaterial != null;
+
+        /// <summary>
+        /// Exposes the current camera-space BeerShadowMap (<c>float4(T0, T1, Tau0, Tau1)</c>) for diagnostics and verification.
+        /// </summary>
+        public static RenderTexture CurrentBeerShadowMap => s_BeerShadowMapRT;
+
+        /// <summary>
+        /// Publishes safe disabled BeerShadowMap globals when no smoke volumes rendered this frame,
+        /// preventing stale occlusion or unbound SRVs in downstream particle/transparent shaders.
+        /// </summary>
+        public static void BindInactiveBeerShadowMapGlobals(CommandBuffer cmd)
+        {
+            if (cmd == null)
+                return;
+
+            EnsureSharedBuffers();
+            cmd.SetGlobalVector(VividHvBeerShadowMapParamsId, Vector4.zero);
+            cmd.SetGlobalTexture(VividHvBeerShadowMapId, s_FallbackBeerShadowMapTex);
+            cmd.SetGlobalTexture(VividHvScreenRadianceId, s_FallbackScreenRadianceTex);
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -198,6 +227,7 @@ namespace VividRP.Runtime
             s_StaleIds.Clear();
 
             DestroyRT(ref s_ScaledRadianceRT);
+            DestroyRT(ref s_BeerShadowMapRT);
             DestroyRT(ref s_UpsampledRadianceRT);
             DestroyRT(ref s_FilteredRadianceRT);
             s_ScaledRadianceSize = Vector2Int.zero;
@@ -212,6 +242,18 @@ namespace VividRP.Runtime
             {
                 CoreUtils.Destroy(s_FallbackFarDepthTex);
                 s_FallbackFarDepthTex = null;
+            }
+
+            if (s_FallbackBeerShadowMapTex != null)
+            {
+                CoreUtils.Destroy(s_FallbackBeerShadowMapTex);
+                s_FallbackBeerShadowMapTex = null;
+            }
+
+            if (s_FallbackScreenRadianceTex != null)
+            {
+                CoreUtils.Destroy(s_FallbackScreenRadianceTex);
+                s_FallbackScreenRadianceTex = null;
             }
 
             if (s_CompositeMaterial != null)
@@ -536,7 +578,10 @@ namespace VividRP.Runtime
             }
 
             if (count == 0)
+            {
+                BindInactiveBeerShadowMapGlobals(cmd);
                 return;
+            }
 
             for (int i = 1; i < count; i++)
             {
@@ -564,15 +609,21 @@ namespace VividRP.Runtime
             var zParams = ComputeZBufferParams(nearClip, farClip);
             var currentFrame = Time.frameCount;
 
-            // 1. Clear scaled radiance RT (rgb = 0, a = 1 transmittance)
+            // 1. Clear scaled radiance RT (rgb = 0, a = 1 transmittance) & BeerShadowMap (T0 = maxTrace, T1 = 0, Tau = 1)
+            float maxTraceDist = 300.0f;
+            for (int i = 0; i < count; i++)
+                maxTraceDist = Mathf.Max(maxTraceDist, s_SortScratch[i].Volume.maxTraceDistanceMeters);
+
             var clearCb = new VividHeterogeneousVolumeCB
             {
+                _HVLightingCacheResAndMaxTrace = new Vector4(0.0f, 0.0f, 0.0f, maxTraceDist),
                 _HVViewportAndDownsample = new Vector4(fullWidth, fullHeight, scaledWidth, scaledHeight)
             };
             ConstantBuffer.Push(cmd, clearCb, s_LiveShadingCompute, HvCBId);
             using (new ProfilingScope(cmd, s_ClearSampler))
             {
                 cmd.SetComputeTextureParam(s_LiveShadingCompute, s_ClearRadianceKernel, RwLightingTextureId, s_ScaledRadianceRT);
+                cmd.SetComputeTextureParam(s_LiveShadingCompute, s_ClearRadianceKernel, RwBeerShadowMapTextureId, s_BeerShadowMapRT);
                 cmd.DispatchCompute(
                     s_LiveShadingCompute,
                     s_ClearRadianceKernel,
@@ -678,6 +729,7 @@ namespace VividRP.Runtime
                     cmd.SetComputeTextureParam(s_LiveShadingCompute, s_SingleScatteringKernel, HvLightingCacheId, rState.LightingCache);
                     SetDepthTextureParam(cmd, s_LiveShadingCompute, s_SingleScatteringKernel, HvCameraDepthTextureId, depthTexture);
                     cmd.SetComputeTextureParam(s_LiveShadingCompute, s_SingleScatteringKernel, RwLightingTextureId, s_ScaledRadianceRT);
+                    cmd.SetComputeTextureParam(s_LiveShadingCompute, s_SingleScatteringKernel, RwBeerShadowMapTextureId, s_BeerShadowMapRT);
                     cmd.DispatchCompute(
                         s_LiveShadingCompute,
                         s_SingleScatteringKernel,
@@ -726,6 +778,13 @@ namespace VividRP.Runtime
 
             if (smokeData != null)
                 smokeData.compositeRadianceTex = activeRadiance;
+
+            // Publish camera-space BeerShadowMap & screen radiance globals for downstream Particles / Translucents
+            cmd.SetGlobalVector(
+                VividHvBeerShadowMapParamsId,
+                new Vector4(1.0f, 1.0f / Mathf.Max(fullWidth, 1), 1.0f / Mathf.Max(fullHeight, 1), maxTraceDist));
+            cmd.SetGlobalTexture(VividHvBeerShadowMapId, s_BeerShadowMapRT);
+            cmd.SetGlobalTexture(VividHvScreenRadianceId, activeRadiance != null ? (Texture)activeRadiance : s_FallbackScreenRadianceTex);
 
             if (colorTarget == null)
                 return;
@@ -778,6 +837,7 @@ namespace VividRP.Runtime
             uint flags = VividHeterogeneousVolumeCB.FlagApplyEmissionAndTransmittance
                        | VividHeterogeneousVolumeCB.FlagApplyDirectLighting
                        | VividHeterogeneousVolumeCB.FlagApplyShadowTransmittance
+                       | VividHeterogeneousVolumeCB.FlagCreateBeerShadowMap
                        | VividHeterogeneousVolumeCB.FlagUseLightingCache;
             if (volume.jitter)
                 flags |= VividHeterogeneousVolumeCB.FlagJitter;
@@ -950,10 +1010,14 @@ namespace VividRP.Runtime
         private static void EnsureScreenTargets(int fullW, int fullH, int scaledW, int scaledH)
         {
             var scaledSize = new Vector2Int(scaledW, scaledH);
-            if (s_ScaledRadianceRT == null || !s_ScaledRadianceRT.IsCreated() || s_ScaledRadianceSize != scaledSize)
+            if (s_ScaledRadianceRT == null || !s_ScaledRadianceRT.IsCreated()
+                || s_BeerShadowMapRT == null || !s_BeerShadowMapRT.IsCreated()
+                || s_ScaledRadianceSize != scaledSize)
             {
                 DestroyRT(ref s_ScaledRadianceRT);
+                DestroyRT(ref s_BeerShadowMapRT);
                 s_ScaledRadianceRT = Create2D(scaledW, scaledH, GraphicsFormat.R16G16B16A16_SFloat, "VividHVScaledRadiance");
+                s_BeerShadowMapRT = Create2D(scaledW, scaledH, GraphicsFormat.R16G16B16A16_SFloat, "VividHVBeerShadowMap");
                 s_ScaledRadianceSize = scaledSize;
             }
 
@@ -1019,6 +1083,28 @@ namespace VividRP.Runtime
                 float farVal = SystemInfo.usesReversedZBuffer ? 0.0f : 1.0f;
                 s_FallbackFarDepthTex.SetPixel(0, 0, new Color(farVal, 0.0f, 0.0f, 0.0f));
                 s_FallbackFarDepthTex.Apply(false, true);
+            }
+
+            if (s_FallbackBeerShadowMapTex == null)
+            {
+                s_FallbackBeerShadowMapTex = new Texture2D(1, 1, TextureFormat.RGBAHalf, false, true)
+                {
+                    name = "VividHVFallbackBeerShadowMap",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_FallbackBeerShadowMapTex.SetPixel(0, 0, new Color(300.0f, 0.0f, 1.0f, 1.0f));
+                s_FallbackBeerShadowMapTex.Apply(false, true);
+            }
+
+            if (s_FallbackScreenRadianceTex == null)
+            {
+                s_FallbackScreenRadianceTex = new Texture2D(1, 1, TextureFormat.RGBAHalf, false, true)
+                {
+                    name = "VividHVFallbackScreenRadiance",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_FallbackScreenRadianceTex.SetPixel(0, 0, new Color(0.0f, 0.0f, 0.0f, 1.0f));
+                s_FallbackScreenRadianceTex.Apply(false, true);
             }
         }
 

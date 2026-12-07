@@ -27,11 +27,38 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
 
 #define VIVID_VOLFOG_MAX_PUNCTUAL_LIGHTS 64u
+#define VIVID_VOLFOG_MAX_FLUID_SMOKE_VOLUMES 4u
 #define VIVID_GLOBAL_SDF_CONE_STEPS      8u
+
+// Optional low-frequency FluidSmoke injection (128 B = 1 x float4x4 + 4 x float4)
+struct VividVolFogFluidSmokeData
+{
+    float4x4 worldToLocal;
+    float4 localBoundsExtentAndExtScale;
+    float4 albedoAndTempScale;
+    float4 emissionAndTempThreshold;
+    float4 reserved;
+};
 
 // LocalFogVolume inputs
 StructuredBuffer<VividLocalFogVolumePackedInstance> _LocalFogVolumeInstances;
 Texture2DArray<uint> _LocalFogVolumeTileData;
+
+// Optional FluidSmoke injection inputs
+StructuredBuffer<VividVolFogFluidSmokeData> _VolFogFluidSmokeVolumes;
+uint _VolFogFluidSmokeCount;
+Texture3D<float2> _VolFogFluidSmokeDensity0;
+Texture3D<float2> _VolFogFluidSmokeDensity1;
+Texture3D<float2> _VolFogFluidSmokeDensity2;
+Texture3D<float2> _VolFogFluidSmokeDensity3;
+
+float2 VividSampleVolFogFluidSmokeSlot(uint slot, float3 uvw)
+{
+    if (slot == 0u) return _VolFogFluidSmokeDensity0.SampleLevel(sampler_LinearClamp, uvw, 0.0f);
+    if (slot == 1u) return _VolFogFluidSmokeDensity1.SampleLevel(sampler_LinearClamp, uvw, 0.0f);
+    if (slot == 2u) return _VolFogFluidSmokeDensity2.SampleLevel(sampler_LinearClamp, uvw, 0.0f);
+    return _VolFogFluidSmokeDensity3.SampleLevel(sampler_LinearClamp, uvw, 0.0f);
+}
 
 // MaterialSetupCS outputs
 RWTexture3D<float4> _RWVBufferA; // rgb = Scattering (1/m), a = Extinction (1/m)
@@ -271,6 +298,38 @@ void MaterialSetupCS(uint3 dispatchThreadId : SV_DispatchThreadID)
                 scattering += lfvExtinction * fogInst.Albedo;
                 extinction += lfvExtinction;
                 additionalEmissive += lfvExtinction * fogInst.Emissive;
+            }
+        }
+    }
+
+    // Optional Tier-1 low-frequency FluidSmoke voxelization into VolumetricFog Froxels.
+    uint smokeCount = min(_VolFogFluidSmokeCount, VIVID_VOLFOG_MAX_FLUID_SMOKE_VOLUMES);
+    if (smokeCount > 0u)
+    {
+        [loop]
+        for (uint sIdx = 0u; sIdx < smokeCount; ++sIdx)
+        {
+            VividVolFogFluidSmokeData sv = _VolFogFluidSmokeVolumes[sIdx];
+            float3 ext = max(sv.localBoundsExtentAndExtScale.xyz, 1e-4f);
+            float3 localPos = mul(sv.worldToLocal, float4(worldPos, 1.0f)).xyz;
+            float3 uvw = localPos * rcp(2.0f * ext) + 0.5f;
+            if (any(uvw <= 0.0f) || any(uvw >= 1.0f))
+                continue;
+
+            float2 densTemp = VividSampleVolFogFluidSmokeSlot(sIdx, uvw);
+            float density = max(densTemp.x, 0.0f);
+            if (density <= 1e-4f)
+                continue;
+
+            float smokeExt = density * max(sv.localBoundsExtentAndExtScale.w, 0.0f);
+            scattering += smokeExt * max(sv.albedoAndTempScale.rgb, 0.0f);
+            extinction += smokeExt;
+
+            float tempScale = sv.albedoAndTempScale.w;
+            if (tempScale > 1e-5f)
+            {
+                float hotTemp = max(densTemp.y - sv.emissionAndTempThreshold.w, 0.0f);
+                additionalEmissive += max(sv.emissionAndTempThreshold.rgb, 0.0f) * (hotTemp * tempScale * density);
             }
         }
     }

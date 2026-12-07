@@ -446,7 +446,11 @@ namespace VividRP.Runtime
             cb._LfvDirLightColor.w = hasHzb ? Mathf.Max(1, hzbTexture.mipmapCount) : 0.0f;
             fogData.constantBuffer = cb;
 
-            ConstantBuffer.PushGlobal(cmd, cb, VividFogCBId);
+            var pushCb = cb;
+            pushCb._VolFogShadowAndMisc.x = m_ActiveShadowData != null && m_ActiveShadowData.virtualShadowMapRendered ? 1.0f : 0.0f;
+            if (!fogData.volumetricComputedThisFrame)
+                pushCb._VolFogGridZParams.w = 0.0f;
+            ConstantBuffer.PushGlobal(cmd, pushCb, VividFogCBId);
 
             using (new ProfilingScope(cmd, s_LfvCullSampler))
             {
@@ -649,7 +653,30 @@ namespace VividRP.Runtime
         }
 
         /// <summary>
+        /// Uploads the finalized <see cref="VividFogConstantBuffer"/> via <paramref name="cmd"/> outside any
+        /// native RenderPass so downstream <c>RasterPass</c> composites can draw without calling <c>SetBufferData</c>.
+        /// </summary>
+        internal void PushConstantBuffer(CommandBuffer cmd, ContextContainer frameData, VividFogFrameData fogData)
+        {
+            if (cmd == null || fogData == null || !fogData.isActive)
+                return;
+
+            var shadowData = frameData != null && frameData.Contains<VividShadowData>()
+                ? frameData.Get<VividShadowData>()
+                : m_ActiveShadowData;
+            var cb = fogData.constantBuffer;
+            cb._VolFogShadowAndMisc.x = shadowData != null && shadowData.virtualShadowMapRendered ? 1.0f : 0.0f;
+            if (!fogData.volumetricComputedThisFrame)
+                cb._VolFogGridZParams.w = 0.0f;
+            if (!fogData.lfvCulledThisFrame)
+                cb._LfvTileParams.w = 0.0f;
+            ConstantBuffer.PushGlobal(cmd, cb, VividFogCBId);
+        }
+
+        /// <summary>
         /// In-place <c>Blend One SrcAlpha</c> fullscreen composition directly onto SceneColor (zero copy RT).
+        /// Expects <c>VividFogCB</c> to have been uploaded outside the native RenderPass via
+        /// <see cref="PushConstantBuffer"/>, <see cref="DispatchLocalFogVolumeCulling"/>, or <see cref="DispatchVolumetricFog"/>.
         /// </summary>
         internal void RecordComposite(
             RasterCommandBuffer cmd,
@@ -660,14 +687,6 @@ namespace VividRP.Runtime
             if (cmd == null || fogData == null || !fogData.isActive || m_CompositeMaterial == null)
                 return;
 
-            var cb = fogData.constantBuffer;
-            cb._VolFogShadowAndMisc.x = m_ActiveShadowData != null && m_ActiveShadowData.virtualShadowMapRendered ? 1.0f : 0.0f;
-            if (!fogData.volumetricComputedThisFrame)
-                cb._VolFogGridZParams.w = 0.0f;
-            if (!fogData.lfvCulledThisFrame)
-                cb._LfvTileParams.w = 0.0f;
-            ConstantBuffer.Push(cmd, cb, m_CompositeMaterial, VividFogCBId);
-
             var mpb = tempMpb ?? m_CompositeMpb;
             PopulateCompositeMpb(mpb, fogData, depthTexture, inputColor: null);
             CoreUtils.DrawFullScreen(cmd, m_CompositeMaterial, mpb, CompositeInPlacePassIndex);
@@ -677,6 +696,7 @@ namespace VividRP.Runtime
         /// <summary>
         /// Copy-composite variant reading <paramref name="inputColor"/> into OutputColor
         /// (used seamlessly by existing <c>AtmosphericScatteringPass</c> graph slots).
+        /// Expects <c>VividFogCB</c> to have been uploaded outside the native RenderPass.
         /// </summary>
         internal void RecordCompositeCopy(
             RasterCommandBuffer cmd,
@@ -687,14 +707,6 @@ namespace VividRP.Runtime
         {
             if (cmd == null || fogData == null || !fogData.isActive || m_CompositeMaterial == null || inputColor == null)
                 return;
-
-            var cb = fogData.constantBuffer;
-            cb._VolFogShadowAndMisc.x = m_ActiveShadowData != null && m_ActiveShadowData.virtualShadowMapRendered ? 1.0f : 0.0f;
-            if (!fogData.volumetricComputedThisFrame)
-                cb._VolFogGridZParams.w = 0.0f;
-            if (!fogData.lfvCulledThisFrame)
-                cb._LfvTileParams.w = 0.0f;
-            ConstantBuffer.Push(cmd, cb, m_CompositeMaterial, VividFogCBId);
 
             var mpb = tempMpb ?? m_CompositeMpb;
             PopulateCompositeMpb(mpb, fogData, depthTexture, inputColor);

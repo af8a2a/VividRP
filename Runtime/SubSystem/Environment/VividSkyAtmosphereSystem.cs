@@ -312,8 +312,7 @@ namespace VividRP.Runtime
             if (cmd == null || atmosData == null || !atmosData.isActive || !atmosData.lutsReady || m_CompositeMaterial == null)
                 return;
 
-            ConstantBuffer.Push(cmd, atmosData.constantBuffer, m_CompositeMaterial, VividSkyAtmosphereCBId);
-
+            // VividSkyAtmosphereCB is already pushed globally in UpdateFrame -> DispatchLuts outside any RenderPass.
             var preExposureBuffer = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
             var mpb = tempMpb ?? m_CompositeMpb;
             mpb.Clear();

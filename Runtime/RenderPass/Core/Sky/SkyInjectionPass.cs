@@ -146,6 +146,7 @@ namespace VividRP.Runtime.RenderPass.Core
                         SkyManager.DispatchLocalFogVolumeCulling(nativeCmd, m_UeFogData, null);
                     if (m_UeFogData.hasVolumetricFog && !m_UeFogData.volumetricComputedThisFrame)
                         SkyManager.DispatchVolumetricFog(nativeCmd, m_FrameData, m_UeFogData, depthTex);
+                    SkyManager.PushHeightFogConstantBuffer(nativeCmd, m_FrameData, m_UeFogData);
                 }
 
                 // 3. Sky background injection

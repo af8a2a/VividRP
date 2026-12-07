@@ -143,6 +143,17 @@ namespace VividRP.Runtime
             s_FogSystem.DispatchVolumetricFog(cmd, frameData, fogData, cameraDepthTexture);
         }
 
+        internal static void PushHeightFogConstantBuffer(
+            CommandBuffer cmd,
+            ContextContainer frameData,
+            VividFogFrameData fogData)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            s_FogSystem.PushConstantBuffer(cmd, frameData, fogData);
+        }
+
         internal static void RecordHeightFogComposite(
             RasterCommandBuffer cmd,
             VividFogFrameData fogData,
@@ -211,6 +222,7 @@ namespace VividRP.Runtime
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyCopyToFrameMarker.Auto())
                 {
                     CopyCachedSkyDataToFrame(skyData, cmd);
+                    PrepareAndPushFogFrame(frameData, cmd, null);
                 }
                 return;
             }
@@ -247,7 +259,7 @@ namespace VividRP.Runtime
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentGlobalsMarker.Auto())
                 {
                     BindGlobalSkyTexture(cmd, s_CachedSkyData);
-                    s_FogSystem.BindGlobalsForTranslucent(cmd, null, null);
+                    PrepareAndPushFogFrame(frameData, cmd, null);
                 }
             }
 
@@ -545,13 +557,30 @@ namespace VividRP.Runtime
                 using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyEnvironmentGlobalsMarker.Auto())
                 {
                     BindGlobalSkyTexture(cmd, s_CachedSkyData);
-                    s_FogSystem.BindGlobalsForTranslucent(cmd, atmosData, null);
+                    PrepareAndPushFogFrame(frameData, cmd, atmosData);
                 }
             }
 
             using (RenderPassProfilingUtility.PrepareFrameSubsystemSkyCopyToFrameMarker.Auto())
             {
                 skyData.CopyFrom(s_CachedSkyData);
+            }
+        }
+
+        private static void PrepareAndPushFogFrame(
+            ContextContainer frameData,
+            CommandBuffer cmd,
+            VividSkyAtmosphereFrameData atmosData)
+        {
+            if (frameData != null && s_FogSystem.PrepareFrame(frameData))
+            {
+                var fogData = frameData.Get<VividFogFrameData>();
+                s_FogSystem.PushConstantBuffer(cmd, frameData, fogData);
+                s_FogSystem.BindGlobalsForTranslucent(cmd, atmosData, fogData);
+            }
+            else
+            {
+                s_FogSystem.BindGlobalsForTranslucent(cmd, atmosData, null);
             }
         }
 

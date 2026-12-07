@@ -1,5 +1,5 @@
 // @vivid-base "Packages/com.vivid.render-pipelines/Shaders/Material/Templates/SubstrateOpaque.slab.template"
-// @vivid-wpo-padding _WindPrimaryAmplitude + _WindFlutterAmplitude + 0.02
+// @vivid-wpo-padding _WindPrimaryAmplitude * 2.5 + _WindFlutterAmplitude + 0.04
 //
 // VividRP Two-Sided Foliage Material (.slab.shader, Dual-Target: Raster + GPUDriven VisibilityBuffer).
 // Aligns with Unreal Engine 5 Two-Sided Foliage shading model via frozen Substrate ABI v1
@@ -62,6 +62,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [Sub(FoliageShaping)] _ColorVariationScale("World Variation Scale (1/m)", Range(0.05, 5.0)) = 0.65
 
         [Main(FoliageWind, _, on, off)] _FoliageWind("Dual-Frequency Wind WPO", Float) = 1
+        [Sub(FoliageWind)] _WorldWindInfluence("World Wind Influence (VividWindSystem)", Range(0.0, 2.0)) = 1.0
         [Sub(FoliageWind)] _WindDirection("Wind Direction (XZ)", Vector) = (1.0, 0.0, 0.35, 0.0)
         [Sub(FoliageWind)] _WindStrength("Wind Strength", Range(0.0, 2.0)) = 0.35
         [Sub(FoliageWind)] _WindPrimaryAmplitude("Primary Sway Amplitude (m)", Range(0.0, 0.25)) = 0.020
@@ -116,6 +117,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float4 _FuzzColor;
     float _ColorVariationStrength;
     float _ColorVariationScale;
+    float _WorldWindInfluence;
     float4 _WindDirection;
     float _WindStrength;
     float _WindPrimaryAmplitude;
@@ -142,15 +144,17 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     // @vivid-textures-end
 
     // @vivid-vertex-begin
+    #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
     #define VIVID_SLAB_HAS_VERTEX_OFFSET 1
     #define VIVID_SLAB_HAS_PREV_VERTEX_OFFSET 1
 
     float3 VividEvaluateFoliageWindOffset(const VividSlabVertexContext ctx, float timeSeconds)
     {
         float windStrength = max(VIVID_SLAB_PARAM(ctx, _WindStrength), 0.0f);
+        float worldWindInfluence = max(VIVID_SLAB_PARAM(ctx, _WorldWindInfluence), 0.0f);
         float primaryAmp = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryAmplitude), 0.0f);
         float flutterAmp = max(VIVID_SLAB_PARAM(ctx, _WindFlutterAmplitude), 0.0f);
-        if (windStrength <= 1e-4f || (primaryAmp <= 1e-5f && flutterAmp <= 1e-5f))
+        if ((windStrength <= 1e-4f && worldWindInfluence <= 1e-4f) || (primaryAmp <= 1e-5f && flutterAmp <= 1e-5f))
             return 0.0f.xxx;
 
         float wpoFade = VividComputeWpoDistanceFade(ctx.instancePositionWS, VIVID_SLAB_PARAM(ctx, _WpoDisableDistance));
@@ -159,18 +163,53 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         if (wpoFade <= 1e-4f)
             return 0.0f.xxx;
 
+        // Sample unified scene-wide VividWindSystem (L0 Analytic + L1 2-Cascade 3D Clipmap with GlobalSDF deflection)
+        float3 worldWindVel = worldWindInfluence > 1e-4f
+            ? VividSampleWindVelocityWS(ctx.positionWS)
+            : 0.0f.xxx;
+        float worldWindSpeed = length(worldWindVel);
+        bool hasWorldWind = worldWindInfluence > 1e-4f && worldWindSpeed > 1e-4f;
+
         float3 rawWindDir = VIVID_SLAB_PARAM(ctx, _WindDirection).xyz;
         float2 windXZ = rawWindDir.xz;
         float windLenSq = dot(windXZ, windXZ);
         float3 windDir = windLenSq > 1e-6f
             ? float3(windXZ.x, 0.0f, windXZ.y) * rsqrt(windLenSq)
             : float3(1.0f, 0.0f, 0.0f);
+
+        if (hasWorldWind)
+        {
+            float2 wwXZ = worldWindVel.xz;
+            float wwLenSq = dot(wwXZ, wwXZ);
+            if (wwLenSq > 1e-6f)
+            {
+                float3 wwDir = float3(wwXZ.x, 0.0f, wwXZ.y) * rsqrt(wwLenSq);
+                float dirBlend = saturate(worldWindSpeed * 0.25f * worldWindInfluence);
+                windDir = SafeNormalize(lerp(windDir, wwDir, dirBlend));
+            }
+        }
         float3 windRight = float3(-windDir.z, 0.0f, windDir.x);
 
         // Softly anchor plant roots near local Y == 0 while preserving sway on hanging/centered foliage.
         float anchorHeight = max(VIVID_SLAB_PARAM(ctx, _WindHeightAttenuation), 0.0f);
         float heightRatio = anchorHeight > 1e-4f ? saturate(abs(ctx.positionOS.y) / anchorHeight) : 1.0f;
         float heightWeight = lerp(0.15f, 1.0f, heightRatio * heightRatio);
+
+        float worldSpeedFactor = hasWorldWind
+            ? (1.0f - exp(-worldWindSpeed * 0.14f * worldWindInfluence))
+            : 0.0f;
+        float effectiveStrength = windStrength + worldSpeedFactor * 1.25f;
+        if (effectiveStrength <= 1e-4f)
+            return 0.0f.xxx;
+
+        // Soft-saturated steady 3D bend along local VividWindSystem vector (responds to GlobalWind + LocalWindZones + SDF wake)
+        float3 worldBendOffset = 0.0f.xxx;
+        if (hasWorldWind)
+        {
+            float3 windUnit3D = worldWindVel / worldWindSpeed;
+            float bendMag = primaryAmp * 1.35f * worldSpeedFactor * heightWeight;
+            worldBendOffset = windUnit3D * bendMag;
+        }
 
         // 1. Low-frequency traveling canopy gust sway
         float primaryFreq = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryFrequency), 0.05f);
@@ -190,7 +229,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float3 flutterDir = SafeNormalize(ctx.normalWS + windRight * 0.35f + float3(0.0f, 0.25f, 0.0f));
         float3 flutterOffset = flutterDir * (flutterWave * flutterAmp * (0.40f + 0.60f * heightWeight));
 
-        return (primaryOffset + flutterOffset) * (windStrength * wpoFade);
+        return ((primaryOffset + flutterOffset) * effectiveStrength + worldBendOffset) * wpoFade;
     }
 
     float3 VividSlabEvaluateVertexOffset(const VividSlabVertexContext ctx)

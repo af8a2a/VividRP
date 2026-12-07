@@ -364,6 +364,7 @@ namespace VividRP.Runtime
                 using (s_PrepareFrameMarker.Auto())
                 {
                     PassRecorder.PrepareFrame(graphAsset, cmdBuffer);
+                    VividWindSystem.BindGlobals(cmdBuffer);
                 }
 
                 preparedVirtualTextureFeedback = true;

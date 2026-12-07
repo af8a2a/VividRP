@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
 using VividRP.Runtime.GPUDriven.Meshlets;
 
 namespace VividRP.Runtime
@@ -61,6 +62,11 @@ namespace VividRP.Runtime
         private static RenderTexture s_NearB;
         private static RenderTexture s_FarA;
         private static RenderTexture s_FarB;
+        private static RTHandle s_NearAHandle;
+        private static RTHandle s_NearBHandle;
+        private static RTHandle s_FarAHandle;
+        private static RTHandle s_FarBHandle;
+        private static RTHandle s_FallbackZero3DHandle;
         private static int s_PingPongIndex;
         private static bool s_HasValidHistory;
 
@@ -70,6 +76,8 @@ namespace VividRP.Runtime
         private static Vector3 s_FarPrevCenter;
 
         private static GraphicsBuffer s_LocalZonesBuffer;
+        private static GraphicsBuffer s_WindConstantBuffer;
+        private static readonly VividWindCB[] s_WindCbUploadScratch = new VividWindCB[1];
         private static GraphicsBuffer s_FallbackGlobalSdfPagesBuffer;
         private static Texture3D s_FallbackZero3D;
         private static Texture3D s_FallbackSdf3D;
@@ -81,9 +89,28 @@ namespace VividRP.Runtime
         private static VividWindCB s_LastPublishedCB;
 
         public static bool IsReady => s_WindCompute != null && s_UpdateCascadeKernel >= 0;
+        public static float SimTime => s_SimTime;
 
         public static RenderTexture CurrentNearClipmap => (s_PingPongIndex & 1) == 0 ? s_NearA : s_NearB;
         public static RenderTexture CurrentFarClipmap => (s_PingPongIndex & 1) == 0 ? s_FarA : s_FarB;
+        public static RTHandle ActiveNearClipmapRTHandle
+        {
+            get
+            {
+                EnsureSharedResources();
+                var h = (s_PingPongIndex & 1) == 0 ? s_NearAHandle : s_NearBHandle;
+                return h != null ? h : s_FallbackZero3DHandle;
+            }
+        }
+        public static RTHandle ActiveFarClipmapRTHandle
+        {
+            get
+            {
+                EnsureSharedResources();
+                var h = (s_PingPongIndex & 1) == 0 ? s_FarAHandle : s_FarBHandle;
+                return h != null ? h : s_FallbackZero3DHandle;
+            }
+        }
         private static RenderTexture NextNearClipmap => (s_PingPongIndex & 1) == 0 ? s_NearB : s_NearA;
         private static RenderTexture NextFarClipmap => (s_PingPongIndex & 1) == 0 ? s_FarB : s_FarA;
 
@@ -109,12 +136,18 @@ namespace VividRP.Runtime
 
         public static void Deinitialize()
         {
+            ReleaseRTHandle(ref s_NearAHandle);
+            ReleaseRTHandle(ref s_NearBHandle);
+            ReleaseRTHandle(ref s_FarAHandle);
+            ReleaseRTHandle(ref s_FarBHandle);
+            ReleaseRTHandle(ref s_FallbackZero3DHandle);
             DestroyRT(ref s_NearA);
             DestroyRT(ref s_NearB);
             DestroyRT(ref s_FarA);
             DestroyRT(ref s_FarB);
 
             ReleaseBuffer(ref s_LocalZonesBuffer);
+            ReleaseBuffer(ref s_WindConstantBuffer);
             ReleaseBuffer(ref s_FallbackGlobalSdfPagesBuffer);
 
             if (s_FallbackZero3D != null) { CoreUtils.Destroy(s_FallbackZero3D); s_FallbackZero3D = null; }
@@ -170,6 +203,7 @@ namespace VividRP.Runtime
                 return;
 
             EnsureSharedResources();
+            SyncWindConstantBuffer();
             ConstantBuffer.PushGlobal(cmd, s_LastPublishedCB, WindCBId);
             cmd.SetGlobalBuffer(LocalWindZonesId, s_LocalZonesBuffer);
             cmd.SetGlobalTexture(WindClipmapNearId, CurrentNearClipmap != null ? (Texture)CurrentNearClipmap : s_FallbackZero3D);
@@ -186,10 +220,43 @@ namespace VividRP.Runtime
                 return;
 
             EnsureSharedResources();
+            SyncWindConstantBuffer();
             ConstantBuffer.Push(cmd, s_LastPublishedCB, shader, WindCBId);
             cmd.SetComputeBufferParam(shader, kernel, LocalWindZonesId, s_LocalZonesBuffer);
             cmd.SetComputeTextureParam(shader, kernel, WindClipmapNearId, CurrentNearClipmap != null ? (Texture)CurrentNearClipmap : s_FallbackZero3D);
             cmd.SetComputeTextureParam(shader, kernel, WindClipmapFarId, CurrentFarClipmap != null ? (Texture)CurrentFarClipmap : s_FallbackZero3D);
+        }
+
+        /// <summary>
+        /// RenderGraph <see cref="ComputeCommandBuffer"/> overload of <see cref="BindToCompute(CommandBuffer, ComputeShader, int)"/>
+        /// for async-compute-capable RenderGraph passes (e.g. <c>StrandHairVisibilityPass</c>).
+        /// </summary>
+        public static void BindToCompute(
+            ComputeCommandBuffer cmd,
+            ComputeShader shader,
+            int kernel,
+            TextureHandle nearClipmap,
+            TextureHandle farClipmap)
+        {
+            if (cmd == null || shader == null || kernel < 0)
+                return;
+
+            EnsureSharedResources();
+            SyncWindConstantBuffer();
+            cmd.SetComputeConstantBufferParam(shader, WindCBId, s_WindConstantBuffer, 0, VividWindCB.Stride);
+            cmd.SetComputeBufferParam(shader, kernel, LocalWindZonesId, s_LocalZonesBuffer);
+            if (nearClipmap.IsValid())
+                cmd.SetComputeTextureParam(shader, kernel, WindClipmapNearId, nearClipmap);
+            if (farClipmap.IsValid())
+                cmd.SetComputeTextureParam(shader, kernel, WindClipmapFarId, farClipmap);
+        }
+
+        private static void SyncWindConstantBuffer()
+        {
+            if (s_WindConstantBuffer == null || !s_WindConstantBuffer.IsValid())
+                return;
+            s_WindCbUploadScratch[0] = s_LastPublishedCB;
+            s_WindConstantBuffer.SetData(s_WindCbUploadScratch);
         }
 
         /// <summary>
@@ -548,6 +615,10 @@ namespace VividRP.Runtime
                 return;
             }
 
+            ReleaseRTHandle(ref s_NearAHandle);
+            ReleaseRTHandle(ref s_NearBHandle);
+            ReleaseRTHandle(ref s_FarAHandle);
+            ReleaseRTHandle(ref s_FarBHandle);
             DestroyRT(ref s_NearA);
             DestroyRT(ref s_NearB);
             DestroyRT(ref s_FarA);
@@ -557,6 +628,10 @@ namespace VividRP.Runtime
             s_NearB = Create3D(ClipmapResolution, "VividWindClipmapNearB");
             s_FarA = Create3D(ClipmapResolution, "VividWindClipmapFarA");
             s_FarB = Create3D(ClipmapResolution, "VividWindClipmapFarB");
+            s_NearAHandle = RTHandles.Alloc(s_NearA);
+            s_NearBHandle = RTHandles.Alloc(s_NearB);
+            s_FarAHandle = RTHandles.Alloc(s_FarA);
+            s_FarBHandle = RTHandles.Alloc(s_FarB);
             s_PingPongIndex = 0;
             s_HasValidHistory = false;
         }
@@ -569,6 +644,15 @@ namespace VividRP.Runtime
                 s_LocalZonesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxLocalZones, VividLocalWindZoneGpuData.Stride)
                 {
                     name = "VividLocalWindZones"
+                };
+            }
+
+            if (s_WindConstantBuffer == null || !s_WindConstantBuffer.IsValid())
+            {
+                ReleaseBuffer(ref s_WindConstantBuffer);
+                s_WindConstantBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Constant, 1, VividWindCB.Stride)
+                {
+                    name = "VividWindCBBuffer"
                 };
             }
 
@@ -591,6 +675,12 @@ namespace VividRP.Runtime
                 };
                 s_FallbackZero3D.SetPixel(0, 0, 0, Color.clear);
                 s_FallbackZero3D.Apply(false, true);
+                ReleaseRTHandle(ref s_FallbackZero3DHandle);
+                s_FallbackZero3DHandle = RTHandles.Alloc(s_FallbackZero3D);
+            }
+            else if (s_FallbackZero3DHandle == null)
+            {
+                s_FallbackZero3DHandle = RTHandles.Alloc(s_FallbackZero3D);
             }
 
             if (s_FallbackSdf3D == null)
@@ -622,6 +712,15 @@ namespace VividRP.Runtime
             };
             rt.Create();
             return rt;
+        }
+
+        private static void ReleaseRTHandle(ref RTHandle handle)
+        {
+            if (handle != null)
+            {
+                handle.Release();
+                handle = null;
+            }
         }
 
         private static void DestroyRT(ref RenderTexture rt)

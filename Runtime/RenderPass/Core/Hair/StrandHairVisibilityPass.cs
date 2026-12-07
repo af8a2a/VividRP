@@ -71,6 +71,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int DepthRangeNearId = Shader.PropertyToID("_HairDepthRangeNear");
         private static readonly int DepthRangeInvSpanId = Shader.PropertyToID("_HairDepthRangeInvSpan");
         private static readonly int NearClipPlaneId = Shader.PropertyToID("_HairNearClipPlane");
+        private static readonly int WindParamsId = Shader.PropertyToID("_HairWindParams");
+        private static readonly int WindTimeAndFreqId = Shader.PropertyToID("_HairWindTimeAndFreq");
 
         [RenderGraphResource(Name = "Depth", Access = AccessFlags.Read)]
         private RenderGraphTexture m_DepthTexture;
@@ -110,6 +112,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_DepthTiles32x32X;
         private int m_DepthTiles32x32Y;
         private readonly int[] m_DepthTileCounts = new int[4];
+        private TextureHandle m_WindNearHandle;
+        private TextureHandle m_WindFarHandle;
 
         public StrandHairVisibilityPass()
         {
@@ -247,8 +251,17 @@ namespace VividRP.Runtime.RenderPass.Core
             m_FarthestDepth8x8Buffer = m_GpuPool.EnsureFarthestDepth8x8Buffer(m_DepthTiles8x8X * m_DepthTiles8x8Y);
             m_FarthestDepth32x32Buffer = m_GpuPool.EnsureFarthestDepth32x32Buffer(m_DepthTiles32x32X * m_DepthTiles32x32Y);
 
+            m_WindNearHandle = TextureHandle.nullHandle;
+            m_WindFarHandle = TextureHandle.nullHandle;
             if (!PassRecorder.IsPassTextureImportActive)
                 return;
+
+            var windNearRt = VividWindSystem.ActiveNearClipmapRTHandle;
+            if (windNearRt != null)
+                m_WindNearHandle = PassRecorder.ImportTextureForPass(this, windNearRt, AccessFlags.Read);
+            var windFarRt = VividWindSystem.ActiveFarClipmapRTHandle;
+            if (windFarRt != null)
+                m_WindFarHandle = PassRecorder.ImportTextureForPass(this, windFarRt, AccessFlags.Read);
 
             if (m_FrameData.VisAtlasBuffer != null && m_FrameData.VisAtlasBuffer.IsValid())
             {
@@ -402,7 +415,21 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.SetComputeFloatParam(m_Compute, DepthRangeNearId, alloc.DepthRangeNear);
                     cmd.SetComputeFloatParam(m_Compute, DepthRangeInvSpanId, alloc.DepthRangeInvSpan);
 
-                    // 2a. Transform vertices to clip-space + world-space caches
+                    // 2a. Transform vertices to clip-space + world-space caches (with unified VividWindSystem coupling)
+                    VividWindSystem.BindToCompute(cmd, m_Compute, m_TransformVerticesKernel, m_WindNearHandle, m_WindFarHandle);
+                    var wind = entry.Wind;
+                    cmd.SetComputeVectorParam(
+                        m_Compute,
+                        WindParamsId,
+                        new Vector4(
+                            Mathf.Max(0.0f, wind.WindInfluence),
+                            Mathf.Max(0.0f, wind.MaxDisplacementMeters),
+                            Mathf.Clamp(wind.Stiffness, 0.2f, 4.0f),
+                            Mathf.Max(0.0f, wind.FlutterAmplitude)));
+                    cmd.SetComputeVectorParam(
+                        m_Compute,
+                        WindTimeAndFreqId,
+                        new Vector4(VividWindSystem.SimTime, Mathf.Max(0.5f, wind.FlutterFrequency), 0.0f, 0.0f));
                     cmd.SetComputeBufferParam(m_Compute, m_TransformVerticesKernel, RestVerticesId, gpuRes.RestVertexBuffer);
                     cmd.SetComputeBufferParam(m_Compute, m_TransformVerticesKernel, PostTransformClipId, slot.PostTransformClipBuffer);
                     cmd.SetComputeBufferParam(m_Compute, m_TransformVerticesKernel, WorldPosRadiusId, slot.WorldPosRadiusBuffer);

@@ -717,7 +717,20 @@ void ShadeHairVertex(uint vIdx)
     HairGroomRestVertex rv = _HairRestVertices[vIdx];
     float3 posWS = _HairWorldPosRadius[vIdx].xyz;
     float4 clipPos = _HairPostTransformClip[vIdx];
+    float curStrandU = VividHairUnpackStrandU(rv.packedAttrs);
     float3 tangentWS = VividHairSafeNormalize(mul((float3x3)_HairLocalToWorld, rv.tangentOS), float3(0.0f, 1.0f, 0.0f));
+    if (vIdx + 1u < _HairVertexCount && VividHairUnpackStrandU(_HairRestVertices[vIdx + 1u].packedAttrs) > curStrandU + 1e-4f)
+    {
+        float3 segDelta = _HairWorldPosRadius[vIdx + 1u].xyz - posWS;
+        if (dot(segDelta, segDelta) > 1e-10f)
+            tangentWS = normalize(segDelta);
+    }
+    else if (vIdx > 0u && VividHairUnpackStrandU(_HairRestVertices[vIdx - 1u].packedAttrs) < curStrandU - 1e-4f)
+    {
+        float3 segDelta = posWS - _HairWorldPosRadius[vIdx - 1u].xyz;
+        if (dot(segDelta, segDelta) > 1e-10f)
+            tangentWS = normalize(segDelta);
+    }
     float3 viewDirWS = VividHairSafeNormalize(_HairCameraPosWS - posWS, float3(0.0f, 0.0f, 1.0f));
     float3 geomNormalWS = VividHairSafeNormalize(posWS - _HairBoundsCenterWS, float3(0.0f, 1.0f, 0.0f));
     float3 cylNormalWS = VividComputeHairCylinderNormal(tangentWS, viewDirWS, geomNormalWS);

@@ -34,6 +34,9 @@ namespace VividRP.Runtime
         [Header("Unified Hair Shading")]
         [SerializeField] private HairGroomShadingParameters m_Shading = HairGroomShadingParameters.CreateDefault();
 
+        [Header("Wind Coupling (VividWindSystem)")]
+        [SerializeField] private HairGroomWindParameters m_Wind = HairGroomWindParameters.CreateDefault();
+
         [Header("Reference Path Tracing (DXR DOTS Proxy)")]
         [SerializeField] private bool m_EnablePathTracingDotsProxy = true;
         [SerializeField] private Material m_PathTracingMaterial;
@@ -86,6 +89,12 @@ namespace VividRP.Runtime
                 m_Shading = value;
                 SyncPathTracingMaterial();
             }
+        }
+
+        public HairGroomWindParameters Wind
+        {
+            get => m_Wind;
+            set => m_Wind = value;
         }
 
         public bool EnablePathTracingDotsProxy
@@ -144,6 +153,11 @@ namespace VividRP.Runtime
             m_Shading.AzimuthalRoughness = Mathf.Clamp(m_Shading.AzimuthalRoughness, 0.05f, 1.0f);
             m_Shading.Ior = Mathf.Clamp(m_Shading.Ior, 1.2f, 2.0f);
             m_Shading.CuticleAngleDegrees = Mathf.Clamp(m_Shading.CuticleAngleDegrees, 0.0f, 10.0f);
+            m_Wind.WindInfluence = Mathf.Clamp(m_Wind.WindInfluence, 0.0f, 3.0f);
+            m_Wind.MaxDisplacementMeters = Mathf.Clamp(m_Wind.MaxDisplacementMeters, 0.0f, 0.5f);
+            m_Wind.Stiffness = Mathf.Clamp(m_Wind.Stiffness, 0.2f, 4.0f);
+            m_Wind.FlutterAmplitude = Mathf.Clamp(m_Wind.FlutterAmplitude, 0.0f, 0.1f);
+            m_Wind.FlutterFrequency = Mathf.Clamp(m_Wind.FlutterFrequency, 0.5f, 16.0f);
             m_DotsDirty = true;
         }
 

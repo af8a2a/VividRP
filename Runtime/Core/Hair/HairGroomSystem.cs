@@ -50,6 +50,32 @@ namespace VividRP.Runtime
     }
 
     /// <summary>
+    /// Wind coupling parameters driving real-time GPU strand displacement from <see cref="VividWindSystem"/>.
+    /// Scalp roots (<c>strandU == 0</c>) remain strictly pinned while tips bend and flutter along the 3D wind field.
+    /// </summary>
+    [Serializable]
+    public struct HairGroomWindParameters
+    {
+        [Range(0.0f, 3.0f)] public float WindInfluence;
+        [Range(0.0f, 0.5f)] public float MaxDisplacementMeters;
+        [Range(0.2f, 4.0f)] public float Stiffness;
+        [Range(0.0f, 0.1f)] public float FlutterAmplitude;
+        [Range(0.5f, 16.0f)] public float FlutterFrequency;
+
+        public static HairGroomWindParameters CreateDefault()
+        {
+            return new HairGroomWindParameters
+            {
+                WindInfluence = 1.0f,
+                MaxDisplacementMeters = 0.15f,
+                Stiffness = 1.0f,
+                FlutterAmplitude = 0.015f,
+                FlutterFrequency = 5.5f,
+            };
+        }
+    }
+
+    /// <summary>
     /// Zero-allocation snapshot of one active strand groom submitted to the render graph.
     /// </summary>
     public readonly struct HairGroomRenderEntry
@@ -61,6 +87,7 @@ namespace VividRP.Runtime
         public readonly float RadiusScale;
         public readonly int ActiveStrandLimit;
         public readonly HairGroomShadingParameters Shading;
+        public readonly HairGroomWindParameters Wind;
 
         public HairGroomRenderEntry(
             HairGroomRenderer renderer,
@@ -70,6 +97,19 @@ namespace VividRP.Runtime
             float radiusScale,
             int activeStrandLimit,
             in HairGroomShadingParameters shading)
+            : this(renderer, asset, localToWorld, worldBounds, radiusScale, activeStrandLimit, shading, HairGroomWindParameters.CreateDefault())
+        {
+        }
+
+        public HairGroomRenderEntry(
+            HairGroomRenderer renderer,
+            HairGroomAsset asset,
+            Matrix4x4 localToWorld,
+            Bounds worldBounds,
+            float radiusScale,
+            int activeStrandLimit,
+            in HairGroomShadingParameters shading,
+            in HairGroomWindParameters wind)
         {
             Renderer = renderer;
             Asset = asset;
@@ -78,6 +118,7 @@ namespace VividRP.Runtime
             RadiusScale = radiusScale;
             ActiveStrandLimit = activeStrandLimit;
             Shading = shading;
+            Wind = wind;
         }
     }
 
@@ -152,6 +193,13 @@ namespace VividRP.Runtime
 
                 var localToWorld = renderer.transform.localToWorldMatrix;
                 var worldBounds = TransformBounds(asset.Bounds, localToWorld);
+                var wind = renderer.Wind;
+                if (wind.WindInfluence > 1e-4f && VividWindSceneRegistry.HasAnyWind)
+                {
+                    float pad = Mathf.Max(0.0f, wind.MaxDisplacementMeters + wind.FlutterAmplitude);
+                    if (pad > 1e-4f)
+                        worldBounds.Expand(pad * 2.0f);
+                }
                 destination.Add(new HairGroomRenderEntry(
                     renderer,
                     asset,
@@ -159,7 +207,8 @@ namespace VividRP.Runtime
                     worldBounds,
                     renderer.RadiusScale,
                     renderer.ActiveStrandLimit,
-                    renderer.Shading));
+                    renderer.Shading,
+                    wind));
             }
 
             return destination.Count;

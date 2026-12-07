@@ -43,7 +43,7 @@ namespace VividRP.Editor
                     EditorGUILayout.LabelField("World Bounds", $"{worldSize.x:F2} x {worldSize.y:F2} x {worldSize.z:F2} m");
                     EditorGUILayout.LabelField(
                         "GPU Tile Pool",
-                        $"{VividSparseVolumeStreamingManager.ResidentBrickCount} / {VividSparseVolumeStreamingManager.UsablePoolBricks} bricks  ({VividSparseVolumeStreamingManager.ResidentFrameCount} resident frames, {VividSparseVolumeStreamingManager.TotalDiskBytesRead / (1024.0f * 1024.0f):F2} MB read)");
+                        $"{VividSparseVolumeStreamingManager.ResidentBrickCount} / {VividSparseVolumeStreamingManager.UsablePoolBricks} bricks  ({VividSparseVolumeStreamingManager.ResidentFrameCount} frames, Sync {VividSparseVolumeStreamingManager.TotalSyncDiskBytesRead / (1024.0f * 1024.0f):F2} / Async {VividSparseVolumeStreamingManager.TotalAsyncDiskBytesRead / (1024.0f * 1024.0f):F2} MB)");
 
                     if (asset.frameCount > 1)
                     {

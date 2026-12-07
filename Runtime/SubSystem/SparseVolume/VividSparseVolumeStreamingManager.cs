@@ -219,7 +219,9 @@ namespace VividRP.Runtime
         private static readonly int[] s_PerMipCountScratch = new int[VividSparseVolumeFormat.MaxMipLevels];
         private static readonly int[] s_PerMipFirstScratch = new int[VividSparseVolumeFormat.MaxMipLevels];
         private static readonly int[] s_PerMipLastScratch = new int[VividSparseVolumeFormat.MaxMipLevels];
-        private static long s_TotalDiskBytesRead;
+        private static long s_TotalSyncDiskBytesRead;
+        private static long s_TotalAsyncDiskBytesRead;
+        private static long s_TotalAsyncUpgradesCompleted;
         private static long s_TotalBricksUploaded;
         private static long s_TotalMipTrims;
 
@@ -286,13 +288,18 @@ namespace VividRP.Runtime
         public static int ResidentBrickCount => s_Initialized ? Mathf.Max(UsablePoolBricks - s_FreePoolIndices.Count, 0) : 0;
         public static int ResidentFrameCount => s_ResidentFrames.Count;
         public static RenderTexture PhysicalTilePool => s_PhysicalTilePool;
-        public static long TotalDiskBytesRead => s_TotalDiskBytesRead;
+        public static long TotalSyncDiskBytesRead => s_TotalSyncDiskBytesRead;
+        public static long TotalAsyncDiskBytesRead => s_TotalAsyncDiskBytesRead;
+        public static long TotalDiskBytesRead => s_TotalSyncDiskBytesRead + s_TotalAsyncDiskBytesRead;
+        public static long TotalAsyncUpgradesCompleted => s_TotalAsyncUpgradesCompleted;
         public static long TotalBricksUploaded => s_TotalBricksUploaded;
         public static long TotalMipTrims => s_TotalMipTrims;
 
         public static void ResetTelemetry()
         {
-            s_TotalDiskBytesRead = 0;
+            s_TotalSyncDiskBytesRead = 0;
+            s_TotalAsyncDiskBytesRead = 0;
+            s_TotalAsyncUpgradesCompleted = 0;
             s_TotalBricksUploaded = 0;
             s_TotalMipTrims = 0;
         }
@@ -481,14 +488,17 @@ namespace VividRP.Runtime
             out SvtRenderBinding binding,
             bool allowSyncLoad = true)
         {
-            return TryPrepareRenderBinding(cmd, component, requestedMinMip: 0, out binding, allowSyncLoad);
+            return TryPrepareRenderBinding(cmd, component, requestedMinMip: 0, out binding, allowSyncLoad, allowSyncUpgrade: false);
         }
 
         /// <summary>
-        /// Demand-driven partial-Mip streaming entrypoint: loads only Mip levels in
-        /// <c>[requestedMinMip .. HighestMipLevel]</c> (coarsest through target Mip), incrementally upgrades
-        /// resident frames when the camera moves closer, schedules async prefetch at the active Mip demand,
-        /// and updates per-component dual <c>R32_UInt</c> page tables when residency or frame indices change.
+        /// Demand-driven partial-Mip streaming entrypoint:
+        ///   - Cold cache miss: controlled by <paramref name="allowSyncLoad"/> (default <c>true</c>) so Frame 0
+        ///     and timeline scrubbing never drop out blank.
+        ///   - Already-resident frame zooming closer (<c>requestedMinMip &lt; ResidentMinMip</c>): controlled by
+        ///     <paramref name="allowSyncUpgrade"/> (default <c>false</c>) so the main thread never stalls on disk
+        ///     I/O when approaching a volume; finer Mips stream asynchronously on a background worker while the
+        ///     GPU continues rendering the resident coarser Mip cleanly.
         /// Zero managed allocations on steady-state cache hits.
         /// </summary>
         public static bool TryPrepareRenderBinding(
@@ -497,6 +507,7 @@ namespace VividRP.Runtime
             int requestedMinMip,
             out SvtRenderBinding binding,
             bool allowSyncLoad = true,
+            bool allowSyncUpgrade = false,
             int frameClock = -1)
         {
             binding = default;
@@ -534,7 +545,7 @@ namespace VividRP.Runtime
             bool needFrameB = frameB != frameA && blendAlpha > 1e-4f;
 
             // 2. Ensure Frame A is resident at [clampedTargetMip .. highestMipLevel]
-            var entryA = EnsureFrameResident(cmd, assetId, streamState, frameA, clampedTargetMip, currentFrame, allowSyncLoad);
+            var entryA = EnsureFrameResident(cmd, assetId, streamState, frameA, clampedTargetMip, currentFrame, allowSyncLoad, allowSyncUpgrade);
             if (entryA == null)
                 return false;
 
@@ -542,7 +553,7 @@ namespace VividRP.Runtime
             ResidentFrameEntry entryB = null;
             if (needFrameB)
             {
-                entryB = EnsureFrameResident(cmd, assetId, streamState, frameB, clampedTargetMip, currentFrame, allowSyncLoad);
+                entryB = EnsureFrameResident(cmd, assetId, streamState, frameB, clampedTargetMip, currentFrame, allowSyncLoad, allowSyncUpgrade);
                 if (entryB == null)
                 {
                     needFrameB = false;
@@ -642,7 +653,8 @@ namespace VividRP.Runtime
             int frameIndex,
             int requestedMinMip,
             int currentFrame,
-            bool allowSyncLoad)
+            bool allowSyncLoad,
+            bool allowSyncUpgrade)
         {
             var key = new FrameCacheKey(assetId, frameIndex);
             int mipLevelCount = Mathf.Clamp(streamState.MipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
@@ -667,8 +679,9 @@ namespace VividRP.Runtime
                 }
 
                 // Need finer mips [requestedMinMip .. existing.ResidentMinMip - 1] (incremental upgrade!)
+                // Default allowSyncUpgrade=false keeps main thread stall-free while rendering existing coarse mip.
                 int upgradeMaxMip = existing.ResidentMinMip - 1;
-                if (!allowSyncLoad)
+                if (!allowSyncUpgrade)
                 {
                     QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, upgradeMaxMip);
                     return existing; // Safe: caller clamps sampling to ResidentMinMipLevel until upgrade finishes
@@ -690,7 +703,7 @@ namespace VividRP.Runtime
                         out int upgradeBricks,
                         out int upgradeDiskBytes))
                 {
-                    s_TotalDiskBytesRead += upgradeDiskBytes;
+                    s_TotalSyncDiskBytesRead += upgradeDiskBytes;
                     CommitMipsToTilePool(
                         cmd,
                         key,
@@ -731,7 +744,7 @@ namespace VividRP.Runtime
                 return null;
             }
 
-            s_TotalDiskBytesRead += diskBytesRead;
+            s_TotalSyncDiskBytesRead += diskBytesRead;
             var committed = CommitMipsToTilePool(
                 cmd,
                 key,
@@ -1137,7 +1150,8 @@ namespace VividRP.Runtime
 
                 if (slot.State == 2)
                 {
-                    s_TotalDiskBytesRead += slot.DiskBytesRead;
+                    bool wasUpgrade = s_ResidentFrames.ContainsKey(slot.Key);
+                    s_TotalAsyncDiskBytesRead += slot.DiskBytesRead;
                     CommitMipsToTilePool(
                         cmd,
                         slot.Key,
@@ -1148,6 +1162,8 @@ namespace VividRP.Runtime
                         slot.BrickVoxels,
                         slot.ActiveBrickCount,
                         currentFrame);
+                    if (wasUpgrade)
+                        s_TotalAsyncUpgradesCompleted++;
                     slot.State = 0;
                 }
                 else if (slot.State == 3)

@@ -554,7 +554,8 @@ namespace VividRP.Runtime
             Vector3 dirLightToLightWS,
             Color dirLightColorLinear,
             int frameIndex = 0,
-            bool allowSyncLoad = true)
+            bool allowSyncLoad = true,
+            bool allowSyncUpgrade = false)
         {
             if (cmd == null || sparseVolumes == null || sparseVolumes.Count == 0 || colorTarget == null)
                 return false;
@@ -603,6 +604,7 @@ namespace VividRP.Runtime
                 bindFallbackAmbientProbe: true,
                 smokeData: null,
                 allowSyncLoad: allowSyncLoad,
+                allowSyncUpgrade: allowSyncUpgrade,
                 svtFrameClock: frameIndex);
 
             return true;
@@ -638,6 +640,7 @@ namespace VividRP.Runtime
             bool bindFallbackAmbientProbe,
             VividFluidSmokeFrameData smokeData,
             bool allowSyncLoad = true,
+            bool allowSyncUpgrade = false,
             int svtFrameClock = -1)
         {
             // Collect and sort contributing simulated volumes FRONT-TO-BACK (zero-alloc insertion sort).
@@ -717,7 +720,7 @@ namespace VividRP.Runtime
                         requestedMinMip = Mathf.Clamp(Mathf.FloorToInt(desiredLod), 0, highestMip);
                     }
 
-                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, requestedMinMip, out var svtBinding, allowSyncLoad: allowSyncLoad, frameClock: svtFrameClock) || !svtBinding.Valid)
+                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, requestedMinMip, out var svtBinding, allowSyncLoad: allowSyncLoad, allowSyncUpgrade: allowSyncUpgrade, frameClock: svtFrameClock) || !svtBinding.Valid)
                         continue;
 
                     sv.LastRequestedMinMip = svtBinding.RequestedMinMipLevel;

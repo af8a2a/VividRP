@@ -422,19 +422,19 @@ namespace VividRP.Editor
             }
 
             uint frameTableOffset = VividSparseVolumeFormat.HeaderSizeBytes;
-            long firstPayloadOffset = frameTableOffset + (long)frameCount * VividSparseVolumeFormat.FrameEntrySizeBytes;
+            long mipTableOffset = frameTableOffset + (long)frameCount * VividSparseVolumeFormat.FrameEntrySizeBytes;
+            long firstPayloadOffset = mipTableOffset + (long)frameCount * mipLevelCount * VividSparseVolumeFormat.MipSliceEntrySizeBytes;
+            var mipSlices = new VividSparseVolumeFormat.MipSliceEntry[frameCount * mipLevelCount];
 
             using (var fs = new FileStream(streamFullPath, FileMode.Create, FileAccess.Write, FileShare.None))
             using (var bw = new BinaryWriter(fs))
             {
-                // Reserve space for header + directory
+                // Reserve space for header + frame directory + per-mip slice table
                 fs.Seek(firstPayloadOffset, SeekOrigin.Begin);
 
                 for (int f = 0; f < frameCount; f++)
                 {
                     var sampler = frameSamplerFactory(f);
-                    activePageCoords.Clear();
-                    brickVoxels.Clear();
 
                     // 1. Populate Mip 0 dense working grid once
                     var res0 = mipRes[0];
@@ -458,10 +458,19 @@ namespace VividRP.Editor
                         DownsampleBox2x2x2(mipData[m - 1], mipRes[m - 1], mipData[m], mipRes[m]);
                     }
 
-                    // 3. Extract sparse 18x18x18 padded bricks for every mip level
+                    // 3. Extract and write sparse 18x18x18 padded bricks per mip in COARSEST-TO-FINEST order
+                    //    so demand-driven readers can fetch [Mip Coarsest .. TargetMip] in a single contiguous read.
+                    long framePayloadStart = fs.Position;
+                    int frameTotalBricks = 0;
+                    int frameTotalCompressed = 0;
+                    int frameTotalUncompressed = 0;
                     int mip0BricksThisFrame = 0;
-                    for (int m = 0; m < mipLevelCount; m++)
+
+                    for (int m = mipLevelCount - 1; m >= 0; m--)
                     {
+                        activePageCoords.Clear();
+                        brickVoxels.Clear();
+
                         var curRes = mipRes[m];
                         var curPageRes = mipPageRes[m];
                         var curData = mipData[m];
@@ -509,54 +518,66 @@ namespace VividRP.Editor
                                 }
                             }
                         }
-                    }
 
-                    int brickCount = activePageCoords.Count;
-                    maxActiveBricks = Mathf.Max(maxActiveBricks, brickCount);
-                    totalMip0ActiveBricks += mip0BricksThisFrame;
+                        int mipBrickCount = activePageCoords.Count;
+                        long sliceStart = fs.Position;
+                        int sliceCompressed = 0;
+                        int sliceUncompressed = 0;
 
-                    int coordsBytes = brickCount * sizeof(uint);
-                    int voxelsBytes = brickVoxels.Count * sizeof(uint);
-                    int uncompressedBytes = coordsBytes + voxelsBytes;
-                    byte[] raw = new byte[uncompressedBytes];
-                    if (brickCount > 0)
-                    {
-                        Buffer.BlockCopy(activePageCoords.ToArray(), 0, raw, 0, coordsBytes);
-                        Buffer.BlockCopy(brickVoxels.ToArray(), 0, raw, coordsBytes, voxelsBytes);
-                    }
-
-                    long payloadStart = fs.Position;
-                    int writtenBytes;
-                    if (compressDeflate && uncompressedBytes > 0)
-                    {
-                        using var compMs = new MemoryStream(uncompressedBytes / 2);
-                        using (var ds = new DeflateStream(compMs, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                        if (mipBrickCount > 0)
                         {
-                            ds.Write(raw, 0, uncompressedBytes);
+                            int coordsBytes = mipBrickCount * sizeof(uint);
+                            int voxelsBytes = brickVoxels.Count * sizeof(uint);
+                            sliceUncompressed = coordsBytes + voxelsBytes;
+                            byte[] raw = new byte[sliceUncompressed];
+                            Buffer.BlockCopy(activePageCoords.ToArray(), 0, raw, 0, coordsBytes);
+                            Buffer.BlockCopy(brickVoxels.ToArray(), 0, raw, coordsBytes, voxelsBytes);
+
+                            if (compressDeflate)
+                            {
+                                using var compMs = new MemoryStream(Mathf.Max(sliceUncompressed / 2, 256));
+                                using (var ds = new DeflateStream(compMs, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                                {
+                                    ds.Write(raw, 0, sliceUncompressed);
+                                }
+                                byte[] compBytes = compMs.ToArray();
+                                bw.Write(compBytes);
+                                sliceCompressed = compBytes.Length;
+                            }
+                            else
+                            {
+                                bw.Write(raw);
+                                sliceCompressed = sliceUncompressed;
+                            }
                         }
-                        byte[] compBytes = compMs.ToArray();
-                        bw.Write(compBytes);
-                        writtenBytes = compBytes.Length;
+
+                        mipSlices[f * mipLevelCount + m] = new VividSparseVolumeFormat.MipSliceEntry
+                        {
+                            PayloadOffset = sliceStart,
+                            CompressedBytes = sliceCompressed,
+                            ActiveBrickCount = mipBrickCount
+                        };
+
+                        frameTotalBricks += mipBrickCount;
+                        frameTotalCompressed += sliceCompressed;
+                        frameTotalUncompressed += sliceUncompressed;
                     }
-                    else
-                    {
-                        if (uncompressedBytes > 0)
-                            bw.Write(raw);
-                        writtenBytes = uncompressedBytes;
-                    }
+
+                    maxActiveBricks = Mathf.Max(maxActiveBricks, frameTotalBricks);
+                    totalMip0ActiveBricks += mip0BricksThisFrame;
 
                     directory[f] = new VividSparseVolumeFormat.FrameDirectoryEntry
                     {
-                        PayloadOffset = payloadStart,
-                        CompressedPayloadBytes = writtenBytes,
-                        UncompressedPayloadBytes = uncompressedBytes,
-                        ActiveBrickCount = brickCount,
+                        PayloadOffset = framePayloadStart,
+                        CompressedPayloadBytes = frameTotalCompressed,
+                        UncompressedPayloadBytes = frameTotalUncompressed,
+                        ActiveBrickCount = frameTotalBricks,
                         Reserved0 = mip0BricksThisFrame,
-                        Reserved1 = 0UL
+                        Reserved1 = (ulong)(mipTableOffset + (long)f * mipLevelCount * VividSparseVolumeFormat.MipSliceEntrySizeBytes)
                     };
                 }
 
-                // Write final v2 header & frame directory at file start
+                // Write final v3 header, frame directory & per-mip slice table at file start
                 fs.Seek(0, SeekOrigin.Begin);
                 bw.Write(VividSparseVolumeFormat.Magic);
                 bw.Write(VividSparseVolumeFormat.Version);
@@ -572,7 +593,7 @@ namespace VividRP.Editor
                 bw.Write(boundsSizeMeters.y);
                 bw.Write(boundsSizeMeters.z);
                 bw.Write((uint)maxActiveBricks);
-                bw.Write(VividSparseVolumeFormat.PackHeaderFlags(compressDeflate, mipLevelCount));
+                bw.Write(VividSparseVolumeFormat.PackHeaderFlags(compressDeflate, mipLevelCount, perMipPayloads: true));
                 bw.Write(frameTableOffset);
 
                 for (int f = 0; f < frameCount; f++)
@@ -583,6 +604,13 @@ namespace VividRP.Editor
                     bw.Write(directory[f].ActiveBrickCount);
                     bw.Write(directory[f].Reserved0);
                     bw.Write(directory[f].Reserved1);
+                }
+
+                for (int i = 0; i < mipSlices.Length; i++)
+                {
+                    bw.Write(mipSlices[i].PayloadOffset);
+                    bw.Write(mipSlices[i].CompressedBytes);
+                    bw.Write(mipSlices[i].ActiveBrickCount);
                 }
             }
 

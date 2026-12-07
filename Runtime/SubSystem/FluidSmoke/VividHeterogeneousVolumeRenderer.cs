@@ -675,13 +675,48 @@ namespace VividRP.Runtime
 
             if (sparseVolumes != null)
             {
+                // Pre-merge sparse downsampleFactor so CalcLOD uses the final pass downsample factor
+                // before issuing demand-driven [Coarsest .. TargetMip] streaming requests.
+                for (int i = 0; i < sparseVolumes.Count; i++)
+                {
+                    var sv = sparseVolumes[i];
+                    if (sv == null || !sv.isActiveAndEnabled || !sv.IsContributing())
+                        continue;
+                    downsampleFactor = Mathf.Max(downsampleFactor, (int)sv.downsampleFactor);
+                }
+
                 for (int i = 0; i < sparseVolumes.Count && count < MaxSortedVolumes; i++)
                 {
                     var sv = sparseVolumes[i];
                     if (sv == null || !sv.isActiveAndEnabled || !sv.IsContributing())
                         continue;
-                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, out var svtBinding, allowSyncLoad: true) || !svtBinding.Valid)
+
+                    int highestMip = VividSparseVolumeStreamingManager.GetHighestMipLevel(sv.asset);
+                    int requestedMinMip = 0;
+                    if (sv.enableDemandMipStreaming && highestMip > 0)
+                    {
+                        float desiredLod = ComputeProjectedLodMipLevel(
+                            sv.transform.position,
+                            sv.GetLocalBoundsExtentMeters(),
+                            sv.GetVolumeResolution(),
+                            highestMip,
+                            cameraPosWS,
+                            projectionMatrix,
+                            fullWidth,
+                            fullHeight,
+                            downsampleFactor,
+                            nearClip,
+                            sv.enableAutoLod,
+                            sv.mipBias);
+                        requestedMinMip = Mathf.Clamp(Mathf.FloorToInt(desiredLod), 0, highestMip);
+                    }
+
+                    if (!VividSparseVolumeStreamingManager.TryPrepareRenderBinding(cmd, sv, requestedMinMip, out var svtBinding, allowSyncLoad: true) || !svtBinding.Valid)
                         continue;
+
+                    sv.LastRequestedMinMip = svtBinding.RequestedMinMipLevel;
+                    sv.LastResidentMinMip = svtBinding.ResidentMinMipLevel;
+                    sv.LastResidentBrickCount = svtBinding.ActiveBricksA;
 
                     var d = sv.transform.position - cameraPosWS;
                     var nearDistSq = ComputeCameraToObbDistanceSq(sv.GetMeterWorldToLocalMatrix(), sv.GetLocalBoundsExtentMeters(), cameraPosWS);
@@ -696,7 +731,6 @@ namespace VividRP.Runtime
                         CenterDistanceSq = d.sqrMagnitude
                     };
 
-                    downsampleFactor = Mathf.Max(downsampleFactor, (int)sv.downsampleFactor);
                     if (sv.upsampleMode != VividHvUpsampleMode.Off)
                         upsampleMode = sv.upsampleMode;
                     if (sv.filterMode != VividHvFilterMode.Off)
@@ -790,7 +824,7 @@ namespace VividRP.Runtime
                     svtTilePool = entry.SvtBinding.PhysicalTileData;
                     svtCb = entry.SvtBinding.ConstantBuffer;
                     cb = BuildSparseVolumeCB(
-                        sv, entry.SvtBinding.HighestMipLevel, cacheRes, fullWidth, fullHeight, scaledWidth, scaledHeight,
+                        sv, entry.SvtBinding.ResidentMinMipLevel, entry.SvtBinding.HighestMipLevel, cacheRes, fullWidth, fullHeight, scaledWidth, scaledHeight,
                         downsampleFactor, upsampleMode, filterMode, cameraPosWS, projectionMatrix, nearClip, frameIndex,
                         primaryDirWS, primaryDirColor, hasPrimaryDir, hasVsm, applyFog);
                 }
@@ -1187,6 +1221,7 @@ namespace VividRP.Runtime
 
         private static VividHeterogeneousVolumeCB BuildSparseVolumeCB(
             VividSparseVolumeComponent volume,
+            int residentMinMipLevel,
             int highestMipLevel,
             Vector3Int cacheRes,
             int fullWidth,
@@ -1211,7 +1246,7 @@ namespace VividRP.Runtime
             var extent = volume.GetLocalBoundsExtentMeters();
             var volumeRes = volume.GetVolumeResolution();
 
-            float resolvedMip = ComputeProjectedLodMipLevel(
+            float desiredMip = ComputeProjectedLodMipLevel(
                 volume.transform.position,
                 extent,
                 volumeRes,
@@ -1224,6 +1259,8 @@ namespace VividRP.Runtime
                 nearClip,
                 volume.enableAutoLod,
                 volume.mipBias);
+            // Clamp to resident mip floor so sampling never touches unloaded finer mips during async upgrade or VRAM cap
+            float resolvedMip = Mathf.Clamp(desiredMip, Mathf.Clamp(residentMinMipLevel, 0, Mathf.Max(highestMipLevel, 0)), Mathf.Max(highestMipLevel, 0));
             volume.LastResolvedMipLevel = resolvedMip;
             float lodStepScale = volume.scaleStepSizeWithLod ? Mathf.Pow(2.0f, resolvedMip) : 1.0f;
 

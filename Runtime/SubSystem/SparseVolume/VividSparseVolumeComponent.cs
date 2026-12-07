@@ -123,6 +123,9 @@ namespace VividRP.Runtime
         [Tooltip("Scale primary raymarch step size by 2^MipLevel at coarse LODs (matches UE CalcLODFactor) for faster distant rendering.")]
         public bool scaleStepSizeWithLod = true;
 
+        [Tooltip("Stream only Mip levels [Coarsest .. floor(MipLevel)] on demand from disk & GPU brick pool, skipping fine Mip 0 at distance.")]
+        public bool enableDemandMipStreaming = true;
+
         [Range(-127, 127)]
         [Tooltip("Sorting priority when multiple volumes overlap. Higher values draw in front of lower values.")]
         public int sortPriority = 0;
@@ -131,6 +134,21 @@ namespace VividRP.Runtime
         /// Most recently resolved continuous 3D MipLevel computed for this component (diagnostic / Inspector display).
         /// </summary>
         public float LastResolvedMipLevel { get; internal set; }
+
+        /// <summary>
+        /// Most recently requested finest MipLevel index for demand-driven streaming (diagnostic).
+        /// </summary>
+        public int LastRequestedMinMip { get; internal set; }
+
+        /// <summary>
+        /// Most recently bound finest resident MipLevel index in the GPU tile pool (diagnostic).
+        /// </summary>
+        public int LastResidentMinMip { get; internal set; }
+
+        /// <summary>
+        /// Most recently bound resident GPU brick count for Frame A (diagnostic).
+        /// </summary>
+        public int LastResidentBrickCount { get; internal set; }
 
         private int m_LastPlaybackFrame = -1;
         private double m_LastRealtimeSeconds = -1.0;

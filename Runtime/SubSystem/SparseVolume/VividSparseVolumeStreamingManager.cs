@@ -32,6 +32,12 @@ namespace VividRP.Runtime
         private const int AsyncWorkerSlots = 2;
         private const int PrefetchLookaheadFrames = 2;
 
+        /// <summary>
+        /// Number of frames a resident frame must remain at a coarser camera Mip demand
+        /// before its unused finer Mip bricks are reclaimed back to the shared physical tile pool.
+        /// </summary>
+        public static int MipTrimDelayFrames = 90;
+
         private static readonly ProfilingSampler s_UploadSampler = new("SparseVolume.UploadBricks");
         private static readonly ProfilingSampler s_PageTableSampler = new("SparseVolume.UpdatePageTable");
 
@@ -55,6 +61,8 @@ namespace VividRP.Runtime
             public int ActiveBricksB;
             public int MipLevelCount;
             public int HighestMipLevel;
+            public int RequestedMinMipLevel;
+            public int ResidentMinMipLevel;
         }
 
         private readonly struct FrameCacheKey : IEquatable<FrameCacheKey>
@@ -79,6 +87,7 @@ namespace VividRP.Runtime
             public VividSparseVolumeFormat.FileHeader Header;
             public int MipLevelCount;
             public VividSparseVolumeFormat.FrameDirectoryEntry[] Directory;
+            public VividSparseVolumeFormat.MipSliceEntry[] MipSlices;
             public FileStream SyncStream;
             public bool Valid;
 
@@ -93,14 +102,35 @@ namespace VividRP.Runtime
             }
         }
 
-        private sealed class ResidentFrameEntry
+        private sealed class ResidentMipData
         {
-            public FrameCacheKey Key;
+            public bool Loaded;
             public int BrickCount;
             public uint[] PageCoords;
             public uint[] PhysCoords;
             public int[] PoolIndices;
-            public int LastUsedFrame;
+
+            public void Reset()
+            {
+                Loaded = false;
+                BrickCount = 0;
+                PageCoords = null;
+                PhysCoords = null;
+                PoolIndices = null;
+            }
+        }
+
+        private sealed class ResidentFrameEntry
+        {
+            public FrameCacheKey Key;
+            public int MipLevelCount;
+            public ResidentMipData[] Mips;
+            public int ResidentMinMip;
+            public int TotalResidentBricks;
+            public int LastUsedFrame = -1;
+            public int CurrentFrameMinRequestedMip;
+            public int LastRequestedMinMip;
+            public int LastFineMipDemandFrame;
             public int Version;
         }
 
@@ -159,11 +189,16 @@ namespace VividRP.Runtime
             public string FilePath;
             public VividSparseVolumeFormat.FileHeader Header;
             public VividSparseVolumeFormat.FrameDirectoryEntry Entry;
+            public VividSparseVolumeFormat.MipSliceEntry[] MipSlices;
+            public int MipLevelCount;
+            public int RequestedMinMip;
+            public int RequestedMaxMip;
             public byte[] CompressedScratch;
             public byte[] UncompressedScratch;
             public uint[] PageCoords;
             public uint[] BrickVoxels;
             public int ActiveBrickCount;
+            public int DiskBytesRead;
         }
 
         private static readonly Dictionary<EntityId, StreamFileState> s_OpenStreams = new(16);
@@ -181,6 +216,12 @@ namespace VividRP.Runtime
         private static uint[] s_SyncBrickVoxelsScratch;
         private static readonly uint[] s_ChunkPageScratch = new uint[MaxUploadBricksPerDispatch];
         private static readonly uint[] s_ChunkPhysScratch = new uint[MaxUploadBricksPerDispatch];
+        private static readonly int[] s_PerMipCountScratch = new int[VividSparseVolumeFormat.MaxMipLevels];
+        private static readonly int[] s_PerMipFirstScratch = new int[VividSparseVolumeFormat.MaxMipLevels];
+        private static readonly int[] s_PerMipLastScratch = new int[VividSparseVolumeFormat.MaxMipLevels];
+        private static long s_TotalDiskBytesRead;
+        private static long s_TotalBricksUploaded;
+        private static long s_TotalMipTrims;
 
         private static ComputeShader s_UploadCompute;
         private static int s_ClearPageTableKernel = -1;
@@ -210,9 +251,84 @@ namespace VividRP.Runtime
             PoolBricksY * VividSparseVolumeFormat.TileResPadded,
             PoolBricksZ * VividSparseVolumeFormat.TileResPadded);
 
-        public static int ResidentBrickCount => UsablePoolBricks - s_FreePoolIndices.Count;
+        public static int ResidentBrickCount => s_Initialized ? Mathf.Max(UsablePoolBricks - s_FreePoolIndices.Count, 0) : 0;
         public static int ResidentFrameCount => s_ResidentFrames.Count;
         public static RenderTexture PhysicalTilePool => s_PhysicalTilePool;
+        public static long TotalDiskBytesRead => s_TotalDiskBytesRead;
+        public static long TotalBricksUploaded => s_TotalBricksUploaded;
+        public static long TotalMipTrims => s_TotalMipTrims;
+
+        public static void ResetTelemetry()
+        {
+            s_TotalDiskBytesRead = 0;
+            s_TotalBricksUploaded = 0;
+            s_TotalMipTrims = 0;
+        }
+
+        /// <summary>
+        /// Returns the highest valid MipLevel index (<c>mipLevelCount - 1</c>) for <paramref name="asset"/>
+        /// without allocating managed memory on cache hits.
+        /// </summary>
+        public static int GetHighestMipLevel(VividSparseVolumeAsset asset)
+        {
+            if (asset == null || !asset.HasValidStream)
+                return 0;
+
+            var id = asset.GetEntityId();
+            if (s_OpenStreams.TryGetValue(id, out var open) && open != null && open.Valid)
+                return Mathf.Max(open.MipLevelCount - 1, 0);
+
+            if (asset.mipLevelCount > 0)
+                return Mathf.Clamp(asset.mipLevelCount - 1, 0, VividSparseVolumeFormat.MaxMipLevels - 1);
+
+            if (TryGetOrOpenStream(asset, out var opened))
+                return Mathf.Max(opened.MipLevelCount - 1, 0);
+
+            return 0;
+        }
+
+        /// <summary>
+        /// Explicitly trims resident bricks finer than <paramref name="targetMinMip"/> for all cached frames
+        /// of <paramref name="asset"/>, immediately returning those bricks to the shared physical tile pool.
+        /// </summary>
+        public static int TrimAssetFinerMips(VividSparseVolumeAsset asset, int targetMinMip)
+        {
+            if (asset == null)
+                return 0;
+
+            var assetId = asset.GetEntityId();
+            int totalFreed = 0;
+            for (int i = 0; i < s_ResidentList.Count; i++)
+            {
+                var entry = s_ResidentList[i];
+                if (entry.Key.AssetId == assetId && entry.ResidentMinMip < targetMinMip)
+                    totalFreed += TrimEntryFinerMips(entry, targetMinMip);
+            }
+            return totalFreed;
+        }
+
+        /// <summary>
+        /// Reclaims finer Mip bricks from resident frames whose active camera demand is coarser.
+        /// Pass <paramref name="immediate"/> = true to bypass <see cref="MipTrimDelayFrames"/> hysteresis.
+        /// </summary>
+        public static int TrimUnusedFinerMips(bool immediate = false)
+        {
+            int currentFrame = Time.frameCount;
+            int totalFreed = 0;
+            for (int i = 0; i < s_ResidentList.Count; i++)
+            {
+                var entry = s_ResidentList[i];
+                int targetMinMip = entry.LastUsedFrame == currentFrame
+                    ? entry.CurrentFrameMinRequestedMip
+                    : entry.LastRequestedMinMip;
+                if (entry.ResidentMinMip >= targetMinMip)
+                    continue;
+                if (!immediate && currentFrame - entry.LastFineMipDemandFrame < MipTrimDelayFrames)
+                    continue;
+                totalFreed += TrimEntryFinerMips(entry, targetMinMip);
+            }
+            return totalFreed;
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -281,6 +397,7 @@ namespace VividRP.Runtime
             s_WritePageTableKernel = -1;
             s_Initialized = false;
             s_LastPruneFrame = -1;
+            ResetTelemetry();
         }
 
         /// <summary>
@@ -320,14 +437,29 @@ namespace VividRP.Runtime
         }
 
         /// <summary>
-        /// Ensures required frames for <paramref name="component"/> are resident in the GPU tile pool,
-        /// updates its dual <c>R32_UInt</c> page tables when frame indices change, schedules async prefetch
-        /// for upcoming frames, and outputs ready-to-bind GPU resources.
+        /// Ensures required frames for <paramref name="component"/> are resident in the GPU tile pool (all Mips),
+        /// forwarding to the demand-driven Mip overload with <c>requestedMinMip = 0</c>.
+        /// </summary>
+        public static bool TryPrepareRenderBinding(
+            CommandBuffer cmd,
+            VividSparseVolumeComponent component,
+            out SvtRenderBinding binding,
+            bool allowSyncLoad = true)
+        {
+            return TryPrepareRenderBinding(cmd, component, requestedMinMip: 0, out binding, allowSyncLoad);
+        }
+
+        /// <summary>
+        /// Demand-driven partial-Mip streaming entrypoint: loads only Mip levels in
+        /// <c>[requestedMinMip .. HighestMipLevel]</c> (coarsest through target Mip), incrementally upgrades
+        /// resident frames when the camera moves closer, schedules async prefetch at the active Mip demand,
+        /// and updates per-component dual <c>R32_UInt</c> page tables when residency or frame indices change.
         /// Zero managed allocations on steady-state cache hits.
         /// </summary>
         public static bool TryPrepareRenderBinding(
             CommandBuffer cmd,
             VividSparseVolumeComponent component,
+            int requestedMinMip,
             out SvtRenderBinding binding,
             bool allowSyncLoad = true)
         {
@@ -356,13 +488,17 @@ namespace VividRP.Runtime
             if (!TryGetOrOpenStream(asset, out var streamState))
                 return false;
 
+            int mipLevelCount = Mathf.Clamp(streamState.MipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
+            int highestMipLevel = Mathf.Max(mipLevelCount - 1, 0);
+            int clampedTargetMip = Mathf.Clamp(requestedMinMip, 0, highestMipLevel);
+
             component.ResolveFrameIndices(out int frameA, out int frameB, out float blendAlpha);
             frameA = Mathf.Clamp(frameA, 0, streamState.Header.FrameCount - 1);
             frameB = Mathf.Clamp(frameB, 0, streamState.Header.FrameCount - 1);
             bool needFrameB = frameB != frameA && blendAlpha > 1e-4f;
 
-            // 2. Ensure Frame A is resident (sync fallback on cache miss so frame 0 / scrubbing is instant)
-            var entryA = EnsureFrameResident(cmd, assetId, streamState, frameA, currentFrame, allowSyncLoad);
+            // 2. Ensure Frame A is resident at [clampedTargetMip .. highestMipLevel]
+            var entryA = EnsureFrameResident(cmd, assetId, streamState, frameA, clampedTargetMip, currentFrame, allowSyncLoad);
             if (entryA == null)
                 return false;
 
@@ -370,7 +506,7 @@ namespace VividRP.Runtime
             ResidentFrameEntry entryB = null;
             if (needFrameB)
             {
-                entryB = EnsureFrameResident(cmd, assetId, streamState, frameB, currentFrame, allowSyncLoad);
+                entryB = EnsureFrameResident(cmd, assetId, streamState, frameB, clampedTargetMip, currentFrame, allowSyncLoad);
                 if (entryB == null)
                 {
                     needFrameB = false;
@@ -378,7 +514,7 @@ namespace VividRP.Runtime
                 }
             }
 
-            // 4. Schedule async prefetch for upcoming frames (N+1, N+2) while playing
+            // 4. Schedule async prefetch for upcoming frames (N+1, N+2) at the current camera Mip demand
             if (component.isPlaying && streamState.Header.FrameCount > 1)
             {
                 int dir = component.playbackSpeed >= 0.0f ? 1 : -1;
@@ -395,11 +531,11 @@ namespace VividRP.Runtime
                     {
                         continue;
                     }
-                    QueueAsyncPrefetch(assetId, streamState, nextF);
+                    QueueAsyncPrefetch(assetId, streamState, nextF, clampedTargetMip);
                 }
             }
 
-            // 5. Ensure per-component PageTableA / PageTableB match bound resident frames
+            // 5. Ensure per-component PageTableA / PageTableB match bound resident frames & residency versions
             var compId = component.GetEntityId();
             if (!s_ComponentStates.TryGetValue(compId, out var compState))
             {
@@ -411,8 +547,6 @@ namespace VividRP.Runtime
                 Mathf.Max(streamState.Header.PageResX, 1),
                 Mathf.Max(streamState.Header.PageResY, 1),
                 Mathf.Max(streamState.Header.PageResZ, 1));
-            int mipLevelCount = Mathf.Clamp(streamState.MipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
-            int highestMipLevel = Mathf.Max(mipLevelCount - 1, 0);
             compState.EnsureTextures(pageRes, mipLevelCount);
             compState.LastTouchedFrame = currentFrame;
 
@@ -434,6 +568,10 @@ namespace VividRP.Runtime
                 }
             }
 
+            int residentMinMip = entryA.ResidentMinMip;
+            if (needFrameB && entryB != null)
+                residentMinMip = Mathf.Max(residentMinMip, entryB.ResidentMinMip);
+
             binding = new SvtRenderBinding
             {
                 Valid = true,
@@ -449,10 +587,12 @@ namespace VividRP.Runtime
                     highestMipLevel: highestMipLevel),
                 FrameA = frameA,
                 FrameB = needFrameB ? frameB : frameA,
-                ActiveBricksA = entryA.BrickCount,
-                ActiveBricksB = needFrameB && entryB != null ? entryB.BrickCount : entryA.BrickCount,
+                ActiveBricksA = entryA.TotalResidentBricks,
+                ActiveBricksB = needFrameB && entryB != null ? entryB.TotalResidentBricks : entryA.TotalResidentBricks,
                 MipLevelCount = mipLevelCount,
-                HighestMipLevel = highestMipLevel
+                HighestMipLevel = highestMipLevel,
+                RequestedMinMipLevel = clampedTargetMip,
+                ResidentMinMipLevel = residentMinMip
             };
 
             PruneStaleComponentsIfNeeded(currentFrame);
@@ -464,111 +604,364 @@ namespace VividRP.Runtime
             EntityId assetId,
             StreamFileState streamState,
             int frameIndex,
+            int requestedMinMip,
             int currentFrame,
             bool allowSyncLoad)
         {
             var key = new FrameCacheKey(assetId, frameIndex);
+            int mipLevelCount = Mathf.Clamp(streamState.MipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
+            int highestMip = Mathf.Max(mipLevelCount - 1, 0);
+            requestedMinMip = Mathf.Clamp(requestedMinMip, 0, highestMip);
+
             if (s_ResidentFrames.TryGetValue(key, out var existing))
             {
-                existing.LastUsedFrame = currentFrame;
+                UpdateFrameDemandTracking(existing, requestedMinMip, currentFrame);
+
+                // Already satisfies requested mip range: check zoom-out hysteresis trim on frame boundary
+                if (existing.ResidentMinMip <= requestedMinMip)
+                {
+                    if (existing.ResidentMinMip < existing.CurrentFrameMinRequestedMip
+                        && MipTrimDelayFrames >= 0
+                        && currentFrame - existing.LastFineMipDemandFrame >= MipTrimDelayFrames)
+                    {
+                        TrimEntryFinerMips(existing, existing.CurrentFrameMinRequestedMip);
+                    }
+                    return existing;
+                }
+
+                // Need finer mips [requestedMinMip .. existing.ResidentMinMip - 1] (incremental upgrade!)
+                int upgradeMaxMip = existing.ResidentMinMip - 1;
+                if (!allowSyncLoad)
+                {
+                    QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, upgradeMaxMip);
+                    return existing; // Safe: caller clamps sampling to ResidentMinMipLevel until upgrade finishes
+                }
+
+                var upgradeEntry = streamState.Directory[frameIndex];
+                if (VividSparseVolumeFormat.ReadFrameMipRangeIntoBuffers(
+                        streamState.SyncStream,
+                        streamState.Header,
+                        upgradeEntry,
+                        streamState.MipSlices,
+                        frameIndex,
+                        requestedMinMip,
+                        upgradeMaxMip,
+                        ref s_SyncCompressedScratch,
+                        ref s_SyncUncompressedScratch,
+                        ref s_SyncPageCoordsScratch,
+                        ref s_SyncBrickVoxelsScratch,
+                        out int upgradeBricks,
+                        out int upgradeDiskBytes))
+                {
+                    s_TotalDiskBytesRead += upgradeDiskBytes;
+                    CommitMipsToTilePool(
+                        cmd,
+                        key,
+                        mipLevelCount,
+                        requestedMinMip,
+                        upgradeMaxMip,
+                        s_SyncPageCoordsScratch,
+                        s_SyncBrickVoxelsScratch,
+                        upgradeBricks,
+                        currentFrame);
+                }
+
                 return existing;
             }
 
             if (!allowSyncLoad)
             {
-                QueueAsyncPrefetch(assetId, streamState, frameIndex);
+                QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, highestMip);
                 return null;
             }
 
-            var entry = streamState.Directory[frameIndex];
-            if (!VividSparseVolumeFormat.ReadFrameIntoBuffers(
+            var dirEntry = streamState.Directory[frameIndex];
+            if (!VividSparseVolumeFormat.ReadFrameMipRangeIntoBuffers(
                     streamState.SyncStream,
                     streamState.Header,
-                    entry,
+                    dirEntry,
+                    streamState.MipSlices,
+                    frameIndex,
+                    requestedMinMip,
+                    highestMip,
                     ref s_SyncCompressedScratch,
                     ref s_SyncUncompressedScratch,
                     ref s_SyncPageCoordsScratch,
                     ref s_SyncBrickVoxelsScratch,
-                    out int activeBrickCount))
+                    out int activeBrickCount,
+                    out int diskBytesRead))
             {
                 return null;
             }
 
-            return CommitFrameToTilePool(cmd, key, s_SyncPageCoordsScratch, s_SyncBrickVoxelsScratch, activeBrickCount, currentFrame);
+            s_TotalDiskBytesRead += diskBytesRead;
+            var committed = CommitMipsToTilePool(
+                cmd,
+                key,
+                mipLevelCount,
+                requestedMinMip,
+                highestMip,
+                s_SyncPageCoordsScratch,
+                s_SyncBrickVoxelsScratch,
+                activeBrickCount,
+                currentFrame);
+            if (committed != null)
+                UpdateFrameDemandTracking(committed, requestedMinMip, currentFrame);
+            return committed;
         }
 
-        private static ResidentFrameEntry CommitFrameToTilePool(
+        private static void UpdateFrameDemandTracking(ResidentFrameEntry entry, int requestedMinMip, int currentFrame)
+        {
+            if (entry.LastUsedFrame != currentFrame)
+            {
+                if (entry.LastUsedFrame >= 0)
+                    entry.LastRequestedMinMip = entry.CurrentFrameMinRequestedMip;
+                else
+                    entry.LastRequestedMinMip = requestedMinMip;
+                entry.CurrentFrameMinRequestedMip = requestedMinMip;
+                entry.LastUsedFrame = currentFrame;
+            }
+            else if (requestedMinMip < entry.CurrentFrameMinRequestedMip)
+            {
+                entry.CurrentFrameMinRequestedMip = requestedMinMip;
+            }
+
+            if (entry.CurrentFrameMinRequestedMip <= entry.ResidentMinMip)
+                entry.LastFineMipDemandFrame = currentFrame;
+        }
+
+        private static ResidentFrameEntry CommitMipsToTilePool(
             CommandBuffer cmd,
             FrameCacheKey key,
+            int mipLevelCount,
+            int minMip,
+            int maxMip,
             uint[] srcPageCoords,
             uint[] srcBrickVoxels,
             int brickCount,
             int currentFrame)
         {
-            if (s_ResidentFrames.TryGetValue(key, out var already))
-            {
-                already.LastUsedFrame = currentFrame;
-                return already;
-            }
+            mipLevelCount = Mathf.Clamp(mipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
+            minMip = Mathf.Clamp(minMip, 0, mipLevelCount - 1);
+            maxMip = Mathf.Clamp(maxMip, minMip, mipLevelCount - 1);
 
-            int clampedCount = Mathf.Min(brickCount, UsablePoolBricks);
-            EnsureFreePoolCapacity(clampedCount, currentFrame);
-            clampedCount = Mathf.Min(clampedCount, s_FreePoolIndices.Count);
-
-            var entry = new ResidentFrameEntry
+            bool isNew = !s_ResidentFrames.TryGetValue(key, out var entry);
+            if (isNew)
             {
-                Key = key,
-                BrickCount = clampedCount,
-                PageCoords = clampedCount > 0 ? new uint[clampedCount] : Array.Empty<uint>(),
-                PhysCoords = clampedCount > 0 ? new uint[clampedCount] : Array.Empty<uint>(),
-                PoolIndices = clampedCount > 0 ? new int[clampedCount] : Array.Empty<int>(),
-                LastUsedFrame = currentFrame,
-                Version = s_NextFrameVersion++
-            };
+                var mips = new ResidentMipData[VividSparseVolumeFormat.MaxMipLevels];
+                for (int m = 0; m < mips.Length; m++)
+                    mips[m] = new ResidentMipData();
 
-            for (int i = 0; i < clampedCount; i++)
-            {
-                int poolIdx = s_FreePoolIndices.Pop();
-                entry.PoolIndices[i] = poolIdx;
-                entry.PageCoords[i] = srcPageCoords[i];
-                entry.PhysCoords[i] = PoolIndexToPackedCoord(poolIdx);
-            }
-
-            if (clampedCount > 0)
-            {
-                using (new ProfilingScope(cmd, s_UploadSampler))
+                entry = new ResidentFrameEntry
                 {
-                    int offset = 0;
-                    while (offset < clampedCount)
+                    Key = key,
+                    MipLevelCount = mipLevelCount,
+                    Mips = mips,
+                    ResidentMinMip = mipLevelCount,
+                    TotalResidentBricks = 0,
+                    LastUsedFrame = currentFrame,
+                    CurrentFrameMinRequestedMip = minMip,
+                    LastRequestedMinMip = minMip,
+                    LastFineMipDemandFrame = currentFrame,
+                    Version = s_NextFrameVersion++
+                };
+            }
+
+            // Pass 1: count bricks & detect contiguous spans per mip level in [minMip..maxMip]
+            for (int m = 0; m < VividSparseVolumeFormat.MaxMipLevels; m++)
+            {
+                s_PerMipCountScratch[m] = 0;
+                s_PerMipFirstScratch[m] = -1;
+                s_PerMipLastScratch[m] = -1;
+            }
+
+            for (int i = 0; i < brickCount; i++)
+            {
+                int m = (int)(srcPageCoords[i] >> 24);
+                if (m < minMip || m > maxMip || m >= mipLevelCount)
+                    continue;
+                if (entry.Mips[m].Loaded)
+                    continue;
+                s_PerMipCountScratch[m]++;
+                if (s_PerMipFirstScratch[m] < 0)
+                    s_PerMipFirstScratch[m] = i;
+                s_PerMipLastScratch[m] = i;
+            }
+
+            int totalNeeded = 0;
+            for (int m = maxMip; m >= minMip; m--)
+                totalNeeded += s_PerMipCountScratch[m];
+
+            if (totalNeeded > 0)
+                EnsureFreePoolCapacity(totalNeeded, currentFrame, key);
+
+            // Pass 2: commit coarsest -> finest so VRAM exhaustion degrades cleanly to a complete coarser mip
+            bool anyChanged = false;
+            for (int m = maxMip; m >= minMip; m--)
+            {
+                var mipData = entry.Mips[m];
+                if (mipData.Loaded)
+                    continue;
+
+                int count = s_PerMipCountScratch[m];
+                if (count <= 0)
+                {
+                    mipData.Loaded = true;
+                    mipData.BrickCount = 0;
+                    mipData.PageCoords = Array.Empty<uint>();
+                    mipData.PhysCoords = Array.Empty<uint>();
+                    mipData.PoolIndices = Array.Empty<int>();
+                    anyChanged = true;
+                    continue;
+                }
+
+                if (s_FreePoolIndices.Count < count)
+                    break;
+
+                mipData.PageCoords = new uint[count];
+                mipData.PhysCoords = new uint[count];
+                mipData.PoolIndices = new int[count];
+                mipData.BrickCount = count;
+
+                int firstIdx = s_PerMipFirstScratch[m];
+                int lastIdx = s_PerMipLastScratch[m];
+                bool contiguous = (lastIdx - firstIdx + 1) == count;
+
+                if (contiguous)
+                {
+                    for (int k = 0; k < count; k++)
                     {
-                        int chunk = Mathf.Min(MaxUploadBricksPerDispatch, clampedCount - offset);
-                        Array.Copy(entry.PageCoords, offset, s_ChunkPageScratch, 0, chunk);
-                        Array.Copy(entry.PhysCoords, offset, s_ChunkPhysScratch, 0, chunk);
+                        int poolIdx = s_FreePoolIndices.Pop();
+                        mipData.PoolIndices[k] = poolIdx;
+                        mipData.PageCoords[k] = srcPageCoords[firstIdx + k];
+                        mipData.PhysCoords[k] = PoolIndexToPackedCoord(poolIdx);
+                    }
 
-                        cmd.SetBufferData(s_UploadPageCoordsBuffer, s_ChunkPageScratch, 0, 0, chunk);
-                        cmd.SetBufferData(s_UploadPhysCoordsBuffer, s_ChunkPhysScratch, 0, 0, chunk);
-                        cmd.SetBufferData(
-                            s_UploadBrickVoxelsBuffer,
-                            srcBrickVoxels,
-                            offset * VividSparseVolumeFormat.VoxelsPerPaddedBrick,
-                            0,
-                            chunk * VividSparseVolumeFormat.VoxelsPerPaddedBrick);
-
-                        cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, chunk, 0, 0, 0);
-                        cmd.SetComputeBufferParam(s_UploadCompute, s_UploadBricksKernel, SvtUploadPhysCoordsId, s_UploadPhysCoordsBuffer);
-                        cmd.SetComputeBufferParam(s_UploadCompute, s_UploadBricksKernel, SvtUploadBrickVoxelsId, s_UploadBrickVoxelsBuffer);
-                        cmd.SetComputeTextureParam(s_UploadCompute, s_UploadBricksKernel, RwSvtPhysicalTileDataId, s_PhysicalTilePool);
-                        // Each 18x18x18 brick = 3x3x3 groups of 6x6x6 threads (100% active lanes)
-                        cmd.DispatchCompute(s_UploadCompute, s_UploadBricksKernel, chunk * 3, 3, 3);
-
-                        offset += chunk;
+                    using (new ProfilingScope(cmd, s_UploadSampler))
+                    {
+                        int offset = 0;
+                        while (offset < count)
+                        {
+                            int chunk = Mathf.Min(MaxUploadBricksPerDispatch, count - offset);
+                            Array.Copy(mipData.PhysCoords, offset, s_ChunkPhysScratch, 0, chunk);
+                            cmd.SetBufferData(s_UploadPhysCoordsBuffer, s_ChunkPhysScratch, 0, 0, chunk);
+                            cmd.SetBufferData(
+                                s_UploadBrickVoxelsBuffer,
+                                srcBrickVoxels,
+                                (firstIdx + offset) * VividSparseVolumeFormat.VoxelsPerPaddedBrick,
+                                0,
+                                chunk * VividSparseVolumeFormat.VoxelsPerPaddedBrick);
+                            DispatchUploadBricksChunk(cmd, chunk);
+                            offset += chunk;
+                        }
                     }
                 }
+                else
+                {
+                    // Rare fallback for non-contiguous brick ordering: upload 1 brick per dispatch without extra RAM
+                    int writeIdx = 0;
+                    using (new ProfilingScope(cmd, s_UploadSampler))
+                    {
+                        for (int i = firstIdx; i <= lastIdx; i++)
+                        {
+                            if ((int)(srcPageCoords[i] >> 24) != m)
+                                continue;
+                            int poolIdx = s_FreePoolIndices.Pop();
+                            uint physPacked = PoolIndexToPackedCoord(poolIdx);
+                            mipData.PoolIndices[writeIdx] = poolIdx;
+                            mipData.PageCoords[writeIdx] = srcPageCoords[i];
+                            mipData.PhysCoords[writeIdx] = physPacked;
+                            writeIdx++;
+
+                            s_ChunkPhysScratch[0] = physPacked;
+                            cmd.SetBufferData(s_UploadPhysCoordsBuffer, s_ChunkPhysScratch, 0, 0, 1);
+                            cmd.SetBufferData(
+                                s_UploadBrickVoxelsBuffer,
+                                srcBrickVoxels,
+                                i * VividSparseVolumeFormat.VoxelsPerPaddedBrick,
+                                0,
+                                VividSparseVolumeFormat.VoxelsPerPaddedBrick);
+                            DispatchUploadBricksChunk(cmd, 1);
+                        }
+                    }
+                }
+
+                mipData.Loaded = true;
+                entry.TotalResidentBricks += count;
+                s_TotalBricksUploaded += count;
+                anyChanged = true;
             }
 
-            s_ResidentFrames[key] = entry;
-            s_ResidentList.Add(entry);
+            if (anyChanged)
+            {
+                RecomputeResidentMinMip(entry);
+                entry.Version = s_NextFrameVersion++;
+            }
+
+            if (isNew)
+            {
+                if (entry.ResidentMinMip >= mipLevelCount)
+                {
+                    // Nothing fit at all (extreme pool exhaustion)
+                    return null;
+                }
+                s_ResidentFrames[key] = entry;
+                s_ResidentList.Add(entry);
+            }
+
             return entry;
+        }
+
+        private static void DispatchUploadBricksChunk(CommandBuffer cmd, int chunk)
+        {
+            cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, chunk, 0, 0, 0);
+            cmd.SetComputeBufferParam(s_UploadCompute, s_UploadBricksKernel, SvtUploadPhysCoordsId, s_UploadPhysCoordsBuffer);
+            cmd.SetComputeBufferParam(s_UploadCompute, s_UploadBricksKernel, SvtUploadBrickVoxelsId, s_UploadBrickVoxelsBuffer);
+            cmd.SetComputeTextureParam(s_UploadCompute, s_UploadBricksKernel, RwSvtPhysicalTileDataId, s_PhysicalTilePool);
+            // Each 18x18x18 brick = 3x3x3 groups of 6x6x6 threads (100% active lanes)
+            cmd.DispatchCompute(s_UploadCompute, s_UploadBricksKernel, chunk * 3, 3, 3);
+        }
+
+        private static void RecomputeResidentMinMip(ResidentFrameEntry entry)
+        {
+            int minMip = entry.MipLevelCount;
+            for (int m = entry.MipLevelCount - 1; m >= 0; m--)
+            {
+                if (entry.Mips[m].Loaded)
+                    minMip = m;
+                else
+                    break;
+            }
+            entry.ResidentMinMip = minMip;
+        }
+
+        private static int TrimEntryFinerMips(ResidentFrameEntry entry, int targetMinMip)
+        {
+            int clampedTarget = Mathf.Clamp(targetMinMip, 0, Mathf.Max(entry.MipLevelCount - 1, 0));
+            if (entry.ResidentMinMip >= clampedTarget)
+                return 0;
+
+            int freed = 0;
+            for (int m = entry.ResidentMinMip; m < clampedTarget; m++)
+            {
+                var mipData = entry.Mips[m];
+                if (!mipData.Loaded)
+                    continue;
+
+                if (mipData.PoolIndices != null)
+                {
+                    for (int i = 0; i < mipData.PoolIndices.Length; i++)
+                        s_FreePoolIndices.Push(mipData.PoolIndices[i]);
+                    freed += mipData.PoolIndices.Length;
+                }
+                mipData.Reset();
+            }
+
+            entry.TotalResidentBricks = Mathf.Max(entry.TotalResidentBricks - freed, 0);
+            RecomputeResidentMinMip(entry);
+            entry.Version = s_NextFrameVersion++;
+            s_TotalMipTrims++;
+            return freed;
         }
 
         private static void UpdatePageTableTexture(
@@ -580,16 +973,6 @@ namespace VividRP.Runtime
         {
             using (new ProfilingScope(cmd, s_PageTableSampler))
             {
-                bool hasBricks = entry != null && entry.BrickCount > 0;
-                int brickCount = hasBricks ? entry.BrickCount : 0;
-
-                // Upload all frame page/phys coords once in CommandBuffer order (capacity = TotalPoolBricks)
-                if (hasBricks)
-                {
-                    cmd.SetBufferData(s_UploadPageCoordsBuffer, entry.PageCoords, 0, 0, brickCount);
-                    cmd.SetBufferData(s_UploadPhysCoordsBuffer, entry.PhysCoords, 0, 0, brickCount);
-                }
-
                 for (int mip = 0; mip < mipLevelCount; mip++)
                 {
                     var hwMipRes = VividSparseVolumeFormat.GetHardwareMipResolution(texPageDims, mip);
@@ -602,8 +985,16 @@ namespace VividRP.Runtime
                         CoreUtils.DivRoundUp(hwMipRes.y, 4),
                         CoreUtils.DivRoundUp(hwMipRes.z, 4));
 
-                    if (!hasBricks)
+                    if (entry == null || mip < entry.ResidentMinMip)
                         continue;
+
+                    var mipData = entry.Mips[mip];
+                    if (mipData == null || !mipData.Loaded || mipData.BrickCount <= 0)
+                        continue;
+
+                    int brickCount = mipData.BrickCount;
+                    cmd.SetBufferData(s_UploadPageCoordsBuffer, mipData.PageCoords, 0, 0, brickCount);
+                    cmd.SetBufferData(s_UploadPhysCoordsBuffer, mipData.PhysCoords, 0, 0, brickCount);
 
                     cmd.SetComputeIntParams(s_UploadCompute, SvtUploadParamsId, brickCount, mip, 0, 0);
                     cmd.SetComputeBufferParam(s_UploadCompute, s_WritePageTableKernel, SvtUploadPageCoordsId, s_UploadPageCoordsBuffer);
@@ -614,11 +1005,32 @@ namespace VividRP.Runtime
             }
         }
 
-        private static void QueueAsyncPrefetch(EntityId assetId, StreamFileState streamState, int frameIndex)
+        private static void QueueAsyncPrefetch(EntityId assetId, StreamFileState streamState, int frameIndex, int requestedMinMip)
         {
             var key = new FrameCacheKey(assetId, frameIndex);
-            if (s_ResidentFrames.ContainsKey(key))
-                return;
+            int highestMip = Mathf.Max(streamState.MipLevelCount - 1, 0);
+            int targetMin = Mathf.Clamp(requestedMinMip, 0, highestMip);
+            int maxMip = highestMip;
+
+            if (s_ResidentFrames.TryGetValue(key, out var existing))
+            {
+                if (existing.ResidentMinMip <= targetMin)
+                    return;
+                // Already partially resident: prefetch only the missing finer mips
+                maxMip = existing.ResidentMinMip - 1;
+            }
+
+            QueueAsyncMipRangeRead(assetId, streamState, frameIndex, targetMin, maxMip);
+        }
+
+        private static void QueueAsyncMipRangeRead(
+            EntityId assetId,
+            StreamFileState streamState,
+            int frameIndex,
+            int minMip,
+            int maxMip)
+        {
+            var key = new FrameCacheKey(assetId, frameIndex);
 
             // Check if already queued/reading
             AsyncReadSlot idleSlot = null;
@@ -638,7 +1050,12 @@ namespace VividRP.Runtime
             idleSlot.FilePath = streamState.FilePath;
             idleSlot.Header = streamState.Header;
             idleSlot.Entry = streamState.Directory[frameIndex];
+            idleSlot.MipSlices = streamState.MipSlices;
+            idleSlot.MipLevelCount = streamState.MipLevelCount;
+            idleSlot.RequestedMinMip = minMip;
+            idleSlot.RequestedMaxMip = maxMip;
             idleSlot.ActiveBrickCount = 0;
+            idleSlot.DiskBytesRead = 0;
             idleSlot.State = 1; // Reading
             ThreadPool.QueueUserWorkItem(s_AsyncReadWorkerDelegate, idleSlot);
         }
@@ -649,16 +1066,22 @@ namespace VividRP.Runtime
             try
             {
                 using var fs = new FileStream(slot.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                bool ok = VividSparseVolumeFormat.ReadFrameIntoBuffers(
+                bool ok = VividSparseVolumeFormat.ReadFrameMipRangeIntoBuffers(
                     fs,
                     slot.Header,
                     slot.Entry,
+                    slot.MipSlices,
+                    slot.Key.FrameIndex,
+                    slot.RequestedMinMip,
+                    slot.RequestedMaxMip,
                     ref slot.CompressedScratch,
                     ref slot.UncompressedScratch,
                     ref slot.PageCoords,
                     ref slot.BrickVoxels,
-                    out int count);
+                    out int count,
+                    out int diskBytes);
                 slot.ActiveBrickCount = count;
+                slot.DiskBytesRead = diskBytes;
                 slot.State = ok ? 2 : 3;
             }
             catch
@@ -677,7 +1100,17 @@ namespace VividRP.Runtime
 
                 if (slot.State == 2)
                 {
-                    CommitFrameToTilePool(cmd, slot.Key, slot.PageCoords, slot.BrickVoxels, slot.ActiveBrickCount, currentFrame);
+                    s_TotalDiskBytesRead += slot.DiskBytesRead;
+                    CommitMipsToTilePool(
+                        cmd,
+                        slot.Key,
+                        slot.MipLevelCount,
+                        slot.RequestedMinMip,
+                        slot.RequestedMaxMip,
+                        slot.PageCoords,
+                        slot.BrickVoxels,
+                        slot.ActiveBrickCount,
+                        currentFrame);
                     slot.State = 0;
                 }
                 else if (slot.State == 3)
@@ -687,15 +1120,33 @@ namespace VividRP.Runtime
             }
         }
 
-        private static void EnsureFreePoolCapacity(int neededBricks, int currentFrame)
+        private static void EnsureFreePoolCapacity(int neededBricks, int currentFrame, FrameCacheKey protectedKey)
         {
+            // Stage 1: Reclaim unneeded finer Mips from resident frames before evicting whole frames
+            if (s_FreePoolIndices.Count < neededBricks)
+            {
+                for (int i = 0; i < s_ResidentList.Count && s_FreePoolIndices.Count < neededBricks; i++)
+                {
+                    var candidate = s_ResidentList[i];
+                    if (candidate.Key.Equals(protectedKey))
+                        continue;
+                    int demandMinMip = candidate.LastUsedFrame == currentFrame
+                        ? candidate.CurrentFrameMinRequestedMip
+                        : candidate.LastRequestedMinMip;
+                    if (candidate.ResidentMinMip < demandMinMip)
+                        TrimEntryFinerMips(candidate, demandMinMip);
+                }
+            }
+
+            // Stage 2: Evict least-recently-used resident frames
             while (s_FreePoolIndices.Count < neededBricks && s_ResidentList.Count > 0)
             {
-                // Evict least-recently-used resident frame
                 int lruIndex = -1;
                 int oldestFrame = int.MaxValue;
                 for (int i = 0; i < s_ResidentList.Count; i++)
                 {
+                    if (s_ResidentList[i].Key.Equals(protectedKey))
+                        continue;
                     if (s_ResidentList[i].LastUsedFrame < oldestFrame)
                     {
                         oldestFrame = s_ResidentList[i].LastUsedFrame;
@@ -704,10 +1155,6 @@ namespace VividRP.Runtime
                 }
 
                 if (lruIndex < 0)
-                    break;
-
-                // Avoid thrashing frames actively used on this very same frame unless unavoidable
-                if (oldestFrame == currentFrame && s_ResidentList.Count == 1)
                     break;
 
                 var victim = s_ResidentList[lruIndex];
@@ -719,10 +1166,19 @@ namespace VividRP.Runtime
 
         private static void ReleaseFrameBricks(ResidentFrameEntry entry)
         {
-            if (entry?.PoolIndices == null)
+            if (entry?.Mips == null)
                 return;
-            for (int i = 0; i < entry.PoolIndices.Length; i++)
-                s_FreePoolIndices.Push(entry.PoolIndices[i]);
+            for (int m = 0; m < entry.Mips.Length; m++)
+            {
+                var mipData = entry.Mips[m];
+                if (mipData?.PoolIndices == null)
+                    continue;
+                for (int i = 0; i < mipData.PoolIndices.Length; i++)
+                    s_FreePoolIndices.Push(mipData.PoolIndices[i]);
+                mipData.Reset();
+            }
+            entry.TotalResidentBricks = 0;
+            entry.ResidentMinMip = entry.MipLevelCount;
         }
 
         private static uint PoolIndexToPackedCoord(int poolIndex)
@@ -741,7 +1197,7 @@ namespace VividRP.Runtime
                 return true;
 
             var fullPath = asset.ResolveStreamFullPath();
-            if (!VividSparseVolumeFormat.TryReadHeaderAndDirectory(fullPath, out var header, out var directory))
+            if (!VividSparseVolumeFormat.TryReadHeaderAndDirectory(fullPath, out var header, out var directory, out var mipSlices))
             {
                 state = null;
                 return false;
@@ -754,6 +1210,7 @@ namespace VividRP.Runtime
                 Header = header,
                 MipLevelCount = VividSparseVolumeFormat.GetMipLevelCount(header),
                 Directory = directory,
+                MipSlices = mipSlices,
                 SyncStream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read),
                 Valid = true
             };

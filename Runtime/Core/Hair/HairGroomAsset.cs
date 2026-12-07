@@ -238,7 +238,6 @@ namespace VividRP.Runtime
                     nameof(destination));
             }
 
-            float invStrandCount = 1.0f / Mathf.Max(1, parsed.Strands.Length);
             var vertices = parsed.Vertices;
             var segments = parsed.Segments;
 
@@ -250,7 +249,6 @@ namespace VividRP.Runtime
                 ref readonly var v0 = ref vertices[v0Index];
                 ref readonly var v1 = ref vertices[v1Index];
 
-                float strandFrac = (seg.StrandIndex + 0.5f) * invStrandCount;
                 float r0 = Mathf.Max(v0.Radius * radiusScale, 1e-6f);
                 float r1 = Mathf.Max(v1.Radius * radiusScale, 1e-6f);
 
@@ -258,7 +256,7 @@ namespace VividRP.Runtime
                 {
                     StartPositionRadius = new Vector4(v0.PositionOS.x, v0.PositionOS.y, v0.PositionOS.z, r0),
                     EndPositionRadius = new Vector4(v1.PositionOS.x, v1.PositionOS.y, v1.PositionOS.z, r1),
-                    StartEndUV = new Vector4(v0.StrandU, strandFrac, v1.StrandU, strandFrac),
+                    StartEndUV = new Vector4(v0.StrandU, v0.StrandRandom, v1.StrandU, v1.StrandRandom),
                 };
             }
 

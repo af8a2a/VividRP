@@ -365,6 +365,7 @@ namespace VividRP.Runtime
                 {
                     PassRecorder.PrepareFrame(graphAsset, cmdBuffer);
                     VividWindSystem.BindGlobals(cmdBuffer);
+                    HairGroomSystem.RecordDotsProxyWindUpdates(cmdBuffer, frameIndex);
                 }
 
                 preparedVirtualTextureFeedback = true;

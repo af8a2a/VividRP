@@ -14,7 +14,7 @@
 #pragma use_dxc
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Hair/VividStrandHairCommon.hlsl"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Hair/VividStrandHairWind.hlsl"
 
 #define VIVID_HAIR_MAX_SORT_BINS 1024u
 
@@ -103,47 +103,17 @@ void KTransformVertices(uint3 tid : SV_DispatchThreadID)
     HairGroomRestVertex v = _HairRestVertices[vIdx];
     float3 posWS = mul(_HairLocalToWorld, float4(v.positionOS, 1.0f)).xyz;
 
-    // Unified VividWindSystem real-time strand displacement (root-pinned at strandU == 0)
-    float windInfluence = _HairWindParams.x;
-    float maxWindDisp = _HairWindParams.y;
-    if (windInfluence > 1e-4f && maxWindDisp > 1e-5f)
+    // Unified VividWindSystem real-time strand displacement (shared single-source helper with DXR DOTS Proxy)
+    if (_HairWindParams.x > 1e-4f && _HairWindParams.y > 1e-5f)
     {
         float strandU = VividHairUnpackStrandU(v.packedAttrs);
-        if (strandU > 1e-4f)
-        {
-            float3 windVel = VividSampleWindVelocityWS(posWS);
-            float windSpeed = length(windVel);
-            if (windSpeed > 1e-4f)
-            {
-                float stiffness = max(_HairWindParams.z, 0.2f);
-                float bendWeight = pow(strandU, 1.35f + 0.45f * stiffness);
-                float3 windDir = windVel / windSpeed;
-                float dragMag = maxWindDisp * (1.0f - exp(-windSpeed * windInfluence * 0.12f));
-                float3 offsetWS = windDir * (dragMag * bendWeight);
-
-                // Per-strand aerodynamic flutter orthogonal to wind & rest strand tangent
-                float flutterAmp = _HairWindParams.w;
-                if (flutterAmp > 1e-5f)
-                {
-                    float strandRand = VividHairUnpackStrandRandom(v.packedAttrs);
-                    float3 rawTanWS = mul((float3x3)_HairLocalToWorld, v.tangentOS);
-                    float tanLenSq = dot(rawTanWS, rawTanWS);
-                    float3 restTanWS = tanLenSq > 1e-8f ? rawTanWS * rsqrt(tanLenSq) : float3(0.0f, -1.0f, 0.0f);
-                    float3 crossAxis = cross(windDir, restTanWS);
-                    float crossLenSq = dot(crossAxis, crossAxis);
-                    float3 flutterDir = crossLenSq > 1e-5f
-                        ? crossAxis * rsqrt(crossLenSq)
-                        : normalize(cross(windDir, abs(windDir.y) < 0.9f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f)));
-                    float phase = _HairWindTimeAndFreq.x * _HairWindTimeAndFreq.y * 6.2831853f
-                                + strandRand * 6.2831853f
-                                - strandU * 3.14159265f;
-                    float flutterWave = sin(phase) * 0.65f + cos(phase * 1.83f + strandRand * 3.7f) * 0.35f;
-                    offsetWS += flutterDir * (flutterWave * flutterAmp * saturate(windSpeed * 0.25f) * bendWeight);
-                }
-
-                posWS += offsetWS;
-            }
-        }
+        float strandRand = VividHairUnpackStrandRandom(v.packedAttrs);
+        posWS += VividEvaluateHairStrandWindOffsetWS(
+            posWS,
+            strandU,
+            strandRand,
+            _HairWindParams,
+            _HairWindTimeAndFreq.xy);
     }
 
     float4 clipPos = mul(_HairViewProjMatrix, float4(posWS, 1.0f));

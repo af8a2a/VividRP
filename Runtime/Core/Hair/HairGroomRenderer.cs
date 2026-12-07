@@ -53,6 +53,8 @@ namespace VividRP.Runtime
         [NonSerialized] private float m_BuiltRadiusScale = -1.0f;
         [NonSerialized] private bool m_DotsDirty = true;
         [NonSerialized] private int m_UpdateFrameCounter;
+        [NonSerialized] private bool m_LastDotsUpdateHadWind;
+        [NonSerialized] private int m_LastWindDotsFrame = -1;
 
         public HairGroomAsset GroomAsset
         {
@@ -266,23 +268,31 @@ namespace VividRP.Runtime
                 m_DotsGpuStream = new HairDotsGpuStream(written, runtimeMesh);
             }
 
-            Bounds conservativeBounds = m_GroomAsset.Bounds;
-            float expand = Mathf.Max(m_GroomAsset.DefaultRadius * RadiusScale * 4.0f, 0.01f);
-            conservativeBounds.Expand(expand);
+            Bounds conservativeBounds = ComputeConservativeDotsBounds();
 
             var cmd = CommandBufferPool.Get("HairGroomRenderer.ExpandDotsProxy");
             try
             {
+                bool windActive = m_Wind.WindInfluence > 1e-4f
+                    && m_Wind.MaxDisplacementMeters > 1e-5f
+                    && VividWindSceneRegistry.HasAnyWind;
+                HairGroomWindParameters activeWind = windActive ? m_Wind : default;
                 m_DotsGpuStream.RecordGpuUpdate(
                     cmd,
                     m_DotsSegmentBuffer,
                     written,
                     conservativeBounds,
                     ++m_UpdateFrameCounter,
+                    transform.localToWorldMatrix,
+                    transform.worldToLocalMatrix,
+                    activeWind,
+                    VividWindSystem.SimTime,
                     topologyVersion: m_GroomAsset.ContentVersion,
                     forceHistoryReset: true,
                     radiusScale: RadiusScale);
                 Graphics.ExecuteCommandBuffer(cmd);
+                m_LastDotsUpdateHadWind = windActive;
+                m_LastWindDotsFrame = -1;
             }
             finally
             {
@@ -295,6 +305,67 @@ namespace VividRP.Runtime
             m_BuiltAssetVersion = m_GroomAsset.ContentVersion;
             m_BuiltSegmentCount = written;
             m_BuiltRadiusScale = RadiusScale;
+        }
+
+        /// <summary>
+        /// Zero-allocation per-frame GPU wind update for the DXR DOTS proxy mesh recorded before
+        /// <c>RTASBuildPass</c>, keeping Reference Path Tracing pose identical to real-time StrandHair.
+        /// Skips GPU dispatch when no wind is active and the proxy is already at rest.
+        /// </summary>
+        internal void RecordWindDotsProxyUpdate(CommandBuffer cmd, int frameIndex)
+        {
+            if (cmd == null
+                || !isActiveAndEnabled
+                || !m_EnablePathTracingDotsProxy
+                || m_GroomAsset == null
+                || m_DotsGpuStream == null
+                || m_DotsSegmentBuffer == null
+                || !m_DotsSegmentBuffer.IsValid()
+                || m_BuiltSegmentCount <= 0)
+            {
+                return;
+            }
+
+            bool windActive = m_Wind.WindInfluence > 1e-4f
+                && m_Wind.MaxDisplacementMeters > 1e-5f
+                && VividWindSceneRegistry.HasAnyWind;
+            if (!windActive && !m_LastDotsUpdateHadWind)
+                return;
+
+            if (m_LastWindDotsFrame == frameIndex)
+                return;
+
+            HairGroomWindParameters activeWind = windActive ? m_Wind : default;
+            m_DotsGpuStream.RecordGpuUpdate(
+                cmd,
+                m_DotsSegmentBuffer,
+                m_BuiltSegmentCount,
+                ComputeConservativeDotsBounds(),
+                ++m_UpdateFrameCounter,
+                transform.localToWorldMatrix,
+                transform.worldToLocalMatrix,
+                activeWind,
+                VividWindSystem.SimTime,
+                topologyVersion: m_GroomAsset.ContentVersion,
+                forceHistoryReset: false,
+                radiusScale: RadiusScale);
+
+            m_LastDotsUpdateHadWind = windActive;
+            m_LastWindDotsFrame = frameIndex;
+        }
+
+        private Bounds ComputeConservativeDotsBounds()
+        {
+            Bounds bounds = m_GroomAsset.Bounds;
+            float expand = Mathf.Max(m_GroomAsset.DefaultRadius * RadiusScale * 4.0f, 0.01f);
+            if (m_Wind.WindInfluence > 1e-4f && m_Wind.MaxDisplacementMeters > 1e-5f)
+            {
+                var scale = transform.lossyScale;
+                float minScale = Mathf.Max(Mathf.Min(Mathf.Abs(scale.x), Mathf.Min(Mathf.Abs(scale.y), Mathf.Abs(scale.z))), 1e-3f);
+                expand += (m_Wind.MaxDisplacementMeters + m_Wind.FlutterAmplitude) / minScale;
+            }
+            bounds.Expand(expand * 2.0f);
+            return bounds;
         }
 
         private void EnsureDotsProxyGameObject()

@@ -2,6 +2,8 @@
 #pragma kernel CopyHairHistory
 #pragma use_dxc
 
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Hair/VividStrandHairWind.hlsl"
+
 struct HairGpuStrandSegment
 {
     float4 startPositionRadius;
@@ -18,9 +20,35 @@ uint _HairSegmentCount;
 uint _HairResetHistory;
 float _HairRadiusScale;
 float _HairRadiusCompensation;
+float4x4 _HairLocalToWorld;
+float4x4 _HairWorldToLocal;
+float4 _HairWindParams;       // x = windInfluence, y = maxDisplacementMeters, z = stiffness, w = flutterAmplitude
+float4 _HairWindTimeAndFreq;  // x = windSimTime, y = flutterFrequencyHz, zw = unused
 
 static const uint kHairVertexStride = 72u;
 static const uint kHairVerticesPerSegment = 12u;
+
+HairGpuStrandSegment ApplyHairWindToSegment(HairGpuStrandSegment seg)
+{
+    if (_HairWindParams.x <= 1e-4f || _HairWindParams.y <= 1e-5f)
+        return seg;
+
+    float3 startWS = mul(_HairLocalToWorld, float4(seg.startPositionRadius.xyz, 1.0f)).xyz;
+    float3 endWS = mul(_HairLocalToWorld, float4(seg.endPositionRadius.xyz, 1.0f)).xyz;
+
+    float startU = seg.startEndUV.x;
+    float endU = seg.startEndUV.z;
+    float strandRand = seg.startEndUV.y;
+
+    float3 offsetStartWS = VividEvaluateHairStrandWindOffsetWS(
+        startWS, startU, strandRand, _HairWindParams, _HairWindTimeAndFreq.xy);
+    float3 offsetEndWS = VividEvaluateHairStrandWindOffsetWS(
+        endWS, endU, strandRand, _HairWindParams, _HairWindTimeAndFreq.xy);
+
+    seg.startPositionRadius.xyz = mul(_HairWorldToLocal, float4(startWS + offsetStartWS, 1.0f)).xyz;
+    seg.endPositionRadius.xyz = mul(_HairWorldToLocal, float4(endWS + offsetEndWS, 1.0f)).xyz;
+    return seg;
+}
 
 void BuildHairFrame(
     float3 startPosition,
@@ -157,7 +185,7 @@ void ExpandHairDots(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (segmentIndex >= _HairSegmentCount)
         return;
 
-    HairGpuStrandSegment current = _HairCurrentSegments[segmentIndex];
+    HairGpuStrandSegment current = ApplyHairWindToSegment(_HairCurrentSegments[segmentIndex]);
     HairGpuStrandSegment previous = current;
     if (_HairResetHistory == 0u)
         previous = _HairPreviousSegments[segmentIndex];
@@ -215,7 +243,8 @@ void CopyHairHistory(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint segmentIndex = dispatchThreadId.x;
     if (segmentIndex < _HairSegmentCount)
     {
+        // Store wind-displaced endpoints so next frame's DXR/DOTS motion vectors match exact wind velocity
         _HairHistoryDestination[segmentIndex] =
-            _HairCurrentSegments[segmentIndex];
+            ApplyHairWindToSegment(_HairCurrentSegments[segmentIndex]);
     }
 }

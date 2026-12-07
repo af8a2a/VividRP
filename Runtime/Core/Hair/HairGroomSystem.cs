@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace VividRP.Runtime
 {
@@ -212,6 +213,24 @@ namespace VividRP.Runtime
             }
 
             return destination.Count;
+        }
+
+        /// <summary>
+        /// Dispatches zero-allocation GPU wind vertex updates for all active DXR DOTS hair proxies
+        /// right before RenderGraph / <c>RTASBuildPass</c> executes.
+        /// </summary>
+        public static void RecordDotsProxyWindUpdates(CommandBuffer cmd, int frameIndex)
+        {
+            if (cmd == null)
+                return;
+
+            int count = s_ActiveRenderers.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var renderer = s_ActiveRenderers[i];
+                if (renderer != null)
+                    renderer.RecordWindDotsProxyUpdate(cmd, frameIndex);
+            }
         }
 
         public static Bounds TransformBounds(Bounds localBounds, Matrix4x4 localToWorld)

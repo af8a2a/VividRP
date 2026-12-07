@@ -30,6 +30,14 @@ namespace VividRP.Runtime
             Shader.PropertyToID("_HairRadiusScale");
         private static readonly int RadiusCompensationId =
             Shader.PropertyToID("_HairRadiusCompensation");
+        private static readonly int LocalToWorldId =
+            Shader.PropertyToID("_HairLocalToWorld");
+        private static readonly int WorldToLocalId =
+            Shader.PropertyToID("_HairWorldToLocal");
+        private static readonly int WindParamsId =
+            Shader.PropertyToID("_HairWindParams");
+        private static readonly int WindTimeAndFreqId =
+            Shader.PropertyToID("_HairWindTimeAndFreq");
 
         private readonly ComputeShader m_Shader;
         private readonly int m_ExpandKernel;
@@ -106,6 +114,36 @@ namespace VividRP.Runtime
             bool forceHistoryReset = false,
             float radiusScale = 1.0f)
         {
+            HairGroomWindParameters noWind = default;
+            RecordGpuUpdate(
+                commandBuffer,
+                currentSegments,
+                segmentCount,
+                conservativeBounds,
+                frameIndex,
+                Matrix4x4.identity,
+                Matrix4x4.identity,
+                noWind,
+                0.0f,
+                topologyVersion,
+                forceHistoryReset,
+                radiusScale);
+        }
+
+        public void RecordGpuUpdate(
+            CommandBuffer commandBuffer,
+            GraphicsBuffer currentSegments,
+            int segmentCount,
+            Bounds conservativeBounds,
+            int frameIndex,
+            Matrix4x4 localToWorld,
+            Matrix4x4 worldToLocal,
+            in HairGroomWindParameters wind,
+            float windSimTime,
+            int topologyVersion = 0,
+            bool forceHistoryReset = false,
+            float radiusScale = 1.0f)
+        {
             ThrowIfDisposed();
             if (commandBuffer == null)
                 throw new ArgumentNullException(nameof(commandBuffer));
@@ -127,6 +165,9 @@ namespace VividRP.Runtime
             m_ResetRequested = false;
             m_Mesh.bounds = conservativeBounds;
 
+            VividWindSystem.BindToCompute(commandBuffer, m_Shader, m_ExpandKernel);
+            VividWindSystem.BindToCompute(commandBuffer, m_Shader, m_CopyKernel);
+
             commandBuffer.SetComputeIntParam(
                 m_Shader,
                 SegmentCountId,
@@ -143,6 +184,26 @@ namespace VividRP.Runtime
                 m_Shader,
                 RadiusCompensationId,
                 HairDotsMeshBuilder.RadiusCompensation);
+            commandBuffer.SetComputeMatrixParam(
+                m_Shader,
+                LocalToWorldId,
+                localToWorld);
+            commandBuffer.SetComputeMatrixParam(
+                m_Shader,
+                WorldToLocalId,
+                worldToLocal);
+            commandBuffer.SetComputeVectorParam(
+                m_Shader,
+                WindParamsId,
+                new Vector4(
+                    Mathf.Max(0.0f, wind.WindInfluence),
+                    Mathf.Max(0.0f, wind.MaxDisplacementMeters),
+                    Mathf.Clamp(wind.Stiffness, 0.2f, 4.0f),
+                    Mathf.Max(0.0f, wind.FlutterAmplitude)));
+            commandBuffer.SetComputeVectorParam(
+                m_Shader,
+                WindTimeAndFreqId,
+                new Vector4(windSimTime, Mathf.Max(0.5f, wind.FlutterFrequency), 0.0f, 0.0f));
             commandBuffer.SetComputeBufferParam(
                 m_Shader,
                 m_ExpandKernel,

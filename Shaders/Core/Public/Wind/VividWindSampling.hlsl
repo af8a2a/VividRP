@@ -7,6 +7,7 @@
 // Byte-for-byte mirror of Runtime/SubSystem/Wind/VividWindShaderParams.cs
 // ============================================================================
 
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
 
 #define VIVID_WIND_MODE_DIRECTIONAL 0

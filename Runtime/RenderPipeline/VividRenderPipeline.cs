@@ -364,7 +364,9 @@ namespace VividRP.Runtime
                 using (s_PrepareFrameMarker.Auto())
                 {
                     PassRecorder.PrepareFrame(graphAsset, cmdBuffer);
-                    VividWindSystem.BindGlobals(cmdBuffer);
+                    var frameData = PassRecorder.GetFrameData();
+                    VividWindSystem.PrepareFrame(frameData);
+                    VividWindSystem.DispatchSimulation(cmdBuffer, frameData, frameData.Get<VividWindFrameData>());
                     HairGroomSystem.RecordDotsProxyWindUpdates(cmdBuffer, frameIndex);
                 }
 

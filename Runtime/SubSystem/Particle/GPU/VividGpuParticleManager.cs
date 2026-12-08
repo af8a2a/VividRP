@@ -578,7 +578,12 @@ namespace VividRP.Runtime.Particle.GPU
             if (system.shape.enabled) flags |= 1u << 6;
             VividParticleExternalForcesModule extForces = system.externalForces;
             bool aeroLeaves = extForces.enabled && extForces.aerodynamicLeaves;
-            if (aeroLeaves) flags |= 1u << 7;
+            if (aeroLeaves)
+            {
+                flags |= 1u << 7;
+                if (extForces.spawnGrounded) flags |= 1u << 8;
+                if (extForces.persistentLeaves) flags |= 1u << 9;
+            }
 
             state.FrameSeedCounter++;
             uint seed = main.useAutoRandomSeed

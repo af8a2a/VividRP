@@ -74,6 +74,12 @@ namespace VividRP.Runtime.Particle
         [SerializeField, Range(0.0f, 0.8f)]
         private float m_ColorVariation = 0.25f;
 
+        [SerializeField]
+        private bool m_SpawnGrounded;
+
+        [SerializeField]
+        private bool m_PersistentLeaves;
+
         public bool enabled
         {
             get => m_Enabled;
@@ -168,6 +174,18 @@ namespace VividRP.Runtime.Particle
         {
             get => m_ColorVariation;
             set { float v = Mathf.Clamp(value, 0.0f, 0.8f); if (!Mathf.Approximately(m_ColorVariation, v)) { m_ColorVariation = v; NotifyChanged(); } }
+        }
+
+        public bool spawnGrounded
+        {
+            get => m_SpawnGrounded;
+            set { if (m_SpawnGrounded != value) { m_SpawnGrounded = value; NotifyChanged(); } }
+        }
+
+        public bool persistentLeaves
+        {
+            get => m_PersistentLeaves;
+            set { if (m_PersistentLeaves != value) { m_PersistentLeaves = value; NotifyChanged(); } }
         }
 
         public VividParticleForceField GetInfluence(int index)
@@ -276,6 +294,8 @@ namespace VividRP.Runtime.Particle
             m_LiftOffWindSpeed = source.m_LiftOffWindSpeed;
             m_SizeVariation = source.m_SizeVariation;
             m_ColorVariation = source.m_ColorVariation;
+            m_SpawnGrounded = source.m_SpawnGrounded;
+            m_PersistentLeaves = source.m_PersistentLeaves;
             Validate();
         }
 

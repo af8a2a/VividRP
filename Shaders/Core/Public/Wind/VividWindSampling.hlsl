@@ -86,42 +86,50 @@ float3 VividWindProceduralTurbulence(float3 worldPos, float simTime, float freqH
 // L0 Analytic Wind Evaluation (Global Wind + Gusts + Turbulence + Local Zones)
 // ============================================================================
 
-float3 VividEvaluateAnalyticWindWS(float3 worldPos)
+float3 VividEvaluateGlobalWindWS(float3 worldPos)
 {
     uint flags = _WindCountsAndFlags.y;
-    uint zoneCount = min(_WindCountsAndFlags.x, VIVID_WIND_MAX_LOCAL_ZONES);
-    if ((flags & VIVID_WIND_FLAG_HAS_GLOBAL_WIND) == 0u && zoneCount == 0u)
+    if ((flags & VIVID_WIND_FLAG_HAS_GLOBAL_WIND) == 0u)
         return float3(0.0f, 0.0f, 0.0f);
 
     float3 wind = float3(0.0f, 0.0f, 0.0f);
     float simTime = _WindGustParams.w;
 
-    if ((flags & VIVID_WIND_FLAG_HAS_GLOBAL_WIND) != 0u)
+    float3 dir = _WindGlobalDirAndSpeed.xyz;
+    float speed = _WindGlobalDirAndSpeed.w;
+
+    // Travelling wave gust along wind direction
+    float gustAmp = _WindGustParams.x;
+    float gustFreq = _WindGustParams.y;
+    float invGustScale = _WindGustParams.z;
+    float gust = 0.0f;
+    if (gustAmp > 1e-5f)
     {
-        float3 dir = _WindGlobalDirAndSpeed.xyz;
-        float speed = _WindGlobalDirAndSpeed.w;
-
-        // Travelling wave gust along wind direction
-        float gustAmp = _WindGustParams.x;
-        float gustFreq = _WindGustParams.y;
-        float invGustScale = _WindGustParams.z;
-        float gust = 0.0f;
-        if (gustAmp > 1e-5f)
-        {
-            float travelPhase = dot(worldPos, dir) * invGustScale * 6.2831853f - simTime * gustFreq * 6.2831853f;
-            float crossPhase = dot(worldPos, float3(-dir.z, 0.3f, dir.x)) * invGustScale * 2.7f;
-            float wave = 0.5f + 0.5f * sin(travelPhase + 0.65f * sin(crossPhase));
-            gust = gustAmp * wave;
-        }
-
-        wind += dir * (speed + gust);
-
-        float turbAmp = _WindTurbulenceParams.x;
-        if (turbAmp > 1e-5f)
-        {
-            wind += VividWindProceduralTurbulence(worldPos, simTime, _WindTurbulenceParams.y, _WindTurbulenceParams.z) * turbAmp;
-        }
+        float travelPhase = dot(worldPos, dir) * invGustScale * 6.2831853f - simTime * gustFreq * 6.2831853f;
+        float crossPhase = dot(worldPos, float3(-dir.z, 0.3f, dir.x)) * invGustScale * 2.7f;
+        float wave = 0.5f + 0.5f * sin(travelPhase + 0.65f * sin(crossPhase));
+        gust = gustAmp * wave;
     }
+
+    wind += dir * (speed + gust);
+
+    float turbAmp = _WindTurbulenceParams.x;
+    if (turbAmp > 1e-5f)
+    {
+        wind += VividWindProceduralTurbulence(worldPos, simTime, _WindTurbulenceParams.y, _WindTurbulenceParams.z) * turbAmp;
+    }
+
+    return wind;
+}
+
+float3 VividEvaluateLocalWindZonesWS(float3 worldPos)
+{
+    uint zoneCount = min(_WindCountsAndFlags.x, VIVID_WIND_MAX_LOCAL_ZONES);
+    if (zoneCount == 0u)
+        return float3(0.0f, 0.0f, 0.0f);
+
+    float3 wind = float3(0.0f, 0.0f, 0.0f);
+    float simTime = _WindGustParams.w;
 
     // Local wind zones (Directional tunnels, Spherical blasts/suction, Vortexes)
     [loop]
@@ -196,6 +204,11 @@ float3 VividEvaluateAnalyticWindWS(float3 worldPos)
     return wind;
 }
 
+float3 VividEvaluateAnalyticWindWS(float3 worldPos)
+{
+    return VividEvaluateGlobalWindWS(worldPos) + VividEvaluateLocalWindZonesWS(worldPos);
+}
+
 // ============================================================================
 // L1 Unified World Wind Sampling (Near Clipmap -> Far Clipmap -> L0 Analytic)
 // ============================================================================
@@ -248,6 +261,28 @@ float3 VividSampleWindVelocityWS(float3 worldPos)
     }
 
     return farOrAnalytic;
+}
+
+// Zero-latency responsive wind sampler for fast-moving character/blade wakes (leaves, debris, sparks):
+// Uses instantaneous L0 local wind zones for 0-frame attack latency during acceleration/dashes, while
+// preserving the L1 3D clipmap's advected residual fluid wake after the disturber moves away.
+float3 VividSampleWindVelocityResponsiveWS(float3 worldPos)
+{
+    float3 clipmapWind = VividSampleWindVelocityWS(worldPos);
+    uint zoneCount = min(_WindCountsAndFlags.x, VIVID_WIND_MAX_LOCAL_ZONES);
+    if (zoneCount == 0u || (_WindCountsAndFlags.y & VIVID_WIND_FLAG_HAS_CLIPMAP) == 0u)
+        return clipmapWind;
+
+    float3 vGlobal = VividEvaluateGlobalWindWS(worldPos);
+    float3 vLocal = VividEvaluateLocalWindZonesWS(worldPos);
+    float3 vClipWake = clipmapWind - vGlobal;
+
+    float localLenSq = dot(vLocal, vLocal);
+    float clipWakeLenSq = dot(vClipWake, vClipWake);
+    float3 effectiveWake = localLenSq >= clipWakeLenSq
+        ? vLocal
+        : lerp(vClipWake, vLocal, 0.25f);
+    return vGlobal + effectiveWake;
 }
 
 #endif // VIVID_WIND_SAMPLING_INCLUDED

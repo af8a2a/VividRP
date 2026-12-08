@@ -6,6 +6,7 @@ using UnityEngine.Rendering;
 using VividRP.Runtime;
 using VividRP.Runtime.Particle;
 using VividRP.Runtime.RenderPass.Core;
+using VividRP.Samples.ParticleLookDev;
 
 namespace VividRP.Samples.ParticleLookDev.Editor
 {
@@ -53,6 +54,12 @@ namespace VividRP.Samples.ParticleLookDev.Editor
             Material matPillar = CreateOrUpdateLitMaterial(
                 PillarMatPath, standardShader,
                 new Color(0.32f, 0.30f, 0.27f, 1.0f), metallic: 0.05f, smoothness: 0.32f);
+            Material matDisturberBody = CreateOrUpdateLitMaterial(
+                DemoRoot + "/Disturber_ObsidianArmor.mat", standardShader,
+                new Color(0.07f, 0.08f, 0.10f, 1.0f), metallic: 0.35f, smoothness: 0.58f);
+            Material matDisturberSash = CreateOrUpdateLitMaterial(
+                DemoRoot + "/Disturber_CrimsonAccent.mat", standardShader,
+                new Color(0.58f, 0.09f, 0.07f, 1.0f), metallic: 0.05f, smoothness: 0.28f);
             VolumeProfile volumeProfile = CreateOrUpdateVolumeProfile(VolumeProfilePath);
 
             AssetDatabase.SaveAssets();
@@ -65,6 +72,8 @@ namespace VividRP.Samples.ParticleLookDev.Editor
             matLeaf = AssetDatabase.LoadAssetAtPath<Material>(LeafMatPath);
             matFloor = AssetDatabase.LoadAssetAtPath<Material>(GroundMatPath);
             matPillar = AssetDatabase.LoadAssetAtPath<Material>(PillarMatPath);
+            matDisturberBody = AssetDatabase.LoadAssetAtPath<Material>(DemoRoot + "/Disturber_ObsidianArmor.mat");
+            matDisturberSash = AssetDatabase.LoadAssetAtPath<Material>(DemoRoot + "/Disturber_CrimsonAccent.mat");
             volumeProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(VolumeProfilePath);
 
             var root = new GameObject("FallenLeavesWindDemo_Root");
@@ -113,80 +122,104 @@ namespace VividRP.Samples.ParticleLookDev.Editor
             fill.shadows = LightShadows.None;
             fillGo.AddComponent<VividAdditionalLightData>();
 
-            // 3. Unified VividWindSystem: Global Wind (travelling gusts + turbulence) + Vortex Whirlwind Zone
+            // 3. Unified VividWindSystem: Calm ambient courtyard breeze (below lift-off threshold so resting leaves stay still)
             var windRoot = new GameObject("VividWindField");
             windRoot.transform.SetParent(root.transform, false);
 
-            var globalWindGo = new GameObject("AutumnGlobalWind");
+            var globalWindGo = new GameObject("AutumnAmbientBreeze");
             globalWindGo.transform.SetParent(windRoot.transform, false);
-            globalWindGo.transform.rotation = Quaternion.LookRotation(new Vector3(1.0f, 0.0f, 0.18f).normalized, Vector3.up);
+            globalWindGo.transform.rotation = Quaternion.LookRotation(new Vector3(1.0f, 0.0f, 0.2f).normalized, Vector3.up);
             var gWind = globalWindGo.AddComponent<VividGlobalWind>();
             gWind.priority = 10;
-            gWind.windSpeed = 3.2f;
-            gWind.gustStrength = 3.8f;
-            gWind.gustFrequency = 0.22f;
-            gWind.gustSpatialScale = 14.0f;
-            gWind.turbulenceStrength = 1.15f;
-            gWind.turbulenceFrequency = 0.65f;
+            gWind.windSpeed = 1.15f;
+            gWind.gustStrength = 0.55f;
+            gWind.gustFrequency = 0.18f;
+            gWind.gustSpatialScale = 16.0f;
+            gWind.turbulenceStrength = 0.35f;
+            gWind.turbulenceFrequency = 0.5f;
             gWind.turbulenceScale = 3.5f;
             gWind.enableDynamicClipmap = true;
             gWind.enableGlobalSdfDeflection = true;
+            // Slightly slower relaxation lets the moving disturber's wake linger naturally in the 3D clipmap
+            gWind.advectionRate = 1.15f;
+            gWind.relaxationRate = 2.2f;
 
-            var vortexGo = new GameObject("WhirlwindVortexZone");
-            vortexGo.transform.SetParent(windRoot.transform, false);
-            vortexGo.transform.position = new Vector3(0.4f, 1.1f, 0.6f);
-            var vortex = vortexGo.AddComponent<VividLocalWindZone>();
-            vortex.mode = VividLocalWindMode.Vortex;
-            vortex.shape = VividLocalWindShape.Sphere;
-            vortex.radius = 3.4f;
-            vortex.edgeFalloff = 0.45f;
-            vortex.strength = 10.5f;
-            vortex.pulseMagnitude = 2.0f;
-            vortex.pulseFrequency = 0.35f;
-            vortex.vortexInwardPull = 2.8f;
-            vortex.vortexUpdraft = 3.6f;
-            vortex.turbulence = 0.85f;
-
-            // 4. GPU Aerodynamic Leaf Emitter A: Canopy Falling Leaves
-            var canopyGo = new GameObject("CanopyLeaves_GpuParticles");
-            canopyGo.transform.SetParent(root.transform, false);
-            canopyGo.transform.position = new Vector3(-2.5f, 4.4f, 0.5f);
-            ConfigureLeafParticleSystem(
-                canopyGo.AddComponent<VividParticleSystem>(),
-                leafMesh,
-                matLeaf,
-                floorPlaneAnchor.transform,
-                maxParticles: 2400,
-                rateOverTime: 180.0f,
-                initialBurst: 400,
-                startLifetime: 14.0f,
-                startSize: 0.19f,
-                boxSize: new Vector3(10.0f, 1.2f, 6.5f),
-                liftOffWindSpeed: 2.8f);
-
-            // 5. GPU Aerodynamic Leaf Emitter B: Ground Carpet (settles flat & lifts off in gusts/vortex)
-            var carpetGo = new GameObject("GroundCarpetLeaves_GpuParticles");
+            // 4. PBZ-style Persistent Ground Leaf Carpet (scattered directly flat on stone floor; zero mid-air spawning!)
+            var carpetGo = new GameObject("GroundLeaves_Carpet_3600");
             carpetGo.transform.SetParent(root.transform, false);
-            carpetGo.transform.position = new Vector3(0.0f, 0.14f, 0.5f);
-            ConfigureLeafParticleSystem(
-                carpetGo.AddComponent<VividParticleSystem>(),
+            carpetGo.transform.position = new Vector3(0.0f, 0.0f, 0.4f);
+            var carpetPs = carpetGo.AddComponent<VividParticleSystem>();
+            ConfigurePersistentGroundLeafCarpet(
+                carpetPs,
                 leafMesh,
                 matLeaf,
                 floorPlaneAnchor.transform,
-                maxParticles: 2000,
-                rateOverTime: 85.0f,
-                initialBurst: 900,
-                startLifetime: 18.0f,
-                startSize: 0.18f,
-                boxSize: new Vector3(9.5f, 0.10f, 6.5f),
-                liftOffWindSpeed: 3.1f);
+                leafCount: 3600,
+                startSize: 0.175f,
+                carpetSizeXZ: new Vector2(11.5f, 7.2f),
+                liftOffWindSpeed: 3.8f);
+
+            // 5. Moving Disturber (PBZ-style Swordsman Silhouette + Velocity-Coupled Wake Wind Zones)
+            var disturberGo = new GameObject("SwordsmanDisturber");
+            disturberGo.transform.SetParent(root.transform, false);
+            disturberGo.transform.position = new Vector3(-4.6f, 0.0f, 0.4f);
+
+            // Visual stylized character silhouette (capsule torso + wide kasa/cloak collar + crimson accent)
+            var body = GameObject.CreatePrimitive(PrimitiveType.Capsule);
+            body.name = "BodySilhouette";
+            body.transform.SetParent(disturberGo.transform, false);
+            body.transform.localPosition = new Vector3(0.0f, 0.92f, 0.0f);
+            body.transform.localScale = new Vector3(0.52f, 0.92f, 0.52f);
+            body.GetComponent<Renderer>().sharedMaterial = matDisturberBody;
+            Object.DestroyImmediate(body.GetComponent<Collider>());
+
+            var cloak = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            cloak.name = "CloakHem";
+            cloak.transform.SetParent(disturberGo.transform, false);
+            cloak.transform.localPosition = new Vector3(0.0f, 0.38f, 0.0f);
+            cloak.transform.localScale = new Vector3(0.68f, 0.36f, 0.68f);
+            cloak.GetComponent<Renderer>().sharedMaterial = matDisturberBody;
+            Object.DestroyImmediate(cloak.GetComponent<Collider>());
+
+            var sash = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            sash.name = "CrimsonSash";
+            sash.transform.SetParent(disturberGo.transform, false);
+            sash.transform.localPosition = new Vector3(0.0f, 0.95f, -0.26f);
+            sash.transform.localScale = new Vector3(0.42f, 0.14f, 0.12f);
+            sash.GetComponent<Renderer>().sharedMaterial = matDisturberSash;
+            Object.DestroyImmediate(sash.GetComponent<Collider>());
+
+            var wakeDisturber = disturberGo.AddComponent<VividWindWakeDisturber>();
+            wakeDisturber.minActivationSpeed = 0.15f;
+            wakeDisturber.referenceSpeed = 5.5f;
+            wakeDisturber.accelerationBurstBoost = 0.45f;
+            wakeDisturber.vortexRadius = 2.6f;
+            wakeDisturber.vortexTrailDistance = 0.45f;
+            wakeDisturber.vortexHeightOffset = 0.85f;
+            wakeDisturber.maxVortexStrength = 14.5f;
+            wakeDisturber.maxVortexInwardPull = 3.4f;
+            wakeDisturber.maxVortexUpdraft = 5.4f;
+            wakeDisturber.sweepRadius = 1.9f;
+            wakeDisturber.sweepHeightOffset = 0.26f;
+            wakeDisturber.maxSweepStrength = 11.5f;
+
+            var runner = disturberGo.AddComponent<VividFallenLeavesDisturberRunner>();
+            runner.WakeDisturber = wakeDisturber;
+            runner.GroundLeafCarpet = carpetPs;
+            runner.InitialLeafCount = 3600;
+            runner.AutoPatrol = true;
+            runner.CenterOffset = new Vector3(0.0f, 0.0f, 0.4f);
+            runner.SpanX = 4.6f;
+            runner.SpanZ = 2.6f;
+            runner.CycleSpeed = 0.58f;
+            runner.DashBurstModulation = 0.55f;
 
             // 6. Main LookDev Camera
             var camGo = new GameObject("Main Camera");
             camGo.tag = "MainCamera";
             camGo.transform.SetParent(root.transform, false);
-            camGo.transform.position = new Vector3(0.0f, 2.35f, -6.2f);
-            camGo.transform.LookAt(new Vector3(0.2f, 1.25f, 0.8f), Vector3.up);
+            camGo.transform.position = new Vector3(0.0f, 2.55f, -6.5f);
+            camGo.transform.LookAt(new Vector3(0.0f, 0.85f, 0.6f), Vector3.up);
             var cam = camGo.AddComponent<Camera>();
             cam.fieldOfView = 42.0f;
             cam.nearClipPlane = 0.05f;
@@ -195,76 +228,71 @@ namespace VividRP.Samples.ParticleLookDev.Editor
             camGo.AddComponent<VividAdditionalCameraData>();
 
             EditorSceneManager.SaveScene(scene, ScenePath);
-            Debug.Log($"[FallenLeavesDemo] Built AAA Fallen Leaves x Wind Interaction Demo at {ScenePath}");
+            Debug.Log($"[FallenLeavesDemo] Built PBZ-style Fallen Leaves x Moving Disturber Demo at {ScenePath}");
         }
 
-        private static void ConfigureLeafParticleSystem(
+        private static void ConfigurePersistentGroundLeafCarpet(
             VividParticleSystem ps,
             Mesh leafMesh,
             Material leafMat,
             Transform groundPlane,
-            int maxParticles,
-            float rateOverTime,
-            int initialBurst,
-            float startLifetime,
+            int leafCount,
             float startSize,
-            Vector3 boxSize,
+            Vector2 carpetSizeXZ,
             float liftOffWindSpeed)
         {
             ps.main.simulationBackend = VividParticleSimulationBackend.GpuCompute;
             ps.main.simulationSpace = VividParticleSystemSimulationSpace.World;
-            ps.main.maxParticles = maxParticles;
-            ps.main.duration = 20.0f;
-            ps.main.loop = true;
-            ps.main.startLifetime = startLifetime;
-            ps.main.startSpeed = 0.15f;
+            ps.main.maxParticles = leafCount;
+            ps.main.duration = 60.0f;
+            ps.main.loop = false;
+            ps.main.startLifetime = 3600.0f;
+            ps.main.startSpeed = 0.0f;
             ps.main.startSize = startSize;
-            ps.main.gravityModifier = 0.38f;
+            ps.main.gravityModifier = 0.42f;
             ps.main.startColor = new Color(0.96f, 0.64f, 0.24f, 1.0f);
 
+            // Zero continuous spawning: leaves never pop out of thin air; scattered once on ground at t=0
             ps.emission.enabled = true;
-            ps.emission.rateOverTime = rateOverTime;
-            ps.emission.bursts = new[] { new VividParticleBurst(0.0f, initialBurst) };
+            ps.emission.rateOverTime = 0.0f;
+            ps.emission.bursts = new[] { new VividParticleBurst(0.0f, leafCount) };
 
             ps.shape.enabled = true;
             ps.shape.shapeType = VividParticleShapeType.Box;
-            ps.shape.boxSize = boxSize;
+            ps.shape.boxSize = new Vector3(carpetSizeXZ.x, 0.02f, carpetSizeXZ.y);
 
-            // Smooth size fade-in and fade-out at end of lifetime
-            ps.sizeOverLifetime.enabled = true;
-            ps.sizeOverLifetime.size = new AnimationCurve(
-                new Keyframe(0.0f, 0.35f),
-                new Keyframe(0.06f, 1.0f),
-                new Keyframe(0.88f, 1.0f),
-                new Keyframe(1.0f, 0.0f));
+            // Constant physical leaf size throughout persistent life
+            ps.sizeOverLifetime.enabled = false;
 
-            // Subtle ambient turbulence in addition to VividWindSystem
+            // Gentle airborne flutter turbulence (automatically muted to 0 while grounded)
             ps.noise.enabled = true;
-            ps.noise.strength = AnimationCurve.Constant(0.0f, 1.0f, 0.35f);
+            ps.noise.strength = AnimationCurve.Constant(0.0f, 1.0f, 0.28f);
             ps.noise.frequency = 0.45f;
-            ps.noise.scrollSpeed = AnimationCurve.Constant(0.0f, 1.0f, 0.35f);
+            ps.noise.scrollSpeed = AnimationCurve.Constant(0.0f, 1.0f, 0.30f);
 
-            // AAA Thin-Plate Leaf Aerodynamics + VividWindSystem Coupling
+            // PBZ Persistent Grounded Leaf Aerodynamics
             ps.externalForces.enabled = true;
             ps.externalForces.multiplier = AnimationCurve.Constant(0.0f, 1.0f, 1.0f);
             ps.externalForces.aerodynamicLeaves = true;
-            ps.externalForces.normalDrag = 5.0f;
+            ps.externalForces.spawnGrounded = true;
+            ps.externalForces.persistentLeaves = true;
+            ps.externalForces.normalDrag = 5.2f;
             ps.externalForces.tangentDrag = 0.72f;
             ps.externalForces.liftStrength = 2.8f;
-            ps.externalForces.flutterStrength = 2.4f;
-            ps.externalForces.tumbleTorque = 3.8f;
-            ps.externalForces.groundFriction = 6.2f;
+            ps.externalForces.flutterStrength = 2.3f;
+            ps.externalForces.tumbleTorque = 4.0f;
+            ps.externalForces.groundFriction = 6.5f;
             ps.externalForces.liftOffWindSpeed = liftOffWindSpeed;
-            ps.externalForces.sizeVariation = 0.32f;
-            ps.externalForces.colorVariation = 0.65f;
+            ps.externalForces.sizeVariation = 0.34f;
+            ps.externalForces.colorVariation = 0.68f;
 
-            // Analytical ground collision (leaves settle flat on y=0 and lift off in gusts/vortices)
+            // Analytical ground collision (leaves rest flat on y=0, lift off on wake, then flutter back and settle flat)
             ps.collision.enabled = true;
             ps.collision.type = VividParticleCollisionType.Planes;
-            ps.collision.bounce = 0.05f;
-            ps.collision.dampen = 0.65f;
+            ps.collision.bounce = 0.04f;
+            ps.collision.dampen = 0.68f;
             ps.collision.lifetimeLoss = 0.0f;
-            ps.collision.radiusScale = 0.18f;
+            ps.collision.radiusScale = 0.16f;
             ps.collision.minKillSpeed = 0.0f;
             ps.collision.maxKillSpeed = 1000.0f;
             ps.collision.AddPlane(groundPlane);

@@ -4,6 +4,7 @@
     "references": [
         "VividRP.Runtime",
         "VividRP.Editor",
+        "VividRP.Samples.ParticleLookDev",
         "Unity.RenderPipelines.Core.Runtime",
         "Unity.TextMeshPro"
     ],

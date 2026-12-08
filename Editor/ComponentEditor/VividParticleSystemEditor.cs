@@ -2792,6 +2792,8 @@ namespace VividRP.Editor
                             DrawRelative(module, "m_LiftOffWindSpeed");
                             DrawRelative(module, "m_SizeVariation");
                             DrawRelative(module, "m_ColorVariation");
+                            DrawRelative(module, "m_SpawnGrounded");
+                            DrawRelative(module, "m_PersistentLeaves");
                         }
                     }
                 }

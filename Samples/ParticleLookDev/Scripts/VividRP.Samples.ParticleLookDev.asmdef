@@ -1,0 +1,17 @@
+{
+    "name": "VividRP.Samples.ParticleLookDev",
+    "rootNamespace": "VividRP.Samples.ParticleLookDev",
+    "references": [
+        "VividRP.Runtime",
+        "Unity.RenderPipelines.Core.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -32,7 +32,7 @@ uint _GpuParticleEmitCount;
 uint _GpuParticleFrameSeed;
 uint _GpuParticleSimulationSpace; // 0 = Local, 1 = World
 uint _GpuParticleMeshIndexCount;
-uint _GpuParticleFlags; // bit0: ColorOverLifetime, bit1: SizeOverLifetime, bit2: VelocityOverLifetime, bit3: ForceOverLifetime, bit4: LimitVelocity, bit5: Noise, bit6: ShapeEnabled, bit7: AerodynamicLeaves
+uint _GpuParticleFlags; // bit0: ColorOverLifetime, bit1: SizeOverLifetime, bit2: VelocityOverLifetime, bit3: ForceOverLifetime, bit4: LimitVelocity, bit5: Noise, bit6: ShapeEnabled, bit7: AerodynamicLeaves, bit8: SpawnGrounded, bit9: PersistentLeaves
 
 float _GpuParticleDeltaTime;
 float _GpuParticleTime;
@@ -351,6 +351,7 @@ void EmitParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     bool aeroLeaves = (_GpuParticleFlags & (1u << 7u)) != 0u;
+    bool spawnGrounded = aeroLeaves && ((_GpuParticleFlags & (1u << 8u)) != 0u);
     float lifetime = max(0.001, _GpuParticleStartLifetime);
     float startSize = max(0.001, _GpuParticleStartSize);
     float4 color = _GpuParticleStartColor;
@@ -363,8 +364,30 @@ void EmitParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
         startSize *= lerp(1.0 - sizeVar, 1.0 + sizeVar, VividGpuParticleRand01(rng));
         lifetime *= lerp(0.80, 1.20, VividGpuParticleRand01(rng));
         color = EvaluateLeafTintVariation(particleIndex, color, _GpuParticleAeroParams2.x);
-        orientation = VividGpuQuatRandomUniform(rng);
-        angularState = float4(VividGpuParticleRandUnitVector(rng) * VividGpuParticleRandRange(rng, 0.6, 2.6), 0.0);
+
+        if (spawnGrounded)
+        {
+            // PBZ-style ground leaf carpet: scatter directly flat on ground with subtle micro-layer offset to prevent Z-fighting
+            float microHeight = VividGpuParticleRandRange(rng, 0.004, 0.018);
+            if (_GpuParticleSimulationSpace == 1u)
+            {
+                float3 groundedLocal = float3(localPos.x, microHeight, localPos.z);
+                pos = mul(_GpuParticleLocalToWorld, float4(groundedLocal, 1.0)).xyz;
+            }
+            else
+            {
+                pos.y = microHeight;
+            }
+            vel = float3(0.0, 0.0, 0.0);
+            float randomYaw = VividGpuParticleRandRange(rng, 0.0, 6.28318530718);
+            orientation = VividGpuQuatFromAxisAngle(float3(0.0, 1.0, 0.0), randomYaw);
+            angularState = float4(0.0, 0.0, 0.0, 1.0);
+        }
+        else
+        {
+            orientation = VividGpuQuatRandomUniform(rng);
+            angularState = float4(VividGpuParticleRandUnitVector(rng) * VividGpuParticleRandRange(rng, 0.6, 2.6), 0.0);
+        }
     }
 
     VividGpuParticle p;
@@ -407,10 +430,11 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
     VividGpuParticle p = _VividGpuParticles[particleIndex];
 
     float dt = max(0.0, _GpuParticleDeltaTime);
-    float age = p.VelocityAge.w + dt;
     float lifetime = max(0.001, p.Params.x);
+    bool persistentLeaves = ((_GpuParticleFlags & (1u << 7u)) != 0u) && ((_GpuParticleFlags & (1u << 9u)) != 0u);
+    float age = persistentLeaves ? min(p.VelocityAge.w + dt, lifetime * 0.5) : (p.VelocityAge.w + dt);
 
-    if (age >= lifetime)
+    if (!persistentLeaves && age >= lifetime)
     {
         uint deadSlot;
         InterlockedAdd(_VividGpuParticleCounters[VIVID_GPU_PARTICLE_COUNTER_DEAD_COUNT], 1u, deadSlot);
@@ -433,7 +457,8 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
     float leafSeed0 = float(leafHash & 0xFFFFu) * (1.0 / 65535.0);
     float leafSeed1 = float((leafHash >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
 
-    // Sample unified VividWindSystem world velocity once when needed
+    // Sample unified VividWindSystem world velocity once when needed.
+    // Aerodynamic leaves use zero-latency responsive sampling (0-frame L0 local-zone attack + L1 advected wake).
     float3 posWSInit = _GpuParticleSimulationSpace == 0u
         ? mul(_GpuParticleLocalToWorld, float4(pos, 1.0)).xyz
         : pos;
@@ -441,7 +466,10 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
     float windSpeed = 0.0;
     if (_GpuParticleWindMultiplier > 1e-5)
     {
-        windWS = VividSampleWindVelocityWS(posWSInit) * _GpuParticleWindMultiplier;
+        float3 sampledWind = aeroLeaves
+            ? VividSampleWindVelocityResponsiveWS(posWSInit)
+            : VividSampleWindVelocityWS(posWSInit);
+        windWS = sampledWind * _GpuParticleWindMultiplier;
         windSpeed = length(windWS);
     }
 
@@ -534,17 +562,20 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (grounded > 0.5)
         {
-            // Resting on ground: check for gust / vortex lift-off or ground skittering
+            // Resting on ground: check for gust / vortex / disturber wake lift-off or ground skittering
             if (windSpeed > leafLiftThreshold || windWS.y > 0.75)
             {
-                // Gust / vortex pick-up! Peel leaf off the ground into swirling airflow
+                // Gust / vortex / disturber pick-up! Peel leaf off the ground into swirling airflow
                 grounded = 0.0;
                 float excessWind = max(0.0, windSpeed - leafLiftThreshold);
-                float liftImpulse = 0.65 + min(excessWind, 14.0) * (0.28 + 0.12 * leafSeed1) + max(0.0, windWS.y) * 0.6;
-                velWS += float3(0.0, liftImpulse, 0.0) + windWS * 0.25;
+                float liftImpulse = 0.95 + min(excessWind, 16.0) * (0.34 + 0.14 * leafSeed1) + max(0.0, windWS.y) * 0.85;
+                velWS += float3(0.0, liftImpulse, 0.0) + windWS * 0.30;
+                // Small peel offset so leaf clears the ground collision plane cleanly even at small dt
+                float3 peelWS = float3(0.0, 0.025, 0.0);
+                pos += _GpuParticleSimulationSpace == 0u ? mul((float3x3)_GpuParticleWorldToLocal, peelWS) : peelWS;
                 float3 windDir = windSpeed > 1e-4 ? (windWS / windSpeed) : float3(1.0, 0.0, 0.0);
-                angVel += cross(float3(0.0, 1.0, 0.0), windDir) * (3.5 + min(excessWind, 10.0) * 0.65)
-                        + float3(0.0, (leafSeed1 - 0.5) * 4.0, 0.0);
+                angVel += cross(float3(0.0, 1.0, 0.0), windDir) * (4.2 + min(excessWind, 12.0) * 0.72)
+                        + float3(0.0, (leafSeed1 - 0.5) * 5.0, 0.0);
             }
             else if (windSpeed > leafLiftThreshold * 0.45)
             {
@@ -598,7 +629,7 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 windShear = float3(0.0, 0.0, 0.0);
             if (_GpuParticleWindMultiplier > 1e-5)
             {
-                float3 windAbove = VividSampleWindVelocityWS(posWSInit + float3(0.0, 0.35, 0.0)) * _GpuParticleWindMultiplier;
+                float3 windAbove = VividSampleWindVelocityResponsiveWS(posWSInit + float3(0.0, 0.35, 0.0)) * _GpuParticleWindMultiplier;
                 windShear = windAbove - windWS;
             }
             float3 aeroTorque = cross(leafNormalWS, vRel) * (tumbleTorque * 0.32);
@@ -663,6 +694,7 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
             : vel;
 
         float particleRadius = max(0.005, size * 0.5 * max(0.0, _GpuParticleCollisionParams0.w));
+        float contactMargin = (aeroLeaves && grounded > 0.5) ? (particleRadius + 0.03) : particleRadius;
         bool collided = false;
         float3 hitPosWS = posWS;
         float3 hitNormalWS = float3(0.0, 1.0, 0.0);
@@ -674,10 +706,13 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
             {
                 float4 plane = _GpuParticleCollisionPlanes[planeIdx];
                 float signedDist = dot(plane.xyz, posWS) + plane.w;
-                if (signedDist < particleRadius)
+                if (signedDist < contactMargin)
                 {
                     hitNormalWS = plane.xyz;
-                    hitPosWS = posWS + plane.xyz * (particleRadius - signedDist);
+                    // Preserve subtle per-leaf resting height offset (0.003..0.016m) to prevent Z-fighting on flat ground
+                    float restOffset = aeroLeaves ? (particleRadius + leafSeed1 * 0.012) : particleRadius;
+                    float targetDist = max(signedDist, restOffset);
+                    hitPosWS = posWS + plane.xyz * (targetDist - signedDist);
                     collided = true;
                     break;
                 }

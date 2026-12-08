@@ -79,6 +79,30 @@ namespace VividRP.Runtime
         [Tooltip("Multiplier for disturbance foam in ShallowWater.shader.")]
         public float outputFoamScale = 1.0f;
 
+        [Header("GlobalSDF Automatic Obstacles & Shoreline")]
+        [Tooltip("Automatically reflect and diffract 2D shallow water ripples off static scene buildings, pillars, boulders, and dry shorelines via VividGlobalSdfClipmap without manual StaticObstacle components.")]
+        public bool enableGlobalSdfObstacles = true;
+
+        [Range(-0.15f, 0.35f)]
+        [Tooltip("Vertical offset above WaterSurfaceY where GlobalSDF is probed (default +0.06m clears submerged floors while catching dry shores, pillars, and walls).")]
+        public float sdfProbeHeightOffset = 0.06f;
+
+        [Range(-0.10f, 0.25f)]
+        [Tooltip("Signed distance threshold (m) below which GlobalSDF geometry acts as a solid wave-reflecting wall.")]
+        public float sdfObstacleThreshold = 0.02f;
+
+        [Range(0.02f, 0.45f)]
+        [Tooltip("Soft near-shore shoaling & lapping transition band width outside GlobalSDF obstacles (m).")]
+        public float sdfShoreTransitionWidth = 0.14f;
+
+        [Range(0.0f, 8.0f)]
+        [Tooltip("Extra gentle wave damping in the near-shore GlobalSDF shoaling band (1/s).")]
+        public float sdfShoreDamping = 2.0f;
+
+        [Range(0.0f, 2.0f)]
+        [Tooltip("Subtle wave-lapping contact foam boost when ripples hit GlobalSDF shorelines or pillars.")]
+        public float sdfShoreLapFoam = 0.45f;
+
         [Header("Optional Ambient Rain")]
         [Range(0.0f, 4.0f)]
         [Tooltip("Procedural ambient raindrop impulse rate (0 = mirror-calm until disturbed).")]

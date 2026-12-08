@@ -13,6 +13,9 @@
 #pragma kernel BakeShallowWaterFieldCS
 #pragma use_dxc
 
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+
 #define SW_GROUP_SIZE 8
 #define SW_MODE_MOVING_DISTURBER 0.0
 #define SW_MODE_STATIC_OBSTACLE  1.0
@@ -36,6 +39,8 @@ int4  _SWScrollShift;      // (shiftTexelX, shiftTexelZ, hasValidHistory, applyD
 float4 _SWDomainBounds;    // (minX, minZ, cellSizeX, cellSizeZ)
 float4 _SWSimParams;       // (dtSub, waveSpeed, damping, foamDecay)
 float4 _SWRainParams;      // (rainRate, simTime, maxHeightClamp, borderWidthFrac)
+float4 _SWSdfParams;       // (hasGlobalSdf, probeWorldY, obstacleThreshold, shoreTransitionWidth)
+float4 _SWSdfExtra;        // (shoreDamping, lapFoamStrength, reserved, reserved)
 
 // Closest point parameter t in [0, 1] on 2D segment a -> b and squared distance
 float DistanceToSegment2D(float2 p, float2 a, float2 b, out float t, out float2 closest)
@@ -111,9 +116,26 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
     // Evaluate static obstacles & dynamic disturbers
     uint disturberCount = _SWGridParams.z;
     float obstacleMask = 0.0;
+    float sdfNearShoreBand = 0.0;
     float heightImpulse = 0.0;
     float velImpulse = 0.0;
     float foamImpulse = 0.0;
+
+    // Automatic static scene geometry obstacles & shorelines via VividGlobalSdfClipmap
+    if (_SWSdfParams.x > 0.5)
+    {
+        float3 sdfProbeWS = float3(worldXZ.x, _SWSdfParams.y, worldXZ.y);
+        float sdfDist = 0.0;
+        uint sdfLevel = 0u;
+        if (VividGlobalSdfTrySample(sdfProbeWS, sdfDist, sdfLevel))
+        {
+            float threshold = _SWSdfParams.z;
+            float transWidth = max(_SWSdfParams.w, 0.02);
+            float sdfSolid = 1.0 - smoothstep(threshold - 0.02, threshold + 0.03, sdfDist);
+            obstacleMask = max(obstacleMask, sdfSolid);
+            sdfNearShoreBand = saturate(1.0 - max(sdfDist - threshold, 0.0) / transWidth) * (1.0 - sdfSolid);
+        }
+    }
 
     [loop]
     for (uint d = 0u; d < disturberCount; d++)
@@ -235,10 +257,17 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // PML / sponge absorbing boundary along the outer domain edges prevents artificial box reflections
+    // PML / sponge absorbing boundary along the outer domain edges prevents artificial box reflections.
+    // Near GlobalSDF shorelines/walls, apply gentle shoaling damping & subtle wave-lapping foam.
     float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     float sponge = 1.0 - smoothstep(0.0, borderFrac, edgeDist);
-    float totalDamping = baseDamping + sponge * sponge * 14.0;
+    float shoreDamp = sdfNearShoreBand * max(_SWSdfExtra.x, 0.0);
+    float totalDamping = baseDamping + sponge * sponge * 14.0 + shoreDamp;
+
+    if (sdfNearShoreBand > 1e-3)
+    {
+        foamImpulse += saturate(abs(vC) * sdfNearShoreBand * max(_SWSdfExtra.y, 0.0)) * dt;
+    }
 
     // Symplectic Euler integration
     float vNext = (vC + (cflSpeed * cflSpeed * laplacian) * dt + velImpulse) * exp(-totalDamping * dt);

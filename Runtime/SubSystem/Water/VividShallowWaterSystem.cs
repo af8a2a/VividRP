@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+using VividRP.Runtime.GPUDriven.Meshlets;
 
 namespace VividRP.Runtime
 {
@@ -35,6 +36,18 @@ namespace VividRP.Runtime
         private static readonly int DomainBoundsId = Shader.PropertyToID("_SWDomainBounds");
         private static readonly int SimParamsId = Shader.PropertyToID("_SWSimParams");
         private static readonly int RainParamsId = Shader.PropertyToID("_SWRainParams");
+        private static readonly int SdfParamsId = Shader.PropertyToID("_SWSdfParams");
+        private static readonly int SdfExtraId = Shader.PropertyToID("_SWSdfExtra");
+
+        // GlobalSDF bindings (matching GlobalSdf.hlsl)
+        private static readonly int GlobalSdfMipId = Shader.PropertyToID("_GlobalSdfMip");
+        private static readonly int GlobalSdfUseMipTraceId = Shader.PropertyToID("_GlobalSdfUseMipTrace");
+        private static readonly int GlobalSdfNearId = Shader.PropertyToID("_GlobalSdfNear");
+        private static readonly int GlobalSdfMiddleId = Shader.PropertyToID("_GlobalSdfMiddle");
+        private static readonly int GlobalSdfFarId = Shader.PropertyToID("_GlobalSdfFar");
+        private static readonly int GlobalSdfPagesId = Shader.PropertyToID("_GlobalSdfPages");
+        private static readonly int GlobalSdfLevelsId = Shader.PropertyToID("_GlobalSdfLevels");
+        private static readonly int GlobalSdfScrollId = Shader.PropertyToID("_GlobalSdfScroll");
 
         // Global shader bindings matching VividShallowWaterSampling.hlsl
         private static readonly int GlobalFieldTexId = Shader.PropertyToID("_VividShallowWaterField");
@@ -44,6 +57,14 @@ namespace VividRP.Runtime
 
         private static readonly List<VividShallowWaterDisturber> s_DisturberScratch = new(MaxDisturbers);
         private static readonly VividShallowWaterDisturberGpuData[] s_DisturberGpuScratch = new VividShallowWaterDisturberGpuData[MaxDisturbers];
+        private static readonly Vector4[] s_FallbackSdfLevels =
+        {
+            new Vector4(1e6f, 1e6f, 1e6f, 1.0f),
+            new Vector4(1e6f, 1e6f, 1e6f, 1.0f),
+            new Vector4(1e6f, 1e6f, 1e6f, 1.0f)
+        };
+        private static readonly Vector4[] s_FallbackSdfScroll = new Vector4[VividGlobalSdfClipmap.LevelCount];
+        private static readonly uint[] s_FallbackSdfPages = new uint[1];
 
         private static ComputeShader s_Compute;
         private static int s_ClearKernel = -1;
@@ -54,8 +75,11 @@ namespace VividRP.Runtime
         private static RenderTexture s_StateB;
         private static RenderTexture s_OutputField;
         private static GraphicsBuffer s_DisturberBuffer;
+        private static GraphicsBuffer s_FallbackSdfPagesBuffer;
+        private static Texture3D s_FallbackSdf3D;
         private static GlobalKeyword s_GlobalFieldKeyword;
         private static bool s_KeywordInitialized;
+        private static bool s_LastDispatchUsedGlobalSdf;
 
         private static int s_AllocatedResolution;
         private static int s_PingPongIndex;
@@ -74,8 +98,10 @@ namespace VividRP.Runtime
 
         public static bool IsReady => s_Compute != null && s_ClearKernel >= 0 && s_StepKernel >= 0 && s_BakeKernel >= 0;
         public static RenderTexture ActiveFieldTexture => s_OutputField;
+        public static RenderTexture ActiveStateTexture => (s_PingPongIndex & 1) == 0 ? s_StateA : s_StateB;
         public static Vector4 ActiveWorldBounds => s_LastPublishedBounds;
         public static float SimTime => s_SimTime;
+        public static bool LastDispatchUsedGlobalSdf => s_LastDispatchUsedGlobalSdf;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -110,6 +136,16 @@ namespace VividRP.Runtime
                 s_DisturberBuffer.Release();
                 s_DisturberBuffer = null;
             }
+            if (s_FallbackSdfPagesBuffer != null)
+            {
+                s_FallbackSdfPagesBuffer.Release();
+                s_FallbackSdfPagesBuffer = null;
+            }
+            if (s_FallbackSdf3D != null)
+            {
+                CoreUtils.Destroy(s_FallbackSdf3D);
+                s_FallbackSdf3D = null;
+            }
 
             if (s_KeywordInitialized)
                 Shader.DisableKeyword(s_GlobalFieldKeyword);
@@ -126,6 +162,7 @@ namespace VividRP.Runtime
             s_SimTime = 0.0f;
             s_LastCellSize = 0.0f;
             s_LastDomainEntityId = EntityId.None;
+            s_LastDispatchUsedGlobalSdf = false;
             s_LastPublishedBounds = Vector4.zero;
             s_LastPublishedParams = Vector4.zero;
             s_LastPublishedTexel = Vector4.zero;
@@ -320,12 +357,41 @@ namespace VividRP.Runtime
             float dtSub = dt / substeps;
             int groups = CoreUtils.DivRoundUp(res, GroupSize);
 
+            // Resolve GlobalSDF (prefer committed per-camera clipmap valid pre-graph; fallback to frameData if recorded)
+            VividGlobalSdfCameraState committedSdf = null;
+            VividGlobalSdfFrameData frameSdf = null;
+            bool hasGlobalSdf = false;
+            if (domain.enableGlobalSdfObstacles)
+            {
+                if (VividGlobalSdfClipmap.TryGetCommittedState(camera, out committedSdf) && IsCommittedSdfValid(committedSdf))
+                {
+                    hasGlobalSdf = true;
+                }
+                else if (frameData != null && frameData.Contains<VividGlobalSdfFrameData>())
+                {
+                    frameSdf = frameData.Get<VividGlobalSdfFrameData>();
+                    hasGlobalSdf = IsFrameSdfValid(frameSdf);
+                }
+            }
+            s_LastDispatchUsedGlobalSdf = hasGlobalSdf;
+
             using (new ProfilingScope(cmd, s_SimSampler))
             {
                 cmd.SetComputeVectorParam(s_Compute, DomainBoundsId, new Vector4(originWS.x, originWS.y, cellSize, cellSize));
                 cmd.SetComputeVectorParam(s_Compute, SimParamsId, new Vector4(dtSub, domain.waveSpeed, domain.waveDamping, domain.foamDecayRate));
                 cmd.SetComputeVectorParam(s_Compute, RainParamsId, new Vector4(domain.rainRippleRate, s_SimTime, domain.maxWaveHeight, domain.absorbingBorderFraction));
+                cmd.SetComputeVectorParam(s_Compute, SdfParamsId, new Vector4(
+                    hasGlobalSdf ? 1.0f : 0.0f,
+                    waterY + domain.sdfProbeHeightOffset,
+                    domain.sdfObstacleThreshold,
+                    domain.sdfShoreTransitionWidth));
+                cmd.SetComputeVectorParam(s_Compute, SdfExtraId, new Vector4(
+                    domain.sdfShoreDamping,
+                    domain.sdfShoreLapFoam,
+                    0.0f,
+                    0.0f));
                 cmd.SetComputeBufferParam(s_Compute, s_StepKernel, DisturbersId, s_DisturberBuffer);
+                BindGlobalSdf(cmd, s_Compute, s_StepKernel, hasGlobalSdf, committedSdf, frameSdf);
 
                 for (int step = 0; step < substeps; step++)
                 {
@@ -396,6 +462,101 @@ namespace VividRP.Runtime
                     VividShallowWaterDisturberGpuData.Stride);
                 s_DisturberBuffer.SetData(s_DisturberGpuScratch);
             }
+
+            if (s_FallbackSdfPagesBuffer == null || !s_FallbackSdfPagesBuffer.IsValid())
+            {
+                s_FallbackSdfPagesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
+                s_FallbackSdfPagesBuffer.SetData(s_FallbackSdfPages);
+            }
+
+            if (s_FallbackSdf3D == null)
+            {
+                s_FallbackSdf3D = new Texture3D(1, 1, 1, GraphicsFormat.R32_SFloat, TextureCreationFlags.None)
+                {
+                    name = "VividShallowWater_FallbackSdf3D",
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_FallbackSdf3D.SetPixels(new[] { new Color(1000.0f, 0.0f, 0.0f, 0.0f) });
+                s_FallbackSdf3D.Apply(false, true);
+            }
+        }
+
+        private static bool IsCommittedSdfValid(VividGlobalSdfCameraState sdfState)
+        {
+            return sdfState != null
+                && sdfState.Valid
+                && sdfState.Pages != null
+                && sdfState.Pages.IsValid()
+                && sdfState.Textures != null
+                && sdfState.Textures.Length >= VividGlobalSdfClipmap.LevelCount
+                && sdfState.Textures[0]?.rt != null
+                && sdfState.Textures[1]?.rt != null
+                && sdfState.Textures[2]?.rt != null;
+        }
+
+        private static bool IsFrameSdfValid(VividGlobalSdfFrameData globalSdf)
+        {
+            return globalSdf != null
+                && globalSdf.Recorded
+                && globalSdf.Outputs != null
+                && globalSdf.Outputs.Length >= VividGlobalSdfClipmap.LevelCount
+                && globalSdf.Pages != null
+                && globalSdf.Pages.innerHandle.IsValid();
+        }
+
+        private static void BindGlobalSdf(
+            CommandBuffer cmd,
+            ComputeShader shader,
+            int kernel,
+            bool hasGlobalSdf,
+            VividGlobalSdfCameraState committedSdf,
+            VividGlobalSdfFrameData frameSdf)
+        {
+            if (hasGlobalSdf && committedSdf != null)
+            {
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfNearId, committedSdf.Textures[0].rt);
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfMiddleId, committedSdf.Textures[1].rt);
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfFarId, committedSdf.Textures[2].rt);
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfMipId,
+                    committedSdf.Mip?.rt != null ? (Texture)committedSdf.Mip.rt : s_FallbackSdf3D);
+                cmd.SetComputeBufferParam(shader, kernel, GlobalSdfPagesId, committedSdf.Pages);
+                cmd.SetComputeVectorArrayParam(shader, GlobalSdfLevelsId, committedSdf.CommittedLevels);
+                cmd.SetComputeVectorArrayParam(shader, GlobalSdfScrollId, committedSdf.CommittedScroll);
+                cmd.SetComputeIntParam(shader, GlobalSdfUseMipTraceId, committedSdf.Mip?.rt != null ? 1 : 0);
+                return;
+            }
+
+            if (hasGlobalSdf && frameSdf != null)
+            {
+                Texture nearTex = frameSdf.Outputs[0]?.innerHandle.ResolveTexture() ?? s_FallbackSdf3D;
+                Texture midTex = frameSdf.Outputs[1]?.innerHandle.ResolveTexture() ?? s_FallbackSdf3D;
+                Texture farTex = frameSdf.Outputs[2]?.innerHandle.ResolveTexture() ?? s_FallbackSdf3D;
+                Texture mipTex = frameSdf.Mip?.innerHandle.ResolveTexture() ?? s_FallbackSdf3D;
+                GraphicsBuffer pagesBuf = frameSdf.Pages.innerHandle;
+                if (pagesBuf == null || !pagesBuf.IsValid())
+                    pagesBuf = s_FallbackSdfPagesBuffer;
+
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfNearId, nearTex);
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfMiddleId, midTex);
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfFarId, farTex);
+                cmd.SetComputeTextureParam(shader, kernel, GlobalSdfMipId, mipTex);
+                cmd.SetComputeBufferParam(shader, kernel, GlobalSdfPagesId, pagesBuf);
+                cmd.SetComputeVectorArrayParam(shader, GlobalSdfLevelsId, frameSdf.Levels);
+                cmd.SetComputeVectorArrayParam(shader, GlobalSdfScrollId, frameSdf.Scroll);
+                cmd.SetComputeIntParam(shader, GlobalSdfUseMipTraceId, frameSdf.Mip != null ? 1 : 0);
+                return;
+            }
+
+            cmd.SetComputeTextureParam(shader, kernel, GlobalSdfNearId, s_FallbackSdf3D);
+            cmd.SetComputeTextureParam(shader, kernel, GlobalSdfMiddleId, s_FallbackSdf3D);
+            cmd.SetComputeTextureParam(shader, kernel, GlobalSdfFarId, s_FallbackSdf3D);
+            cmd.SetComputeTextureParam(shader, kernel, GlobalSdfMipId, s_FallbackSdf3D);
+            cmd.SetComputeBufferParam(shader, kernel, GlobalSdfPagesId, s_FallbackSdfPagesBuffer);
+            cmd.SetComputeVectorArrayParam(shader, GlobalSdfLevelsId, s_FallbackSdfLevels);
+            cmd.SetComputeVectorArrayParam(shader, GlobalSdfScrollId, s_FallbackSdfScroll);
+            cmd.SetComputeIntParam(shader, GlobalSdfUseMipTraceId, 0);
         }
 
         private static bool EnsureTextures(int res)

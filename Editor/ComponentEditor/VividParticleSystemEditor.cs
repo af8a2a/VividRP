@@ -2771,6 +2771,30 @@ namespace VividRP.Editor
                         VividParticleSystemEditorUtility.FindRelative(module, "m_Influences"),
                         includeChildren: true);
                 }
+
+                EditorGUILayout.Space(4.0f);
+                SerializedProperty aeroLeaves = VividParticleSystemEditorUtility.FindRelative(
+                    module,
+                    "m_AerodynamicLeaves");
+                if (aeroLeaves != null)
+                {
+                    EditorGUILayout.PropertyField(aeroLeaves);
+                    if (!aeroLeaves.hasMultipleDifferentValues && aeroLeaves.boolValue)
+                    {
+                        using (new EditorGUI.IndentLevelScope())
+                        {
+                            DrawRelative(module, "m_NormalDrag");
+                            DrawRelative(module, "m_TangentDrag");
+                            DrawRelative(module, "m_LiftStrength");
+                            DrawRelative(module, "m_FlutterStrength");
+                            DrawRelative(module, "m_TumbleTorque");
+                            DrawRelative(module, "m_GroundFriction");
+                            DrawRelative(module, "m_LiftOffWindSpeed");
+                            DrawRelative(module, "m_SizeVariation");
+                            DrawRelative(module, "m_ColorVariation");
+                        }
+                    }
+                }
             }
         }
 

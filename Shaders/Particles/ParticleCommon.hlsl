@@ -243,11 +243,10 @@ bool VividShouldFlipParticleAxis(uint particleIndex, float probability, uint sal
     { \
         uint particleIndex = _VividGpuParticleAliveList[gpuInstanceID]; \
         VividGpuParticle p = _VividGpuParticles[particleIndex]; \
-        float halfAngle = p.Params.z * 0.5; \
         VividParticleData data; \
         data.positionSize = p.PositionSize; \
         data.instanceColor = p.Color * _VividGpuRendererColor; \
-        data.rotation = float4(0.0, 0.0, sin(halfAngle), cos(halfAngle)); \
+        data.rotation = p.Orientation; \
         data.velocityStretch = float4(p.VelocityAge.xyz, 0.0); \
         data.scale = float4(p.PositionSize.www * _VividGpuSharedSize.x, 1.0); \
         data.uv = float4(0.0, 0.0, 1.0, 1.0); \
@@ -364,11 +363,10 @@ float4 VividLoadParticleSharedFloat4(uint metadata, uint sharpIndex, uint elemen
     { \
         uint particleIndex = _VividGpuParticleAliveList[gpuInstanceID]; \
         VividGpuParticle p = _VividGpuParticles[particleIndex]; \
-        float halfAngle = p.Params.z * 0.5; \
         VividParticleData data; \
         data.positionSize = p.PositionSize; \
         data.instanceColor = p.Color * _VividGpuRendererColor; \
-        data.rotation = float4(0.0, 0.0, sin(halfAngle), cos(halfAngle)); \
+        data.rotation = p.Orientation; \
         data.velocityStretch = float4(p.VelocityAge.xyz, 0.0); \
         data.scale = float4(p.PositionSize.www * _VividGpuSharedSize.x, 1.0); \
         data.uv = float4(0.0, 0.0, 1.0, 1.0); \

@@ -57,6 +57,9 @@ namespace VividRP.Runtime.Particle.GPU
         private static readonly int s_ShapeParams1Id = Shader.PropertyToID("_GpuParticleShapeParams1");
         private static readonly int s_ShapeParams2Id = Shader.PropertyToID("_GpuParticleShapeParams2");
         private static readonly int s_RotationParamsId = Shader.PropertyToID("_GpuParticleRotationParams");
+        private static readonly int s_AeroParams0Id = Shader.PropertyToID("_GpuParticleAeroParams0");
+        private static readonly int s_AeroParams1Id = Shader.PropertyToID("_GpuParticleAeroParams1");
+        private static readonly int s_AeroParams2Id = Shader.PropertyToID("_GpuParticleAeroParams2");
         private static readonly int s_LocalToWorldId = Shader.PropertyToID("_GpuParticleLocalToWorld");
         private static readonly int s_WorldToLocalId = Shader.PropertyToID("_GpuParticleWorldToLocal");
 
@@ -573,6 +576,9 @@ namespace VividRP.Runtime.Particle.GPU
             if (system.limitVelocityOverLifetime.enabled) flags |= 1u << 4;
             if (system.noise.enabled) flags |= 1u << 5;
             if (system.shape.enabled) flags |= 1u << 6;
+            VividParticleExternalForcesModule extForces = system.externalForces;
+            bool aeroLeaves = extForces.enabled && extForces.aerodynamicLeaves;
+            if (aeroLeaves) flags |= 1u << 7;
 
             state.FrameSeedCounter++;
             uint seed = main.useAutoRandomSeed
@@ -592,11 +598,30 @@ namespace VividRP.Runtime.Particle.GPU
             cmd.SetComputeFloatParam(s_SimShader, s_StartSpeedId, main.startSpeed);
             cmd.SetComputeFloatParam(s_SimShader, s_StartSizeId, Mathf.Max(0.001f, main.startSize));
             cmd.SetComputeFloatParam(s_SimShader, s_GravityModifierId, main.gravityModifier);
-            VividParticleExternalForcesModule extForces = system.externalForces;
             float windMultiplier = extForces.enabled && extForces.multiplier != null
                 ? Mathf.Max(0.0f, extForces.multiplier.Evaluate(0.5f))
                 : 0.0f;
             cmd.SetComputeFloatParam(s_SimShader, s_WindMultiplierId, windMultiplier);
+            cmd.SetComputeVectorParam(
+                s_SimShader,
+                s_AeroParams0Id,
+                new Vector4(
+                    extForces.normalDrag,
+                    extForces.tangentDrag,
+                    extForces.liftStrength,
+                    extForces.flutterStrength));
+            cmd.SetComputeVectorParam(
+                s_SimShader,
+                s_AeroParams1Id,
+                new Vector4(
+                    extForces.tumbleTorque,
+                    extForces.groundFriction,
+                    extForces.liftOffWindSpeed,
+                    extForces.sizeVariation));
+            cmd.SetComputeVectorParam(
+                s_SimShader,
+                s_AeroParams2Id,
+                new Vector4(extForces.colorVariation, 0.0f, 0.0f, 0.0f));
             cmd.SetComputeVectorParam(s_SimShader, s_StartColorId, main.startColor.linear);
 
             VividParticleForceOverLifetimeModule forceMod = system.forceOverLifetime;
@@ -859,9 +884,14 @@ namespace VividRP.Runtime.Particle.GPU
         {
             VividParticleMainModule main = system.main;
             float lifetime = Mathf.Max(0.1f, main.startLifetime);
+            float windExtent = system.externalForces.enabled && system.externalForces.aerodynamicLeaves
+                ? Mathf.Min(lifetime * 12.0f, 80.0f)
+                : 0.0f;
             float maxTravel = Mathf.Abs(main.startSpeed) * lifetime
                 + 0.5f * 9.81f * Mathf.Abs(main.gravityModifier) * lifetime * lifetime
-                + system.shape.radius + system.shape.donutRadius + main.startSize * 2.0f + 5.0f;
+                + system.shape.radius + system.shape.donutRadius
+                + Mathf.Max(system.shape.boxSize.x, Mathf.Max(system.shape.boxSize.y, system.shape.boxSize.z))
+                + main.startSize * 2.0f + windExtent + 5.0f;
             float extent = Mathf.Clamp(maxTravel, 5.0f, 500.0f);
             return new Bounds(system.transform.position, new Vector3(extent * 2.0f, extent * 2.0f, extent * 2.0f));
         }

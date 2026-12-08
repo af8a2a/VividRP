@@ -43,6 +43,37 @@ namespace VividRP.Runtime.Particle
         [SerializeField]
         private VividParticleForceField[] m_Influences = Array.Empty<VividParticleForceField>();
 
+        [Header("Aerodynamic Leaves (GPU Wind Interaction)")]
+        [SerializeField]
+        private bool m_AerodynamicLeaves;
+
+        [SerializeField, Min(0.0f)]
+        private float m_NormalDrag = 4.8f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_TangentDrag = 0.75f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_LiftStrength = 2.6f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_FlutterStrength = 2.2f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_TumbleTorque = 3.5f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_GroundFriction = 6.0f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_LiftOffWindSpeed = 2.8f;
+
+        [SerializeField, Range(0.0f, 0.8f)]
+        private float m_SizeVariation = 0.30f;
+
+        [SerializeField, Range(0.0f, 0.8f)]
+        private float m_ColorVariation = 0.25f;
+
         public bool enabled
         {
             get => m_Enabled;
@@ -78,6 +109,66 @@ namespace VividRP.Runtime.Particle
         }
 
         public int influenceCount => m_Influences?.Length ?? 0;
+
+        public bool aerodynamicLeaves
+        {
+            get => m_AerodynamicLeaves;
+            set { if (m_AerodynamicLeaves != value) { m_AerodynamicLeaves = value; NotifyChanged(); } }
+        }
+
+        public float normalDrag
+        {
+            get => m_NormalDrag;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_NormalDrag, v)) { m_NormalDrag = v; NotifyChanged(); } }
+        }
+
+        public float tangentDrag
+        {
+            get => m_TangentDrag;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_TangentDrag, v)) { m_TangentDrag = v; NotifyChanged(); } }
+        }
+
+        public float liftStrength
+        {
+            get => m_LiftStrength;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_LiftStrength, v)) { m_LiftStrength = v; NotifyChanged(); } }
+        }
+
+        public float flutterStrength
+        {
+            get => m_FlutterStrength;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_FlutterStrength, v)) { m_FlutterStrength = v; NotifyChanged(); } }
+        }
+
+        public float tumbleTorque
+        {
+            get => m_TumbleTorque;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_TumbleTorque, v)) { m_TumbleTorque = v; NotifyChanged(); } }
+        }
+
+        public float groundFriction
+        {
+            get => m_GroundFriction;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_GroundFriction, v)) { m_GroundFriction = v; NotifyChanged(); } }
+        }
+
+        public float liftOffWindSpeed
+        {
+            get => m_LiftOffWindSpeed;
+            set { float v = Mathf.Max(0.0f, value); if (!Mathf.Approximately(m_LiftOffWindSpeed, v)) { m_LiftOffWindSpeed = v; NotifyChanged(); } }
+        }
+
+        public float sizeVariation
+        {
+            get => m_SizeVariation;
+            set { float v = Mathf.Clamp(value, 0.0f, 0.8f); if (!Mathf.Approximately(m_SizeVariation, v)) { m_SizeVariation = v; NotifyChanged(); } }
+        }
+
+        public float colorVariation
+        {
+            get => m_ColorVariation;
+            set { float v = Mathf.Clamp(value, 0.0f, 0.8f); if (!Mathf.Approximately(m_ColorVariation, v)) { m_ColorVariation = v; NotifyChanged(); } }
+        }
 
         public VividParticleForceField GetInfluence(int index)
         {
@@ -175,6 +266,16 @@ namespace VividRP.Runtime.Particle
             m_Influences = source.m_Influences != null
                 ? (VividParticleForceField[])source.m_Influences.Clone()
                 : Array.Empty<VividParticleForceField>();
+            m_AerodynamicLeaves = source.m_AerodynamicLeaves;
+            m_NormalDrag = source.m_NormalDrag;
+            m_TangentDrag = source.m_TangentDrag;
+            m_LiftStrength = source.m_LiftStrength;
+            m_FlutterStrength = source.m_FlutterStrength;
+            m_TumbleTorque = source.m_TumbleTorque;
+            m_GroundFriction = source.m_GroundFriction;
+            m_LiftOffWindSpeed = source.m_LiftOffWindSpeed;
+            m_SizeVariation = source.m_SizeVariation;
+            m_ColorVariation = source.m_ColorVariation;
             Validate();
         }
 
@@ -184,6 +285,15 @@ namespace VividRP.Runtime.Particle
             if (!Enum.IsDefined(typeof(VividParticleGameObjectFilter), m_InfluenceFilter))
                 m_InfluenceFilter = VividParticleGameObjectFilter.LayerMask;
             m_Influences ??= Array.Empty<VividParticleForceField>();
+            m_NormalDrag = Mathf.Max(0.0f, m_NormalDrag);
+            m_TangentDrag = Mathf.Max(0.0f, m_TangentDrag);
+            m_LiftStrength = Mathf.Max(0.0f, m_LiftStrength);
+            m_FlutterStrength = Mathf.Max(0.0f, m_FlutterStrength);
+            m_TumbleTorque = Mathf.Max(0.0f, m_TumbleTorque);
+            m_GroundFriction = Mathf.Max(0.0f, m_GroundFriction);
+            m_LiftOffWindSpeed = Mathf.Max(0.0f, m_LiftOffWindSpeed);
+            m_SizeVariation = Mathf.Clamp(m_SizeVariation, 0.0f, 0.8f);
+            m_ColorVariation = Mathf.Clamp(m_ColorVariation, 0.0f, 0.8f);
         }
 
         private static AnimationCurve CloneCurve(AnimationCurve source, float fallback)

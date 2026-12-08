@@ -32,7 +32,7 @@ uint _GpuParticleEmitCount;
 uint _GpuParticleFrameSeed;
 uint _GpuParticleSimulationSpace; // 0 = Local, 1 = World
 uint _GpuParticleMeshIndexCount;
-uint _GpuParticleFlags; // bit0: ColorOverLifetime, bit1: SizeOverLifetime, bit2: VelocityOverLifetime, bit3: ForceOverLifetime, bit4: LimitVelocity, bit5: Noise, bit6: ShapeEnabled
+uint _GpuParticleFlags; // bit0: ColorOverLifetime, bit1: SizeOverLifetime, bit2: VelocityOverLifetime, bit3: ForceOverLifetime, bit4: LimitVelocity, bit5: Noise, bit6: ShapeEnabled, bit7: AerodynamicLeaves
 
 float _GpuParticleDeltaTime;
 float _GpuParticleTime;
@@ -49,6 +49,9 @@ float4 _GpuParticleShapeParams0; // x = shapeType, y = radius, z = angle (rad), 
 float4 _GpuParticleShapeParams1; // x = arc (rad), y = donutRadius, z = boxScale.x, w = boxScale.y
 float4 _GpuParticleShapeParams2; // x = boxScale.z, y = unused, z = unused, w = unused
 float4 _GpuParticleRotationParams; // x = startRotationZ (rad), y = angularVelocityZ (rad/s), z = unused, w = unused
+float4 _GpuParticleAeroParams0; // x = normalDrag, y = tangentDrag, z = liftStrength, w = flutterStrength
+float4 _GpuParticleAeroParams1; // x = tumbleTorque, y = groundFriction, z = liftOffWindSpeed, w = sizeVariation
+float4 _GpuParticleAeroParams2; // x = colorVariation, yzw = unused
 
 float4x4 _GpuParticleLocalToWorld;
 float4x4 _GpuParticleWorldToLocal;
@@ -296,6 +299,25 @@ void InitDeadList(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 }
 
+float4 EvaluateLeafTintVariation(uint particleIndex, float4 baseColor, float variation)
+{
+    if (variation <= 1e-4)
+        return baseColor;
+
+    uint h = VividGpuParticlePcgHash(particleIndex * 2246822519u + 3266489917u);
+    float r0 = float(h & 0xFFFFu) * (1.0 / 65535.0);
+    float r1 = float((h >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+
+    // Organic autumn / foliage palette variation (golden amber <-> burnt orange <-> warm crimson <-> olive ochre)
+    float3 paletteA = float3(1.18, 0.86, 0.42);
+    float3 paletteB = float3(1.12, 0.46, 0.24);
+    float3 paletteC = float3(0.78, 0.92, 0.38);
+    float3 palette = r0 < 0.6 ? lerp(paletteA, paletteB, r0 / 0.6) : lerp(paletteB, paletteC, (r0 - 0.6) / 0.4);
+    float lumJitter = lerp(0.82, 1.15, r1);
+    float3 tinted = baseColor.rgb * lerp(float3(1.0, 1.0, 1.0), palette * lumJitter, saturate(variation));
+    return float4(max(tinted, 0.0), baseColor.a);
+}
+
 [numthreads(64, 1, 1)]
 void EmitParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -328,14 +350,30 @@ void EmitParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
         vel = mul((float3x3)_GpuParticleLocalToWorld, vel);
     }
 
+    bool aeroLeaves = (_GpuParticleFlags & (1u << 7u)) != 0u;
     float lifetime = max(0.001, _GpuParticleStartLifetime);
     float startSize = max(0.001, _GpuParticleStartSize);
+    float4 color = _GpuParticleStartColor;
+    float4 orientation = VividGpuQuatFromAxisAngle(float3(0.0, 0.0, 1.0), _GpuParticleRotationParams.x);
+    float4 angularState = float4(0.0, 0.0, _GpuParticleRotationParams.y, 0.0);
+
+    if (aeroLeaves)
+    {
+        float sizeVar = clamp(_GpuParticleAeroParams1.w, 0.0, 0.8);
+        startSize *= lerp(1.0 - sizeVar, 1.0 + sizeVar, VividGpuParticleRand01(rng));
+        lifetime *= lerp(0.80, 1.20, VividGpuParticleRand01(rng));
+        color = EvaluateLeafTintVariation(particleIndex, color, _GpuParticleAeroParams2.x);
+        orientation = VividGpuQuatRandomUniform(rng);
+        angularState = float4(VividGpuParticleRandUnitVector(rng) * VividGpuParticleRandRange(rng, 0.6, 2.6), 0.0);
+    }
 
     VividGpuParticle p;
     p.PositionSize = float4(pos, startSize);
     p.VelocityAge = float4(vel, 0.0);
-    p.Color = _GpuParticleStartColor;
+    p.Color = color;
     p.Params = float4(lifetime, startSize, _GpuParticleRotationParams.x, _GpuParticleRotationParams.y);
+    p.Orientation = orientation;
+    p.AngularState = angularState;
     _VividGpuParticles[particleIndex] = p;
 
     uint aliveSlot;
@@ -385,13 +423,38 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 pos = p.PositionSize.xyz;
     float3 prevPos = pos;
     float3 vel = p.VelocityAge.xyz;
+    float4 orientation = VividGpuQuatNormalize(p.Orientation);
+    float3 angVel = p.AngularState.xyz;
+    float grounded = p.AngularState.w;
+    bool aeroLeaves = (_GpuParticleFlags & (1u << 7u)) != 0u;
+
+    // Deterministic per-leaf variation seeds
+    uint leafHash = VividGpuParticlePcgHash(particleIndex * 747796405u + 2891336453u);
+    float leafSeed0 = float(leafHash & 0xFFFFu) * (1.0 / 65535.0);
+    float leafSeed1 = float((leafHash >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+
+    // Sample unified VividWindSystem world velocity once when needed
+    float3 posWSInit = _GpuParticleSimulationSpace == 0u
+        ? mul(_GpuParticleLocalToWorld, float4(pos, 1.0)).xyz
+        : pos;
+    float3 windWS = float3(0.0, 0.0, 0.0);
+    float windSpeed = 0.0;
+    if (_GpuParticleWindMultiplier > 1e-5)
+    {
+        windWS = VividSampleWindVelocityWS(posWSInit) * _GpuParticleWindMultiplier;
+        windSpeed = length(windWS);
+    }
 
     // Gravity (-9.81 m/s^2 in Y, transformed to local space when simulating in local space)
     float3 gravityWorld = float3(0.0, -9.81 * _GpuParticleGravityModifier, 0.0);
     float3 gravity = _GpuParticleSimulationSpace == 0u
         ? mul((float3x3)_GpuParticleWorldToLocal, gravityWorld)
         : gravityWorld;
-    vel += gravity * dt;
+
+    if (!aeroLeaves || grounded <= 0.5)
+    {
+        vel += gravity * dt;
+    }
 
     // Force Over Lifetime
     if ((_GpuParticleFlags & (1u << 3u)) != 0u)
@@ -444,19 +507,133 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
         float scroll = _GpuParticleNoiseParams.z;
         float3 sampleCoord = pos * freq + float3(0.0, _GpuParticleTime * scroll, 0.0);
         noiseVel = VividGpuParticleValueNoise3D(sampleCoord) * strength;
+        if (aeroLeaves && grounded > 0.5)
+            noiseVel = 0.0;
     }
 
-    // VividWindSystem external force coupling (L1 2-cascade clipmap / L0 analytic wind)
-    if (_GpuParticleWindMultiplier > 1e-5)
+    // Rotation integration / AAA Thin-Plate Aerodynamic Leaf Physics
+    float rotationZ = p.Params.z + p.Params.w * dt;
+    float leafLiftThreshold = max(0.25, _GpuParticleAeroParams1.z) * lerp(0.65, 1.35, leafSeed0);
+
+    if (aeroLeaves)
     {
-        float3 posWS = _GpuParticleSimulationSpace == 0u
-            ? mul(_GpuParticleLocalToWorld, float4(pos, 1.0)).xyz
-            : pos;
-        float3 windWS = VividSampleWindVelocityWS(posWS);
-        float3 windLocal = _GpuParticleSimulationSpace == 0u
-            ? mul((float3x3)_GpuParticleWorldToLocal, windWS)
-            : windWS;
-        vel += windLocal * (_GpuParticleWindMultiplier * dt);
+        float normalDrag = max(0.0, _GpuParticleAeroParams0.x);
+        float tangentDrag = max(0.0, _GpuParticleAeroParams0.y);
+        float liftStrength = max(0.0, _GpuParticleAeroParams0.z);
+        float flutterStrength = max(0.0, _GpuParticleAeroParams0.w);
+        float tumbleTorque = max(0.0, _GpuParticleAeroParams1.x);
+        float groundFriction = max(0.1, _GpuParticleAeroParams1.y);
+
+        float3 velWS = _GpuParticleSimulationSpace == 0u
+            ? mul((float3x3)_GpuParticleLocalToWorld, vel)
+            : vel;
+
+        float3 leafNormalWS = VividGpuQuatRotate(orientation, float3(0.0, 1.0, 0.0));
+        float3 leafRightWS = VividGpuQuatRotate(orientation, float3(1.0, 0.0, 0.0));
+        float3 leafFwdWS = VividGpuQuatRotate(orientation, float3(0.0, 0.0, 1.0));
+
+        if (grounded > 0.5)
+        {
+            // Resting on ground: check for gust / vortex lift-off or ground skittering
+            if (windSpeed > leafLiftThreshold || windWS.y > 0.75)
+            {
+                // Gust / vortex pick-up! Peel leaf off the ground into swirling airflow
+                grounded = 0.0;
+                float excessWind = max(0.0, windSpeed - leafLiftThreshold);
+                float liftImpulse = 0.65 + min(excessWind, 14.0) * (0.28 + 0.12 * leafSeed1) + max(0.0, windWS.y) * 0.6;
+                velWS += float3(0.0, liftImpulse, 0.0) + windWS * 0.25;
+                float3 windDir = windSpeed > 1e-4 ? (windWS / windSpeed) : float3(1.0, 0.0, 0.0);
+                angVel += cross(float3(0.0, 1.0, 0.0), windDir) * (3.5 + min(excessWind, 10.0) * 0.65)
+                        + float3(0.0, (leafSeed1 - 0.5) * 4.0, 0.0);
+            }
+            else if (windSpeed > leafLiftThreshold * 0.45)
+            {
+                // Ground skittering / sliding along surface tangent (+ tiny downward probe so leaves drop off ledges)
+                float3 horizWind = float3(windWS.x, 0.0, windWS.z);
+                float slideAlpha = 1.0 - exp(-groundFriction * 0.5 * dt);
+                velWS.xz = lerp(velWS.xz, horizWind * 0.42, slideAlpha);
+                velWS.y = min(velWS.y, -0.05);
+                float yawSpin = (leafSeed1 - 0.5) * 3.0 * saturate(windSpeed / max(leafLiftThreshold, 0.5));
+                angVel = lerp(angVel, float3(0.0, yawSpin, 0.0), 1.0 - exp(-groundFriction * dt));
+            }
+            else
+            {
+                // Calm resting: settle peacefully without jitter (+ minimal surface-contact probe)
+                float damp = exp(-groundFriction * 2.5 * dt);
+                velWS *= damp;
+                velWS.y = min(velWS.y, -0.02);
+                angVel *= damp;
+            }
+        }
+        else
+        {
+            // Airborne thin-plate aerodynamics: anisotropic drag + lift + flutter + 3D wind-shear tumbling
+            float dragScale = lerp(0.80, 1.25, leafSeed0);
+            float3 vRel = windWS - velWS;
+            float vn = dot(vRel, leafNormalWS);
+            float3 vNormal = leafNormalWS * vn;
+            float3 vTangent = vRel - vNormal;
+
+            // Unconditionally stable exponential anisotropic drag
+            float dragN = 1.0 - exp(-normalDrag * dragScale * dt);
+            float dragT = 1.0 - exp(-tangentDrag * dragScale * dt);
+            velWS += vNormal * dragN + vTangent * dragT;
+
+            // Thin-plate aerodynamic lift & gliding sway (creates iconic falling-leaf zig-zag & soaring arcs)
+            float vRelSpeed = length(vRel);
+            float sinAlpha = vn / max(vRelSpeed, 0.35);
+            float cosAlpha = sqrt(max(0.0, 1.0 - sinAlpha * sinAlpha));
+            float3 glideDir = dot(vTangent, vTangent) > 1e-4 ? normalize(vTangent) : leafFwdWS;
+            float3 liftAccel = (leafNormalWS * (sinAlpha * cosAlpha) + glideDir * (abs(sinAlpha) * 0.42))
+                             * (liftStrength * min(vRelSpeed, 10.0) * 0.38);
+
+            float flutterFreq = lerp(4.2, 7.6, leafSeed0);
+            float flutterPhase = _GpuParticleTime * flutterFreq + leafSeed1 * 6.2831853;
+            float flutterSin = sin(flutterPhase);
+            float flutterCos = cos(flutterPhase * 0.73 + leafSeed0 * 3.14159);
+            float3 flutterSway = leafRightWS * (flutterSin * flutterStrength * 0.42);
+            velWS += (liftAccel + flutterSway) * dt;
+
+            // 3D aerodynamic tumbling torque from relative airflow + vertical wind shear + flutter rocking
+            float3 windShear = float3(0.0, 0.0, 0.0);
+            if (_GpuParticleWindMultiplier > 1e-5)
+            {
+                float3 windAbove = VividSampleWindVelocityWS(posWSInit + float3(0.0, 0.35, 0.0)) * _GpuParticleWindMultiplier;
+                windShear = windAbove - windWS;
+            }
+            float3 aeroTorque = cross(leafNormalWS, vRel) * (tumbleTorque * 0.32);
+            float3 shearTorque = cross(float3(0.0, 1.0, 0.0), windShear) * (tumbleTorque * 0.75);
+            float3 flutterTorque = (leafRightWS * flutterSin + leafFwdWS * flutterCos) * (flutterStrength * 1.4);
+            angVel = (angVel + (aeroTorque + shearTorque + flutterTorque) * dt) * exp(-2.2 * dt);
+        }
+
+        // Clamp max angular speed and integrate 3D unit quaternion
+        float angSpeed = length(angVel);
+        if (angSpeed > 16.0)
+            angVel *= (16.0 / angSpeed);
+
+        if (dt > 0.0 && angSpeed > 1e-5)
+        {
+            float4 dq = VividGpuQuatMul(float4(angVel, 0.0), orientation);
+            orientation = VividGpuQuatNormalize(orientation + 0.5 * dt * dq);
+        }
+
+        vel = _GpuParticleSimulationSpace == 0u
+            ? mul((float3x3)_GpuParticleWorldToLocal, velWS)
+            : velWS;
+    }
+    else
+    {
+        // Legacy wind velocity push + Z-axis billboard spin (unchanged for existing systems)
+        if (_GpuParticleWindMultiplier > 1e-5)
+        {
+            float3 windLocal = _GpuParticleSimulationSpace == 0u
+                ? mul((float3x3)_GpuParticleWorldToLocal, windWS)
+                : windWS;
+            vel += windLocal * dt;
+        }
+        orientation = VividGpuQuatFromAxisAngle(float3(0.0, 0.0, 1.0), rotationZ);
+        angVel = float3(0.0, 0.0, p.Params.w);
     }
 
     pos += (vel + animatedVel + noiseVel) * dt;
@@ -466,12 +643,11 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
     if ((_GpuParticleFlags & (1u << 1u)) != 0u)
         size = max(0.001, p.Params.y * max(0.0, sizeVelSample.x));
 
-    float4 color = _GpuParticleStartColor;
+    float4 color = aeroLeaves
+        ? EvaluateLeafTintVariation(particleIndex, _GpuParticleStartColor, _GpuParticleAeroParams2.x)
+        : _GpuParticleStartColor;
     if ((_GpuParticleFlags & (1u << 0u)) != 0u)
         color *= SampleColorOverLifetime(normalizedAge);
-
-    // Rotation integration
-    float rotationZ = p.Params.z + p.Params.w * dt;
 
     // GPU Collision (Planes / Global SDF / Screen-Space Depth)
     if (_GpuParticleCollisionMode != VIVID_GPU_COLLISION_NONE)
@@ -552,6 +728,45 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
                 return;
             }
 
+            if (aeroLeaves)
+            {
+                float groundFriction = max(0.1, _GpuParticleAeroParams1.y);
+                if (hitNormalWS.y > 0.5)
+                {
+                    // Lay leaf flat on ground/slope surface (align nearest leaf face to surface normal)
+                    float3 curNormal = VividGpuQuatRotate(orientation, float3(0.0, 1.0, 0.0));
+                    float3 targetNormal = dot(curNormal, hitNormalWS) >= 0.0 ? hitNormalWS : -hitNormalWS;
+                    float4 qAlign = VividGpuQuatFromTo(curNormal, targetNormal);
+                    float4 alignedQ = VividGpuQuatMul(qAlign, orientation);
+                    if (dot(orientation, alignedQ) < 0.0)
+                        alignedQ = -alignedQ;
+                    float alignBlend = saturate(14.0 * dt + 0.35);
+                    orientation = VividGpuQuatNormalize(lerp(orientation, alignedQ, alignBlend));
+
+                    // Dampen non-surface-normal angular velocity so leaf slides/spins flat
+                    float normalSpin = dot(angVel, hitNormalWS);
+                    angVel = hitNormalWS * (normalSpin * exp(-groundFriction * 0.6 * dt));
+
+                    // Apply extra surface friction to tangential speed
+                    float3 vNormalComp = hitNormalWS * dot(velWS, hitNormalWS);
+                    float3 vTangentComp = velWS - vNormalComp;
+                    velWS = vNormalComp + vTangentComp * exp(-groundFriction * dt);
+
+                    // Enter grounded resting state when bounce settled and wind is below lift-off threshold
+                    if (dot(velWS, hitNormalWS) < 0.35 && windSpeed < leafLiftThreshold)
+                    {
+                        grounded = 1.0;
+                        velWS -= hitNormalWS * min(dot(velWS, hitNormalWS), 0.35);
+                    }
+                }
+                else
+                {
+                    // Vertical wall / obstacle deflection: kick glancing tumble spin, stay airborne
+                    grounded = 0.0;
+                    angVel += cross(hitNormalWS, velWS) * 1.8;
+                }
+            }
+
             pos = _GpuParticleSimulationSpace == 0u
                 ? mul(_GpuParticleWorldToLocal, float4(posWS, 1.0)).xyz
                 : posWS;
@@ -559,12 +774,19 @@ void SimulateParticles(uint3 dispatchThreadId : SV_DispatchThreadID)
                 ? mul((float3x3)_GpuParticleWorldToLocal, velWS)
                 : velWS;
         }
+        else if (aeroLeaves && grounded > 0.5)
+        {
+            // Slid off a ledge/plinth without surface support: return to airborne flutter
+            grounded = 0.0;
+        }
     }
 
     p.PositionSize = float4(pos, size);
     p.VelocityAge = float4(vel, age);
     p.Color = color;
     p.Params.z = rotationZ;
+    p.Orientation = orientation;
+    p.AngularState = float4(angVel, grounded);
     _VividGpuParticles[particleIndex] = p;
 
     uint nextAliveSlot;

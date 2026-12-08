@@ -5,6 +5,7 @@ using NUnit.Framework;
 using Unity.Collections.LowLevel.Unsafe;
 using UnityEngine;
 using UnityEngine.Rendering;
+using VividRP.Runtime;
 using VividRP.Runtime.Particle;
 using VividRP.Runtime.Particle.GPU;
 
@@ -37,11 +38,13 @@ namespace VividRP.Editor.Tests
         public void GpuParticleStruct_AbiLayoutMatchesHlsl()
         {
             Assert.That(typeof(VividGpuParticle).IsLayoutSequential, Is.True);
-            Assert.That(UnsafeUtility.SizeOf<VividGpuParticle>(), Is.EqualTo(64));
+            Assert.That(UnsafeUtility.SizeOf<VividGpuParticle>(), Is.EqualTo(96));
             Assert.That((int)Marshal.OffsetOf<VividGpuParticle>(nameof(VividGpuParticle.PositionSize)), Is.EqualTo(0));
             Assert.That((int)Marshal.OffsetOf<VividGpuParticle>(nameof(VividGpuParticle.VelocityAge)), Is.EqualTo(16));
             Assert.That((int)Marshal.OffsetOf<VividGpuParticle>(nameof(VividGpuParticle.Color)), Is.EqualTo(32));
             Assert.That((int)Marshal.OffsetOf<VividGpuParticle>(nameof(VividGpuParticle.Params)), Is.EqualTo(48));
+            Assert.That((int)Marshal.OffsetOf<VividGpuParticle>(nameof(VividGpuParticle.Orientation)), Is.EqualTo(64));
+            Assert.That((int)Marshal.OffsetOf<VividGpuParticle>(nameof(VividGpuParticle.AngularState)), Is.EqualTo(80));
         }
 
         [Test]
@@ -222,6 +225,138 @@ namespace VividRP.Editor.Tests
             finally
             {
                 cmd.Release();
+            }
+        }
+
+        [Test]
+        public void GpuParticle_AerodynamicLeaves_SettleFlatAndLiftOffInWindGust()
+        {
+            if (!SystemInfo.supportsComputeShaders)
+                Assert.Ignore("Compute shaders are not supported on the current graphics device.");
+
+            var planeObj = new GameObject("Leaf Ground Plane");
+            m_ToDestroy.Add(planeObj);
+            planeObj.transform.position = Vector3.zero;
+            planeObj.transform.rotation = Quaternion.identity;
+
+            var windObj = new GameObject("Leaf Gust Wind");
+            m_ToDestroy.Add(windObj);
+            windObj.transform.rotation = Quaternion.LookRotation(Vector3.right, Vector3.up);
+            var globalWind = windObj.AddComponent<VividGlobalWind>();
+            globalWind.priority = 999;
+            globalWind.windSpeed = 0.0f;
+            globalWind.gustStrength = 0.0f;
+            globalWind.turbulenceStrength = 0.0f;
+            globalWind.enableGlobalSdfDeflection = false;
+
+            VividParticleSystem system = CreateGpuSystem(64);
+            system.transform.position = new Vector3(0.0f, 0.35f, 0.0f);
+            system.main.simulationSpace = VividParticleSystemSimulationSpace.World;
+            system.main.startLifetime = 20.0f;
+            system.main.startSpeed = 0.0f;
+            system.main.startSize = 0.16f;
+            system.main.gravityModifier = 0.35f;
+            system.emission.enabled = false;
+            system.shape.enabled = true;
+            system.shape.shapeType = VividParticleShapeType.Box;
+            system.shape.boxSize = new Vector3(1.5f, 0.05f, 1.5f);
+
+            system.externalForces.enabled = true;
+            system.externalForces.aerodynamicLeaves = true;
+            system.externalForces.liftOffWindSpeed = 3.0f;
+
+            system.collision.enabled = true;
+            system.collision.type = VividParticleCollisionType.Planes;
+            system.collision.bounce = 0.05f;
+            system.collision.dampen = 0.65f;
+            system.collision.lifetimeLoss = 0.0f;
+            system.collision.radiusScale = 0.2f;
+            system.collision.AddPlane(planeObj.transform);
+
+            system.Emit(32);
+
+            var cmd = new CommandBuffer { name = "LeafAeroTestWind" };
+            var frameData = new ContextContainer();
+            try
+            {
+                // Phase 1: Calm air — leaves flutter down and settle flat on y=0
+                VividWindSystem.PrepareFrame(frameData);
+                VividWindSystem.DispatchSimulation(cmd, frameData, frameData.Get<VividWindFrameData>(), overrideDeltaTime: 1.0f / 30.0f, overrideAnchorWS: Vector3.zero);
+                Graphics.ExecuteCommandBuffer(cmd);
+                cmd.Clear();
+
+                for (int step = 0; step < 60; step++)
+                    system.Simulate(1.0f / 30.0f, withChildren: false, restart: false);
+
+                Assert.That(
+                    VividGpuParticleManager.TryGetBuffersForTests(
+                        system,
+                        out GraphicsBuffer particleBuffer,
+                        out GraphicsBuffer aliveListBuffer,
+                        out GraphicsBuffer countersBuffer,
+                        out _),
+                    Is.True);
+
+                uint[] counters = new uint[VividGpuParticleConstants.CounterCount];
+                uint[] aliveIds = new uint[64];
+                VividGpuParticle[] particles = new VividGpuParticle[64];
+                countersBuffer.GetData(counters);
+                aliveListBuffer.GetData(aliveIds);
+                particleBuffer.GetData(particles);
+
+                int aliveCount = (int)counters[0];
+                Assert.That(aliveCount, Is.EqualTo(32));
+
+                int groundedCount = 0;
+                float avgAbsNormalY = 0.0f;
+                for (int i = 0; i < aliveCount; i++)
+                {
+                    VividGpuParticle p = particles[aliveIds[i]];
+                    if (p.AngularState.w > 0.5f) groundedCount++;
+                    Quaternion q = new Quaternion(p.Orientation.x, p.Orientation.y, p.Orientation.z, p.Orientation.w);
+                    avgAbsNormalY += Mathf.Abs((q * Vector3.up).y);
+                }
+                avgAbsNormalY /= aliveCount;
+                Assert.That(groundedCount, Is.GreaterThanOrEqualTo(24), "Most leaves should settle onto ground in calm air.");
+                Assert.That(avgAbsNormalY, Is.GreaterThan(0.9f), "Settled leaves should lay flat aligned with ground normal.");
+
+                // Phase 2: Strong +X gust (12 m/s) — resting leaves lift off and blow downwind (+X)
+                globalWind.windSpeed = 12.0f;
+                for (int step = 0; step < 12; step++)
+                {
+                    VividWindSystem.PrepareFrame(frameData);
+                    cmd.Clear();
+                    VividWindSystem.DispatchSimulation(cmd, frameData, frameData.Get<VividWindFrameData>(), overrideDeltaTime: 1.0f / 30.0f, overrideAnchorWS: Vector3.zero);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                }
+
+                for (int step = 0; step < 30; step++)
+                    system.Simulate(1.0f / 30.0f, withChildren: false, restart: false);
+
+                countersBuffer.GetData(counters);
+                aliveListBuffer.GetData(aliveIds);
+                particleBuffer.GetData(particles);
+
+                int liftedCount = 0;
+                float avgVelX = 0.0f;
+                float avgHeight = 0.0f;
+                for (int i = 0; i < (int)counters[0]; i++)
+                {
+                    VividGpuParticle p = particles[aliveIds[i]];
+                    if (p.AngularState.w < 0.5f) liftedCount++;
+                    avgVelX += p.VelocityAge.x;
+                    avgHeight += p.PositionSize.y;
+                }
+                avgVelX /= counters[0];
+                avgHeight /= counters[0];
+                Assert.That(liftedCount, Is.GreaterThanOrEqualTo(28), "Strong gust should peel resting leaves off the ground.");
+                Assert.That(avgVelX, Is.GreaterThan(2.0f), "Lifted leaves should accelerate downwind along +X.");
+                Assert.That(avgHeight, Is.GreaterThan(0.15f), "Lifted leaves should rise above ground plane.");
+            }
+            finally
+            {
+                cmd.Release();
+                frameData.Dispose();
             }
         }
 

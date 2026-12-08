@@ -774,6 +774,13 @@ namespace VividRP.Runtime.Particle
             if (system == null)
                 return;
 
+            if (system.main.simulationBackend == VividParticleSimulationBackend.GpuCompute
+                || VividGpuParticleManager.Contains(system))
+            {
+                VividGpuParticleManager.MarkRendererDirty(system);
+                return;
+            }
+
             ParticleSystemState state = GetOrCreateState(system);
             using (s_ManualDrainMarker.Auto())
             {

@@ -4,7 +4,7 @@ using Unity.Mathematics;
 namespace VividRP.Runtime.Particle.GPU
 {
     /// <summary>
-    /// Per-particle state stored in the GPU compute structured buffer (64 bytes, 4 x float4).
+    /// Per-particle state stored in the GPU compute structured buffer (96 bytes, 6 x float4).
     /// Must match VividGpuParticle in Shaders/Particles/GpuParticleCommon.hlsl byte-for-byte.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -21,6 +21,12 @@ namespace VividRP.Runtime.Particle.GPU
 
         /// <summary>x = start lifetime, y = start size, z = rotationZ (radians), w = angularVelocityZ (rad/s).</summary>
         public float4 Params;
+
+        /// <summary>Unit 3D orientation quaternion (x, y, z, w) used directly by GPU mesh/billboard rendering.</summary>
+        public float4 Orientation;
+
+        /// <summary>xyz = 3D angular velocity (rad/s), w = grounded state (0 = airborne, 1 = resting flat on ground).</summary>
+        public float4 AngularState;
     }
 
     internal static class VividGpuParticleConstants

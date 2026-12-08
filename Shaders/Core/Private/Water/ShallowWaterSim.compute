@@ -161,7 +161,7 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
         float segT;
         float2 closestPt;
         float distToSeg = DistanceToSegment2D(worldXZ, dist.segmentXZ.xy, dist.segmentXZ.zw, segT, closestPt);
-        if (distToSeg > radius * 1.85)
+        if (distToSeg > radius * 2.5)
             continue;
 
         float speed = dist.velAndRadius.w;
@@ -170,40 +170,48 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
         float foamStr = dist.strengthParams.z;
         float splashPulse = dist.strengthParams.w;
 
-        // Smooth radial kernel along the swept capsule path
+        // Smooth radial kernels along the swept capsule path.
+        // Use exact zero-mean 2D Mexican-Hat (1 - r^2)*exp(-r^2) so net displaced water mass == 0
+        // (eliminates broad dark sunken depression craters around moving bodies!).
         float rNorm = distToSeg / radius;
-        float coreFalloff = exp(-rNorm * rNorm * 2.4);
+        float r2 = rNorm * rNorm;
+        float coreFalloff = exp(-r2 * 2.2);
+        float massConservingKernel = (1.0 - r2 * 1.15) * exp(-r2 * 1.15);
 
-        // 1. Moving wake (bow-wave ridge ahead + swept trough behind -> sharp continuous Kelvin V-wake!)
+        // 1. Moving wake (mass-conserving displaced shoulder + bow-wave dipole -> crisp Kelvin V-wake, zero crater halo)
         if (speed > 1e-3)
         {
             float2 moveDir = dist.velAndRadius.xy / speed;
             float speedFactor = saturate(speed / 4.5);
-            // Project offset from current front tip along movement direction for crisp bow-wave dipole
-            float2 fromTip = worldXZ - dist.segmentXZ.zw;
-            float forwardProj = dot(fromTip, moveDir) / radius;
-            float bowDipole = forwardProj * exp(-dot(fromTip, fromTip) / (radius * radius * 0.95));
 
-            // Continuous trough along the swept path + bow crest ahead of the moving body
-            float wakeVel = (-coreFalloff * 0.95 + bowDipole * 1.35) * wakeStr * speedFactor * submerged;
+            // Antisymmetric bow-wave dipole ahead/behind current front tip (exact zero integral)
+            float2 fromTip = worldXZ - dist.segmentXZ.zw;
+            float tipR2 = dot(fromTip, fromTip) / (radius * radius);
+            float forwardProj = dot(fromTip, moveDir) / radius;
+            float bowDipole = forwardProj * exp(-tipR2 * 1.15);
+
+            // Mass-conserving trough inside core + equal-volume shoulder crest outside -> clean circular & V-wave propagation
+            float wakeVel = (-massConservingKernel * 0.85 + bowDipole * 1.25) * wakeStr * speedFactor * submerged;
             velImpulse += wakeVel;
 
-            // Gentle direct height push at the bow tip guarantees 0-frame immediate visual response
-            heightImpulse += (-coreFalloff * 0.16 + bowDipole * 0.24) * dispStr * speedFactor * submerged;
+            // Gentle mass-conserving direct height cue for 0-frame immediate response without vertex pinching
+            heightImpulse += (-massConservingKernel * 0.06 + bowDipole * 0.11) * dispStr * speedFactor * submerged;
 
-            // Wake foam concentrates along the swept core and bow edge
-            float edgeRing = exp(-pow(rNorm - 0.65, 2.0) * 6.0);
-            foamImpulse += (coreFalloff * 0.55 + edgeRing * 0.45) * foamStr * speedFactor * submerged;
+            // Delicate ring-biased wake foam (avoids solid white triangle clump directly under feet)
+            float edgeRing = exp(-pow(rNorm - 0.85, 2.0) * 5.0);
+            foamImpulse += (coreFalloff * 0.25 + edgeRing * 0.45) * foamStr * speedFactor * submerged;
         }
 
-        // 2. Vertical impact splash / footstep pulse (symmetric circular ring wave)
+        // 2. Vertical impact splash / footstep pulse (mass-conserving Mexican-Hat ring -> crisp concentric ripples)
         if (splashPulse > 1e-3)
         {
             float rTip = length(worldXZ - dist.segmentXZ.zw) / radius;
-            float splashKernel = exp(-rTip * rTip * 2.6);
-            velImpulse -= splashKernel * splashPulse * dispStr * 4.5 * submerged;
-            heightImpulse -= splashKernel * splashPulse * dispStr * 0.35 * submerged;
-            foamImpulse += splashKernel * splashPulse * foamStr * 0.85 * submerged;
+            float rTip2 = rTip * rTip;
+            float splashKernel = (1.0 - rTip2 * 1.2) * exp(-rTip2 * 1.2);
+            float splashCore = exp(-rTip2 * 2.4);
+            velImpulse -= splashKernel * splashPulse * dispStr * 4.2 * submerged;
+            heightImpulse -= splashKernel * splashPulse * dispStr * 0.18 * submerged;
+            foamImpulse += splashCore * splashPulse * foamStr * 0.65 * submerged;
         }
     }
 
@@ -257,12 +265,16 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // PML / sponge absorbing boundary along the outer domain edges prevents artificial box reflections.
+    // Smooth radial PML / sponge absorbing boundary (circular profile avoids visible rectangular box seams!).
     // Near GlobalSDF shorelines/walls, apply gentle shoaling damping & subtle wave-lapping foam.
-    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float sponge = 1.0 - smoothstep(0.0, borderFrac, edgeDist);
+    float radialDist = length(uv * 2.0 - 1.0);
+    float innerRadius = saturate(1.0 - borderFrac * 2.2);
+    float radialSponge = smoothstep(innerRadius, 1.0, radialDist);
+    float boxEdgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float boxSafetySponge = 1.0 - smoothstep(0.0, 0.03, boxEdgeDist);
+    float sponge = max(radialSponge, boxSafetySponge);
     float shoreDamp = sdfNearShoreBand * max(_SWSdfExtra.x, 0.0);
-    float totalDamping = baseDamping + sponge * sponge * 14.0 + shoreDamp;
+    float totalDamping = baseDamping + sponge * sponge * 16.0 + shoreDamp;
 
     if (sdfNearShoreBand > 1e-3)
     {

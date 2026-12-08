@@ -538,16 +538,21 @@ Shader "VividRP/Material/Water/ShallowWater"
 
                 // -----------------------------------------------------------------
                 // 1. Reconstruct Opaque Ground Beneath Water -> True Vertical Depth
+                // Use resting water plane Y for shoreline/wet fade so wave troughs never cause dark depth-ring artifacts.
                 // -----------------------------------------------------------------
                 float bgRawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r;
                 bool hasOpaqueGround = (bgRawDepth != UNITY_RAW_FAR_CLIP_VALUE);
                 float3 seabedWS = hasOpaqueGround
                     ? ComputeWorldSpacePosition(screenUV, bgRawDepth, UNITY_MATRIX_I_VP)
                     : (input.positionWS - float3(0.0f, 8.0f, 0.0f));
+                float restWaterY = input.positionWS.y - input.waveHeight;
+                float restDepth = hasOpaqueGround
+                    ? max(restWaterY - seabedWS.y, 0.0f)
+                    : 8.0f;
                 float verticalDepth = hasOpaqueGround
                     ? max(input.positionWS.y - seabedWS.y, 0.0f)
                     : 8.0f;
-                float shoreFade = smoothstep(0.0f, max(_EdgeFadeDepth, 0.002f), verticalDepth);
+                float shoreFade = smoothstep(0.0f, max(_EdgeFadeDepth, 0.002f), restDepth);
 
                 // -----------------------------------------------------------------
                 // 2. Wind Coupling, Multi-Scale Ripples & Interactive SWE Field
@@ -710,7 +715,7 @@ Shader "VividRP/Material/Water/ShallowWater"
                     mainShadow);
 
                 // Physical submerged wet-ground darkening (water index-matches porous stone/soil, darkening albedo ~30%)
-                float wetFactor = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.008f), verticalDepth);
+                float wetFactor = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.008f), restDepth);
                 float wetDarken = lerp(1.0f, 1.0f - _WetShoreDarkening, wetFactor);
 
                 // Projected animated underwater caustics on reconstructed seabedWS
@@ -785,14 +790,17 @@ Shader "VividRP/Material/Water/ShallowWater"
                 // 6. Shoreline & Interactive Disturbance Contact Foam
                 // -----------------------------------------------------------------
                 float foamNoise = VividEvaluateWaterFoamNoise(input.positionWS.xz, effectiveFlowDir, time, _FoamScale);
-                float shoreBand = (1.0f - smoothstep(0.0f, max(_FoamDepth, 0.002f), verticalDepth))
-                                * smoothstep(0.0f, max(_EdgeFadeDepth * 0.25f, 0.002f), verticalDepth);
-                float shoreFoam = smoothstep(0.56f, 0.86f, foamNoise + shoreBand * 0.32f) * shoreBand * _FoamIntensity;
+                float foamDetail = VividEvaluateWaterFoamNoise(input.positionWS.xz, -effectiveFlowDir, time * 0.7f, _FoamScale * 2.15f);
+                float organicFoamMask = saturate(foamNoise * 0.65f + foamDetail * 0.35f);
 
-                // Only trigger foam on genuinely steep breaking crests or explicit SWE splash foam, keeping smooth ripples glassy clear
-                float slopeCrest = saturate((length(swe.slopeXZ) - 0.85f) * 0.75f);
-                float disturbFoam = saturate((swe.foam * 0.55f + slopeCrest * 0.45f) * _DisturbanceFoamBoost)
-                                  * smoothstep(0.45f, 0.85f, foamNoise + 0.18f);
+                float shoreBand = (1.0f - smoothstep(0.0f, max(_FoamDepth, 0.002f), restDepth))
+                                * smoothstep(0.0f, max(_EdgeFadeDepth * 0.25f, 0.002f), restDepth);
+                float shoreFoam = smoothstep(0.56f, 0.86f, organicFoamMask + shoreBand * 0.32f) * shoreBand * _FoamIntensity;
+
+                // Softly noise-broken disturbance foam so wakes look like airy sea-foam rather than solid white ribbons
+                float slopeCrest = saturate((length(swe.slopeXZ) - 0.95f) * 0.65f);
+                float disturbEnergy = saturate((swe.foam * 0.48f + slopeCrest * 0.40f) * _DisturbanceFoamBoost);
+                float disturbFoam = smoothstep(0.32f, 0.88f, organicFoamMask * 0.85f + disturbEnergy * 0.55f) * disturbEnergy;
                 float totalFoam = saturate(shoreFoam + disturbFoam);
 
                 if (debugMode == 5u)

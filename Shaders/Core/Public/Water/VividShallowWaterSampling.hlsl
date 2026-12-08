@@ -32,12 +32,14 @@ float4 _VividShallowWaterParams; // (activeFlag, heightScale, normalScale, foamS
 float4 _VividShallowWaterTexel;  // (texelU, texelV, worldCellSizeX, worldCellSizeZ)
 #endif
 
-// Smoothly fades simulation contribution near the simulation domain border to prevent seam lines.
+// Smooth radial fade near the simulation domain perimeter (eliminates straight rectangular seams on vast water).
 float VividShallowWaterDomainMask(float2 uv)
 {
+    float radialDist = length(uv * 2.0f - 1.0f);
+    float radialMask = smoothstep(1.0f, 0.78f, radialDist);
     float2 edgeDist = min(uv, 1.0f - uv);
-    float minEdge = min(edgeDist.x, edgeDist.y);
-    return smoothstep(0.0f, 0.04f, minEdge);
+    float boxSafety = smoothstep(0.0f, 0.03f, min(edgeDist.x, edgeDist.y));
+    return radialMask * boxSafety;
 }
 
 // Samples a 2D shallow-water heightfield RT:

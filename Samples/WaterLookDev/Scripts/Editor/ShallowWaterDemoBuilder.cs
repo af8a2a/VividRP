@@ -31,6 +31,12 @@ namespace VividRP.Samples.WaterLookDev.Editor
         private const string VolumeProfilePath = DemoRoot + "/ShallowWaterDemo_Volume.asset";
         private const string ScenePath = DemoRoot + "/ShallowWaterDemo.unity";
 
+        private const string VastRoot = "Packages/com.vivid.render-pipelines/Samples/WaterLookDev/VastLake";
+        private const string VastBasinMeshPath = VastRoot + "/VastLakeBasin_120m_Mesh.asset";
+        private const string VastWaterMeshPath = VastRoot + "/VastLakeWater_120m_Mesh.asset";
+        private const string VastBasinMatPath = VastRoot + "/VastLakeBasin_Stone.mat";
+        private const string VastScenePath = VastRoot + "/VastLakeWaterDemo.unity";
+
         [MenuItem("VividRP/Water/Build Shallow Water LookDev Demo")]
         public static void BuildDemoScene()
         {
@@ -219,6 +225,194 @@ namespace VividRP.Samples.WaterLookDev.Editor
             Debug.Log($"[ShallowWaterDemo] Built Forward Shallow Water LookDev Demo at {ScenePath}");
         }
 
+        [MenuItem("VividRP/Water/Build Vast Lake Shallow Water Demo (120m)")]
+        public static void BuildVastLakeDemoScene()
+        {
+            EnsureFolder(DemoRoot);
+            EnsureFolder(VastRoot);
+
+            Shader standardShader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Shader waterShader = Shader.Find("VividRP/Material/Water/ShallowWater");
+            if (standardShader == null || waterShader == null)
+            {
+                Debug.LogError("[VastLakeDemo] Missing required shaders StandardLitSlab / Water/ShallowWater.");
+                return;
+            }
+
+            Mesh vastBasinMesh = CreateOrUpdateVastLakeBasinMesh(VastBasinMeshPath, sizeMeters: 132.0f, subdivisions: 120);
+            Mesh vastWaterMesh = CreateOrUpdateWaterPlaneMesh(VastWaterMeshPath, sizeMeters: 120.0f, subdivisions: 200);
+            Texture2D stoneTex = CreateOrUpdateStoneTileTexture(StoneTexPath);
+
+            Material matBasin = CreateOrUpdateLitMaterial(
+                VastBasinMatPath, standardShader,
+                new Color(0.66f, 0.62f, 0.54f, 1.0f), metallic: 0.0f, smoothness: 0.28f, baseMap: stoneTex, tiling: 36.0f);
+            Material matPillar = CreateOrUpdateLitMaterial(
+                PillarMatPath, standardShader,
+                new Color(0.36f, 0.34f, 0.31f, 1.0f), metallic: 0.0f, smoothness: 0.32f, baseMap: stoneTex, tiling: 2.0f);
+            Material matAccent = CreateOrUpdateLitMaterial(
+                AccentMatPath, standardShader,
+                new Color(0.76f, 0.14f, 0.10f, 1.0f), metallic: 0.08f, smoothness: 0.58f);
+            Material matWader = CreateOrUpdateLitMaterial(
+                WaderMatPath, standardShader,
+                new Color(0.08f, 0.09f, 0.11f, 1.0f), metallic: 0.20f, smoothness: 0.55f);
+            Material matWater = CreateOrUpdateWaterMaterial(WaterMatPath, waterShader);
+            VolumeProfile volumeProfile = CreateOrUpdateVolumeProfile(VolumeProfilePath);
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            var root = new GameObject("VastLakeShallowWater_Root");
+
+            // 1. 120m x 120m Vast Flooded Courtyard & Lake Basin (73x larger area than the 14m courtyard pool!)
+            var env = new GameObject("VastLakeEnvironment");
+            env.transform.SetParent(root.transform, false);
+
+            var basinGo = new GameObject("VastLakeBed_132m");
+            basinGo.transform.SetParent(env.transform, false);
+            basinGo.AddComponent<MeshFilter>().sharedMesh = vastBasinMesh;
+            basinGo.AddComponent<MeshRenderer>().sharedMaterial = matBasin;
+
+            // Near-center torii / stone pillars + distant cove shrines at (+42, +34) and (-36, -30)
+            CreatePillarWithLantern(env.transform, "CenterPillar_West", new Vector3(-3.2f, -0.55f, 3.4f), 3.4f, matPillar, matAccent);
+            CreatePillarWithLantern(env.transform, "CenterPillar_East", new Vector3(3.6f, -0.55f, 3.8f), 3.4f, matPillar, matAccent);
+            CreateBox(env.transform, "CenterTorii_Beam", new Vector3(0.2f, 2.75f, 3.6f), new Vector3(8.4f, 0.32f, 0.42f), matAccent);
+
+            // Far Northeast Cove (+30m, +26m; ~40m from center, submerged in open lake water!)
+            CreatePillarWithLantern(env.transform, "NortheastCove_PillarA", new Vector3(27.2f, -0.55f, 28.2f), 3.6f, matPillar, matAccent);
+            CreatePillarWithLantern(env.transform, "NortheastCove_PillarB", new Vector3(32.8f, -0.55f, 28.6f), 3.6f, matPillar, matAccent);
+            CreateBox(env.transform, "NortheastCove_Beam", new Vector3(30.0f, 2.95f, 28.4f), new Vector3(7.2f, 0.32f, 0.42f), matAccent);
+            var neStone = CreateCylinder(env.transform, "NortheastCove_Stone", new Vector3(31.2f, -0.02f, 25.4f), new Vector3(1.25f, 0.18f, 1.15f), matPillar);
+            AddStaticWaterObstacle(neStone, radius: 0.60f);
+
+            // Far Southwest Shoal (-30m, -26m; ~80m from Northeast Cove, submerged in open lake water!)
+            CreatePillarWithLantern(env.transform, "SouthwestShoal_PillarA", new Vector3(-32.6f, -0.55f, -23.4f), 3.5f, matPillar, matAccent);
+            CreatePillarWithLantern(env.transform, "SouthwestShoal_PillarB", new Vector3(-27.4f, -0.55f, -23.8f), 3.5f, matPillar, matAccent);
+            CreateBox(env.transform, "SouthwestShoal_Beam", new Vector3(-30.0f, 2.85f, -23.6f), new Vector3(6.8f, 0.32f, 0.42f), matAccent);
+
+            // Scattered mid-lake stepping stones & rock outcrops across the 120m lake
+            var midStoneA = CreateCylinder(env.transform, "LakeRock_A", new Vector3(14.0f, -0.05f, 11.5f), new Vector3(2.2f, 0.45f, 1.8f), matPillar);
+            AddStaticWaterObstacle(midStoneA, radius: 1.0f);
+            var midStoneB = CreateCylinder(env.transform, "LakeRock_B", new Vector3(-16.5f, -0.04f, 15.0f), new Vector3(2.6f, 0.55f, 2.1f), matPillar);
+            AddStaticWaterObstacle(midStoneB, radius: 1.15f);
+            var nearStone = CreateCylinder(env.transform, "CenterSteppingStone", new Vector3(1.5f, -0.04f, -0.4f), new Vector3(1.15f, 0.16f, 1.05f), matPillar);
+            AddStaticWaterObstacle(nearStone, radius: 0.54f);
+
+            // 2. 120m x 120m Vast Forward Shallow Water Plane
+            var waterGo = new GameObject("VastLakeWaterPlane_120m");
+            waterGo.transform.SetParent(root.transform, false);
+            waterGo.transform.position = Vector3.zero;
+            waterGo.AddComponent<MeshFilter>().sharedMesh = vastWaterMesh;
+            var waterMr = waterGo.AddComponent<MeshRenderer>();
+            waterMr.sharedMaterial = matWater;
+            waterMr.shadowCastingMode = ShadowCastingMode.Off;
+            waterMr.receiveShadows = true;
+
+            // 3. Interactive Wading Disturber patrolling across the vast lake
+            var waderGo = new GameObject("VastLakeWaderDisturber");
+            waderGo.transform.SetParent(root.transform, false);
+            waderGo.transform.position = new Vector3(-2.4f, 0.0f, 0.6f);
+
+            var waderBody = GameObject.CreatePrimitive(PrimitiveType.Capsule);
+            waderBody.name = "WaderBody";
+            waderBody.transform.SetParent(waderGo.transform, false);
+            waderBody.transform.localPosition = new Vector3(0.0f, 0.86f, 0.0f);
+            waderBody.transform.localScale = new Vector3(0.50f, 0.88f, 0.50f);
+            waderBody.GetComponent<Renderer>().sharedMaterial = matWader;
+            Object.DestroyImmediate(waderBody.GetComponent<Collider>());
+
+            var waderSash = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            waderSash.name = "CrimsonSash";
+            waderSash.transform.SetParent(waderGo.transform, false);
+            waderSash.transform.localPosition = new Vector3(0.0f, 0.90f, -0.24f);
+            waderSash.transform.localScale = new Vector3(0.40f, 0.14f, 0.12f);
+            waderSash.GetComponent<Renderer>().sharedMaterial = matAccent;
+            Object.DestroyImmediate(waderSash.GetComponent<Collider>());
+
+            var waderDisturber = waderGo.AddComponent<VividShallowWaterDisturber>();
+            waderDisturber.mode = VividShallowWaterDisturberMode.MovingDisturber;
+            waderDisturber.radius = 0.46f;
+            waderDisturber.verticalContactRange = new Vector2(-0.35f, 0.85f);
+            waderDisturber.minActivationSpeed = 0.08f;
+            waderDisturber.displacementStrength = 0.35f;
+            waderDisturber.wakeStrength = 2.05f;
+            waderDisturber.foamStrength = 0.65f;
+            waderDisturber.entrySplashStrength = 1.25f;
+            waderDisturber.editorPreview = true;
+            waderDisturber.editorSettleDuration = 4.5f;
+
+            var waderRunner = waderGo.AddComponent<VividShallowWaterWaderRunner>();
+            waderRunner.Disturber = waderDisturber;
+            waderRunner.AutoPatrol = true;
+            waderRunner.CenterOffset = new Vector3(0.0f, 0.0f, 0.6f);
+            waderRunner.SpanX = 18.0f;
+            waderRunner.SpanZ = 10.0f;
+            waderRunner.CycleSpeed = 0.24f;
+            waderRunner.StrideSurge = 0.25f;
+
+            // Wide 28m x 28m @ 512x512 sliding window locked to the wader:
+            // 4x larger simulated area (784 m^2, 14m radius around character) at the EXACT same 5.47 cm/texel precision!
+            var swDomain = waterGo.AddComponent<VividShallowWaterDomain>();
+            swDomain.priority = 10;
+            swDomain.followMode = VividShallowWaterFollowMode.FollowTarget;
+            swDomain.followTarget = waderGo.transform;
+            swDomain.domainSizeMeters = 28.0f;
+            swDomain.resolution = VividShallowWaterResolution.Res512;
+            swDomain.waveSpeed = 2.45f;
+            swDomain.waveDamping = 0.62f;
+            swDomain.foamDecayRate = 1.25f;
+            swDomain.substeps = 2;
+            swDomain.absorbingBorderFraction = 0.11f;
+            swDomain.outputHeightScale = 0.20f;
+            swDomain.outputNormalScale = 1.45f;
+            swDomain.outputFoamScale = 0.85f;
+            swDomain.editorPreview = true;
+
+            // 4. Lighting, Volume & Wind
+            var volGo = new GameObject("GlobalVolume");
+            volGo.transform.SetParent(root.transform, false);
+            var vol = volGo.AddComponent<Volume>();
+            vol.isGlobal = true;
+            vol.priority = 10.0f;
+            vol.sharedProfile = volumeProfile;
+
+            var sunGo = new GameObject("LakeSun_Directional");
+            sunGo.transform.SetParent(root.transform, false);
+            sunGo.transform.rotation = Quaternion.Euler(32.0f, -34.0f, 0.0f);
+            var sun = sunGo.AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.color = new Color(1.0f, 0.94f, 0.84f, 1.0f);
+            sun.intensity = 4.6f;
+            sun.shadows = LightShadows.Soft;
+            sunGo.AddComponent<VividAdditionalLightData>();
+
+            var windGo = new GameObject("LakeBreeze_GlobalWind");
+            windGo.transform.SetParent(root.transform, false);
+            windGo.transform.rotation = Quaternion.LookRotation(new Vector3(0.85f, 0.0f, 0.52f).normalized, Vector3.up);
+            var gWind = windGo.AddComponent<VividGlobalWind>();
+            gWind.priority = 10;
+            gWind.windSpeed = 2.2f;
+            gWind.gustStrength = 0.7f;
+            gWind.turbulenceStrength = 0.4f;
+            gWind.enableDynamicClipmap = true;
+
+            // 5. Vista LookDev Camera
+            var camGo = new GameObject("Main Camera");
+            camGo.tag = "MainCamera";
+            camGo.transform.SetParent(root.transform, false);
+            camGo.transform.position = new Vector3(-0.4f, 2.35f, -6.4f);
+            camGo.transform.LookAt(new Vector3(0.2f, 0.25f, 2.2f), Vector3.up);
+            var cam = camGo.AddComponent<Camera>();
+            cam.fieldOfView = 45.0f;
+            cam.nearClipPlane = 0.05f;
+            cam.farClipPlane = 240.0f;
+            cam.backgroundColor = new Color(0.22f, 0.34f, 0.50f, 1.0f);
+            camGo.AddComponent<VividAdditionalCameraData>();
+
+            EditorSceneManager.SaveScene(scene, VastScenePath);
+            Debug.Log($"[VastLakeDemo] Built 120m x 120m Vast Lake Shallow Water Demo (invariant 5.47cm/texel) at {VastScenePath}");
+        }
+
         private static void CreatePillarWithLantern(
             Transform parent, string name, Vector3 basePos, float height, Material stoneMat, Material accentMat)
         {
@@ -312,6 +506,58 @@ namespace VividRP.Samples.WaterLookDev.Editor
             }
 
             return SaveMeshAsset(assetPath, "CourtyardBasin_Mesh", verts, uvs, tris);
+        }
+
+        private static Mesh CreateOrUpdateVastLakeBasinMesh(string assetPath, float sizeMeters, int subdivisions)
+        {
+            float half = sizeMeters * 0.5f;
+            var verts = new Vector3[(subdivisions + 1) * (subdivisions + 1)];
+            var uvs = new Vector2[(subdivisions + 1) * (subdivisions + 1)];
+            var tris = new int[subdivisions * subdivisions * 6];
+
+            for (int z = 0; z <= subdivisions; z++)
+            {
+                float tz = (float)z / subdivisions;
+                float wz = Mathf.Lerp(-half, half, tz);
+                for (int x = 0; x <= subdivisions; x++)
+                {
+                    float tx = (float)x / subdivisions;
+                    float wx = Mathf.Lerp(-half, half, tx);
+
+                    // Broad 120m shallow lake: outer perimeter rises smoothly to +0.55m shore,
+                    // broad interior varies naturally between -0.35m shallow shoals and -0.85m deeper channels,
+                    // plus a couple of scenic dry mid-lake islet mounds.
+                    float rNorm = Mathf.Sqrt(wx * wx + wz * wz) / 56.0f;
+                    float rimRise = Mathf.SmoothStep(0.0f, 1.0f, Mathf.Clamp01((rNorm - 0.84f) / 0.20f)) * 1.15f;
+                    float shoalWaves = 0.18f * Mathf.Sin(wx * 0.09f) * Mathf.Cos(wz * 0.08f)
+                                     + 0.08f * Mathf.Cos((wx + wz) * 0.16f);
+
+                    // Two scenic dry islets far from the testing zones
+                    float island1 = Mathf.Exp(-(Mathf.Pow(wx + 24.0f, 2.0f) + Mathf.Pow(wz - 22.0f, 2.0f)) / 28.0f) * 1.35f;
+                    float island2 = Mathf.Exp(-(Mathf.Pow(wx - 26.0f, 2.0f) + Mathf.Pow(wz + 18.0f, 2.0f)) / 24.0f) * 1.25f;
+
+                    float wy = -0.55f + shoalWaves + rimRise + island1 + island2;
+                    int idx = z * (subdivisions + 1) + x;
+                    verts[idx] = new Vector3(wx, wy, wz);
+                    uvs[idx] = new Vector2(tx, tz);
+                }
+            }
+
+            int ti = 0;
+            for (int z = 0; z < subdivisions; z++)
+            {
+                for (int x = 0; x < subdivisions; x++)
+                {
+                    int i0 = z * (subdivisions + 1) + x;
+                    int i1 = i0 + 1;
+                    int i2 = i0 + (subdivisions + 1);
+                    int i3 = i2 + 1;
+                    tris[ti++] = i0; tris[ti++] = i2; tris[ti++] = i1;
+                    tris[ti++] = i1; tris[ti++] = i2; tris[ti++] = i3;
+                }
+            }
+
+            return SaveMeshAsset(assetPath, "VastLakeBasin_120m_Mesh", verts, uvs, tris);
         }
 
         private static Mesh CreateOrUpdateWaterPlaneMesh(string assetPath, float sizeMeters, int subdivisions)

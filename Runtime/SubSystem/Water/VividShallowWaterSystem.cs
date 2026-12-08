@@ -100,6 +100,8 @@ namespace VividRP.Runtime
         public static RenderTexture ActiveFieldTexture => s_OutputField;
         public static RenderTexture ActiveStateTexture => (s_PingPongIndex & 1) == 0 ? s_StateA : s_StateB;
         public static Vector4 ActiveWorldBounds => s_LastPublishedBounds;
+        public static float ActiveCellSizeMeters => s_LastCellSize;
+        public static Vector2Int ActiveOriginTexel => s_DomainOriginTexel;
         public static float SimTime => s_SimTime;
         public static bool LastDispatchUsedGlobalSdf => s_LastDispatchUsedGlobalSdf;
 
@@ -242,10 +244,27 @@ namespace VividRP.Runtime
                 || s_LastDomainEntityId != domainId
                 || Mathf.Abs(s_LastCellSize - cellSize) > 1e-4f;
 
-            // Compute integer-texel snapped domain origin
-            Vector3 anchor = domain.followMode == VividShallowWaterFollowMode.FollowActiveCamera && camera != null
-                ? camera.transform.position
-                : domain.transform.position;
+            // Compute integer-texel snapped domain origin (keeps spatial resolution 100% invariant regardless of water mesh size)
+            Vector3 anchor;
+            if (domain.followMode == VividShallowWaterFollowMode.FollowTarget && domain.followTarget != null)
+            {
+                anchor = domain.followTarget.position;
+            }
+            else if ((domain.followMode == VividShallowWaterFollowMode.FollowActiveCamera
+                      || domain.followMode == VividShallowWaterFollowMode.FollowTarget)
+                     && camera != null)
+            {
+                Vector3 camPos = camera.transform.position;
+                Vector3 camFwd = camera.transform.forward;
+                camFwd.y = 0.0f;
+                float fwdLenSq = camFwd.sqrMagnitude;
+                Vector3 horizFwd = fwdLenSq > 1e-4f ? (camFwd / Mathf.Sqrt(fwdLenSq)) : Vector3.zero;
+                anchor = camPos + horizFwd * (domainSize * Mathf.Clamp(domain.cameraForwardBias, 0.0f, 0.45f));
+            }
+            else
+            {
+                anchor = domain.transform.position;
+            }
             float halfSize = domainSize * 0.5f;
             Vector2Int newOriginTexel = new Vector2Int(
                 Mathf.RoundToInt((anchor.x - halfSize) / cellSize),
@@ -350,7 +369,8 @@ namespace VividRP.Runtime
 
             Vector2Int scrollShift = newOriginTexel - s_DomainOriginTexel;
             s_DomainOriginTexel = newOriginTexel;
-            if (Mathf.Abs(scrollShift.x) >= res || Mathf.Abs(scrollShift.y) >= res)
+            bool jumpedOutOfDomain = Mathf.Abs(scrollShift.x) >= res || Mathf.Abs(scrollShift.y) >= res;
+            if (jumpedOutOfDomain)
                 scrollShift = Vector2Int.zero;
 
             int substeps = Mathf.Clamp(domain.substeps, 1, 4);
@@ -400,10 +420,11 @@ namespace VividRP.Runtime
 
                     int shiftX = step == 0 ? scrollShift.x : 0;
                     int shiftZ = step == 0 ? scrollShift.y : 0;
+                    int hasHistory = (step == 0 && jumpedOutOfDomain) ? 0 : 1;
                     int applyDisturbers = step == 0 ? 1 : 0;
 
                     cmd.SetComputeIntParams(s_Compute, GridParamsId, res, res, count, step);
-                    cmd.SetComputeIntParams(s_Compute, ScrollShiftId, shiftX, shiftZ, 1, applyDisturbers);
+                    cmd.SetComputeIntParams(s_Compute, ScrollShiftId, shiftX, shiftZ, hasHistory, applyDisturbers);
                     cmd.SetComputeTextureParam(s_Compute, s_StepKernel, PrevStateId, prevRT);
                     cmd.SetComputeTextureParam(s_Compute, s_StepKernel, NextStateId, nextRT);
                     cmd.DispatchCompute(s_Compute, s_StepKernel, groups, groups, 1);

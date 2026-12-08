@@ -5,14 +5,16 @@ namespace VividRP.Runtime
     public enum VividShallowWaterFollowMode
     {
         FixedToTransform = 0,
-        FollowActiveCamera = 1
+        FollowActiveCamera = 1,
+        FollowTarget = 2
     }
 
     public enum VividShallowWaterResolution
     {
         Res128 = 128,
         Res256 = 256,
-        Res512 = 512
+        Res512 = 512,
+        Res1024 = 1024
     }
 
     /// <summary>
@@ -28,8 +30,15 @@ namespace VividRP.Runtime
         [Tooltip("Higher priority domain wins when multiple domains exist in the same scene.")]
         public int priority = 10;
 
-        [Tooltip("FixedToTransform anchors the grid to this pool; FollowActiveCamera scrolls with the camera using integer-texel snapping.")]
+        [Tooltip("FixedToTransform anchors the grid to this pool; FollowActiveCamera slides with the camera; FollowTarget locks high-res precision around a character/focal Transform across arbitrarily vast lakes.")]
         public VividShallowWaterFollowMode followMode = VividShallowWaterFollowMode.FixedToTransform;
+
+        [Tooltip("Focal Transform tracked when followMode == FollowTarget (falls back to active camera if null).")]
+        public Transform followTarget;
+
+        [Range(0.0f, 0.45f)]
+        [Tooltip("Forward horizon bias fraction of domainSizeMeters when followMode == FollowActiveCamera so most of the high-res window stays in front of the viewer.")]
+        public float cameraForwardBias = 0.28f;
 
         [Min(2.0f)]
         [Tooltip("World-space XZ width and length of the simulated shallow-water area (meters).")]
@@ -113,7 +122,7 @@ namespace VividRP.Runtime
         public bool editorPreview = true;
 
         public float WaterSurfaceY => transform.position.y + waterSurfaceYOffset;
-        public int GridResolution => Mathf.Clamp((int)resolution, 64, 512);
+        public int GridResolution => Mathf.Clamp((int)resolution, 64, 1024);
         public float CellSizeMeters => Mathf.Max(domainSizeMeters, 2.0f) / GridResolution;
 
         private void OnEnable()

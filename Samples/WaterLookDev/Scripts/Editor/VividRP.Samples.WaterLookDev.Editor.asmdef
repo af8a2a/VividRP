@@ -1,0 +1,21 @@
+{
+    "name": "VividRP.Samples.WaterLookDev.Editor",
+    "rootNamespace": "VividRP.Samples.WaterLookDev.Editor",
+    "references": [
+        "VividRP.Runtime",
+        "VividRP.Editor",
+        "VividRP.Samples.WaterLookDev",
+        "Unity.RenderPipelines.Core.Runtime"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

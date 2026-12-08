@@ -1,0 +1,298 @@
+// VividRP GPU Compute 2D Shallow Water Wave & Interactive Disturbance Simulation
+//   - Kernel 0 (ClearShallowWaterCS):     Zeroes height, vertical velocity, foam, and baked field on init/reset.
+//   - Kernel 1 (StepShallowWaterCS):      Symplectic-Euler 2D wave solver with 9-point isotropic Laplacian
+//                                         (perfectly circular ripples, zero diamond grid anisotropy),
+//                                         integer-texel domain scrolling, PML absorbing sponge boundary,
+//                                         static obstacle reflection, and swept-capsule moving disturber V-wakes.
+//   - Kernel 2 (BakeShallowWaterFieldCS): Computes prefiltered central-difference surface gradients (dh/dx, dh/dz)
+//                                         and packs (h, dh/dx, dh/dz, foam) into _VividShallowWaterField for
+//                                         single-tap sampling in ShallowWater.shader.
+
+#pragma kernel ClearShallowWaterCS
+#pragma kernel StepShallowWaterCS
+#pragma kernel BakeShallowWaterFieldCS
+#pragma use_dxc
+
+#define SW_GROUP_SIZE 8
+#define SW_MODE_MOVING_DISTURBER 0.0
+#define SW_MODE_STATIC_OBSTACLE  1.0
+
+// 64 bytes (4 x float4) - byte-identical mirror of VividShallowWaterDisturberGpuData
+struct VividShallowWaterDisturberData
+{
+    float4 segmentXZ;      // (prevX, prevZ, currX, currZ)
+    float4 velAndRadius;   // (velX, velZ, radius, speed)
+    float4 strengthParams; // (displacementStrength, wakeStrength, foamStrength, splashPulse)
+    float4 modeAndHeight;  // (mode, submergedFactor, reserved, reserved)
+};
+
+StructuredBuffer<VividShallowWaterDisturberData> _SWDisturbers;
+Texture2D<float4> _SWPrevState;        // (h, vy, foam, obstacleMask)
+RWTexture2D<float4> _SWNextState;      // (h, vy, foam, obstacleMask)
+RWTexture2D<float4> _SWOutputField;    // (h, dh/dx, dh/dz, foam)
+
+uint4 _SWGridParams;       // (resX, resY, disturberCount, substepIndex)
+int4  _SWScrollShift;      // (shiftTexelX, shiftTexelZ, hasValidHistory, applyDisturbers)
+float4 _SWDomainBounds;    // (minX, minZ, cellSizeX, cellSizeZ)
+float4 _SWSimParams;       // (dtSub, waveSpeed, damping, foamDecay)
+float4 _SWRainParams;      // (rainRate, simTime, maxHeightClamp, borderWidthFrac)
+
+// Closest point parameter t in [0, 1] on 2D segment a -> b and squared distance
+float DistanceToSegment2D(float2 p, float2 a, float2 b, out float t, out float2 closest)
+{
+    float2 ab = b - a;
+    float abLenSq = dot(ab, ab);
+    if (abLenSq <= 1e-8)
+    {
+        t = 0.0;
+        closest = a;
+        return length(p - a);
+    }
+    t = saturate(dot(p - a, ab) / abLenSq);
+    closest = a + ab * t;
+    return length(p - closest);
+}
+
+float4 ReadPrevStateClamped(int2 coord, int2 res, int2 scrollShift, bool hasHistory)
+{
+    if (!hasHistory)
+        return 0.0.xxxx;
+
+    int2 src = coord + scrollShift;
+    if (src.x < 0 || src.y < 0 || src.x >= res.x || src.y >= res.y)
+        return 0.0.xxxx;
+
+    return _SWPrevState[src];
+}
+
+uint SWHash(uint x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+[numthreads(SW_GROUP_SIZE, SW_GROUP_SIZE, 1)]
+void ClearShallowWaterCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _SWGridParams.x || id.y >= _SWGridParams.y)
+        return;
+
+    _SWNextState[id.xy] = 0.0.xxxx;
+    _SWOutputField[id.xy] = 0.0.xxxx;
+}
+
+[numthreads(SW_GROUP_SIZE, SW_GROUP_SIZE, 1)]
+void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
+{
+    int2 res = int2(_SWGridParams.xy);
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y)
+        return;
+
+    int2 coord = int2(id.xy);
+    int2 scrollShift = _SWScrollShift.xy;
+    bool hasHistory = (_SWScrollShift.z != 0);
+    bool applyDisturbers = (_SWScrollShift.w != 0);
+
+    float2 cellSize = max(_SWDomainBounds.zw, 1e-4.xx);
+    float2 worldXZ = _SWDomainBounds.xy + (float2(coord) + 0.5) * cellSize;
+    float2 uv = (float2(coord) + 0.5) / float2(res);
+
+    float dt = max(_SWSimParams.x, 1e-5);
+    float waveSpeed = max(_SWSimParams.y, 0.05);
+    float baseDamping = max(_SWSimParams.z, 0.0);
+    float foamDecay = max(_SWSimParams.w, 0.1);
+    float maxHeight = max(_SWRainParams.z, 0.05);
+    float borderFrac = clamp(_SWRainParams.w, 0.02, 0.25);
+
+    // Evaluate static obstacles & dynamic disturbers
+    uint disturberCount = _SWGridParams.z;
+    float obstacleMask = 0.0;
+    float heightImpulse = 0.0;
+    float velImpulse = 0.0;
+    float foamImpulse = 0.0;
+
+    [loop]
+    for (uint d = 0u; d < disturberCount; d++)
+    {
+        VividShallowWaterDisturberData dist = _SWDisturbers[d];
+        float radius = max(dist.velAndRadius.z, 0.05);
+        float submerged = saturate(dist.modeAndHeight.y);
+        if (submerged <= 1e-4)
+            continue;
+
+        if (dist.modeAndHeight.x > 0.5)
+        {
+            // Static obstacle (pillar, boulder, stepping stone): reflects & diffracts incoming waves
+            float distToObj = length(worldXZ - dist.segmentXZ.zw);
+            float mask = 1.0 - smoothstep(radius * 0.88, radius * 1.04, distToObj);
+            obstacleMask = max(obstacleMask, mask * submerged);
+            continue;
+        }
+
+        if (!applyDisturbers)
+            continue;
+
+        float segT;
+        float2 closestPt;
+        float distToSeg = DistanceToSegment2D(worldXZ, dist.segmentXZ.xy, dist.segmentXZ.zw, segT, closestPt);
+        if (distToSeg > radius * 1.85)
+            continue;
+
+        float speed = dist.velAndRadius.w;
+        float dispStr = dist.strengthParams.x;
+        float wakeStr = dist.strengthParams.y;
+        float foamStr = dist.strengthParams.z;
+        float splashPulse = dist.strengthParams.w;
+
+        // Smooth radial kernel along the swept capsule path
+        float rNorm = distToSeg / radius;
+        float coreFalloff = exp(-rNorm * rNorm * 2.4);
+
+        // 1. Moving wake (bow-wave ridge ahead + swept trough behind -> sharp continuous Kelvin V-wake!)
+        if (speed > 1e-3)
+        {
+            float2 moveDir = dist.velAndRadius.xy / speed;
+            float speedFactor = saturate(speed / 4.5);
+            // Project offset from current front tip along movement direction for crisp bow-wave dipole
+            float2 fromTip = worldXZ - dist.segmentXZ.zw;
+            float forwardProj = dot(fromTip, moveDir) / radius;
+            float bowDipole = forwardProj * exp(-dot(fromTip, fromTip) / (radius * radius * 0.95));
+
+            // Continuous trough along the swept path + bow crest ahead of the moving body
+            float wakeVel = (-coreFalloff * 0.95 + bowDipole * 1.35) * wakeStr * speedFactor * submerged;
+            velImpulse += wakeVel;
+
+            // Gentle direct height push at the bow tip guarantees 0-frame immediate visual response
+            heightImpulse += (-coreFalloff * 0.16 + bowDipole * 0.24) * dispStr * speedFactor * submerged;
+
+            // Wake foam concentrates along the swept core and bow edge
+            float edgeRing = exp(-pow(rNorm - 0.65, 2.0) * 6.0);
+            foamImpulse += (coreFalloff * 0.55 + edgeRing * 0.45) * foamStr * speedFactor * submerged;
+        }
+
+        // 2. Vertical impact splash / footstep pulse (symmetric circular ring wave)
+        if (splashPulse > 1e-3)
+        {
+            float rTip = length(worldXZ - dist.segmentXZ.zw) / radius;
+            float splashKernel = exp(-rTip * rTip * 2.6);
+            velImpulse -= splashKernel * splashPulse * dispStr * 4.5 * submerged;
+            heightImpulse -= splashKernel * splashPulse * dispStr * 0.35 * submerged;
+            foamImpulse += splashKernel * splashPulse * foamStr * 0.85 * submerged;
+        }
+    }
+
+    // Inside a solid static obstacle, enforce zero wave height/velocity (Neumann-like reflective boundary)
+    if (obstacleMask > 0.85)
+    {
+        _SWNextState[coord] = float4(0.0, 0.0, 0.0, obstacleMask);
+        return;
+    }
+
+    float4 cState = ReadPrevStateClamped(coord, res, scrollShift, hasHistory);
+    float hC = cState.r;
+    float vC = cState.g;
+    float foamC = cState.b;
+
+    // 9-point isotropic Laplacian (Mehrstellen stencil) with obstacle Neumann reflection (mirror center height)
+    float4 sL  = ReadPrevStateClamped(coord + int2(-1,  0), res, scrollShift, hasHistory);
+    float4 sR  = ReadPrevStateClamped(coord + int2( 1,  0), res, scrollShift, hasHistory);
+    float4 sD  = ReadPrevStateClamped(coord + int2( 0, -1), res, scrollShift, hasHistory);
+    float4 sU  = ReadPrevStateClamped(coord + int2( 0,  1), res, scrollShift, hasHistory);
+    float4 sLD = ReadPrevStateClamped(coord + int2(-1, -1), res, scrollShift, hasHistory);
+    float4 sRD = ReadPrevStateClamped(coord + int2( 1, -1), res, scrollShift, hasHistory);
+    float4 sLU = ReadPrevStateClamped(coord + int2(-1,  1), res, scrollShift, hasHistory);
+    float4 sRU = ReadPrevStateClamped(coord + int2( 1,  1), res, scrollShift, hasHistory);
+
+    float hL  = sL.a  > 0.85 ? hC : sL.r;
+    float hR  = sR.a  > 0.85 ? hC : sR.r;
+    float hD  = sD.a  > 0.85 ? hC : sD.r;
+    float hU  = sU.a  > 0.85 ? hC : sU.r;
+    float hLD = sLD.a > 0.85 ? hC : sLD.r;
+    float hRD = sRD.a > 0.85 ? hC : sRD.r;
+    float hLU = sLU.a > 0.85 ? hC : sLU.r;
+    float hRU = sRU.a > 0.85 ? hC : sRU.r;
+
+    float dx = 0.5 * (cellSize.x + cellSize.y);
+    // Strict CFL stability clamp: c * dt / dx <= 0.45 guarantees unconditional stability at any cell size
+    float cflSpeed = min(waveSpeed, 0.45 * dx / dt);
+    float laplacian = (4.0 * (hL + hR + hD + hU) + (hLD + hRD + hLU + hRU) - 20.0 * hC) / (6.0 * dx * dx);
+
+    // Optional procedural ambient raindrops
+    if (applyDisturbers && _SWRainParams.x > 1e-4)
+    {
+        uint timeBucket = (uint)floor(_SWRainParams.y * 30.0);
+        uint hRand = SWHash((uint)coord.x * 73856093u ^ (uint)coord.y * 19349663u ^ timeBucket * 83492791u);
+        float rnd01 = float(hRand & 0xFFFFFFu) / 16777215.0;
+        float prob = _SWRainParams.x * 0.00018;
+        if (rnd01 < prob)
+        {
+            velImpulse -= 0.95;
+            foamImpulse += 0.15;
+        }
+    }
+
+    // PML / sponge absorbing boundary along the outer domain edges prevents artificial box reflections
+    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float sponge = 1.0 - smoothstep(0.0, borderFrac, edgeDist);
+    float totalDamping = baseDamping + sponge * sponge * 14.0;
+
+    // Symplectic Euler integration
+    float vNext = (vC + (cflSpeed * cflSpeed * laplacian) * dt + velImpulse) * exp(-totalDamping * dt);
+    float hNext = (hC + vNext * dt + heightImpulse) * exp(-sponge * sponge * 4.0 * dt);
+
+    // Clamp extreme energies cleanly and kill sub-millimeter tail noise
+    hNext = clamp(hNext, -maxHeight, maxHeight);
+    vNext = clamp(vNext, -maxHeight * 24.0, maxHeight * 24.0);
+    if (abs(hNext) < 1e-5 && abs(vNext) < 1e-4)
+    {
+        hNext = 0.0;
+        vNext = 0.0;
+    }
+
+    // Diffused + decaying disturbance foam
+    float foamAvg = (foamC * 4.0 + sL.b + sR.b + sD.b + sU.b) * 0.125;
+    float foamNext = saturate(lerp(foamC, foamAvg, saturate(dt * 8.0)) * exp(-foamDecay * dt) + foamImpulse);
+    if (foamNext < 1e-4)
+        foamNext = 0.0;
+
+    // Softly attenuate partially overlapping obstacle borders
+    float openWeight = 1.0 - obstacleMask;
+    _SWNextState[coord] = float4(hNext * openWeight, vNext * openWeight, foamNext * openWeight, obstacleMask);
+}
+
+[numthreads(SW_GROUP_SIZE, SW_GROUP_SIZE, 1)]
+void BakeShallowWaterFieldCS(uint3 id : SV_DispatchThreadID)
+{
+    int2 res = int2(_SWGridParams.xy);
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y)
+        return;
+
+    int2 coord = int2(id.xy);
+    int2 cL = int2(max(coord.x - 1, 0), coord.y);
+    int2 cR = int2(min(coord.x + 1, res.x - 1), coord.y);
+    int2 cD = int2(coord.x, max(coord.y - 1, 0));
+    int2 cU = int2(coord.x, min(coord.y + 1, res.y - 1));
+
+    float4 center = _SWPrevState[coord];
+    float hC = center.r;
+    float4 sL = _SWPrevState[cL];
+    float4 sR = _SWPrevState[cR];
+    float4 sD = _SWPrevState[cD];
+    float4 sU = _SWPrevState[cU];
+
+    float hL = sL.a > 0.85 ? hC : sL.r;
+    float hR = sR.a > 0.85 ? hC : sR.r;
+    float hD = sD.a > 0.85 ? hC : sD.r;
+    float hU = sU.a > 0.85 ? hC : sU.r;
+
+    float2 cellSize = max(_SWDomainBounds.zw, 1e-4.xx);
+    float dhdx = (hR - hL) / (2.0 * cellSize.x);
+    float dhdz = (hU - hD) / (2.0 * cellSize.y);
+
+    // Pack (height_m, dh/dx, dh/dz, foam) for single-tap bilinear sampling in ShallowWater.shader
+    _SWOutputField[coord] = float4(hC, dhdx, dhdz, center.b);
+}

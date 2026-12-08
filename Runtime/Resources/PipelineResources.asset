@@ -301,6 +301,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 4800000, guid: e6505fc15aea3bd42bf6101f5fe0e874, type: 3}
   - ResourceName: Shaders/Core/Private/VividSlabLut.compute
     ResourceObject: {fileID: 7200000, guid: 7b097fdaf2a165c409be2e8eb48b016d, type: 3}
+  - ResourceName: Shaders/Core/Private/Water/ShallowWaterSim.compute
+    ResourceObject: {fileID: 7200000, guid: 6e9e53799ef902e4d8a374e4cf6ca098, type: 3}
   - ResourceName: Shaders/Core/Private/Wind/WindFieldSim.compute
     ResourceObject: {fileID: 7200000, guid: 18ddc824351467b42860e3699b452d69, type: 3}
   - ResourceName: Shaders/FullScreenUV

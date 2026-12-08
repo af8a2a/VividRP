@@ -367,6 +367,7 @@ namespace VividRP.Runtime
                     var frameData = PassRecorder.GetFrameData();
                     VividWindSystem.PrepareFrame(frameData);
                     VividWindSystem.DispatchSimulation(cmdBuffer, frameData, frameData.Get<VividWindFrameData>());
+                    VividShallowWaterSystem.DispatchSimulation(cmdBuffer, frameData);
                     HairGroomSystem.RecordDotsProxyWindUpdates(cmdBuffer, frameIndex);
                 }
 
@@ -996,6 +997,7 @@ namespace VividRP.Runtime
             VirtualTextureSystem.Deinitialize();
             SkyManager.Deinitialize();
             VividWindSystem.Deinitialize();
+            VividShallowWaterSystem.Deinitialize();
             VividSparseVolumeStreamingManager.Deinitialize();
             VividFluidSmokeSystem.Deinitialize();
             LTCAreaLightSystem.Deinitialize();

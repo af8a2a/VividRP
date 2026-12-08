@@ -555,15 +555,12 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 seabedWS = hasOpaqueGround
                     ? ComputeWorldSpacePosition(screenUV, bgRawDepth, UNITY_MATRIX_I_VP)
                     : (input.undisplacedWS - float3(0.0f, 40.0f, 0.0f));
-                float restDepth = hasOpaqueGround
-                    ? max(input.undisplacedWS.y - seabedWS.y, 0.0f)
-                    : 40.0f;
                 float verticalDepth = hasOpaqueGround
                     ? max(input.positionWS.y - seabedWS.y, 0.0f)
                     : 40.0f;
-                float shoreFade = smoothstep(0.0f, max(_EdgeFadeDepth, 0.005f), restDepth);
+                float shoreFade = smoothstep(0.0f, max(_EdgeFadeDepth, 0.005f), verticalDepth);
                 float shallowBlend = hasOpaqueGround
-                    ? saturate(exp(-restDepth / max(_ShallowTransitionDepth, 0.25f)))
+                    ? saturate(exp(-verticalDepth / max(_ShallowTransitionDepth, 0.25f)))
                     : 0.0f;
 
                 // -----------------------------------------------------------------
@@ -647,7 +644,7 @@ Shader "VividRP/Material/Water/Ocean"
                 // Debug views 1, 2, 5, 7
                 uint debugMode = (uint)round(_DebugMode);
                 if (debugMode == 1u)
-                    return float4(VividApplyPreExposure(saturate(restDepth / max(_ShallowTransitionDepth, 0.5f)).xxx), 1.0f);
+                    return float4(VividApplyPreExposure(saturate(verticalDepth / max(_ShallowTransitionDepth, 0.5f)).xxx), 1.0f);
                 if (debugMode == 2u)
                     return float4(VividApplyPreExposure(N * 0.5f + 0.5f), 1.0f);
                 if (debugMode == 5u)
@@ -759,7 +756,7 @@ Shader "VividRP/Material/Water/Ocean"
                         ? max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, tapUV, turbidityMip).rgb, 0.0f.xxx)
                         : max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, screenUV, 0).rgb, 0.0f.xxx);
 
-                    float wetFactor = smoothstep(0.0f, max(_EdgeFadeDepth * 0.5f, 0.01f), restDepth);
+                    float wetFactor = smoothstep(0.0f, max(_EdgeFadeDepth * 0.5f, 0.01f), verticalDepth);
                     float wetDarken = lerp(1.0f, 1.0f - _WetShoreDarkening, wetFactor);
 
                     float3 causticsPreExposed = 0.0f.xxx;
@@ -812,9 +809,9 @@ Shader "VividRP/Material/Water/Ocean"
                                 * _WhitecapIntensity * distFoamFade;
                 float streaks = windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade;
 
-                // Layer 2: Rhythmic coastal surf swash bands
+                // Layer 2: Rhythmic coastal surf swash bands driven by live wave depth against cliffs & shoals
                 float shoreSurf = hasOpaqueGround
-                    ? VividEvaluateOceanShoreSurf(input.positionWS.xz, restDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
+                    ? VividEvaluateOceanShoreSurf(input.positionWS.xz, verticalDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
                     : 0.0f;
 
                 // Layer 3: Local interactive wake foam (VividShallowWaterSystem)
@@ -833,11 +830,11 @@ Shader "VividRP/Material/Water/Ocean"
                     oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), totalFoam);
                 }
 
-                // Seamless blend into untouched shoreline rock/sand where restDepth -> 0
+                // Seamless blend into untouched shoreline rock/sand where live verticalDepth -> 0
                 if (hasOpaqueGround && shoreFade < 0.999f)
                 {
                     float3 untouchedBg = _OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb;
-                    float wetRim = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.01f), restDepth);
+                    float wetRim = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.01f), verticalDepth);
                     oceanPreExposed = lerp(untouchedBg * lerp(1.0f, 1.0f - _WetShoreDarkening, wetRim), oceanPreExposed, saturate(shoreFade + totalFoam));
                 }
 

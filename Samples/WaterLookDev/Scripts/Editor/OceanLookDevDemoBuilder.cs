@@ -101,6 +101,27 @@ namespace VividRP.Samples.WaterLookDev.Editor
             oceanMr.receiveShadows = true;
             oceanSurface.RebuildMeshIfNeeded(force: true);
 
+            // 2b. Phase 2 GPU Compute Multi-Cascade Stockham FFT Ocean Spectrum (JONSWAP/TMA, 4x 256x256)
+            var oceanFft = oceanGo.AddComponent<VividOceanSpectrumSettings>();
+            oceanFft.enableFftSimulation = true;
+            oceanFft.resolution = VividOceanFftResolution.Res256;
+            oceanFft.cascadeCount = 4;
+            oceanFft.cascadePatchSizes = new Vector4(250.0f, 67.0f, 17.0f, 4.7f);
+            oceanFft.windSpeed = 12.0f;
+            oceanFft.windDirectionDegrees = 31.0f;
+            oceanFft.coupleWithGlobalWind = true;
+            oceanFft.globalWindCoupling = 0.75f;
+            oceanFft.fetchKilometers = 180.0f;
+            oceanFft.waterDepthMeters = 45.0f;
+            oceanFft.swell = 0.45f;
+            oceanFft.spreadBlend = 0.74f;
+            oceanFft.amplitudeScale = 1.0f;
+            oceanFft.choppiness = 1.15f;
+            oceanFft.timeScale = 1.0f;
+            oceanFft.foamBias = 0.78f;
+            oceanFft.foamDecayRate = 0.55f;
+            oceanFft.foamScale = 1.05f;
+
             // 3. Physical SkyAtmosphere + Global Volume (Rayleigh/Mie horizon blending!)
             var atmosGo = new GameObject("OceanSkyAtmosphere");
             atmosGo.transform.SetParent(root.transform, false);

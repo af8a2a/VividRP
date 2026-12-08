@@ -368,6 +368,7 @@ namespace VividRP.Runtime
                     VividWindSystem.PrepareFrame(frameData);
                     VividWindSystem.DispatchSimulation(cmdBuffer, frameData, frameData.Get<VividWindFrameData>());
                     VividShallowWaterSystem.DispatchSimulation(cmdBuffer, frameData);
+                    VividOceanSystem.DispatchSimulation(cmdBuffer, frameData);
                     HairGroomSystem.RecordDotsProxyWindUpdates(cmdBuffer, frameIndex);
                 }
 
@@ -998,6 +999,7 @@ namespace VividRP.Runtime
             SkyManager.Deinitialize();
             VividWindSystem.Deinitialize();
             VividShallowWaterSystem.Deinitialize();
+            VividOceanSystem.Deinitialize();
             VividSparseVolumeStreamingManager.Deinitialize();
             VividFluidSmokeSystem.Deinitialize();
             LTCAreaLightSystem.Deinitialize();

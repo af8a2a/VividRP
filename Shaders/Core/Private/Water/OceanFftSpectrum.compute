@@ -1,0 +1,494 @@
+// VividRP Phase 2 Multi-Cascade GPU Compute Ocean FFT Spectrum (JONSWAP/TMA + LDS Stockham Radix-2 IFFT)
+//
+// Kernels:
+//   1. BuildInitialSpectrumCS  : Generates static H0(k) + deep/finite-depth dispersion omega(k) per cascade
+//                                using JONSWAP + TMA depth factor + Hasselmann directional spreading + band split.
+//   2. TimeEvolveSpectrumCS    : Advances h(k,t) via conjugate symmetry and packs 8 real-valued spatial fields
+//                                into 4 complex signals across 2 RGBAFloat Tex2DArrays (SpectrumA, SpectrumB):
+//                                  SpectrumA = (H0: Dy + i*dDy/dx,   H1: Dx + i*Dz)
+//                                  SpectrumB = (H2: dDy/dz + i*dDx/dx, H3: dDz/dz + i*dDx/dz)
+//   3. StockhamFftHorizontalCS : Full N-point (128 or 256) in-LDS Stockham radix-2 horizontal IFFT (1 dispatch).
+//   4. StockhamFftVerticalCS   : Full N-point (128 or 256) in-LDS Stockham radix-2 vertical IFFT, (-1)^(x+z)
+//                                center-shift, exact 2x2 Jacobian folding determinant + temporal foam persistence,
+//                                writing final _OceanDisplacementArray & _OceanDerivativesArray.
+
+#pragma kernel BuildInitialSpectrumCS
+#pragma kernel TimeEvolveSpectrumCS
+#pragma kernel StockhamFftHorizontalCS
+#pragma kernel StockhamFftVerticalCS
+
+static const float OCEAN_PI     = 3.14159265359f;
+static const float OCEAN_TWO_PI = 6.28318530718f;
+static const float OCEAN_G      = 9.81f;
+
+// Resources
+RWTexture2DArray<float4> _OceanH0Spectrum;        // (h0.re, h0.im, omega, kMag)
+RWTexture2DArray<float4> _OceanSpectrumA;         // Complex pairs: (Dy + i*dDy/dx,   Dx + i*Dz)
+RWTexture2DArray<float4> _OceanSpectrumB;         // Complex pairs: (dDy/dz + i*dDx/dx, dDz/dz + i*dDx/dz)
+RWTexture2DArray<float4> _OceanTempA;             // Post-horizontal-FFT complex pairs A
+RWTexture2DArray<float4> _OceanTempB;             // Post-horizontal-FFT complex pairs B
+RWTexture2DArray<float4> _OceanDisplacementArray; // Final output: (Dx, Dy, Dz, TemporalFoam)
+RWTexture2DArray<float4> _OceanDerivativesArray;  // Final output: (dDy/dx, dDy/dz, dDx/dx, dDz/dz)
+
+// Uniforms
+uint4  _OceanFftGrid;             // (N, log2N, cascadeCount, seed)
+float4 _OceanPatchSizes;          // (L0, L1, L2, L3) meters
+float4 _OceanCascadeCutoffLow;    // Lower wavenumber cutoff per cascade (rad/m)
+float4 _OceanCascadeCutoffHigh;   // Upper wavenumber cutoff per cascade (rad/m)
+float4 _OceanWindParams;          // (windDirX, windDirZ, windSpeed, fetchMeters)
+float4 _OceanSpectrumParams;      // (waterDepth, swell, spreadBlend, amplitudeScale)
+float4 _OceanTimeParams;          // (simTime, deltaTime, choppiness, foamBias)
+float4 _OceanFoamParams;          // (foamDecayRate, foamAddScale, resetHistoryFlag, 0)
+
+// ============================================================================
+// Helpers: Complex Math & Deterministic Box-Muller Gaussian PRNG
+// ============================================================================
+
+float2 ComplexMul(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+uint OceanHashU32(uint v)
+{
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
+}
+
+float2 OceanGaussianRandom(uint3 id, uint seed)
+{
+    uint h0 = OceanHashU32(id.x * 1973u + id.y * 9277u + id.z * 26699u + seed * 104729u + 17u);
+    uint h1 = OceanHashU32(h0 ^ 0x9e3779b9u);
+    float u1 = max((float)(h0 & 0x00FFFFFFu) / 16777216.0f, 1e-6f);
+    float u2 = (float)(h1 & 0x00FFFFFFu) / 16777216.0f;
+    float mag = sqrt(-2.0f * log(u1));
+    float s, c;
+    sincos(OCEAN_TWO_PI * u2, s, c);
+    return float2(mag * c, mag * s);
+}
+
+float GetCascadeFloat(float4 v, uint c)
+{
+    if (c == 0u) return v.x;
+    if (c == 1u) return v.y;
+    if (c == 2u) return v.z;
+    return v.w;
+}
+
+// ============================================================================
+// JONSWAP + TMA Finite-Depth Factor + Hasselmann Directional Spreading
+// (Horvath 2015, "Empirical Directional Wave Spectra for Computer Graphics")
+// ============================================================================
+
+float OceanDispersion(float kMag, float depth, out float dOmegaDk)
+{
+    float kd = min(kMag * max(depth, 0.5f), 20.0f);
+    float th = tanh(kd);
+    float omega = sqrt(OCEAN_G * kMag * th);
+    float sech2 = 1.0f - th * th;
+    dOmegaDk = (OCEAN_G * (th + kd * sech2)) / max(2.0f * omega, 1e-5f);
+    return omega;
+}
+
+float JonswapSpectrum(float omega, float windSpeed, float fetchMeters)
+{
+    float U = max(windSpeed, 1.0f);
+    float F = max(fetchMeters, 5000.0f);
+    float dimlessFetch = (OCEAN_G * F) / (U * U);
+
+    float alpha = 0.076f * pow(dimlessFetch, -0.22f);
+    float omegaP = 22.0f * pow((OCEAN_G * OCEAN_G) / (U * F), 1.0f / 3.0f);
+    float ratio = omega / max(omegaP, 1e-4f);
+
+    float sigma = (omega <= omegaP) ? 0.07f : 0.09f;
+    float r = exp(-0.5f * pow((ratio - 1.0f) / sigma, 2.0f));
+    float gamma = 3.3f;
+
+    float pm = (alpha * OCEAN_G * OCEAN_G / max(pow(omega, 5.0f), 1e-6f))
+             * exp(-1.25f * pow(max(omegaP / max(omega, 1e-4f), 0.0f), 4.0f));
+    return pm * pow(gamma, r);
+}
+
+float TmaDepthFactor(float omega, float depth)
+{
+    float omegaH = omega * sqrt(max(depth, 0.5f) / OCEAN_G);
+    if (omegaH <= 1.0f)
+        return 0.5f * omegaH * omegaH;
+    if (omegaH < 2.0f)
+        return 1.0f - 0.5f * (2.0f - omegaH) * (2.0f - omegaH);
+    return 1.0f;
+}
+
+float NormalizationFactor(float s)
+{
+    float s2 = s * s;
+    float s3 = s2 * s;
+    float s4 = s3 * s;
+    if (s < 5.0f)
+        return -0.000564f * s4 + 0.00776f * s3 - 0.044f * s2 + 0.192f * s + 0.163f;
+    return -4.80e-8f * s4 + 1.07e-5f * s3 - 9.53e-4f * s2 + 5.90e-2f * s + 3.93e-1f;
+}
+
+float Cosine2sSpread(float theta, float s)
+{
+    return NormalizationFactor(s) * pow(abs(cos(0.5f * theta)), 2.0f * s);
+}
+
+float DirectionalSpread(float theta, float omega, float omegaP, float swell, float spreadBlend)
+{
+    // Hasselmann wind-wave directional concentration + elongated swell lobe
+    float ratio = omega / max(omegaP, 1e-4f);
+    float sWind = (ratio >= 1.0f)
+        ? 9.77f * pow(ratio, -2.33f)
+        : 6.97f * pow(max(ratio, 0.1f), 4.06f);
+    float sSwell = 16.0f * tanh(omegaP / max(omega, 1e-4f)) * swell * swell;
+    float s = clamp(sWind + sSwell, 0.5f, 32.0f);
+
+    float directional = Cosine2sSpread(theta, s);
+    float isotropic = 1.0f / OCEAN_TWO_PI;
+    // Gently attenuate counter-wind waves while retaining realistic cross-swell energy
+    float backAtten = lerp(0.18f, 1.0f, smoothstep(-0.35f, 0.25f, cos(theta)));
+    return lerp(isotropic, directional * backAtten * 1.45f, saturate(spreadBlend));
+}
+
+// ============================================================================
+// Kernel 1: BuildInitialSpectrumCS (Run only when ocean wind/spectrum changes)
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void BuildInitialSpectrumCS(uint3 id : SV_DispatchThreadID)
+{
+    uint N = _OceanFftGrid.x;
+    uint cascadeCount = _OceanFftGrid.z;
+    if (id.x >= N || id.y >= N || id.z >= cascadeCount)
+        return;
+
+    float L = max(GetCascadeFloat(_OceanPatchSizes, id.z), 0.5f);
+    float kLow = GetCascadeFloat(_OceanCascadeCutoffLow, id.z);
+    float kHigh = GetCascadeFloat(_OceanCascadeCutoffHigh, id.z);
+
+    // Exclude Nyquist row/col (0) and DC (N/2, N/2) for exact conjugate pairing
+    if (id.x == 0u || id.y == 0u)
+    {
+        _OceanH0Spectrum[id] = 0.0f.xxxx;
+        return;
+    }
+
+    int halfN = (int)(N >> 1u);
+    float2 nCoord = float2((int)id.x - halfN, (int)id.y - halfN);
+    float deltaK = OCEAN_TWO_PI / L;
+    float2 kVec = nCoord * deltaK;
+    float kMag = length(kVec);
+
+    if (kMag < max(kLow, 1e-5f) || kMag > kHigh)
+    {
+        _OceanH0Spectrum[id] = 0.0f.xxxx;
+        return;
+    }
+
+    float windSpeed = max(_OceanWindParams.z, 1.0f);
+    float fetchMeters = max(_OceanWindParams.w, 5000.0f);
+    float waterDepth = max(_OceanSpectrumParams.x, 1.0f);
+    float swell = saturate(_OceanSpectrumParams.y);
+    float spreadBlend = saturate(_OceanSpectrumParams.z);
+    float ampScale = max(_OceanSpectrumParams.w, 0.0f);
+
+    float dOmegaDk;
+    float omega = OceanDispersion(kMag, waterDepth, dOmegaDk);
+    float omegaP = 22.0f * pow((OCEAN_G * OCEAN_G) / (windSpeed * fetchMeters), 1.0f / 3.0f);
+
+    float windLen = length(_OceanWindParams.xy);
+    float2 windDir = (windLen > 1e-4f) ? (_OceanWindParams.xy / windLen) : float2(0.86f, 0.51f);
+    float2 kDir = kVec / kMag;
+    float theta = atan2(kDir.y, kDir.x) - atan2(windDir.y, windDir.x);
+
+    // Energy density S(k) = S_JONSWAP(omega) * Phi_TMA(omega, h) * D(theta, omega) * (dOmega/dk) / k
+    float S = JonswapSpectrum(omega, windSpeed, fetchMeters)
+            * TmaDepthFactor(omega, waterDepth)
+            * DirectionalSpread(theta, omega, omegaP, swell, spreadBlend)
+            * (dOmegaDk / max(kMag, 1e-5f));
+
+    // Smooth capillary short-wave cutoff + smooth band-edge taper to prevent ringing between cascades
+    float lSmall = 0.045f;
+    float shortFade = exp(-kMag * kMag * lSmall * lSmall);
+    float bandFadeLow  = (id.z == 0u) ? 1.0f : smoothstep(kLow, kLow * 1.15f, kMag);
+    float bandFadeHigh = smoothstep(kHigh, kHigh * 0.88f, kMag);
+
+    // Exact Parseval energy normalization for h(k,t) = h0(k)e^{iwt} + conj(h0(-k))e^{-iwt}: alpha = 0.5 * sqrt(S * dk^2)
+    float variance = max(S * shortFade * bandFadeLow * bandFadeHigh, 0.0f) * (deltaK * deltaK);
+    float2 gauss = OceanGaussianRandom(id, _OceanFftGrid.w);
+    float2 h0 = gauss * (0.5f * sqrt(variance) * ampScale);
+
+    _OceanH0Spectrum[id] = float4(h0, omega, kMag);
+}
+
+// ============================================================================
+// Kernel 2: TimeEvolveSpectrumCS (Per-frame time evolution + 8-field packing)
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void TimeEvolveSpectrumCS(uint3 id : SV_DispatchThreadID)
+{
+    uint N = _OceanFftGrid.x;
+    uint cascadeCount = _OceanFftGrid.z;
+    if (id.x >= N || id.y >= N || id.z >= cascadeCount)
+        return;
+
+    if (id.x == 0u || id.y == 0u)
+    {
+        _OceanSpectrumA[id] = 0.0f.xxxx;
+        _OceanSpectrumB[id] = 0.0f.xxxx;
+        return;
+    }
+
+    uint mirX = (N - id.x) & (N - 1u);
+    uint mirY = (N - id.y) & (N - 1u);
+
+    float4 h0Data = _OceanH0Spectrum[id];
+    float4 h0NegData = _OceanH0Spectrum[uint3(mirX, mirY, id.z)];
+
+    float2 h0 = h0Data.xy;
+    float2 h0NegConj = float2(h0NegData.x, -h0NegData.y);
+    float omega = h0Data.z;
+    float kMag = h0Data.w;
+
+    float phase = omega * _OceanTimeParams.x;
+    float s, c;
+    sincos(phase, s, c);
+
+    // h(k, t) = h0(k) * exp(i*w*t) + conj(h0(-k)) * exp(-i*w*t)  [Hermitian symmetric -> real spatial height]
+    float2 h = ComplexMul(h0, float2(c, s)) + ComplexMul(h0NegConj, float2(c, -s));
+
+    float L = max(GetCascadeFloat(_OceanPatchSizes, id.z), 0.5f);
+    int halfN = (int)(N >> 1u);
+    float deltaK = OCEAN_TWO_PI / L;
+    float2 kVec = float2((int)id.x - halfN, (int)id.y - halfN) * deltaK;
+    float invK = (kMag > 1e-5f) ? rcp(kMag) : 0.0f;
+
+    // Multiply by +i: i * (a + ib) = (-b, a)
+    float2 ih = float2(-h.y, h.x);
+
+    // 8 Hermitian-symmetric spectra for our +i*k.x IFFT convention:
+    //   Dy      = h
+    //   dDy/dx  = i * kx * h
+    //   dDy/dz  = i * kz * h
+    //   Dx      = +i * (kx/|k|) * h  (pinches crests inward -> sharp Trochoidal peaks, J < 1 on crests!)
+    //   Dz      = +i * (kz/|k|) * h
+    //   dDx/dx  = -(kx*kx/|k|) * h
+    //   dDz/dz  = -(kz*kz/|k|) * h
+    //   dDx/dz  = -(kx*kz/|k|) * h
+    float2 fDy    = h;
+    float2 fSlopeX = ih * kVec.x;
+    float2 fSlopeZ = ih * kVec.y;
+    float2 fDx    = ih * (kVec.x * invK);
+    float2 fDz    = ih * (kVec.y * invK);
+    float2 fDxx   = h * (-kVec.x * kVec.x * invK);
+    float2 fDzz   = h * (-kVec.y * kVec.y * invK);
+    float2 fDxz   = h * (-kVec.x * kVec.y * invK);
+
+    // Pack pairs of real-field spectra via H = F + i * G  =>  Re(IFFT(H)) = f, Im(IFFT(H)) = g
+    float2 pair0 = float2(fDy.x - fSlopeX.y,    fDy.y + fSlopeX.x);    // (Dy, dDy/dx)
+    float2 pair1 = float2(fDx.x - fDz.y,        fDx.y + fDz.x);        // (Dx, Dz)
+    float2 pair2 = float2(fSlopeZ.x - fDxx.y,   fSlopeZ.y + fDxx.x);   // (dDy/dz, dDx/dx)
+    float2 pair3 = float2(fDzz.x - fDxz.y,      fDzz.y + fDxz.x);      // (dDz/dz, dDx/dz)
+
+    _OceanSpectrumA[id] = float4(pair0, pair1);
+    _OceanSpectrumB[id] = float4(pair2, pair3);
+}
+
+// ============================================================================
+// Shared-Memory LDS Stockham Radix-2 IFFT (Supports N = 128 and N = 256)
+// ============================================================================
+
+groupshared float4 gs_PingA[256];
+groupshared float4 gs_PongA[256];
+groupshared float4 gs_PingB[256];
+groupshared float4 gs_PongB[256];
+
+void StockhamButterfliesLDS(uint tid, uint N, uint log2N, out uint finalPingPong)
+{
+    uint halfN = N >> 1u;
+    uint ping = 0u;
+
+    for (uint s = 0u; s < log2N; s++)
+    {
+        GroupMemoryBarrierWithGroupSync();
+
+        if (tid < halfN)
+        {
+            uint span = 1u << s;
+            uint j = tid & (span - 1u);
+            uint k = tid - j;
+            uint out0 = (k << 1u) + j;
+            uint out1 = out0 + span;
+
+            float angle = OCEAN_TWO_PI * (float)j / (float)(span << 1u);
+            float sn, cs;
+            sincos(angle, sn, cs);
+            float2 twiddle = float2(cs, sn);
+
+            float4 aA, bA, aB, bB;
+            if (ping == 0u)
+            {
+                aA = gs_PingA[tid];
+                bA = gs_PingA[tid + halfN];
+                aB = gs_PingB[tid];
+                bB = gs_PingB[tid + halfN];
+            }
+            else
+            {
+                aA = gs_PongA[tid];
+                bA = gs_PongA[tid + halfN];
+                aB = gs_PongB[tid];
+                bB = gs_PongB[tid + halfN];
+            }
+
+            float4 wbA = float4(ComplexMul(twiddle, bA.xy), ComplexMul(twiddle, bA.zw));
+            float4 wbB = float4(ComplexMul(twiddle, bB.xy), ComplexMul(twiddle, bB.zw));
+
+            if (ping == 0u)
+            {
+                gs_PongA[out0] = aA + wbA;
+                gs_PongA[out1] = aA - wbA;
+                gs_PongB[out0] = aB + wbB;
+                gs_PongB[out1] = aB - wbB;
+            }
+            else
+            {
+                gs_PingA[out0] = aA + wbA;
+                gs_PingA[out1] = aA - wbA;
+                gs_PingB[out0] = aB + wbB;
+                gs_PingB[out1] = aB - wbB;
+            }
+        }
+
+        ping ^= 1u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    finalPingPong = ping;
+}
+
+// ============================================================================
+// Kernel 3: StockhamFftHorizontalCS (Dispatch: 1 x N x cascadeCount)
+// ============================================================================
+
+[numthreads(128, 1, 1)]
+void StockhamFftHorizontalCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint N = _OceanFftGrid.x;
+    uint log2N = _OceanFftGrid.y;
+    uint halfN = N >> 1u;
+    uint tid = groupThreadId.x;
+    uint row = groupId.y;
+    uint cascade = groupId.z;
+
+    if (row >= N || cascade >= _OceanFftGrid.z)
+        return;
+
+    if (tid < halfN)
+    {
+        gs_PingA[tid]         = _OceanSpectrumA[uint3(tid,         row, cascade)];
+        gs_PingA[tid + halfN] = _OceanSpectrumA[uint3(tid + halfN, row, cascade)];
+        gs_PingB[tid]         = _OceanSpectrumB[uint3(tid,         row, cascade)];
+        gs_PingB[tid + halfN] = _OceanSpectrumB[uint3(tid + halfN, row, cascade)];
+    }
+
+    uint finalPing;
+    StockhamButterfliesLDS(tid, N, log2N, finalPing);
+
+    if (tid < halfN)
+    {
+        float4 outA0 = (finalPing == 0u) ? gs_PingA[tid]         : gs_PongA[tid];
+        float4 outA1 = (finalPing == 0u) ? gs_PingA[tid + halfN] : gs_PongA[tid + halfN];
+        float4 outB0 = (finalPing == 0u) ? gs_PingB[tid]         : gs_PongB[tid];
+        float4 outB1 = (finalPing == 0u) ? gs_PingB[tid + halfN] : gs_PongB[tid + halfN];
+
+        _OceanTempA[uint3(tid,         row, cascade)] = outA0;
+        _OceanTempA[uint3(tid + halfN, row, cascade)] = outA1;
+        _OceanTempB[uint3(tid,         row, cascade)] = outB0;
+        _OceanTempB[uint3(tid + halfN, row, cascade)] = outB1;
+    }
+}
+
+// ============================================================================
+// Kernel 4: StockhamFftVerticalCS (Dispatch: N x 1 x cascadeCount)
+//   Completes 2D IFFT + (-1)^(x+z) sign shift + Jacobian + temporal foam
+// ============================================================================
+
+void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
+{
+    float signShift = (((coord.x + coord.y) & 1u) != 0u) ? -1.0f : 1.0f;
+    valA *= signShift;
+    valB *= signShift;
+
+    // Unpack 8 real spatial fields
+    float Dy     = valA.x;
+    float dDyDx  = valA.y;
+    float Dx     = valA.z;
+    float Dz     = valA.w;
+    float dDyDz  = valB.x;
+    float dDxDx  = valB.y;
+    float dDzDz  = valB.z;
+    float dDxDz  = valB.w;
+
+    // Exact 2x2 horizontal Jacobian folding determinant J = det(I + lambda * grad(D_xz))
+    float lambda = max(_OceanTimeParams.z, 0.0f);
+    float jxx = 1.0f + lambda * dDxDx;
+    float jzz = 1.0f + lambda * dDzDz;
+    float jxz = lambda * dDxDz;
+    float jacobian = jxx * jzz - jxz * jxz;
+
+    // Instantaneous breaking crest energy + temporal persistence & exponential foam decay
+    float foamBias = _OceanTimeParams.w;
+    float dt = clamp(_OceanTimeParams.y, 0.0f, 0.1f);
+    float decay = exp(-max(_OceanFoamParams.x, 0.05f) * dt);
+    float addScale = max(_OceanFoamParams.y, 0.0f);
+
+    float prevFoam = (_OceanFoamParams.z > 0.5f) ? 0.0f : _OceanDisplacementArray[coord].w;
+    float foldFoam = saturate((foamBias - jacobian) * 1.45f) * addScale;
+    float nextFoam = saturate(max(prevFoam * decay, foldFoam));
+
+    _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);
+    _OceanDerivativesArray[coord]  = float4(dDyDx, dDyDz, dDxDx, dDzDz);
+}
+
+[numthreads(128, 1, 1)]
+void StockhamFftVerticalCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint N = _OceanFftGrid.x;
+    uint log2N = _OceanFftGrid.y;
+    uint halfN = N >> 1u;
+    uint tid = groupThreadId.x;
+    uint col = groupId.x;
+    uint cascade = groupId.z;
+
+    if (col >= N || cascade >= _OceanFftGrid.z)
+        return;
+
+    if (tid < halfN)
+    {
+        gs_PingA[tid]         = _OceanTempA[uint3(col, tid,         cascade)];
+        gs_PingA[tid + halfN] = _OceanTempA[uint3(col, tid + halfN, cascade)];
+        gs_PingB[tid]         = _OceanTempB[uint3(col, tid,         cascade)];
+        gs_PingB[tid + halfN] = _OceanTempB[uint3(col, tid + halfN, cascade)];
+    }
+
+    uint finalPing;
+    StockhamButterfliesLDS(tid, N, log2N, finalPing);
+
+    if (tid < halfN)
+    {
+        float4 outA0 = (finalPing == 0u) ? gs_PingA[tid]         : gs_PongA[tid];
+        float4 outA1 = (finalPing == 0u) ? gs_PingA[tid + halfN] : gs_PongA[tid + halfN];
+        float4 outB0 = (finalPing == 0u) ? gs_PingB[tid]         : gs_PongB[tid];
+        float4 outB1 = (finalPing == 0u) ? gs_PingB[tid + halfN] : gs_PongB[tid + halfN];
+
+        StoreOceanTexel(uint3(col, tid,         cascade), outA0, outB0);
+        StoreOceanTexel(uint3(col, tid + halfN, cascade), outA1, outB1);
+    }
+}

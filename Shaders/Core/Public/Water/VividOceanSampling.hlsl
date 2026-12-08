@@ -49,7 +49,8 @@ VividOceanWaveSample VividSampleOceanFftCascades(
     float camDist,
     float amplitudeScale,
     float choppinessScale,
-    float whitecapThreshold)
+    float whitecapThreshold,
+    bool fragmentDetail)
 {
     VividOceanWaveSample o;
     o.displacementWS = 0.0f.xxx;
@@ -67,40 +68,56 @@ VividOceanWaveSample VividSampleOceanFftCascades(
 
     int cascadeCount = clamp((int)round(_VividOceanCascadeParams.y), 1, 4);
     float lambda = max(_VividOceanCascadeParams.x * choppinessScale, 0.0f);
+    float2 rawSlope = 0.0f.xx;
     float dDxDx = 0.0f;
     float dDzDz = 0.0f;
     float foamAccum = 0.0f;
 
+    // Vertex skips finest micro-chop cascade (c == 3) which sits below Clipmap vertex spacing
+    int maxCascade = fragmentDetail ? cascadeCount : min(cascadeCount, 3);
+
     [unroll]
     for (int c = 0; c < 4; c++)
     {
-        if (c >= cascadeCount)
+        if (c >= maxCascade)
             break;
 
         float L = patchSizes[c];
         float2 uv = worldPos.xz / L;
-        float dispFade = VividOceanWavelengthFade(camDist, L, 4.5f);
-        float normFade = VividOceanWavelengthFade(camDist, L, 9.0f);
+
+        // Smooth distance-based cascade attenuation so high-frequency cascades never alias in mid/far view
+        float dispFade = VividOceanWavelengthFade(camDist, L, (c == 0) ? 9.0f : 3.6f);
+        float normFade = VividOceanWavelengthFade(camDist, L, (c == 0) ? 16.0f : 6.5f);
 
         float4 disp = _VividOceanDisplacementArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
-        float4 deriv = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
-
         o.displacementWS += float3(disp.x * lambda, disp.y, disp.z * lambda) * (amplitudeScale * dispFade);
-        o.slopeXZ += deriv.xy * (amplitudeScale * normFade);
-        dDxDx += deriv.z * (lambda * amplitudeScale * normFade);
-        dDzDz += deriv.w * (lambda * amplitudeScale * normFade);
-        foamAccum += disp.a * normFade;
 
-        // Convert filtered cascade slope energy into Specular AA variance
-        float filteredOut = 1.0f - normFade;
-        o.subpixelSlopeVar += filteredOut * 0.018f * (amplitudeScale * amplitudeScale);
+        if (fragmentDetail)
+        {
+            float4 deriv = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
+            rawSlope += deriv.xy * (amplitudeScale * normFade);
+            dDxDx += deriv.z * (lambda * amplitudeScale * normFade);
+            dDzDz += deriv.w * (lambda * amplitudeScale * normFade);
+            foamAccum = max(foamAccum, disp.a * normFade);
+
+            // Filtered-out high-frequency cascade slope energy converts into sub-pixel Specular AA variance
+            float filteredOut = saturate(1.0f - normFade);
+            float bandVarWeight = (c >= 2) ? 0.024f : 0.014f;
+            o.subpixelSlopeVar += filteredOut * bandVarWeight * (amplitudeScale * amplitudeScale);
+        }
     }
 
-    float jxx = 1.0f + dDxDx;
-    float jzz = 1.0f + dDzDz;
-    o.jacobian = jxx * jzz;
-    float foldEnergy = saturate((whitecapThreshold - o.jacobian) / max(whitecapThreshold, 0.1f));
-    o.whitecapMask = saturate(max(foldEnergy, foamAccum * _VividOceanCascadeParams.w));
+    if (fragmentDetail)
+    {
+        // Exact Trochoidal choppy slope correction: dh / d(x + lambda * Dx)
+        float jxx = 1.0f + dDxDx;
+        float jzz = 1.0f + dDzDz;
+        o.slopeXZ = float2(rawSlope.x / max(jxx, 0.38f), rawSlope.y / max(jzz, 0.38f));
+        o.jacobian = jxx * jzz;
+
+        float foldEnergy = saturate((whitecapThreshold - o.jacobian) / max(whitecapThreshold, 0.12f));
+        o.whitecapMask = saturate(max(foldEnergy, foamAccum * _VividOceanCascadeParams.w));
+    }
     return o;
 }
 #endif
@@ -278,7 +295,7 @@ VividOceanWaveSample VividSampleOceanWaves(
     bool fragmentDetail)
 {
     #if defined(VIVID_OCEAN_FFT_CASCADES)
-        return VividSampleOceanFftCascades(worldPos, camDist, waveHeightScale, choppiness, whitecapThreshold);
+        return VividSampleOceanFftCascades(worldPos, camDist, waveHeightScale, choppiness, whitecapThreshold, fragmentDetail);
     #else
         return VividEvaluateAnalyticOceanWaves(
             worldPos,

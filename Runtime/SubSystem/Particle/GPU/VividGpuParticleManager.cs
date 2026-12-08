@@ -116,6 +116,12 @@ namespace VividRP.Runtime.Particle.GPU
         private static Texture2D s_FallbackDepthZero;
         private static GraphicsBuffer s_FallbackPagesBuffer;
 
+#if UNITY_EDITOR
+        private static double s_LastEditorSimRealtime = -1.0;
+        private static int s_EditorSimTickId;
+        private static float s_CachedEditorSimDt;
+#endif
+
         internal static int registeredSystemCount => s_SystemList.Count;
 
         internal static bool Contains(VividParticleSystem system)
@@ -304,9 +310,39 @@ namespace VividRP.Runtime.Particle.GPU
                 float dt = Application.isPlaying ? Time.deltaTime : 0.0f;
                 int currentFrame = Time.frameCount;
 
+#if UNITY_EDITOR
+                bool editorPreviewEnabled = !Application.isPlaying && VividWindWakeDisturber.HasAnyEditorPreview;
+                bool editorPreviewSimulating = editorPreviewEnabled && VividWindWakeDisturber.IsEditorPreviewSimulating;
+                float editorDt = 0.0f;
+                if (editorPreviewSimulating)
+                {
+                    double now = UnityEditor.EditorApplication.timeSinceStartup;
+                    double elapsed = now - s_LastEditorSimRealtime;
+                    if (s_LastEditorSimRealtime < 0.0 || elapsed < 0.0 || elapsed >= 0.004)
+                    {
+                        editorDt = (s_LastEditorSimRealtime < 0.0 || elapsed < 0.0)
+                            ? (1.0f / 60.0f)
+                            : Mathf.Clamp((float)elapsed, 1e-4f, 0.05f);
+                        s_LastEditorSimRealtime = now;
+                        s_EditorSimTickId++;
+                        s_CachedEditorSimDt = editorDt;
+                    }
+                    else
+                    {
+                        editorDt = s_CachedEditorSimDt;
+                    }
+                }
+                else
+                {
+                    s_LastEditorSimRealtime = -1.0;
+                    s_CachedEditorSimDt = 0.0f;
+                }
+#endif
+
                 if (VividWindSceneRegistry.HasAnyWind && frameData != null)
                 {
-                    if (!frameData.Contains<VividWindFrameData>()
+                    if (!Application.isPlaying
+                        || !frameData.Contains<VividWindFrameData>()
                         || frameData.Get<VividWindFrameData>().updatedFrameCount != currentFrame)
                     {
                         VividWindSystem.PrepareFrame(frameData);
@@ -324,10 +360,38 @@ namespace VividRP.Runtime.Particle.GPU
                         continue;
 
                     bool hasExplicitWork = state.PendingExplicitEmitCount > 0 || state.NeedsReset;
-                    if (state.LastSimulatedFrame == currentFrame && !hasExplicitWork)
+                    bool alreadySimulatedThisPass = Application.isPlaying
+                        ? (state.LastSimulatedFrame == currentFrame)
+#if UNITY_EDITOR
+                        : (editorPreviewSimulating && state.LastSimulatedEditorTick == s_EditorSimTickId);
+#else
+                        : (state.LastSimulatedFrame == currentFrame);
+#endif
+                    if (alreadySimulatedThisPass && !hasExplicitWork)
                         continue;
 
-                    float stepDt = (system.isPlaying && !system.isPaused) ? dt : 0.0f;
+                    bool isSystemActive = system.isPlaying && !system.isPaused;
+                    float stepDt = isSystemActive ? dt : 0.0f;
+
+#if UNITY_EDITOR
+                    if (!Application.isPlaying && isSystemActive && editorPreviewEnabled)
+                    {
+                        VividParticleExternalForcesModule extForces = system.externalForces;
+                        bool windCoupled = extForces.enabled
+                            && (extForces.aerodynamicLeaves
+                                || (extForces.multiplier != null && extForces.multiplier.Evaluate(0.5f) > 1e-5f));
+                        if (editorPreviewSimulating && windCoupled)
+                        {
+                            stepDt = editorDt;
+                        }
+                        else if (extForces.enabled && extForces.aerodynamicLeaves && state.SimulationTime <= 0.0f)
+                        {
+                            // Bootstrap persistent ground leaf carpet once on scene open so leaves rest flat before dragging
+                            stepDt = 1.0f / 60.0f;
+                        }
+                    }
+#endif
+
                     if (stepDt <= 0.0f && !hasExplicitWork)
                         continue;
 
@@ -335,7 +399,7 @@ namespace VividRP.Runtime.Particle.GPU
                         cmd,
                         state,
                         stepDt,
-                        allowAutoEmission: system.isPlaying && !system.isPaused,
+                        allowAutoEmission: isSystemActive,
                         sdfState,
                         prevDepthHandle,
                         depthWidth,
@@ -344,6 +408,10 @@ namespace VividRP.Runtime.Particle.GPU
                         prevInvViewProj,
                         prevCameraPos);
                     state.LastSimulatedFrame = currentFrame;
+#if UNITY_EDITOR
+                    if (!Application.isPlaying)
+                        state.LastSimulatedEditorTick = s_EditorSimTickId;
+#endif
                 }
             }
         }
@@ -477,6 +545,11 @@ namespace VividRP.Runtime.Particle.GPU
             s_PrepareArgsKernel = -1;
             s_SimulateKernel = -1;
             s_FinalizeArgsKernel = -1;
+#if UNITY_EDITOR
+            s_LastEditorSimRealtime = -1.0;
+            s_EditorSimTickId = 0;
+            s_CachedEditorSimDt = 0.0f;
+#endif
         }
 
         private static void RecordSystemSimulation(
@@ -1043,6 +1116,9 @@ namespace VividRP.Runtime.Particle.GPU
             public int PendingExplicitEmitCount;
             public uint FrameSeedCounter;
             public int LastSimulatedFrame = -1;
+#if UNITY_EDITOR
+            public int LastSimulatedEditorTick = -1;
+#endif
 
             public GpuSystemState(VividParticleSystem system)
             {

@@ -1,4 +1,8 @@
+using System.Collections.Generic;
 using UnityEngine;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
 namespace VividRP.Runtime
 {
@@ -71,6 +75,14 @@ namespace VividRP.Runtime
         [Tooltip("Peak directional slipstream speed pushing leaves along the disturber's wake (m/s).")]
         public float maxSweepStrength = 9.5f;
 
+        [Header("Editor Scene View Preview")]
+        [Tooltip("Allow dragging this disturber in Scene View during Edit Mode to preview live wake wind and leaf disturbance.")]
+        public bool editorPreview = true;
+
+        [Range(0.25f, 6.0f)]
+        [Tooltip("Seconds to keep simulating Edit Mode leaf settling after wake wind decays to zero.")]
+        public float editorSettleDuration = 2.5f;
+
         [Header("Optional Pre-Assigned Child Zones")]
         [SerializeField] private VividLocalWindZone m_VortexZone;
         [SerializeField] private VividLocalWindZone m_SweepZone;
@@ -81,6 +93,58 @@ namespace VividRP.Runtime
         private float m_WakeIntensity;
         private float m_AccelSurge;
         private bool m_HasLastPosition;
+
+#if UNITY_EDITOR
+        private const double EditorStepIntervalSeconds = 1.0 / 60.0;
+        private const double EditorImmediateMoveStepSeconds = 0.008;
+
+        private static readonly List<VividWindWakeDisturber> s_EditorInstances = new();
+        private static bool s_EditorHookRegistered;
+        private static double s_LastEditorTickTime = -1.0;
+
+        private float m_EditorSettleRemaining;
+
+        internal static bool HasAnyEditorPreview
+        {
+            get
+            {
+                if (Application.isPlaying)
+                    return false;
+
+                for (int i = 0; i < s_EditorInstances.Count; i++)
+                {
+                    VividWindWakeDisturber d = s_EditorInstances[i];
+                    if (d != null && d.isActiveAndEnabled && d.editorPreview)
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        internal static bool IsEditorPreviewSimulating
+        {
+            get
+            {
+                if (Application.isPlaying)
+                    return false;
+
+                for (int i = 0; i < s_EditorInstances.Count; i++)
+                {
+                    VividWindWakeDisturber d = s_EditorInstances[i];
+                    if (d != null && d.isActiveAndEnabled && d.editorPreview
+                        && (d.m_WakeIntensity > 1e-3f || d.m_EditorSettleRemaining > 0.0f))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        internal float EditorSettleRemaining => m_EditorSettleRemaining;
+#endif
 
         public Vector3 VelocityWS => m_SmoothedVelocity;
         public float Speed => m_SmoothedVelocity.magnitude;
@@ -93,17 +157,46 @@ namespace VividRP.Runtime
             m_LastPosition = transform.position;
             m_SmoothedVelocity = Vector3.zero;
             m_WakeIntensity = 0.0f;
+            m_AccelSurge = 0.0f;
             m_HasLastPosition = true;
             EnsureZones();
             ApplyWakeToZones(0.0f, m_LastMoveDir);
+
+#if UNITY_EDITOR
+            m_EditorSettleRemaining = 0.0f;
+            RegisterEditorInstance(this);
+            if (!Application.isPlaying && editorPreview)
+            {
+                // Request one render update so persistent ground leaf carpets bootstrap flat on scene open.
+                EditorApplication.QueuePlayerLoopUpdate();
+                UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+            }
+#endif
         }
 
         private void OnDisable()
         {
+#if UNITY_EDITOR
+            m_EditorSettleRemaining = 0.0f;
+            UnregisterEditorInstance(this);
+#endif
+            m_SmoothedVelocity = Vector3.zero;
+            m_WakeIntensity = 0.0f;
+            m_AccelSurge = 0.0f;
             ApplyWakeToZones(0.0f, m_LastMoveDir);
             if (m_VortexZone != null) m_VortexZone.enabled = false;
             if (m_SweepZone != null) m_SweepZone.enabled = false;
         }
+
+#if UNITY_EDITOR
+        private void OnValidate()
+        {
+            if (!Application.isPlaying && !editorPreview)
+            {
+                ResetStationary();
+            }
+        }
+#endif
 
         private void LateUpdate()
         {
@@ -198,6 +291,20 @@ namespace VividRP.Runtime
             }
 
             ApplyWakeToZones(m_WakeIntensity, m_LastMoveDir, Mathf.Clamp01(speed / Mathf.Max(0.5f, referenceSpeed)));
+
+#if UNITY_EDITOR
+            if (!Application.isPlaying)
+            {
+                if (m_WakeIntensity > 1e-3f)
+                {
+                    m_EditorSettleRemaining = Mathf.Max(0.25f, editorSettleDuration);
+                }
+                else if (m_EditorSettleRemaining > 0.0f)
+                {
+                    m_EditorSettleRemaining = Mathf.Max(0.0f, m_EditorSettleRemaining - deltaTime);
+                }
+            }
+#endif
         }
 
         /// <summary>
@@ -210,9 +317,134 @@ namespace VividRP.Runtime
             m_SmoothedVelocity = Vector3.zero;
             m_WakeIntensity = 0.0f;
             m_AccelSurge = 0.0f;
+#if UNITY_EDITOR
+            m_EditorSettleRemaining = 0.0f;
+#endif
             EnsureZones();
             ApplyWakeToZones(0.0f, m_LastMoveDir, 0.0f);
         }
+
+#if UNITY_EDITOR
+        private static void RegisterEditorInstance(VividWindWakeDisturber instance)
+        {
+            if (instance == null)
+                return;
+
+            if (!s_EditorInstances.Contains(instance))
+                s_EditorInstances.Add(instance);
+
+            if (!s_EditorHookRegistered)
+            {
+                s_EditorHookRegistered = true;
+                s_LastEditorTickTime = EditorApplication.timeSinceStartup;
+                EditorApplication.update -= OnEditorUpdate;
+                EditorApplication.update += OnEditorUpdate;
+                Undo.undoRedoPerformed -= OnEditorUndoRedo;
+                Undo.undoRedoPerformed += OnEditorUndoRedo;
+            }
+        }
+
+        private static void UnregisterEditorInstance(VividWindWakeDisturber instance)
+        {
+            s_EditorInstances.Remove(instance);
+            if (s_EditorInstances.Count == 0 && s_EditorHookRegistered)
+            {
+                s_EditorHookRegistered = false;
+                s_LastEditorTickTime = -1.0;
+                EditorApplication.update -= OnEditorUpdate;
+                Undo.undoRedoPerformed -= OnEditorUndoRedo;
+            }
+        }
+
+        private static void OnEditorUndoRedo()
+        {
+            if (Application.isPlaying)
+                return;
+
+            for (int i = s_EditorInstances.Count - 1; i >= 0; i--)
+            {
+                VividWindWakeDisturber d = s_EditorInstances[i];
+                if (d == null)
+                {
+                    s_EditorInstances.RemoveAt(i);
+                    continue;
+                }
+
+                d.ResetStationary();
+            }
+        }
+
+        private static void OnEditorUpdate()
+        {
+            if (Application.isPlaying || s_EditorInstances.Count == 0)
+            {
+                s_LastEditorTickTime = -1.0;
+                return;
+            }
+
+            double now = EditorApplication.timeSinceStartup;
+            if (s_LastEditorTickTime < 0.0)
+            {
+                s_LastEditorTickTime = now;
+                return;
+            }
+
+            double rawDt = now - s_LastEditorTickTime;
+            bool anyMoved = false;
+            bool anyActive = false;
+
+            for (int i = s_EditorInstances.Count - 1; i >= 0; i--)
+            {
+                VividWindWakeDisturber d = s_EditorInstances[i];
+                if (d == null)
+                {
+                    s_EditorInstances.RemoveAt(i);
+                    continue;
+                }
+
+                if (!d.isActiveAndEnabled || !d.editorPreview)
+                    continue;
+
+                if (!d.m_HasLastPosition || (d.transform.position - d.m_LastPosition).sqrMagnitude > 1e-8f)
+                    anyMoved = true;
+
+                if (d.m_WakeIntensity > 1e-3f || d.m_EditorSettleRemaining > 0.0f)
+                    anyActive = true;
+            }
+
+            if (!anyMoved && !anyActive)
+            {
+                // Keep timestamp fresh while idle so the first drag frame starts with a clean dt (~16 ms)
+                s_LastEditorTickTime = now;
+                return;
+            }
+
+            double minStep = anyMoved ? EditorImmediateMoveStepSeconds : EditorStepIntervalSeconds;
+            if (rawDt < minStep)
+                return;
+
+            s_LastEditorTickTime = now;
+            float dt = Mathf.Clamp((float)rawDt, 1e-4f, 0.05f);
+
+            bool needsRepaint = false;
+            for (int i = 0; i < s_EditorInstances.Count; i++)
+            {
+                VividWindWakeDisturber d = s_EditorInstances[i];
+                if (d == null || !d.isActiveAndEnabled || !d.editorPreview)
+                    continue;
+
+                d.StepDisturber(dt);
+                if (d.m_WakeIntensity > 1e-3f || d.m_EditorSettleRemaining > 0.0f)
+                    needsRepaint = true;
+            }
+
+            if (needsRepaint || anyActive)
+            {
+                EditorApplication.QueuePlayerLoopUpdate();
+                UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+            }
+        }
+#endif
 
         private void EnsureZones()
         {

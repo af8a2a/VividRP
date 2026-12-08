@@ -259,6 +259,15 @@ namespace VividRP.Runtime
             s_WindConstantBuffer.SetData(s_WindCbUploadScratch);
         }
 
+        private static double GetEditModeClockSeconds()
+        {
+#if UNITY_EDITOR
+            return UnityEditor.EditorApplication.timeSinceStartup;
+#else
+            return Time.realtimeSinceStartupAsDouble;
+#endif
+        }
+
         /// <summary>
         /// Steps the 2-cascade dynamic 3D wind velocity clipmap at most once per world frame and publishes
         /// global wind shader bindings for all downstream consumers.
@@ -293,7 +302,23 @@ namespace VividRP.Runtime
             }
 
             int currentFrame = Time.frameCount;
-            bool alreadySimulatedThisFrame = !overrideDeltaTime.HasValue && s_LastSimulatedFrame == currentFrame;
+            bool alreadySimulatedThisFrame;
+            if (overrideDeltaTime.HasValue)
+            {
+                alreadySimulatedThisFrame = false;
+            }
+            else if (Application.isPlaying)
+            {
+                alreadySimulatedThisFrame = s_LastSimulatedFrame == currentFrame;
+            }
+            else
+            {
+                // In Edit Mode Time.frameCount stays 0 across repaints; deduplicate multi-camera renders via monotonic clock.
+                double now = GetEditModeClockSeconds();
+                double elapsed = now - s_LastRealtimeSeconds;
+                alreadySimulatedThisFrame = s_LastRealtimeSeconds >= 0.0 && elapsed >= 0.0 && elapsed < 0.004;
+            }
+
             if (alreadySimulatedThisFrame)
             {
                 BindGlobals(cmd);
@@ -313,10 +338,11 @@ namespace VividRP.Runtime
             }
             else
             {
-                var now = Time.realtimeSinceStartupAsDouble;
-                dt = s_LastRealtimeSeconds < 0.0
+                double now = GetEditModeClockSeconds();
+                double elapsed = s_LastRealtimeSeconds < 0.0 ? (1.0 / 60.0) : (now - s_LastRealtimeSeconds);
+                dt = elapsed < 0.0
                     ? (1.0f / 60.0f)
-                    : Mathf.Clamp((float)(now - s_LastRealtimeSeconds), 0.0f, MaxFrameDeltaSeconds);
+                    : Mathf.Clamp((float)elapsed, 1e-4f, MaxFrameDeltaSeconds);
                 s_LastRealtimeSeconds = now;
             }
 

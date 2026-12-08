@@ -1,0 +1,859 @@
+// VividRP Physically-Based Forward Real Ocean Shader (Phase 1 + FFT Cascade Ready)
+//   - Runs in ForwardRefractionPass (LightMode = "VividRefraction") directly after OpaqueColorPyramidPass:
+//       * Multi-band 3D Choppy Trochoidal/Gerstner ocean waves (pre-wired for Phase 2 GPU FFT cascades)
+//       * Exact horizontal Jacobian folding determinant -> physical deep-sea Whitecaps & Langmuir wind streaks
+//       * Distance-filtered Slope-Variance + Curvature Specular Anti-Aliasing (silky shimmer-free horizon)
+//       * Dual-Lobe Physical GGX Sun Glint (sharp primary specular + wide sun glitter path to horizon)
+//       * Backlit Wave-Crest Subsurface Scattering (emerald/turquoise at noon, golden-jade at sunset)
+//       * Seamless Deep-Ocean Volume Scattering <-> Shallow Coastal Snell Refraction, Beer-Lambert, Caustics & Surf
+//       * 24-step Screen-Space Local Reflections (SSR) + Physical Sky IBL + UE5 SkyAtmosphere Aerial Perspective
+//       * Live VividWindSystem wind direction/speed coupling + VividShallowWaterSystem local wake overlay
+Shader "VividRP/Material/Water/Ocean"
+{
+    Properties
+    {
+        [Header(Ocean Waves and Wind Coupling)]
+        _WaveHeightScale ("Wave Height Scale", Range(0.0, 2.5)) = 1.0
+        _WaveChoppiness ("Wave Choppiness (Horizontal Pinch)", Range(0.0, 1.5)) = 0.88
+        _WaveSpeed ("Wave Time Scale", Range(0.0, 2.5)) = 1.0
+        _WindDirection ("Base Swell Direction (XZ)", Vector) = (0.86, 0.0, 0.51, 0.0)
+        _WindCoupling ("VividWind Direction & Chop Coupling", Range(0.0, 1.5)) = 0.75
+        _CapillaryScale ("Micro Capillary Scale", Range(0.5, 16.0)) = 2.8
+        _CapillarySpeed ("Micro Capillary Speed", Range(0.0, 4.0)) = 1.15
+        _CapillaryStrength ("Micro Capillary Normal Strength", Range(0.0, 0.5)) = 0.14
+        [Normal] _DetailNormalMap ("Optional Detail Normal Map", 2D) = "bump" {}
+        _DetailNormalScale ("Detail Normal Scale", Range(0.0, 1.5)) = 0.0
+        _DetailNormalTiling ("Detail Normal World Tiling", Range(0.05, 4.0)) = 0.25
+
+        [Header(Deep Ocean Optics and Wave Crest SSS)]
+        _DeepScatterColor ("Deep Ocean Scatter Color", Color) = (0.012, 0.068, 0.115, 1.0)
+        _ShallowColor ("Shallow Coastal Tint", Color) = (0.68, 0.94, 0.90, 1.0)
+        _AbsorptionColor ("Coastal Beer-Lambert Absorption", Color) = (0.04, 0.28, 0.32, 1.0)
+        _AbsorptionDepth ("Coastal Absorption Depth (m)", Range(0.2, 12.0)) = 2.6
+        _ShallowTransitionDepth ("Shallow-to-Deep Transition (m)", Range(0.5, 16.0)) = 5.5
+        _Turbidity ("Coastal Turbidity", Range(0.0, 1.0)) = 0.12
+        _WaterIOR ("Seawater IOR", Range(1.1, 1.5)) = 1.333
+        _EdgeFadeDepth ("Shoreline Soft Feather Depth (m)", Range(0.01, 0.6)) = 0.12
+        _WetShoreDarkening ("Wet Coastal Rock Darkening", Range(0.0, 0.6)) = 0.35
+
+        [Header(Subsurface Scattering in Wave Crests)]
+        _ScatterColor ("Body Subsurface Scatter Tint", Color) = (0.02, 0.26, 0.30, 1.0)
+        _CrestScatterColor ("Wave-Crest Backlit SSS Tint", Color) = (0.06, 0.58, 0.48, 1.0)
+        _ScatterStrength ("Wave-Crest SSS Intensity", Range(0.0, 3.0)) = 1.15
+        _ScatterDistortion ("SSS Normal Distortion", Range(0.0, 1.0)) = 0.42
+        _ScatterPower ("SSS Forward Focus Power", Range(1.0, 12.0)) = 4.2
+
+        [Header(Reflections Specular AA and Sun Glint)]
+        _Smoothness ("Base Water Smoothness", Range(0.6, 0.998)) = 0.968
+        _SpecularAAStrength ("Specular AA Curvature Filter", Range(0.0, 2.0)) = 0.65
+        _GlitterStrength ("Wide Sun Glitter Path Weight", Range(0.0, 1.0)) = 0.22
+        _GlitterRoughness ("Wide Sun Glitter Roughness", Range(0.08, 0.45)) = 0.19
+        _ReflectionIntensity ("Reflection Intensity", Range(0.0, 2.0)) = 1.05
+        _SSRStrength ("Coastal / Island SSR Weight", Range(0.0, 1.0)) = 0.72
+        _SSRMaxDistance ("SSR Trace Distance (m)", Range(2.0, 48.0)) = 22.0
+        _SSRThickness ("SSR Hit Thickness (m)", Range(0.05, 1.5)) = 0.35
+        _HorizonRoughness ("Horizon Distance Roughness", Range(0.02, 0.45)) = 0.14
+
+        [Header(Refraction and Coastal Caustics)]
+        _RefractionStrength ("Coastal Refraction Strength", Range(0.0, 2.0)) = 0.95
+        _CausticsStrength ("Coastal Caustics Intensity", Range(0.0, 2.0)) = 0.42
+        _CausticsScale ("Coastal Caustics Scale", Range(0.2, 6.0)) = 1.65
+        _CausticsSpeed ("Coastal Caustics Speed", Range(0.0, 3.0)) = 0.85
+        _CausticsDepthFade ("Coastal Caustics Max Depth (m)", Range(0.2, 8.0)) = 3.2
+
+        [Header(Three Layer Ocean Foam)]
+        _FoamColor ("Foam Albedo", Color) = (0.91, 0.95, 0.97, 1.0)
+        _FoamScale ("Foam Cellular Scale", Range(0.2, 8.0)) = 1.65
+        _WhitecapThreshold ("Whitecap Jacobian Threshold", Range(0.1, 1.15)) = 0.72
+        _WhitecapIntensity ("Deep-Sea Whitecaps Intensity", Range(0.0, 2.5)) = 0.88
+        _WindStreakIntensity ("Langmuir Wind Streaks Intensity", Range(0.0, 1.5)) = 0.32
+        _ShoreSurfDepth ("Shoreline Surf Band Depth (m)", Range(0.0, 3.0)) = 0.85
+        _ShoreSurfSpeed ("Shoreline Surf Swash Speed", Range(0.0, 5.0)) = 1.85
+        _ShoreSurfIntensity ("Shoreline Surf Intensity", Range(0.0, 2.0)) = 0.72
+        _LocalWakeScale ("VividShallowWater Wake Coupling", Range(0.0, 2.0)) = 1.0
+
+        [Header(Debug)]
+        [Enum(Final, 0, WaterDepth, 1, WorldNormal, 2, WaveCrestSSS, 3, FoamAndJacobian, 4, SpecularAA, 5, ReflectionOnly, 6)]
+        _DebugMode ("Debug View Mode", Float) = 0.0
+    }
+
+    SubShader
+    {
+        Tags
+        {
+            "RenderType" = "Transparent"
+            "Queue" = "Transparent"
+            "RenderPipeline" = "VividRenderPipeline"
+            "IgnoreProjector" = "True"
+        }
+
+        // =====================================================================
+        // Pass 1: Forward Physically-Based Ocean (ForwardRefractionPass)
+        // =====================================================================
+        Pass
+        {
+            Name "VividRefraction"
+            Tags { "LightMode" = "VividRefraction" }
+
+            Cull Back
+            ZWrite On
+            ZTest LEqual
+            Blend One Zero
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma use_dxc
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ VIVID_SHALLOW_WATER_GLOBAL_FIELD
+            #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
+            #pragma vertex VertOcean
+            #pragma fragment FragOcean
+
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Input.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividAreaLightCommon.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/FluidSmoke/VividBeerShadowMap.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividShallowWaterSampling.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividOceanSampling.hlsl"
+
+            CBUFFER_START(UnityPerMaterial)
+                float4 _WindDirection;
+                float4 _DeepScatterColor;
+                float4 _ShallowColor;
+                float4 _AbsorptionColor;
+                float4 _ScatterColor;
+                float4 _CrestScatterColor;
+                float4 _FoamColor;
+
+                float _WaveHeightScale;
+                float _WaveChoppiness;
+                float _WaveSpeed;
+                float _WindCoupling;
+                float _CapillaryScale;
+                float _CapillarySpeed;
+                float _CapillaryStrength;
+                float _DetailNormalScale;
+                float _DetailNormalTiling;
+
+                float _AbsorptionDepth;
+                float _ShallowTransitionDepth;
+                float _Turbidity;
+                float _WaterIOR;
+                float _EdgeFadeDepth;
+                float _WetShoreDarkening;
+
+                float _ScatterStrength;
+                float _ScatterDistortion;
+                float _ScatterPower;
+
+                float _Smoothness;
+                float _SpecularAAStrength;
+                float _GlitterStrength;
+                float _GlitterRoughness;
+                float _ReflectionIntensity;
+                float _SSRStrength;
+                float _SSRMaxDistance;
+                float _SSRThickness;
+                float _HorizonRoughness;
+
+                float _RefractionStrength;
+                float _CausticsStrength;
+                float _CausticsScale;
+                float _CausticsSpeed;
+                float _CausticsDepthFade;
+
+                float _FoamScale;
+                float _WhitecapThreshold;
+                float _WhitecapIntensity;
+                float _WindStreakIntensity;
+                float _ShoreSurfDepth;
+                float _ShoreSurfSpeed;
+                float _ShoreSurfIntensity;
+                float _LocalWakeScale;
+                float _DebugMode;
+            CBUFFER_END
+
+            TEXTURE2D(_DetailNormalMap);
+            SAMPLER(sampler_DetailNormalMap);
+
+            // Global resources bound by ForwardRefractionPass
+            Texture2D<float4> _OpaqueColorPyramid;
+            Texture2D<float> _OpaqueDepthTexture;
+            Texture2D<float> _DirectionalShadowTexture;
+
+            float4 _RefractionScreenSize; // (width, height, 1/width, 1/height)
+            float _OpaqueColorPyramidMaxMip;
+            uint _RefractionEnable;
+            uint _PunctualLightCount;
+            uint _AreaLightCount;
+
+            struct Attributes
+            {
+                float3 positionOS : POSITION;
+                float3 normalOS : NORMAL;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 positionWS : TEXCOORD0;
+                float3 undisplacedWS : TEXCOORD1;
+                float waveHeight : TEXCOORD2;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            float2 OceanWorldToScreenUV(float3 posWS, out float linearViewZ)
+            {
+                float4 clipPos = TransformWorldToHClip(posWS);
+                float invW = rcp(max(abs(clipPos.w), 1e-5f));
+                float2 uv = clipPos.xy * invW * 0.5f + 0.5f;
+                #if UNITY_UV_STARTS_AT_TOP
+                    uv.y = 1.0f - uv.y;
+                #endif
+                linearViewZ = max(-TransformWorldToView(posWS).z, 1e-4f);
+                return uv;
+            }
+
+            float OceanD_GGX(float NdotH, float alpha)
+            {
+                float a2 = alpha * alpha;
+                float d = (NdotH * a2 - NdotH) * NdotH + 1.0f;
+                return a2 / max(PI * d * d, 1e-7f);
+            }
+
+            float OceanV_SmithGGX(float NdotV, float NdotL, float alpha)
+            {
+                float a2 = alpha * alpha;
+                float lambdaV = NdotL * sqrt((NdotV - NdotV * a2) * NdotV + a2);
+                float lambdaL = NdotV * sqrt((NdotL - NdotL * a2) * NdotL + a2);
+                return 0.5f / max(lambdaV + lambdaL, 1e-6f);
+            }
+
+            // Dual-lobe GGX specular: crisp wave highlight + broad sun glitter path stretching to the horizon.
+            float3 EvaluateOceanDualLobeSpec(
+                float3 N,
+                float3 V,
+                float3 L,
+                float alphaPrimary,
+                float alphaGlitter,
+                float glitterWeight,
+                float ior)
+            {
+                float NdotL = dot(N, L);
+                if (NdotL <= 0.0f)
+                    return 0.0f.xxx;
+
+                float NdotV = max(dot(N, V), 1e-4f);
+                float3 H = SafeNormalize(V + L);
+                float NdotH = saturate(dot(N, H));
+                float VdotH = saturate(dot(V, H));
+                float F = VividWaterFresnelDielectric(VdotH, ior);
+
+                float spec1 = OceanD_GGX(NdotH, alphaPrimary) * OceanV_SmithGGX(NdotV, NdotL, alphaPrimary);
+                float spec2 = glitterWeight > 1e-4f
+                    ? (OceanD_GGX(NdotH, alphaGlitter) * OceanV_SmithGGX(NdotV, NdotL, alphaGlitter))
+                    : 0.0f;
+
+                float combined = lerp(spec1, spec2, saturate(glitterWeight * 0.45f)) + spec2 * (glitterWeight * 0.35f);
+                return (combined * F * NdotL).xxx;
+            }
+
+            // Evaluate Sky IBL (preferred) or physically calibrated daylight/sunset sky dome fallback.
+            float3 EvaluateOceanSkyEnvironment(float3 R, float perceptualRoughness, float3 sunDirWS, float3 sunColor)
+            {
+                if (VividHasSkyIBL())
+                    return max(VividSampleSkyIBL(R, perceptualRoughness), 0.0f.xxx);
+
+                float3 dir = SafeNormalize(R);
+                float up = saturate(dir.y);
+                float sunElev = saturate(sunDirWS.y);
+
+                // Smoothly shifts from crisp cobalt noon sky to warm amber-violet sunset sky based on sun elevation
+                float3 noonZenith = float3(0.08f, 0.26f, 0.58f);
+                float3 noonHorizon = float3(0.52f, 0.68f, 0.84f);
+                float3 duskZenith = float3(0.08f, 0.14f, 0.32f);
+                float3 duskHorizon = float3(0.95f, 0.48f, 0.24f);
+
+                float daylightT = smoothstep(0.05f, 0.42f, sunElev);
+                float3 zenith = lerp(duskZenith, noonZenith, daylightT);
+                float3 horizon = lerp(duskHorizon, noonHorizon, daylightT);
+                float3 skyGrad = lerp(horizon, zenith, pow(up, 0.52f));
+
+                // Mie solar aureole glow around sun direction near horizon
+                float sunAlign = saturate(dot(dir, sunDirWS));
+                float mieGlow = pow(sunAlign, lerp(10.0f, 36.0f, daylightT)) * lerp(1.25f, 0.35f, perceptualRoughness);
+                return max(skyGrad + normalize(max(sunColor, 1e-3f.xxx)) * mieGlow, 0.0f.xxx);
+            }
+
+            // Lightweight 24-step SSR against _OpaqueDepthTexture + _OpaqueColorPyramid for islands, cliffs, and hulls.
+            float4 TraceOceanSSR(
+                float3 posWS,
+                float3 R,
+                float perceptualRoughness,
+                uint2 pixelCoord)
+            {
+                if (_SSRStrength <= 1e-3f || R.y < -0.10f)
+                    return 0.0f.xxxx;
+
+                float3 V = SafeNormalize(GetWorldSpaceCameraViewDir(posWS));
+                float facingFade = saturate(1.0f - saturate(dot(R, V) * 1.45f - 0.15f));
+                if (facingFade <= 1e-3f)
+                    return 0.0f.xxxx;
+
+                const int kSteps = 24;
+                float maxDist = max(_SSRMaxDistance, 2.0f);
+                float thickness = max(_SSRThickness, 0.05f);
+                float jitter = frac(52.9829189f * frac(dot(float2(pixelCoord), float2(0.06711056f, 0.00583715f))));
+
+                float prevT = 0.0f;
+
+                [loop]
+                for (int i = 1; i <= kSteps; i++)
+                {
+                    float fracStep = ((float)i - 0.5f + (jitter - 0.5f) * 0.85f) / (float)kSteps;
+                    float t = maxDist * (fracStep * fracStep * 0.78f + fracStep * 0.22f);
+                    float3 sampleWS = posWS + R * t;
+
+                    float rayViewZ;
+                    float2 uv = OceanWorldToScreenUV(sampleWS, rayViewZ);
+                    if (any(uv < 0.004f) || any(uv > 0.996f))
+                        break;
+
+                    float rawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, uv, 0).r;
+                    if (rawDepth == UNITY_RAW_FAR_CLIP_VALUE)
+                    {
+                        prevT = t;
+                        continue;
+                    }
+
+                    float sceneViewZ = LinearEyeDepth(rawDepth, _ZBufferParams);
+                    float depthDiff = rayViewZ - sceneViewZ;
+                    float adaptiveThickness = thickness + t * 0.055f;
+
+                    if (t > 0.25f && depthDiff > 0.0f && depthDiff < adaptiveThickness)
+                    {
+                        float lo = prevT;
+                        float hi = t;
+                        float2 hitUV = uv;
+                        [unroll]
+                        for (int r = 0; r < 3; r++)
+                        {
+                            float mid = 0.5f * (lo + hi);
+                            float midViewZ;
+                            float2 midUV = OceanWorldToScreenUV(posWS + R * mid, midViewZ);
+                            float midRaw = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, clamp(midUV, 0.002f.xx, 0.998f.xx), 0).r;
+                            float midSceneZ = (midRaw != UNITY_RAW_FAR_CLIP_VALUE)
+                                ? LinearEyeDepth(midRaw, _ZBufferParams)
+                                : 1e5f;
+                            if (midViewZ > midSceneZ)
+                            {
+                                hi = mid;
+                                hitUV = midUV;
+                            }
+                            else
+                            {
+                                lo = mid;
+                            }
+                        }
+
+                        float2 edgeDist = min(hitUV, 1.0f - hitUV);
+                        float edgeFade = smoothstep(0.006f, 0.14f, min(edgeDist.x, edgeDist.y));
+                        float nearFade = smoothstep(0.25f, 0.75f, hi);
+                        float distFade = saturate(1.0f - hi / maxDist);
+                        float roughFade = saturate(1.0f - perceptualRoughness * 1.8f);
+                        float confidence = edgeFade * nearFade * distFade * facingFade * roughFade * _SSRStrength;
+
+                        float mip = clamp(perceptualRoughness * _OpaqueColorPyramidMaxMip * 0.7f, 0.0f, _OpaqueColorPyramidMaxMip * 0.7f);
+                        float3 reflColor = _OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, clamp(hitUV, 0.002f.xx, 0.998f.xx), mip).rgb;
+                        return float4(max(reflColor, 0.0f.xxx), confidence);
+                    }
+
+                    prevT = t;
+                }
+
+                return 0.0f.xxxx;
+            }
+
+            void EvaluateOceanDirectLighting(
+                float3 posWS,
+                float3 N,
+                float3 V,
+                float2 screenUV,
+                uint2 pixelCoord,
+                float linearViewZ,
+                float shadowFade,
+                float alphaPrimary,
+                float alphaGlitter,
+                float glitterWeight,
+                float ior,
+                out float3 directSpec,
+                out float3 mainLightDirWS,
+                out float3 mainLightRadiance,
+                out float mainShadow)
+            {
+                directSpec = 0.0f.xxx;
+                mainLightDirWS = float3(0.35f, 0.65f, 0.67f);
+                mainLightRadiance = float3(3.2f, 3.0f, 2.7f);
+                float rawScreenShadow = saturate(_DirectionalShadowTexture.SampleLevel(sampler_LinearClamp, screenUV, 0).r);
+                mainShadow = lerp(1.0f, rawScreenShadow, shadowFade);
+
+                // 1. Directional Lights + CSM/VSM Shadow
+                VividDirectionalLightRange dirLights = VividLight::Directionals();
+                DirectionalLightData dl;
+                uint di;
+                bool capturedMain = false;
+                [loop]
+                while (dirLights.Next(dl, di))
+                {
+                    float3 L = SafeNormalize(dl.directionWS);
+                    bool isMain = dirLights.IsMain(di);
+                    float shadow = isMain ? mainShadow : 1.0f;
+                    float3 radiance = max(dl.color, 0.0f.xxx) * shadow;
+                    directSpec += EvaluateOceanDualLobeSpec(N, V, L, alphaPrimary, alphaGlitter, glitterWeight, ior) * radiance;
+
+                    if (isMain || !capturedMain)
+                    {
+                        mainLightDirWS = L;
+                        mainLightRadiance = max(dl.color, 0.0f.xxx);
+                        capturedMain = true;
+                    }
+                }
+
+                // 2. Clustered Punctual Lights (harbor lanterns, beacons, ship lamps)
+                VividLightCluster cluster = VividLight::Cluster(pixelCoord, linearViewZ);
+                VividLocalLightRange punctuals = cluster.Punctuals();
+                PunctualLightData pl;
+                [loop]
+                while (punctuals.NextPunctual(pl))
+                {
+                    float3 L;
+                    float4 distances;
+                    GetVividPunctualLightVectors(posWS, pl, L, distances);
+                    if (distances.y <= 1e-6f || dot(N, L) <= 0.0f)
+                        continue;
+                    float atten = VividPunctualLightAttenuationWithDistanceModification(pl, posWS - pl.positionWS, distances);
+                    if (atten <= 0.0f)
+                        continue;
+                    directSpec += EvaluateOceanDualLobeSpec(N, V, L, alphaPrimary, alphaGlitter, glitterWeight * 0.4f, ior)
+                                * (max(pl.color, 0.0f.xxx) * atten);
+                }
+
+                // 3. Clustered Area Lights
+                VividLocalLightRange areas = cluster.Areas();
+                if (areas.HasAny())
+                {
+                    float3 R = reflect(-V, N);
+                    AreaLightData al;
+                    [loop]
+                    while (areas.NextArea(al))
+                    {
+                        float3 toCenter = al.positionWS - posWS;
+                        float centerDist = length(toCenter);
+                        if (centerDist <= 1e-4f || centerDist > max(al.range, 1e-3f))
+                            continue;
+                        float3 L = SafeNormalize(toCenter);
+                        float distSq = max(centerDist * centerDist, 1e-4f);
+                        float atten = rcp(distSq) * saturate(1.0f - pow(centerDist / max(al.range, 1e-3f), 4.0f));
+                        float solidAngle = max(al.width * max(al.height, 0.05f), 0.01f);
+                        float3 radiance = max(al.color, 0.0f.xxx) * (atten * min(solidAngle, 4.0f));
+                        directSpec += EvaluateOceanDualLobeSpec(N, V, L, max(alphaPrimary, 0.03f), alphaGlitter, 0.0f, ior) * radiance;
+                    }
+                }
+            }
+
+            float2 ResolveOceanWindDirection(float3 worldPos, out float windSpeed)
+            {
+                float2 baseDir = length(_WindDirection.xz) > 1e-4f
+                    ? normalize(_WindDirection.xz)
+                    : float2(0.86f, 0.51f);
+                windSpeed = 0.0f;
+
+                // Use spatially uniform global wind direction for coherent Gerstner wave propagation out to 12 km
+                if (_WindCoupling > 1e-4f && (_WindCountsAndFlags.y & VIVID_WIND_FLAG_HAS_GLOBAL_WIND) != 0u)
+                {
+                    float2 gDir = _WindGlobalDirAndSpeed.xz;
+                    float gLen = length(gDir);
+                    windSpeed = max(_WindGlobalDirAndSpeed.w, 0.0f);
+                    if (gLen > 1e-4f && windSpeed > 0.25f)
+                    {
+                        float2 wDir = gDir / gLen;
+                        return normalize(lerp(baseDir, wDir, saturate(_WindCoupling * 0.65f)));
+                    }
+                }
+                return baseDir;
+            }
+
+            Varyings VertOcean(Attributes input)
+            {
+                Varyings o;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_TRANSFER_INSTANCE_ID(input, o);
+
+                float3 basePosWS = TransformObjectToWorld(input.positionOS);
+                float camDist = length(basePosWS - _WorldSpaceCameraPos);
+
+                float windSpeed;
+                float2 windDir = ResolveOceanWindDirection(basePosWS, windSpeed);
+                float windAmpBoost = 1.0f + saturate((windSpeed - 2.0f) * 0.06f) * _WindCoupling;
+
+                // Multi-band 3D Choppy ocean wave displacement (automatically switches to FFT when enabled)
+                VividOceanWaveSample wave = VividSampleOceanWaves(
+                    basePosWS,
+                    _Time.y,
+                    camDist,
+                    windDir,
+                    _WaveHeightScale * windAmpBoost,
+                    _WaveChoppiness,
+                    _WaveSpeed,
+                    _WhitecapThreshold,
+                    false);
+
+                float3 displacedWS = basePosWS + wave.displacementWS;
+                float totalH = wave.displacementWS.y;
+
+                // Overlay local high-precision GPU 2D shallow-water wakes (ships, buoys, wading characters)
+                #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
+                if (_LocalWakeScale > 1e-4f)
+                {
+                    VividShallowWaterSample sweVert = VividSampleGlobalShallowWater(displacedWS);
+                    float localH = sweVert.heightOffset * _LocalWakeScale;
+                    displacedWS.y += localH;
+                    totalH += localH;
+                }
+                #endif
+
+                o.positionWS = displacedWS;
+                o.undisplacedWS = basePosWS;
+                o.positionCS = TransformWorldToHClip(displacedWS);
+                o.waveHeight = totalH;
+                return o;
+            }
+
+            float4 FragOcean(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+
+                uint2 pixelCoord = (uint2)input.positionCS.xy;
+                float2 screenUV = (float2(pixelCoord) + 0.5f) * _RefractionScreenSize.zw;
+                float frontViewZ = max(-TransformWorldToView(input.positionWS).z, 1e-4f);
+                float3 toCam = _WorldSpaceCameraPos - input.positionWS;
+                float camDist = length(toCam);
+                float3 V = toCam * rcp(max(camDist, 1e-5f));
+                float time = _Time.y;
+
+                // -----------------------------------------------------------------
+                // 1. Reconstruct Seabed / Coastal Geometry Depth (Deep vs Shallow)
+                // -----------------------------------------------------------------
+                float bgRawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r;
+                bool hasOpaqueGround = (bgRawDepth != UNITY_RAW_FAR_CLIP_VALUE);
+                float3 seabedWS = hasOpaqueGround
+                    ? ComputeWorldSpacePosition(screenUV, bgRawDepth, UNITY_MATRIX_I_VP)
+                    : (input.undisplacedWS - float3(0.0f, 40.0f, 0.0f));
+                float restDepth = hasOpaqueGround
+                    ? max(input.undisplacedWS.y - seabedWS.y, 0.0f)
+                    : 40.0f;
+                float verticalDepth = hasOpaqueGround
+                    ? max(input.positionWS.y - seabedWS.y, 0.0f)
+                    : 40.0f;
+                float shoreFade = smoothstep(0.0f, max(_EdgeFadeDepth, 0.005f), restDepth);
+                float shallowBlend = hasOpaqueGround
+                    ? saturate(exp(-restDepth / max(_ShallowTransitionDepth, 0.25f)))
+                    : 0.0f;
+
+                // -----------------------------------------------------------------
+                // 2. Multi-Band Waves + Capillary Ripples + Local SWE Wake + Specular AA
+                // -----------------------------------------------------------------
+                float windSpeed;
+                float2 windDir = ResolveOceanWindDirection(input.undisplacedWS, windSpeed);
+                float windAmpBoost = 1.0f + saturate((windSpeed - 2.0f) * 0.06f) * _WindCoupling;
+
+                // Evaluate fragment-precision multi-band ocean spectrum at undisplaced horizontal coordinates
+                VividOceanWaveSample wave = VividSampleOceanWaves(
+                    input.undisplacedWS,
+                    time,
+                    camDist,
+                    windDir,
+                    _WaveHeightScale * windAmpBoost,
+                    _WaveChoppiness,
+                    _WaveSpeed,
+                    _WhitecapThreshold,
+                    true);
+
+                float capVariance;
+                float2 capSlope = VividEvaluateOceanCapillaryRipples(
+                    input.positionWS.xz,
+                    time,
+                    camDist,
+                    windDir,
+                    _CapillaryScale,
+                    _CapillarySpeed * (1.0f + saturate(windSpeed * 0.08f) * _WindCoupling),
+                    _CapillaryStrength * (1.0f + saturate(windSpeed * 0.10f) * _WindCoupling),
+                    capVariance);
+
+                // Optional artist detail normal map (dual-scrolling)
+                float2 detailSlope = 0.0f.xx;
+                if (_DetailNormalScale > 1e-4f)
+                {
+                    float detailFade = 1.0f - smoothstep(25.0f, 180.0f, camDist);
+                    if (detailFade > 1e-3f)
+                    {
+                        float2 uv0 = input.positionWS.xz * _DetailNormalTiling + windDir * (time * 0.05f);
+                        float2 uv1 = input.positionWS.xz * (_DetailNormalTiling * 1.47f) - float2(windDir.y, -windDir.x) * (time * 0.038f);
+                        float3 n0 = UnpackNormalScale(SAMPLE_TEXTURE2D(_DetailNormalMap, sampler_DetailNormalMap, uv0), _DetailNormalScale);
+                        float3 n1 = UnpackNormalScale(SAMPLE_TEXTURE2D(_DetailNormalMap, sampler_DetailNormalMap, uv1), _DetailNormalScale * 0.7f);
+                        detailSlope = ((n0.xy / max(n0.z, 0.25f)) + (n1.xy / max(n1.z, 0.25f))) * detailFade;
+                    }
+                }
+
+                // Overlay local GPU 2D shallow water disturbances (ships, buoys, wading characters)
+                float2 localWakeSlope = 0.0f.xx;
+                float localWakeFoam = 0.0f;
+                #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
+                if (_LocalWakeScale > 1e-4f)
+                {
+                    VividShallowWaterSample swe = VividSampleGlobalShallowWater(input.positionWS);
+                    localWakeSlope = swe.slopeXZ * _LocalWakeScale;
+                    localWakeFoam = swe.foam * _LocalWakeScale;
+                }
+                #endif
+
+                // Attenuate ocean slope gently right at zero-depth shoreline contact
+                float coastalDamp = lerp(0.28f, 1.0f, shoreFade);
+                float2 totalSlope = (wave.slopeXZ + capSlope + detailSlope) * coastalDamp + localWakeSlope;
+                float3 N = SafeNormalize(float3(-totalSlope.x, 1.0f, -totalSlope.y));
+
+                // Horizon & screen-space Specular Anti-Aliasing (Toksvig / curvature variance -> filtered roughness)
+                float3 dNdx = ddx(N);
+                float3 dNdy = ddy(N);
+                float screenCurvatureVar = clamp(max(dot(dNdx, dNdx), dot(dNdy, dNdy)) * _SpecularAAStrength, 0.0f, 0.28f);
+                float horizonDistT = smoothstep(80.0f, 1400.0f, camDist);
+                float baseRoughness = clamp(1.0f - _Smoothness, 0.015f, 0.65f);
+                float filteredAlphaSq = baseRoughness * baseRoughness
+                                      + wave.subpixelSlopeVar * 0.55f
+                                      + capVariance
+                                      + screenCurvatureVar
+                                      + horizonDistT * (_HorizonRoughness * _HorizonRoughness);
+                float effectiveRoughness = clamp(sqrt(filteredAlphaSq), baseRoughness, 0.72f);
+                float alphaPrimary = max(effectiveRoughness * effectiveRoughness, 0.0012f);
+                float alphaGlitter = max(_GlitterRoughness * _GlitterRoughness, alphaPrimary * 2.5f);
+                float NdotV = max(dot(N, V), 1e-4f);
+
+                // Debug views 1, 2, 5, 7
+                uint debugMode = (uint)round(_DebugMode);
+                if (debugMode == 1u)
+                    return float4(VividApplyPreExposure(saturate(restDepth / max(_ShallowTransitionDepth, 0.5f)).xxx), 1.0f);
+                if (debugMode == 2u)
+                    return float4(VividApplyPreExposure(N * 0.5f + 0.5f), 1.0f);
+                if (debugMode == 5u)
+                    return float4(VividApplyPreExposure(float3(effectiveRoughness, sqrt(screenCurvatureVar), horizonDistT)), 1.0f);
+                if (debugMode == 7u)
+                    return float4(VividApplyPreExposure(saturate(input.waveHeight / max(1.5f * _WaveHeightScale, 0.25f) * 0.5f + 0.5f).xxx), 1.0f);
+
+                // -----------------------------------------------------------------
+                // 3. Direct Lighting, Dual-Lobe Sun Glint & Sky Ambient
+                // -----------------------------------------------------------------
+                float ior = max(_WaterIOR, 1.05f);
+                float3 directSpec;
+                float3 mainLightDirWS;
+                float3 mainLightRadiance;
+                float mainShadow;
+                // Screen-space directional shadow comes from the opaque seabed depth buffer; fade smoothly in deep open water
+                float shadowFade = smoothstep(0.08f, 0.62f, shallowBlend);
+                EvaluateOceanDirectLighting(
+                    input.positionWS,
+                    N,
+                    V,
+                    screenUV,
+                    pixelCoord,
+                    frontViewZ,
+                    shadowFade,
+                    alphaPrimary,
+                    alphaGlitter,
+                    _GlitterStrength,
+                    ior,
+                    directSpec,
+                    mainLightDirWS,
+                    mainLightRadiance,
+                    mainShadow);
+
+                float3 skyAmbient = EvaluateOceanSkyEnvironment(float3(0.0f, 1.0f, 0.0f), 0.92f, mainLightDirWS, mainLightRadiance);
+                float sunElevation = saturate(mainLightDirWS.y * 2.6f + 0.08f);
+                float3 clampedSunRad = min(mainLightRadiance, 4.5f.xxx);
+
+                // -----------------------------------------------------------------
+                // 4. Deep-Ocean Volume Scatter + Backlit Wave-Crest SSS
+                // -----------------------------------------------------------------
+                float3 deepBodyLit = _DeepScatterColor.rgb
+                    * (skyAmbient * 0.78f + clampedSunRad * (0.18f * sunElevation * (0.40f + 0.60f * mainShadow)));
+
+                // Pixel-smooth wave-crest subsurface forward scattering (strongest on thin backlit/grazing crests)
+                float3 sss = 0.0f.xxx;
+                if (_ScatterStrength > 1e-4f)
+                {
+                    float3 sssHalf = SafeNormalize(mainLightDirWS + N * _ScatterDistortion);
+                    float backLight = pow(saturate(dot(V, -sssHalf)), max(_ScatterPower, 1.0f));
+                    float viewHorizon = pow(saturate(1.0f - V.y), 1.6f);
+                    float grazingBoost = pow(1.0f - NdotV, 2.5f) * viewHorizon;
+                    float pixelWaveH = wave.displacementWS.y;
+                    float crestHeightNorm = saturate((pixelWaveH - 0.05f * _WaveHeightScale) / max(0.95f * _WaveHeightScale, 0.25f));
+                    float thinFold = saturate((1.05f - wave.jacobian) * 1.15f);
+                    float crestThinness = saturate(crestHeightNorm * 0.72f + thinFold * 0.45f);
+
+                    float3 scatterTint = lerp(_ScatterColor.rgb, _CrestScatterColor.rgb, crestThinness);
+                    float scatterTerm = (backLight * 1.55f + 0.16f * grazingBoost) * (crestThinness * crestThinness * 0.85f + 0.15f * crestThinness) * sunElevation;
+                    sss = scatterTint * clampedSunRad * (scatterTerm * _ScatterStrength * (0.35f + 0.65f * mainShadow));
+                }
+
+                if (debugMode == 3u)
+                    return float4(VividApplyPreExposure(sss), 1.0f);
+
+                float3 deepWaterPreExposed = VividApplyPreExposure(deepBodyLit + sss);
+
+                // -----------------------------------------------------------------
+                // 5. Coastal Shallow Refraction, Beer-Lambert Absorption & Caustics
+                // -----------------------------------------------------------------
+                float3 underwaterPreExposed = deepWaterPreExposed;
+                if (shallowBlend > 1e-3f)
+                {
+                    float3 refractDir = refract(-V, N, rcp(ior));
+                    refractDir = dot(refractDir, refractDir) > 1e-4f ? normalize(refractDir) : -V;
+
+                    float rayPath = verticalDepth / max(abs(refractDir.y), 0.20f);
+                    float3 refractedBedWS = input.positionWS + refractDir * (min(rayPath, 5.0f) * _RefractionStrength * shoreFade);
+                    float dummyZ;
+                    float2 tapUV = clamp(OceanWorldToScreenUV(refractedBedWS, dummyZ), 0.002f.xx, 0.998f.xx);
+
+                    // Strict foreground rejection (cliffs, rocks, hulls above the surface never bleed into refraction)
+                    float tapRawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, tapUV, 0).r;
+                    float refractedDepth = verticalDepth;
+                    float3 finalBedWS = seabedWS;
+                    if (tapRawDepth != UNITY_RAW_FAR_CLIP_VALUE)
+                    {
+                        float tapLinearZ = LinearEyeDepth(tapRawDepth, _ZBufferParams);
+                        if (tapLinearZ < frontViewZ - 0.02f)
+                        {
+                            tapUV = screenUV;
+                        }
+                        else
+                        {
+                            finalBedWS = ComputeWorldSpacePosition(tapUV, tapRawDepth, UNITY_MATRIX_I_VP);
+                            refractedDepth = max(input.positionWS.y - finalBedWS.y, 0.0f);
+                        }
+                    }
+                    else
+                    {
+                        tapUV = screenUV;
+                    }
+
+                    float turbidityMip = clamp(
+                        saturate(_Turbidity) * saturate(refractedDepth / max(_AbsorptionDepth, 0.2f)) * _OpaqueColorPyramidMaxMip * 0.6f,
+                        0.0f,
+                        _OpaqueColorPyramidMaxMip * 0.6f);
+                    float3 refractedBg = _RefractionEnable != 0u
+                        ? max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, tapUV, turbidityMip).rgb, 0.0f.xxx)
+                        : max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, screenUV, 0).rgb, 0.0f.xxx);
+
+                    float wetFactor = smoothstep(0.0f, max(_EdgeFadeDepth * 0.5f, 0.01f), restDepth);
+                    float wetDarken = lerp(1.0f, 1.0f - _WetShoreDarkening, wetFactor);
+
+                    float3 causticsPreExposed = 0.0f.xxx;
+                    if (_CausticsStrength > 1e-4f)
+                    {
+                        float3 lightRefract = refract(-mainLightDirWS, float3(0.0f, 1.0f, 0.0f), rcp(ior));
+                        float2 lightOffset = lightRefract.xz / max(abs(lightRefract.y), 0.25f) * refractedDepth;
+                        float2 causticXZ = finalBedWS.xz + lightOffset + totalSlope * min(refractedDepth * 0.35f, 0.35f);
+                        float rawCaustic = VividEvaluateShallowCaustics(causticXZ, windDir, time, _CausticsScale, _CausticsSpeed);
+                        float depthFade = shoreFade * exp(-refractedDepth / max(_CausticsDepthFade, 0.15f));
+                        causticsPreExposed = VividApplyPreExposure(clampedSunRad * (rawCaustic * depthFade * mainShadow * sunElevation * _CausticsStrength * 0.14f));
+                    }
+
+                    float effectivePath = refractedDepth / max(abs(refractDir.y), 0.22f);
+                    float3 coastalTrans = VividWaterBeerLambert(_AbsorptionColor.rgb, _AbsorptionDepth, effectivePath)
+                                        * lerp(float3(1.0f, 1.0f, 1.0f), _ShallowColor.rgb, shoreFade);
+                    float3 shallowLit = (refractedBg * wetDarken + causticsPreExposed) * coastalTrans
+                                      + deepWaterPreExposed * (1.0f - coastalTrans);
+
+                    underwaterPreExposed = lerp(deepWaterPreExposed, shallowLit, shallowBlend);
+                }
+
+                // -----------------------------------------------------------------
+                // 6. Dielectric Fresnel + Sky IBL + Coastal/Island SSR
+                // -----------------------------------------------------------------
+                float F = VividWaterFresnelDielectric(NdotV, ior) * shoreFade;
+                float3 R = reflect(-V, N);
+                R.y = max(R.y, 0.012f);
+                R = normalize(R);
+
+                float3 skyReflPreExposed = VividApplyPreExposure(EvaluateOceanSkyEnvironment(R, effectiveRoughness, mainLightDirWS, mainLightRadiance));
+                float4 ssr = TraceOceanSSR(input.positionWS, R, effectiveRoughness, pixelCoord);
+                float3 envReflPreExposed = lerp(skyReflPreExposed, ssr.rgb, ssr.a) * _ReflectionIntensity;
+                float3 directSpecPreExposed = VividApplyPreExposure(directSpec) * shoreFade;
+
+                if (debugMode == 6u)
+                    return float4(envReflPreExposed * F + directSpecPreExposed, 1.0f);
+
+                float3 oceanPreExposed = lerp(underwaterPreExposed, envReflPreExposed, F) + directSpecPreExposed;
+
+                // -----------------------------------------------------------------
+                // 7. Three-Layer Physical Foam (Whitecaps + Wind Streaks + Surf + Local Wake)
+                // -----------------------------------------------------------------
+                float windStreaks;
+                float foamCell = VividEvaluateOceanWhitecapPattern(input.positionWS.xz, windDir, time, _FoamScale, windStreaks);
+
+                // Layer 1: Deep-sea breaking whitecaps (Jacobian folding) + Langmuir wind streaks
+                float distFoamFade = 1.0f - smoothstep(180.0f, 1200.0f, camDist);
+                float whitecaps = smoothstep(0.24f, 0.82f, wave.whitecapMask * (0.55f + 0.85f * foamCell))
+                                * _WhitecapIntensity * distFoamFade;
+                float streaks = windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade;
+
+                // Layer 2: Rhythmic coastal surf swash bands
+                float shoreSurf = hasOpaqueGround
+                    ? VividEvaluateOceanShoreSurf(input.positionWS.xz, restDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
+                    : 0.0f;
+
+                // Layer 3: Local interactive wake foam (VividShallowWaterSystem)
+                float wakeFoam = smoothstep(0.28f, 0.86f, foamCell * 0.75f + localWakeFoam * 0.65f) * localWakeFoam;
+
+                float totalFoam = saturate(whitecaps + streaks + shoreSurf + wakeFoam);
+
+                if (debugMode == 4u)
+                    return float4(VividApplyPreExposure(float3(saturate(1.0f - wave.jacobian), totalFoam, shoreSurf)), 1.0f);
+
+                if (totalFoam > 1e-4f)
+                {
+                    // Foam is diffuse rough bubbles: suppress mirror reflection underneath and light with diffuse + ambient
+                    float foamNdotL = saturate(dot(N, mainLightDirWS) * 0.65f + 0.35f);
+                    float3 foamLit = _FoamColor.rgb * (clampedSunRad * (0.42f * foamNdotL * mainShadow) + min(skyAmbient, 1.4f.xxx) * 0.55f);
+                    oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), totalFoam);
+                }
+
+                // Seamless blend into untouched shoreline rock/sand where restDepth -> 0
+                if (hasOpaqueGround && shoreFade < 0.999f)
+                {
+                    float3 untouchedBg = _OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb;
+                    float wetRim = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.01f), restDepth);
+                    oceanPreExposed = lerp(untouchedBg * lerp(1.0f, 1.0f - _WetShoreDarkening, wetRim), oceanPreExposed, saturate(shoreFade + totalFoam));
+                }
+
+                // -----------------------------------------------------------------
+                // 8. UE5 SkyAtmosphere Aerial Perspective, HeightFog & Volumetric Smoke
+                // -----------------------------------------------------------------
+                float4 envFog = VividEvaluateEnvironmentAerialPerspectiveAndFog(input.positionWS, input.positionCS.xy);
+                float opaqueSurfaceWeight = lerp(1.0f, saturate(F + totalFoam + (1.0f - shallowBlend)), shallowBlend);
+                float3 finalColor = oceanPreExposed * lerp(1.0f, envFog.a, opaqueSurfaceWeight) + envFog.rgb * opaqueSurfaceWeight;
+                finalColor = VividApplyHeterogeneousVolumeToOpaqueRefraction(finalColor, input.positionWS, input.positionCS.xy);
+
+                return float4(max(finalColor, 0.0f.xxx), 1.0f);
+            }
+            ENDHLSL
+        }
+    }
+
+    FallBack Off
+}

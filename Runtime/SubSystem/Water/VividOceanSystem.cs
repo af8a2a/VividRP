@@ -4,6 +4,7 @@ using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime
 {
@@ -34,6 +35,7 @@ namespace VividRP.Runtime
         private const int BuoyancyRingDepth = 3;
 
         private static readonly ProfilingSampler s_OceanFftSampler = new("Ocean.StockhamFFT");
+        private static readonly ProfilingSampler s_OceanBuoyancyReadbackSampler = new("Ocean.BuoyancyReadback");
 
         // Compute shader parameter IDs
         private static readonly int H0SpectrumId = Shader.PropertyToID("_OceanH0Spectrum");
@@ -74,6 +76,68 @@ namespace VividRP.Runtime
         private static RenderTexture s_TempB;
         private static RenderTexture s_DisplacementArray;
         private static RenderTexture s_DerivativesArray;
+
+        // Cached RTHandle wrappers for zero-GC RenderGraph import & Async Compute execution
+        private static RTHandle s_H0SpectrumRTH;
+        private static RTHandle s_SpectrumARTH;
+        private static RTHandle s_SpectrumBRTH;
+        private static RTHandle s_TempARTH;
+        private static RTHandle s_TempBRTH;
+        private static RTHandle s_DisplacementRTH;
+        private static RTHandle s_DerivativesRTH;
+
+        private struct PendingGraphJob
+        {
+            public int Resolution;
+            public int Log2N;
+            public int CascadeCount;
+            public int SpectrumSeed;
+            public int Groups8;
+            public bool NeedRebuildH0;
+            public bool RunBuoyancyDownsample;
+            public Vector4 PatchSizes;
+            public Vector4 CutoffLow;
+            public Vector4 CutoffHigh;
+            public Vector4 WindParams;
+            public Vector4 SpectrumParams;
+            public Vector4 TimeParams;
+            public Vector4 FoamParams;
+        }
+
+        private sealed class OceanFftPassData
+        {
+            public ComputeShader Compute;
+            public int InitKernel;
+            public int EvolveKernel;
+            public int FftHorizKernel;
+            public int FftVertKernel;
+            public int BuoyancyKernel;
+            public PendingGraphJob Job;
+            public TextureHandle H0Spectrum;
+            public TextureHandle SpectrumA;
+            public TextureHandle SpectrumB;
+            public TextureHandle TempA;
+            public TextureHandle TempB;
+            public TextureHandle DisplacementArray;
+            public TextureHandle DerivativesArray;
+            public BufferHandle BuoyancyBuffer;
+        }
+
+        private sealed class OceanBuoyancyReadbackPassData
+        {
+            public int BuoyancySlot;
+            public float PatchSize0;
+            public float PatchSize1;
+            public int FrameCount;
+        }
+
+        private static readonly BaseRenderFunc<OceanFftPassData, ComputeGraphContext> s_ExecuteOceanFftPass = ExecuteOceanFftPass;
+        private static readonly BaseRenderFunc<OceanBuoyancyReadbackPassData, UnsafeGraphContext> s_ExecuteBuoyancyReadbackPass = ExecuteBuoyancyReadbackPass;
+        private static PendingGraphJob s_PendingJob;
+        private static bool s_HasPendingGraphJob;
+        private static int s_PendingBuoyancySlot = -1;
+        private static Vector4 s_PendingBuoyancyPatchSizes;
+        private static int s_PendingBuoyancyFrame = -1;
 
         // Zero-GC AsyncGPUReadback 3-slot NativeArray ring buffer for Cascade 0 & 1 buoyancy (32x32x2 packed half = 16 KB)
         private static GraphicsBuffer s_BuoyancyGpuBuffer;
@@ -120,6 +184,11 @@ namespace VividRP.Runtime
         public static int CompletedBuoyancyReadbacks => s_CompletedBuoyancyReadbacks;
         public static RenderTexture DisplacementArray => s_DisplacementArray;
         public static RenderTexture DerivativesArray => s_DerivativesArray;
+        internal static RTHandle DisplacementRTHandle => s_DisplacementRTH;
+        internal static RTHandle DerivativesRTHandle => s_DerivativesRTH;
+        internal static bool HasPendingRenderGraphDispatch => s_HasPendingGraphJob;
+        internal static bool HasPendingBuoyancyReadback => s_PendingBuoyancySlot >= 0;
+        internal static GraphicsBuffer PendingBuoyancyGpuBuffer => s_PendingBuoyancySlot >= 0 ? s_BuoyancyGpuBuffer : null;
         public static int ActiveResolution => s_AllocatedResolution;
         public static int ActiveCascadeCount => s_AllocatedCascadeCount;
         public static float SimTime => s_SimTime;
@@ -151,13 +220,13 @@ namespace VividRP.Runtime
         public static void Deinitialize()
         {
             ReleaseBuoyancyReadbackResources();
-            DestroyRT(ref s_H0Spectrum);
-            DestroyRT(ref s_SpectrumA);
-            DestroyRT(ref s_SpectrumB);
-            DestroyRT(ref s_TempA);
-            DestroyRT(ref s_TempB);
-            DestroyRT(ref s_DisplacementArray);
-            DestroyRT(ref s_DerivativesArray);
+            DestroyRT(ref s_H0Spectrum, ref s_H0SpectrumRTH);
+            DestroyRT(ref s_SpectrumA, ref s_SpectrumARTH);
+            DestroyRT(ref s_SpectrumB, ref s_SpectrumBRTH);
+            DestroyRT(ref s_TempA, ref s_TempARTH);
+            DestroyRT(ref s_TempB, ref s_TempBRTH);
+            DestroyRT(ref s_DisplacementArray, ref s_DisplacementRTH);
+            DestroyRT(ref s_DerivativesArray, ref s_DerivativesRTH);
 
             if (s_KeywordInitialized)
                 Shader.DisableKeyword(s_FftKeyword);
@@ -176,6 +245,328 @@ namespace VividRP.Runtime
             s_LastEditorClock = -1.0;
             s_SimTime = 0.0f;
             s_IsActiveThisFrame = false;
+            s_HasPendingGraphJob = false;
+            s_PendingBuoyancySlot = -1;
+            s_PendingBuoyancyFrame = -1;
+        }
+
+        /// <summary>
+        /// Zero-dispatch pre-graph preparation: ensures persistent textures/RTHandles, advances
+        /// simulation clock once per frame, publishes global shader bindings/keywords on <paramref name="preGraphCmd"/>,
+        /// and stages the pending Stockham FFT job for RenderGraph Async Compute recording.
+        /// </summary>
+        public static void PrepareForRenderGraph(
+            CommandBuffer preGraphCmd,
+            ContextContainer frameData,
+            float? overrideDeltaTime = null)
+        {
+            s_HasPendingGraphJob = false;
+            s_PendingBuoyancySlot = -1;
+            s_PendingBuoyancyFrame = -1;
+
+            if (preGraphCmd == null)
+                return;
+
+            EnsureKeyword();
+
+            Camera camera = frameData != null && frameData.Contains<VividCameraData>()
+                ? frameData.Get<VividCameraData>()?.camera
+                : null;
+            if (camera != null && camera.cameraType == CameraType.Preview)
+                return;
+
+            VividOceanSpectrumSettings settings = VividOceanSceneRegistry.SelectPrimary();
+            if (settings == null)
+            {
+                PublishInactive(preGraphCmd);
+                return;
+            }
+
+            if (!IsReady)
+                Initialize();
+
+            if (!IsReady)
+            {
+                PublishInactive(preGraphCmd);
+                return;
+            }
+
+            int resolution = settings.resolution == VividOceanFftResolution.Res128 ? 128 : 256;
+            int log2N = resolution == 128 ? 7 : 8;
+            int cascadeCount = Mathf.Clamp(settings.cascadeCount, 3, 4);
+
+            EnsureTextures(resolution, cascadeCount);
+
+            // Resolve coupled global wind direction & speed (0 B GC)
+            ResolveWindState(settings, camera, out Vector2 windDir, out float windSpeed);
+
+            Vector4 patchSizes = settings.cascadePatchSizes;
+            patchSizes.x = Mathf.Max(patchSizes.x, 40.0f);
+            patchSizes.y = Mathf.Max(patchSizes.y, 12.0f);
+            patchSizes.z = Mathf.Max(patchSizes.z, 4.0f);
+            patchSizes.w = Mathf.Max(patchSizes.w, 1.2f);
+
+            // Advance monotonic simulation clock once per rendered frame (works in Play Mode & Edit Mode)
+            float dt;
+            bool shouldDispatch;
+            if (overrideDeltaTime.HasValue)
+            {
+                dt = Mathf.Clamp(overrideDeltaTime.Value, 0.0f, MaxFrameDeltaSeconds);
+                s_SimTime += dt * Mathf.Max(settings.timeScale, 0.0f);
+                shouldDispatch = true;
+            }
+            else
+            {
+                dt = AdvanceClockOncePerFrame(settings.timeScale, out shouldDispatch);
+            }
+
+            int specHash = ComputeSpectrumHash(
+                resolution, cascadeCount, settings.spectrumSeed,
+                patchSizes, windDir, windSpeed,
+                settings.fetchKilometers, settings.waterDepthMeters,
+                settings.swell, settings.spreadBlend, settings.amplitudeScale);
+
+            bool needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
+
+            if (shouldDispatch || needRebuildH0)
+            {
+                ComputeCascadeCutoffs(patchSizes, cascadeCount, resolution, out Vector4 kLow, out Vector4 kHigh);
+
+                bool runBuoyancy = false;
+                if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && VividOceanBuoyancyBody.HasActiveBodies)
+                {
+                    if (TrySelectBuoyancySlot(
+                            Mathf.Clamp(settings.buoyancyReadbackInterval, 1, 4),
+                            forceImmediate: overrideDeltaTime.HasValue || !s_HasCpuBuoyancyData,
+                            out int targetSlot))
+                    {
+                        runBuoyancy = true;
+                        s_PendingBuoyancySlot = targetSlot;
+                        s_PendingBuoyancyPatchSizes = patchSizes;
+                        s_PendingBuoyancyFrame = Time.frameCount;
+                    }
+                }
+
+                s_PendingJob = new PendingGraphJob
+                {
+                    Resolution = resolution,
+                    Log2N = log2N,
+                    CascadeCount = cascadeCount,
+                    SpectrumSeed = settings.spectrumSeed,
+                    Groups8 = (resolution + 7) / 8,
+                    NeedRebuildH0 = needRebuildH0,
+                    RunBuoyancyDownsample = runBuoyancy,
+                    PatchSizes = patchSizes,
+                    CutoffLow = kLow,
+                    CutoffHigh = kHigh,
+                    WindParams = new Vector4(windDir.x, windDir.y, windSpeed, settings.fetchKilometers * 1000.0f),
+                    SpectrumParams = new Vector4(settings.waterDepthMeters, settings.swell, settings.spreadBlend, settings.amplitudeScale),
+                    TimeParams = new Vector4(s_SimTime, dt, settings.choppiness, settings.foamBias),
+                    FoamParams = new Vector4(settings.foamDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, 0.0f)
+                };
+                s_HasPendingGraphJob = true;
+
+                if (needRebuildH0)
+                {
+                    s_LastSpectrumHash = specHash;
+                    s_HasValidH0 = true;
+                }
+                s_HasValidFoamHistory = true;
+            }
+
+            // Publish global FFT cascade contract on Graphics pre-graph cmd (ComputeCommandBuffer does not allow SetGlobal*/SetKeyword)
+            preGraphCmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
+            preGraphCmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
+            preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
+            preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
+                settings.choppiness,
+                cascadeCount,
+                windSpeed,
+                settings.foamScale));
+            preGraphCmd.SetKeyword(s_FftKeyword, true);
+            s_IsActiveThisFrame = true;
+        }
+
+        /// <summary>
+        /// Records <c>Ocean.StockhamFFT</c> as a RenderGraph Async Compute pass at the beginning of the frame
+        /// so it overlaps with early Graphics passes (PreDepth, GlobalSDF, Visibility, GBuffer, DeferredLighting)
+        /// before the cross-queue fence ahead of <c>ForwardRefractionPass</c>.
+        /// </summary>
+        internal static void RecordRenderGraphPass(
+            RenderGraph renderGraph,
+            TextureHandle displacementHandle,
+            TextureHandle derivativesHandle,
+            BufferHandle buoyancyHandle,
+            bool enableAsyncCompute)
+        {
+            if (!s_HasPendingGraphJob)
+                return;
+
+            s_HasPendingGraphJob = false;
+
+            if (renderGraph == null || !IsReady || !displacementHandle.IsValid() || !derivativesHandle.IsValid()
+                || s_H0SpectrumRTH == null || s_SpectrumARTH == null || s_SpectrumBRTH == null
+                || s_TempARTH == null || s_TempBRTH == null)
+            {
+                s_PendingBuoyancySlot = -1;
+                return;
+            }
+
+            PendingGraphJob job = s_PendingJob;
+            if (job.RunBuoyancyDownsample && !buoyancyHandle.IsValid())
+            {
+                job.RunBuoyancyDownsample = false;
+                s_PendingBuoyancySlot = -1;
+            }
+
+            TextureHandle h0Handle = renderGraph.ImportTexture(s_H0SpectrumRTH);
+            TextureHandle specAHandle = renderGraph.ImportTexture(s_SpectrumARTH);
+            TextureHandle specBHandle = renderGraph.ImportTexture(s_SpectrumBRTH);
+            TextureHandle tempAHandle = renderGraph.ImportTexture(s_TempARTH);
+            TextureHandle tempBHandle = renderGraph.ImportTexture(s_TempBRTH);
+
+            using var builder = renderGraph.AddComputePass<OceanFftPassData>(
+                "Ocean.StockhamFFT",
+                out var passData,
+                s_OceanFftSampler);
+
+            passData.Compute = s_Compute;
+            passData.InitKernel = s_InitKernel;
+            passData.EvolveKernel = s_EvolveKernel;
+            passData.FftHorizKernel = s_FftHorizKernel;
+            passData.FftVertKernel = s_FftVertKernel;
+            passData.BuoyancyKernel = s_BuoyancyKernel;
+            passData.Job = job;
+            passData.H0Spectrum = h0Handle;
+            passData.SpectrumA = specAHandle;
+            passData.SpectrumB = specBHandle;
+            passData.TempA = tempAHandle;
+            passData.TempB = tempBHandle;
+            passData.DisplacementArray = displacementHandle;
+            passData.DerivativesArray = derivativesHandle;
+            passData.BuoyancyBuffer = buoyancyHandle;
+
+            builder.UseTexture(h0Handle, job.NeedRebuildH0 ? AccessFlags.ReadWrite : AccessFlags.Read);
+            builder.UseTexture(specAHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(specBHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(tempAHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(tempBHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(displacementHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(derivativesHandle, AccessFlags.Write);
+            if (job.RunBuoyancyDownsample)
+                builder.UseBuffer(buoyancyHandle, AccessFlags.Write);
+
+            builder.AllowPassCulling(false);
+            if (enableAsyncCompute && SystemInfo.supportsAsyncCompute)
+                builder.EnableAsyncCompute(true);
+
+            builder.SetRenderFunc(s_ExecuteOceanFftPass);
+        }
+
+        /// <summary>
+        /// Records the deferred <c>Ocean.BuoyancyReadback</c> request AFTER <c>ForwardRefractionPass</c>
+        /// (at the end of the RenderGraph) so Graphics never stalls early on Async Compute before refraction.
+        /// </summary>
+        internal static void RecordBuoyancyReadbackPass(
+            RenderGraph renderGraph,
+            BufferHandle buoyancyHandle)
+        {
+            if (s_PendingBuoyancySlot < 0)
+                return;
+
+            int slot = s_PendingBuoyancySlot;
+            s_PendingBuoyancySlot = -1;
+
+            if (renderGraph == null || !buoyancyHandle.IsValid() || s_BuoyancyGpuBuffer == null || !s_BuoyancyRingAllocated)
+                return;
+
+            using var builder = renderGraph.AddUnsafePass<OceanBuoyancyReadbackPassData>(
+                "Ocean.BuoyancyReadback",
+                out var passData,
+                s_OceanBuoyancyReadbackSampler);
+
+            passData.BuoyancySlot = slot;
+            passData.PatchSize0 = s_PendingBuoyancyPatchSizes.x;
+            passData.PatchSize1 = s_PendingBuoyancyPatchSizes.y;
+            passData.FrameCount = s_PendingBuoyancyFrame;
+
+            builder.UseBuffer(buoyancyHandle, AccessFlags.Read);
+            builder.AllowPassCulling(false);
+            builder.SetRenderFunc(s_ExecuteBuoyancyReadbackPass);
+        }
+
+        private static void ExecuteOceanFftPass(OceanFftPassData data, ComputeGraphContext ctx)
+        {
+            var cmd = ctx.cmd;
+            ComputeShader cs = data.Compute;
+            PendingGraphJob job = data.Job;
+
+            s_GridIntScratch[0] = job.Resolution;
+            s_GridIntScratch[1] = job.Log2N;
+            s_GridIntScratch[2] = job.CascadeCount;
+            s_GridIntScratch[3] = job.SpectrumSeed;
+            cmd.SetComputeIntParams(cs, GridId, s_GridIntScratch);
+            cmd.SetComputeVectorParam(cs, PatchSizesId, job.PatchSizes);
+            cmd.SetComputeVectorParam(cs, CutoffLowId, job.CutoffLow);
+            cmd.SetComputeVectorParam(cs, CutoffHighId, job.CutoffHigh);
+            cmd.SetComputeVectorParam(cs, WindParamsId, job.WindParams);
+            cmd.SetComputeVectorParam(cs, SpectrumParamsId, job.SpectrumParams);
+
+            if (job.NeedRebuildH0)
+            {
+                cmd.SetComputeTextureParam(cs, data.InitKernel, H0SpectrumId, data.H0Spectrum);
+                cmd.DispatchCompute(cs, data.InitKernel, job.Groups8, job.Groups8, job.CascadeCount);
+            }
+
+            // 1. Time evolve spectrum + pack 8 real spatial fields into 4 complex signals
+            cmd.SetComputeVectorParam(cs, TimeParamsId, job.TimeParams);
+            cmd.SetComputeVectorParam(cs, FoamParamsId, job.FoamParams);
+            cmd.SetComputeTextureParam(cs, data.EvolveKernel, H0SpectrumId, data.H0Spectrum);
+            cmd.SetComputeTextureParam(cs, data.EvolveKernel, SpectrumAId, data.SpectrumA);
+            cmd.SetComputeTextureParam(cs, data.EvolveKernel, SpectrumBId, data.SpectrumB);
+            cmd.DispatchCompute(cs, data.EvolveKernel, job.Groups8, job.Groups8, job.CascadeCount);
+
+            // 2. Full in-LDS Stockham radix-2 Horizontal IFFT
+            cmd.SetComputeTextureParam(cs, data.FftHorizKernel, SpectrumAId, data.SpectrumA);
+            cmd.SetComputeTextureParam(cs, data.FftHorizKernel, SpectrumBId, data.SpectrumB);
+            cmd.SetComputeTextureParam(cs, data.FftHorizKernel, TempAId, data.TempA);
+            cmd.SetComputeTextureParam(cs, data.FftHorizKernel, TempBId, data.TempB);
+            cmd.DispatchCompute(cs, data.FftHorizKernel, 1, job.Resolution, job.CascadeCount);
+
+            // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, TempAId, data.TempA);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, TempBId, data.TempB);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, DisplacementOutId, data.DisplacementArray);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, DerivativesOutId, data.DerivativesArray);
+            cmd.DispatchCompute(cs, data.FftVertKernel, job.Resolution, 1, job.CascadeCount);
+
+            // 4. Optional P2 buoyancy downsample (32x32x2 packed half = 16 KB) on Async Compute
+            if (job.RunBuoyancyDownsample && data.BuoyancyKernel >= 0 && data.BuoyancyBuffer.IsValid())
+            {
+                int groups = BuoyancyResolution / 8;
+                cmd.SetComputeTextureParam(cs, data.BuoyancyKernel, DisplacementOutId, data.DisplacementArray);
+                cmd.SetComputeBufferParam(cs, data.BuoyancyKernel, BuoyancyBufferId, data.BuoyancyBuffer);
+                cmd.DispatchCompute(cs, data.BuoyancyKernel, groups, groups, BuoyancyCascadeCount);
+            }
+        }
+
+        private static void ExecuteBuoyancyReadbackPass(OceanBuoyancyReadbackPassData data, UnsafeGraphContext ctx)
+        {
+            int slot = data.BuoyancySlot;
+            if (slot < 0 || slot >= BuoyancyRingDepth || !s_BuoyancyRingAllocated || s_BuoyancyGpuBuffer == null || s_BuoyancySlotInFlight[slot])
+                return;
+
+            s_BuoyancySlotInFlight[slot] = true;
+            s_SlotPatchSize0[slot] = data.PatchSize0;
+            s_SlotPatchSize1[slot] = data.PatchSize1;
+            s_NextBuoyancyWriteSlot = (slot + 1) % BuoyancyRingDepth;
+            s_LastBuoyancyReadbackFrame = data.FrameCount;
+
+            var nativeCmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+            nativeCmd.RequestAsyncReadbackIntoNativeArray(
+                ref s_BuoyancyRing[slot],
+                s_BuoyancyGpuBuffer,
+                s_BuoyancyCallbacks[slot]);
         }
 
         public static void DispatchSimulation(
@@ -502,24 +893,24 @@ namespace VividRP.Runtime
         {
             if (s_AllocatedResolution == resolution
                 && s_AllocatedCascadeCount == cascadeCount
-                && s_H0Spectrum != null
-                && s_SpectrumA != null
-                && s_SpectrumB != null
-                && s_TempA != null
-                && s_TempB != null
-                && s_DisplacementArray != null
-                && s_DerivativesArray != null)
+                && s_H0Spectrum != null && s_H0SpectrumRTH != null
+                && s_SpectrumA != null && s_SpectrumARTH != null
+                && s_SpectrumB != null && s_SpectrumBRTH != null
+                && s_TempA != null && s_TempARTH != null
+                && s_TempB != null && s_TempBRTH != null
+                && s_DisplacementArray != null && s_DisplacementRTH != null
+                && s_DerivativesArray != null && s_DerivativesRTH != null)
             {
                 return;
             }
 
-            DestroyRT(ref s_H0Spectrum);
-            DestroyRT(ref s_SpectrumA);
-            DestroyRT(ref s_SpectrumB);
-            DestroyRT(ref s_TempA);
-            DestroyRT(ref s_TempB);
-            DestroyRT(ref s_DisplacementArray);
-            DestroyRT(ref s_DerivativesArray);
+            DestroyRT(ref s_H0Spectrum, ref s_H0SpectrumRTH);
+            DestroyRT(ref s_SpectrumA, ref s_SpectrumARTH);
+            DestroyRT(ref s_SpectrumB, ref s_SpectrumBRTH);
+            DestroyRT(ref s_TempA, ref s_TempARTH);
+            DestroyRT(ref s_TempB, ref s_TempBRTH);
+            DestroyRT(ref s_DisplacementArray, ref s_DisplacementRTH);
+            DestroyRT(ref s_DerivativesArray, ref s_DerivativesRTH);
 
             // Float32 for spectral/FFT working buffers ensures zero half-precision butterfly drift
             s_H0Spectrum = CreateArrayRT("VividOcean_H0Spectrum", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point);
@@ -531,6 +922,14 @@ namespace VividRP.Runtime
             // Half16 repeat+bilinear for final sampled Displacement & Derivatives cascade arrays
             s_DisplacementArray = CreateArrayRT("VividOcean_DisplacementArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear);
             s_DerivativesArray = CreateArrayRT("VividOcean_DerivativesArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear);
+
+            s_H0SpectrumRTH = RTHandles.Alloc(s_H0Spectrum);
+            s_SpectrumARTH = RTHandles.Alloc(s_SpectrumA);
+            s_SpectrumBRTH = RTHandles.Alloc(s_SpectrumB);
+            s_TempARTH = RTHandles.Alloc(s_TempA);
+            s_TempBRTH = RTHandles.Alloc(s_TempB);
+            s_DisplacementRTH = RTHandles.Alloc(s_DisplacementArray);
+            s_DerivativesRTH = RTHandles.Alloc(s_DerivativesArray);
 
             s_AllocatedResolution = resolution;
             s_AllocatedCascadeCount = cascadeCount;
@@ -567,8 +966,14 @@ namespace VividRP.Runtime
             return rt;
         }
 
-        private static void DestroyRT(ref RenderTexture rt)
+        private static void DestroyRT(ref RenderTexture rt, ref RTHandle rth)
         {
+            if (rth != null)
+            {
+                rth.Release();
+                rth = null;
+            }
+
             if (rt != null)
             {
                 rt.Release();
@@ -636,35 +1041,41 @@ namespace VividRP.Runtime
             s_BuoyancyDispatchCounter = 0;
         }
 
-        private static void EnqueueBuoyancyReadback(CommandBuffer cmd, Vector4 patchSizes, int intervalFrames, bool forceImmediate)
+        private static bool TrySelectBuoyancySlot(int intervalFrames, bool forceImmediate, out int targetSlot)
         {
+            targetSlot = -1;
             EnsureBuoyancyReadbackResources();
 
             // Avoid enqueuing duplicate readbacks for the same Unity frame when multiple cameras render
             int frame = Time.frameCount;
             if (Application.isPlaying && frame == s_LastBuoyancyReadbackFrame)
-                return;
+                return false;
 
             // P2 cadence throttling (default every 2nd dispatch = 30 Hz @ 60 FPS)
             s_BuoyancyDispatchCounter++;
             if (!forceImmediate && intervalFrames > 1 && (s_BuoyancyDispatchCounter % intervalFrames) != 0)
-                return;
+                return false;
 
             // Pick a free ring slot that is neither currently in-flight nor the active CPU-readable snapshot
-            int targetSlot = -1;
             for (int attempt = 0; attempt < BuoyancyRingDepth; attempt++)
             {
                 int candidate = (s_NextBuoyancyWriteSlot + attempt) % BuoyancyRingDepth;
                 if (!s_BuoyancySlotInFlight[candidate] && candidate != s_ReadableBuoyancySlot)
                 {
                     targetSlot = candidate;
-                    break;
+                    return true;
                 }
             }
 
-            if (targetSlot < 0)
+            return false;
+        }
+
+        private static void EnqueueBuoyancyReadback(CommandBuffer cmd, Vector4 patchSizes, int intervalFrames, bool forceImmediate)
+        {
+            if (!TrySelectBuoyancySlot(intervalFrames, forceImmediate, out int targetSlot))
                 return;
 
+            int frame = Time.frameCount;
             int groups = BuoyancyResolution / 8;
             cmd.SetComputeTextureParam(s_Compute, s_BuoyancyKernel, DisplacementOutId, s_DisplacementArray);
             cmd.SetComputeBufferParam(s_Compute, s_BuoyancyKernel, BuoyancyBufferId, s_BuoyancyGpuBuffer);

@@ -268,6 +268,21 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (m_ClusteredDecalData.logBaseBuffer != null)
                     PassRecorder.ImportBufferForPass(this, m_ClusteredDecalData.logBaseBuffer, AccessFlags.Read);
             }
+
+            // Declare RenderGraph read dependencies on Async Compute ocean/shallow-water simulation outputs
+            // so RenderGraph inserts the exact cross-queue GPU fence right before ForwardRefractionPass.
+            if (VividOceanSystem.IsActive)
+            {
+                if (VividOceanSystem.DisplacementRTHandle != null)
+                    PassRecorder.ImportTextureForPass(this, VividOceanSystem.DisplacementRTHandle, AccessFlags.Read);
+                if (VividOceanSystem.DerivativesRTHandle != null)
+                    PassRecorder.ImportTextureForPass(this, VividOceanSystem.DerivativesRTHandle, AccessFlags.Read);
+            }
+
+            if (VividShallowWaterSystem.IsActive && VividShallowWaterSystem.OutputFieldRTHandle != null)
+            {
+                PassRecorder.ImportTextureForPass(this, VividShallowWaterSystem.OutputFieldRTHandle, AccessFlags.Read);
+            }
         }
 
         public override void Record(UnsafePassContext context)

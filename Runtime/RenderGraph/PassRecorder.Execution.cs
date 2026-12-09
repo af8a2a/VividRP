@@ -1944,6 +1944,55 @@ namespace VividRP.Runtime
 
             VirtualTextureSystem.RecordPageTableUpdates(renderGraph);
 
+            // Resolve shared imported RenderGraph handles for water subsystems while s_TextureImportCache is active
+            // so Async Compute producer passes share the exact TextureHandles declared by ForwardRefractionPass.
+            BufferHandle oceanBuoyHandle = default;
+            if (VividOceanSystem.HasPendingRenderGraphDispatch)
+            {
+                TextureHandle oceanDispHandle = VividOceanSystem.DisplacementRTHandle != null
+                    ? ImportTextureHandle(VividOceanSystem.DisplacementRTHandle)
+                    : default;
+                TextureHandle oceanDerivHandle = VividOceanSystem.DerivativesRTHandle != null
+                    ? ImportTextureHandle(VividOceanSystem.DerivativesRTHandle)
+                    : default;
+                oceanBuoyHandle = VividOceanSystem.PendingBuoyancyGpuBuffer != null
+                    ? ImportBufferHandle(VividOceanSystem.PendingBuoyancyGpuBuffer)
+                    : default;
+                VividOceanSystem.RecordRenderGraphPass(
+                    renderGraph,
+                    oceanDispHandle,
+                    oceanDerivHandle,
+                    oceanBuoyHandle,
+                    enableAsyncCompute);
+            }
+
+            TextureHandle shallowOutHandle = default;
+            bool hasPendingShallowWater = VividShallowWaterSystem.HasPendingRenderGraphDispatch;
+            if (hasPendingShallowWater)
+            {
+                shallowOutHandle = VividShallowWaterSystem.OutputFieldRTHandle != null
+                    ? ImportTextureHandle(VividShallowWaterSystem.OutputFieldRTHandle)
+                    : default;
+
+                var sdfFrameData = s_FrameData != null && s_FrameData.Contains<VividGlobalSdfFrameData>()
+                    ? s_FrameData.Get<VividGlobalSdfFrameData>()
+                    : null;
+                bool hasActiveGlobalSdfPass = sdfFrameData != null
+                    && sdfFrameData.State != null
+                    && HasActivePassOfType<RenderPass.Core.GlobalSdfClipmapPass>(passActiveStates);
+                bool deferAfterGlobalSdf = VividShallowWaterSystem.PendingWantsGlobalSdf && hasActiveGlobalSdfPass;
+
+                if (!deferAfterGlobalSdf)
+                {
+                    VividShallowWaterSystem.RecordRenderGraphPass(
+                        renderGraph,
+                        shallowOutHandle,
+                        s_FrameData,
+                        enableAsyncCompute);
+                    hasPendingShallowWater = false;
+                }
+            }
+
             s_CurrentRenderGraph = null;
 
             using (RenderPassProfilingUtility.RecordRenderGraphClearResourceCachesMarker.Auto())
@@ -2087,6 +2136,15 @@ namespace VividRP.Runtime
                                 frameResources.PublishTexture(FrameResourceSlots.OpaqueDepthTexture, hzbDepthHandle);
                             }
                         }
+                        if (hasPendingShallowWater && computePass is RenderPass.Core.GlobalSdfClipmapPass)
+                        {
+                            VividShallowWaterSystem.RecordRenderGraphPass(
+                                renderGraph,
+                                shallowOutHandle,
+                                s_FrameData,
+                                enableAsyncCompute);
+                            hasPendingShallowWater = false;
+                        }
                     }
                     else if (pass is RasterPass rasterPass)
                     {
@@ -2113,6 +2171,21 @@ namespace VividRP.Runtime
                             accelerationStructureCache);
                     }
                 }
+
+                if (hasPendingShallowWater)
+                {
+                    VividShallowWaterSystem.RecordRenderGraphPass(
+                        renderGraph,
+                        shallowOutHandle,
+                        s_FrameData,
+                        enableAsyncCompute);
+                    hasPendingShallowWater = false;
+                }
+
+                if (VividOceanSystem.HasPendingBuoyancyReadback)
+                {
+                    VividOceanSystem.RecordBuoyancyReadbackPass(renderGraph, oceanBuoyHandle);
+                }
             }
 
             using (RenderPassProfilingUtility.RecordRenderGraphClearResourceCachesMarker.Auto())
@@ -2138,6 +2211,21 @@ namespace VividRP.Runtime
             return passDefinitions != null && passIndex >= 0 && passIndex < passDefinitions.Count
                 ? passDefinitions[passIndex]
                 : null;
+        }
+
+        private static bool HasActivePassOfType<TPass>(bool[] passActiveStates) where TPass : class, IRenderPass
+        {
+            if (passActiveStates == null)
+                return false;
+
+            int count = s_RenderPasses.Count;
+            for (int i = 0; i < count; i++)
+            {
+                if (i < passActiveStates.Length && passActiveStates[i] && s_RenderPasses[i] is TPass)
+                    return true;
+            }
+
+            return false;
         }
 
         private static bool IsRenderPassActive(IRenderPass pass)

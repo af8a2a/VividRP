@@ -109,6 +109,7 @@ Shader "VividRP/Material/Water/Ocean"
             #pragma multi_compile_instancing
             #pragma multi_compile _ VIVID_SHALLOW_WATER_GLOBAL_FIELD
             #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
+            #pragma multi_compile _ VIVID_OCEAN_KELVIN_WAKE
             #pragma vertex VertOcean
             #pragma fragment FragOcean
 
@@ -542,6 +543,17 @@ Shader "VividRP/Material/Water/Ocean"
                 }
                 #endif
 
+                // Overlay Phase 6 long-range analytical 19.47 deg Kelvin wake height (O(1) AABB early-out)
+                #if defined(VIVID_OCEAN_KELVIN_WAKE)
+                if (_LocalWakeScale > 1e-4f)
+                {
+                    VividOceanKelvinWakeSample kelvinVert = VividSampleOceanKelvinWake(displacedWS.xz, false);
+                    float kelvinH = kelvinVert.heightOffset * _LocalWakeScale;
+                    displacedWS.y += kelvinH;
+                    totalH += kelvinH;
+                }
+                #endif
+
                 o.positionWS = displacedWS;
                 o.undisplacedWS = basePosWS;
                 o.positionCS = TransformWorldToHClip(displacedWS);
@@ -625,12 +637,24 @@ Shader "VividRP/Material/Water/Ocean"
                 // Overlay local GPU 2D shallow water disturbances (ships, buoys, wading characters)
                 float2 localWakeSlope = 0.0f.xx;
                 float localWakeFoam = 0.0f;
+                float propWashTint = 0.0f;
                 #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
                 if (_LocalWakeScale > 1e-4f)
                 {
                     VividShallowWaterSample swe = VividSampleGlobalShallowWater(input.positionWS);
                     localWakeSlope = swe.slopeXZ * _LocalWakeScale;
                     localWakeFoam = swe.foam * _LocalWakeScale;
+                }
+                #endif
+
+                // Overlay Phase 6 long-range 19.47 deg Kelvin diverging/transverse slope & turbulent propeller wash
+                #if defined(VIVID_OCEAN_KELVIN_WAKE)
+                if (_LocalWakeScale > 1e-4f)
+                {
+                    VividOceanKelvinWakeSample kelvin = VividSampleOceanKelvinWake(input.positionWS.xz, true);
+                    localWakeSlope += kelvin.slopeXZ * _LocalWakeScale;
+                    localWakeFoam = max(localWakeFoam, kelvin.foamMask * _LocalWakeScale);
+                    propWashTint = kelvin.propWashMask * _LocalWakeScale;
                 }
                 #endif
 
@@ -789,6 +813,13 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 float3 deepBodyLit = _DeepScatterColor.rgb
                     * (skyAmbient * 0.78f + clampedSunRad * (0.18f * sunElevation * (0.40f + 0.60f * mainShadow)));
+                // Aerated micro-bubbles suspended beneath the ship's propeller wash scatter turquoise-cyan light
+                if (propWashTint > 1e-3f)
+                {
+                    float3 aeratedTint = lerp(_ScatterColor.rgb, _ShallowColor.rgb, 0.55f)
+                        * (skyAmbient * 0.55f + clampedSunRad * (0.26f * sunElevation));
+                    deepBodyLit = lerp(deepBodyLit, aeratedTint, saturate(propWashTint * 0.68f));
+                }
 
                 // Pixel-smooth wave-crest subsurface forward scattering (strongest on thin backlit/grazing crests)
                 float3 sss = 0.0f.xxx;

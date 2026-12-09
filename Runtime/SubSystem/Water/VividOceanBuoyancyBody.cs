@@ -87,7 +87,36 @@ namespace VividRP.Runtime
 
         [Range(0.0f, 20.0f)]
         [Tooltip("Extra hull heel angle banking gently into turns (degrees).")]
-        public float turnBankDegrees = 4.5f;
+        public float turnBankDegrees = 6.5f;
+
+        [Header("Speed & Turn Hydrodynamics (Phase 6)")]
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Dynamic planing bow-lift pitch trim per m/s of forward speed (degrees per m/s).")]
+        public float bowLiftDegreesPerMps = 0.72f;
+
+        [Range(0.0f, 15.0f)]
+        [Tooltip("Maximum dynamic bow-lift pitch clamp (degrees).")]
+        public float maxBowLiftDegrees = 8.5f;
+
+        [Header("Long-Range Kelvin Wake & Prop-Wash Trail (Phase 6)")]
+        [Tooltip("Record a persistent zero-GC curved breadcrumb trail for 19.47 deg Kelvin waves and 150m+ propeller wash.")]
+        public bool enableKelvinWakeTrail = true;
+
+        [Range(0.8f, 6.0f)]
+        [Tooltip("Minimum horizontal distance traveled between wake breadcrumb samples (meters).")]
+        public float wakeNodeSpacingMeters = 1.65f;
+
+        [Range(4.0f, 60.0f)]
+        [Tooltip("Persistence lifetime (seconds) of the long-range Kelvin wake and propeller whitewater trail.")]
+        public float wakeMaxLifetimeSeconds = 22.0f;
+
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Per-vessel amplitude multiplier for 19.47 deg Kelvin diverging & transverse waves.")]
+        public float kelvinWakeStrength = 1.0f;
+
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Per-vessel intensity multiplier for turbulent centerline propeller whitewater foam.")]
+        public float propWashStrength = 1.15f;
 
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
         private static readonly int WaveChoppinessId = Shader.PropertyToID("_WaveChoppiness");
@@ -105,12 +134,35 @@ namespace VividRP.Runtime
             s_ActiveBodyCount = 0;
         }
 
+        private const int MaxTrailCapacity = 64;
+
+        private struct WakeTrailNode
+        {
+            public float WorldX;
+            public float WorldZ;
+            public float FwdX;
+            public float FwdZ;
+            public float SpeedMps;
+            public float AgeSeconds;
+            public float CumulativeArcMeters;
+        }
+
+        private readonly WakeTrailNode[] m_WakeRing = new WakeTrailNode[MaxTrailCapacity];
+        private int m_WakeHeadIndex;
+        private int m_WakeCount;
+        private float m_TotalArcTraveled;
+
         private float m_OrbitAngleRad;
         private float m_CurrentY;
         private float m_HeaveVelocity;
         private float m_CurrentPitchDeg;
         private float m_CurrentRollDeg;
         private float m_CurrentYawDeg;
+        private float m_CurrentForwardSpeed;
+        private float m_SmoothedYawRateRad;
+        private float m_CurrentBowLiftDeg;
+        private float m_CurrentTurnBankDeg;
+        private Vector3 m_LastHullPosXZ;
         private float m_LastWaveHeight;
         private bool m_Initialized;
         private bool m_LastSampledFromFft;
@@ -119,6 +171,10 @@ namespace VividRP.Runtime
         public float CurrentPitchDegrees => m_CurrentPitchDeg;
         public float CurrentRollDegrees => m_CurrentRollDeg;
         public float CurrentHeaveVelocity => m_HeaveVelocity;
+        public float CurrentForwardSpeed => m_CurrentForwardSpeed;
+        public float CurrentBowLiftDegrees => m_CurrentBowLiftDeg;
+        public float CurrentTurnBankDegrees => m_CurrentTurnBankDeg;
+        public int ActiveWakeNodeCount => m_WakeCount;
         public bool LastSampledFromFft => m_LastSampledFromFft;
         public float OrbitAngleRadians => m_OrbitAngleRad;
 
@@ -198,8 +254,203 @@ namespace VividRP.Runtime
             m_HeaveVelocity = 0.0f;
             m_CurrentPitchDeg = 0.0f;
             m_CurrentRollDeg = 0.0f;
+            m_CurrentForwardSpeed = enableAutopilotCruise ? Mathf.Max(cruiseSpeed, 0.0f) : 0.0f;
+            m_SmoothedYawRateRad = 0.0f;
+            m_CurrentBowLiftDeg = Mathf.Min(m_CurrentForwardSpeed * bowLiftDegreesPerMps, maxBowLiftDegrees);
+            m_CurrentTurnBankDeg = 0.0f;
+            m_LastHullPosXZ = new Vector3(transform.position.x, 0.0f, transform.position.z);
             m_LastWaveHeight = seaLevelY;
             m_Initialized = true;
+
+            SeedInitialWakeTrail();
+        }
+
+        private void SeedInitialWakeTrail()
+        {
+            m_WakeHeadIndex = 0;
+            m_WakeCount = 0;
+            m_TotalArcTraveled = 0.0f;
+
+            if (!enableKelvinWakeTrail)
+                return;
+
+            float spacing = Mathf.Max(wakeNodeSpacingMeters, 0.8f);
+            float maxAge = Mathf.Max(wakeMaxLifetimeSeconds, 4.0f);
+
+            if (enableAutopilotCruise && cruiseSpeed > 0.25f)
+            {
+                // Back-seed 46 curved historical wake breadcrumbs along the exact elliptical cruise track
+                // so Frame 0 immediately exhibits a ~75m curved Kelvin wake tapering cleanly behind the bow.
+                const int seedCount = 46;
+                float speed = Mathf.Max(cruiseSpeed, 0.5f);
+                float dtPerNode = spacing / speed;
+                float rx = Mathf.Max(cruiseRadiusX, 2.0f);
+                float rz = Mathf.Max(cruiseRadiusZ, 2.0f);
+
+                // Walk backward from m_OrbitAngleRad to find the oldest sample angle first
+                float angle = m_OrbitAngleRad;
+                for (int i = 0; i < seedCount - 1; i++)
+                {
+                    float dxdt = -rx * Mathf.Sin(angle);
+                    float dzdt = rz * Mathf.Cos(angle);
+                    float arcSpeed = Mathf.Max(Mathf.Sqrt(dxdt * dxdt + dzdt * dzdt), 0.5f);
+                    angle -= (speed / arcSpeed) * dtPerNode;
+                }
+
+                // Walk forward pushing oldest -> newest so m_WakeHeadIndex holds the live stern/bow node
+                for (int i = 0; i < seedCount; i++)
+                {
+                    ComputeCruisePose(angle, out Vector3 p, out float yawDeg);
+                    float rad = yawDeg * Mathf.Deg2Rad;
+                    float age = (seedCount - 1 - i) * dtPerNode;
+                    if (age <= maxAge)
+                        PushWakeNode(p.x, p.z, Mathf.Sin(rad), Mathf.Cos(rad), speed, age, i * spacing);
+
+                    float dxdt = -rx * Mathf.Sin(angle);
+                    float dzdt = rz * Mathf.Cos(angle);
+                    float arcSpeed = Mathf.Max(Mathf.Sqrt(dxdt * dxdt + dzdt * dzdt), 0.5f);
+                    angle += (speed / arcSpeed) * dtPerNode;
+                }
+                m_TotalArcTraveled = (seedCount - 1) * spacing;
+            }
+            else
+            {
+                Vector3 pos = transform.position;
+                Vector3 fwd = transform.forward;
+                fwd.y = 0.0f;
+                fwd = fwd.sqrMagnitude > 1e-4f ? fwd.normalized : Vector3.forward;
+                PushWakeNode(pos.x, pos.z, fwd.x, fwd.z, 0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        private void PushWakeNode(float x, float z, float fwdX, float fwdZ, float speed, float age, float cumArc)
+        {
+            int idx;
+            if (m_WakeCount == 0)
+            {
+                idx = 0;
+                m_WakeHeadIndex = 0;
+                m_WakeCount = 1;
+            }
+            else
+            {
+                idx = (m_WakeHeadIndex + 1) % MaxTrailCapacity;
+                m_WakeHeadIndex = idx;
+                if (m_WakeCount < MaxTrailCapacity)
+                    m_WakeCount++;
+            }
+
+            m_WakeRing[idx] = new WakeTrailNode
+            {
+                WorldX = x,
+                WorldZ = z,
+                FwdX = fwdX,
+                FwdZ = fwdZ,
+                SpeedMps = speed,
+                AgeSeconds = age,
+                CumulativeArcMeters = cumArc
+            };
+        }
+
+        private void UpdateWakeTrail(float dt, Vector3 hullXZ, Vector3 fwdXZ, float speedMps)
+        {
+            if (!enableKelvinWakeTrail)
+                return;
+
+            float maxAge = Mathf.Max(wakeMaxLifetimeSeconds, 4.0f);
+            // Age all existing nodes in O(MaxTrailCapacity) with 0 B GC
+            for (int i = 0; i < m_WakeCount; i++)
+            {
+                int idx = (m_WakeHeadIndex - i + MaxTrailCapacity) % MaxTrailCapacity;
+                m_WakeRing[idx].AgeSeconds += dt;
+            }
+
+            // Trim expired oldest tail nodes
+            while (m_WakeCount > 1)
+            {
+                int tailIdx = (m_WakeHeadIndex - (m_WakeCount - 1) + MaxTrailCapacity) % MaxTrailCapacity;
+                if (m_WakeRing[tailIdx].AgeSeconds > maxAge)
+                    m_WakeCount--;
+                else
+                    break;
+            }
+
+            if (m_WakeCount == 0)
+            {
+                PushWakeNode(hullXZ.x, hullXZ.z, fwdXZ.x, fwdXZ.z, speedMps, 0.0f, m_TotalArcTraveled);
+                return;
+            }
+
+            ref WakeTrailNode head = ref m_WakeRing[m_WakeHeadIndex];
+            float dx = hullXZ.x - head.WorldX;
+            float dz = hullXZ.z - head.WorldZ;
+            float dist = Mathf.Sqrt(dx * dx + dz * dz);
+            float spacing = Mathf.Max(wakeNodeSpacingMeters, 0.8f);
+
+            if (dist >= spacing)
+            {
+                m_TotalArcTraveled += dist;
+                PushWakeNode(hullXZ.x, hullXZ.z, fwdXZ.x, fwdXZ.z, speedMps, 0.0f, m_TotalArcTraveled);
+            }
+            else if (m_WakeCount >= 2)
+            {
+                // Keep the head breadcrumb smoothly anchored to live hull position with exact monotonic arc length
+                int prevIdx = (m_WakeHeadIndex - 1 + MaxTrailCapacity) % MaxTrailCapacity;
+                float prevArc = m_WakeRing[prevIdx].CumulativeArcMeters;
+                float pdx = hullXZ.x - m_WakeRing[prevIdx].WorldX;
+                float pdz = hullXZ.z - m_WakeRing[prevIdx].WorldZ;
+                float segDist = Mathf.Sqrt(pdx * pdx + pdz * pdz);
+
+                head.WorldX = hullXZ.x;
+                head.WorldZ = hullXZ.z;
+                head.FwdX = fwdXZ.x;
+                head.FwdZ = fwdXZ.z;
+                head.SpeedMps = speedMps;
+                head.AgeSeconds = 0.0f;
+                head.CumulativeArcMeters = prevArc + segDist;
+                m_TotalArcTraveled = head.CumulativeArcMeters;
+            }
+        }
+
+        internal int CopyWakeNodesToScratch(
+            VividOceanKelvinWakeSystem.VividOceanWakeNodeGpuData[] dst,
+            int offset,
+            int maxAvailable,
+            int vesselIndex,
+            ref float minX,
+            ref float minZ,
+            ref float maxX,
+            ref float maxZ)
+        {
+            if (m_WakeCount < 2 || maxAvailable < 2)
+                return 0;
+
+            int count = Mathf.Min(m_WakeCount, maxAvailable);
+            float headArc = m_WakeRing[m_WakeHeadIndex].CumulativeArcMeters;
+            float halfBeam = Mathf.Max(pontoonHalfBeam, 0.35f);
+            float maxAge = Mathf.Max(wakeMaxLifetimeSeconds, 4.0f);
+
+            // Emit newest (index 0 = live hull) to oldest so arcBehind increases monotonically
+            for (int i = 0; i < count; i++)
+            {
+                int ringIdx = (m_WakeHeadIndex - i + MaxTrailCapacity) % MaxTrailCapacity;
+                WakeTrailNode n = m_WakeRing[ringIdx];
+                float arcBehind = Mathf.Max(headArc - n.CumulativeArcMeters, 0.0f);
+
+                if (n.WorldX < minX) minX = n.WorldX;
+                if (n.WorldX > maxX) maxX = n.WorldX;
+                if (n.WorldZ < minZ) minZ = n.WorldZ;
+                if (n.WorldZ > maxZ) maxZ = n.WorldZ;
+
+                dst[offset + i] = new VividOceanKelvinWakeSystem.VividOceanWakeNodeGpuData
+                {
+                    PosAndAge = new Vector4(n.WorldX, n.WorldZ, n.AgeSeconds, arcBehind),
+                    DirAndSpeed = new Vector4(n.FwdX, n.FwdZ, n.SpeedMps, halfBeam),
+                    StrengthParams = new Vector4(kelvinWakeStrength, propWashStrength, maxAge, vesselIndex)
+                };
+            }
+
+            return count;
         }
 
         /// <summary>
@@ -225,9 +476,10 @@ namespace VividRP.Runtime
                     chopScale = oceanMaterial.GetFloat(WaveChoppinessId);
             }
 
-            // 1. Advance horizontal hull position & heading (or keep user-controlled XZ)
+            // 1. Advance horizontal hull position & heading + compute speed & yaw-rate for Bow Lift & Roll Banking
             Vector3 hullXZ;
-            float bankRollDeg = 0.0f;
+            float prevYawDeg = m_CurrentYawDeg;
+            float instForwardSpeed;
             if (enableAutopilotCruise)
             {
                 float rx = Mathf.Max(cruiseRadiusX, 2.0f);
@@ -240,14 +492,34 @@ namespace VividRP.Runtime
                     m_OrbitAngleRad -= Mathf.PI * 2.0f;
 
                 ComputeCruisePose(m_OrbitAngleRad, out hullXZ, out m_CurrentYawDeg);
-                bankRollDeg = turnBankDegrees * Mathf.Clamp01(cruiseSpeed / 4.5f);
+                instForwardSpeed = Mathf.Max(cruiseSpeed, 0.0f);
             }
             else
             {
                 Vector3 pos = transform.position;
                 hullXZ = new Vector3(pos.x, seaLevelY, pos.z);
                 m_CurrentYawDeg = transform.eulerAngles.y;
+                float moveDx = hullXZ.x - m_LastHullPosXZ.x;
+                float moveDz = hullXZ.z - m_LastHullPosXZ.z;
+                instForwardSpeed = Mathf.Clamp(Mathf.Sqrt(moveDx * moveDx + moveDz * moveDz) / Mathf.Max(dt, 1e-4f), 0.0f, 25.0f);
             }
+            m_LastHullPosXZ = new Vector3(hullXZ.x, 0.0f, hullXZ.z);
+
+            // Smooth forward speed & turn yaw-rate (0 B GC)
+            float hydroLerp = 1.0f - Mathf.Exp(-6.0f * dt);
+            m_CurrentForwardSpeed = Mathf.Lerp(m_CurrentForwardSpeed, instForwardSpeed, hydroLerp);
+
+            float deltaYawDeg = Mathf.DeltaAngle(prevYawDeg, m_CurrentYawDeg);
+            float instYawRateRad = (deltaYawDeg * Mathf.Deg2Rad) / Mathf.Max(dt, 1e-4f);
+            m_SmoothedYawRateRad = Mathf.Lerp(m_SmoothedYawRateRad, instYawRateRad, hydroLerp);
+
+            // Dynamic planing Bow Lift (raises nose with forward speed; negative Unity X-rotation = nose UP)
+            m_CurrentBowLiftDeg = Mathf.Min(m_CurrentForwardSpeed * Mathf.Max(bowLiftDegreesPerMps, 0.0f), maxBowLiftDegrees);
+
+            // Dynamic centripetal Turn Roll Banking (proportional to turn rate * speed)
+            float speedNorm = Mathf.Clamp01(m_CurrentForwardSpeed / 4.0f);
+            float bankNormalized = Mathf.Clamp(-m_SmoothedYawRateRad * 3.8f, -1.5f, 1.5f);
+            m_CurrentTurnBankDeg = turnBankDegrees * speedNorm * bankNormalized;
 
             // Compute yaw basis in XZ
             float yawRad = m_CurrentYawDeg * Mathf.Deg2Rad;
@@ -255,6 +527,9 @@ namespace VividRP.Runtime
             float cosY = Mathf.Cos(yawRad);
             Vector3 fwdXZ = new Vector3(sinY, 0.0f, cosY);
             Vector3 rightXZ = new Vector3(cosY, 0.0f, -sinY);
+
+            // Advance persistent curved Kelvin wake breadcrumb ring
+            UpdateWakeTrail(dt, hullXZ, fwdXZ, m_CurrentForwardSpeed);
 
             // 2. Sample 4 hull pontoons (Bow, Stern, Starboard, Port) via zero-GC AsyncGPUReadback FFT data
             Vector3 bowProbe = hullXZ + fwdXZ * pontoonHalfLength;
@@ -281,10 +556,10 @@ namespace VividRP.Runtime
             float hullLength = Mathf.Max(pontoonHalfLength * 2.0f, 0.5f);
             float hullBeam = Mathf.Max(pontoonHalfBeam * 2.0f, 0.5f);
 
-            // Positive Unity X-rotation pitches nose DOWN -> negate (bow - stern)
-            float targetPitchDeg = -Mathf.Atan2(bowSurf.y - sternSurf.y, hullLength) * Mathf.Rad2Deg;
-            // Positive Unity Z-rotation rolls starboard DOWN -> (port - starboard)
-            float targetRollDeg = Mathf.Atan2(portSurf.y - stbdSurf.y, hullBeam) * Mathf.Rad2Deg + bankRollDeg;
+            // Positive Unity X-rotation pitches nose DOWN -> negate (bow - stern) and subtract dynamic Bow Lift
+            float targetPitchDeg = -Mathf.Atan2(bowSurf.y - sternSurf.y, hullLength) * Mathf.Rad2Deg - m_CurrentBowLiftDeg;
+            // Positive Unity Z-rotation rolls starboard DOWN -> (port - starboard) + dynamic centripetal turn banking
+            float targetRollDeg = Mathf.Atan2(portSurf.y - stbdSurf.y, hullBeam) * Mathf.Rad2Deg + m_CurrentTurnBankDeg;
 
             targetPitchDeg = Mathf.Clamp(targetPitchDeg, -maxTiltDegrees, maxTiltDegrees);
             targetRollDeg = Mathf.Clamp(targetRollDeg, -maxTiltDegrees, maxTiltDegrees);

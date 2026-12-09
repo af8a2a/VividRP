@@ -212,6 +212,18 @@ namespace VividRP.Runtime
         [Tooltip("Soft depth intersection fade range (meters) against hulls, rocks & water surface.")]
         public float spraySoftDepthRange = 0.45f;
 
+        [Header("Long-Range Kelvin Wake & Propeller Wash (Phase 6)")]
+        [Tooltip("Enable GPU analytical 19.47-degree Kelvin wake & 150m+ turbulent propeller wash ribbons for cruising vessels.")]
+        public bool enableKelvinWake = true;
+
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Global amplitude multiplier for long-range 19.47-degree Kelvin diverging & transverse waves.")]
+        public float kelvinWakeGlobalScale = 1.0f;
+
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Global intensity multiplier for turbulent centerline propeller whitewater wash.")]
+        public float propWashGlobalScale = 1.15f;
+
         [Header("Priority")]
         public int priority = 0;
 

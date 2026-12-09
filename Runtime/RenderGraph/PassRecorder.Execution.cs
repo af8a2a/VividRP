@@ -1946,15 +1946,15 @@ namespace VividRP.Runtime
 
             // Resolve shared imported RenderGraph handles for water subsystems while s_TextureImportCache is active
             // so Async Compute producer passes share the exact TextureHandles declared by ForwardRefractionPass.
+            TextureHandle oceanDispHandle = VividOceanSystem.IsActive && VividOceanSystem.DisplacementRTHandle != null
+                ? ImportTextureHandle(VividOceanSystem.DisplacementRTHandle)
+                : default;
+            TextureHandle oceanDerivHandle = VividOceanSystem.IsActive && VividOceanSystem.DerivativesRTHandle != null
+                ? ImportTextureHandle(VividOceanSystem.DerivativesRTHandle)
+                : default;
             BufferHandle oceanBuoyHandle = default;
             if (VividOceanSystem.HasPendingRenderGraphDispatch)
             {
-                TextureHandle oceanDispHandle = VividOceanSystem.DisplacementRTHandle != null
-                    ? ImportTextureHandle(VividOceanSystem.DisplacementRTHandle)
-                    : default;
-                TextureHandle oceanDerivHandle = VividOceanSystem.DerivativesRTHandle != null
-                    ? ImportTextureHandle(VividOceanSystem.DerivativesRTHandle)
-                    : default;
                 oceanBuoyHandle = VividOceanSystem.PendingBuoyancyGpuBuffer != null
                     ? ImportBufferHandle(VividOceanSystem.PendingBuoyancyGpuBuffer)
                     : default;
@@ -1966,14 +1966,12 @@ namespace VividRP.Runtime
                     enableAsyncCompute);
             }
 
-            TextureHandle shallowOutHandle = default;
+            TextureHandle shallowOutHandle = VividShallowWaterSystem.IsActive && VividShallowWaterSystem.OutputFieldRTHandle != null
+                ? ImportTextureHandle(VividShallowWaterSystem.OutputFieldRTHandle)
+                : default;
             bool hasPendingShallowWater = VividShallowWaterSystem.HasPendingRenderGraphDispatch;
             if (hasPendingShallowWater)
             {
-                shallowOutHandle = VividShallowWaterSystem.OutputFieldRTHandle != null
-                    ? ImportTextureHandle(VividShallowWaterSystem.OutputFieldRTHandle)
-                    : default;
-
                 var sdfFrameData = s_FrameData != null && s_FrameData.Contains<VividGlobalSdfFrameData>()
                     ? s_FrameData.Get<VividGlobalSdfFrameData>()
                     : null;
@@ -2006,6 +2004,13 @@ namespace VividRP.Runtime
             var accelerationStructureCache = s_RecordGraphAccelerationStructureCache;
             var recordedPreImageEffectGizmos = false;
             var frameResources = FrameResourceTable.GetOrCreate(s_FrameData);
+            TextureHandle pendingUnderwaterColorHandle = default;
+            TextureHandle pendingUnderwaterDepthHandle = default;
+            TextureHandle pendingUnderwaterOpaqueDepthHandle = default;
+            TextureHandle pendingUnderwaterDirShadowHandle = default;
+            int pendingUnderwaterWidth = 0;
+            int pendingUnderwaterHeight = 0;
+            bool hasPendingUnderwater = false;
 
             using (RenderPassProfilingUtility.RecordRenderGraphRecordPassesMarker.Auto())
             {
@@ -2016,6 +2021,30 @@ namespace VividRP.Runtime
                     using (markers.RecordGraphPrepareRenderGraph.Auto())
                     {
                         PrepareRenderGraphPass(pass);
+                    }
+
+                    if (hasPendingUnderwater && pass is ISceneColorBoundaryPass underwaterBoundaryPass)
+                    {
+                        var boundaryColorSource = underwaterBoundaryPass.GetSceneColorInput();
+                        TextureHandle targetColorHandle = (boundaryColorSource != null
+                            && textureCache.TryGetValue(boundaryColorSource, out var boundaryColorHandle)
+                            && boundaryColorHandle.IsValid())
+                            ? boundaryColorHandle
+                            : pendingUnderwaterColorHandle;
+
+                        VividOceanUnderwaterSystem.RecordRenderGraphPasses(
+                            renderGraph,
+                            s_FrameData,
+                            targetColorHandle,
+                            pendingUnderwaterDepthHandle,
+                            pendingUnderwaterOpaqueDepthHandle,
+                            pendingUnderwaterDirShadowHandle,
+                            oceanDispHandle,
+                            oceanDerivHandle,
+                            shallowOutHandle,
+                            pendingUnderwaterWidth,
+                            pendingUnderwaterHeight);
+                        hasPendingUnderwater = false;
                     }
 
                     if (frameResources != null
@@ -2169,7 +2198,45 @@ namespace VividRP.Runtime
                             bufferCache,
                             renderListCache,
                             accelerationStructureCache);
+
+                        if (unsafePass is RenderPass.Core.ForwardRefractionPass refractionPass
+                            && refractionPass.ColorTexture != null
+                            && refractionPass.DepthTexture != null
+                            && refractionPass.OpaqueDepthTexture != null
+                            && textureCache.TryGetValue(refractionPass.ColorTexture, out var refractionColorHandle)
+                            && textureCache.TryGetValue(refractionPass.DepthTexture, out var refractionDepthHandle)
+                            && textureCache.TryGetValue(refractionPass.OpaqueDepthTexture, out var refractionOpaqueDepthHandle))
+                        {
+                            TextureHandle refractionDirShadowHandle = default;
+                            if (refractionPass.DirectionalShadowTexture != null)
+                                textureCache.TryGetValue(refractionPass.DirectionalShadowTexture, out refractionDirShadowHandle);
+
+                            pendingUnderwaterColorHandle = refractionColorHandle;
+                            pendingUnderwaterDepthHandle = refractionDepthHandle;
+                            pendingUnderwaterOpaqueDepthHandle = refractionOpaqueDepthHandle;
+                            pendingUnderwaterDirShadowHandle = refractionDirShadowHandle;
+                            pendingUnderwaterWidth = refractionPass.ViewportWidth;
+                            pendingUnderwaterHeight = refractionPass.ViewportHeight;
+                            hasPendingUnderwater = true;
+                        }
                     }
+                }
+
+                if (hasPendingUnderwater)
+                {
+                    VividOceanUnderwaterSystem.RecordRenderGraphPasses(
+                        renderGraph,
+                        s_FrameData,
+                        pendingUnderwaterColorHandle,
+                        pendingUnderwaterDepthHandle,
+                        pendingUnderwaterOpaqueDepthHandle,
+                        pendingUnderwaterDirShadowHandle,
+                        oceanDispHandle,
+                        oceanDerivHandle,
+                        shallowOutHandle,
+                        pendingUnderwaterWidth,
+                        pendingUnderwaterHeight);
+                    hasPendingUnderwater = false;
                 }
 
                 if (hasPendingShallowWater)

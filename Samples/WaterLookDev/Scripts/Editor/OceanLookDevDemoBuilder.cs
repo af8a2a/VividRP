@@ -130,6 +130,8 @@ namespace VividRP.Samples.WaterLookDev.Editor
             oceanFft.foamDecayRate = 0.55f;
             oceanFft.foamScale = 1.05f;
             oceanFft.enableBuoyancyReadback = true;
+            oceanFft.enableUnderwaterOptics = true;
+            oceanFft.seaLevelY = 0.0f;
 
             // 2c. Phase 3 Coastal Patrol Vessel (AsyncGPUReadback Buoyancy + Sliding ShallowWater V-Wake Domain)
             var vesselGo = CreateCoastalVessel(
@@ -230,6 +232,35 @@ namespace VividRP.Samples.WaterLookDev.Editor
             var vol = Object.FindAnyObjectByType<Volume>();
             if (sun != null)
                 ApplySunsetLighting(sun, vol != null ? vol.sharedProfile : null);
+        }
+
+        [MenuItem("VividRP/Water/Ocean Camera Preset: Above-Water Horizon")]
+        public static void ApplyAboveWaterCameraPreset()
+        {
+            Camera cam = Camera.main;
+            if (cam == null) return;
+            cam.transform.position = new Vector3(0.0f, 5.2f, -14.0f);
+            cam.transform.LookAt(new Vector3(-2.5f, 1.2f, 45.0f), Vector3.up);
+        }
+
+        [MenuItem("VividRP/Water/Ocean Camera Preset: Half-Submerged Waterline")]
+        public static void ApplyHalfSubmergedCameraPreset()
+        {
+            Camera cam = Camera.main;
+            if (cam == null) return;
+            // Right at the ocean surface facing the patrol vessel, coastal reef & bright sky so the live FFT wave crest splits the lens
+            cam.transform.position = new Vector3(-3.0f, 0.06f, 2.5f);
+            cam.transform.LookAt(new Vector3(-11.0f, -0.15f, 24.5f), Vector3.up);
+        }
+
+        [MenuItem("VividRP/Water/Ocean Camera Preset: Underwater Reef & Snell Window")]
+        public static void ApplyUnderwaterSnellCameraPreset()
+        {
+            Camera cam = Camera.main;
+            if (cam == null) return;
+            // Submerged -3.8m beneath the coastal reef shelf, looking upward across the vessel keel & sandy shoal into Snell's Window & God Rays
+            cam.transform.position = new Vector3(-6.5f, -3.6f, 12.0f);
+            cam.transform.LookAt(new Vector3(-12.5f, 1.2f, 26.0f), Vector3.up);
         }
 
         public static void ApplyNoonLighting(Light sun, VolumeProfile profile)

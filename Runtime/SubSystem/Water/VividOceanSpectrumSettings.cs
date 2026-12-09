@@ -100,6 +100,62 @@ namespace VividRP.Runtime
         [Tooltip("Minimum dispatch cadence between buoyancy readbacks (2 = 30 Hz @ 60 FPS, halving PCIe copy overhead).")]
         public int buoyancyReadbackInterval = 2;
 
+        [Header("Underwater Optics & Meniscus (Phase 4)")]
+        [Tooltip("Enable physical underwater absorption, FFT-driven shadowed caustics, half-res volumetric God Rays, and half-submerged Meniscus waterline when camera approaches/dives below the ocean surface.")]
+        public bool enableUnderwaterOptics = true;
+
+        [Tooltip("World-space sea level height (Y, meters) matching VividOceanClipmapSurface.seaLevelY.")]
+        public float seaLevelY = 0.0f;
+
+        [Tooltip("Beer-Lambert spectral absorption coefficients per meter (R absorbs fastest, B penetrates deepest).")]
+        public Color underwaterAbsorptionRGB = new Color(0.28f, 0.075f, 0.036f, 1.0f);
+
+        [Range(0.1f, 3.0f)]
+        [Tooltip("Global multiplier on Beer-Lambert underwater absorption distance.")]
+        public float underwaterAbsorptionScale = 1.0f;
+
+        [Tooltip("Shallow/mid underwater turquoise-emerald in-scattering color.")]
+        public Color underwaterScatterColor = new Color(0.08f, 0.42f, 0.50f, 1.0f);
+
+        [Tooltip("Deep abyssal cobalt underwater in-scattering color.")]
+        public Color underwaterDeepColor = new Color(0.035f, 0.165f, 0.285f, 1.0f);
+
+        [Range(0.0f, 0.90f)]
+        [Tooltip("Henyey-Greenstein forward scattering anisotropy (higher = tighter solar glow & God Rays).")]
+        public float underwaterAnisotropy = 0.68f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Intensity of FFT-derivative shadowed caustics projected onto submerged seabeds, reefs & hulls.")]
+        public float underwaterCausticsStrength = 1.45f;
+
+        [Range(1.0f, 40.0f)]
+        [Tooltip("Exponential depth falloff (meters) for underwater FFT caustics.")]
+        public float underwaterCausticsDepthFade = 16.0f;
+
+        [Range(0.0f, 2.0f)]
+        [Tooltip("Chromatic RGB dispersion split for underwater caustics.")]
+        public float underwaterCausticsDispersion = 0.70f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Intensity of half-res volumetric underwater God Rays (crepuscular sunbeams).")]
+        public float underwaterGodRayIntensity = 1.25f;
+
+        [Range(6.0f, 48.0f)]
+        [Tooltip("Maximum raymarch distance (meters) for volumetric underwater God Rays.")]
+        public float underwaterGodRayMaxDistance = 26.0f;
+
+        [Range(8, 24)]
+        [Tooltip("Raymarch step count for half-res volumetric underwater God Rays.")]
+        public int underwaterGodRaySteps = 16;
+
+        [Range(0.01f, 0.12f)]
+        [Tooltip("Half-width (meters) of the curved camera-lens meniscus film across half-submerged wave crests.")]
+        public float underwaterMeniscusHalfWidth = 0.032f;
+
+        [Range(0.25f, 4.0f)]
+        [Tooltip("Above-water camera margin (meters above max wave crest) beyond which underwater passes are completely skipped.")]
+        public float underwaterActivationMargin = 1.5f;
+
         [Header("Priority")]
         public int priority = 0;
 

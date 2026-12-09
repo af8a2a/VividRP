@@ -168,6 +168,13 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_ClusterLog2SliceCount = LightGridPass.ClusterLog2SliceCount;
         private bool m_SupportsClusteredPunctual;
         private bool m_SupportsClusteredArea;
+
+        internal RenderGraphTexture ColorTexture => m_ColorTexture;
+        internal RenderGraphTexture DepthTexture => m_DepthTexture;
+        internal RenderGraphTexture OpaqueDepthTexture => m_OpaqueDepth;
+        internal RenderGraphTexture DirectionalShadowTexture => m_DirectionalShadowTexture;
+        internal int ViewportWidth => m_Width;
+        internal int ViewportHeight => m_Height;
         private bool m_SupportsClusteredProbes;
         private bool m_IsLogBaseBufferEnabled;
         private Vector4 m_SkyTextureParams;

@@ -95,7 +95,7 @@ Shader "VividRP/Material/Water/Ocean"
             Name "VividRefraction"
             Tags { "LightMode" = "VividRefraction" }
 
-            Cull Back
+            Cull Off
             ZWrite On
             ZTest LEqual
             Blend One Zero
@@ -543,7 +543,7 @@ Shader "VividRP/Material/Water/Ocean"
                 return o;
             }
 
-            float4 FragOcean(Varyings input) : SV_Target
+            float4 FragOcean(Varyings input, bool isFrontFace : SV_IsFrontFace) : SV_Target
             {
                 UNITY_SETUP_INSTANCE_ID(input);
 
@@ -690,6 +690,91 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 skyAmbient = EvaluateOceanSkyEnvironment(float3(0.0f, 1.0f, 0.0f), 0.92f, mainLightDirWS, mainLightRadiance);
                 float sunElevation = saturate(mainLightDirWS.y * 2.6f + 0.08f);
                 float3 clampedSunRad = min(mainLightRadiance, 4.5f.xxx);
+
+                // -----------------------------------------------------------------
+                // 3b. Underwater Underside: Physical Snell's Window & Total Internal Reflection (TIR)
+                // -----------------------------------------------------------------
+                if (!isFrontFace)
+                {
+                    float3 N_under = -N;
+                    float NdotV_under = max(dot(N_under, V), 1e-4f);
+
+                    // Snell's Law from water (n1 = ior ~ 1.333) to air (n2 = 1.0): critical angle = asin(1 / ior) ~ 48.6 deg
+                    float sinThetaI2 = max(1.0f - NdotV_under * NdotV_under, 0.0f);
+                    float sinThetaT2 = ior * ior * sinThetaI2;
+                    float tirFactor = smoothstep(0.90f, 1.02f, sinThetaT2);
+
+                    float F_under = 1.0f;
+                    float3 transmittedSkyPreExposed = 0.0f.xxx;
+                    if (sinThetaT2 < 1.015f)
+                    {
+                        float cosThetaT = sqrt(max(1.0f - min(sinThetaT2, 0.9995f), 1e-4f));
+                        float rs = (ior * NdotV_under - cosThetaT) / max(ior * NdotV_under + cosThetaT, 1e-5f);
+                        float rp = (NdotV_under - ior * cosThetaT) / max(NdotV_under + ior * cosThetaT, 1e-5f);
+                        F_under = saturate(max(0.5f * (rs * rs + rp * rp), tirFactor));
+
+                        // Refract underwater view ray (-V) out into air
+                        float3 refractedAir = refract(-V, N_under, ior);
+                        float3 airDir = (dot(refractedAir, refractedAir) > 1e-4f)
+                            ? normalize(refractedAir)
+                            : SafeNormalize(float3(-V.x, max(abs(V.y), 0.15f), -V.z));
+                        airDir.y = max(airDir.y, 0.02f);
+                        airDir = normalize(airDir);
+
+                        float3 refractedSky = EvaluateOceanSkyEnvironment(airDir, effectiveRoughness * 0.45f, mainLightDirWS, mainLightRadiance);
+
+                        // Brilliant refracted solar disc + shimmering wave-facet transmission corona inside Snell's Window
+                        float sunAlign = saturate(dot(airDir, mainLightDirWS));
+                        float sunTransmit = pow(sunAlign, 220.0f) * 6.5f + pow(sunAlign, 18.0f) * 0.72f;
+                        float3 transmittedLit = refractedSky * 1.15f + clampedSunRad * (sunTransmit * sunElevation);
+
+                        // Subtle physical dispersion tint right along the critical-angle Snell rim (red refracts slightly wider than blue)
+                        float rimBand = smoothstep(0.80f, 0.985f, sinThetaT2) * (1.0f - tirFactor);
+                        transmittedLit *= lerp(float3(1.0f, 1.0f, 1.0f), float3(1.12f, 1.03f, 0.88f), rimBand * 0.65f);
+                        transmittedSkyPreExposed = VividApplyPreExposure(transmittedLit);
+                    }
+
+                    // Total Internal Reflection (TIR) outside Snell's Window: mirrors submerged reef & deep turquoise-cobalt water
+                    float3 R_under = reflect(-V, N_under);
+                    float downBias = saturate(-R_under.y * 1.5f + 0.25f);
+                    float3 tirDeepBase = lerp(_ScatterColor.rgb * 0.85f, _DeepScatterColor.rgb * 0.55f, downBias)
+                        * (skyAmbient * 0.65f + clampedSunRad * (0.28f * sunElevation));
+                    // Subtle upward backlit wave-crest glow seen from below
+                    float crestGlow = pow(saturate(dot(V, -mainLightDirWS) * 0.5f + 0.5f), 2.5f) * sunElevation;
+                    tirDeepBase += _CrestScatterColor.rgb * clampedSunRad * (0.22f * crestGlow * _ScatterStrength);
+                    float3 tirPreExposed = VividApplyPreExposure(tirDeepBase);
+
+                    // Subtle underwater screen-space reflection of submerged reef/hull on the liquid-mirror underside
+                    if (_SSRStrength > 1e-3f && camDist < 45.0f)
+                    {
+                        float3 reflSampleWS = input.positionWS + R_under * min(camDist * 0.65f, 12.0f);
+                        float dummyUnderZ;
+                        float2 underReflUV = OceanWorldToScreenUV(reflSampleWS, dummyUnderZ);
+                        float edgeMask = smoothstep(0.0f, 0.08f, underReflUV.x) * smoothstep(0.0f, 0.08f, 1.0f - underReflUV.x)
+                                       * smoothstep(0.0f, 0.08f, underReflUV.y) * smoothstep(0.0f, 0.08f, 1.0f - underReflUV.y);
+                        if (edgeMask > 1e-3f)
+                        {
+                            float reflDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, underReflUV, 0).r;
+                            if (reflDepth != UNITY_RAW_FAR_CLIP_VALUE)
+                            {
+                                float3 reflScene = max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, underReflUV, 1.5f).rgb, 0.0f.xxx);
+                                tirPreExposed = lerp(tirPreExposed, reflScene * _ShallowColor.rgb, edgeMask * 0.35f * saturate(_SSRStrength));
+                            }
+                        }
+                    }
+
+                    // Surface foam viewed from underneath appears as frothy backlit translucent bubbles occluding sky transmission
+                    float underFoam = saturate(wave.whitecapMask * _WhitecapIntensity + localWakeFoam * 0.85f);
+                    float3 underFinal = lerp(transmittedSkyPreExposed, tirPreExposed, F_under);
+                    if (underFoam > 1e-3f)
+                    {
+                        float3 foamFromBelow = VividApplyPreExposure(_FoamColor.rgb * (clampedSunRad * (0.32f * sunElevation) + skyAmbient * 0.25f) * float3(0.68f, 0.86f, 0.90f));
+                        underFinal = lerp(underFinal, foamFromBelow, saturate(underFoam * 0.72f));
+                    }
+
+                    // Do NOT apply above-water aerial perspective; VividOceanUnderwaterSystem shades the underwater medium up to this surface.
+                    return float4(max(underFinal, 0.0f.xxx), 1.0f);
+                }
 
                 // -----------------------------------------------------------------
                 // 4. Deep-Ocean Volume Scatter + Backlit Wave-Crest SSS

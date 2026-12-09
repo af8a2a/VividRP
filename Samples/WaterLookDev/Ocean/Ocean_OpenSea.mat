@@ -55,6 +55,9 @@ Material:
     - _ScatterPower: 4.2
     - _ScatterStrength: 1.15
     - _ShallowTransitionDepth: 5.8
+    - _ShoalingDepth: 4.2
+    - _ShoalingNormalDamp: 0.58
+    - _ShoalingSurfBoost: 0.85
     - _ShoreSurfDepth: 1.15
     - _ShoreSurfIntensity: 0.78
     - _ShoreSurfSpeed: 1.85

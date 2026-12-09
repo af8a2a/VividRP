@@ -78,10 +78,10 @@ namespace VividRP.Samples.WaterLookDev.Editor
             islandGo.AddComponent<MeshFilter>().sharedMesh = islandMesh;
             islandGo.AddComponent<MeshRenderer>().sharedMaterial = matSand;
 
-            // Sculpted basalt sea stacks & coastal cliff spires (showcase SSR, shoreline surf & foreground rejection)
-            CreateSeaStack(env.transform, "SeaStack_MainCliff", seaStackMesh, new Vector3(-24.0f, 3.2f, 38.0f), new Vector3(10.5f, 11.5f, 9.2f), 12.0f, matRock);
-            CreateSeaStack(env.transform, "SeaStack_OutcropWest", seaStackMesh, new Vector3(-11.5f, 0.9f, 24.5f), new Vector3(4.2f, 5.2f, 3.8f), 64.0f, matRock);
-            CreateSeaStack(env.transform, "SeaStack_ReefSpireEast", seaStackMesh, new Vector3(16.5f, 1.2f, 44.0f), new Vector3(5.8f, 7.6f, 5.2f), 135.0f, matRock);
+            // Sculpted basalt sea stacks & coastal cliff spires (showcase SSR, shoreline surf, shoaling & crashing reef spray)
+            CreateSeaStack(env.transform, "SeaStack_MainCliff", seaStackMesh, new Vector3(-24.0f, 3.2f, 38.0f), new Vector3(10.5f, 11.5f, 9.2f), 12.0f, matRock, addReefSpray: true, sprayRadius: 7.5f, sprayIntensity: 1.25f);
+            CreateSeaStack(env.transform, "SeaStack_OutcropWest", seaStackMesh, new Vector3(-11.5f, 0.9f, 24.5f), new Vector3(4.2f, 5.2f, 3.8f), 64.0f, matRock, addReefSpray: true, sprayRadius: 3.6f, sprayIntensity: 1.15f);
+            CreateSeaStack(env.transform, "SeaStack_ReefSpireEast", seaStackMesh, new Vector3(16.5f, 1.2f, 44.0f), new Vector3(5.8f, 7.6f, 5.2f), 135.0f, matRock, addReefSpray: true, sprayRadius: 4.5f, sprayIntensity: 1.20f);
             CreateSeaStack(env.transform, "SeaStack_FarArch", seaStackMesh, new Vector3(42.0f, 3.5f, 95.0f), new Vector3(15.5f, 15.0f, 12.5f), 218.0f, matRock);
 
             // Coastal red shrine beacon on the west outcrop (strong warm color cue for SSR & wave refraction)
@@ -304,7 +304,16 @@ namespace VividRP.Samples.WaterLookDev.Editor
         }
 
         private static void CreateSeaStack(
-            Transform parent, string name, Mesh rockMesh, Vector3 pos, Vector3 scale, float yawDeg, Material mat)
+            Transform parent,
+            string name,
+            Mesh rockMesh,
+            Vector3 pos,
+            Vector3 scale,
+            float yawDeg,
+            Material mat,
+            bool addReefSpray = false,
+            float sprayRadius = 4.0f,
+            float sprayIntensity = 1.0f)
         {
             var go = new GameObject(name);
             go.transform.SetParent(parent, false);
@@ -313,6 +322,15 @@ namespace VividRP.Samples.WaterLookDev.Editor
             go.transform.rotation = Quaternion.Euler(3.0f, yawDeg, -2.5f);
             go.AddComponent<MeshFilter>().sharedMesh = rockMesh;
             go.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+            if (addReefSpray)
+            {
+                var emitter = go.AddComponent<VividOceanSprayEmitter>();
+                emitter.kind = VividOceanSprayEmitterKind.ReefCrash;
+                emitter.radius = sprayRadius;
+                emitter.intensity = sprayIntensity;
+                emitter.surfaceYOffset = 0.0f;
+            }
         }
 
         private static Mesh CreateOrUpdateBasaltSpireMesh(string assetPath)

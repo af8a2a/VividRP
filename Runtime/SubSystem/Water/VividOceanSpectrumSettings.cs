@@ -156,6 +156,62 @@ namespace VividRP.Runtime
         [Tooltip("Above-water camera margin (meters above max wave crest) beyond which underwater passes are completely skipped.")]
         public float underwaterActivationMargin = 1.5f;
 
+        [Header("GPU Ocean Spray & Breaking Surf (Phase 5)")]
+        [Tooltip("Enable pure GPU zero-GC ocean spray particles (FFT breaking crests, vessel bow wave-slam & GlobalSDF reef crash).")]
+        public bool enableOceanSpray = true;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Master multiplier on ocean spray emission rate across all sources.")]
+        public float sprayGlobalIntensity = 1.0f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Emission weight for deep-sea breaking wave crest spindrift (driven by FFT Jacobian).")]
+        public float sprayCrestRate = 1.15f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Emission weight for vessel bow wave-slam & hull cut spray sheets.")]
+        public float sprayBowRate = 1.65f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Emission weight for coastal reef & sea-stack crashing surf plumes (GlobalSDF + emitters).")]
+        public float sprayReefRate = 1.45f;
+
+        [Range(0.25f, 1.25f)]
+        [Tooltip("FFT Jacobian folding determinant threshold below which breaking wave crests emit spindrift.")]
+        public float sprayCrestJacobianThreshold = 0.82f;
+
+        [Range(18.0f, 140.0f)]
+        [Tooltip("Maximum camera-centered radius (meters) for deep-sea breaking crest spray probes.")]
+        public float sprayEmissionRange = 85.0f;
+
+        [Range(0.2f, 3.0f)]
+        [Tooltip("Base billboard diameter (meters) of ocean spray mist particles.")]
+        public float sprayParticleSize = 0.58f;
+
+        [Range(0.35f, 3.5f)]
+        [Tooltip("Minimum lifetime of spray particles (seconds).")]
+        public float sprayLifetimeMin = 0.65f;
+
+        [Range(0.6f, 5.0f)]
+        [Tooltip("Maximum lifetime of spray particles (seconds).")]
+        public float sprayLifetimeMax = 1.55f;
+
+        [Range(1.0f, 18.0f)]
+        [Tooltip("Gravity acceleration acting on ballistic spray droplets (m/s^2).")]
+        public float sprayGravity = 7.2f;
+
+        [Range(0.1f, 6.0f)]
+        [Tooltip("Aerodynamic drag coupling spray velocity toward VividGlobalWind.")]
+        public float sprayWindDrag = 1.55f;
+
+        [Range(0.05f, 1.5f)]
+        [Tooltip("Global opacity scale of rendered ocean spray mist.")]
+        public float sprayOpacity = 0.24f;
+
+        [Range(0.08f, 2.5f)]
+        [Tooltip("Soft depth intersection fade range (meters) against hulls, rocks & water surface.")]
+        public float spraySoftDepthRange = 0.45f;
+
         [Header("Priority")]
         public int priority = 0;
 

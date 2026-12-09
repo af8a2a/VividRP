@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace VividRP.Runtime
@@ -90,14 +91,17 @@ namespace VividRP.Runtime
 
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
         private static readonly int WaveChoppinessId = Shader.PropertyToID("_WaveChoppiness");
+        private static readonly List<VividOceanBuoyancyBody> s_ActiveBodies = new(8);
         private static int s_ActiveBodyCount;
 
         public static int ActiveBodyCount => s_ActiveBodyCount;
         public static bool HasActiveBodies => s_ActiveBodyCount > 0;
+        internal static List<VividOceanBuoyancyBody> ActiveBodies => s_ActiveBodies;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticCounters()
         {
+            s_ActiveBodies.Clear();
             s_ActiveBodyCount = 0;
         }
 
@@ -120,14 +124,43 @@ namespace VividRP.Runtime
 
         private void OnEnable()
         {
-            s_ActiveBodyCount++;
+            if (!s_ActiveBodies.Contains(this))
+                s_ActiveBodies.Add(this);
+            s_ActiveBodyCount = s_ActiveBodies.Count;
             InitializeStateFromTransform();
         }
 
         private void OnDisable()
         {
-            if (s_ActiveBodyCount > 0)
-                s_ActiveBodyCount--;
+            s_ActiveBodies.Remove(this);
+            s_ActiveBodyCount = s_ActiveBodies.Count;
+        }
+
+        /// <summary>
+        /// Computes zero-GC world-space bow spray emission state (position, forward, velocity, slam intensity)
+        /// for <see cref="VividOceanSpraySystem"/>. Works in both Play Mode and Edit Mode lookdev previews.
+        /// </summary>
+        internal void GetBowSprayEmitterState(
+            out Vector3 bowPosWS,
+            out Vector3 forwardWS,
+            out Vector3 velWS,
+            out float slamIntensity,
+            out float spawnRadius)
+        {
+            Transform tr = transform;
+            Vector3 fwd = tr.forward;
+            fwd.y = 0.0f;
+            float fwdSq = fwd.sqrMagnitude;
+            forwardWS = fwdSq > 1e-4f ? (fwd / Mathf.Sqrt(fwdSq)) : Vector3.forward;
+
+            bowPosWS = tr.position + forwardWS * (pontoonHalfLength * 0.92f) + Vector3.up * 0.15f;
+            float speed = enableAutopilotCruise ? Mathf.Max(cruiseSpeed, 0.0f) : 2.5f;
+            velWS = forwardWS * speed;
+
+            float heaveSlam = Mathf.Clamp01(Mathf.Max(-m_HeaveVelocity, 0.0f) * 0.45f);
+            float speedFactor = Mathf.Clamp01(speed / 4.0f);
+            slamIntensity = Mathf.Clamp(0.45f + speedFactor * 0.75f + heaveSlam * 0.95f, 0.0f, 2.2f);
+            spawnRadius = Mathf.Max(pontoonHalfBeam * 0.85f, 0.55f);
         }
 
         private void Update()

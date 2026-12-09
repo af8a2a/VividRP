@@ -204,7 +204,7 @@ MonoBehaviour:
     m_Value: 0
   exposureCompensation:
     m_OverrideState: 1
-    m_Value: 0.7
+    m_Value: 0.72
   exposureMeteringMask:
     m_OverrideState: 1
     m_Value: {fileID: 0}

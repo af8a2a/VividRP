@@ -11,6 +11,12 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/Water/OceanUnderwater.shader")]
         public Shader OceanUnderwaterShader;
 
+        [VividResourcePath("Shaders/Core/Private/Water/OceanSpraySim.compute")]
+        public ComputeShader OceanSpraySimCompute;
+
+        [VividResourcePath("Shaders/Core/Private/Water/OceanSprayParticle.shader")]
+        public Shader OceanSprayParticleShader;
+
         internal static ComputeShader ResolveOceanFftSpectrumCompute()
         {
             return PipelineResourceManager.Get<VividOceanResources>()?.OceanFftSpectrumCompute;
@@ -20,6 +26,17 @@ namespace VividRP.Runtime
         {
             Shader shader = PipelineResourceManager.Get<VividOceanResources>()?.OceanUnderwaterShader;
             return shader != null ? shader : Shader.Find("Hidden/VividRP/OceanUnderwater");
+        }
+
+        internal static ComputeShader ResolveOceanSpraySimCompute()
+        {
+            return PipelineResourceManager.Get<VividOceanResources>()?.OceanSpraySimCompute;
+        }
+
+        internal static Shader ResolveOceanSprayParticleShader()
+        {
+            Shader shader = PipelineResourceManager.Get<VividOceanResources>()?.OceanSprayParticleShader;
+            return shader != null ? shader : Shader.Find("Hidden/VividRP/OceanSprayParticle");
         }
     }
 }

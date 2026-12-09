@@ -1,0 +1,433 @@
+// VividRP Phase 5: Pure GPU Zero-GC Ocean Spray & Breaking Surf Particle Simulation
+//   - Kernel 0 (InitOceanSprayCS):                Initializes fixed-size particle ring pool & indirect args.
+//   - Kernel 1 (ResetSprayIndirectArgsCS):        Resets compacted alive instance count to 0 each frame.
+//   - Kernel 2 (EmitOceanSprayCS):                Three physical GPU emission sources:
+//                                                   (0) FFT Jacobian breaking wave crests (spindrift)
+//                                                   (1) Vessel bow wave-slam & hull cut emitters
+//                                                   (2) GlobalSDF coastal reef/sea-stack wave crash (+ coastal emitters)
+//   - Kernel 3 (SimulateAndCompactOceanSprayCS):  Integrates VividWindSystem aerodynamic drag + gravity,
+//                                                 re-entry culling, and compacts alive indices for DrawProceduralIndirect.
+
+#pragma kernel InitOceanSprayCS
+#pragma kernel ResetSprayIndirectArgsCS
+#pragma kernel EmitOceanSprayCS
+#pragma kernel SimulateAndCompactOceanSprayCS
+#pragma use_dxc
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+
+#define SPRAY_MAX_EMITTERS 16u
+#define SPRAY_KIND_CREST   0.0f
+#define SPRAY_KIND_BOW     1.0f
+#define SPRAY_KIND_REEF    2.0f
+
+// 64 bytes (4 x float4) - GPU-resident particle state
+struct OceanSprayParticle
+{
+    float4 posAndAge;     // (worldPos.xyz, ageSeconds; < 0 = dead)
+    float4 velAndMaxAge;  // (velWS.xyz, maxAgeSeconds)
+    float4 sizeSeedKind;  // (baseSizeMeters, seed01, kind, opacityScale)
+    float4 spinAndDensity;// (spinAngleRad, spinVelRad, density, expansionRate)
+};
+
+// 48 bytes (3 x float4) - byte-identical mirror of VividOceanSprayEmitterGpuData
+struct VividOceanSprayEmitterData
+{
+    float4 posAndRadius;    // (worldPos.xyz, spawnRadiusMeters)
+    float4 velAndIntensity; // (velWS.xyz, spawnIntensity)
+    float4 forwardAndKind;  // (forwardWS.xyz, kind: 1=Bow, 2=Reef)
+};
+
+RWStructuredBuffer<OceanSprayParticle> _SprayParticles;
+RWStructuredBuffer<uint> _SprayAliveIndices;
+RWStructuredBuffer<uint> _SprayIndirectArgs;   // [0]=6 verts, [1]=aliveCount, [2]=0, [3]=0
+RWStructuredBuffer<uint> _SprayCursorBuffer;   // [0]=monotonic atomic ring cursor
+StructuredBuffer<VividOceanSprayEmitterData> _SprayEmitters;
+
+Texture2DArray<float4> _SprayOceanDisplacement;
+Texture2DArray<float4> _SprayOceanDerivatives;
+
+uint4  _SprayCounts;           // (maxParticles, emitterCount, frameSeed, hasFft)
+float4 _SpraySimParams;        // (dt, simTime, seaLevelY, gravity)
+float4 _SprayWindAndDrag;      // (windDirX, windDirZ, windSpeed, airDrag)
+float4 _SprayOceanPatchSizes;  // (L0, L1, L2, L3)
+float4 _SprayOceanParams;      // (choppiness, cascadeCount, amplitudeScale, crestJacobianThreshold)
+float4 _SprayCameraAndRange;   // (camPos.xyz, emissionRadiusMeters)
+float4 _SprayRates;            // (crestEmitRate, bowEmitRate, reefEmitRate, hasGlobalSdf)
+float4 _SpraySizeAndLife;      // (baseSizeMeters, lifeMin, lifeMax, globalIntensity)
+
+uint SprayHash(uint x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float SprayRand01(inout uint state)
+{
+    state = SprayHash(state);
+    return (float)(state & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+float3 SprayWindTurbulence(float3 p, float t)
+{
+    float3 a = p * 0.14f + float3(t * 1.15f, t * 0.65f, -t * 0.92f);
+    float3 b = p * 0.31f + float3(-t * 0.88f, t * 1.37f, t * 0.74f);
+    return float3(
+        sin(a.y + cos(a.z)) + 0.5f * cos(b.z - sin(b.y)),
+        0.35f * sin(a.z + cos(a.x)) + 0.25f * cos(b.x),
+        cos(a.x - sin(a.y)) + 0.5f * sin(b.y + cos(b.x)));
+}
+
+void SampleOceanCrestState(
+    float2 worldXZ,
+    out float3 dispWS,
+    out float jacobian,
+    out float foam)
+{
+    dispWS = 0.0f.xxx;
+    jacobian = 1.0f;
+    foam = 0.0f;
+
+    if (_SprayCounts.w == 0u)
+        return;
+
+    float L0 = max(_SprayOceanPatchSizes.x, 1.0f);
+    float L1 = max(_SprayOceanPatchSizes.y, 1.0f);
+    float L2 = max(_SprayOceanPatchSizes.z, 1.0f);
+    float lambda = max(_SprayOceanParams.x, 0.0f);
+    float ampScale = max(_SprayOceanParams.z, 0.0f);
+
+    float4 d0 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L0, 0.0f), 0.0f);
+    float4 d1 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L1, 1.0f), 0.0f);
+    float4 d2 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L2, 2.0f), 0.0f);
+
+    dispWS = float3(
+        (d0.x + d1.x + d2.x) * lambda,
+        (d0.y + d1.y + d2.y),
+        (d0.z + d1.z + d2.z) * lambda) * ampScale;
+
+    float4 g1 = _SprayOceanDerivatives.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L1, 1.0f), 0.0f);
+    float4 g2 = _SprayOceanDerivatives.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L2, 2.0f), 0.0f);
+
+    float dDxDx = (g1.z + g2.z) * (lambda * ampScale);
+    float dDzDz = (g1.w + g2.w) * (lambda * ampScale);
+    jacobian = (1.0f + dDxDx) * (1.0f + dDzDz);
+    foam = max(d0.a, max(d1.a, d2.a));
+}
+
+void SpawnSprayParticle(
+    float3 posWS,
+    float3 velWS,
+    float baseSize,
+    float maxAge,
+    float kind,
+    float opacityScale,
+    float expansionRate,
+    inout uint rng)
+{
+    uint maxCount = max(_SprayCounts.x, 1u);
+    uint slot = 0u;
+    InterlockedAdd(_SprayCursorBuffer[0], 1u, slot);
+    uint idx = slot % maxCount;
+
+    OceanSprayParticle p;
+    p.posAndAge = float4(posWS, 0.0f);
+    p.velAndMaxAge = float4(velWS, maxAge);
+    p.sizeSeedKind = float4(baseSize, SprayRand01(rng), kind, opacityScale);
+    p.spinAndDensity = float4(
+        SprayRand01(rng) * 6.2831853f,
+        (SprayRand01(rng) - 0.5f) * 2.4f,
+        0.75f + 0.5f * SprayRand01(rng),
+        expansionRate);
+    _SprayParticles[idx] = p;
+}
+
+[numthreads(64, 1, 1)]
+void InitOceanSprayCS(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx == 0u)
+    {
+        _SprayCursorBuffer[0] = 0u;
+        _SprayIndirectArgs[0] = 6u;
+        _SprayIndirectArgs[1] = 0u;
+        _SprayIndirectArgs[2] = 0u;
+        _SprayIndirectArgs[3] = 0u;
+    }
+
+    if (idx >= _SprayCounts.x)
+        return;
+
+    OceanSprayParticle dead;
+    dead.posAndAge = float4(0.0f, -1000.0f, 0.0f, -1.0f);
+    dead.velAndMaxAge = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    dead.sizeSeedKind = float4(0.5f, 0.0f, 0.0f, 0.0f);
+    dead.spinAndDensity = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    _SprayParticles[idx] = dead;
+}
+
+[numthreads(1, 1, 1)]
+void ResetSprayIndirectArgsCS(uint3 id : SV_DispatchThreadID)
+{
+    _SprayIndirectArgs[0] = 6u; // 2 triangles (6 verts) per particle billboard instance
+    _SprayIndirectArgs[1] = 0u; // compacted alive instance count populated by SimulateAndCompactOceanSprayCS
+    _SprayIndirectArgs[2] = 0u;
+    _SprayIndirectArgs[3] = 0u;
+}
+
+// Dispatched as (16, 1, 1) -> 1024 candidate probe threads per frame (< 0.01 ms)
+[numthreads(64, 1, 1)]
+void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
+{
+    uint tid = id.x;
+    float dt = _SpraySimParams.x;
+    if (dt <= 1e-6f || _SpraySizeAndLife.w <= 1e-4f)
+        return;
+
+    uint rng = SprayHash(tid * 747796405u ^ (_SprayCounts.z * 2891336453u + 1337u));
+    float seaLevelY = _SpraySimParams.z;
+    float2 windDir = _SprayWindAndDrag.xy;
+    float windSpeed = max(_SprayWindAndDrag.z, 0.0f);
+    float baseSize = max(_SpraySizeAndLife.x, 0.15f);
+    float lifeMin = max(_SpraySizeAndLife.y, 0.25f);
+    float lifeMax = max(_SpraySizeAndLife.z, lifeMin + 0.15f);
+    float globalIntensity = _SpraySizeAndLife.w;
+
+    // -----------------------------------------------------------------
+    // Source A (Threads 0..255): Explicit Vessel Bow Slam & Coastal Reef Emitters
+    // -----------------------------------------------------------------
+    uint emitterCount = min(_SprayCounts.y, SPRAY_MAX_EMITTERS);
+    if (tid < 256u)
+    {
+        if (emitterCount == 0u)
+            return;
+
+        uint threadsPerEmitter = max(256u / emitterCount, 1u);
+        uint emitterIdx = tid / threadsPerEmitter;
+        if (emitterIdx >= emitterCount)
+            return;
+
+        VividOceanSprayEmitterData em = _SprayEmitters[emitterIdx];
+        float intensity = em.velAndIntensity.w * globalIntensity;
+        if (intensity <= 1e-3f)
+            return;
+
+        bool isBow = (em.forwardAndKind.w < 1.5f);
+        float rateScale = isBow ? _SprayRates.y : _SprayRates.z;
+        // Scale emission probability by dt so spawn rate is framerate-independent and airy (no over-dense stacking)
+        float prob = saturate(intensity * rateScale * dt * (isBow ? 0.45f : 0.36f));
+        if (SprayRand01(rng) > prob)
+            return;
+
+        float3 fwd = normalize(float3(em.forwardAndKind.x, 0.0f, em.forwardAndKind.z) + float3(0.0f, 0.0f, 1e-5f));
+        float3 right = float3(fwd.z, 0.0f, -fwd.x);
+        float radius = max(em.posAndRadius.w, 0.25f);
+
+        float3 dispWS;
+        float jacobian;
+        float foam;
+        SampleOceanCrestState(em.posAndRadius.xz, dispWS, jacobian, foam);
+
+        if (isBow)
+        {
+            // Vessel Bow Wave-Slam & Hull Cut Spray: dual port/starboard parabolic V-fan sheets
+            float sideSign = (SprayRand01(rng) < 0.5f) ? -1.0f : 1.0f;
+            float alongBow = (SprayRand01(rng) - 0.35f) * radius * 1.4f;
+            float lateralSpread = (0.35f + 0.65f * SprayRand01(rng)) * radius;
+
+            float3 spawnPos = float3(
+                em.posAndRadius.x,
+                max(em.posAndRadius.y, seaLevelY + dispWS.y - 0.10f),
+                em.posAndRadius.z)
+                + fwd * alongBow
+                + right * (sideSign * lateralSpread)
+                + float3(0.0f, 0.12f + 0.28f * SprayRand01(rng), 0.0f);
+
+            float hullSpeed = length(em.velAndIntensity.xz);
+            float outSpeed = (1.5f + 2.3f * SprayRand01(rng)) * (0.65f + 0.14f * hullSpeed) * saturate(0.6f + 0.4f * intensity);
+            float upSpeed = (1.35f + 2.15f * SprayRand01(rng)) * saturate(0.65f + 0.35f * intensity);
+
+            float3 spawnVel = em.velAndIntensity.xyz * 0.40f
+                + right * (sideSign * outSpeed)
+                + fwd * (0.35f + 0.75f * SprayRand01(rng))
+                + float3(0.0f, upSpeed, 0.0f)
+                + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.22f);
+
+            float pSize = baseSize * (0.55f + 0.75f * SprayRand01(rng));
+            float pLife = lerp(lifeMin * 0.72f, lifeMax * 0.78f, SprayRand01(rng));
+            SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_BOW, 0.85f, 1.65f, rng);
+        }
+        else
+        {
+            // Coastal Reef / Sea Stack Surf Crash Plume
+            float angle = SprayRand01(rng) * 6.2831853f;
+            float2 radialDir = float2(cos(angle), sin(angle));
+            float ringDist = radius * (0.82f + 0.30f * SprayRand01(rng));
+            float2 probeXZ = em.posAndRadius.xz + radialDir * ringDist;
+
+            float3 localDisp;
+            float localJ;
+            float localFoam;
+            SampleOceanCrestState(probeXZ, localDisp, localJ, localFoam);
+
+            // Surge-modulated breaking crash: bursts strongest when swell crest rises against the rock
+            float surge = saturate((localDisp.y + 0.28f) * 1.45f + localFoam * 0.65f);
+            if (SprayRand01(rng) > saturate(0.30f + 0.70f * surge))
+                return;
+
+            float3 spawnPos = float3(probeXZ.x, seaLevelY + max(localDisp.y, -0.15f) + 0.15f, probeXZ.y);
+            float outSpeed = (1.1f + 2.0f * SprayRand01(rng)) * (0.65f + 0.55f * surge);
+            float upSpeed = (1.8f + 2.9f * SprayRand01(rng)) * (0.55f + 0.65f * surge);
+            float3 spawnVel = float3(radialDir.x * outSpeed, upSpeed, radialDir.y * outSpeed)
+                + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.28f);
+
+            float pSize = baseSize * (0.85f + 0.95f * SprayRand01(rng));
+            float pLife = lerp(lifeMin * 0.85f, lifeMax * 0.95f, SprayRand01(rng));
+            SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_REEF, 0.78f, 1.95f, rng);
+        }
+        return;
+    }
+
+    // -----------------------------------------------------------------
+    // Source B (Threads 256..1023): FFT Breaking Wave Crests (Spindrift) + GlobalSDF Reef Crash
+    // -----------------------------------------------------------------
+    float maxRange = max(_SprayCameraAndRange.w, 12.0f);
+    float rNorm = sqrt(SprayRand01(rng));
+    float theta = SprayRand01(rng) * 6.2831853f;
+    float dist = lerp(2.5f, maxRange, rNorm);
+    float2 probeXZ = _SprayCameraAndRange.xz + float2(cos(theta), sin(theta)) * dist;
+
+    float3 dispWS;
+    float jacobian;
+    float foam;
+    SampleOceanCrestState(probeXZ, dispWS, jacobian, foam);
+
+    float3 surfPosWS = float3(probeXZ.x + dispWS.x, seaLevelY + dispWS.y, probeXZ.y + dispWS.z);
+
+    // Check GlobalSDF Reef Crash first when GlobalSDF is active in the scene
+    if (_SprayRates.w > 0.5f && _SprayRates.z > 1e-3f && dist < 65.0f)
+    {
+        float sdfDist = 0.0f;
+        uint sdfLevel = 0u;
+        float3 sdfProbe = float3(surfPosWS.x, seaLevelY + 0.18f, surfPosWS.z);
+        if (VividGlobalSdfTrySample(sdfProbe, sdfDist, sdfLevel))
+        {
+            if (sdfDist > 0.02f && sdfDist < 1.35f && dispWS.y > -0.10f)
+            {
+                float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 2.2f * saturate(1.0f - sdfDist / 1.35f));
+                if (SprayRand01(rng) <= crashProb)
+                {
+                    // Estimate outward rock normal from GlobalSDF gradient
+                    float dX = sdfDist, dZ = sdfDist;
+                    uint tmpLvl = 0u;
+                    VividGlobalSdfTrySample(sdfProbe + float3(0.35f, 0.0f, 0.0f), dX, tmpLvl);
+                    VividGlobalSdfTrySample(sdfProbe + float3(0.0f, 0.0f, 0.35f), dZ, tmpLvl);
+                    float2 outXZ = normalize(float2(dX - sdfDist, dZ - sdfDist) + float2(1e-4f, 0.0f));
+
+                    float upSpeed = 2.4f + 3.4f * SprayRand01(rng);
+                    float outSpeed = 1.4f + 2.0f * SprayRand01(rng);
+                    float3 velWS = float3(outXZ.x * outSpeed, upSpeed, outXZ.y * outSpeed)
+                        + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.25f);
+                    float pSize = baseSize * (1.1f + 1.0f * SprayRand01(rng));
+                    float pLife = lerp(lifeMin, lifeMax * 1.1f, SprayRand01(rng));
+                    SpawnSprayParticle(surfPosWS + float3(0.0f, 0.22f, 0.0f), velWS, pSize, pLife, SPRAY_KIND_REEF, 0.85f, 2.5f, rng);
+                    return;
+                }
+            }
+        }
+    }
+
+    // FFT Jacobian Breaking Wave Crest Spindrift
+    float crestRate = _SprayRates.x * globalIntensity;
+    if (crestRate <= 1e-3f)
+        return;
+
+    float jThresh = _SprayOceanParams.w;
+    float foldStrength = saturate((jThresh - jacobian) / max(jThresh, 0.15f));
+    float crestEnergy = max(foldStrength, saturate((foam - 0.32f) * 1.35f)) * saturate((dispWS.y + 0.05f) * 1.5f + 0.35f);
+    if (crestEnergy <= 0.12f)
+        return;
+
+    float windFactor = saturate((windSpeed - 2.0f) * 0.10f + 0.35f);
+    float spawnProb = saturate(crestEnergy * windFactor * crestRate * dt * 1.85f);
+    if (SprayRand01(rng) > spawnProb)
+        return;
+
+    float3 spinVel = float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (0.42f + 0.32f * SprayRand01(rng)))
+        + float3((SprayRand01(rng) - 0.5f) * 1.4f, 1.35f + 2.15f * crestEnergy * SprayRand01(rng), (SprayRand01(rng) - 0.5f) * 1.4f);
+
+    float pSize = baseSize * (0.95f + 1.15f * SprayRand01(rng));
+    float pLife = lerp(lifeMin, lifeMax, SprayRand01(rng));
+    SpawnSprayParticle(surfPosWS + float3(0.0f, 0.15f, 0.0f), spinVel, pSize, pLife, SPRAY_KIND_CREST, 0.62f, 2.8f, rng);
+}
+
+[numthreads(64, 1, 1)]
+void SimulateAndCompactOceanSprayCS(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _SprayCounts.x)
+        return;
+
+    OceanSprayParticle p = _SprayParticles[idx];
+    float age = p.posAndAge.w;
+    float maxAge = p.velAndMaxAge.w;
+    if (age < 0.0f || age >= maxAge)
+        return;
+
+    float dt = _SpraySimParams.x;
+    float simTime = _SpraySimParams.y;
+    float seaLevelY = _SpraySimParams.z;
+    float gravity = _SpraySimParams.w;
+
+    age += dt;
+    if (age >= maxAge)
+    {
+        p.posAndAge.w = -1.0f;
+        _SprayParticles[idx] = p;
+        return;
+    }
+
+    float3 pos = p.posAndAge.xyz;
+    float3 vel = p.velAndMaxAge.xyz;
+    float kind = p.sizeSeedKind.z;
+
+    // Aerodynamic coupling to VividWindSystem global wind + 3D gust turbulence
+    float2 windDir = _SprayWindAndDrag.xy;
+    float windSpeed = _SprayWindAndDrag.z;
+    float airDrag = max(_SprayWindAndDrag.w, 0.05f);
+
+    float3 windVel = float3(windDir.x * windSpeed, 0.15f * windSpeed * 0.12f, windDir.y * windSpeed)
+        + SprayWindTurbulence(pos, simTime) * (0.35f + 0.12f * windSpeed);
+
+    // Finer mist (crest spindrift) experiences stronger wind drag & gentler gravity than heavy bow splash droplets
+    float kindDrag = (kind < 0.5f) ? (airDrag * 1.35f) : ((kind < 1.5f) ? (airDrag * 0.85f) : (airDrag * 1.05f));
+    float kindGravity = (kind < 0.5f) ? (gravity * 0.52f) : ((kind < 1.5f) ? (gravity * 0.88f) : (gravity * 0.72f));
+
+    vel += (windVel - vel) * saturate(kindDrag * dt);
+    vel.y -= kindGravity * dt;
+    pos += vel * dt;
+
+    // Recycle particles that plunge cleanly back beneath the ocean trough
+    if (pos.y < seaLevelY - 0.85f && age > 0.18f)
+    {
+        p.posAndAge.w = -1.0f;
+        _SprayParticles[idx] = p;
+        return;
+    }
+
+    p.posAndAge = float4(pos, age);
+    p.velAndMaxAge.xyz = vel;
+    p.spinAndDensity.x += p.spinAndDensity.y * dt;
+    _SprayParticles[idx] = p;
+
+    uint aliveSlot = 0u;
+    InterlockedAdd(_SprayIndirectArgs[1], 1u, aliveSlot);
+    if (aliveSlot < _SprayCounts.x)
+        _SprayAliveIndices[aliveSlot] = idx;
+}

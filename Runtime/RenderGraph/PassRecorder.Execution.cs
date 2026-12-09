@@ -1966,18 +1966,19 @@ namespace VividRP.Runtime
                     enableAsyncCompute);
             }
 
+            var sdfFrameDataForWater = s_FrameData != null && s_FrameData.Contains<VividGlobalSdfFrameData>()
+                ? s_FrameData.Get<VividGlobalSdfFrameData>()
+                : null;
+            bool hasActiveGlobalSdfPass = sdfFrameDataForWater != null
+                && sdfFrameDataForWater.State != null
+                && HasActivePassOfType<RenderPass.Core.GlobalSdfClipmapPass>(passActiveStates);
+
             TextureHandle shallowOutHandle = VividShallowWaterSystem.IsActive && VividShallowWaterSystem.OutputFieldRTHandle != null
                 ? ImportTextureHandle(VividShallowWaterSystem.OutputFieldRTHandle)
                 : default;
             bool hasPendingShallowWater = VividShallowWaterSystem.HasPendingRenderGraphDispatch;
             if (hasPendingShallowWater)
             {
-                var sdfFrameData = s_FrameData != null && s_FrameData.Contains<VividGlobalSdfFrameData>()
-                    ? s_FrameData.Get<VividGlobalSdfFrameData>()
-                    : null;
-                bool hasActiveGlobalSdfPass = sdfFrameData != null
-                    && sdfFrameData.State != null
-                    && HasActivePassOfType<RenderPass.Core.GlobalSdfClipmapPass>(passActiveStates);
                 bool deferAfterGlobalSdf = VividShallowWaterSystem.PendingWantsGlobalSdf && hasActiveGlobalSdfPass;
 
                 if (!deferAfterGlobalSdf)
@@ -1989,6 +1990,18 @@ namespace VividRP.Runtime
                         enableAsyncCompute);
                     hasPendingShallowWater = false;
                 }
+            }
+
+            bool hasPendingOceanSpraySim = VividOceanSpraySystem.HasPendingSimulateJob;
+            if (hasPendingOceanSpraySim && !hasActiveGlobalSdfPass)
+            {
+                VividOceanSpraySystem.RecordSimulatePass(
+                    renderGraph,
+                    oceanDispHandle,
+                    oceanDerivHandle,
+                    s_FrameData,
+                    enableAsyncCompute);
+                hasPendingOceanSpraySim = false;
             }
 
             s_CurrentRenderGraph = null;
@@ -2031,6 +2044,16 @@ namespace VividRP.Runtime
                             && boundaryColorHandle.IsValid())
                             ? boundaryColorHandle
                             : pendingUnderwaterColorHandle;
+
+                        if (VividOceanSpraySystem.HasActiveRenderJob)
+                        {
+                            VividOceanSpraySystem.RecordRenderPass(
+                                renderGraph,
+                                targetColorHandle,
+                                pendingUnderwaterDepthHandle,
+                                pendingUnderwaterWidth,
+                                pendingUnderwaterHeight);
+                        }
 
                         VividOceanUnderwaterSystem.RecordRenderGraphPasses(
                             renderGraph,
@@ -2174,6 +2197,17 @@ namespace VividRP.Runtime
                                 enableAsyncCompute);
                             hasPendingShallowWater = false;
                         }
+
+                        if (hasPendingOceanSpraySim && computePass is RenderPass.Core.GlobalSdfClipmapPass)
+                        {
+                            VividOceanSpraySystem.RecordSimulatePass(
+                                renderGraph,
+                                oceanDispHandle,
+                                oceanDerivHandle,
+                                s_FrameData,
+                                enableAsyncCompute);
+                            hasPendingOceanSpraySim = false;
+                        }
                     }
                     else if (pass is RasterPass rasterPass)
                     {
@@ -2222,8 +2256,29 @@ namespace VividRP.Runtime
                     }
                 }
 
+                if (hasPendingOceanSpraySim)
+                {
+                    VividOceanSpraySystem.RecordSimulatePass(
+                        renderGraph,
+                        oceanDispHandle,
+                        oceanDerivHandle,
+                        s_FrameData,
+                        enableAsyncCompute);
+                    hasPendingOceanSpraySim = false;
+                }
+
                 if (hasPendingUnderwater)
                 {
+                    if (VividOceanSpraySystem.HasActiveRenderJob)
+                    {
+                        VividOceanSpraySystem.RecordRenderPass(
+                            renderGraph,
+                            pendingUnderwaterColorHandle,
+                            pendingUnderwaterDepthHandle,
+                            pendingUnderwaterWidth,
+                            pendingUnderwaterHeight);
+                    }
+
                     VividOceanUnderwaterSystem.RecordRenderGraphPasses(
                         renderGraph,
                         s_FrameData,

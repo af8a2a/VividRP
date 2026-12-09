@@ -35,6 +35,9 @@ Shader "VividRP/Material/Water/Ocean"
         _WaterIOR ("Seawater IOR", Range(1.1, 1.5)) = 1.333
         _EdgeFadeDepth ("Shoreline Soft Feather Depth (m)", Range(0.01, 0.6)) = 0.12
         _WetShoreDarkening ("Wet Coastal Rock Darkening", Range(0.0, 0.6)) = 0.35
+        _ShoalingDepth ("Coastal Shoaling Depth (m)", Range(0.5, 12.0)) = 4.2
+        _ShoalingNormalDamp ("Coastal Slope Damping", Range(0.0, 0.9)) = 0.58
+        _ShoalingSurfBoost ("Coastal Breaking Surf Boost", Range(0.0, 2.0)) = 0.85
 
         [Header(Subsurface Scattering in Wave Crests)]
         _ScatterColor ("Body Subsurface Scatter Tint", Color) = (0.02, 0.26, 0.30, 1.0)
@@ -146,6 +149,9 @@ Shader "VividRP/Material/Water/Ocean"
                 float _WaterIOR;
                 float _EdgeFadeDepth;
                 float _WetShoreDarkening;
+                float _ShoalingDepth;
+                float _ShoalingNormalDamp;
+                float _ShoalingSurfBoost;
 
                 float _ScatterStrength;
                 float _ScatterDistortion;
@@ -628,8 +634,10 @@ Shader "VividRP/Material/Water/Ocean"
                 }
                 #endif
 
-                // Attenuate ocean slope gently right at zero-depth shoreline contact
-                float coastalDamp = lerp(0.28f, 1.0f, shoreFade);
+                // Physical coastal shoaling: smoothly damp steep choppy slopes as water depth shoals toward shore/rocks
+                float shoalingT = hasOpaqueGround ? saturate(verticalDepth / max(_ShoalingDepth, 0.5f)) : 1.0f;
+                float shoalingSlopeDamp = lerp(1.0f - saturate(_ShoalingNormalDamp), 1.0f, smoothstep(0.0f, 1.0f, shoalingT));
+                float coastalDamp = lerp(0.28f, 1.0f, shoreFade) * shoalingSlopeDamp;
                 float2 totalSlope = (wave.slopeXZ + capSlope + detailSlope) * coastalDamp + localWakeSlope;
                 float3 N = SafeNormalize(float3(-totalSlope.x, 1.0f, -totalSlope.y));
 
@@ -920,10 +928,16 @@ Shader "VividRP/Material/Water/Ocean"
                     ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade
                     : 0.0f;
 
-                // Layer 2: Rhythmic coastal surf swash bands driven by live wave depth against cliffs & shoals
+                // Layer 2: Rhythmic coastal surf swash bands + shoaling breaking surf driven by live wave depth against cliffs & shoals
                 float shoreSurf = needShoreSurf
                     ? VividEvaluateOceanShoreSurf(input.positionWS.xz, verticalDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
                     : 0.0f;
+                if (hasOpaqueGround && _ShoalingSurfBoost > 1e-3f && shoalingT < 0.85f)
+                {
+                    float surfZoneBand = smoothstep(0.04f, 0.42f, verticalDepth) * (1.0f - smoothstep(0.55f, max(_ShoalingDepth * 0.62f, 1.0f), verticalDepth));
+                    float crestSurge = saturate((wave.displacementWS.y + 0.14f) * 1.55f + 0.32f);
+                    shoreSurf = saturate(shoreSurf + surfZoneBand * crestSurge * (0.45f + 0.75f * foamCell) * _ShoalingSurfBoost * 0.42f);
+                }
 
                 // Layer 3: Local interactive wake foam (VividShallowWaterSystem) with organic frothy bubble breakup
                 float wakeEnergy = saturate(localWakeFoam * 0.78f);

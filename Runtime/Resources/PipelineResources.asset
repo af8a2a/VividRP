@@ -303,6 +303,10 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 7b097fdaf2a165c409be2e8eb48b016d, type: 3}
   - ResourceName: Shaders/Core/Private/Water/OceanFftSpectrum.compute
     ResourceObject: {fileID: 7200000, guid: 28fe9a3c347526544a08e4691d157424, type: 3}
+  - ResourceName: Shaders/Core/Private/Water/OceanSprayParticle.shader
+    ResourceObject: {fileID: 4800000, guid: e163c213114a4d4469bb2f39cf68b171, type: 3}
+  - ResourceName: Shaders/Core/Private/Water/OceanSpraySim.compute
+    ResourceObject: {fileID: 7200000, guid: 8f5a12a7dba971140a64b952e79b1267, type: 3}
   - ResourceName: Shaders/Core/Private/Water/OceanUnderwater.shader
     ResourceObject: {fileID: 4800000, guid: ae5e11b035796f54faa35e51a8f24d3b, type: 3}
   - ResourceName: Shaders/Core/Private/Water/ShallowWaterSim.compute

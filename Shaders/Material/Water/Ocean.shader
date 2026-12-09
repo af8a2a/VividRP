@@ -812,8 +812,14 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 // 4. Deep-Ocean Volume Scatter + Backlit Wave-Crest SSS
                 // -----------------------------------------------------------------
-                float3 deepBodyLit = _DeepScatterColor.rgb
-                    * (skyAmbient * 0.78f + clampedSunRad * (0.18f * sunElevation * (0.40f + 0.60f * mainShadow)));
+                // In steep top-down views (high V.y, low Fresnel ~2%), sunlight penetrating the water column
+                // creates clear deep marine cobalt-teal volume backscatter so open ocean never crushes to black oil.
+                float topDownView = pow(saturate(V.y), 1.25f);
+                float waterSlopeLight = 0.72f + 0.28f * saturate(dot(N, mainLightDirWS));
+                float3 clearMarineScatter = lerp(_DeepScatterColor.rgb, _ScatterColor.rgb * 0.62f + float3(0.01f, 0.055f, 0.095f), topDownView * 0.52f);
+                float3 deepBodyLit = clearMarineScatter
+                    * (skyAmbient * (0.85f + 0.35f * topDownView)
+                       + clampedSunRad * ((0.22f + 0.16f * topDownView) * waterSlopeLight * sunElevation * (0.42f + 0.58f * mainShadow)));
                 // Aerated micro-bubbles suspended beneath the ship's propeller wash scatter turquoise-cyan light
                 if (propWashTint > 1e-3f)
                 {
@@ -996,20 +1002,20 @@ Shader "VividRP/Material/Water/Ocean"
                         foamCell);
                 }
 
-                // Aerated milky-turquoise micro-bubble veil churned underneath breaking coastal surf & tall wave crests
+                // Aerated luminous aquamarine-turquoise micro-bubble cloud churned underneath coastal surf & tall crests
                 float combinedSubsurfaceBubble = saturate(
                     shoreSurfSample.subsurfaceVeil * _ShoreSurfIntensity * 0.34f
-                    + crestFoamSample.subsurfaceCloud * _WhitecapIntensity * distFoamFade * 0.62f);
+                    + crestFoamSample.subsurfaceCloud * _WhitecapIntensity * distFoamFade * 0.68f);
                 if (combinedSubsurfaceBubble > 1e-3f)
                 {
-                    // Rich glowing jade-aquamarine scatter beneath churning crests (matches real sunlit aerated seafoam clouds!)
-                    float3 jadeCrestBubble = lerp(_ScatterColor.rgb * 1.15f, float3(0.36f, 0.78f, 0.74f), 0.58f);
+                    // Clean, luminous marine turquoise-aquamarine scatter (no muddy gray-green tint!)
+                    float3 jadeCrestBubble = lerp(_ScatterColor.rgb * 1.15f, float3(0.22f, 0.74f, 0.80f), 0.64f);
                     float3 surfBubbleBase = lerp(
                         lerp(_ScatterColor.rgb, _ShallowColor.rgb * 1.12f, 0.58f),
                         jadeCrestBubble,
                         saturate(crestFoamSample.subsurfaceCloud * 1.15f));
                     float3 bubbleLit = surfBubbleBase
-                        * (skyAmbient * 0.68f + clampedSunRad * (0.32f * sunElevation * (0.38f + 0.62f * mainShadow)));
+                        * (skyAmbient * 0.74f + clampedSunRad * (0.42f * sunElevation * (0.42f + 0.58f * mainShadow)));
                     underwaterPreExposed = lerp(underwaterPreExposed, VividApplyPreExposure(bubbleLit), combinedSubsurfaceBubble);
                 }
 
@@ -1076,22 +1082,21 @@ Shader "VividRP/Material/Water/Ocean"
                 {
                     float3 camRight = UNITY_MATRIX_I_V._m00_m10_m20;
                     float3 camUp    = UNITY_MATRIX_I_V._m01_m11_m21;
-                    float bumpStrength = saturate(1.0f - camDist * 0.010f) * 2.85f;
+                    float bumpStrength = saturate(1.0f - camDist * 0.012f) * 2.10f;
                     float3 foamN = SafeNormalize(N - camRight * (dFoamDx * bumpStrength) - camUp * (dFoamDy * bumpStrength));
 
-                    // Thick boiling foam piles catch bright warm sunlight on windward crowns and cool teal-blue sky ambient
-                    // in sculpted folds/crevices; thin swirling filigree inherits translucent jade-turquoise sea tint
-                    float foamNdotL = saturate(dot(foamN, mainLightDirWS) * 0.68f + 0.32f);
+                    // Clean snow-white sunlit foam crowns + cool marine sky-blue crevice shading + translucent cyan-white thin margins
+                    float foamNdotL = saturate(dot(foamN, mainLightDirWS) * 0.62f + 0.38f);
                     float foamWrapBack = pow(saturate(dot(V, -mainLightDirWS) * 0.5f + 0.5f), 2.5f) * 0.14f * sunElevation;
-                    float cavityAO = lerp(0.74f, 1.0f, foamThickness);
-                    float3 wetThinTint = lerp(float3(0.46f, 0.78f, 0.78f), _FoamColor.rgb, 0.52f);
-                    float3 foamTint = lerp(wetThinTint, _FoamColor.rgb, saturate(foamThickness * 1.32f));
-                    float3 creviceTint = lerp(float3(0.74f, 0.88f, 0.94f), float3(1.0f, 1.0f, 1.0f), foamThickness);
-                    float shadowLift = 0.30f + 0.70f * mainShadow;
-                    float3 foamLit = foamTint * (clampedSunRad * ((0.38f * foamNdotL + foamWrapBack) * shadowLift) + min(skyAmbient, 1.35f.xxx) * (0.64f * cavityAO) * creviceTint);
+                    float cavityAO = lerp(0.80f, 1.0f, foamThickness);
+                    float3 wetThinTint = lerp(float3(0.60f, 0.86f, 0.92f), _FoamColor.rgb, 0.64f);
+                    float3 foamTint = lerp(wetThinTint, _FoamColor.rgb, saturate(foamThickness * 1.28f));
+                    float3 creviceTint = lerp(float3(0.80f, 0.92f, 0.98f), float3(1.0f, 1.0f, 1.0f), foamThickness);
+                    float shadowLift = 0.34f + 0.66f * mainShadow;
+                    float3 foamLit = foamTint * (clampedSunRad * ((0.42f * foamNdotL + foamWrapBack) * shadowLift) + min(skyAmbient, 1.40f.xxx) * (0.70f * cavityAO) * creviceTint);
 
-                    // Thick boiling caps are nearly opaque puffy white; thin filigree lets wet glossy wave highlights glint through
-                    float foamBlend = saturate(totalFoam * (0.72f + 0.28f * foamThickness));
+                    // Thick boiling caps are crisp puffy white; thin feathery aprons blend smoothly over glowing turquoise bubble clouds
+                    float foamBlend = saturate(totalFoam * (0.76f + 0.24f * foamThickness));
                     oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), foamBlend);
                 }
 

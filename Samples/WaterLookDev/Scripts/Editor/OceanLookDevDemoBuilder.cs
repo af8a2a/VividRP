@@ -131,9 +131,10 @@ namespace VividRP.Samples.WaterLookDev.Editor
             oceanFft.amplitudeScale = 1.0f;
             oceanFft.choppiness = 1.15f;
             oceanFft.timeScale = 1.0f;
-            oceanFft.foamBias = 0.78f;
-            oceanFft.foamDecayRate = 0.55f;
+            oceanFft.foamBias = 0.36f;
+            oceanFft.foamDecayRate = 0.85f;
             oceanFft.foamScale = 1.05f;
+            oceanFft.sprayCrestJacobianThreshold = 0.40f;
             oceanFft.enableBuoyancyReadback = true;
             oceanFft.enableUnderwaterOptics = true;
             oceanFft.seaLevelY = 0.0f;
@@ -547,7 +548,7 @@ namespace VividRP.Samples.WaterLookDev.Editor
 
             mat.SetColor("_FoamColor", new Color(0.92f, 0.96f, 0.98f, 1.0f));
             mat.SetFloat("_FoamScale", 1.65f);
-            mat.SetFloat("_WhitecapThreshold", 0.76f);
+            mat.SetFloat("_WhitecapThreshold", 0.38f);
             mat.SetFloat("_WhitecapIntensity", 0.85f);
             mat.SetFloat("_WindStreakIntensity", 0.30f);
             mat.SetFloat("_ShoreSurfDepth", 1.15f);

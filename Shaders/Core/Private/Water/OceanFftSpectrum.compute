@@ -445,15 +445,17 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
     float jxz = lambda * dDxDz;
     float jacobian = jxx * jzz - jxz * jxz;
 
-    // Instantaneous breaking crest energy (Jacobian folding + tall peak surge) + crisp temporal decay
+    // Strict Jacobian-gated breaking crest energy: calm non-folding swells (J >= foamBias) inject ZERO foam!
+    // Higher crests amplify breaking energy ONLY once horizontal folding drops J below foamBias.
     float foamBias = _OceanTimeParams.w;
     float dt = clamp(_OceanTimeParams.y, 0.0f, 0.1f);
-    float decay = exp(-max(_OceanFoamParams.x * 1.35f, 0.12f) * dt);
+    float decay = exp(-max(_OceanFoamParams.x * 1.25f, 0.15f) * dt);
     float addScale = max(_OceanFoamParams.y, 0.0f);
 
     float prevFoam = (_OceanFoamParams.z > 0.5f) ? 0.0f : _OceanDisplacementArray[coord].w;
-    float crestLift = saturate((Dy - 0.34f) * 1.25f);
-    float foldFoam = saturate(((foamBias * 0.88f - jacobian) * 1.45f + crestLift * 0.35f * saturate(1.02f - jacobian)) * addScale);
+    float rawFold = max(foamBias - jacobian, 0.0f);
+    float crestAmp = 0.60f + 0.80f * saturate((Dy - 0.25f) * 1.35f);
+    float foldFoam = saturate(rawFold * 1.75f * crestAmp * addScale);
     float nextFoam = saturate(max(prevFoam * decay, foldFoam));
 
     _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);

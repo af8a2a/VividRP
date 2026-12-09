@@ -369,7 +369,7 @@ namespace VividRP.Runtime
                     settings.choppiness,
                     Mathf.Clamp(settings.cascadeCount, 3, 4),
                     settings.amplitudeScale,
-                    Mathf.Clamp(settings.sprayCrestJacobianThreshold, 0.25f, 1.25f)),
+                    Mathf.Clamp(settings.sprayCrestJacobianThreshold, -0.5f, 1.0f)),
                 CameraAndRange = new Vector4(camPos.x, camPos.y, camPos.z, Mathf.Clamp(settings.sprayEmissionRange, 18.0f, 140.0f)),
                 Rates = new Vector4(
                     Mathf.Max(settings.sprayCrestRate, 0.0f),

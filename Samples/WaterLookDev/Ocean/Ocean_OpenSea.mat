@@ -70,7 +70,7 @@ Material:
     - _WaveSpeed: 1
     - _WetShoreDarkening: 0.35
     - _WhitecapIntensity: 0.85
-    - _WhitecapThreshold: 0.76
+    - _WhitecapThreshold: 0.38
     - _WindCoupling: 0.75
     - _WindStreakIntensity: 0.3
     m_Colors:

@@ -67,7 +67,7 @@ Shader "VividRP/Material/Water/Ocean"
         [Header(Three Layer Ocean Foam)]
         _FoamColor ("Foam Albedo", Color) = (0.91, 0.95, 0.97, 1.0)
         _FoamScale ("Foam Cellular Scale", Range(0.2, 8.0)) = 1.65
-        _WhitecapThreshold ("Whitecap Jacobian Threshold", Range(0.1, 1.15)) = 0.72
+        _WhitecapThreshold ("Whitecap Jacobian Threshold", Range(-0.5, 1.0)) = 0.38
         _WhitecapIntensity ("Deep-Sea Whitecaps Intensity", Range(0.0, 2.5)) = 0.88
         _WindStreakIntensity ("Langmuir Wind Streaks Intensity", Range(0.0, 1.5)) = 0.32
         _ShoreSurfDepth ("Shoreline Surf Band Depth (m)", Range(0.0, 3.0)) = 0.85

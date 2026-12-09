@@ -80,13 +80,13 @@ namespace VividRP.Runtime
         [Tooltip("Time evolution speed multiplier.")]
         public float timeScale = 1.0f;
 
-        [Range(0.2f, 1.3f)]
-        [Tooltip("Jacobian determinant threshold below which breaking whitecap foam is injected.")]
-        public float foamBias = 0.78f;
+        [Range(-0.5f, 1.0f)]
+        [Tooltip("Jacobian determinant threshold below which breaking whitecap foam is injected (lower = fewer whitecaps; negative = extreme storm crests only).")]
+        public float foamBias = 0.36f;
 
         [Range(0.05f, 3.0f)]
         [Tooltip("Exponential temporal decay rate (1/s) for persistent breaking whitecap foam trails.")]
-        public float foamDecayRate = 0.55f;
+        public float foamDecayRate = 0.85f;
 
         [Range(0.0f, 2.5f)]
         [Tooltip("Multiplier applied to FFT temporal foam output in Ocean.shader.")]
@@ -176,9 +176,9 @@ namespace VividRP.Runtime
         [Tooltip("Emission weight for coastal reef & sea-stack crashing surf plumes (GlobalSDF + emitters).")]
         public float sprayReefRate = 1.45f;
 
-        [Range(0.25f, 1.25f)]
+        [Range(-0.5f, 1.0f)]
         [Tooltip("FFT Jacobian folding determinant threshold below which breaking wave crests emit spindrift.")]
-        public float sprayCrestJacobianThreshold = 0.82f;
+        public float sprayCrestJacobianThreshold = 0.40f;
 
         [Range(18.0f, 140.0f)]
         [Tooltip("Maximum camera-centered radius (meters) for deep-sea breaking crest spray probes.")]

@@ -123,14 +123,15 @@ VividOceanWaveSample VividSampleOceanFftCascades(
         o.slopeXZ = float2(rawSlope.x / max(jxx, 0.38f), rawSlope.y / max(jzz, 0.38f));
         o.jacobian = jxx * jzz;
 
-        float foldThresh = max(whitecapThreshold * 0.94f, 0.12f);
-        float foldEnergy = saturate((foldThresh - o.jacobian) / foldThresh);
-        // Balanced high-crest elevation & steepness ignition: top ~30% tall steep wave crests break into fluffy whitecaps
-        float crestHeightNorm = saturate((o.displacementWS.y / max(0.88f * amplitudeScale, 0.25f) - 0.30f) * 1.55f);
-        float slopeSteepness = saturate(length(o.slopeXZ) * 0.82f - 0.20f);
-        float peakBreaking = crestHeightNorm * (0.45f + 0.85f * max(foldEnergy, slopeSteepness));
-        float trailingFoam = foamAccum * _VividOceanCascadeParams.w * saturate(o.displacementWS.y * 0.85f + 0.35f) * 0.82f;
-        o.whitecapMask = saturate(max(max(foldEnergy * 0.86f * saturate(o.displacementWS.y * 0.8f + 0.50f), peakBreaking), trailingFoam));
+        // Strict Jacobian-gated wave breaking: calm non-folding swells (J >= whitecapThreshold) stay 100% foam-free;
+        // tall crest elevation amplifies breaking energy ONLY after horizontal folding triggers (J < whitecapThreshold).
+        float foldDenom = max(abs(whitecapThreshold) + 0.38f, 0.38f);
+        float foldEnergy = saturate((whitecapThreshold - o.jacobian) / foldDenom);
+        float crestHeightNorm = saturate((o.displacementWS.y / max(0.90f * amplitudeScale, 0.25f) - 0.26f) * 1.55f);
+        float crestAmp = 0.42f + 1.05f * crestHeightNorm;
+        float instantBreak = saturate(foldEnergy * crestAmp);
+        float trailingFoam = foamAccum * _VividOceanCascadeParams.w * saturate(o.displacementWS.y * 0.78f + 0.32f);
+        o.whitecapMask = saturate(max(instantBreak, trailingFoam));
     }
     return o;
 }
@@ -289,12 +290,11 @@ VividOceanWaveSample VividEvaluateAnalyticOceanWaves(
     float jzz = 1.0f + dDzDz;
     o.jacobian = jxx * jzz - dDxDz * dDxDz;
 
-    // Whitecap energy activates where waves compress/fold (J < threshold) and strongly on tall steep crests
-    float foldEnergy = saturate((whitecapThreshold - o.jacobian) / max(whitecapThreshold, 0.12f));
-    float crestHeightNorm = saturate((o.displacementWS.y / max(0.85f * hScale, 0.20f) - 0.26f) * 1.42f);
-    float slopeSteepness = saturate(length(o.slopeXZ) * 0.75f - 0.16f);
-    float peakBreaking = crestHeightNorm * (0.45f + 0.85f * max(foldEnergy, slopeSteepness));
-    o.whitecapMask = saturate(max(foldEnergy * (0.65f + 0.55f * crestHeightNorm), peakBreaking));
+    // Strict Jacobian-gated wave breaking amplified by tall wave crests (zero whitecaps on calm non-folding swells)
+    float foldDenom = max(abs(whitecapThreshold) + 0.38f, 0.38f);
+    float foldEnergy = saturate((whitecapThreshold - o.jacobian) / foldDenom);
+    float crestHeightNorm = saturate((o.displacementWS.y / max(0.85f * hScale, 0.20f) - 0.26f) * 1.50f);
+    o.whitecapMask = saturate(foldEnergy * (0.45f + 1.05f * crestHeightNorm));
     return o;
 }
 

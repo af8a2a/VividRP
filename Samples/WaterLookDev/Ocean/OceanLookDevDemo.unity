@@ -1133,8 +1133,8 @@ MonoBehaviour:
   amplitudeScale: 1
   choppiness: 1.15
   timeScale: 1
-  foamBias: 0.78
-  foamDecayRate: 0.55
+  foamBias: 0.36
+  foamDecayRate: 0.85
   foamScale: 1.05
   enableBuoyancyReadback: 1
   buoyancyReadbackInterval: 2
@@ -1158,7 +1158,7 @@ MonoBehaviour:
   sprayCrestRate: 1.15
   sprayBowRate: 1.65
   sprayReefRate: 1.45
-  sprayCrestJacobianThreshold: 0.82
+  sprayCrestJacobianThreshold: 0.4
   sprayEmissionRange: 85
   sprayParticleSize: 0.58
   sprayLifetimeMin: 0.65

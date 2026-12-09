@@ -291,14 +291,21 @@ Shader "VividRP/Material/Water/Ocean"
                 return max(skyGrad + normalize(max(sunColor, 1e-3f.xxx)) * mieGlow, 0.0f.xxx);
             }
 
-            // Lightweight 24-step SSR against _OpaqueDepthTexture + _OpaqueColorPyramid for islands, cliffs, and hulls.
+            // Lightweight adaptive-step SSR against _OpaqueDepthTexture + _OpaqueColorPyramid for islands, cliffs, and hulls.
             float4 TraceOceanSSR(
                 float3 posWS,
                 float3 R,
                 float perceptualRoughness,
+                float camDist,
                 uint2 pixelCoord)
             {
-                if (_SSRStrength <= 1e-3f || R.y < -0.10f)
+                // P0 Early-Cull: skip all depth taps when SSR is disabled, grazing downward, too rough, or far open horizon
+                if (_SSRStrength <= 1e-3f || R.y < -0.10f || perceptualRoughness > 0.48f || camDist > 135.0f)
+                    return 0.0f.xxxx;
+
+                float roughFade = saturate(1.0f - perceptualRoughness * 1.8f);
+                float horizonSsrFade = 1.0f - smoothstep(95.0f, 135.0f, camDist);
+                if (roughFade * horizonSsrFade <= 1e-3f)
                     return 0.0f.xxxx;
 
                 float3 V = SafeNormalize(GetWorldSpaceCameraViewDir(posWS));
@@ -306,7 +313,9 @@ Shader "VividRP/Material/Water/Ocean"
                 if (facingFade <= 1e-3f)
                     return 0.0f.xxxx;
 
-                const int kSteps = 24;
+                // Adaptive step count: 16 crisp steps near vessels/cliffs (<42m), 10 steps mid-field (42..135m)
+                int stepCount = (camDist < 42.0f) ? 16 : 10;
+                float invSteps = rcp((float)stepCount);
                 float maxDist = max(_SSRMaxDistance, 2.0f);
                 float thickness = max(_SSRThickness, 0.05f);
                 float jitter = frac(52.9829189f * frac(dot(float2(pixelCoord), float2(0.06711056f, 0.00583715f))));
@@ -314,9 +323,9 @@ Shader "VividRP/Material/Water/Ocean"
                 float prevT = 0.0f;
 
                 [loop]
-                for (int i = 1; i <= kSteps; i++)
+                for (int i = 1; i <= stepCount; i++)
                 {
-                    float fracStep = ((float)i - 0.5f + (jitter - 0.5f) * 0.85f) / (float)kSteps;
+                    float fracStep = ((float)i - 0.5f + (jitter - 0.5f) * 0.85f) * invSteps;
                     float t = maxDist * (fracStep * fracStep * 0.78f + fracStep * 0.22f);
                     float3 sampleWS = posWS + R * t;
 
@@ -366,8 +375,7 @@ Shader "VividRP/Material/Water/Ocean"
                         float edgeFade = smoothstep(0.006f, 0.14f, min(edgeDist.x, edgeDist.y));
                         float nearFade = smoothstep(0.25f, 0.75f, hi);
                         float distFade = saturate(1.0f - hi / maxDist);
-                        float roughFade = saturate(1.0f - perceptualRoughness * 1.8f);
-                        float confidence = edgeFade * nearFade * distFade * facingFade * roughFade * _SSRStrength;
+                        float confidence = edgeFade * nearFade * distFade * facingFade * roughFade * horizonSsrFade * _SSRStrength;
 
                         float mip = clamp(perceptualRoughness * _OpaqueColorPyramidMaxMip * 0.7f, 0.0f, _OpaqueColorPyramidMaxMip * 0.7f);
                         float3 reflColor = _OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, clamp(hitUV, 0.002f.xx, 0.998f.xx), mip).rgb;
@@ -788,7 +796,7 @@ Shader "VividRP/Material/Water/Ocean"
                 R = normalize(R);
 
                 float3 skyReflPreExposed = VividApplyPreExposure(EvaluateOceanSkyEnvironment(R, effectiveRoughness, mainLightDirWS, mainLightRadiance));
-                float4 ssr = TraceOceanSSR(input.positionWS, R, effectiveRoughness, pixelCoord);
+                float4 ssr = TraceOceanSSR(input.positionWS, R, effectiveRoughness, camDist, pixelCoord);
                 float3 envReflPreExposed = lerp(skyReflPreExposed, ssr.rgb, ssr.a) * _ReflectionIntensity;
                 float3 directSpecPreExposed = VividApplyPreExposure(directSpec) * shoreFade;
 
@@ -798,25 +806,45 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 oceanPreExposed = lerp(underwaterPreExposed, envReflPreExposed, F) + directSpecPreExposed;
 
                 // -----------------------------------------------------------------
-                // 7. Three-Layer Physical Foam (Whitecaps + Wind Streaks + Surf + Local Wake)
+                // 7. Three-Layer Physical Foam (Conditional Noise Evaluation - P1)
                 // -----------------------------------------------------------------
-                float windStreaks;
-                float foamCell = VividEvaluateOceanWhitecapPattern(input.positionWS.xz, windDir, time, _FoamScale, windStreaks);
+                float distFoamFade = 1.0f - smoothstep(180.0f, 950.0f, camDist);
+                bool needShoreSurf = hasOpaqueGround && _ShoreSurfDepth > 1e-3f && _ShoreSurfIntensity > 1e-3f && verticalDepth < _ShoreSurfDepth * 1.25f;
+                bool needWhitecaps = (wave.whitecapMask * _WhitecapIntensity * distFoamFade) > 1e-3f;
+                bool needWakeFoam = localWakeFoam > 1e-3f;
+                bool needStreaks = (_WindStreakIntensity * distFoamFade) > 1e-3f;
+
+                float foamCell = 0.0f;
+                float windStreaks = 0.0f;
+                if (needShoreSurf || needWhitecaps || needWakeFoam || needStreaks)
+                {
+                    foamCell = VividEvaluateOceanWhitecapPatternConditional(
+                        input.positionWS.xz,
+                        windDir,
+                        time,
+                        _FoamScale,
+                        needStreaks,
+                        windStreaks);
+                }
 
                 // Layer 1: Deep-sea breaking whitecaps (Jacobian folding) + Langmuir wind streaks
-                float distFoamFade = 1.0f - smoothstep(180.0f, 1200.0f, camDist);
-                float whitecaps = smoothstep(0.24f, 0.82f, wave.whitecapMask * (0.55f + 0.85f * foamCell))
-                                * _WhitecapIntensity * distFoamFade;
-                float streaks = windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade;
+                float whitecaps = needWhitecaps
+                    ? smoothstep(0.24f, 0.82f, wave.whitecapMask * (0.55f + 0.85f * foamCell)) * _WhitecapIntensity * distFoamFade
+                    : 0.0f;
+                float streaks = needStreaks
+                    ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade
+                    : 0.0f;
 
                 // Layer 2: Rhythmic coastal surf swash bands driven by live wave depth against cliffs & shoals
-                float shoreSurf = hasOpaqueGround
+                float shoreSurf = needShoreSurf
                     ? VividEvaluateOceanShoreSurf(input.positionWS.xz, verticalDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
                     : 0.0f;
 
                 // Layer 3: Local interactive wake foam (VividShallowWaterSystem) with organic frothy bubble breakup
                 float wakeEnergy = saturate(localWakeFoam * 0.78f);
-                float wakeFoam = smoothstep(0.18f, 0.88f, foamCell * 0.92f + wakeEnergy * 0.52f) * wakeEnergy;
+                float wakeFoam = needWakeFoam
+                    ? smoothstep(0.18f, 0.88f, foamCell * 0.92f + wakeEnergy * 0.52f) * wakeEnergy
+                    : 0.0f;
 
                 float totalFoam = saturate(whitecaps + streaks + shoreSurf + wakeFoam);
 

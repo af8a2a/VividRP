@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
@@ -16,9 +17,18 @@ namespace VividRP.Runtime
     /// </summary>
     public static class VividOceanSystem
     {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BuoyancyHalf4
+        {
+            public ushort x;
+            public ushort y;
+            public ushort z;
+            public ushort w;
+        }
+
         private const float MaxFrameDeltaSeconds = 0.05f;
         private const string FftCascadesKeywordName = "VIVID_OCEAN_FFT_CASCADES";
-        private const int BuoyancyResolution = 64;
+        private const int BuoyancyResolution = 32;
         private const int BuoyancyCascadeCount = 2;
         private const int BuoyancyElementCount = BuoyancyResolution * BuoyancyResolution * BuoyancyCascadeCount;
         private const int BuoyancyRingDepth = 3;
@@ -65,9 +75,9 @@ namespace VividRP.Runtime
         private static RenderTexture s_DisplacementArray;
         private static RenderTexture s_DerivativesArray;
 
-        // Zero-GC AsyncGPUReadback 3-slot NativeArray ring buffer for Cascade 0 & 1 buoyancy
+        // Zero-GC AsyncGPUReadback 3-slot NativeArray ring buffer for Cascade 0 & 1 buoyancy (32x32x2 packed half = 16 KB)
         private static GraphicsBuffer s_BuoyancyGpuBuffer;
-        private static readonly NativeArray<Vector4>[] s_BuoyancyRing = new NativeArray<Vector4>[BuoyancyRingDepth];
+        private static readonly NativeArray<BuoyancyHalf4>[] s_BuoyancyRing = new NativeArray<BuoyancyHalf4>[BuoyancyRingDepth];
         private static readonly bool[] s_BuoyancySlotInFlight = new bool[BuoyancyRingDepth];
         private static readonly float[] s_SlotPatchSize0 = new float[BuoyancyRingDepth];
         private static readonly float[] s_SlotPatchSize1 = new float[BuoyancyRingDepth];
@@ -85,6 +95,7 @@ namespace VividRP.Runtime
         private static bool s_HasCpuBuoyancyData;
         private static int s_CompletedBuoyancyReadbacks;
         private static int s_LastBuoyancyReadbackFrame = -1;
+        private static int s_BuoyancyDispatchCounter;
 
         private static GlobalKeyword s_FftKeyword;
         private static bool s_KeywordInitialized;
@@ -292,10 +303,10 @@ namespace VividRP.Runtime
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DerivativesOutId, s_DerivativesArray);
                     cmd.DispatchCompute(s_Compute, s_FftVertKernel, resolution, 1, cascadeCount);
 
-                    // 4. Downsample Cascade 0 & 1 (64x64x2) & enqueue zero-GC AsyncGPUReadback into ring buffer
-                    if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0)
+                    // 4. P2: Downsample Cascade 0 & 1 (32x32x2 packed half = 16 KB) & enqueue throttled AsyncGPUReadback only when buoyancy bodies are active
+                    if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && VividOceanBuoyancyBody.HasActiveBodies)
                     {
-                        EnqueueBuoyancyReadback(cmd, patchSizes);
+                        EnqueueBuoyancyReadback(cmd, patchSizes, Mathf.Clamp(settings.buoyancyReadbackInterval, 1, 4), forceImmediate: overrideDeltaTime.HasValue || !s_HasCpuBuoyancyData);
                     }
 
                     s_HasValidFoamHistory = true;
@@ -577,14 +588,14 @@ namespace VividRP.Runtime
                 s_BuoyancyGpuBuffer = new GraphicsBuffer(
                     GraphicsBuffer.Target.Structured,
                     BuoyancyElementCount,
-                    sizeof(float) * 4);
+                    sizeof(uint) * 2);
             }
 
             if (!s_BuoyancyRingAllocated)
             {
                 for (int i = 0; i < BuoyancyRingDepth; i++)
                 {
-                    s_BuoyancyRing[i] = new NativeArray<Vector4>(BuoyancyElementCount, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+                    s_BuoyancyRing[i] = new NativeArray<BuoyancyHalf4>(BuoyancyElementCount, Allocator.Persistent, NativeArrayOptions.ClearMemory);
                     s_BuoyancySlotInFlight[i] = false;
                     s_SlotPatchSize0[i] = 250.0f;
                     s_SlotPatchSize1[i] = 67.0f;
@@ -593,6 +604,7 @@ namespace VividRP.Runtime
                 s_ReadableBuoyancySlot = -1;
                 s_NextBuoyancyWriteSlot = 0;
                 s_HasCpuBuoyancyData = false;
+                s_BuoyancyDispatchCounter = 0;
             }
         }
 
@@ -621,15 +633,21 @@ namespace VividRP.Runtime
             s_HasCpuBuoyancyData = false;
             s_CompletedBuoyancyReadbacks = 0;
             s_LastBuoyancyReadbackFrame = -1;
+            s_BuoyancyDispatchCounter = 0;
         }
 
-        private static void EnqueueBuoyancyReadback(CommandBuffer cmd, Vector4 patchSizes)
+        private static void EnqueueBuoyancyReadback(CommandBuffer cmd, Vector4 patchSizes, int intervalFrames, bool forceImmediate)
         {
             EnsureBuoyancyReadbackResources();
 
             // Avoid enqueuing duplicate readbacks for the same Unity frame when multiple cameras render
             int frame = Time.frameCount;
             if (Application.isPlaying && frame == s_LastBuoyancyReadbackFrame)
+                return;
+
+            // P2 cadence throttling (default every 2nd dispatch = 30 Hz @ 60 FPS)
+            s_BuoyancyDispatchCounter++;
+            if (!forceImmediate && intervalFrames > 1 && (s_BuoyancyDispatchCounter % intervalFrames) != 0)
                 return;
 
             // Pick a free ring slot that is neither currently in-flight nor the active CPU-readable snapshot
@@ -710,7 +728,7 @@ namespace VividRP.Runtime
                 return false;
             }
 
-            NativeArray<Vector4> buf = s_BuoyancyRing[s_ReadableBuoyancySlot];
+            NativeArray<BuoyancyHalf4> buf = s_BuoyancyRing[s_ReadableBuoyancySlot];
             float hScale = Mathf.Max(waveHeightScale, 0.0f);
             float chopScale = Mathf.Max(waveChoppinessScale, 0.0f);
 
@@ -759,7 +777,7 @@ namespace VividRP.Runtime
         }
 
         private static Vector3 SampleCombinedDisplacement(
-            NativeArray<Vector4> buf,
+            NativeArray<BuoyancyHalf4> buf,
             float worldX,
             float worldZ,
             float hScale,
@@ -773,8 +791,17 @@ namespace VividRP.Runtime
             return new Vector3(dx, dy, dz);
         }
 
+        private static Vector4 UnpackHalf4(BuoyancyHalf4 h)
+        {
+            return new Vector4(
+                Mathf.HalfToFloat(h.x),
+                Mathf.HalfToFloat(h.y),
+                Mathf.HalfToFloat(h.z),
+                Mathf.HalfToFloat(h.w));
+        }
+
         private static Vector4 SampleCascadeBilinear(
-            NativeArray<Vector4> buf,
+            NativeArray<BuoyancyHalf4> buf,
             int cascade,
             float worldX,
             float worldZ,
@@ -799,10 +826,10 @@ namespace VividRP.Runtime
             int y1 = (y0 + 1) & mask;
 
             int sliceOffset = cascade * (res * res);
-            Vector4 v00 = buf[sliceOffset + y0 * res + x0];
-            Vector4 v10 = buf[sliceOffset + y0 * res + x1];
-            Vector4 v01 = buf[sliceOffset + y1 * res + x0];
-            Vector4 v11 = buf[sliceOffset + y1 * res + x1];
+            Vector4 v00 = UnpackHalf4(buf[sliceOffset + y0 * res + x0]);
+            Vector4 v10 = UnpackHalf4(buf[sliceOffset + y0 * res + x1]);
+            Vector4 v01 = UnpackHalf4(buf[sliceOffset + y1 * res + x0]);
+            Vector4 v11 = UnpackHalf4(buf[sliceOffset + y1 * res + x1]);
 
             Vector4 a = v00 + (v10 - v00) * tx;
             Vector4 b = v01 + (v11 - v01) * tx;

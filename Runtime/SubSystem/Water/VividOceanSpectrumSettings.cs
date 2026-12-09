@@ -93,8 +93,12 @@ namespace VividRP.Runtime
         public float foamScale = 1.0f;
 
         [Header("Async GPU Buoyancy Readback")]
-        [Tooltip("Asynchronously read back downsampled Cascade 0 & 1 displacement fields (64x64x2) into a zero-GC ring buffer for CPU buoyancy physics.")]
+        [Tooltip("Asynchronously read back compact 32x32x2 packed-half Cascade 0 & 1 displacement fields (16 KB) when active VividOceanBuoyancyBody components exist.")]
         public bool enableBuoyancyReadback = true;
+
+        [Range(1, 4)]
+        [Tooltip("Minimum dispatch cadence between buoyancy readbacks (2 = 30 Hz @ 60 FPS, halving PCIe copy overhead).")]
+        public int buoyancyReadbackInterval = 2;
 
         [Header("Priority")]
         public int priority = 0;

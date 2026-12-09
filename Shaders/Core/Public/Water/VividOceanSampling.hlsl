@@ -87,19 +87,27 @@ VividOceanWaveSample VividSampleOceanFftCascades(
 
         // Smooth distance-based cascade attenuation so high-frequency cascades never alias in mid/far view
         float dispFade = VividOceanWavelengthFade(camDist, L, (c == 0) ? 9.0f : 3.6f);
-        float normFade = VividOceanWavelengthFade(camDist, L, (c == 0) ? 16.0f : 6.5f);
+        float normFade = fragmentDetail ? VividOceanWavelengthFade(camDist, L, (c == 0) ? 16.0f : 6.5f) : 0.0f;
 
-        float4 disp = _VividOceanDisplacementArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
-        o.displacementWS += float3(disp.x * lambda, disp.y, disp.z * lambda) * (amplitudeScale * dispFade);
+        // P1: Skip texture array fetches completely once a high-frequency cascade has faded out at distance
+        if (dispFade > 1e-3f || normFade > 1e-3f)
+        {
+            float4 disp = _VividOceanDisplacementArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
+            if (dispFade > 1e-3f)
+                o.displacementWS += float3(disp.x * lambda, disp.y, disp.z * lambda) * (amplitudeScale * dispFade);
+
+            if (normFade > 1e-3f)
+            {
+                float4 deriv = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
+                rawSlope += deriv.xy * (amplitudeScale * normFade);
+                dDxDx += deriv.z * (lambda * amplitudeScale * normFade);
+                dDzDz += deriv.w * (lambda * amplitudeScale * normFade);
+                foamAccum = max(foamAccum, disp.a * normFade);
+            }
+        }
 
         if (fragmentDetail)
         {
-            float4 deriv = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
-            rawSlope += deriv.xy * (amplitudeScale * normFade);
-            dDxDx += deriv.z * (lambda * amplitudeScale * normFade);
-            dDzDz += deriv.w * (lambda * amplitudeScale * normFade);
-            foamAccum = max(foamAccum, disp.a * normFade);
-
             // Filtered-out high-frequency cascade slope energy converts into sub-pixel Specular AA variance
             float filteredOut = saturate(1.0f - normFade);
             float bandVarWeight = (c >= 2) ? 0.024f : 0.014f;
@@ -358,7 +366,9 @@ float3 VividOceanGradNoise2D(float2 p)
 // Ocean Micro-Capillary Waves, Langmuir Wind-Streak Whitecaps & Shoreline Surf
 // ============================================================================
 
-// Distance-filtered 4-octave rotated C2 gradient capillary micro-waves returning slope (dh/dx, dh/dz) and Specular AA variance.
+// Distance-filtered rotated C2 gradient capillary micro-waves returning slope (dh/dx, dh/dz) and Specular AA variance.
+// P1: Under VIVID_OCEAN_FFT_CASCADES, Cascade 3 (4.7m @ 256) already supplies physical gravity-capillary chop,
+// so only 2 near-field micro-ripple octaves are evaluated (<72m), saving 2-4 gradient noise evaluations per pixel.
 float2 VividEvaluateOceanCapillaryRipples(
     float2 worldXZ,
     float time,
@@ -371,18 +381,32 @@ float2 VividEvaluateOceanCapillaryRipples(
 {
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
     float2 right = float2(-fwd.y, fwd.x);
-
-    // Orthonormal wind-frame basis + irrational per-octave rotations eliminate any grid alignment
     float2 windUV = float2(dot(worldXZ, fwd), dot(worldXZ, right));
-
-    float fadeNear = 1.0f - smoothstep(16.0f, 105.0f, camDist);
-    float fadeMid  = 1.0f - smoothstep(48.0f, 280.0f, camDist);
 
     const float2x2 rot1 = float2x2( 0.8090f,  0.5878f, -0.5878f,  0.8090f);
     const float2x2 rot2 = float2x2(-0.3090f,  0.9511f, -0.9511f, -0.3090f);
     const float2x2 rot3 = float2x2( 0.5878f, -0.8090f,  0.8090f,  0.5878f);
 
     float2 slopeWind = 0.0f.xx;
+
+#if defined(VIVID_OCEAN_FFT_CASCADES)
+    float fadeNear = 1.0f - smoothstep(14.0f, 72.0f, camDist);
+    if (fadeNear > 1e-3f)
+    {
+        float2 p2 = mul(rot2, windUV * (scale * 1.95f)) + float2(-time * speed * 1.10f, time * speed * 0.36f);
+        float2 p3 = mul(rot3, windUV * (scale * 4.10f)) + float2(-time * speed * 1.58f, -time * speed * 0.54f);
+        float3 n2 = VividOceanGradNoise2D(p2 + 43.1f);
+        float3 n3 = VividOceanGradNoise2D(p3 + 71.7f);
+        float2 g2 = mul(transpose(rot2), n2.yz);
+        float2 g3 = mul(transpose(rot3), n3.yz);
+        slopeWind += (g2 * 0.42f + g3 * 0.20f) * fadeNear;
+    }
+    float lostWeight = saturate(1.0f - fadeNear);
+    filteredVariance = lostWeight * (strength * strength) * 0.36f;
+#else
+    float fadeNear = 1.0f - smoothstep(16.0f, 105.0f, camDist);
+    float fadeMid  = 1.0f - smoothstep(48.0f, 280.0f, camDist);
+
     if (fadeMid > 1e-3f)
     {
         float2 p0 = windUV * float2(scale * 0.48f, scale * 0.62f) + float2(-time * speed * 0.58f, time * speed * 0.14f);
@@ -404,21 +428,22 @@ float2 VividEvaluateOceanCapillaryRipples(
         slopeWind += (g2 * 0.22f + g3 * 0.11f) * fadeNear;
     }
 
-    // Rotate wind-frame gradient back to world XZ
-    float2 slopeWS = fwd * slopeWind.x + right * slopeWind.y;
-
-    // Filtered-out capillary energy feeds Specular AA so distant horizon reflects as silky smooth glitter
     float lostWeight = saturate(1.0f - (fadeMid * 0.78f + fadeNear * 0.22f));
     filteredVariance = lostWeight * (strength * strength) * 0.42f;
+#endif
+
+    // Rotate wind-frame gradient back to world XZ
+    float2 slopeWS = fwd * slopeWind.x + right * slopeWind.y;
     return slopeWS * strength;
 }
 
-// Cellular bubble breakup + Langmuir wind-aligned foam streaks stretched along wind direction.
-float VividEvaluateOceanWhitecapPattern(
+// Cellular bubble breakup + optional Langmuir wind-aligned foam streaks (P1 conditional evaluation).
+float VividEvaluateOceanWhitecapPatternConditional(
     float2 worldXZ,
     float2 windDirXZ,
     float time,
     float foamScale,
+    bool evalWindStreaks,
     out float windStreaks)
 {
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
@@ -434,12 +459,25 @@ float VividEvaluateOceanWhitecapPattern(
     float c2 = VividOceanGradNoise2D(mul(rotB, windUV * (foamScale * 2.40f)) - float2(time * 0.34f, -0.15f) + 37.9f).x;
     float cell = saturate(c0 * 0.44f + c1 * 0.36f + c2 * 0.20f);
 
-    // Anisotropic Langmuir wind streaks (stretched 4.5x along wind vector)
-    float2 streakSpace = float2(windUV.x * 0.22f, windUV.y * 1.0f);
-    float s0 = VividOceanGradNoise2D(streakSpace * (foamScale * 0.30f) - float2(time * 0.14f, 0.0f)).x;
-    float s1 = VividOceanGradNoise2D(streakSpace * (foamScale * 0.68f) - float2(time * 0.24f, 5.2f)).x;
-    windStreaks = smoothstep(0.58f, 0.88f, s0 * 0.65f + s1 * 0.35f) * smoothstep(0.36f, 0.78f, cell);
+    windStreaks = 0.0f;
+    if (evalWindStreaks)
+    {
+        float2 streakSpace = float2(windUV.x * 0.22f, windUV.y * 1.0f);
+        float s0 = VividOceanGradNoise2D(streakSpace * (foamScale * 0.30f) - float2(time * 0.14f, 0.0f)).x;
+        float s1 = VividOceanGradNoise2D(streakSpace * (foamScale * 0.68f) - float2(time * 0.24f, 5.2f)).x;
+        windStreaks = smoothstep(0.58f, 0.88f, s0 * 0.65f + s1 * 0.35f) * smoothstep(0.36f, 0.78f, cell);
+    }
     return cell;
+}
+
+float VividEvaluateOceanWhitecapPattern(
+    float2 worldXZ,
+    float2 windDirXZ,
+    float time,
+    float foamScale,
+    out float windStreaks)
+{
+    return VividEvaluateOceanWhitecapPatternConditional(worldXZ, windDirXZ, time, foamScale, true, windStreaks);
 }
 
 // Periodic onshore coastal surf / breaking swash bands driven by true vertical water depth.

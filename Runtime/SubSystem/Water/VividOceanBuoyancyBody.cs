@@ -90,6 +90,16 @@ namespace VividRP.Runtime
 
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
         private static readonly int WaveChoppinessId = Shader.PropertyToID("_WaveChoppiness");
+        private static int s_ActiveBodyCount;
+
+        public static int ActiveBodyCount => s_ActiveBodyCount;
+        public static bool HasActiveBodies => s_ActiveBodyCount > 0;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticCounters()
+        {
+            s_ActiveBodyCount = 0;
+        }
 
         private float m_OrbitAngleRad;
         private float m_CurrentY;
@@ -110,7 +120,14 @@ namespace VividRP.Runtime
 
         private void OnEnable()
         {
+            s_ActiveBodyCount++;
             InitializeStateFromTransform();
+        }
+
+        private void OnDisable()
+        {
+            if (s_ActiveBodyCount > 0)
+                s_ActiveBodyCount--;
         }
 
         private void Update()

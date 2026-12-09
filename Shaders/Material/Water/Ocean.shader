@@ -110,6 +110,7 @@ Shader "VividRP/Material/Water/Ocean"
             #pragma multi_compile _ VIVID_SHALLOW_WATER_GLOBAL_FIELD
             #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
             #pragma multi_compile _ VIVID_OCEAN_KELVIN_WAKE
+            #pragma multi_compile _ VIVID_OCEAN_GLOBAL_SDF_SHORE
             #pragma vertex VertOcean
             #pragma fragment FragOcean
 
@@ -912,28 +913,32 @@ Shader "VividRP/Material/Water/Ocean"
                 }
 
                 // -----------------------------------------------------------------
-                // 6. Dielectric Fresnel + Sky IBL + Coastal/Island SSR
+                // 6. Coastal Shore Field (GlobalSDF + Slope Compensation) & Subsurface Bubble Veil
                 // -----------------------------------------------------------------
-                float F = VividWaterFresnelDielectric(NdotV, ior) * shoreFade;
-                float3 R = reflect(-V, N);
-                R.y = max(R.y, 0.012f);
-                R = normalize(R);
+                float shoreHorizDist = 100.0f;
+                float2 shoreNormalXZ = -windDir;
+                bool inCoastalRange = _ShoreSurfDepth > 1e-3f
+                    && _ShoreSurfIntensity > 1e-3f
+                    && ((hasOpaqueGround && verticalDepth < max(_ShoreSurfDepth * 5.0f, 14.0f))
+                        #if defined(VIVID_OCEAN_GLOBAL_SDF_SHORE)
+                        || (camDist < 120.0f)
+                        #endif
+                        );
+                if (inCoastalRange)
+                {
+                    VividResolveOceanShoreField(
+                        input.positionWS,
+                        verticalDepth,
+                        camDist,
+                        windDir,
+                        hasOpaqueGround,
+                        shoreHorizDist,
+                        shoreNormalXZ);
+                }
 
-                float3 skyReflPreExposed = VividApplyPreExposure(EvaluateOceanSkyEnvironment(R, effectiveRoughness, mainLightDirWS, mainLightRadiance));
-                float4 ssr = TraceOceanSSR(input.positionWS, R, effectiveRoughness, camDist, pixelCoord);
-                float3 envReflPreExposed = lerp(skyReflPreExposed, ssr.rgb, ssr.a) * _ReflectionIntensity;
-                float3 directSpecPreExposed = VividApplyPreExposure(directSpec) * shoreFade;
-
-                if (debugMode == 6u)
-                    return float4(envReflPreExposed * F + directSpecPreExposed, 1.0f);
-
-                float3 oceanPreExposed = lerp(underwaterPreExposed, envReflPreExposed, F) + directSpecPreExposed;
-
-                // -----------------------------------------------------------------
-                // 7. Three-Layer Physical Foam (Conditional Noise Evaluation - P1)
-                // -----------------------------------------------------------------
                 float distFoamFade = 1.0f - smoothstep(180.0f, 950.0f, camDist);
-                bool needShoreSurf = hasOpaqueGround && _ShoreSurfDepth > 1e-3f && _ShoreSurfIntensity > 1e-3f && verticalDepth < _ShoreSurfDepth * 1.25f;
+                float shoreMaxZone = max(_ShoreSurfDepth * 2.15f, 2.8f) * 1.45f;
+                bool needShoreSurf = inCoastalRange && (shoreHorizDist < shoreMaxZone);
                 bool needWhitecaps = (wave.whitecapMask * _WhitecapIntensity * distFoamFade) > 1e-3f;
                 bool needWakeFoam = localWakeFoam > 1e-3f;
                 bool needStreaks = (_WindStreakIntensity * distFoamFade) > 1e-3f;
@@ -951,6 +956,57 @@ Shader "VividRP/Material/Water/Ocean"
                         windStreaks);
                 }
 
+                VividOceanShoreSurfSample shoreSurfSample;
+                shoreSurfSample.surfaceFoam = 0.0f;
+                shoreSurfSample.foamThickness = 0.0f;
+                shoreSurfSample.subsurfaceVeil = 0.0f;
+                shoreSurfSample.contactAlpha = 1.0f;
+                if (needShoreSurf)
+                {
+                    shoreSurfSample = VividEvaluateOceanShoreSurfV2(
+                        input.positionWS.xz,
+                        verticalDepth,
+                        shoreHorizDist,
+                        shoreNormalXZ,
+                        wave.displacementWS.y,
+                        windDir,
+                        time,
+                        _ShoreSurfDepth,
+                        _ShoreSurfSpeed,
+                        _FoamScale,
+                        foamCell);
+                }
+
+                // Aerated milky-turquoise micro-bubble veil churned underneath breaking coastal surf
+                if (shoreSurfSample.subsurfaceVeil > 1e-3f)
+                {
+                    float3 surfBubbleTint = lerp(_ScatterColor.rgb, _ShallowColor.rgb * 1.12f, 0.58f)
+                        * (skyAmbient * 0.58f + clampedSunRad * (0.24f * sunElevation * (0.35f + 0.65f * mainShadow)));
+                    float veilWeight = saturate(shoreSurfSample.subsurfaceVeil * _ShoreSurfIntensity * 0.34f);
+                    underwaterPreExposed = lerp(underwaterPreExposed, VividApplyPreExposure(surfBubbleTint), veilWeight);
+                }
+
+                // -----------------------------------------------------------------
+                // 7. Dielectric Fresnel + Sky IBL + Coastal/Island SSR
+                // -----------------------------------------------------------------
+                float F = VividWaterFresnelDielectric(NdotV, ior) * shoreFade;
+                float3 R = reflect(-V, N);
+                R.y = max(R.y, 0.012f);
+                R = normalize(R);
+
+                float3 skyReflPreExposed = VividApplyPreExposure(EvaluateOceanSkyEnvironment(R, effectiveRoughness, mainLightDirWS, mainLightRadiance));
+                float4 ssr = TraceOceanSSR(input.positionWS, R, effectiveRoughness, camDist, pixelCoord);
+                float3 envReflPreExposed = lerp(skyReflPreExposed, ssr.rgb, ssr.a) * _ReflectionIntensity;
+                float3 directSpecPreExposed = VividApplyPreExposure(directSpec) * shoreFade;
+
+                if (debugMode == 6u)
+                    return float4(envReflPreExposed * F + directSpecPreExposed, 1.0f);
+
+                float3 oceanPreExposed = lerp(underwaterPreExposed, envReflPreExposed, F) + directSpecPreExposed;
+
+                // -----------------------------------------------------------------
+                // 8. Three-Layer Physical Foam with 3D Micro-Bump Shading
+                // -----------------------------------------------------------------
                 // Layer 1: Deep-sea breaking whitecaps (Jacobian folding) + Langmuir wind streaks
                 float whitecaps = needWhitecaps
                     ? smoothstep(0.24f, 0.82f, wave.whitecapMask * (0.55f + 0.85f * foamCell)) * _WhitecapIntensity * distFoamFade
@@ -959,42 +1015,64 @@ Shader "VividRP/Material/Water/Ocean"
                     ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade
                     : 0.0f;
 
-                // Layer 2: Rhythmic coastal surf swash bands + shoaling breaking surf driven by live wave depth against cliffs & shoals
-                float shoreSurf = needShoreSurf
-                    ? VividEvaluateOceanShoreSurf(input.positionWS.xz, verticalDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
-                    : 0.0f;
+                // Layer 2: Three-layer GlobalSDF/slope-compensated coastal surf + shoaling breaking surge
+                float shoreSurf = saturate(shoreSurfSample.surfaceFoam * _ShoreSurfIntensity);
                 if (hasOpaqueGround && _ShoalingSurfBoost > 1e-3f && shoalingT < 0.85f)
                 {
-                    float surfZoneBand = smoothstep(0.04f, 0.42f, verticalDepth) * (1.0f - smoothstep(0.55f, max(_ShoalingDepth * 0.62f, 1.0f), verticalDepth));
-                    float crestSurge = saturate((wave.displacementWS.y + 0.14f) * 1.55f + 0.32f);
-                    shoreSurf = saturate(shoreSurf + surfZoneBand * crestSurge * (0.45f + 0.75f * foamCell) * _ShoalingSurfBoost * 0.42f);
+                    float surfZoneBand = smoothstep(0.06f, 0.48f, verticalDepth) * (1.0f - smoothstep(0.65f, max(_ShoalingDepth * 0.65f, 1.2f), verticalDepth));
+                    float crestSurge = saturate((wave.displacementWS.y + 0.14f) * 1.55f + 0.25f);
+                    float shoalLace = smoothstep(0.32f, 0.78f, foamCell * 0.85f + surfZoneBand * 0.35f);
+                    shoreSurf = saturate(shoreSurf + surfZoneBand * crestSurge * shoalLace * _ShoalingSurfBoost * 0.38f * shoreSurfSample.contactAlpha);
                 }
 
-                // Layer 3: Local interactive wake foam (VividShallowWaterSystem) with organic frothy bubble breakup
+                // Layer 3: Local interactive wake foam (VividShallowWaterSystem + Phase 6 Kelvin/prop wash)
                 float wakeEnergy = saturate(localWakeFoam * 0.78f);
                 float wakeFoam = needWakeFoam
                     ? smoothstep(0.18f, 0.88f, foamCell * 0.92f + wakeEnergy * 0.52f) * wakeEnergy
                     : 0.0f;
 
                 float totalFoam = saturate(whitecaps + streaks + shoreSurf + wakeFoam);
+                float foamThickness = saturate(
+                    shoreSurfSample.foamThickness * _ShoreSurfIntensity
+                    + whitecaps * 0.82f
+                    + wakeFoam * 0.68f
+                    + streaks * 0.22f);
+
+                // Uniform screen-space micro-bump derivatives for 3D puffy foam pile lighting
+                float dFoamDx = ddx(foamThickness);
+                float dFoamDy = ddy(foamThickness);
 
                 if (debugMode == 4u)
                     return float4(VividApplyPreExposure(float3(saturate(1.0f - wave.jacobian), totalFoam, shoreSurf)), 1.0f);
 
                 if (totalFoam > 1e-4f)
                 {
-                    // Foam is diffuse rough bubbles: suppress mirror reflection underneath and light with diffuse + ambient
-                    float foamNdotL = saturate(dot(N, mainLightDirWS) * 0.65f + 0.35f);
-                    float3 foamLit = _FoamColor.rgb * (clampedSunRad * (0.42f * foamNdotL * mainShadow) + min(skyAmbient, 1.4f.xxx) * 0.55f);
-                    oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), totalFoam);
+                    float3 camRight = UNITY_MATRIX_I_V._m00_m10_m20;
+                    float3 camUp    = UNITY_MATRIX_I_V._m01_m11_m21;
+                    float bumpStrength = saturate(1.0f - camDist * 0.012f) * 2.35f;
+                    float3 foamN = SafeNormalize(N - camRight * (dFoamDx * bumpStrength) - camUp * (dFoamDy * bumpStrength));
+
+                    // Thick foam piles catch warm sunlight on windward tops and luminous sky ambient even in cliff shadow;
+                    // thin lace strands softly inherit wet shallow-water turquoise translucency
+                    float foamNdotL = saturate(dot(foamN, mainLightDirWS) * 0.65f + 0.35f);
+                    float foamWrapBack = pow(saturate(dot(V, -mainLightDirWS) * 0.5f + 0.5f), 2.5f) * 0.12f * sunElevation;
+                    float cavityAO = lerp(0.80f, 1.0f, foamThickness);
+                    float3 foamTint = lerp(lerp(_ShallowColor.rgb * 1.12f, _FoamColor.rgb, 0.66f), _FoamColor.rgb, saturate(foamThickness * 1.25f));
+                    float shadowLift = 0.30f + 0.70f * mainShadow;
+                    float3 foamLit = foamTint * (clampedSunRad * ((0.34f * foamNdotL + foamWrapBack) * shadowLift) + min(skyAmbient, 1.35f.xxx) * (0.64f * cavityAO));
+
+                    // Preserve subtle liquid sheen glinting through thin lacy bubble webs
+                    float foamBlend = saturate(totalFoam * (0.76f + 0.24f * foamThickness));
+                    oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), foamBlend);
                 }
 
-                // Seamless blend into untouched shoreline rock/sand where live verticalDepth -> 0
+                // Seamless noise-feathered blend into wet shoreline rock/sand (zero triangle intersection aliasing!)
                 if (hasOpaqueGround && shoreFade < 0.999f)
                 {
                     float3 untouchedBg = _OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb;
                     float wetRim = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.01f), verticalDepth);
-                    oceanPreExposed = lerp(untouchedBg * lerp(1.0f, 1.0f - _WetShoreDarkening, wetRim), oceanPreExposed, saturate(shoreFade + totalFoam));
+                    float edgeAlpha = saturate(shoreFade + totalFoam * shoreSurfSample.contactAlpha);
+                    oceanPreExposed = lerp(untouchedBg * lerp(1.0f, 1.0f - _WetShoreDarkening, wetRim), oceanPreExposed, edgeAlpha);
                 }
 
                 // -----------------------------------------------------------------

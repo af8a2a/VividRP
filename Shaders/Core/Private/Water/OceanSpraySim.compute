@@ -265,10 +265,14 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
         }
         else
         {
-            // Coastal Reef / Sea Stack Surf Crash Plume
+            // Coastal Reef / Sea Stack Windward Surf Crash Plume
+            // Coupled 1-to-1 with Ocean.shader windward exposure so wave-impact faces erupt
+            // with misty breaking plumes while leeward coves remain calm.
             float angle = SprayRand01(rng) * 6.2831853f;
             float2 radialDir = float2(cos(angle), sin(angle));
-            float ringDist = radius * (0.82f + 0.30f * SprayRand01(rng));
+            float windwardImpact = saturate(dot(-radialDir, windDir) * 0.65f + 0.48f);
+
+            float ringDist = radius * (0.88f + 0.24f * SprayRand01(rng));
             float2 probeXZ = em.posAndRadius.xz + radialDir * ringDist;
 
             float3 localDisp;
@@ -276,20 +280,32 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
             float localFoam;
             SampleOceanCrestState(probeXZ, localDisp, localJ, localFoam);
 
-            // Surge-modulated breaking crash: bursts strongest when swell crest rises against the rock
-            float surge = saturate((localDisp.y + 0.28f) * 1.45f + localFoam * 0.65f);
-            if (SprayRand01(rng) > saturate(0.30f + 0.70f * surge))
+            // Surge-modulated breaking crash: bursts strongest when swell crest rises against windward rock
+            float surge = saturate((localDisp.y + 0.26f) * 1.55f + localFoam * 0.70f);
+            float burstGate = saturate((0.20f + 0.80f * surge) * (0.38f + 0.98f * windwardImpact));
+            if (SprayRand01(rng) > burstGate)
                 return;
 
-            float3 spawnPos = float3(probeXZ.x, seaLevelY + max(localDisp.y, -0.15f) + 0.15f, probeXZ.y);
-            float outSpeed = (1.1f + 2.0f * SprayRand01(rng)) * (0.65f + 0.55f * surge);
-            float upSpeed = (1.8f + 2.9f * SprayRand01(rng)) * (0.55f + 0.65f * surge);
-            float3 spawnVel = float3(radialDir.x * outSpeed, upSpeed, radialDir.y * outSpeed)
-                + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.28f);
+            bool highCrashPlume = (windwardImpact > 0.62f && SprayRand01(rng) < 0.38f * surge);
+            float3 spawnPos = float3(
+                probeXZ.x,
+                seaLevelY + max(localDisp.y, -0.12f) + (highCrashPlume ? 0.28f : 0.12f),
+                probeXZ.y);
 
-            float pSize = baseSize * (0.85f + 0.95f * SprayRand01(rng));
-            float pLife = lerp(lifeMin * 0.85f, lifeMax * 0.95f, SprayRand01(rng));
-            SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_REEF, 0.78f, 1.95f, rng);
+            float impactBoost = 0.60f + 0.85f * windwardImpact;
+            float outSpeed = (1.05f + 1.85f * SprayRand01(rng)) * (0.62f + 0.52f * surge) * impactBoost;
+            float upSpeed = highCrashPlume
+                ? (2.9f + 2.4f * SprayRand01(rng)) * (0.65f + 0.55f * surge) * impactBoost
+                : (1.45f + 2.10f * SprayRand01(rng)) * (0.55f + 0.55f * surge) * impactBoost;
+
+            // Wind carries breaking reef mist slightly upslope & over the surf zone
+            float3 spawnVel = float3(radialDir.x * outSpeed, upSpeed, radialDir.y * outSpeed)
+                + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (highCrashPlume ? 0.36f : 0.24f));
+
+            float pSize = baseSize * (highCrashPlume ? (0.95f + 1.15f * SprayRand01(rng)) : (0.78f + 0.88f * SprayRand01(rng)));
+            float pLife = lerp(lifeMin * 0.82f, lifeMax * (highCrashPlume ? 1.12f : 0.92f), SprayRand01(rng));
+            float pOpacity = highCrashPlume ? 0.82f : 0.74f;
+            SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_REEF, pOpacity, highCrashPlume ? 2.25f : 1.80f, rng);
         }
         return;
     }
@@ -318,25 +334,31 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
         float3 sdfProbe = float3(surfPosWS.x, seaLevelY + 0.18f, surfPosWS.z);
         if (VividGlobalSdfTrySample(sdfProbe, sdfDist, sdfLevel))
         {
-            if (sdfDist > 0.02f && sdfDist < 1.35f && dispWS.y > -0.10f)
+            if (sdfDist > 0.02f && sdfDist < 1.45f && dispWS.y > -0.12f)
             {
-                float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 2.2f * saturate(1.0f - sdfDist / 1.35f));
+                // Estimate outward rock normal from GlobalSDF gradient for windward wave-slam coupling
+                float dX = sdfDist, dZ = sdfDist;
+                uint tmpLvl = 0u;
+                VividGlobalSdfTrySample(sdfProbe + float3(0.35f, 0.0f, 0.0f), dX, tmpLvl);
+                VividGlobalSdfTrySample(sdfProbe + float3(0.0f, 0.0f, 0.35f), dZ, tmpLvl);
+                float2 outXZ = normalize(float2(dX - sdfDist, dZ - sdfDist) + float2(1e-4f, 0.0f));
+
+                float windwardImpact = saturate(dot(-outXZ, windDir) * 0.65f + 0.48f);
+                float swellSurge = saturate((dispWS.y + 0.22f) * 1.45f + foam * 0.55f);
+                float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 2.55f
+                    * saturate(1.0f - sdfDist / 1.45f)
+                    * (0.38f + 0.95f * windwardImpact)
+                    * (0.45f + 0.55f * swellSurge));
                 if (SprayRand01(rng) <= crashProb)
                 {
-                    // Estimate outward rock normal from GlobalSDF gradient
-                    float dX = sdfDist, dZ = sdfDist;
-                    uint tmpLvl = 0u;
-                    VividGlobalSdfTrySample(sdfProbe + float3(0.35f, 0.0f, 0.0f), dX, tmpLvl);
-                    VividGlobalSdfTrySample(sdfProbe + float3(0.0f, 0.0f, 0.35f), dZ, tmpLvl);
-                    float2 outXZ = normalize(float2(dX - sdfDist, dZ - sdfDist) + float2(1e-4f, 0.0f));
-
-                    float upSpeed = 2.4f + 3.4f * SprayRand01(rng);
-                    float outSpeed = 1.4f + 2.0f * SprayRand01(rng);
+                    float impactBoost = 0.62f + 0.78f * windwardImpact;
+                    float upSpeed = (2.2f + 3.4f * SprayRand01(rng)) * impactBoost;
+                    float outSpeed = (1.25f + 1.95f * SprayRand01(rng)) * impactBoost;
                     float3 velWS = float3(outXZ.x * outSpeed, upSpeed, outXZ.y * outSpeed)
-                        + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.25f);
-                    float pSize = baseSize * (1.1f + 1.0f * SprayRand01(rng));
-                    float pLife = lerp(lifeMin, lifeMax * 1.1f, SprayRand01(rng));
-                    SpawnSprayParticle(surfPosWS + float3(0.0f, 0.22f, 0.0f), velWS, pSize, pLife, SPRAY_KIND_REEF, 0.85f, 2.5f, rng);
+                        + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.30f);
+                    float pSize = baseSize * (1.0f + 1.05f * SprayRand01(rng));
+                    float pLife = lerp(lifeMin, lifeMax * 1.12f, SprayRand01(rng));
+                    SpawnSprayParticle(surfPosWS + float3(0.0f, 0.20f, 0.0f), velWS, pSize, pLife, SPRAY_KIND_REEF, 0.85f, 2.35f, rng);
                     return;
                 }
             }

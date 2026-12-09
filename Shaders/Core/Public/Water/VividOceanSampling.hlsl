@@ -480,7 +480,324 @@ float VividEvaluateOceanWhitecapPattern(
     return VividEvaluateOceanWhitecapPatternConditional(worldXZ, windDirXZ, time, foamScale, true, windStreaks);
 }
 
-// Periodic onshore coastal surf / breaking swash bands driven by true vertical water depth.
+// ============================================================================
+// Coastal Shoreline Surf V2:
+//   - Optional 3D GlobalSDF horizontal shore distance & normal (slope-independent)
+//   - Screen-space seabed slope-compensated horizontal shore distance fallback
+//   - Dual-octave Voronoi cellular bubble lace web (crisp filaments + open water holes)
+//   - Three-layer asymmetric Swash Run-up / Backwash Retraction + Subsurface Bubble Veil
+// ============================================================================
+
+#if defined(VIVID_OCEAN_GLOBAL_SDF_SHORE) && !defined(VIVID_GLOBAL_SDF_INCLUDED)
+Texture3D<float> _GlobalSdfNear;
+Texture3D<float> _GlobalSdfMiddle;
+Texture3D<float> _GlobalSdfFar;
+StructuredBuffer<uint> _GlobalSdfPages;
+float4 _GlobalSdfLevels[3];
+float4 _GlobalSdfScroll[3];
+
+static const int kOceanSdfRes = 128;
+static const float kOceanSdfBand = 8.0f;
+static const uint kOceanSdfBrickShift = 3u;
+static const uint kOceanSdfBrickSize = 8u;
+static const uint kOceanSdfStoredBrickSize = 9u;
+static const uint kOceanSdfBrickRes = 16u;
+static const uint kOceanSdfPagesPerSlice = 256u;
+static const uint kOceanSdfPagesPerLevel = 4096u;
+
+float VividOceanSampleSdfAtlas(Texture3D<float> atlas, float3 cell, uint level)
+{
+    uint3 physical = uint3(cell) & (uint(kOceanSdfRes) - 1u);
+    uint3 brick = physical >> kOceanSdfBrickShift;
+    uint page = _GlobalSdfPages[level * kOceanSdfPagesPerLevel
+        + brick.x + kOceanSdfBrickRes * brick.y + kOceanSdfPagesPerSlice * brick.z];
+    if (page == 0u)
+        return kOceanSdfBand;
+
+    uint slot = page - 1u;
+    uint3 tile = uint3(slot & (kOceanSdfBrickRes - 1u), (slot >> 4u) & (kOceanSdfBrickRes - 1u), slot >> 8u);
+    uint3 size;
+    atlas.GetDimensions(size.x, size.y, size.z);
+    float3 atlasCell = float3(tile * kOceanSdfStoredBrickSize + (physical & (kOceanSdfBrickSize - 1u))) + frac(cell);
+    return atlas.SampleLevel(sampler_LinearClamp, (atlasCell + 0.5f) * rcp(float3(size)), 0.0f);
+}
+
+bool VividOceanTrySampleGlobalSdf(float3 positionWS, out float outDistWorld, out float outBandWorld)
+{
+    uint level = 3u;
+    [unroll]
+    for (uint i = 0u; i < 3u; i++)
+    {
+        float4 layout = _GlobalSdfLevels[i];
+        if (layout.w <= 1e-4f)
+            continue;
+        float3 grid = (positionWS - layout.xyz) / layout.w;
+        if (level == 3u && all(grid >= 1.0f) && all(grid <= float(kOceanSdfRes) - 2.0f))
+            level = i;
+    }
+
+    if (level >= 3u)
+    {
+        outDistWorld = 1e4f;
+        outBandWorld = 1.0f;
+        return false;
+    }
+
+    float4 layout = _GlobalSdfLevels[level];
+    float3 grid = clamp((positionWS - layout.xyz) / layout.w, 0.0f, float(kOceanSdfRes) - 1.0f);
+    float3 cell = grid + _GlobalSdfScroll[level].xyz;
+    float dVoxels = (level == 0u)
+        ? VividOceanSampleSdfAtlas(_GlobalSdfNear, cell, 0u)
+        : ((level == 1u)
+            ? VividOceanSampleSdfAtlas(_GlobalSdfMiddle, cell, 1u)
+            : VividOceanSampleSdfAtlas(_GlobalSdfFar, cell, 2u));
+
+    outBandWorld = kOceanSdfBand * layout.w;
+    outDistWorld = dVoxels * layout.w;
+    return true;
+}
+#endif
+
+// Fast 2D hash in [0, 1]^2 for cellular Voronoi bubble distribution
+float2 VividOceanCellHash22(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+// Fast 2D cellular Voronoi returning (F1, F2 - F1) for organic sea-foam bubble filaments & holes
+float2 VividOceanVoronoi2D(float2 p)
+{
+    float2 n = floor(p);
+    float2 f = frac(p);
+
+    float md1 = 8.0f;
+    float md2 = 8.0f;
+    [unroll]
+    for (int j = -1; j <= 1; j++)
+    {
+        [unroll]
+        for (int i = -1; i <= 1; i++)
+        {
+            float2 g = float2((float)i, (float)j);
+            float2 o = VividOceanCellHash22(n + g) * 0.82f + 0.09f;
+            float2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < md1)
+            {
+                md2 = md1;
+                md1 = d;
+            }
+            else if (d < md2)
+            {
+                md2 = d;
+            }
+        }
+    }
+    float f1 = sqrt(md1);
+    float f2 = sqrt(md2);
+    return float2(f1, f2 - f1);
+}
+
+// Evaluates two-octave heavily domain-warped organic sea-foam lace web:
+//   x = crisp natural frothy bubble filaments with dark open water holes (zero geometric honeycomb!)
+//   y = turbulent frothy foam body density
+float2 VividOceanEvaluateLacyFoamWeb(
+    float2 worldXZ,
+    float2 shoreNormalXZ,
+    float2 windDirXZ,
+    float time,
+    float foamScale)
+{
+    float2 nDir = length(shoreNormalXZ) > 1e-4f ? normalize(shoreNormalXZ) : windDirXZ;
+    float2 tDir = float2(-nDir.y, nDir.x);
+
+    // Gently stretch foam filaments seaward along backwash drainage flow
+    float2 flowCoord = float2(dot(worldXZ, tDir), dot(worldXZ, nDir) * 0.82f);
+    float scale = max(foamScale, 0.25f);
+
+    // Strong two-octave eddy domain warping destroys polygonal Voronoi regularity into authentic seafoam
+    float2 w0 = float2(
+        VividOceanGradNoise2D(worldXZ * (scale * 0.45f) - windDirXZ * (time * 0.14f)).x - 0.5f,
+        VividOceanGradNoise2D(worldXZ * (scale * 0.45f) + float2(7.3f, 4.1f) + nDir * (time * 0.11f)).x - 0.5f);
+    float2 w1 = float2(
+        VividOceanGradNoise2D(worldXZ * (scale * 1.15f) + w0 * 1.1f + float2(13.7f, 2.9f) + windDirXZ * (time * 0.19f)).x - 0.5f,
+        VividOceanGradNoise2D(worldXZ * (scale * 1.15f) - w0 * 1.1f + float2(5.1f, 17.3f) - nDir * (time * 0.16f)).x - 0.5f);
+    float2 totalWarp = w0 * 1.45f + w1 * 0.65f;
+
+    // Fine 0.28-0.50m bubble cells with heavy curl-like warp
+    float2 uvMacro = flowCoord * (scale * 1.38f) + totalWarp * 1.15f - float2(0.0f, time * 0.18f);
+    float2 uvMicro = worldXZ * (scale * 3.10f) + totalWarp * 0.82f - windDirXZ * (time * 0.26f);
+
+    float2 vMacro = VividOceanVoronoi2D(uvMacro);
+    float2 vMicro = VividOceanVoronoi2D(uvMicro);
+
+    float fbm0 = VividOceanGradNoise2D(worldXZ * (scale * 0.65f) + totalWarp * 0.60f - nDir * (time * 0.15f)).x;
+    float fbm1 = VividOceanGradNoise2D(worldXZ * (scale * 1.95f) - totalWarp * 0.45f - windDirXZ * (time * 0.24f) + float2(3.7f, 9.1f)).x;
+    float fbm2 = VividOceanGradNoise2D(worldXZ * (scale * 4.80f) + windDirXZ * (time * 0.34f) + float2(11.3f, 6.7f)).x;
+    float fbmCloud = saturate(fbm0 * 0.44f + fbm1 * 0.36f + fbm2 * 0.20f);
+
+    // Organic ROUNDED bursting bubble holes (driven by jittered radial F1, NOT straight geometric Voronoi polygons!)
+    // Jittering F1 with high-frequency fbm2 gives fluffy, frothy, variably-thick seafoam strands.
+    float macroJitter = (fbm1 - 0.5f) * 0.20f + (fbm2 - 0.5f) * 0.14f;
+    float microJitter = (fbm2 - 0.5f) * 0.18f;
+    float bubbleRingMacro = smoothstep(0.32f, 0.62f, vMacro.x + macroJitter);
+    float bubbleRingMicro = smoothstep(0.28f, 0.58f, vMicro.x + microJitter);
+
+    // Subtle soft filament accent (heavily eroded by FBM so straight lines never appear)
+    float softFilament = (1.0f - smoothstep(0.02f, 0.20f, vMacro.y + abs(macroJitter) * 0.6f)) * smoothstep(0.25f, 0.75f, fbmCloud);
+
+    float lacyWeb = saturate((bubbleRingMacro * 0.66f + bubbleRingMicro * 0.44f + softFilament * 0.28f) * (0.42f + 0.88f * fbmCloud));
+    float frothyBody = saturate(fbmCloud * 0.70f + bubbleRingMicro * 0.38f);
+
+    return float2(lacyWeb, frothyBody);
+}
+
+struct VividOceanShoreSurfSample
+{
+    float surfaceFoam;      // Crisp opaque-to-lacy breaking & backwash surface foam (0..1)
+    float foamThickness;    // Foam pile height for 3D micro-bump normal & self-shadowing (0..1)
+    float subsurfaceVeil;   // Aerated milky-turquoise underwater micro-bubble veil beneath surf (0..1)
+    float contactAlpha;     // Soft noise-eroded waterline feather eliminating mesh intersection aliasing
+};
+
+// Asymmetric surf wave profile: steep frothy leading lip + wide receding backwash apron
+float2 VividOceanAsymSurfProfile(float f)
+{
+    float lip = smoothstep(0.0f, 0.12f, f) * smoothstep(0.36f, 0.12f, f);
+    float tail = smoothstep(0.08f, 0.24f, f) * pow(saturate(1.0f - (f - 0.18f) * 1.22f), 1.45f);
+    return float2(lip, tail);
+}
+
+// Resolves C-infinity smooth horizontal shore distance (meters) and outward seaward shore normal XZ
+// using 3D GlobalSDF when present + facet-free non-linear compressive depth expansion for steep slopes.
+void VividResolveOceanShoreField(
+    float3 surfacePosWS,
+    float verticalDepth,
+    float camDist,
+    float2 windDirXZ,
+    bool hasOpaqueGround,
+    out float shoreHorizDist,
+    out float2 shoreNormalXZ)
+{
+    shoreHorizDist = 100.0f;
+    shoreNormalXZ = -windDirXZ;
+
+    // 1. C-infinity smooth compressive depth-to-shore mapping:
+    //    Expands steep volcanic cliff/rock shallow zones naturally into 2.5-4.5m horizontal surf aprons
+    //    with ZERO low-poly triangle-facet discontinuities!
+    if (hasOpaqueGround)
+    {
+        shoreHorizDist = pow(max(verticalDepth, 0.0f), 0.72f) * 1.42f;
+    }
+
+    // 2. 3D GlobalSDF Clipmap Horizontal Shore Distance & Trilinear 3D Gradient Normal (when active)
+    #if defined(VIVID_OCEAN_GLOBAL_SDF_SHORE)
+    if (camDist < 120.0f)
+    {
+        float sdfDist, sdfBand;
+        float3 sdfProbe = float3(surfacePosWS.x, surfacePosWS.y + 0.10f, surfacePosWS.z);
+        if (VividOceanTrySampleGlobalSdf(sdfProbe, sdfDist, sdfBand) && sdfDist < sdfBand * 0.85f)
+        {
+            float cleanSdf = max(sdfDist, 0.0f);
+            if (cleanSdf < shoreHorizDist)
+            {
+                shoreHorizDist = cleanSdf;
+                float dX, dZ, tmpBand;
+                VividOceanTrySampleGlobalSdf(sdfProbe + float3(0.45f, 0.0f, 0.0f), dX, tmpBand);
+                VividOceanTrySampleGlobalSdf(sdfProbe + float3(0.0f, 0.0f, 0.45f), dZ, tmpBand);
+                float2 sdfGrad = float2(dX - sdfDist, dZ - sdfDist);
+                float gLen = length(sdfGrad);
+                if (gLen > 1e-3f)
+                    shoreNormalXZ = sdfGrad / gLen;
+            }
+        }
+    }
+    #endif
+}
+
+// Three-layer coastal surf: organic contact splash + dual-phase asymmetric swash/backwash + Voronoi lace & bubble veil
+VividOceanShoreSurfSample VividEvaluateOceanShoreSurfV2(
+    float2 worldXZ,
+    float verticalDepth,
+    float shoreHorizDist,
+    float2 shoreNormalXZ,
+    float waveHeight,
+    float2 windDirXZ,
+    float time,
+    float surfDepth,
+    float surfSpeed,
+    float foamScale,
+    float foamCell)
+{
+    VividOceanShoreSurfSample o;
+    o.surfaceFoam = 0.0f;
+    o.foamThickness = 0.0f;
+    o.subsurfaceVeil = 0.0f;
+    o.contactAlpha = 1.0f;
+
+    // Windward faces experience stronger, wider breaking surf; sheltered leeward faces remain calmer
+    float windward = clamp(dot(-shoreNormalXZ, windDirXZ) * 0.42f + 0.66f, 0.42f, 1.08f);
+    float zoneWidth = max(surfDepth * 2.15f, 2.8f) * (0.68f + 0.45f * windward);
+    if (surfDepth <= 1e-3f || shoreHorizDist > zoneWidth * 1.45f)
+        return o;
+
+    // 1. Two-octave world-space domain warping shatters contour lines into organic surging tongues
+    float warpMacro = (VividOceanGradNoise2D(worldXZ * 0.22f - windDirXZ * (time * 0.14f)).x - 0.5f) * 1.45f;
+    float warpMed   = (VividOceanGradNoise2D(worldXZ * 0.68f + shoreNormalXZ * (time * 0.24f) + float2(3.1f, 5.7f)).x - 0.5f) * 0.58f;
+    float dWarped = max(shoreHorizDist + warpMacro + warpMed - waveHeight * 0.65f, 0.0f);
+    float dNorm = saturate(dWarped / zoneWidth);
+
+    // 2. Flow-stretched Voronoi cellular bubble lace & turbulent frothy body
+    float2 webSample = VividOceanEvaluateLacyFoamWeb(worldXZ, shoreNormalXZ, windDirXZ, time, foamScale);
+    float laceWeb = webSample.x;
+    float frothyBody = saturate(webSample.y * 0.78f + foamCell * 0.28f);
+
+    // Soft noise-eroded waterline contact feathering eliminates hard mesh-intersection stair-stepping
+    float contactFeather = smoothstep(0.006f, 0.085f, verticalDepth + (frothyBody - 0.38f) * 0.055f);
+    o.contactAlpha = contactFeather;
+
+    // 3. Layer A: Organic Contact Splash Rim clinging to wet coastal rock/sand (lacy edge, never a solid stripe)
+    float contactRadius = 0.48f + 0.28f * windward;
+    float contactDist = exp(-pow(dWarped / contactRadius, 1.42f));
+    float surgeBoost = saturate(0.62f + waveHeight * 0.88f + 0.22f * sin(time * surfSpeed * 0.85f + warpMacro * 2.2f));
+    float contactRaw = contactDist * surgeBoost * (0.34f + 0.82f * frothyBody) + laceWeb * contactDist * 0.52f;
+    float contactFoam = smoothstep(0.34f, 0.74f, contactRaw);
+
+    // 4. Layer B: Dual-Phase Asymmetric Swash Run-up & Receding Backwash Lace
+    float surgePulse = sin(time * surfSpeed * 0.72f + warpMacro * 1.55f) * 0.16f;
+    float f0 = frac(dNorm * 1.55f + warpMacro * 0.26f - time * (surfSpeed * 0.145f) + surgePulse);
+    float f1 = frac(dNorm * 2.35f + 0.47f + warpMed * 0.45f - time * (surfSpeed * 0.112f) - surgePulse * 0.65f);
+
+    float2 prof0 = VividOceanAsymSurfProfile(f0);
+    float2 prof1 = VividOceanAsymSurfProfile(f1);
+
+    float swashEnv = pow(1.0f - dNorm, 1.18f) * smoothstep(0.0f, 0.08f, dNorm) * (0.58f + 0.52f * windward);
+
+    // Thick frothy leading breaker lip eroded with organic bubble texture
+    float lipSignal = max(prof0.x, prof1.x * 0.78f) * swashEnv;
+    float lipFoam = smoothstep(0.26f, 0.70f, lipSignal * (0.40f + 0.92f * frothyBody) + lipSignal * laceWeb * 0.56f);
+
+    // Wide receding backwash tail opening rapidly into delicate Voronoi cellular lace
+    float tailSignal = max(prof0.y * 0.90f, prof1.y * 0.75f) * swashEnv;
+    float tailLace = smoothstep(0.32f, 0.74f, laceWeb * (0.58f + 0.72f * tailSignal) * saturate(tailSignal * 1.85f));
+
+    // 5. Layer C: Residual Drifting Backwash Lace & Translucent Subsurface Aerated Turquoise Bubble Veil
+    //    Use smooth zero-at-boundary polynomial decay pow(1 - dNorm, p) so no outer cutoff halo ever appears
+    float smoothOuter = pow(saturate(1.0f - dNorm), 2.15f);
+    float residualEnv = smoothOuter * (0.52f + 0.48f * windward);
+    float residualLace = smoothstep(0.36f, 0.76f, laceWeb * (0.76f + 0.48f * frothyBody) * residualEnv * 1.48f) * 0.78f;
+
+    float combinedFoam = saturate(max(contactFoam, max(lipFoam, max(tailLace, residualLace))));
+    o.surfaceFoam = combinedFoam * contactFeather;
+    o.foamThickness = saturate(contactFoam * 0.80f + lipFoam * 0.96f + tailLace * 0.44f + residualLace * 0.28f) * contactFeather;
+    o.subsurfaceVeil = saturate(pow(saturate(1.0f - dNorm), 2.35f) * smoothstep(0.18f, 0.86f, frothyBody) * (0.52f + 0.48f * windward) * contactFeather
+                                + o.surfaceFoam * 0.32f);
+    return o;
+}
+
+// Legacy wrapper retained for backwards compatibility
 float VividEvaluateOceanShoreSurf(
     float2 worldXZ,
     float verticalDepth,
@@ -490,21 +807,9 @@ float VividEvaluateOceanShoreSurf(
     float surfSpeed,
     float foamCell)
 {
-    if (surfDepth <= 1e-3f || verticalDepth >= surfDepth * 1.25f)
-        return 0.0f;
-
-    float depthNorm = saturate(verticalDepth / max(surfDepth, 0.05f));
-    float shoreEnvelope = (1.0f - depthNorm) * smoothstep(0.0f, 0.06f, depthNorm);
-
-    // Noise-warped depth creates organic undulating onshore surf lines
-    float warp = (VividOceanGradNoise2D(worldXZ * 0.24f - windDirXZ * (time * 0.12f)).x - 0.5f) * 0.55f;
-    float wavePhase = (depthNorm + warp) * 14.5f - time * surfSpeed;
-    float swashLine = pow(saturate(sin(wavePhase) * 0.5f + 0.5f), 4.0f);
-
-    // Immediate lapping foam edge + rhythmic onshore surf bands
-    float contactEdge = pow(saturate(1.0f - depthNorm * 3.2f), 2.0f);
-    float rawSurf = saturate(swashLine * shoreEnvelope * 1.15f + contactEdge * 0.85f);
-    return smoothstep(0.28f, 0.78f, rawSurf * (0.65f + 0.75f * foamCell));
+    VividOceanShoreSurfSample s = VividEvaluateOceanShoreSurfV2(
+        worldXZ, verticalDepth, verticalDepth, -windDirXZ, 0.0f, windDirXZ, time, surfDepth, surfSpeed, 1.0f, foamCell);
+    return s.surfaceFoam;
 }
 
 // ============================================================================

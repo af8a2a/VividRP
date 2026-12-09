@@ -3,6 +3,7 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using VividRP.Runtime.GPUDriven.Meshlets;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
@@ -64,6 +65,15 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int ClusteredProbesEnabledId = Shader.PropertyToID("_ClusteredReflectionProbeGridEnabled");
         private static readonly int SkyTextureId = Shader.PropertyToID("_SkyTexture");
         private static readonly int SkyTextureParamsId = Shader.PropertyToID("_SkyTextureParams");
+
+        private static readonly int GlobalSdfNearId = Shader.PropertyToID("_GlobalSdfNear");
+        private static readonly int GlobalSdfMiddleId = Shader.PropertyToID("_GlobalSdfMiddle");
+        private static readonly int GlobalSdfFarId = Shader.PropertyToID("_GlobalSdfFar");
+        private static readonly int GlobalSdfPagesId = Shader.PropertyToID("_GlobalSdfPages");
+        private static readonly int GlobalSdfLevelsId = Shader.PropertyToID("_GlobalSdfLevels");
+        private static readonly int GlobalSdfScrollId = Shader.PropertyToID("_GlobalSdfScroll");
+        private static GlobalKeyword s_OceanGlobalSdfShoreKeyword;
+        private static bool s_OceanGlobalSdfShoreKeywordInitialized;
 
         private static readonly VividLightData.DirectionalLightData[] s_DummyDirLights = { default };
         private static readonly VividRP.Runtime.Lighting.VividLocalLightShadingGpuData[] s_DummyLocalLightShading = { default };
@@ -179,6 +189,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_IsLogBaseBufferEnabled;
         private Vector4 m_SkyTextureParams;
         private VividClusteredDecalData m_ClusteredDecalData;
+        private VividGlobalSdfFrameData m_GlobalSdfFrameData;
         private Camera m_ActiveCamera;
 
         public ForwardRefractionPass()
@@ -290,6 +301,22 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 PassRecorder.ImportTextureForPass(this, VividShallowWaterSystem.OutputFieldRTHandle, AccessFlags.Read);
             }
+
+            // Optional 3D GlobalSDF clipmap read dependency for slope-independent horizontal coastal shore distance & normal
+            m_GlobalSdfFrameData = frameData.Contains<VividGlobalSdfFrameData>()
+                ? frameData.Get<VividGlobalSdfFrameData>()
+                : null;
+            if (IsGlobalSdfValid(m_GlobalSdfFrameData))
+            {
+                PassRecorder.RegisterImportedTextureForPass(this, m_GlobalSdfFrameData.Outputs[0].innerHandle, AccessFlags.Read);
+                PassRecorder.RegisterImportedTextureForPass(this, m_GlobalSdfFrameData.Outputs[1].innerHandle, AccessFlags.Read);
+                PassRecorder.RegisterImportedTextureForPass(this, m_GlobalSdfFrameData.Outputs[2].innerHandle, AccessFlags.Read);
+                PassRecorder.RegisterImportedBufferForPass(this, m_GlobalSdfFrameData.Pages.innerHandle, AccessFlags.Read);
+            }
+            else
+            {
+                m_GlobalSdfFrameData = null;
+            }
         }
 
         public override void Record(UnsafePassContext context)
@@ -391,6 +418,24 @@ namespace VividRP.Runtime.RenderPass.Core
 
                 VividClusteredDecalGlobalBinder.BindActiveGlobals(nativeCmd, m_ClusteredDecalData, m_ActiveCamera);
 
+                // Bind GlobalSDF clipmap for physically accurate horizontal coastal shore distance & shoreline normal
+                if (!s_OceanGlobalSdfShoreKeywordInitialized)
+                {
+                    s_OceanGlobalSdfShoreKeyword = GlobalKeyword.Create("VIVID_OCEAN_GLOBAL_SDF_SHORE");
+                    s_OceanGlobalSdfShoreKeywordInitialized = true;
+                }
+                bool hasGlobalSdf = IsGlobalSdfValid(m_GlobalSdfFrameData);
+                if (hasGlobalSdf)
+                {
+                    nativeCmd.SetGlobalTexture(GlobalSdfNearId, (RenderTargetIdentifier)m_GlobalSdfFrameData.Outputs[0].innerHandle);
+                    nativeCmd.SetGlobalTexture(GlobalSdfMiddleId, (RenderTargetIdentifier)m_GlobalSdfFrameData.Outputs[1].innerHandle);
+                    nativeCmd.SetGlobalTexture(GlobalSdfFarId, (RenderTargetIdentifier)m_GlobalSdfFrameData.Outputs[2].innerHandle);
+                    nativeCmd.SetGlobalBuffer(GlobalSdfPagesId, m_GlobalSdfFrameData.Pages.innerHandle);
+                    nativeCmd.SetGlobalVectorArray(GlobalSdfLevelsId, m_GlobalSdfFrameData.Levels);
+                    nativeCmd.SetGlobalVectorArray(GlobalSdfScrollId, m_GlobalSdfFrameData.Scroll);
+                }
+                nativeCmd.SetKeyword(in s_OceanGlobalSdfShoreKeyword, hasGlobalSdf);
+
                 // Draw onto existing SceneColor + Depth (preserve opaque background and depth!)
                 CoreUtils.SetRenderTarget(
                     nativeCmd,
@@ -414,7 +459,21 @@ namespace VividRP.Runtime.RenderPass.Core
             m_NumCulledProbesGridBuffer = null;
             m_CulledProbeDataGridBuffer = null;
             m_ClusteredDecalData = null;
+            m_GlobalSdfFrameData = null;
             m_ActiveCamera = null;
+        }
+
+        private static bool IsGlobalSdfValid(VividGlobalSdfFrameData globalSdf)
+        {
+            return globalSdf != null
+                && globalSdf.State != null
+                && globalSdf.Outputs != null
+                && globalSdf.Outputs.Length >= VividGlobalSdfClipmap.LevelCount
+                && globalSdf.Outputs[0] != null && globalSdf.Outputs[0].innerHandle.IsValid()
+                && globalSdf.Outputs[1] != null && globalSdf.Outputs[1].innerHandle.IsValid()
+                && globalSdf.Outputs[2] != null && globalSdf.Outputs[2].innerHandle.IsValid()
+                && globalSdf.Pages != null && globalSdf.Pages.innerHandle.IsValid()
+                && globalSdf.Levels != null && globalSdf.Scroll != null;
         }
 
         private void PrepareClusteredLighting(ContextContainer frameData, Camera camera)

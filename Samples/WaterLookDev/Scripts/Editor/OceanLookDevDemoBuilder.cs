@@ -77,9 +77,14 @@ namespace VividRP.Samples.WaterLookDev.Editor
             islandGo.transform.position = new Vector3(-24.0f, 0.0f, 36.0f);
             islandGo.AddComponent<MeshFilter>().sharedMesh = islandMesh;
             islandGo.AddComponent<MeshRenderer>().sharedMaterial = matSand;
+            var islandSpray = islandGo.AddComponent<VividOceanSprayEmitter>();
+            islandSpray.kind = VividOceanSprayEmitterKind.ReefCrash;
+            islandSpray.radius = 10.9f;
+            islandSpray.intensity = 1.45f;
+            islandSpray.surfaceYOffset = 0.0f;
 
             // Sculpted basalt sea stacks & coastal cliff spires (showcase SSR, shoreline surf, shoaling & crashing reef spray)
-            CreateSeaStack(env.transform, "SeaStack_MainCliff", seaStackMesh, new Vector3(-24.0f, 3.2f, 38.0f), new Vector3(10.5f, 11.5f, 9.2f), 12.0f, matRock, addReefSpray: true, sprayRadius: 7.5f, sprayIntensity: 1.25f);
+            CreateSeaStack(env.transform, "SeaStack_MainCliff", seaStackMesh, new Vector3(-24.0f, 3.2f, 38.0f), new Vector3(10.5f, 11.5f, 9.2f), 12.0f, matRock, addReefSpray: false);
             CreateSeaStack(env.transform, "SeaStack_OutcropWest", seaStackMesh, new Vector3(-11.5f, 0.9f, 24.5f), new Vector3(4.2f, 5.2f, 3.8f), 64.0f, matRock, addReefSpray: true, sprayRadius: 3.6f, sprayIntensity: 1.15f);
             CreateSeaStack(env.transform, "SeaStack_ReefSpireEast", seaStackMesh, new Vector3(16.5f, 1.2f, 44.0f), new Vector3(5.8f, 7.6f, 5.2f), 135.0f, matRock, addReefSpray: true, sprayRadius: 4.5f, sprayIntensity: 1.20f);
             CreateSeaStack(env.transform, "SeaStack_FarArch", seaStackMesh, new Vector3(42.0f, 3.5f, 95.0f), new Vector3(15.5f, 15.0f, 12.5f), 218.0f, matRock);

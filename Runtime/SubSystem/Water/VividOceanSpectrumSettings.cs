@@ -92,6 +92,10 @@ namespace VividRP.Runtime
         [Tooltip("Multiplier applied to FFT temporal foam output in Ocean.shader.")]
         public float foamScale = 1.0f;
 
+        [Header("Async GPU Buoyancy Readback")]
+        [Tooltip("Asynchronously read back downsampled Cascade 0 & 1 displacement fields (64x64x2) into a zero-GC ring buffer for CPU buoyancy physics.")]
+        public bool enableBuoyancyReadback = true;
+
         [Header("Priority")]
         public int priority = 0;
 

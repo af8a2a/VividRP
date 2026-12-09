@@ -814,8 +814,9 @@ Shader "VividRP/Material/Water/Ocean"
                     ? VividEvaluateOceanShoreSurf(input.positionWS.xz, verticalDepth, windDir, time, _ShoreSurfDepth, _ShoreSurfSpeed, foamCell) * _ShoreSurfIntensity
                     : 0.0f;
 
-                // Layer 3: Local interactive wake foam (VividShallowWaterSystem)
-                float wakeFoam = smoothstep(0.28f, 0.86f, foamCell * 0.75f + localWakeFoam * 0.65f) * localWakeFoam;
+                // Layer 3: Local interactive wake foam (VividShallowWaterSystem) with organic frothy bubble breakup
+                float wakeEnergy = saturate(localWakeFoam * 0.78f);
+                float wakeFoam = smoothstep(0.18f, 0.88f, foamCell * 0.92f + wakeEnergy * 0.52f) * wakeEnergy;
 
                 float totalFoam = saturate(whitecaps + streaks + shoreSurf + wakeFoam);
 

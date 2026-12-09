@@ -23,9 +23,12 @@ namespace VividRP.Samples.WaterLookDev.Editor
         private const string OceanRoot = "Packages/com.vivid.render-pipelines/Samples/WaterLookDev/Ocean";
         private const string IslandMeshPath = OceanRoot + "/CoastalReefIsland_Mesh.asset";
         private const string SeaStackMeshPath = OceanRoot + "/CoastalBasaltSpire_Mesh.asset";
+        private const string VesselHullMeshPath = OceanRoot + "/CoastalVesselHull_Mesh.asset";
         private const string RockMatPath = OceanRoot + "/CoastalCliff_Basalt.mat";
         private const string SandMatPath = OceanRoot + "/CoastalShoal_Sand.mat";
         private const string BeaconMatPath = OceanRoot + "/CoastalBeacon_Crimson.mat";
+        private const string VesselHullMatPath = OceanRoot + "/CoastalVessel_HullNavy.mat";
+        private const string VesselCabinMatPath = OceanRoot + "/CoastalVessel_CabinWhite.mat";
         private const string OceanMatPath = OceanRoot + "/Ocean_OpenSea.mat";
         private const string VolumeProfilePath = OceanRoot + "/OceanLookDev_Volume.asset";
         private const string ScenePath = OceanRoot + "/OceanLookDevDemo.unity";
@@ -45,12 +48,17 @@ namespace VividRP.Samples.WaterLookDev.Editor
 
             Mesh islandMesh = CreateOrUpdateCoastalIslandMesh(IslandMeshPath);
             Mesh seaStackMesh = CreateOrUpdateBasaltSpireMesh(SeaStackMeshPath);
+            Mesh vesselHullMesh = CreateOrUpdateVesselHullMesh(VesselHullMeshPath);
             Material matRock = CreateOrUpdateLitMaterial(
                 RockMatPath, standardShader, new Color(0.24f, 0.23f, 0.22f, 1.0f), metallic: 0.0f, smoothness: 0.24f);
             Material matSand = CreateOrUpdateLitMaterial(
                 SandMatPath, standardShader, new Color(0.68f, 0.62f, 0.50f, 1.0f), metallic: 0.0f, smoothness: 0.20f);
             Material matBeacon = CreateOrUpdateLitMaterial(
                 BeaconMatPath, standardShader, new Color(0.82f, 0.16f, 0.12f, 1.0f), metallic: 0.06f, smoothness: 0.52f);
+            Material matVesselHull = CreateOrUpdateLitMaterial(
+                VesselHullMatPath, standardShader, new Color(0.14f, 0.21f, 0.30f, 1.0f), metallic: 0.10f, smoothness: 0.55f);
+            Material matVesselCabin = CreateOrUpdateLitMaterial(
+                VesselCabinMatPath, standardShader, new Color(0.88f, 0.89f, 0.90f, 1.0f), metallic: 0.04f, smoothness: 0.48f);
             Material matOcean = CreateOrUpdateOceanMaterial(OceanMatPath, oceanShader);
             VolumeProfile volumeProfile = CreateOrUpdateVolumeProfile(VolumeProfilePath);
 
@@ -121,6 +129,38 @@ namespace VividRP.Samples.WaterLookDev.Editor
             oceanFft.foamBias = 0.78f;
             oceanFft.foamDecayRate = 0.55f;
             oceanFft.foamScale = 1.05f;
+            oceanFft.enableBuoyancyReadback = true;
+
+            // 2c. Phase 3 Coastal Patrol Vessel (AsyncGPUReadback Buoyancy + Sliding ShallowWater V-Wake Domain)
+            var vesselGo = CreateCoastalVessel(
+                root.transform,
+                vesselHullMesh,
+                matVesselHull,
+                matVesselCabin,
+                matBeacon,
+                matOcean);
+
+            var wakeDomainGo = new GameObject("OceanVesselWakeDomain");
+            wakeDomainGo.transform.SetParent(root.transform, false);
+            wakeDomainGo.transform.position = new Vector3(0.0f, 0.0f, 0.0f);
+            var wakeDomain = wakeDomainGo.AddComponent<VividShallowWaterDomain>();
+            wakeDomain.priority = 20;
+            wakeDomain.followMode = VividShallowWaterFollowMode.FollowTarget;
+            wakeDomain.followTarget = vesselGo.transform;
+            wakeDomain.domainSizeMeters = 44.0f;
+            wakeDomain.resolution = VividShallowWaterResolution.Res512;
+            wakeDomain.waterSurfaceYOffset = 0.0f;
+            wakeDomain.waveSpeed = 2.65f;
+            wakeDomain.waveDamping = 0.36f;
+            wakeDomain.foamDecayRate = 0.42f;
+            wakeDomain.substeps = 2;
+            wakeDomain.absorbingBorderFraction = 0.10f;
+            wakeDomain.maxWaveHeight = 0.28f;
+            wakeDomain.outputHeightScale = 1.15f;
+            wakeDomain.outputNormalScale = 1.95f;
+            wakeDomain.outputFoamScale = 0.88f;
+            wakeDomain.enableGlobalSdfObstacles = true;
+            wakeDomain.sdfProbeHeightOffset = 0.08f;
 
             // 3. Physical SkyAtmosphere + Global Volume (Rayleigh/Mie horizon blending!)
             var atmosGo = new GameObject("OceanSkyAtmosphere");
@@ -459,7 +499,7 @@ namespace VividRP.Samples.WaterLookDev.Editor
             mat.SetFloat("_ShoreSurfDepth", 1.15f);
             mat.SetFloat("_ShoreSurfSpeed", 1.85f);
             mat.SetFloat("_ShoreSurfIntensity", 0.78f);
-            mat.SetFloat("_LocalWakeScale", 1.0f);
+            mat.SetFloat("_LocalWakeScale", 1.10f);
             mat.SetFloat("_DebugMode", 0.0f);
 
             if (isNew) AssetDatabase.CreateAsset(mat, assetPath);
@@ -513,6 +553,172 @@ namespace VividRP.Samples.WaterLookDev.Editor
             AssetDatabase.AddObjectToAsset(comp, profile);
             EditorUtility.SetDirty(profile);
             return comp;
+        }
+
+        private static GameObject CreateCoastalVessel(
+            Transform parent,
+            Mesh hullMesh,
+            Material matHull,
+            Material matCabin,
+            Material matTrim,
+            Material matOcean)
+        {
+            var vesselGo = new GameObject("CoastalPatrolVessel");
+            vesselGo.transform.SetParent(parent, false);
+
+            // Procedural tapered V-hull
+            var hullGo = new GameObject("Hull");
+            hullGo.transform.SetParent(vesselGo.transform, false);
+            hullGo.AddComponent<MeshFilter>().sharedMesh = hullMesh;
+            hullGo.AddComponent<MeshRenderer>().sharedMaterial = matHull;
+
+            // Superstructure wheelhouse, accent stripe, and mast
+            CreateBox(vesselGo.transform, "CabinLower", new Vector3(0.0f, 1.48f, -0.45f), new Vector3(1.95f, 1.15f, 3.15f), matCabin);
+            CreateBox(vesselGo.transform, "CabinBridge", new Vector3(0.0f, 2.25f, -0.25f), new Vector3(1.65f, 0.72f, 2.15f), matCabin);
+            CreateBox(vesselGo.transform, "BridgeVisor", new Vector3(0.0f, 2.28f, 0.84f), new Vector3(1.52f, 0.34f, 0.08f), matHull);
+            CreateBox(vesselGo.transform, "DeckTrimStripe", new Vector3(0.0f, 1.18f, -0.45f), new Vector3(2.04f, 0.16f, 3.24f), matTrim);
+            CreateBox(vesselGo.transform, "RadarMast", new Vector3(0.0f, 3.45f, -0.55f), new Vector3(0.14f, 1.85f, 0.14f), matCabin);
+            CreateBox(vesselGo.transform, "MastCrossbar", new Vector3(0.0f, 3.95f, -0.55f), new Vector3(0.95f, 0.10f, 0.12f), matTrim);
+
+            // Zero-GC multi-pontoon GPU FFT buoyancy + coastal cruise autopilot
+            var buoyancy = vesselGo.AddComponent<VividOceanBuoyancyBody>();
+            buoyancy.seaLevelY = 0.0f;
+            buoyancy.oceanMaterial = matOcean;
+            buoyancy.waveHeightScale = 0.92f;
+            buoyancy.waveChoppinessScale = 0.85f;
+            buoyancy.pontoonHalfLength = 3.55f;
+            buoyancy.pontoonHalfBeam = 1.35f;
+            buoyancy.draftOffsetY = -0.52f;
+            buoyancy.heaveStiffness = 16.0f;
+            buoyancy.heaveDamping = 4.6f;
+            buoyancy.pitchRollResponsiveness = 5.2f;
+            buoyancy.maxTiltDegrees = 24.0f;
+            buoyancy.waveSurgeWeight = 0.08f;
+            buoyancy.enableAutopilotCruise = true;
+            buoyancy.cruiseCenterXZ = new Vector2(1.5f, 20.0f);
+            buoyancy.cruiseRadiusX = 14.0f;
+            buoyancy.cruiseRadiusZ = 10.5f;
+            buoyancy.cruiseSpeed = 4.6f;
+            buoyancy.initialOrbitAngleDegrees = 205.0f;
+            buoyancy.turnBankDegrees = 4.5f;
+            buoyancy.InitializeStateFromTransform();
+
+            // Bow cutwater disturber (carves Kelvin V-wake chevrons across live FFT waves)
+            var bowGo = new GameObject("BowWakeDisturber");
+            bowGo.transform.SetParent(vesselGo.transform, false);
+            bowGo.transform.localPosition = new Vector3(0.0f, 0.0f, 3.65f);
+            var bowDist = bowGo.AddComponent<VividShallowWaterDisturber>();
+            bowDist.mode = VividShallowWaterDisturberMode.MovingDisturber;
+            bowDist.radius = 0.88f;
+            bowDist.verticalContactRange = new Vector2(-5.0f, 5.0f);
+            bowDist.minActivationSpeed = 0.08f;
+            bowDist.displacementStrength = 0.55f;
+            bowDist.wakeStrength = 3.8f;
+            bowDist.foamStrength = 0.65f;
+            bowDist.entrySplashStrength = 1.15f;
+
+            // Stern prop-wash disturber (trails frothy white turbulent foam ribbon behind hull)
+            var sternGo = new GameObject("SternPropWashDisturber");
+            sternGo.transform.SetParent(vesselGo.transform, false);
+            sternGo.transform.localPosition = new Vector3(0.0f, 0.0f, -3.55f);
+            var sternDist = sternGo.AddComponent<VividShallowWaterDisturber>();
+            sternDist.mode = VividShallowWaterDisturberMode.MovingDisturber;
+            sternDist.radius = 1.05f;
+            sternDist.verticalContactRange = new Vector2(-5.0f, 5.0f);
+            sternDist.minActivationSpeed = 0.08f;
+            sternDist.displacementStrength = 0.35f;
+            sternDist.wakeStrength = 2.2f;
+            sternDist.foamStrength = 0.95f;
+            sternDist.entrySplashStrength = 0.75f;
+
+            return vesselGo;
+        }
+
+        private static Mesh CreateOrUpdateVesselHullMesh(string assetPath)
+        {
+            const int lengthSegs = 16;
+            const int profilePts = 6; // closed loop of 6 segments -> 7 vertices per ring
+            int ringStride = profilePts + 1;
+
+            var verts = new System.Collections.Generic.List<Vector3>();
+            var uvs = new System.Collections.Generic.List<Vector2>();
+            var tris = new System.Collections.Generic.List<int>();
+
+            for (int iz = 0; iz <= lengthSegs; iz++)
+            {
+                float tz = (float)iz / lengthSegs;
+                float z = Mathf.Lerp(-4.2f, 4.4f, tz);
+
+                // Smooth coastal cutter beam & sheer profile
+                float beamShape = tz < 0.48f
+                    ? Mathf.Lerp(1.22f, 1.56f, Mathf.SmoothStep(0.0f, 1.0f, tz / 0.48f))
+                    : 1.56f * Mathf.Pow(Mathf.Clamp01(1.0f - (tz - 0.48f) / 0.52f), 0.72f);
+                float w = Mathf.Max(beamShape, 0.02f);
+
+                float deckY = Mathf.Lerp(0.88f, 1.48f, Mathf.Pow(tz, 1.45f));
+                float keelY = tz < 0.75f
+                    ? Mathf.Lerp(-0.78f, -0.84f, Mathf.Sin(tz / 0.75f * Mathf.PI))
+                    : Mathf.Lerp(-0.78f, 0.38f, Mathf.Pow((tz - 0.75f) / 0.25f, 1.4f));
+                float chineY = Mathf.Lerp(keelY, deckY, 0.42f);
+
+                Vector3[] ring =
+                {
+                    new Vector3(0.0f, keelY, z),
+                    new Vector3(w * 0.74f, chineY, z),
+                    new Vector3(w, deckY, z),
+                    new Vector3(0.0f, deckY + 0.07f, z),
+                    new Vector3(-w, deckY, z),
+                    new Vector3(-w * 0.74f, chineY, z),
+                    new Vector3(0.0f, keelY, z)
+                };
+
+                for (int ip = 0; ip <= profilePts; ip++)
+                {
+                    verts.Add(ring[ip]);
+                    uvs.Add(new Vector2((float)ip / profilePts, tz * 2.0f));
+                }
+            }
+
+            // Outward-facing side & deck triangles
+            for (int iz = 0; iz < lengthSegs; iz++)
+            {
+                for (int ip = 0; ip < profilePts; ip++)
+                {
+                    int i0 = iz * ringStride + ip;
+                    int i1 = i0 + 1;
+                    int i2 = i0 + ringStride;
+                    int i3 = i2 + 1;
+                    tris.Add(i0); tris.Add(i1); tris.Add(i2);
+                    tris.Add(i1); tris.Add(i3); tris.Add(i2);
+                }
+            }
+
+            // Flat transom stern cap at iz = 0 facing -Z
+            int sternCenterIdx = verts.Count;
+            verts.Add(new Vector3(0.0f, 0.12f, -4.2f));
+            uvs.Add(new Vector2(0.5f, 0.5f));
+            for (int ip = 0; ip < profilePts; ip++)
+            {
+                tris.Add(sternCenterIdx);
+                tris.Add(ip + 1);
+                tris.Add(ip);
+            }
+
+            var mesh = AssetDatabase.LoadAssetAtPath<Mesh>(assetPath);
+            bool isNew = mesh == null;
+            if (isNew) mesh = new Mesh();
+            mesh.Clear();
+            mesh.name = "CoastalVesselHull_Mesh";
+            mesh.SetVertices(verts);
+            mesh.SetUVs(0, uvs);
+            mesh.SetTriangles(tris, 0);
+            mesh.RecalculateNormals();
+            mesh.RecalculateTangents();
+            mesh.RecalculateBounds();
+
+            if (isNew) AssetDatabase.CreateAsset(mesh, assetPath);
+            else EditorUtility.SetDirty(mesh);
+            return mesh;
         }
 
         private static void EnsureFolder(string assetPath)

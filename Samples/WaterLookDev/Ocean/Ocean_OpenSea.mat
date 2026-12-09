@@ -45,7 +45,7 @@ Material:
     - _GlitterRoughness: 0.18
     - _GlitterStrength: 0.26
     - _HorizonRoughness: 0.14
-    - _LocalWakeScale: 1
+    - _LocalWakeScale: 1.1
     - _ReflectionIntensity: 1.05
     - _RefractionStrength: 0.95
     - _SSRMaxDistance: 28

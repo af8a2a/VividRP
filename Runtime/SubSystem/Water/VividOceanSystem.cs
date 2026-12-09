@@ -1,3 +1,5 @@
+using System;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -16,6 +18,10 @@ namespace VividRP.Runtime
     {
         private const float MaxFrameDeltaSeconds = 0.05f;
         private const string FftCascadesKeywordName = "VIVID_OCEAN_FFT_CASCADES";
+        private const int BuoyancyResolution = 64;
+        private const int BuoyancyCascadeCount = 2;
+        private const int BuoyancyElementCount = BuoyancyResolution * BuoyancyResolution * BuoyancyCascadeCount;
+        private const int BuoyancyRingDepth = 3;
 
         private static readonly ProfilingSampler s_OceanFftSampler = new("Ocean.StockhamFFT");
 
@@ -27,6 +33,7 @@ namespace VividRP.Runtime
         private static readonly int TempBId = Shader.PropertyToID("_OceanTempB");
         private static readonly int DisplacementOutId = Shader.PropertyToID("_OceanDisplacementArray");
         private static readonly int DerivativesOutId = Shader.PropertyToID("_OceanDerivativesArray");
+        private static readonly int BuoyancyBufferId = Shader.PropertyToID("_OceanBuoyancyBuffer");
 
         private static readonly int GridId = Shader.PropertyToID("_OceanFftGrid");
         private static readonly int PatchSizesId = Shader.PropertyToID("_OceanPatchSizes");
@@ -48,6 +55,7 @@ namespace VividRP.Runtime
         private static int s_EvolveKernel = -1;
         private static int s_FftHorizKernel = -1;
         private static int s_FftVertKernel = -1;
+        private static int s_BuoyancyKernel = -1;
 
         private static RenderTexture s_H0Spectrum;
         private static RenderTexture s_SpectrumA;
@@ -56,6 +64,27 @@ namespace VividRP.Runtime
         private static RenderTexture s_TempB;
         private static RenderTexture s_DisplacementArray;
         private static RenderTexture s_DerivativesArray;
+
+        // Zero-GC AsyncGPUReadback 3-slot NativeArray ring buffer for Cascade 0 & 1 buoyancy
+        private static GraphicsBuffer s_BuoyancyGpuBuffer;
+        private static readonly NativeArray<Vector4>[] s_BuoyancyRing = new NativeArray<Vector4>[BuoyancyRingDepth];
+        private static readonly bool[] s_BuoyancySlotInFlight = new bool[BuoyancyRingDepth];
+        private static readonly float[] s_SlotPatchSize0 = new float[BuoyancyRingDepth];
+        private static readonly float[] s_SlotPatchSize1 = new float[BuoyancyRingDepth];
+        private static readonly Action<AsyncGPUReadbackRequest>[] s_BuoyancyCallbacks =
+        {
+            OnBuoyancyReadbackSlot0,
+            OnBuoyancyReadbackSlot1,
+            OnBuoyancyReadbackSlot2
+        };
+        private static bool s_BuoyancyRingAllocated;
+        private static int s_ReadableBuoyancySlot = -1;
+        private static int s_NextBuoyancyWriteSlot;
+        private static float s_ReadablePatchSize0 = 250.0f;
+        private static float s_ReadablePatchSize1 = 67.0f;
+        private static bool s_HasCpuBuoyancyData;
+        private static int s_CompletedBuoyancyReadbacks;
+        private static int s_LastBuoyancyReadbackFrame = -1;
 
         private static GlobalKeyword s_FftKeyword;
         private static bool s_KeywordInitialized;
@@ -76,6 +105,8 @@ namespace VividRP.Runtime
             s_Compute != null && s_InitKernel >= 0 && s_EvolveKernel >= 0 && s_FftHorizKernel >= 0 && s_FftVertKernel >= 0;
 
         public static bool IsActive => s_IsActiveThisFrame && IsReady && s_DisplacementArray != null && s_DerivativesArray != null;
+        public static bool HasCpuBuoyancyData => s_HasCpuBuoyancyData && s_BuoyancyRingAllocated && s_ReadableBuoyancySlot >= 0;
+        public static int CompletedBuoyancyReadbacks => s_CompletedBuoyancyReadbacks;
         public static RenderTexture DisplacementArray => s_DisplacementArray;
         public static RenderTexture DerivativesArray => s_DerivativesArray;
         public static int ActiveResolution => s_AllocatedResolution;
@@ -100,6 +131,7 @@ namespace VividRP.Runtime
                 s_EvolveKernel = s_Compute.HasKernel("TimeEvolveSpectrumCS") ? s_Compute.FindKernel("TimeEvolveSpectrumCS") : -1;
                 s_FftHorizKernel = s_Compute.HasKernel("StockhamFftHorizontalCS") ? s_Compute.FindKernel("StockhamFftHorizontalCS") : -1;
                 s_FftVertKernel = s_Compute.HasKernel("StockhamFftVerticalCS") ? s_Compute.FindKernel("StockhamFftVerticalCS") : -1;
+                s_BuoyancyKernel = s_Compute.HasKernel("DownsampleBuoyancyCS") ? s_Compute.FindKernel("DownsampleBuoyancyCS") : -1;
             }
 
             EnsureKeyword();
@@ -107,6 +139,7 @@ namespace VividRP.Runtime
 
         public static void Deinitialize()
         {
+            ReleaseBuoyancyReadbackResources();
             DestroyRT(ref s_H0Spectrum);
             DestroyRT(ref s_SpectrumA);
             DestroyRT(ref s_SpectrumB);
@@ -123,6 +156,7 @@ namespace VividRP.Runtime
             s_EvolveKernel = -1;
             s_FftHorizKernel = -1;
             s_FftVertKernel = -1;
+            s_BuoyancyKernel = -1;
             s_AllocatedResolution = 0;
             s_AllocatedCascadeCount = 0;
             s_HasValidH0 = false;
@@ -257,6 +291,12 @@ namespace VividRP.Runtime
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DisplacementOutId, s_DisplacementArray);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DerivativesOutId, s_DerivativesArray);
                     cmd.DispatchCompute(s_Compute, s_FftVertKernel, resolution, 1, cascadeCount);
+
+                    // 4. Downsample Cascade 0 & 1 (64x64x2) & enqueue zero-GC AsyncGPUReadback into ring buffer
+                    if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0)
+                    {
+                        EnqueueBuoyancyReadback(cmd, patchSizes);
+                    }
 
                     s_HasValidFoamHistory = true;
                 }
@@ -524,6 +564,249 @@ namespace VividRP.Runtime
                 CoreUtils.Destroy(rt);
                 rt = null;
             }
+        }
+
+        // ====================================================================
+        // Phase 3: Zero-GC AsyncGPUReadback Ring Buffer & CPU Buoyancy Queries
+        // ====================================================================
+
+        private static void EnsureBuoyancyReadbackResources()
+        {
+            if (s_BuoyancyGpuBuffer == null)
+            {
+                s_BuoyancyGpuBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    BuoyancyElementCount,
+                    sizeof(float) * 4);
+            }
+
+            if (!s_BuoyancyRingAllocated)
+            {
+                for (int i = 0; i < BuoyancyRingDepth; i++)
+                {
+                    s_BuoyancyRing[i] = new NativeArray<Vector4>(BuoyancyElementCount, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+                    s_BuoyancySlotInFlight[i] = false;
+                    s_SlotPatchSize0[i] = 250.0f;
+                    s_SlotPatchSize1[i] = 67.0f;
+                }
+                s_BuoyancyRingAllocated = true;
+                s_ReadableBuoyancySlot = -1;
+                s_NextBuoyancyWriteSlot = 0;
+                s_HasCpuBuoyancyData = false;
+            }
+        }
+
+        private static void ReleaseBuoyancyReadbackResources()
+        {
+            if (s_BuoyancyRingAllocated)
+            {
+                AsyncGPUReadback.WaitAllRequests();
+                for (int i = 0; i < BuoyancyRingDepth; i++)
+                {
+                    if (s_BuoyancyRing[i].IsCreated)
+                        s_BuoyancyRing[i].Dispose();
+                    s_BuoyancySlotInFlight[i] = false;
+                }
+                s_BuoyancyRingAllocated = false;
+            }
+
+            if (s_BuoyancyGpuBuffer != null)
+            {
+                s_BuoyancyGpuBuffer.Release();
+                s_BuoyancyGpuBuffer = null;
+            }
+
+            s_ReadableBuoyancySlot = -1;
+            s_NextBuoyancyWriteSlot = 0;
+            s_HasCpuBuoyancyData = false;
+            s_CompletedBuoyancyReadbacks = 0;
+            s_LastBuoyancyReadbackFrame = -1;
+        }
+
+        private static void EnqueueBuoyancyReadback(CommandBuffer cmd, Vector4 patchSizes)
+        {
+            EnsureBuoyancyReadbackResources();
+
+            // Avoid enqueuing duplicate readbacks for the same Unity frame when multiple cameras render
+            int frame = Time.frameCount;
+            if (Application.isPlaying && frame == s_LastBuoyancyReadbackFrame)
+                return;
+
+            // Pick a free ring slot that is neither currently in-flight nor the active CPU-readable snapshot
+            int targetSlot = -1;
+            for (int attempt = 0; attempt < BuoyancyRingDepth; attempt++)
+            {
+                int candidate = (s_NextBuoyancyWriteSlot + attempt) % BuoyancyRingDepth;
+                if (!s_BuoyancySlotInFlight[candidate] && candidate != s_ReadableBuoyancySlot)
+                {
+                    targetSlot = candidate;
+                    break;
+                }
+            }
+
+            if (targetSlot < 0)
+                return;
+
+            int groups = BuoyancyResolution / 8;
+            cmd.SetComputeTextureParam(s_Compute, s_BuoyancyKernel, DisplacementOutId, s_DisplacementArray);
+            cmd.SetComputeBufferParam(s_Compute, s_BuoyancyKernel, BuoyancyBufferId, s_BuoyancyGpuBuffer);
+            cmd.DispatchCompute(s_Compute, s_BuoyancyKernel, groups, groups, BuoyancyCascadeCount);
+
+            s_BuoyancySlotInFlight[targetSlot] = true;
+            s_SlotPatchSize0[targetSlot] = patchSizes.x;
+            s_SlotPatchSize1[targetSlot] = patchSizes.y;
+            s_NextBuoyancyWriteSlot = (targetSlot + 1) % BuoyancyRingDepth;
+            s_LastBuoyancyReadbackFrame = frame;
+
+            cmd.RequestAsyncReadbackIntoNativeArray(
+                ref s_BuoyancyRing[targetSlot],
+                s_BuoyancyGpuBuffer,
+                s_BuoyancyCallbacks[targetSlot]);
+        }
+
+        /// <summary>
+        /// Synchronously waits for any in-flight buoyancy readback requests to complete (for tests / deterministic captures).
+        /// Never call on normal gameplay frames.
+        /// </summary>
+        public static void FlushBuoyancyReadbackNow()
+        {
+            if (s_BuoyancyRingAllocated)
+                AsyncGPUReadback.WaitAllRequests();
+        }
+
+        private static void OnBuoyancyReadbackSlot0(AsyncGPUReadbackRequest req) => CompleteBuoyancySlot(0, req);
+        private static void OnBuoyancyReadbackSlot1(AsyncGPUReadbackRequest req) => CompleteBuoyancySlot(1, req);
+        private static void OnBuoyancyReadbackSlot2(AsyncGPUReadbackRequest req) => CompleteBuoyancySlot(2, req);
+
+        private static void CompleteBuoyancySlot(int slot, AsyncGPUReadbackRequest req)
+        {
+            s_BuoyancySlotInFlight[slot] = false;
+            if (req.hasError || !s_BuoyancyRingAllocated || !s_BuoyancyRing[slot].IsCreated)
+                return;
+
+            s_ReadableBuoyancySlot = slot;
+            s_ReadablePatchSize0 = s_SlotPatchSize0[slot];
+            s_ReadablePatchSize1 = s_SlotPatchSize1[slot];
+            s_HasCpuBuoyancyData = true;
+            s_CompletedBuoyancyReadbacks++;
+        }
+
+        /// <summary>
+        /// Zero-GC CPU query of the displaced GPU FFT ocean surface (Cascade 0 + Cascade 1) at world XZ.
+        /// Uses 2-iteration fixed-point horizontal-chop inversion so buoyancy tracks steep Trochoidal crests accurately.
+        /// </summary>
+        public static bool TrySampleOceanSurface(
+            Vector3 worldPos,
+            float seaLevelY,
+            float waveHeightScale,
+            float waveChoppinessScale,
+            out Vector3 surfacePointWS,
+            out Vector3 surfaceNormalWS)
+        {
+            if (!HasCpuBuoyancyData)
+            {
+                surfacePointWS = new Vector3(worldPos.x, seaLevelY, worldPos.z);
+                surfaceNormalWS = Vector3.up;
+                return false;
+            }
+
+            NativeArray<Vector4> buf = s_BuoyancyRing[s_ReadableBuoyancySlot];
+            float hScale = Mathf.Max(waveHeightScale, 0.0f);
+            float chopScale = Mathf.Max(waveChoppinessScale, 0.0f);
+
+            // 2-iteration fixed-point inversion: find undisplaced (x0, z0) whose displaced XZ hits (worldPos.x, worldPos.z)
+            float x0 = worldPos.x;
+            float z0 = worldPos.z;
+            Vector3 disp = SampleCombinedDisplacement(buf, x0, z0, hScale, chopScale);
+            x0 = worldPos.x - disp.x;
+            z0 = worldPos.z - disp.z;
+            disp = SampleCombinedDisplacement(buf, x0, z0, hScale, chopScale);
+            x0 = worldPos.x - disp.x;
+            z0 = worldPos.z - disp.z;
+            disp = SampleCombinedDisplacement(buf, x0, z0, hScale, chopScale);
+
+            surfacePointWS = new Vector3(worldPos.x + disp.x * 0.15f, seaLevelY + disp.y, worldPos.z + disp.z * 0.15f);
+
+            // Smooth central-difference surface normal around inverted rest coordinate
+            const float eps = 0.55f;
+            float hL = SampleCombinedDisplacement(buf, x0 - eps, z0, hScale, chopScale).y;
+            float hR = SampleCombinedDisplacement(buf, x0 + eps, z0, hScale, chopScale).y;
+            float hD = SampleCombinedDisplacement(buf, x0, z0 - eps, hScale, chopScale).y;
+            float hU = SampleCombinedDisplacement(buf, x0, z0 + eps, hScale, chopScale).y;
+
+            float inv2Eps = 0.5f / eps;
+            float dHdx = (hR - hL) * inv2Eps;
+            float dHdz = (hU - hD) * inv2Eps;
+            surfaceNormalWS = new Vector3(-dHdx, 1.0f, -dHdz).normalized;
+            return true;
+        }
+
+        public static float SampleOceanHeight(
+            float worldX,
+            float worldZ,
+            float seaLevelY = 0.0f,
+            float waveHeightScale = 1.0f,
+            float waveChoppinessScale = 1.0f)
+        {
+            TrySampleOceanSurface(
+                new Vector3(worldX, seaLevelY, worldZ),
+                seaLevelY,
+                waveHeightScale,
+                waveChoppinessScale,
+                out Vector3 pt,
+                out _);
+            return pt.y;
+        }
+
+        private static Vector3 SampleCombinedDisplacement(
+            NativeArray<Vector4> buf,
+            float worldX,
+            float worldZ,
+            float hScale,
+            float chopScale)
+        {
+            Vector4 c0 = SampleCascadeBilinear(buf, 0, worldX, worldZ, s_ReadablePatchSize0);
+            Vector4 c1 = SampleCascadeBilinear(buf, 1, worldX, worldZ, s_ReadablePatchSize1);
+            float dx = (c0.x + c1.x) * (hScale * chopScale);
+            float dy = (c0.y + c1.y) * hScale;
+            float dz = (c0.z + c1.z) * (hScale * chopScale);
+            return new Vector3(dx, dy, dz);
+        }
+
+        private static Vector4 SampleCascadeBilinear(
+            NativeArray<Vector4> buf,
+            int cascade,
+            float worldX,
+            float worldZ,
+            float patchSize)
+        {
+            const int res = BuoyancyResolution;
+            const int mask = res - 1;
+            float invPatch = 1.0f / Mathf.Max(patchSize, 0.5f);
+
+            // Match HLSL sampler_LinearRepeat half-texel convention: u * res - 0.5
+            float fx = worldX * invPatch * res - 0.5f;
+            float fy = worldZ * invPatch * res - 0.5f;
+
+            int ix0 = Mathf.FloorToInt(fx);
+            int iy0 = Mathf.FloorToInt(fy);
+            float tx = fx - ix0;
+            float ty = fy - iy0;
+
+            int x0 = ix0 & mask;
+            int y0 = iy0 & mask;
+            int x1 = (x0 + 1) & mask;
+            int y1 = (y0 + 1) & mask;
+
+            int sliceOffset = cascade * (res * res);
+            Vector4 v00 = buf[sliceOffset + y0 * res + x0];
+            Vector4 v10 = buf[sliceOffset + y0 * res + x1];
+            Vector4 v01 = buf[sliceOffset + y1 * res + x0];
+            Vector4 v11 = buf[sliceOffset + y1 * res + x1];
+
+            Vector4 a = v00 + (v10 - v00) * tx;
+            Vector4 b = v01 + (v11 - v01) * tx;
+            return a + (b - a) * ty;
         }
     }
 }

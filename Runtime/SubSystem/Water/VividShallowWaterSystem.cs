@@ -57,6 +57,7 @@ namespace VividRP.Runtime
 
         private static readonly List<VividShallowWaterDisturber> s_DisturberScratch = new(MaxDisturbers);
         private static readonly VividShallowWaterDisturberGpuData[] s_DisturberGpuScratch = new VividShallowWaterDisturberGpuData[MaxDisturbers];
+        private static readonly int[] s_Int4Scratch = new int[4];
         private static readonly Vector4[] s_FallbackSdfLevels =
         {
             new Vector4(1e6f, 1e6f, 1e6f, 1.0f),
@@ -285,7 +286,8 @@ namespace VividRP.Runtime
             if (resetNeeded)
             {
                 int clearGroups = CoreUtils.DivRoundUp(res, GroupSize);
-                cmd.SetComputeIntParams(s_Compute, GridParamsId, res, res, 0, 0);
+                s_Int4Scratch[0] = res; s_Int4Scratch[1] = res; s_Int4Scratch[2] = 0; s_Int4Scratch[3] = 0;
+                cmd.SetComputeIntParams(s_Compute, GridParamsId, s_Int4Scratch);
                 cmd.SetComputeTextureParam(s_Compute, s_ClearKernel, NextStateId, s_StateA);
                 cmd.SetComputeTextureParam(s_Compute, s_ClearKernel, OutputFieldId, s_OutputField);
                 cmd.DispatchCompute(s_Compute, s_ClearKernel, clearGroups, clearGroups, 1);
@@ -423,8 +425,10 @@ namespace VividRP.Runtime
                     int hasHistory = (step == 0 && jumpedOutOfDomain) ? 0 : 1;
                     int applyDisturbers = step == 0 ? 1 : 0;
 
-                    cmd.SetComputeIntParams(s_Compute, GridParamsId, res, res, count, step);
-                    cmd.SetComputeIntParams(s_Compute, ScrollShiftId, shiftX, shiftZ, hasHistory, applyDisturbers);
+                    s_Int4Scratch[0] = res; s_Int4Scratch[1] = res; s_Int4Scratch[2] = count; s_Int4Scratch[3] = step;
+                    cmd.SetComputeIntParams(s_Compute, GridParamsId, s_Int4Scratch);
+                    s_Int4Scratch[0] = shiftX; s_Int4Scratch[1] = shiftZ; s_Int4Scratch[2] = hasHistory; s_Int4Scratch[3] = applyDisturbers;
+                    cmd.SetComputeIntParams(s_Compute, ScrollShiftId, s_Int4Scratch);
                     cmd.SetComputeTextureParam(s_Compute, s_StepKernel, PrevStateId, prevRT);
                     cmd.SetComputeTextureParam(s_Compute, s_StepKernel, NextStateId, nextRT);
                     cmd.DispatchCompute(s_Compute, s_StepKernel, groups, groups, 1);
@@ -434,7 +438,8 @@ namespace VividRP.Runtime
 
                 // Bake packed (h, dh/dx, dh/dz, foam) for single-tap linear sampling in ShallowWater.shader
                 RenderTexture latestState = (s_PingPongIndex & 1) == 0 ? s_StateA : s_StateB;
-                cmd.SetComputeIntParams(s_Compute, GridParamsId, res, res, count, 0);
+                s_Int4Scratch[0] = res; s_Int4Scratch[1] = res; s_Int4Scratch[2] = count; s_Int4Scratch[3] = 0;
+                cmd.SetComputeIntParams(s_Compute, GridParamsId, s_Int4Scratch);
                 cmd.SetComputeTextureParam(s_Compute, s_BakeKernel, PrevStateId, latestState);
                 cmd.SetComputeTextureParam(s_Compute, s_BakeKernel, OutputFieldId, s_OutputField);
                 cmd.DispatchCompute(s_Compute, s_BakeKernel, groups, groups, 1);

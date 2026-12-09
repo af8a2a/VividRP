@@ -16,6 +16,7 @@
 #pragma kernel TimeEvolveSpectrumCS
 #pragma kernel StockhamFftHorizontalCS
 #pragma kernel StockhamFftVerticalCS
+#pragma kernel DownsampleBuoyancyCS
 
 static const float OCEAN_PI     = 3.14159265359f;
 static const float OCEAN_TWO_PI = 6.28318530718f;
@@ -29,6 +30,7 @@ RWTexture2DArray<float4> _OceanTempA;             // Post-horizontal-FFT complex
 RWTexture2DArray<float4> _OceanTempB;             // Post-horizontal-FFT complex pairs B
 RWTexture2DArray<float4> _OceanDisplacementArray; // Final output: (Dx, Dy, Dz, TemporalFoam)
 RWTexture2DArray<float4> _OceanDerivativesArray;  // Final output: (dDy/dx, dDy/dz, dDx/dx, dDz/dz)
+RWStructuredBuffer<float4> _OceanBuoyancyBuffer;  // Downsampled 64x64x2 (Dx*lambda, Dy, Dz*lambda, Foam) for AsyncGPUReadback
 
 // Uniforms
 uint4  _OceanFftGrid;             // (N, log2N, cascadeCount, seed)
@@ -491,4 +493,41 @@ void StockhamFftVerticalCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_
         StoreOceanTexel(uint3(col, tid,         cascade), outA0, outB0);
         StoreOceanTexel(uint3(col, tid + halfN, cascade), outA1, outB1);
     }
+}
+
+// ============================================================================
+// Kernel 5: DownsampleBuoyancyCS (Dispatch: 8 x 8 x 2 -> 64x64x2 = 128 KB)
+//   Box-filters Cascade 0 (250m swells) & Cascade 1 (67m waves) into a flat
+//   float4 buffer for zero-stall AsyncGPUReadback CPU buoyancy sampling.
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void DownsampleBuoyancyCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint kBuoyRes = 64u;
+    if (id.x >= kBuoyRes || id.y >= kBuoyRes || id.z >= 2u)
+        return;
+
+    uint N = _OceanFftGrid.x;
+    uint stride = max(N / kBuoyRes, 1u);
+    uint baseX = id.x * stride;
+    uint baseY = id.y * stride;
+
+    float4 sum = 0.0f.xxxx;
+    float invCount = rcp((float)(stride * stride));
+
+    [loop]
+    for (uint dy = 0u; dy < stride; dy++)
+    {
+        [loop]
+        for (uint dx = 0u; dx < stride; dx++)
+        {
+            sum += _OceanDisplacementArray[uint3(baseX + dx, baseY + dy, id.z)];
+        }
+    }
+
+    float4 avg = sum * invCount;
+    float lambda = max(_OceanTimeParams.z, 0.0f);
+    uint outIdx = id.z * (kBuoyRes * kBuoyRes) + id.y * kBuoyRes + id.x;
+    _OceanBuoyancyBuffer[outIdx] = float4(avg.x * lambda, avg.y, avg.z * lambda, avg.w);
 }

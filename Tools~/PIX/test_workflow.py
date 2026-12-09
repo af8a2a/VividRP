@@ -5,7 +5,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import vivid_pix_agent as agent
 
 
@@ -183,9 +183,31 @@ class WorkflowChecks(unittest.TestCase):
     def test_existing_editor_not_launched(self):
         (self.path / "Temp").mkdir()
         (self.path / "Temp/UnityLockfile").touch()
-        with patch.object(agent.subprocess, "Popen") as process:
+        with patch.object(agent, "lockfile_held_by_active_editor", return_value=True), \
+             patch.object(agent.subprocess, "Popen") as process:
             self.assert_failure("editor_already_open", lambda: agent.launch(self.args, self.path))
             process.assert_not_called()
+
+    def test_stale_unlocked_lockfile_cleaned_and_launched(self):
+        (self.path / "Temp").mkdir()
+        lock = self.path / "Temp/UnityLockfile"
+        lock.touch()
+        editor = self.path / "Unity.exe"
+        editor.write_bytes(b"")
+        self.args.editor = str(editor)
+        out_dir = self.path / "launch-out"
+        out_dir.mkdir()
+        fake_proc = MagicMock(pid=9999)
+        fake_proc.poll.return_value = None
+        with patch.object(agent, "has_running_unity_for_project", return_value=False), \
+             patch.object(agent.subprocess, "Popen", return_value=fake_proc) as process, \
+             patch.object(agent, "unity", return_value={**self.context, "processId": 4242}):
+            result = agent.launch(self.args, out_dir)
+        self.assertTrue(result["success"])
+        self.assertFalse(lock.exists())
+        process.assert_called_once()
+        launch_meta = json.loads((out_dir / "launch.json").read_text(encoding="utf-8"))
+        self.assertTrue(launch_meta["staleLockfileRemoved"])
 
 
 if __name__ == "__main__":

@@ -12,9 +12,12 @@ coverage are in [PIX.md](../../Editor/AgenticDebugger/PIX.md).
 
 ## Start a correctly instrumented Editor
 
-Close the project normally first. Launch refuses an existing `UnityLockfile` and
-never restarts or kills a user's Editor. Use the Editor version in the containing
-project's `ProjectSettings/ProjectVersion.txt`. From the package directory:
+Close the project normally first. Launch refuses an actively locked `UnityLockfile`
+or running `Unity.exe` for the project and never restarts or kills a user's Editor;
+if a normal exit left an unlocked 0-byte stale `UnityLockfile` on Windows, launch
+verifies both the OS exclusive file lock and process list, cleans the stale file,
+and proceeds cleanly. Use the Editor version in the containing project's
+`ProjectSettings/ProjectVersion.txt`. From the package directory:
 
 ```powershell
 python -X utf8 ./Tools~/PIX/vivid_pix_agent.py launch --project $project --pix $pix --editor $editor --output ./Temp~/PIX-M3/launch-new

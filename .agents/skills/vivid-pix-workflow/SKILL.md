@@ -39,7 +39,7 @@ $launchOutput = Join-Path (Get-Location) ('Temp~/PIX-runs/launch-' + [guid]::New
 python -X utf8 ./Tools~/PIX/vivid_pix_agent.py launch --project $project --pix $pix --editor $editor --output $launchOutput
 ```
 
-遇 `UnityLockfile` 不得删锁绕过；启动超时先查保留的 PID、日志和进程状态，不重复拉起 Editor。
+遇被活跃进程独占持有的 `UnityLockfile` 不得强杀或强制删锁绕过；若 Editor 已正常退出（OS 独占句柄检测未锁定且目标项目无活跃 `Unity.exe` 进程），Windows 上偶发残留的 0 字节陈旧 `UnityLockfile` 由 `vivid_pix_agent.py launch` 自动核验清理并继续启动，不阻塞流程。启动超时先查保留的 PID、日志和进程状态，不重复拉起 Editor。
 
 ## 3. 捕获与定向分析
 

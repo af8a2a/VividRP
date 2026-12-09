@@ -1,5 +1,6 @@
 """Bounded PIX agent workflow; Python standard library, Unity CLI and PIX only."""
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -119,12 +120,57 @@ def validate_preflight(context, pix):
         raise Failure("busy", "Another capture owns this Editor; release it with its owner token first.")
 
 
+def lockfile_held_by_active_editor(lock):
+    # On Windows, Unity holds an exclusive share-mode=0 handle on Temp/UnityLockfile while
+    # running, but normal Editor exit frequently leaves an unlocked 0-byte file on disk.
+    if not lock.exists():
+        return False
+    if os.name == "nt":
+        generic_rw = 0x80000000 | 0x40000000
+        open_existing = 3
+        invalid_handle = ctypes.c_void_p(-1).value
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        handle = kernel32.CreateFileW(str(lock), generic_rw, 0, None, open_existing, 0, None)
+        if handle == invalid_handle:
+            error = ctypes.get_last_error()
+            return error not in (2, 3)  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return False
+    return True
+
+
+def has_running_unity_for_project(project):
+    if os.name != "nt":
+        return False
+    target = canonical(project)
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='Unity.exe'\" | Select-Object -ExpandProperty CommandLine"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:
+        return False
+    for line in completed.stdout.splitlines():
+        if line.strip() and target in os.path.normcase(line):
+            return True
+    return False
+
+
 def launch(args, directory):
-    # Refuse an existing Editor, including one still starting up. No automatic
-    # restart/kill of user sessions. The Unity lock is an additional safeguard.
+    # Refuse an active Editor (including one still starting up); never kill or restart user
+    # sessions. Clean up a stale unlocked Temp/UnityLockfile left behind after normal exit.
     lock = Path(args.project) / "Temp/UnityLockfile"
+    stale_lock_removed = False
     if lock.exists():
-        raise Failure("editor_already_open", "UnityLockfile exists. Close the project normally before PIX launch.")
+        if lockfile_held_by_active_editor(lock) or has_running_unity_for_project(args.project):
+            raise Failure("editor_already_open", "UnityLockfile is actively held by a running Unity Editor. Close the project normally before PIX launch.")
+        try:
+            lock.unlink(missing_ok=True)
+            stale_lock_removed = True
+        except OSError as exc:
+            raise Failure("editor_already_open", f"UnityLockfile could not be removed ({exc}). Close the project normally before PIX launch.") from exc
     editor = Path(args.editor).resolve()
     if not editor.is_file():
         raise Failure("editor_missing", str(editor))
@@ -138,7 +184,8 @@ def launch(args, directory):
         process = subprocess.Popen(pix_command_line(arguments) if os.name == "nt" else arguments, stdout=stdout, stderr=stderr,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     save(directory / "launch.json", {"launcherPid": process.pid, "arguments": arguments,
-                                     "project": args.project, "editor": str(editor)})
+                                     "project": args.project, "editor": str(editor),
+                                     "staleLockfileRemoved": stale_lock_removed})
     deadline = time.monotonic() + args.deadline
     last = "Editor not connected"
     while time.monotonic() < deadline:

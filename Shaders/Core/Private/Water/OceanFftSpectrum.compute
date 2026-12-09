@@ -445,14 +445,15 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
     float jxz = lambda * dDxDz;
     float jacobian = jxx * jzz - jxz * jxz;
 
-    // Instantaneous breaking crest energy + temporal persistence & exponential foam decay
+    // Instantaneous breaking crest energy (Jacobian folding + elevated peak surge) + temporal trailing decay
     float foamBias = _OceanTimeParams.w;
     float dt = clamp(_OceanTimeParams.y, 0.0f, 0.1f);
     float decay = exp(-max(_OceanFoamParams.x, 0.05f) * dt);
     float addScale = max(_OceanFoamParams.y, 0.0f);
 
     float prevFoam = (_OceanFoamParams.z > 0.5f) ? 0.0f : _OceanDisplacementArray[coord].w;
-    float foldFoam = saturate((foamBias - jacobian) * 1.45f) * addScale;
+    float crestLift = saturate((Dy - 0.18f) * 1.15f);
+    float foldFoam = saturate(((foamBias - jacobian) * 1.55f + crestLift * 0.42f * saturate(1.15f - jacobian)) * addScale);
     float nextFoam = saturate(max(prevFoam * decay, foldFoam));
 
     _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);

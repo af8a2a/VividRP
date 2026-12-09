@@ -365,14 +365,16 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // FFT Jacobian Breaking Wave Crest Spindrift
+    // FFT Jacobian & High-Crest Boiling Wave Spindrift
     float crestRate = _SprayRates.x * globalIntensity;
     if (crestRate <= 1e-3f)
         return;
 
     float jThresh = _SprayOceanParams.w;
     float foldStrength = saturate((jThresh - jacobian) / max(jThresh, 0.15f));
-    float crestEnergy = max(foldStrength, saturate((foam - 0.32f) * 1.35f)) * saturate((dispWS.y + 0.05f) * 1.5f + 0.35f);
+    float highCrestBoost = saturate((dispWS.y - 0.32f) * 1.45f);
+    float crestEnergy = max(max(foldStrength, saturate((foam - 0.28f) * 1.40f)), highCrestBoost * 0.85f)
+                      * saturate((dispWS.y + 0.05f) * 1.55f + 0.32f);
     if (crestEnergy <= 0.12f)
         return;
 

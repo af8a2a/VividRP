@@ -370,6 +370,7 @@ namespace VividRP.Runtime
                     VividShallowWaterSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanKelvinWakeSystem.PrepareForRenderGraph(cmdBuffer, frameData);
+                    VividOceanShoreFieldSystem.PrepareForRenderGraph(context, cmdBuffer, frameData);
                     VividOceanSpraySystem.PrepareForRenderGraph(frameData);
                     HairGroomSystem.RecordDotsProxyWindUpdates(cmdBuffer, frameIndex);
                 }
@@ -1002,6 +1003,8 @@ namespace VividRP.Runtime
             VividWindSystem.Deinitialize();
             VividShallowWaterSystem.Deinitialize();
             VividOceanSystem.Deinitialize();
+            VividOceanKelvinWakeSystem.Deinitialize();
+            VividOceanShoreFieldSystem.Deinitialize();
             VividSparseVolumeStreamingManager.Deinitialize();
             VividFluidSmokeSystem.Deinitialize();
             LTCAreaLightSystem.Deinitialize();

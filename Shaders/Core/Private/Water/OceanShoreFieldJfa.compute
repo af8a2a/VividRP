@@ -1,0 +1,176 @@
+// VividRP World-Space Coastal Shore Field & 2D Jump Flooding Algorithm (JFA)
+//   - Kernel 0 (SeedShoreJfaCS):     Extracts land mask (height >= seaLevelY - margin) from the
+//                                    top-down orthographic height capture, masks out moving vessels,
+//                                    and seeds nearest-land coordinates for 2D JFA.
+//   - Kernel 1 (StepShoreJfaCS):     Standard 9-tap Jump Flooding pass (step = N/2 .. 1) propagating
+//                                    exact nearest shoreline texel coordinates across the 256m window.
+//   - Kernel 2 (FinalizeShoreJfaCS): Outputs bilinear-filterable RGBA16F world-space shore field:
+//                                      R = horizontal shore distance (meters, 0 on land, >0 in sea)
+//                                      G = true vertical water depth straight down to seabed (meters)
+//                                      B = outward seaward horizontal shore normal X (-1..1)
+//                                      A = outward seaward horizontal shore normal Z (-1..1)
+
+#pragma kernel SeedShoreJfaCS
+#pragma kernel StepShoreJfaCS
+#pragma kernel FinalizeShoreJfaCS
+#pragma use_dxc
+
+Texture2D<float>    _ShoreHeightTex;
+Texture2D<float2>   _ShoreJfaRead;
+RWTexture2D<float2> _ShoreJfaWrite;
+RWTexture2D<float4> _ShoreFieldOut;
+
+// (resolution, seaLevelY, worldSizeMeters, texelSizeMeters)
+float4 _ShoreFieldGrid;
+// (originMinX, originMinZ, jfaStep, exclusionCount)
+float4 _ShoreFieldOriginAndStep;
+
+// Up to 8 active moving vessel exclusion boxes (worldXZ, fwdXZ, halfWidth, halfLength)
+// so cruising ships never leave frozen ghost foam islands in the cached coastal shore map.
+float4 _ShoreExclusionCenterFwd[8]; // (centerX, centerZ, fwdX, fwdZ)
+float4 _ShoreExclusionExtents[8];   // (halfWidth, halfLength, 0, 0)
+
+static const float kInvalidSeed = -10000.0f;
+
+bool IsInsideVesselExclusion(float2 worldXZ, int count)
+{
+    [loop]
+    for (int i = 0; i < count; i++)
+    {
+        float4 cf = _ShoreExclusionCenterFwd[i];
+        float4 ex = _ShoreExclusionExtents[i];
+        float2 rel = worldXZ - cf.xy;
+        float2 fwd = cf.zw;
+        float2 right = float2(fwd.y, -fwd.x);
+        float along = abs(dot(rel, fwd));
+        float across = abs(dot(rel, right));
+        if (along <= ex.y && across <= ex.x)
+            return true;
+    }
+    return false;
+}
+
+float SampleCleanHeight(int2 coord, int res, float2 originMin, float texelSize, int exclCount)
+{
+    int2 c = clamp(coord, int2(0, 0), int2(res - 1, res - 1));
+    float2 worldXZ = originMin + (float2(c) + 0.5f) * texelSize;
+    if (exclCount > 0 && IsInsideVesselExclusion(worldXZ, exclCount))
+        return -100.0f;
+    return _ShoreHeightTex.Load(int3(c, 0));
+}
+
+[numthreads(8, 8, 1)]
+void SeedShoreJfaCS(uint3 id : SV_DispatchThreadID)
+{
+    int res = (int)round(_ShoreFieldGrid.x);
+    if ((int)id.x >= res || (int)id.y >= res)
+        return;
+
+    float seaLevelY = _ShoreFieldGrid.y;
+    float texelSize = _ShoreFieldGrid.w;
+    float2 originMin = _ShoreFieldOriginAndStep.xy;
+    int exclCount = clamp((int)round(_ShoreFieldOriginAndStep.w), 0, 8);
+
+    float h = SampleCleanHeight(int2(id.xy), res, originMin, texelSize, exclCount);
+    // Treat terrain/rocks reaching within 8cm of sea level as shoreline land seeds
+    bool isLand = (h >= seaLevelY - 0.08f);
+
+    _ShoreJfaWrite[id.xy] = isLand
+        ? (float2(id.xy) + 0.5f)
+        : float2(kInvalidSeed, kInvalidSeed);
+}
+
+[numthreads(8, 8, 1)]
+void StepShoreJfaCS(uint3 id : SV_DispatchThreadID)
+{
+    int res = (int)round(_ShoreFieldGrid.x);
+    if ((int)id.x >= res || (int)id.y >= res)
+        return;
+
+    int stepSize = max((int)round(_ShoreFieldOriginAndStep.z), 1);
+    float2 selfPos = float2(id.xy) + 0.5f;
+
+    float2 bestSeed = float2(kInvalidSeed, kInvalidSeed);
+    float bestDistSq = 1e20f;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 sampleCoord = int2(id.xy) + int2(dx, dy) * stepSize;
+            if (sampleCoord.x < 0 || sampleCoord.x >= res || sampleCoord.y < 0 || sampleCoord.y >= res)
+                continue;
+
+            float2 candidate = _ShoreJfaRead.Load(int3(sampleCoord, 0));
+            if (candidate.x < -5000.0f)
+                continue;
+
+            float2 diff = selfPos - candidate;
+            float dSq = dot(diff, diff);
+            if (dSq < bestDistSq)
+            {
+                bestDistSq = dSq;
+                bestSeed = candidate;
+            }
+        }
+    }
+
+    _ShoreJfaWrite[id.xy] = bestSeed;
+}
+
+float EvalJfaDistanceTexels(int2 coord, int res, out float2 outVec)
+{
+    int2 c = clamp(coord, int2(0, 0), int2(res - 1, res - 1));
+    float2 seed = _ShoreJfaRead.Load(int3(c, 0));
+    if (seed.x < -5000.0f)
+    {
+        outVec = float2(0.0f, 0.0f);
+        return (float)res;
+    }
+    outVec = (float2(c) + 0.5f) - seed;
+    return length(outVec);
+}
+
+[numthreads(8, 8, 1)]
+void FinalizeShoreJfaCS(uint3 id : SV_DispatchThreadID)
+{
+    int res = (int)round(_ShoreFieldGrid.x);
+    if ((int)id.x >= res || (int)id.y >= res)
+        return;
+
+    float seaLevelY = _ShoreFieldGrid.y;
+    float texelSize = _ShoreFieldGrid.w;
+    float2 originMin = _ShoreFieldOriginAndStep.xy;
+    int exclCount = clamp((int)round(_ShoreFieldOriginAndStep.w), 0, 8);
+
+    float h = SampleCleanHeight(int2(id.xy), res, originMin, texelSize, exclCount);
+    float trueDepth = (h > -85.0f) ? max(seaLevelY - h, 0.0f) : 40.0f;
+
+    float2 directVec;
+    float distTexels = EvalJfaDistanceTexels(int2(id.xy), res, directVec);
+
+    // Smooth central-difference gradient of the 2D Euclidean distance field gives a clean 360-deg outward normal
+    float2 dummy;
+    float dL = EvalJfaDistanceTexels(int2(id.xy) + int2(-1,  0), res, dummy);
+    float dR = EvalJfaDistanceTexels(int2(id.xy) + int2( 1,  0), res, dummy);
+    float dD = EvalJfaDistanceTexels(int2(id.xy) + int2( 0, -1), res, dummy);
+    float dU = EvalJfaDistanceTexels(int2(id.xy) + int2( 0,  1), res, dummy);
+    float2 grad = float2(dR - dL, dU - dD);
+
+    float2 normalXZ = float2(0.0f, 1.0f);
+    float gLen = length(grad);
+    float dLen = length(directVec);
+    if (gLen > 1e-4f)
+        normalXZ = grad / gLen;
+    else if (dLen > 1e-4f)
+        normalXZ = directVec / dLen;
+
+    // Subtract 0.5 texel so distance starts smoothly at 0.0m right on the sub-texel waterline edge
+    float shoreDistMeters = max(distTexels - 0.5f, 0.0f) * texelSize;
+    if (h >= seaLevelY - 0.08f)
+        shoreDistMeters = 0.0f;
+
+    _ShoreFieldOut[id.xy] = float4(shoreDistMeters, trueDepth, normalXZ.x, normalXZ.y);
+}

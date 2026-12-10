@@ -303,6 +303,10 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 7b097fdaf2a165c409be2e8eb48b016d, type: 3}
   - ResourceName: Shaders/Core/Private/Water/OceanFftSpectrum.compute
     ResourceObject: {fileID: 7200000, guid: 28fe9a3c347526544a08e4691d157424, type: 3}
+  - ResourceName: Shaders/Core/Private/Water/OceanShoreFieldJfa.compute
+    ResourceObject: {fileID: 7200000, guid: 12625622ecb014043a8a7eef31795063, type: 3}
+  - ResourceName: Shaders/Core/Private/Water/OceanShoreHeightCapture.shader
+    ResourceObject: {fileID: 4800000, guid: 2bee83c8872084f4a96ee0eda66b0437, type: 3}
   - ResourceName: Shaders/Core/Private/Water/OceanSprayParticle.shader
     ResourceObject: {fileID: 4800000, guid: e163c213114a4d4469bb2f39cf68b171, type: 3}
   - ResourceName: Shaders/Core/Private/Water/OceanSpraySim.compute

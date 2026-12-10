@@ -27,6 +27,14 @@ Material:
         m_Texture: {fileID: 0}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
+    - _ShoreFoamMaskMap:
+        m_Texture: {fileID: 2800000, guid: 4677958610f4c7340a366536962c662b, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _ShoreFoamRampMap:
+        m_Texture: {fileID: 2800000, guid: 55f4438f847902d4eac31995a1159489, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     m_Ints: []
     m_Floats:
     - _AbsorptionDepth: 2.8
@@ -58,8 +66,13 @@ Material:
     - _ShoalingDepth: 4.2
     - _ShoalingNormalDamp: 0.58
     - _ShoalingSurfBoost: 0.85
+    - _ShoreFoamContrast: 1.22
+    - _ShoreFoamDistortion: 0.52
+    - _ShoreFoamFlowSpeed: 0.48
+    - _ShoreFoamMode: 1
+    - _ShoreFoamTileScale: 0.125
     - _ShoreSurfDepth: 1.35
-    - _ShoreSurfIntensity: 0.85
+    - _ShoreSurfIntensity: 0.96
     - _ShoreSurfSpeed: 1.85
     - _Smoothness: 0.885
     - _SpecularAAStrength: 0.68

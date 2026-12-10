@@ -689,7 +689,12 @@ namespace VividRP.Samples.WaterLookDev.Editor
             mat.SetFloat("_StormFoamIntensity", 1.0f);
             mat.SetFloat("_StormCrestJadeGlow", 0.72f);
             mat.SetFloat("_ShoreSurfDepth", 1.35f);
-            mat.SetFloat("_ShoreSurfIntensity", 0.85f);
+            mat.SetFloat("_ShoreSurfIntensity", 0.96f);
+            mat.SetFloat("_ShoreFoamMode", 1.0f);
+            mat.SetFloat("_ShoreFoamTileScale", 0.125f);
+            mat.SetFloat("_ShoreFoamFlowSpeed", 0.48f);
+            mat.SetFloat("_ShoreFoamDistortion", 0.52f);
+            mat.SetFloat("_ShoreFoamContrast", 1.22f);
             EditorUtility.SetDirty(mat);
             return mat;
         }
@@ -1052,7 +1057,15 @@ namespace VividRP.Samples.WaterLookDev.Editor
             mat.SetFloat("_WindStreakIntensity", 0.30f);
             mat.SetFloat("_ShoreSurfDepth", 1.15f);
             mat.SetFloat("_ShoreSurfSpeed", 1.85f);
-            mat.SetFloat("_ShoreSurfIntensity", 0.78f);
+            mat.SetFloat("_ShoreSurfIntensity", 0.92f);
+            mat.SetFloat("_ShoreFoamMode", 1.0f);
+            OceanShoreFoamTextureGenerator.EnsureDefaultTextures(forceRegenerate: false, out var shoreMaskTex, out var shoreRampTex);
+            if (shoreMaskTex != null) mat.SetTexture("_ShoreFoamMaskMap", shoreMaskTex);
+            if (shoreRampTex != null) mat.SetTexture("_ShoreFoamRampMap", shoreRampTex);
+            mat.SetFloat("_ShoreFoamTileScale", 0.135f);
+            mat.SetFloat("_ShoreFoamFlowSpeed", 0.36f);
+            mat.SetFloat("_ShoreFoamDistortion", 0.48f);
+            mat.SetFloat("_ShoreFoamContrast", 1.18f);
             mat.SetFloat("_LocalWakeScale", 1.10f);
             mat.SetFloat("_DebugMode", 0.0f);
 

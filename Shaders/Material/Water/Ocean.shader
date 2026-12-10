@@ -73,6 +73,13 @@ Shader "VividRP/Material/Water/Ocean"
         _ShoreSurfDepth ("Shoreline Surf Band Depth (m)", Range(0.0, 3.0)) = 0.85
         _ShoreSurfSpeed ("Shoreline Surf Swash Speed", Range(0.0, 5.0)) = 1.85
         _ShoreSurfIntensity ("Shoreline Surf Intensity", Range(0.0, 2.0)) = 0.72
+        [Enum(ProceduralHydrodynamic, 0, MultiRampTexture, 1)] _ShoreFoamMode ("Shore Foam Mode", Float) = 0.0
+        [NoScaleOffset] _ShoreFoamMaskMap ("Shore Foam RGB Mask (R=Wisp G=Lace B=Dense A=Breakup)", 2D) = "black" {}
+        [NoScaleOffset] _ShoreFoamRampMap ("Shore Foam Multi-Ramp LUT (U=Amount, RGB=Weights, A=Veil)", 2D) = "white" {}
+        _ShoreFoamTileScale ("Shore Multi-Ramp World Tile Scale", Range(0.02, 0.5)) = 0.11
+        _ShoreFoamFlowSpeed ("Shore Multi-Ramp Flow Speed", Range(0.0, 2.0)) = 0.36
+        _ShoreFoamDistortion ("Shore Multi-Ramp Organic Distortion", Range(0.0, 1.2)) = 0.42
+        _ShoreFoamContrast ("Shore Multi-Ramp Crisp Contrast", Range(0.5, 2.5)) = 1.35
         _LocalWakeScale ("VividShallowWater Wake Coupling", Range(0.0, 2.0)) = 1.0
         _StormFoamIntensity ("Storm Giant-Wave Foam Boost", Range(0.0, 1.5)) = 0.0
         _StormCrestJadeGlow ("Storm Thin-Crest Jade Glow", Range(0.0, 2.0)) = 1.0
@@ -185,6 +192,11 @@ Shader "VividRP/Material/Water/Ocean"
                 float _ShoreSurfDepth;
                 float _ShoreSurfSpeed;
                 float _ShoreSurfIntensity;
+                float _ShoreFoamMode;
+                float _ShoreFoamTileScale;
+                float _ShoreFoamFlowSpeed;
+                float _ShoreFoamDistortion;
+                float _ShoreFoamContrast;
                 float _LocalWakeScale;
                 float _StormFoamIntensity;
                 float _StormCrestJadeGlow;
@@ -193,6 +205,10 @@ Shader "VividRP/Material/Water/Ocean"
 
             TEXTURE2D(_DetailNormalMap);
             SAMPLER(sampler_DetailNormalMap);
+            TEXTURE2D(_ShoreFoamMaskMap);
+            SAMPLER(sampler_ShoreFoamMaskMap);
+            TEXTURE2D(_ShoreFoamRampMap);
+            SAMPLER(sampler_ShoreFoamRampMap);
 
             // Global resources bound by ForwardRefractionPass
             Texture2D<float4> _OpaqueColorPyramid;
@@ -508,6 +524,144 @@ Shader "VividRP/Material/Water/Ocean"
                     }
                 }
                 return baseDir;
+            }
+
+            // =========================================================================
+            // Assassin's Creed III Multi-Ramp Coastal Foam (4 cheap texture taps total)
+            //   - _ShoreFoamMaskMap: R = sparse outer wisps, G = medium lacy web,
+            //                        B = dense boiling froth, A = organic breakup/relief
+            //   - _ShoreFoamRampMap: 1D LUT indexed by organic coastal foamAmount (U),
+            //                        RGB = staggered activation ramps, A = subsurface veil
+            //   - Driven by world-space 2D JFA shore field (shoreHorizDist, shoreNormalXZ)
+            //     for 100% view-independent coastal surf with dual-phase flow advection.
+            // =========================================================================
+            VividOceanShoreSurfSample EvaluateOceanShoreSurfMultiRamp(
+                float2 worldXZ,
+                float2 dWorldXZ_dx,
+                float2 dWorldXZ_dy,
+                float verticalDepth,
+                float shoreHorizDist,
+                float2 shoreNormalXZ,
+                float waveHeight,
+                float2 windDir,
+                float time,
+                float camDist)
+            {
+                VividOceanShoreSurfSample result;
+                result.surfaceFoam = 0.0f;
+                result.foamThickness = 0.0f;
+                result.foamRelief = 0.0f;
+                result.subsurfaceVeil = 0.0f;
+                result.contactAlpha = 1.0f;
+
+                float distFade = 1.0f - smoothstep(140.0f, 520.0f, camDist);
+                if (distFade <= 1e-3f)
+                    return result;
+
+                float2 nShore = (dot(shoreNormalXZ, shoreNormalXZ) > 1e-4f) ? normalize(shoreNormalXZ) : float2(0.0f, 1.0f);
+                float2 tShore = float2(-nShore.y, nShore.x);
+                float tileScale = max(_ShoreFoamTileScale, 0.015f);
+                float flowSpeed = max(_ShoreFoamFlowSpeed, 0.0f);
+
+                // 1. Coarse organic coastal breakup tap (breaks uniform concentric rings into natural bays & tongues)
+                float macroScale = tileScale * 0.34f;
+                float2 macroUV = worldXZ * macroScale - windDir * (time * flowSpeed * 0.10f);
+                float4 macroSample = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, macroUV, dWorldXZ_dx * macroScale, dWorldXZ_dy * macroScale);
+                float organicBreakup = macroSample.a;
+
+                // Directional windward exposure: wave-facing cliff walls build a wider foam apron;
+                // sheltered leeward flanks recede into sparse R/G drifting lace with no solid white pancake.
+                float windAlign = dot(-nShore, windDir);
+                float windward01 = saturate(windAlign * 0.5f + 0.5f);
+                float windwardFactor = lerp(0.45f, 1.32f, windward01);
+                float maxReach = max(_ShoreSurfDepth * 5.6f, 5.4f) * windwardFactor * lerp(0.62f, 1.42f, organicBreakup);
+
+                if (shoreHorizDist > maxReach * 1.18f && verticalDepth > _ShoreSurfDepth * 1.45f)
+                    return result;
+
+                // Smooth contact fade at 0m waterline so geometry never hard-clips
+                float contactAlpha = smoothstep(0.012f, 0.14f, max(shoreHorizDist, verticalDepth));
+                result.contactAlpha = contactAlpha;
+
+                // 2. Compute concave, organic, swash-modulated foamAmount in [0, 1] (1 = rock impact, 0 = open water)
+                //    Concave pow(..., 1.55) keeps 75%+ of the apron in the crisp lacy G/R zone while reserving
+                //    dense B froth strictly for narrow irregular impact pockets right against the rock!
+                float linearDistGrad = saturate(1.0f - shoreHorizDist / max(maxReach, 0.5f));
+                float baseDistGrad = pow(linearDistGrad, 1.55f);
+                float shallowDepthGrad = smoothstep(max(_ShoreSurfDepth * 1.15f, 0.30f), 0.0f, verticalDepth) * 0.28f;
+                float baseMask = max(baseDistGrad, shallowDepthGrad);
+
+                // Wave-driven shore swash pulse & outgoing crest surge
+                float swashWave = sin(time * _ShoreSurfSpeed - shoreHorizDist * 0.52f + organicBreakup * 4.6f);
+                float swashSurge = (swashWave * 0.09f + saturate(waveHeight * 0.32f) * 0.09f) * smoothstep(0.03f, 0.48f, baseMask);
+                float organicWarp = (organicBreakup - 0.50f) * _ShoreFoamDistortion * 1.15f * smoothstep(0.02f, 0.32f, linearDistGrad);
+
+                // Subtle secondary receding surf line ripple in the mid-zone (authentic AC3 wave edge)
+                float surfLine = exp(-pow((linearDistGrad - (0.58f + swashWave * 0.08f)) / 0.10f, 2.0f)) * 0.14f * smoothstep(0.20f, 0.85f, windward01);
+
+                // Narrow irregular impact froth collar strictly on windward cliff faces (broken by organicBreakup)
+                float impactCollar = smoothstep(0.75f, 0.05f, shoreHorizDist)
+                    * smoothstep(0.25f, 0.85f, windward01)
+                    * lerp(0.10f, 0.26f, organicBreakup);
+
+                float rawAmount = saturate(baseMask + organicWarp + swashSurge + surfLine + impactCollar);
+                // Scale before the Multi-Ramp lookup so intensity recedes naturally: Dense(B) -> Lace(G) -> Wisps(R)!
+                float foamAmount = saturate(rawAmount * saturate(_ShoreSurfIntensity * 0.88f));
+                if (foamAmount <= 0.02f)
+                    return result;
+
+                // 3. AC3 Multi-Ramp 1D LUT lookup: RGB = staggered density weights, A = subsurface aerated veil
+                float4 ramp = SAMPLE_TEXTURE2D_LOD(_ShoreFoamRampMap, sampler_ShoreFoamRampMap, float2(foamAmount, 0.5f), 0.0f);
+
+                // 4. Dual-phase flow advection along shore normal + tangential flank shear + wind drift (2 taps total)
+                //    Zero static sliding, continuous outward expansion & shearing around sea stacks!
+                float flankSign = (dot(tShore, windDir) >= 0.0f) ? 1.0f : -1.0f;
+                float nearRock = smoothstep(0.35f, 0.92f, baseDistGrad);
+                float2 rawFlow = nShore * lerp(0.35f, 0.78f, nearRock)
+                               + tShore * (flankSign * lerp(0.55f, 0.32f, nearRock))
+                               + windDir * lerp(0.45f, 0.15f, nearRock);
+                float2 flowDir = rawFlow * rsqrt(max(dot(rawFlow, rawFlow), 1e-6f));
+
+                // Subtle organic UV domain distortion breaks tiling across long cliff lines
+                float2 uvWarp = (macroSample.rg - 0.5f) * (0.14f * _ShoreFoamDistortion);
+                float2 baseUV = worldXZ * tileScale + uvWarp;
+
+                float flowCycle = time * flowSpeed * 0.24f;
+                float phase0 = frac(flowCycle);
+                float phase1 = frac(flowCycle + 0.5f);
+                float phaseBlend = abs(2.0f * phase0 - 1.0f);
+                float advectAmp = 0.52f;
+
+                float2 uv0 = baseUV - flowDir * (phase0 * advectAmp);
+                float2 uv1 = baseUV - flowDir * (phase1 * advectAmp) + float2(0.37f, 0.61f);
+                float2 uvDx = dWorldXZ_dx * tileScale;
+                float2 uvDy = dWorldXZ_dy * tileScale;
+
+                float4 mask0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, uvDx, uvDy);
+                float4 mask1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, uvDx, uvDy);
+                float4 foamMask = lerp(mask0, mask1, phaseBlend);
+
+                // 5. Core Assassin's Creed III Multi-Ramp combination:
+                //    dot(ramp.rgb, foamMask.rgb) = R_ramp * Wisps + G_ramp * LaceWeb + B_ramp * DenseFroth
+                float combinedRaw = dot(ramp.rgb, foamMask.rgb);
+                float contrast = max(_ShoreFoamContrast, 0.35f);
+                float surfaceFoam = saturate(smoothstep(0.10f, 0.96f / contrast, combinedRaw));
+
+                // Layer-aware thickness & 3D relief for Ocean.shader's separate matte foam PBR:
+                //   - Dense B froth = thick opaque matte foam piles (0.85..1.0)
+                //   - Medium G lace = crisp webbed foam ridges (0.50..0.72)
+                //   - Outer R wisps = wet airy translucent filaments (0.20..0.38)
+                float layerWeightSum = max(combinedRaw, 1e-4f);
+                float denseShare = (ramp.b * foamMask.b) / layerWeightSum;
+                float laceShare  = (ramp.g * foamMask.g) / layerWeightSum;
+                float foamThickness = saturate(0.24f + laceShare * 0.42f + denseShare * 0.72f) * surfaceFoam;
+                float foamRelief = saturate(surfaceFoam * (0.45f + 0.55f * foamMask.a) * (0.55f + 0.45f * denseShare));
+
+                result.surfaceFoam = saturate(surfaceFoam * contactAlpha * distFade);
+                result.foamThickness = saturate(foamThickness * contactAlpha * distFade);
+                result.foamRelief = saturate(foamRelief * contactAlpha * distFade);
+                result.subsurfaceVeil = saturate(ramp.a * lerp(0.45f, 1.0f, foamMask.a) * contactAlpha * distFade);
+                return result;
             }
 
             Varyings VertOcean(Attributes input)
@@ -1004,9 +1158,11 @@ Shader "VividRP/Material/Water/Ocean"
                 bool needWakeFoam = localWakeFoam > 1e-3f;
                 bool needStreaks = (_WindStreakIntensity * distFoamFade) > 1e-3f;
 
+                bool useMultiRampShore = (_ShoreFoamMode > 0.5f);
+                bool needProceduralShoreCell = needShoreSurf && (!useMultiRampShore || ((hasWorldShoreField || hasOpaqueGround) && _ShoalingSurfBoost > 1e-3f && shoalingT < 0.85f));
                 float foamCell = 0.0f;
                 float windStreaks = 0.0f;
-                if (needShoreSurf || needWhitecaps || needWakeFoam || needStreaks)
+                if (needProceduralShoreCell || needWhitecaps || needWakeFoam || needStreaks)
                 {
                     foamCell = VividEvaluateOceanWhitecapPatternConditional(
                         input.positionWS.xz,
@@ -1017,6 +1173,10 @@ Shader "VividRP/Material/Water/Ocean"
                         windStreaks);
                 }
 
+                // Precompute screen-space worldXZ derivatives uniformly outside dynamic branches for crisp anisotropic mip filtering
+                float2 dWorldXZ_dx = ddx(input.positionWS.xz);
+                float2 dWorldXZ_dy = ddy(input.positionWS.xz);
+
                 VividOceanShoreSurfSample shoreSurfSample;
                 shoreSurfSample.surfaceFoam = 0.0f;
                 shoreSurfSample.foamThickness = 0.0f;
@@ -1025,20 +1185,37 @@ Shader "VividRP/Material/Water/Ocean"
                 shoreSurfSample.contactAlpha = 1.0f;
                 if (needShoreSurf)
                 {
-                    shoreSurfSample = VividEvaluateOceanShoreSurfV2(
-                        input.positionWS.xz,
-                        verticalDepth,
-                        shoreHorizDist,
-                        shoreNormalXZ,
-                        wave.displacementWS.y,
-                        windDir,
-                        time,
-                        _ShoreSurfDepth,
-                        _ShoreSurfSpeed,
-                        _ShoreSurfIntensity,
-                        _FoamScale,
-                        camDist,
-                        foamCell);
+                    if (useMultiRampShore)
+                    {
+                        shoreSurfSample = EvaluateOceanShoreSurfMultiRamp(
+                            input.positionWS.xz,
+                            dWorldXZ_dx,
+                            dWorldXZ_dy,
+                            verticalDepth,
+                            shoreHorizDist,
+                            shoreNormalXZ,
+                            wave.displacementWS.y,
+                            windDir,
+                            time,
+                            camDist);
+                    }
+                    else
+                    {
+                        shoreSurfSample = VividEvaluateOceanShoreSurfV2(
+                            input.positionWS.xz,
+                            verticalDepth,
+                            shoreHorizDist,
+                            shoreNormalXZ,
+                            wave.displacementWS.y,
+                            windDir,
+                            time,
+                            _ShoreSurfDepth,
+                            _ShoreSurfSpeed,
+                            _ShoreSurfIntensity,
+                            _FoamScale,
+                            camDist,
+                            foamCell);
+                    }
                 }
 
                 // High-crest boiling ocean whitecaps (4-layer curl-swirled filigree, billowing cap & jade bubble cloud)

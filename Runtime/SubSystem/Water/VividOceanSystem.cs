@@ -61,6 +61,7 @@ namespace VividRP.Runtime
         private static readonly int GlobalDerivativesArrayId = Shader.PropertyToID("_VividOceanDerivativesArray");
         private static readonly int GlobalCascadePatchSizesId = Shader.PropertyToID("_VividOceanCascadePatchSizes");
         private static readonly int GlobalCascadeParamsId = Shader.PropertyToID("_VividOceanCascadeParams");
+        private static readonly int GlobalStormParamsId = Shader.PropertyToID("_VividOceanStormParams");
 
         private static ComputeShader s_Compute;
         private static int s_InitKernel = -1;
@@ -328,6 +329,8 @@ namespace VividRP.Runtime
 
             bool needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
 
+            ComputeEffectiveStormState(settings, windSpeed, out float stormIntensity, out float effectiveDecayRate);
+
             if (shouldDispatch || needRebuildH0)
             {
                 ComputeCascadeCutoffs(patchSizes, cascadeCount, resolution, out Vector4 kLow, out Vector4 kHigh);
@@ -362,7 +365,7 @@ namespace VividRP.Runtime
                     WindParams = new Vector4(windDir.x, windDir.y, windSpeed, settings.fetchKilometers * 1000.0f),
                     SpectrumParams = new Vector4(settings.waterDepthMeters, settings.swell, settings.spreadBlend, settings.amplitudeScale),
                     TimeParams = new Vector4(s_SimTime, dt, settings.choppiness, settings.foamBias),
-                    FoamParams = new Vector4(settings.foamDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, 0.0f)
+                    FoamParams = new Vector4(effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity)
                 };
                 s_HasPendingGraphJob = true;
 
@@ -383,6 +386,11 @@ namespace VividRP.Runtime
                 cascadeCount,
                 windSpeed,
                 settings.foamScale));
+            preGraphCmd.SetGlobalVector(GlobalStormParamsId, new Vector4(
+                stormIntensity,
+                Mathf.Clamp(settings.stormCrestJadeGlow, 0.0f, 2.0f),
+                settings.amplitudeScale,
+                0.0f));
             preGraphCmd.SetKeyword(s_FftKeyword, true);
             s_IsActiveThisFrame = true;
         }
@@ -638,6 +646,8 @@ namespace VividRP.Runtime
 
             bool needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
 
+            ComputeEffectiveStormState(settings, windSpeed, out float stormIntensity, out float effectiveDecayRate);
+
             if (shouldDispatch || needRebuildH0)
             {
                 using (new ProfilingScope(cmd, s_OceanFftSampler))
@@ -673,7 +683,7 @@ namespace VividRP.Runtime
                     cmd.SetComputeVectorParam(s_Compute, TimeParamsId, new Vector4(
                         s_SimTime, dt, settings.choppiness, settings.foamBias));
                     cmd.SetComputeVectorParam(s_Compute, FoamParamsId, new Vector4(
-                        settings.foamDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, 0.0f));
+                        effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity));
 
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumId, s_H0Spectrum);
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, SpectrumAId, s_SpectrumA);
@@ -713,13 +723,36 @@ namespace VividRP.Runtime
                 cascadeCount,
                 windSpeed,
                 settings.foamScale));
+            cmd.SetGlobalVector(GlobalStormParamsId, new Vector4(
+                stormIntensity,
+                Mathf.Clamp(settings.stormCrestJadeGlow, 0.0f, 2.0f),
+                settings.amplitudeScale,
+                0.0f));
             cmd.SetKeyword(s_FftKeyword, true);
             s_IsActiveThisFrame = true;
+        }
+
+        private static void ComputeEffectiveStormState(
+            VividOceanSpectrumSettings settings,
+            float windSpeed,
+            out float stormIntensity,
+            out float effectiveDecayRate)
+        {
+            float autoStorm = settings.autoStormFromWind
+                ? Mathf.SmoothStep(0.0f, 1.0f, Mathf.InverseLerp(15.0f, 25.0f, windSpeed))
+                : 0.0f;
+            stormIntensity = Mathf.Clamp(Mathf.Max(settings.stormIntensity, autoStorm), 0.0f, 1.5f);
+            float stormBlend = Mathf.Clamp01(stormIntensity);
+            effectiveDecayRate = Mathf.Lerp(
+                settings.foamDecayRate,
+                Mathf.Min(settings.foamDecayRate, settings.stormFoamDecayRate),
+                stormBlend);
         }
 
         private static void PublishInactive(CommandBuffer cmd)
         {
             s_IsActiveThisFrame = false;
+            cmd.SetGlobalVector(GlobalStormParamsId, Vector4.zero);
             if (s_KeywordInitialized)
                 cmd.SetKeyword(s_FftKeyword, false);
         }

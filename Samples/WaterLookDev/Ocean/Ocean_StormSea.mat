@@ -1,0 +1,87 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Ocean_StormSea
+  m_Shader: {fileID: 4800000, guid: 3629bb93709068f4a9de81a973fcdc39, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: -1
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _DetailNormalMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _AbsorptionDepth: 2.8
+    - _CapillaryScale: 2.9
+    - _CapillarySpeed: 1.15
+    - _CapillaryStrength: 0.15
+    - _CausticsDepthFade: 3.4
+    - _CausticsScale: 1.65
+    - _CausticsSpeed: 0.85
+    - _CausticsStrength: 0.45
+    - _DebugMode: 0
+    - _DetailNormalScale: 0
+    - _DetailNormalTiling: 0.25
+    - _EdgeFadeDepth: 0.14
+    - _FoamScale: 1.48
+    - _GlitterRoughness: 0.18
+    - _GlitterStrength: 0.02
+    - _HorizonRoughness: 0.14
+    - _LocalWakeScale: 1.1
+    - _ReflectionIntensity: 0.58
+    - _RefractionStrength: 0.95
+    - _SSRMaxDistance: 28
+    - _SSRStrength: 0.75
+    - _SSRThickness: 0.42
+    - _ScatterDistortion: 0.42
+    - _ScatterPower: 4.2
+    - _ScatterStrength: 0.1
+    - _ShallowTransitionDepth: 5.8
+    - _ShoalingDepth: 4.2
+    - _ShoalingNormalDamp: 0.58
+    - _ShoalingSurfBoost: 0.85
+    - _ShoreSurfDepth: 1.35
+    - _ShoreSurfIntensity: 0.85
+    - _ShoreSurfSpeed: 1.85
+    - _Smoothness: 0.885
+    - _SpecularAAStrength: 0.68
+    - _StormCrestJadeGlow: 0.72
+    - _StormFoamIntensity: 1
+    - _Turbidity: 0.1
+    - _WaterIOR: 1.333
+    - _WaveChoppiness: 0.92
+    - _WaveHeightScale: 0.8
+    - _WaveSpeed: 1
+    - _WetShoreDarkening: 0.35
+    - _WhitecapIntensity: 0.85
+    - _WhitecapThreshold: 0.12
+    - _WindCoupling: 0.22
+    - _WindStreakIntensity: 0.3
+    m_Colors:
+    - _AbsorptionColor: {r: 0.025, g: 0.28, b: 0.34, a: 1}
+    - _CrestScatterColor: {r: 0.065, g: 0.25, b: 0.22, a: 1}
+    - _DeepScatterColor: {r: 0.012, g: 0.044, b: 0.058, a: 1}
+    - _FoamColor: {r: 0.86, g: 0.9, b: 0.91, a: 1}
+    - _ScatterColor: {r: 0.02, g: 0.115, b: 0.12, a: 1}
+    - _ShallowColor: {r: 0.68, g: 0.95, b: 0.9, a: 1}
+    - _WindDirection: {r: 0.86, g: 0, b: 0.51, a: 0}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

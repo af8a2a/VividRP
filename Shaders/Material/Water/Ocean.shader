@@ -74,6 +74,8 @@ Shader "VividRP/Material/Water/Ocean"
         _ShoreSurfSpeed ("Shoreline Surf Swash Speed", Range(0.0, 5.0)) = 1.85
         _ShoreSurfIntensity ("Shoreline Surf Intensity", Range(0.0, 2.0)) = 0.72
         _LocalWakeScale ("VividShallowWater Wake Coupling", Range(0.0, 2.0)) = 1.0
+        _StormFoamIntensity ("Storm Giant-Wave Foam Boost", Range(0.0, 1.5)) = 0.0
+        _StormCrestJadeGlow ("Storm Thin-Crest Jade Glow", Range(0.0, 2.0)) = 1.0
 
         [Header(Debug)]
         [Enum(Final, 0, WaterDepth, 1, WorldNormal, 2, WaveCrestSSS, 3, FoamAndJacobian, 4, SpecularAA, 5, ReflectionOnly, 6)]
@@ -184,6 +186,8 @@ Shader "VividRP/Material/Water/Ocean"
                 float _ShoreSurfSpeed;
                 float _ShoreSurfIntensity;
                 float _LocalWakeScale;
+                float _StormFoamIntensity;
+                float _StormCrestJadeGlow;
                 float _DebugMode;
             CBUFFER_END
 
@@ -721,6 +725,16 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 // 3. Direct Lighting, Dual-Lobe Sun Glint & Sky Ambient
                 // -----------------------------------------------------------------
+                float stormIntensity = clamp(max(_StormFoamIntensity, _VividOceanStormParams.x), 0.0f, 1.5f);
+                float storm01 = saturate(stormIntensity);
+
+                // Under heavy overcast storm clouds, the solar disc is diffused rather than a razor-sharp
+                // mirror glint highway: broaden the direct specular lobe and dampen glitter cleanly
+                // (zero change when storm01 == 0!).
+                float specAlphaPrimary = lerp(alphaPrimary, max(alphaPrimary, 0.068f), storm01);
+                float specAlphaGlitter = lerp(alphaGlitter, max(alphaGlitter, 0.26f), storm01);
+                float specGlitterWeight = _GlitterStrength * lerp(1.0f, 0.06f, storm01);
+
                 float ior = max(_WaterIOR, 1.05f);
                 float3 directSpec;
                 float3 mainLightDirWS;
@@ -738,9 +752,9 @@ Shader "VividRP/Material/Water/Ocean"
                     pixelCoord,
                     frontViewZ,
                     shadowFade,
-                    alphaPrimary,
-                    alphaGlitter,
-                    _GlitterStrength,
+                    specAlphaPrimary,
+                    specAlphaGlitter,
+                    specGlitterWeight,
                     ior,
                     directSpec,
                     mainLightDirWS,
@@ -841,12 +855,17 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 // In steep top-down views (high V.y, low Fresnel ~2%), sunlight penetrating the water column
                 // creates clear deep marine cobalt-teal volume backscatter so open ocean never crushes to black oil.
+                float storm01Body = storm01;
                 float topDownView = pow(saturate(V.y), 1.25f);
                 float waterSlopeLight = 0.72f + 0.28f * saturate(dot(N, mainLightDirWS));
                 float3 clearMarineScatter = lerp(_DeepScatterColor.rgb, _ScatterColor.rgb * 0.62f + float3(0.01f, 0.055f, 0.095f), topDownView * 0.52f);
+                // In storm mode, keep deep water dramatic dark Sea-of-Thieves charcoal-teal (never bright baby-blue at steep angles!)
+                float3 stormDeepTone = _DeepScatterColor.rgb * 0.85f + float3(0.005f, 0.016f, 0.020f);
+                clearMarineScatter = lerp(clearMarineScatter, stormDeepTone, storm01Body * 0.78f);
+                float3 bodySkyFlux = lerp(skyAmbient, clamp(skyAmbient, float3(0.09f, 0.13f, 0.16f), 0.90f.xxx), storm01Body);
                 float3 deepBodyLit = clearMarineScatter
-                    * (skyAmbient * (0.85f + 0.35f * topDownView)
-                       + clampedSunRad * ((0.22f + 0.16f * topDownView) * waterSlopeLight * sunElevation * (0.42f + 0.58f * mainShadow)));
+                    * (bodySkyFlux * (0.85f + 0.35f * topDownView)
+                       + clampedSunRad * ((0.22f + 0.16f * topDownView) * waterSlopeLight * sunElevation * (0.42f + 0.58f * mainShadow) * lerp(1.0f, 0.45f, storm01Body)));
                 // Aerated micro-bubbles suspended beneath the ship's propeller wash scatter turquoise-cyan light
                 if (propWashTint > 1e-3f)
                 {
@@ -856,21 +875,48 @@ Shader "VividRP/Material/Water/Ocean"
                 }
 
                 // Pixel-smooth wave-crest subsurface forward scattering (strongest on thin backlit/grazing crests)
+                // Plus authentic desaturated sea-glass sage-jade thin-crest translucency for giant storm waves (Sea of Thieves!)
                 float3 sss = 0.0f.xxx;
-                if (_ScatterStrength > 1e-4f)
+                if (_ScatterStrength > 1e-4f || stormIntensity > 1e-3f)
                 {
-                    float3 sssHalf = SafeNormalize(mainLightDirWS + N * _ScatterDistortion);
-                    float backLight = pow(saturate(dot(V, -sssHalf)), max(_ScatterPower, 1.0f));
-                    float viewHorizon = pow(saturate(1.0f - V.y), 1.6f);
-                    float grazingBoost = pow(1.0f - NdotV, 2.5f) * viewHorizon;
                     float pixelWaveH = wave.displacementWS.y;
-                    float crestHeightNorm = saturate((pixelWaveH - 0.05f * _WaveHeightScale) / max(0.95f * _WaveHeightScale, 0.25f));
+                    float effectiveAmp = max(_WaveHeightScale * windAmpBoost * max(_VividOceanStormParams.z, 1.0f), 0.25f);
+                    float crestHeightSpan = max(lerp(0.95f, 2.35f, storm01) * effectiveAmp, 0.25f);
+                    float crestHeightNorm = saturate((pixelWaveH - lerp(0.05f, 0.38f, storm01) * effectiveAmp) / crestHeightSpan);
                     float thinFold = saturate((1.05f - wave.jacobian) * 1.15f);
-                    float crestThinness = saturate(crestHeightNorm * 0.72f + thinFold * 0.45f);
+                    float crestThinness = lerp(
+                        saturate(crestHeightNorm * 0.72f + thinFold * 0.45f),
+                        crestHeightNorm * saturate(0.55f + thinFold * 0.45f),
+                        storm01);
 
-                    float3 scatterTint = lerp(_ScatterColor.rgb, _CrestScatterColor.rgb, crestThinness);
-                    float scatterTerm = (backLight * 1.55f + 0.16f * grazingBoost) * (crestThinness * crestThinness * 0.85f + 0.15f * crestThinness) * sunElevation;
-                    sss = scatterTint * clampedSunRad * (scatterTerm * _ScatterStrength * (0.35f + 0.65f * mainShadow));
+                    if (_ScatterStrength > 1e-4f)
+                    {
+                        float3 sssHalf = SafeNormalize(mainLightDirWS + N * _ScatterDistortion);
+                        float backLight = pow(saturate(dot(V, -sssHalf)), max(_ScatterPower, 1.0f));
+                        float viewHorizon = pow(saturate(1.0f - V.y), 1.6f);
+                        float grazingBoost = pow(1.0f - NdotV, 2.5f) * viewHorizon;
+
+                        float3 scatterTint = lerp(_ScatterColor.rgb, _CrestScatterColor.rgb, crestThinness);
+                        float stormSunSssAtten = lerp(1.0f, 0.14f, storm01);
+                        float scatterTerm = (backLight * 1.55f + 0.16f * grazingBoost) * (crestThinness * crestThinness * 0.85f + 0.15f * crestThinness) * sunElevation * stormSunSssAtten;
+                        sss = scatterTint * clampedSunRad * (scatterTerm * _ScatterStrength * (0.35f + 0.65f * mainShadow));
+                    }
+
+                    if (stormIntensity > 1e-3f)
+                    {
+                        // Natural desaturated sea-glass bottle-jade strictly on the thin upper crest ridge of giant swells
+                        // (multiplicative gating so giant 5m wave faces stay dramatic dark charcoal-teal even when facing the sun!)
+                        float stormJadeDistFade = 1.0f - smoothstep(75.0f, 230.0f, camDist);
+                        float sceneJadeScale = (_VividOceanStormParams.x > 1e-4f) ? _VividOceanStormParams.y : 1.0f;
+                        float stormJadeWeight = storm01 * (_StormCrestJadeGlow * sceneJadeScale) * stormJadeDistFade;
+                        float tallCrest = smoothstep(0.52f, 1.12f, pixelWaveH / max(effectiveAmp * 2.55f, 2.15f));
+                        float thinPeak = tallCrest * saturate(0.55f + saturate(0.65f - wave.jacobian) * 0.65f);
+                        float viewThrough = pow(saturate(1.0f - NdotV * 0.60f), 1.65f);
+                        float3 seaGlassJade = float3(0.08f, 0.28f, 0.24f);
+                        float3 stormSkyFlux = clamp(skyAmbient, float3(0.14f, 0.20f, 0.24f), 0.90f.xxx)
+                            + min(clampedSunRad, 2.2f.xxx) * (0.14f * sunElevation);
+                        sss += seaGlassJade * stormSkyFlux * (pow(thinPeak, 2.0f) * viewThrough * stormJadeWeight * 0.44f);
+                    }
                 }
 
                 if (debugMode == 3u)
@@ -1003,7 +1049,7 @@ Shader "VividRP/Material/Water/Ocean"
                 if (needWhitecaps)
                 {
                     crestFoamSample = VividEvaluateOceanCrestWhitecaps(
-                        input.positionWS.xz,
+                        input.undisplacedWS.xz,
                         windDir,
                         time,
                         camDist,
@@ -1014,20 +1060,49 @@ Shader "VividRP/Material/Water/Ocean"
                         foamCell);
                 }
 
-                // Aerated luminous aquamarine-turquoise micro-bubble cloud churned underneath coastal surf & tall crests
+                // Storm Giant-Wave Braided Foam Network (Sea of Thieves style; zero GPU cost when stormIntensity == 0!)
+                VividOceanStormFoamSample stormFoamSample;
+                stormFoamSample.surfaceFoam = 0.0f;
+                stormFoamSample.foamThickness = 0.0f;
+                stormFoamSample.foamRelief = 0.0f;
+                stormFoamSample.subsurfaceVeil = 0.0f;
+                if (stormIntensity > 1e-3f)
+                {
+                    stormFoamSample = VividEvaluateOceanStormFoam(
+                        input.undisplacedWS.xz,
+                        input.positionWS.xz,
+                        wave.displacementWS,
+                        wave.slopeXZ,
+                        wave.jacobian,
+                        wave.trailingFoam,
+                        windDir,
+                        time,
+                        camDist,
+                        _FoamScale,
+                        _WaveHeightScale * windAmpBoost * max(_VividOceanStormParams.z, 1.0f),
+                        stormIntensity,
+                        _WhitecapThreshold);
+                }
+
+                // Aerated luminous aquamarine-turquoise / storm-jade micro-bubble cloud churned underneath surf, crests & storm foam
+                float stormWhitecapAtten = 1.0f - saturate(stormIntensity) * 0.82f;
                 float combinedSubsurfaceBubble = saturate(
                     shoreSurfSample.subsurfaceVeil * 0.24f
-                    + crestFoamSample.subsurfaceCloud * _WhitecapIntensity * distFoamFade * 0.68f);
+                    + crestFoamSample.subsurfaceCloud * _WhitecapIntensity * distFoamFade * 0.68f * stormWhitecapAtten
+                    + stormFoamSample.subsurfaceVeil * 0.16f);
                 if (combinedSubsurfaceBubble > 1e-3f)
                 {
-                    // Clean, luminous marine turquoise-aquamarine scatter (no muddy gray-green tint!)
+                    // Clean, luminous marine turquoise / deep storm sea-glass scatter (no muddy gray-green or neon mint!)
                     float3 jadeCrestBubble = lerp(_ScatterColor.rgb * 1.15f, float3(0.22f, 0.74f, 0.80f), 0.64f);
+                    float3 stormJadeBubble = lerp(jadeCrestBubble, float3(0.10f, 0.28f, 0.27f), saturate(stormIntensity * 0.85f));
                     float3 surfBubbleBase = lerp(
                         lerp(_ScatterColor.rgb, _ShallowColor.rgb * 1.12f, 0.58f),
-                        jadeCrestBubble,
-                        saturate(crestFoamSample.subsurfaceCloud * 1.15f));
+                        stormJadeBubble,
+                        saturate(max(crestFoamSample.subsurfaceCloud * 1.15f, stormFoamSample.subsurfaceVeil * 1.10f)));
+                    float3 bubbleSkyFlux = lerp(min(skyAmbient, 1.25f.xxx), min(skyAmbient, 0.72f.xxx), storm01);
                     float3 bubbleLit = surfBubbleBase
-                        * (skyAmbient * 0.74f + clampedSunRad * (0.42f * sunElevation * (0.42f + 0.58f * mainShadow)));
+                        * (bubbleSkyFlux * lerp(0.74f, 0.68f, storm01)
+                           + clampedSunRad * (0.42f * sunElevation * (0.42f + 0.58f * mainShadow) * lerp(1.0f, 0.32f, storm01)));
                     underwaterPreExposed = lerp(underwaterPreExposed, VividApplyPreExposure(bubbleLit), combinedSubsurfaceBubble);
                 }
 
@@ -1042,7 +1117,10 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 skyReflPreExposed = VividApplyPreExposure(EvaluateOceanSkyEnvironment(R, effectiveRoughness, mainLightDirWS, mainLightRadiance));
                 float4 ssr = TraceOceanSSR(input.positionWS, R, effectiveRoughness, camDist, pixelCoord);
                 float3 envReflPreExposed = lerp(skyReflPreExposed, ssr.rgb, ssr.a) * _ReflectionIntensity;
-                float3 directSpecPreExposed = VividApplyPreExposure(directSpec) * shoreFade;
+                // Overcast storm clouds diffuse direct sun glint and soft-compress extreme GGX wave-facet peaks
+                float3 stormScopedSpec = directSpec * lerp(1.0f, 0.14f, storm01);
+                stormScopedSpec = lerp(stormScopedSpec, stormScopedSpec / (1.0f + stormScopedSpec * 0.35f), storm01);
+                float3 directSpecPreExposed = VividApplyPreExposure(stormScopedSpec) * shoreFade;
 
                 if (debugMode == 6u)
                     return float4(envReflPreExposed * F + directSpecPreExposed, 1.0f);
@@ -1052,12 +1130,12 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 // 8. Three-Layer Physical Foam with Distinct Normal, Roughness & Internal Luminance
                 // -----------------------------------------------------------------
-                // Layer 1: High-crest boiling whitecaps (4-layer billowing cap + swirling filigree) + Langmuir streaks
+                // Layer 1: High-crest boiling whitecaps (handed off smoothly to braided storm foam when stormIntensity > 0) + Langmuir streaks
                 float whitecaps = needWhitecaps
-                    ? saturate(crestFoamSample.surfaceFoam * _WhitecapIntensity * distFoamFade)
+                    ? saturate(crestFoamSample.surfaceFoam * _WhitecapIntensity * distFoamFade * stormWhitecapAtten)
                     : 0.0f;
                 float streaks = needStreaks
-                    ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade
+                    ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade * stormWhitecapAtten
                     : 0.0f;
 
                 // Layer 2: Three-scale hydrodynamic coastal surf (pre-threshold _ShoreSurfIntensity preserves crisp coverage!)
@@ -1078,23 +1156,26 @@ Shader "VividRP/Material/Water/Ocean"
                     ? smoothstep(0.18f, 0.88f, foamCell * 0.92f + wakeEnergy * 0.52f) * wakeEnergy
                     : 0.0f;
 
-                float totalFoam = saturate(max(shoreSurf, whitecaps + streaks + wakeFoam));
+                // Layer 4: Storm Giant-Wave Braided Foam (Sea of Thieves style windrows, fibrous lace & crest crowns)
+                float stormFoam = stormFoamSample.surfaceFoam;
+
+                float totalFoam = saturate(max(max(shoreSurf, stormFoam), whitecaps + streaks + wakeFoam));
                 float foamThickness = saturate(max(
-                    shoreSurfSample.foamThickness,
+                    max(shoreSurfSample.foamThickness, stormFoamSample.foamThickness),
                     crestFoamSample.foamThickness * _WhitecapIntensity * distFoamFade * 1.15f
                     + wakeFoam * 0.68f
                     + streaks * 0.22f));
                 float foamRelief = saturate(max(
-                    shoreSurfSample.foamRelief,
+                    max(shoreSurfSample.foamRelief, stormFoamSample.foamRelief),
                     crestFoamSample.foamThickness * _WhitecapIntensity * distFoamFade
                     + wakeFoam * 0.55f));
 
-                // Uniform screen-space derivatives of 3D foam pile relief (kept in uniform control flow!)
-                float dFoamDx = ddx(foamRelief);
-                float dFoamDy = ddy(foamRelief);
+                // Uniform screen-space derivatives of 3D foam pile relief (clamped to prevent 1-pixel rim spikes!)
+                float dFoamDx = clamp(ddx(foamRelief), -0.22f, 0.22f);
+                float dFoamDy = clamp(ddy(foamRelief), -0.22f, 0.22f);
 
                 if (debugMode == 4u)
-                    return float4(VividApplyPreExposure(float3(saturate(1.0f - wave.jacobian), totalFoam, shoreSurf)), 1.0f);
+                    return float4(VividApplyPreExposure(float3(saturate(1.0f - wave.jacobian), totalFoam, max(shoreSurf, stormFoam))), 1.0f);
 
                 if (totalFoam > 1e-4f)
                 {
@@ -1102,22 +1183,23 @@ Shader "VividRP/Material/Water/Ocean"
                     float3 camUp    = UNITY_MATRIX_I_V._m01_m11_m21;
                     float nearFoamDetail = 1.0f - smoothstep(14.0f, 75.0f, camDist);
 
-                    // Distinct foam normal: combines macro wave normal + 3D clump/pore-rim height relief +
-                    // world-space granular micro-bubble bump so foam never looks like smooth glossy water.
-                    float bumpStrength = saturate(1.0f - camDist * 0.011f) * 2.65f;
+                    // Distinct foam normal: combines macro wave normal + clamped 3D clump/pore-rim height relief +
+                    // world-space granular micro-bubble bump (smooth sculpted wave-draped foam in storm mode!)
+                    float bumpStrength = saturate(1.0f - camDist * 0.011f) * lerp(2.45f, 1.35f, storm01);
+                    float2 foamBumpXZ = lerp(input.positionWS.xz, input.undisplacedWS.xz, storm01 * 0.85f);
                     float3 bubbleGrad = (nearFoamDetail > 1e-3f)
-                        ? VividOceanGradNoise2D(input.positionWS.xz * (_FoamScale * 6.5f) - windDir * (time * 0.22f))
+                        ? VividOceanGradNoise2D(foamBumpXZ * (_FoamScale * 6.5f) - windDir * (time * 0.22f))
                         : float3(0.5f, 0.0f, 0.0f);
-                    float3 microBubbleN = float3(-bubbleGrad.y, 0.0f, -bubbleGrad.z) * (0.28f * nearFoamDetail * (0.45f + 0.55f * foamThickness));
+                    float3 microBubbleN = float3(-bubbleGrad.y, 0.0f, -bubbleGrad.z) * (lerp(0.28f, 0.14f, storm01) * nearFoamDetail * (0.45f + 0.55f * foamThickness));
                     float3 foamN = SafeNormalize(
                         N
                         - camRight * (dFoamDx * bumpStrength)
                         - camUp * (dFoamDy * bumpStrength)
                         + microBubbleN);
 
-                    // Distinct foam roughness: matte porous foam piles (0.78) vs wet translucent thin filaments (0.44),
+                    // Distinct foam roughness: matte porous foam piles (0.80..0.84) vs wet translucent thin filaments (0.44),
                     // contrasting sharply against liquid ocean water's mirror-like roughness (0.03..0.08).
-                    float foamRoughness = lerp(0.44f, 0.80f, foamThickness);
+                    float foamRoughness = lerp(0.44f, lerp(0.80f, 0.85f, storm01), foamThickness);
                     float foamAlpha = max(foamRoughness * foamRoughness, 0.16f);
 
                     // Broad rough GGX sun specular sheen on porous foam micro-bubbles
@@ -1129,7 +1211,7 @@ Shader "VividRP/Material/Water/Ocean"
                     float foamD = OceanD_GGX(foamNdotH, foamAlpha);
                     float foamG = OceanV_SmithGGX(foamNdotV, foamNdotLSpec, foamAlpha);
                     float foamF = 0.025f + (1.0f - 0.025f) * pow(1.0f - foamVdotH, 5.0f);
-                    float3 foamDirectSpec = clampedSunRad * (foamD * foamG * foamF * foamNdotLSpec * mainShadow * 0.42f);
+                    float3 foamDirectSpec = clampedSunRad * (foamD * foamG * foamF * foamNdotLSpec * mainShadow * 0.42f * lerp(1.0f, 0.28f, storm01));
 
                     // Broad rough sky IBL grazing reflection on foam (matte, no mirror SSR)
                     float3 foamR = reflect(-V, foamN);
@@ -1137,22 +1219,27 @@ Shader "VividRP/Material/Water/Ocean"
                     float3 foamSkyRefl = EvaluateOceanSkyEnvironment(normalize(foamR), foamRoughness, mainLightDirWS, mainLightRadiance);
                     float foamEnvF = (0.025f + 0.18f * pow(1.0f - foamNdotV, 4.0f)) * lerp(0.55f, 0.22f, foamThickness);
 
-                    // Non-uniform internal foam luminance: sunlit bright snow-white peaks + cool shaded pockets + wet aqua filaments
-                    // Kept slightly below ACES white-clip so internal micro-relief, crevices & density gradients stay clearly readable!
+                    // Non-uniform internal foam luminance + storm-wave slope sculpting:
+                    // Raised wave crests & braided foam ridges gleam luminous stormy off-white while foam draped down
+                    // shadowed troughs dips into cool storm slate-teal so giant storm billows keep monumental 3D volume!
                     float foamNdotL = saturate(dot(foamN, mainLightDirWS) * 0.76f + 0.24f);
-                    float foamWrapBack = pow(saturate(dot(V, -mainLightDirWS) * 0.5f + 0.5f), 2.5f) * 0.10f * sunElevation;
-                    float internalMottle = lerp(0.64f, 1.12f, saturate(foamRelief * 0.62f + bubbleGrad.x * 0.38f));
-                    float cavityAO = lerp(0.52f, 1.02f, foamThickness);
+                    float foamWrapBack = pow(saturate(dot(V, -mainLightDirWS) * 0.5f + 0.5f), 2.5f) * 0.10f * sunElevation * lerp(1.0f, 0.25f, storm01);
+                    float stormSlopeSculpt = lerp(1.0f, lerp(0.64f, 1.18f, saturate(foamN.y * 0.68f + 0.32f)), storm01);
+                    float internalMottle = lerp(0.66f, 1.12f, saturate(foamRelief * 0.62f + bubbleGrad.x * 0.38f));
+                    float cavityAO = lerp(0.56f, 1.04f, foamThickness);
                     float3 wetThinTint = lerp(float3(0.42f, 0.72f, 0.82f), _FoamColor.rgb, 0.48f);
-                    float3 foamTint = lerp(wetThinTint, _FoamColor.rgb, saturate(foamThickness * 1.18f));
+                    float3 stormThinTint = lerp(float3(0.42f, 0.62f, 0.60f), _FoamColor.rgb, 0.56f);
+                    float3 foamTint = lerp(lerp(wetThinTint, stormThinTint, storm01), _FoamColor.rgb, saturate(foamThickness * 1.18f));
                     float3 creviceTint = lerp(float3(0.64f, 0.82f, 0.94f), float3(1.0f, 1.0f, 1.0f), foamThickness);
                     float shadowLift = 0.58f + 0.42f * mainShadow;
-                    float3 foamDiffuse = foamTint * internalMottle
-                        * (clampedSunRad * ((0.38f * foamNdotL + foamWrapBack) * shadowLift)
-                           + min(skyAmbient, 1.25f.xxx) * (0.58f * cavityAO) * creviceTint);
+                    float3 foamSkyAmbient = lerp(min(skyAmbient, 1.25f.xxx), clamp(skyAmbient, float3(0.24f, 0.30f, 0.34f), 0.78f.xxx), storm01);
+                    float3 foamDiffuse = foamTint * (internalMottle * stormSlopeSculpt)
+                        * (clampedSunRad * ((0.38f * foamNdotL + foamWrapBack) * shadowLift * lerp(1.0f, 0.65f, storm01))
+                           + foamSkyAmbient * (0.66f * cavityAO) * creviceTint);
                     float3 foamLit = foamDiffuse + foamDirectSpec + foamSkyRefl * foamEnvF;
+                    foamLit = lerp(foamLit, foamLit / (1.0f + foamLit * 0.20f), storm01);
 
-                    // Crisp coverage blend: thick collar/clumps fully occlude liquid specular; thin lacy webs & leeward wisps stay airy
+                    // Crisp coverage blend: thick collar/crest crowns fully occlude liquid specular; thin webs & trough veils stay airy
                     float foamBlend = saturate(totalFoam * lerp(0.74f, 1.0f, foamThickness));
                     oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), foamBlend);
                 }

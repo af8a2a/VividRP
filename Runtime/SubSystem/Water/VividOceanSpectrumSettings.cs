@@ -92,6 +92,22 @@ namespace VividRP.Runtime
         [Tooltip("Multiplier applied to FFT temporal foam output in Ocean.shader.")]
         public float foamScale = 1.0f;
 
+        [Header("Storm Giant Waves & Gale Foam (Sea of Thieves Style)")]
+        [Range(0.0f, 1.5f)]
+        [Tooltip("Manual storm giant-wave foam intensity (0 = calm/moderate sea, 1 = Beaufort 9-10 gale braided windrows, persistent draped trough foam & translucent storm-jade crests).")]
+        public float stormIntensity = 0.0f;
+
+        [Tooltip("Automatically ramp storm foam when coupled windSpeed exceeds 15 m/s (gale force). Keeps calm/moderate seas untouched.")]
+        public bool autoStormFromWind = true;
+
+        [Range(0.05f, 1.5f)]
+        [Tooltip("Minimum persistent foam decay rate (1/s) during peak storm so breaking crests trail foam down wave backs and troughs.")]
+        public float stormFoamDecayRate = 0.22f;
+
+        [Range(0.0f, 2.0f)]
+        [Tooltip("Overcast/sky-transmitted storm-jade subsurface glow intensity inside tall thin wave peaks.")]
+        public float stormCrestJadeGlow = 1.0f;
+
         [Header("Async GPU Buoyancy Readback")]
         [Tooltip("Asynchronously read back compact 32x32x2 packed-half Cascade 0 & 1 displacement fields (16 KB) when active VividOceanBuoyancyBody components exist.")]
         public bool enableBuoyancyReadback = true;
@@ -247,6 +263,47 @@ namespace VividRP.Runtime
             windSpeed = Mathf.Clamp(windSpeed, 1.5f, 32.0f);
             fetchKilometers = Mathf.Clamp(fetchKilometers, 10.0f, 800.0f);
             waterDepthMeters = Mathf.Clamp(waterDepthMeters, 2.0f, 200.0f);
+            stormIntensity = Mathf.Clamp(stormIntensity, 0.0f, 1.5f);
+            stormFoamDecayRate = Mathf.Clamp(stormFoamDecayRate, 0.05f, 1.5f);
+            stormCrestJadeGlow = Mathf.Clamp(stormCrestJadeGlow, 0.0f, 2.0f);
+        }
+
+        [ContextMenu("Apply Storm Giant Waves Preset (Sea of Thieves Style)")]
+        public void ApplyStormGiantWavesPreset()
+        {
+            windSpeed = 23.0f;
+            fetchKilometers = 360.0f;
+            waterDepthMeters = 85.0f;
+            swell = 0.62f;
+            spreadBlend = 0.68f;
+            amplitudeScale = 1.42f;
+            choppiness = 1.36f;
+            timeScale = 1.08f;
+            foamBias = 0.12f;
+            foamDecayRate = 0.36f;
+            foamScale = 1.05f;
+            stormIntensity = 1.0f;
+            stormFoamDecayRate = 0.28f;
+            stormCrestJadeGlow = 0.85f;
+        }
+
+        [ContextMenu("Apply Calm Open Sea Preset")]
+        public void ApplyCalmOpenSeaPreset()
+        {
+            windSpeed = 11.5f;
+            fetchKilometers = 180.0f;
+            waterDepthMeters = 45.0f;
+            swell = 0.45f;
+            spreadBlend = 0.74f;
+            amplitudeScale = 1.0f;
+            choppiness = 1.15f;
+            timeScale = 1.0f;
+            foamBias = 0.36f;
+            foamDecayRate = 0.85f;
+            foamScale = 1.0f;
+            stormIntensity = 0.0f;
+            stormFoamDecayRate = 0.22f;
+            stormCrestJadeGlow = 1.0f;
         }
     }
 

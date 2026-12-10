@@ -30,8 +30,13 @@ namespace VividRP.Samples.WaterLookDev.Editor
         private const string VesselHullMatPath = OceanRoot + "/CoastalVessel_HullNavy.mat";
         private const string VesselCabinMatPath = OceanRoot + "/CoastalVessel_CabinWhite.mat";
         private const string OceanMatPath = OceanRoot + "/Ocean_OpenSea.mat";
+        private const string StormOceanMatPath = OceanRoot + "/Ocean_StormSea.mat";
         private const string VolumeProfilePath = OceanRoot + "/OceanLookDev_Volume.asset";
+        private const string StormVolumeProfilePath = OceanRoot + "/OceanStormLookDev_Volume.asset";
+        private const string StormRainMatPath = OceanRoot + "/StormRain_Streak.mat";
+        private const string StormLightningMatPath = OceanRoot + "/StormLightning_Bolt.mat";
         private const string ScenePath = OceanRoot + "/OceanLookDevDemo.unity";
+        private const string StormScenePath = OceanRoot + "/OceanStormLookDevDemo.unity";
 
         [MenuItem("VividRP/Water/Build Real Ocean LookDev Demo")]
         public static void BuildDemoScene()
@@ -64,6 +69,8 @@ namespace VividRP.Samples.WaterLookDev.Editor
 
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+            volumeProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(VolumeProfilePath);
 
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             var root = new GameObject("OceanLookDev_Root");
@@ -222,6 +229,323 @@ namespace VividRP.Samples.WaterLookDev.Editor
             Debug.Log($"[OceanLookDev] Built Real Ocean LookDev Demo ({oceanSurface.VertexCount} verts, {oceanSurface.TriangleCount} tris, 12 km horizon) at {ScenePath}");
         }
 
+        [MenuItem("VividRP/Water/Build Storm Giant Waves LookDev Demo")]
+        public static void BuildStormDemoScene()
+        {
+            EnsureFolder(OceanRoot);
+
+            Shader standardShader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Shader oceanShader = Shader.Find("VividRP/Material/Water/Ocean");
+            Shader weatherStreakShader = Shader.Find("VividRP/Samples/StormWeatherStreak");
+            if (standardShader == null || oceanShader == null || weatherStreakShader == null)
+            {
+                Debug.LogError("[OceanStormLookDev] Missing required shaders StandardLitSlab / Water/Ocean / StormWeatherStreak.");
+                return;
+            }
+
+            Mesh islandMesh = CreateOrUpdateCoastalIslandMesh(IslandMeshPath);
+            Mesh seaStackMesh = CreateOrUpdateBasaltSpireMesh(SeaStackMeshPath);
+            Mesh vesselHullMesh = CreateOrUpdateVesselHullMesh(VesselHullMeshPath);
+            Material matRock = CreateOrUpdateLitMaterial(
+                RockMatPath, standardShader, new Color(0.24f, 0.23f, 0.22f, 1.0f), metallic: 0.0f, smoothness: 0.24f);
+            Material matSand = CreateOrUpdateLitMaterial(
+                SandMatPath, standardShader, new Color(0.68f, 0.62f, 0.50f, 1.0f), metallic: 0.0f, smoothness: 0.20f);
+            Material matBeacon = CreateOrUpdateLitMaterial(
+                BeaconMatPath, standardShader, new Color(0.82f, 0.16f, 0.12f, 1.0f), metallic: 0.06f, smoothness: 0.52f);
+            Material matVesselHull = CreateOrUpdateLitMaterial(
+                VesselHullMatPath, standardShader, new Color(0.14f, 0.21f, 0.30f, 1.0f), metallic: 0.10f, smoothness: 0.55f);
+            Material matVesselCabin = CreateOrUpdateLitMaterial(
+                VesselCabinMatPath, standardShader, new Color(0.88f, 0.89f, 0.90f, 1.0f), metallic: 0.04f, smoothness: 0.48f);
+
+            Material matStormOcean = CreateOrUpdateStormOceanMaterial(StormOceanMatPath, oceanShader);
+            Material matRain = CreateOrUpdateWeatherStreakMaterial(
+                StormRainMatPath,
+                weatherStreakShader,
+                hdrColor: new Color(0.55f, 0.68f, 0.74f, 0.28f),
+                softness: 2.0f,
+                renderQueue: 3060,
+                writeDepth: false,
+                alphaClip: 0.0f);
+            Material matLightning = CreateOrUpdateWeatherStreakMaterial(
+                StormLightningMatPath,
+                weatherStreakShader,
+                hdrColor: new Color(18.0f, 22.0f, 30.0f, 1.0f),
+                softness: 1.2f,
+                renderQueue: 3070,
+                writeDepth: true,
+                alphaClip: 0.16f);
+            VolumeProfile stormProfile = CreateOrUpdateStormVolumeProfile(StormVolumeProfilePath);
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+            // Reload asset references after ForceSynchronousImport so scene serialization never binds stale/null handles!
+            islandMesh = AssetDatabase.LoadAssetAtPath<Mesh>(IslandMeshPath);
+            seaStackMesh = AssetDatabase.LoadAssetAtPath<Mesh>(SeaStackMeshPath);
+            vesselHullMesh = AssetDatabase.LoadAssetAtPath<Mesh>(VesselHullMeshPath);
+            matRock = AssetDatabase.LoadAssetAtPath<Material>(RockMatPath);
+            matSand = AssetDatabase.LoadAssetAtPath<Material>(SandMatPath);
+            matBeacon = AssetDatabase.LoadAssetAtPath<Material>(BeaconMatPath);
+            matVesselHull = AssetDatabase.LoadAssetAtPath<Material>(VesselHullMatPath);
+            matVesselCabin = AssetDatabase.LoadAssetAtPath<Material>(VesselCabinMatPath);
+            matStormOcean = AssetDatabase.LoadAssetAtPath<Material>(StormOceanMatPath);
+            matRain = AssetDatabase.LoadAssetAtPath<Material>(StormRainMatPath);
+            matLightning = AssetDatabase.LoadAssetAtPath<Material>(StormLightningMatPath);
+            stormProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(StormVolumeProfilePath);
+
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            var root = new GameObject("OceanStormLookDev_Root");
+
+            // 1. Stormy Basalt Reef Spires & Crashing Reef Spray
+            var env = new GameObject("StormReefEnvironment");
+            env.transform.SetParent(root.transform, false);
+
+            var islandGo = new GameObject("CoastalReefIsland");
+            islandGo.transform.SetParent(env.transform, false);
+            islandGo.transform.position = new Vector3(-36.0f, 0.0f, 44.0f);
+            islandGo.AddComponent<MeshFilter>().sharedMesh = islandMesh;
+            islandGo.AddComponent<MeshRenderer>().sharedMaterial = matSand;
+            var islandSpray = islandGo.AddComponent<VividOceanSprayEmitter>();
+            islandSpray.kind = VividOceanSprayEmitterKind.ReefCrash;
+            islandSpray.radius = 11.2f;
+            islandSpray.intensity = 2.15f;
+            islandSpray.surfaceYOffset = 0.0f;
+
+            CreateSeaStack(env.transform, "SeaStack_StormCliffWest", seaStackMesh, new Vector3(-36.0f, 3.6f, 46.0f), new Vector3(11.5f, 13.0f, 10.0f), 16.0f, matRock, addReefSpray: false);
+            CreateSeaStack(env.transform, "SeaStack_StormSpireMid", seaStackMesh, new Vector3(-16.0f, 1.4f, 32.0f), new Vector3(4.8f, 6.2f, 4.4f), 64.0f, matRock, addReefSpray: true, sprayRadius: 4.2f, sprayIntensity: 1.95f);
+            CreateSeaStack(env.transform, "SeaStack_StormSpireEast", seaStackMesh, new Vector3(26.0f, 1.8f, 52.0f), new Vector3(6.4f, 8.8f, 5.8f), 135.0f, matRock, addReefSpray: true, sprayRadius: 5.0f, sprayIntensity: 2.05f);
+
+            var beaconGo = new GameObject("StormLighthouseBeacon");
+            beaconGo.transform.SetParent(env.transform, false);
+            beaconGo.transform.position = new Vector3(-16.0f, 4.2f, 32.0f);
+            CreateBox(beaconGo.transform, "Tower", new Vector3(0.0f, 1.8f, 0.0f), new Vector3(1.05f, 3.6f, 1.05f), matBeacon);
+            CreateBox(beaconGo.transform, "Roof", new Vector3(0.0f, 3.8f, 0.0f), new Vector3(2.0f, 0.30f, 2.0f), matRock);
+
+            // 2. Camera-Centered Nested Ocean Clipmap + Sea-of-Thieves Storm Giant Waves FFT + Gale Spindrift Spray
+            var oceanGo = new GameObject("OceanStormClipmapSurface");
+            oceanGo.transform.SetParent(root.transform, false);
+            var oceanSurface = oceanGo.AddComponent<VividOceanClipmapSurface>();
+            oceanSurface.seaLevelY = 0.0f;
+            oceanSurface.ringResolution = 56;
+            oceanSurface.baseCellSize = 0.55f;
+            oceanSurface.ringCount = 7;
+            oceanSurface.horizonRadiusMeters = 6000.0f;
+            oceanSurface.followActiveCamera = true;
+            oceanSurface.snapStepMultiplier = 4;
+
+            var oceanMr = oceanGo.GetComponent<MeshRenderer>();
+            oceanMr.sharedMaterial = matStormOcean;
+            oceanMr.shadowCastingMode = ShadowCastingMode.Off;
+            oceanMr.receiveShadows = true;
+            oceanSurface.RebuildMeshIfNeeded(force: true);
+
+            var oceanFft = oceanGo.AddComponent<VividOceanSpectrumSettings>();
+            oceanFft.enableFftSimulation = true;
+            oceanFft.resolution = VividOceanFftResolution.Res256;
+            oceanFft.cascadeCount = 4;
+            oceanFft.cascadePatchSizes = new Vector4(250.0f, 67.0f, 17.0f, 4.7f);
+            oceanFft.windDirectionDegrees = 31.0f;
+            oceanFft.coupleWithGlobalWind = true;
+            oceanFft.globalWindCoupling = 0.85f;
+            oceanFft.ApplyStormGiantWavesPreset();
+            // Crank Phase 5 pure-GPU 3D ocean spray so gale winds rip white spindrift plumes off giant wave crests & vessel bow
+            oceanFft.enableOceanSpray = true;
+            oceanFft.sprayGlobalIntensity = 2.25f;
+            oceanFft.sprayCrestRate = 2.65f;
+            oceanFft.sprayBowRate = 2.55f;
+            oceanFft.sprayReefRate = 2.25f;
+            oceanFft.sprayCrestJacobianThreshold = 0.36f;
+            oceanFft.sprayEmissionRange = 105.0f;
+            oceanFft.sprayParticleSize = 0.85f;
+            oceanFft.sprayLifetimeMin = 0.85f;
+            oceanFft.sprayLifetimeMax = 2.10f;
+            oceanFft.sprayGravity = 5.6f;
+            oceanFft.sprayWindDrag = 2.85f;
+            oceanFft.sprayOpacity = 0.34f;
+            oceanFft.enableBuoyancyReadback = true;
+            oceanFft.enableUnderwaterOptics = true;
+            oceanFft.seaLevelY = 0.0f;
+
+            // 3. Storm Patrol Vessel with Violent Pitch/Roll Buoyancy & Sliding Wake Domain
+            var vesselGo = CreateCoastalVessel(
+                root.transform,
+                vesselHullMesh,
+                matVesselHull,
+                matVesselCabin,
+                matBeacon,
+                matStormOcean);
+            var buoyancy = vesselGo.GetComponent<VividOceanBuoyancyBody>();
+            if (buoyancy != null)
+            {
+                buoyancy.waveHeightScale = 1.0f;
+                buoyancy.waveChoppinessScale = 1.0f;
+                buoyancy.heaveStiffness = 22.0f;
+                buoyancy.heaveDamping = 4.0f;
+                buoyancy.pitchRollResponsiveness = 7.4f;
+                buoyancy.maxTiltDegrees = 38.0f;
+                buoyancy.waveSurgeWeight = 0.24f;
+                buoyancy.cruiseCenterXZ = new Vector2(-4.0f, 18.0f);
+                buoyancy.cruiseRadiusX = 22.0f;
+                buoyancy.cruiseRadiusZ = 16.0f;
+                buoyancy.cruiseSpeed = 5.4f;
+                buoyancy.initialOrbitAngleDegrees = 212.0f;
+                buoyancy.turnBankDegrees = 7.5f;
+                buoyancy.InitializeStateFromTransform();
+            }
+
+            var wakeDomainGo = new GameObject("OceanStormVesselWakeDomain");
+            wakeDomainGo.transform.SetParent(root.transform, false);
+            var wakeDomain = wakeDomainGo.AddComponent<VividShallowWaterDomain>();
+            wakeDomain.priority = 20;
+            wakeDomain.followMode = VividShallowWaterFollowMode.FollowTarget;
+            wakeDomain.followTarget = vesselGo.transform;
+            wakeDomain.domainSizeMeters = 48.0f;
+            wakeDomain.resolution = VividShallowWaterResolution.Res512;
+            wakeDomain.waveSpeed = 2.85f;
+            wakeDomain.waveDamping = 0.34f;
+            wakeDomain.foamDecayRate = 0.32f;
+            wakeDomain.substeps = 2;
+            wakeDomain.outputFoamScale = 1.05f;
+            wakeDomain.enableGlobalSdfObstacles = true;
+
+            // 4. Moody Overcast Storm SkyAtmosphere + Dense Storm Horizon Fog + Global Volume
+            var atmosGo = new GameObject("StormSkyAtmosphere");
+            atmosGo.transform.SetParent(root.transform, false);
+            var skyAtmos = atmosGo.AddComponent<VividSkyAtmosphere>();
+            ApplyStormSkyAtmosphere(skyAtmos);
+
+            var fogGo = new GameObject("StormHeightFog");
+            fogGo.transform.SetParent(root.transform, false);
+            fogGo.transform.position = new Vector3(0.0f, 14.0f, 0.0f);
+            var heightFog = fogGo.AddComponent<VividExponentialHeightFog>();
+            ApplyStormHeightFog(heightFog);
+
+            var volGo = new GameObject("StormGlobalVolume");
+            volGo.transform.SetParent(root.transform, false);
+            var vol = volGo.AddComponent<Volume>();
+            vol.isGlobal = true;
+            vol.priority = 10.0f;
+            vol.sharedProfile = stormProfile;
+
+            // 5. Overcast Storm Directional Light (modulated dynamically by Lightning Strikes!)
+            var sunGo = new GameObject("StormSkyLight_Directional");
+            sunGo.transform.SetParent(root.transform, false);
+            var sun = sunGo.AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.shadows = LightShadows.Soft;
+            sunGo.AddComponent<VividAdditionalLightData>();
+            ApplyStormLighting(sun, stormProfile);
+
+            // 6. Gale-Force VividGlobalWind driving FFT swells, braided foam & 3D crest spindrift
+            var windGo = new GameObject("StormGaleWind");
+            windGo.transform.SetParent(root.transform, false);
+            windGo.transform.rotation = Quaternion.LookRotation(new Vector3(0.86f, 0.0f, 0.51f).normalized, Vector3.up);
+            var gWind = windGo.AddComponent<VividGlobalWind>();
+            gWind.priority = 10;
+            gWind.windSpeed = 23.0f;
+            gWind.gustStrength = 7.5f;
+            gWind.gustFrequency = 0.32f;
+            gWind.turbulenceStrength = 2.4f;
+            gWind.enableDynamicClipmap = true;
+
+            // 7. Camera-Following Wind-Slanted Gale Rain + Procedural Forked Lightning Ribbon Mesh + Runtime Controller
+            var rainGo = CreateStormRainSystem(root.transform, matRain);
+            var boltGo = CreateLightningMeshObject(root.transform, "StormLightning_ForkedBolt", matLightning);
+
+            var stormCtrlGo = new GameObject("StormAtmosphereController");
+            stormCtrlGo.transform.SetParent(root.transform, false);
+            var stormCtrl = stormCtrlGo.AddComponent<VividOceanStormAtmosphereController>();
+            stormCtrl.mainDirectionalLight = sun;
+            stormCtrl.skyAtmosphere = skyAtmos;
+            stormCtrl.heightFog = heightFog;
+            stormCtrl.globalWind = gWind;
+            stormCtrl.rainParticleSystem = rainGo.GetComponent<ParticleSystem>();
+            stormCtrl.lightningBoltMeshFilter = boltGo.GetComponent<MeshFilter>();
+            stormCtrl.lightningBoltRenderer = boltGo.GetComponent<MeshRenderer>();
+            stormCtrl.ApplyAtmosphereState(0.0f, showBolt: false);
+
+            // 8. Dramatic Low-Deck Storm Camera framing pitching ship + giant sea-glass swells + horizon lightning
+            var camGo = new GameObject("Main Camera");
+            camGo.tag = "MainCamera";
+            camGo.transform.SetParent(root.transform, false);
+            camGo.transform.position = new Vector3(-34.0f, 8.2f, -30.0f);
+            camGo.transform.LookAt(new Vector3(12.0f, 1.5f, 18.0f), Vector3.up);
+            var cam = camGo.AddComponent<Camera>();
+            cam.fieldOfView = 50.0f;
+            cam.nearClipPlane = 0.15f;
+            cam.farClipPlane = 12000.0f;
+            cam.backgroundColor = new Color(0.04f, 0.09f, 0.12f, 1.0f);
+            camGo.AddComponent<VividAdditionalCameraData>();
+
+            oceanSurface.SnapToCamera(camGo.transform.position);
+            stormCtrl.RebuildForkedBoltGeometry(cam);
+
+            EditorSceneManager.SaveScene(scene, StormScenePath);
+            Debug.Log($"[OceanStormLookDev] Built Storm Giant Waves LookDev Demo ({oceanSurface.VertexCount} verts, 12 km horizon, rain & lightning) at {StormScenePath}");
+        }
+
+        [MenuItem("VividRP/Water/Ocean Lighting Preset: Sea of Thieves Storm")]
+        public static void ApplyStormPresetToActiveScene()
+        {
+            var sun = FindMainDirectionalLight();
+            var vol = Object.FindAnyObjectByType<Volume>();
+            if (sun != null)
+                ApplyStormLighting(sun, vol != null ? vol.sharedProfile : null);
+
+            var skyAtmos = Object.FindAnyObjectByType<VividSkyAtmosphere>();
+            if (skyAtmos != null)
+                ApplyStormSkyAtmosphere(skyAtmos);
+
+            var fog = Object.FindAnyObjectByType<VividExponentialHeightFog>();
+            if (fog != null)
+                ApplyStormHeightFog(fog);
+
+            var gWind = Object.FindAnyObjectByType<VividGlobalWind>();
+            if (gWind != null)
+            {
+                gWind.windSpeed = 23.0f;
+                gWind.gustStrength = 7.5f;
+                gWind.gustFrequency = 0.32f;
+                gWind.turbulenceStrength = 2.4f;
+                EditorUtility.SetDirty(gWind);
+            }
+
+            var fft = Object.FindAnyObjectByType<VividOceanSpectrumSettings>();
+            if (fft != null)
+            {
+                fft.ApplyStormGiantWavesPreset();
+                fft.sprayGlobalIntensity = 2.25f;
+                fft.sprayCrestRate = 2.65f;
+                fft.sprayBowRate = 2.55f;
+                fft.sprayReefRate = 2.25f;
+                fft.sprayCrestJacobianThreshold = 0.36f;
+                fft.sprayParticleSize = 0.85f;
+                fft.sprayOpacity = 0.34f;
+                fft.sprayWindDrag = 2.85f;
+                EditorUtility.SetDirty(fft);
+            }
+
+            var buoyancy = Object.FindAnyObjectByType<VividOceanBuoyancyBody>();
+            if (buoyancy != null)
+            {
+                buoyancy.maxTiltDegrees = 38.0f;
+                buoyancy.heaveStiffness = 22.0f;
+                buoyancy.pitchRollResponsiveness = 7.4f;
+                buoyancy.waveSurgeWeight = 0.24f;
+                EditorUtility.SetDirty(buoyancy);
+            }
+        }
+
+        [MenuItem("VividRP/Water/Ocean Camera Preset: Storm Deck Wave Wall")]
+        public static void ApplyStormDeckCameraPreset()
+        {
+            Camera cam = Camera.main;
+            if (cam == null) return;
+            cam.fieldOfView = 50.0f;
+            cam.transform.position = new Vector3(-34.0f, 8.2f, -30.0f);
+            cam.transform.LookAt(new Vector3(12.0f, 1.5f, 18.0f), Vector3.up);
+        }
+
         [MenuItem("VividRP/Water/Ocean Lighting Preset: High Noon")]
         public static void ApplyNoonPresetToActiveScene()
         {
@@ -297,6 +621,181 @@ namespace VividRP.Samples.WaterLookDev.Editor
                 exp.exposureCompensation.value = 0.95f;
                 EditorUtility.SetDirty(profile);
             }
+        }
+
+        public static void ApplyStormLighting(Light sun, VolumeProfile profile)
+        {
+            if (sun == null) return;
+            // Moody low overcast storm light (muted slate-cyan skylight; surges dramatically during lightning strikes!)
+            sun.transform.rotation = Quaternion.Euler(24.0f, 145.0f, 0.0f);
+            sun.color = new Color(0.72f, 0.82f, 0.86f, 1.0f);
+            sun.intensity = 2.15f;
+
+            if (profile != null && profile.TryGet<AutoExposure>(out var exp))
+            {
+                exp.exposureCompensation.value = 0.65f;
+                EditorUtility.SetDirty(profile);
+            }
+        }
+
+        private static void ApplyStormSkyAtmosphere(VividSkyAtmosphere sky)
+        {
+            if (sky == null) return;
+            // Low Rayleigh + broad Mie scattering creates authentic overcast slate-grey storm cloudbanks (never clear cobalt sky!)
+            sky.multiScatteringFactor = 0.85f;
+            sky.rayleighScatteringScale = 0.0045f;
+            sky.mieScatteringScale = 0.036f;
+            sky.mieAbsorptionScale = 0.008f;
+            sky.mieAnisotropy = 0.25f;
+            sky.skyLuminanceFactor = new Color(0.72f, 0.84f, 0.90f, 1.0f);
+            sky.skyAndAerialPerspectiveLuminanceFactor = new Color(0.78f, 0.90f, 0.96f, 1.0f);
+            sky.aerialPerspectiveViewDistanceScale = 1.85f;
+            sky.heightFogContribution = 0.60f;
+            EditorUtility.SetDirty(sky);
+        }
+
+        private static void ApplyStormHeightFog(VividExponentialHeightFog fog)
+        {
+            if (fog == null) return;
+            fog.fogDensity = 0.015f;
+            fog.fogHeightFalloff = 0.065f;
+            fog.matchVolumetricFog = false;
+            fog.enableVolumetricFog = false;
+            fog.fogInscatteringLuminance = new Color(0.14f, 0.19f, 0.22f, 1.0f);
+            fog.skyAtmosphereAmbientContributionColorScale = new Color(0.55f, 0.65f, 0.72f, 1.0f);
+            fog.fogMaxOpacity = 0.72f;
+            fog.startDistanceMeters = 32.0f;
+            EditorUtility.SetDirty(fog);
+        }
+
+        private static Material CreateOrUpdateStormOceanMaterial(string assetPath, Shader oceanShader)
+        {
+            Material mat = CreateOrUpdateOceanMaterial(assetPath, oceanShader);
+            // Keep _WindCoupling gentle because FFT spectrum already scales wave amplitude with gale windSpeed!
+            mat.SetFloat("_WaveHeightScale", 0.80f);
+            mat.SetFloat("_WaveChoppiness", 0.92f);
+            mat.SetFloat("_WindCoupling", 0.22f);
+            mat.SetColor("_DeepScatterColor", new Color(0.012f, 0.044f, 0.058f, 1.0f));
+            mat.SetColor("_ScatterColor", new Color(0.020f, 0.115f, 0.120f, 1.0f));
+            mat.SetColor("_CrestScatterColor", new Color(0.065f, 0.25f, 0.22f, 1.0f));
+            mat.SetFloat("_ScatterStrength", 0.10f);
+            mat.SetFloat("_Smoothness", 0.885f);
+            mat.SetFloat("_GlitterStrength", 0.02f);
+            mat.SetFloat("_ReflectionIntensity", 0.58f);
+            mat.SetColor("_FoamColor", new Color(0.86f, 0.90f, 0.91f, 1.0f));
+            mat.SetFloat("_FoamScale", 1.48f);
+            mat.SetFloat("_WhitecapThreshold", 0.12f);
+            mat.SetFloat("_WhitecapIntensity", 0.85f);
+            mat.SetFloat("_StormFoamIntensity", 1.0f);
+            mat.SetFloat("_StormCrestJadeGlow", 0.72f);
+            mat.SetFloat("_ShoreSurfDepth", 1.35f);
+            mat.SetFloat("_ShoreSurfIntensity", 0.85f);
+            EditorUtility.SetDirty(mat);
+            return mat;
+        }
+
+        private static Material CreateOrUpdateWeatherStreakMaterial(
+            string assetPath,
+            Shader streakShader,
+            Color hdrColor,
+            float softness,
+            int renderQueue,
+            bool writeDepth,
+            float alphaClip)
+        {
+            var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath);
+            bool isNew = mat == null;
+            if (isNew) mat = new Material(streakShader);
+            else mat.shader = streakShader;
+
+            mat.SetColor("_Color", hdrColor);
+            mat.SetFloat("_Softness", softness);
+            mat.SetFloat("_WriteDepth", writeDepth ? 1.0f : 0.0f);
+            mat.SetFloat("_AlphaClip", alphaClip);
+            mat.renderQueue = renderQueue;
+
+            if (isNew) AssetDatabase.CreateAsset(mat, assetPath);
+            else EditorUtility.SetDirty(mat);
+            return mat;
+        }
+
+        private static VolumeProfile CreateOrUpdateStormVolumeProfile(string assetPath)
+        {
+            VolumeProfile profile = CreateOrUpdateVolumeProfile(assetPath);
+            if (profile.TryGet<SkySettingsVolume>(out var sky))
+            {
+                sky.updateMode.overrideState = true;
+                sky.updateMode.value = SkyUpdateMode.Realtime;
+            }
+            if (profile.TryGet<AutoExposure>(out var exposure))
+            {
+                exposure.exposureCompensation.value = 0.65f;
+            }
+            EditorUtility.SetDirty(profile);
+            return profile;
+        }
+
+        private static GameObject CreateStormRainSystem(Transform parent, Material matRain)
+        {
+            var rainGo = new GameObject("StormRainVolume");
+            rainGo.transform.SetParent(parent, false);
+            rainGo.transform.position = new Vector3(-24.0f, 22.0f, -20.0f);
+
+            var ps = rainGo.AddComponent<ParticleSystem>();
+            var main = ps.main;
+            main.loop = true;
+            main.prewarm = true;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.startLifetime = new ParticleSystem.MinMaxCurve(0.85f, 1.35f);
+            main.startSpeed = new ParticleSystem.MinMaxCurve(0.0f, 0.0f);
+            main.startSize = new ParticleSystem.MinMaxCurve(0.014f, 0.026f);
+            main.startColor = new ParticleSystem.MinMaxGradient(
+                new Color(0.68f, 0.82f, 0.88f, 0.22f),
+                new Color(0.82f, 0.92f, 0.95f, 0.36f));
+            main.maxParticles = 1800;
+
+            var emission = ps.emission;
+            emission.enabled = true;
+            emission.rateOverTime = 1150.0f;
+
+            var shape = ps.shape;
+            shape.enabled = true;
+            shape.shapeType = ParticleSystemShapeType.Box;
+            shape.scale = new Vector3(44.0f, 4.0f, 44.0f);
+
+            // Slanted gale-force rain falling diagonally along the storm wind direction
+            var vel = ps.velocityOverLifetime;
+            vel.enabled = true;
+            vel.space = ParticleSystemSimulationSpace.World;
+            vel.x = new ParticleSystem.MinMaxCurve(11.5f, 15.5f);
+            vel.y = new ParticleSystem.MinMaxCurve(-27.0f, -21.0f);
+            vel.z = new ParticleSystem.MinMaxCurve(6.8f, 9.2f);
+
+            var psr = rainGo.GetComponent<ParticleSystemRenderer>();
+            psr.renderMode = ParticleSystemRenderMode.Stretch;
+            psr.cameraVelocityScale = 0.0f;
+            psr.velocityScale = 0.036f;
+            psr.lengthScale = 1.4f;
+            psr.sharedMaterial = matRain;
+            psr.shadowCastingMode = ShadowCastingMode.Off;
+            psr.receiveShadows = false;
+            return rainGo;
+        }
+
+        private static GameObject CreateLightningMeshObject(
+            Transform parent,
+            string name,
+            Material matLightning)
+        {
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            go.AddComponent<MeshFilter>();
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = matLightning;
+            mr.shadowCastingMode = ShadowCastingMode.Off;
+            mr.receiveShadows = false;
+            mr.enabled = false;
+            return go;
         }
 
         private static Light FindMainDirectionalLight()

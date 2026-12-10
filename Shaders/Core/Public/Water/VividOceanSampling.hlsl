@@ -25,8 +25,11 @@ struct VividOceanWaveSample
     float2 slopeXZ;          // Analytical surface gradient (dh/dx, dh/dz)
     float jacobian;          // Horizontal folding determinant J (1 = flat, < 0.55 = breaking crest)
     float whitecapMask;      // Deep-sea whitecap foam energy (0..1)
+    float trailingFoam;      // Persistent temporal FFT breaking foam trail (0..1)
     float subpixelSlopeVar;  // Filtered sub-pixel slope variance for Specular AA
 };
+
+float4 _VividOceanStormParams; // (stormIntensity, stormCrestJadeGlow, spectrumAmpScale, 0)
 
 #if defined(VIVID_OCEAN_FFT_CASCADES)
 Texture2DArray<float4> _VividOceanDisplacementArray; // (Dx, Dy, Dz, FoamBias)
@@ -57,6 +60,7 @@ VividOceanWaveSample VividSampleOceanFftCascades(
     o.slopeXZ = 0.0f.xx;
     o.jacobian = 1.0f;
     o.whitecapMask = 0.0f;
+    o.trailingFoam = 0.0f;
     o.subpixelSlopeVar = 0.0f;
 
     float patchSizes[4] = {
@@ -125,12 +129,18 @@ VividOceanWaveSample VividSampleOceanFftCascades(
 
         // Strict Jacobian-gated wave breaking: calm non-folding swells (J >= whitecapThreshold) stay 100% foam-free;
         // tall crest elevation amplifies breaking energy ONLY after horizontal folding triggers (J < whitecapThreshold).
+        // In storm regimes (_VividOceanStormParams.x > 0), persistent trailing foam survives down wave backs & troughs.
+        float stormT = saturate(_VividOceanStormParams.x);
         float foldDenom = max(abs(whitecapThreshold) + 0.38f, 0.38f);
         float foldEnergy = saturate((whitecapThreshold - o.jacobian) / foldDenom);
         float crestHeightNorm = saturate((o.displacementWS.y / max(0.90f * amplitudeScale, 0.25f) - 0.26f) * 1.55f);
         float crestAmp = 0.42f + 1.05f * crestHeightNorm;
         float instantBreak = saturate(foldEnergy * crestAmp);
-        float trailingFoam = foamAccum * _VividOceanCascadeParams.w * saturate(o.displacementWS.y * 0.78f + 0.32f);
+
+        float calmElevGate = saturate(o.displacementWS.y * 0.78f + 0.32f);
+        float stormElevGate = 0.46f + 0.54f * saturate(o.displacementWS.y * 0.26f + 0.56f);
+        float trailingFoam = saturate(foamAccum * _VividOceanCascadeParams.w * lerp(calmElevGate, stormElevGate, stormT));
+        o.trailingFoam = trailingFoam;
         o.whitecapMask = saturate(max(instantBreak, trailingFoam));
     }
     return o;
@@ -213,6 +223,7 @@ VividOceanWaveSample VividEvaluateAnalyticOceanWaves(
     o.slopeXZ = 0.0f.xx;
     o.jacobian = 1.0f;
     o.whitecapMask = 0.0f;
+    o.trailingFoam = 0.0f;
     o.subpixelSlopeVar = 0.0f;
 
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
@@ -1158,6 +1169,173 @@ VividOceanCrestWhitecapSample VividEvaluateOceanCrestWhitecaps(
     o.foamThickness = saturate(
         boilingCap * (0.62f + 0.38f * crownShape)
         + lacyApron * 0.38f * bubblePorosity);
+    return o;
+}
+
+// ============================================================================
+// Storm Giant-Wave Braided Foam Network (Sea of Thieves Style):
+//   Evaluated in Lagrangian rest-surface coordinates (undisplacedXZ) so foam
+//   veins naturally compress & pile up on sharp pinched wave peaks while draping
+//   and stretching continuously down steep curved wave backs into deep troughs!
+//     - Layer 1: Braided gale-sheared windrow rivers & fibrous ridged-FBM veins
+//     - Layer 2: Stretched Voronoi (F2-F1) lacy webbing & elongated (F1) dark pores
+//     - Layer 3: Sharp pinched wave-crest snow-white crowns & downwind spindrift
+//     - Layer 4: Luminous pale storm-jade subsurface bubble veil under wave flanks
+// ============================================================================
+
+struct VividOceanStormFoamSample
+{
+    float surfaceFoam;      // Graded fibrous storm foam coverage (braided windrows + lacy veins + crest crowns)
+    float foamThickness;    // Internal foam pile thickness (0.15 thin trough veil -> 1.0 thick boiling crest crown)
+    float foamRelief;       // Tactile sculpted 3D foam relief for storm-wave micro-normal bump
+    float subsurfaceVeil;   // Aerated storm-jade underwater bubble glow beneath foam streams & upper wave slopes
+};
+
+VividOceanStormFoamSample VividEvaluateOceanStormFoam(
+    float2 undisplacedXZ,
+    float2 worldXZ,
+    float3 waveDispWS,
+    float2 waveSlopeXZ,
+    float jacobian,
+    float trailingFoam,
+    float2 windDirXZ,
+    float time,
+    float camDist,
+    float foamScale,
+    float waveHeightScale,
+    float stormIntensity,
+    float whitecapThreshold)
+{
+    VividOceanStormFoamSample o;
+    o.surfaceFoam = 0.0f;
+    o.foamThickness = 0.0f;
+    o.foamRelief = 0.0f;
+    o.subsurfaceVeil = 0.0f;
+
+    float storm = clamp(stormIntensity, 0.0f, 1.5f);
+    if (storm <= 1e-3f)
+        return o;
+
+    float storm01 = saturate(storm);
+    float distFade = 1.0f - smoothstep(260.0f, 1150.0f, camDist);
+    if (distFade <= 1e-3f)
+        return o;
+
+    float2 fwd   = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
+    float2 right = float2(-fwd.y, fwd.x);
+    float scale  = max(foamScale, 0.35f);
+
+    // Distance LOD filters: razor-crisp fibrous webs near the ship/camera, smooth shimmer-free storm bands to horizon
+    float nearDetail = 1.0f - smoothstep(22.0f, 115.0f, camDist);
+    float midDetail  = 1.0f - smoothstep(65.0f, 340.0f, camDist);
+
+    // 1. Lagrangian Wave-Draped Coordinates:
+    //    Using undisplacedXZ guarantees sweeping foam streamlines pinch into sharp peaks (J < 0.4)
+    //    and curve gracefully down giant wave backs into dark troughs!
+    float2 lagXZ = lerp(worldXZ, undisplacedXZ, 0.90f);
+    float2 lagWindUV = float2(dot(lagXZ, fwd), dot(lagXZ, right));
+
+    // Wave-geometry signals (crest height, steepness, leeward back-slope vs dark rising front face, horizontal pinch)
+    float normAmp     = max(waveHeightScale * 1.65f, 0.65f);
+    float heightNorm  = saturate((waveDispWS.y / normAmp) * 0.52f + 0.46f);       // 0 = deep trough, 1 = towering peak
+    float upperWave   = smoothstep(0.42f, 0.90f, heightNorm);                     // Upper wave shoulders
+    float peakRidge   = smoothstep(0.68f, 0.97f, heightNorm);                     // Sharpest pyramidal wave peaks
+    float slopeMag    = length(waveSlopeXZ);
+    float steepFace   = smoothstep(0.32f, 0.95f, slopeMag);
+    // Back slope = trailing leeward slope behind the crest where broken foam streams down!
+    float backSlope   = smoothstep(-0.20f, 0.55f, dot(waveSlopeXZ, fwd));
+    float pinchEnergy = saturate((whitecapThreshold + 0.08f * storm01 - jacobian) / max(abs(whitecapThreshold) + 0.52f, 0.52f));
+
+    // 2. Macro Sweeping Gale Windrow Ribbons (curved organic storm foam streams + dramatic dark storm-water valleys!)
+    float3 macroCurlN = VividOceanGradNoise2D(float2(lagWindUV.x * 0.022f - time * 0.042f, lagWindUV.y * 0.048f));
+    float2 macroWarp  = float2(macroCurlN.z * 4.8f, -macroCurlN.y * 7.2f)
+                      + float2(dot(waveSlopeXZ, fwd) * 1.45f, dot(waveSlopeXZ, right) * 2.85f);
+
+    float2 riverCoord = float2(lagWindUV.x * 0.030f - time * 0.058f, lagWindUV.y * 0.125f) + macroWarp * 0.26f;
+    float rBand0 = VividOceanGradNoise2D(riverCoord).x;
+    float rBand1 = VividOceanGradNoise2D(riverCoord * float2(1.85f, 2.05f) + float2(7.4f, -3.9f)).x;
+    // Broad sweeping windrow corridors separated by deep dark storm-water channels
+    float windrowCorridor = smoothstep(0.28f, 0.78f, rBand0 * 0.65f + rBand1 * 0.35f);
+
+    // Broad dark-water storm pockets (dramatic alternating dark valleys and foamy wave backs like Sea of Thieves!)
+    float pocketNoise = VividOceanGradNoise2D(float2(lagWindUV.x * 0.028f - time * 0.032f, lagWindUV.y * 0.046f) + float2(19.2f, 5.1f)).x;
+    float pocketMod   = lerp(0.32f, 1.12f, smoothstep(0.18f, 0.80f, pocketNoise));
+
+    // 3. Silky Sweeping Fibrous Gale Streamlines (2-stage curl-warped braided streams — ZERO cow-spots, ZERO Voronoi dots!)
+    float3 mesoCurlN  = VividOceanGradNoise2D(float2(lagWindUV.x * 0.080f - time * 0.072f, lagWindUV.y * 0.17f) + float2(3.7f, 12.4f));
+    float2 veinWarp   = float2(mesoCurlN.z * 1.65f, -mesoCurlN.y * 2.85f) + macroWarp * 0.48f;
+
+    // Long curved gale-whipped streamline coordinate space (~6:1 stretch along wind, curved by wave slope & curl!)
+    float2 streakCoord = float2(lagWindUV.x * 0.13f - time * 0.16f, lagWindUV.y * 0.80f) * (scale * 0.48f) + veinWarp * 0.36f;
+
+    // 4-octave wind-streaked fibrous sheets + braided ridge veins (stays crisp & fibrous even at 60-150m!)
+    float s0 = VividOceanGradNoise2D(streakCoord * float2(0.70f, 0.92f)).x;
+    float s1 = VividOceanGradNoise2D(streakCoord * float2(1.55f, 2.10f) + float2(11.3f, 6.7f)).x;
+    float s2 = (midDetail > 1e-3f)
+        ? VividOceanGradNoise2D(streakCoord * float2(3.25f, 4.40f) + float2(-5.2f, 17.9f)).x
+        : 0.50f;
+    float s3 = (nearDetail > 1e-3f)
+        ? VividOceanGradNoise2D(streakCoord * float2(6.50f, 8.60f) + float2(23.1f, -9.4f)).x
+        : 0.50f;
+
+    float silkySheet = saturate(s0 * 0.40f + s1 * 0.32f + lerp(0.50f, s2, midDetail) * 0.18f + lerp(0.50f, s3, nearDetail) * 0.10f);
+
+    // Multi-scale fibrous braided foam threads (sweeping silky white veins & wispy spindrift lines!)
+    float v0 = pow(saturate(1.0f - abs(s0 * 2.0f - 1.0f)), 1.35f);
+    float v1 = pow(saturate(1.0f - abs(s1 * 2.0f - 1.0f)), 1.30f);
+    float v2 = pow(saturate(1.0f - abs(s2 * 2.0f - 1.0f)), 1.25f);
+    float v3 = pow(saturate(1.0f - abs(s3 * 2.0f - 1.0f)), 1.20f);
+    float fibrousVeins = saturate(v0 * 0.36f + v1 * 0.34f + lerp(0.38f, v2, midDetail) * 0.20f + lerp(0.35f, v3, nearDetail) * 0.10f);
+
+    // Fine organic frothy seafoam grain (prevents smooth plastic gradients up close)
+    const float2x2 rotF = float2x2(0.8090f, 0.5878f, -0.5878f, 0.8090f);
+    float fMicro0 = VividOceanGradNoise2D(lagWindUV * (scale * 0.90f) - float2(time * 0.22f, 0.0f) + veinWarp * 0.26f).x;
+    float fMicro1 = (nearDetail > 1e-3f)
+        ? VividOceanGradNoise2D(mul(rotF, lagWindUV * (scale * 2.50f)) - float2(time * 0.30f, 14.3f)).x
+        : 0.5f;
+    float microFroth = saturate(fMicro0 * 0.56f + lerp(0.5f, fMicro1, nearDetail) * 0.44f);
+
+    // 4. Feathered Multi-Strand Sea-of-Thieves Storm Foam Assembly:
+    //    Soft wispy seafoam veil aura -> sweeping curved braided white ribbons -> dense sculpted breaking crest ridges!
+    float trailBoost = saturate(trailingFoam * 0.88f) * (0.45f + 0.55f * windrowCorridor);
+    float drapeEnv   = saturate(
+        windrowCorridor * pocketMod * (0.44f + 0.42f * backSlope + 0.30f * upperWave)
+        + trailBoost * (0.48f + 0.52f * backSlope)
+        + steepFace * upperWave * 0.22f) * storm;
+
+    // Layer A: Silky feathered translucent foam veil draping continuously down wave slopes & into troughs
+    float veilDensity = drapeEnv * (0.48f + 0.78f * silkySheet + 0.42f * fibrousVeins);
+    float drapedVeilCov = smoothstep(0.24f, 0.78f, veilDensity) * lerp(0.18f, 0.54f, saturate(silkySheet * 0.55f + fibrousVeins * 0.45f));
+
+    // Layer B: Sweeping curved braided white foam ribbons & wind-whipped fibrous strands
+    float spineDensity = drapeEnv * (0.28f + 1.15f * fibrousVeins + 0.32f * silkySheet) * (0.68f + 0.45f * microFroth);
+    float braidedSpineCov = smoothstep(0.32f, 0.76f, spineDensity) * lerp(0.42f, 0.86f, saturate(fibrousVeins * 0.65f + microFroth * 0.35f));
+
+    // Layer C: Sculpted wind-sheared breaking crest ridges & spindrift plumes (feathered fibrous edges, ZERO cow-spots!)
+    float crestEnergy = saturate(
+        (pinchEnergy * (0.58f + 0.85f * peakRidge)
+         + peakRidge * steepFace * 0.82f
+         + trailBoost * upperWave * 0.58f) * storm);
+    float crestFroth = saturate(fibrousVeins * 0.50f + silkySheet * 0.32f + microFroth * 0.32f);
+    float crestCrownCov = smoothstep(0.26f, 0.72f, crestEnergy * (0.58f + 0.88f * crestFroth))
+                        * lerp(0.68f, 0.98f, crestFroth);
+
+    // Combine smoothly graded multi-strand storm foam coverage
+    float totalCov = saturate(max(crestCrownCov, max(braidedSpineCov, drapedVeilCov))) * distFade;
+    o.surfaceFoam = totalCov;
+
+    // Sculpted non-uniform thickness & 3D relief for volumetric storm wave billows
+    float tCrown = crestCrownCov * lerp(0.68f, 1.00f, saturate(microFroth * 0.55f + fibrousVeins * 0.45f));
+    float tSpine = braidedSpineCov * lerp(0.32f, 0.76f, saturate(fibrousVeins * 0.62f + microFroth * 0.38f));
+    float tVeil  = drapedVeilCov * lerp(0.10f, 0.34f, silkySheet);
+    o.foamThickness = saturate(max(tCrown, max(tSpine, tVeil))) * distFade;
+    o.foamRelief    = saturate(o.foamThickness * 0.72f + (fibrousVeins * 0.20f + microFroth * 0.08f) * totalCov) * distFade;
+
+    // Subtle aerated sea-glass storm veil tightly under breaking crests & braided ribbons (fades smoothly past 180m)
+    float jadeDistFade = 1.0f - smoothstep(80.0f, 240.0f, camDist);
+    float subMask = saturate(
+        (drapedVeilCov * 0.36f + braidedSpineCov * 0.48f + crestCrownCov * 0.64f) * (0.45f + 0.55f * upperWave));
+    o.subsurfaceVeil = saturate(subMask * storm01 * jadeDistFade);
     return o;
 }
 

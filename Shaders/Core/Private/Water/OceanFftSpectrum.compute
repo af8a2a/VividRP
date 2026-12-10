@@ -446,17 +446,24 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
     float jacobian = jxx * jzz - jxz * jxz;
 
     // Strict Jacobian-gated breaking crest energy: calm non-folding swells (J >= foamBias) inject ZERO foam!
-    // Higher crests amplify breaking energy ONLY once horizontal folding drops J below foamBias.
+    // In storm regimes (_OceanFoamParams.w > 0), slower decay retains persistent foam trails down wave backs & troughs
+    // while steep plunging storm slopes inject additional breaking froth.
     float foamBias = _OceanTimeParams.w;
     float dt = clamp(_OceanTimeParams.y, 0.0f, 0.1f);
-    float decay = exp(-max(_OceanFoamParams.x * 1.25f, 0.15f) * dt);
+    float stormIntensity = saturate(_OceanFoamParams.w);
+    float decayRate = lerp(max(_OceanFoamParams.x * 1.25f, 0.15f), max(_OceanFoamParams.x, 0.08f), stormIntensity);
+    float decay = exp(-decayRate * dt);
     float addScale = max(_OceanFoamParams.y, 0.0f);
 
     float prevFoam = (_OceanFoamParams.z > 0.5f) ? 0.0f : _OceanDisplacementArray[coord].w;
     float rawFold = max(foamBias - jacobian, 0.0f);
     float crestAmp = 0.60f + 0.80f * saturate((Dy - 0.25f) * 1.35f);
-    float foldFoam = saturate(rawFold * 1.75f * crestAmp * addScale);
-    float nextFoam = saturate(max(prevFoam * decay, foldFoam));
+    float foldFoam = saturate(rawFold * (1.75f + 0.40f * stormIntensity) * crestAmp * addScale);
+
+    // Storm steep-crest injection (strictly restricted to high steep breaking peaks so troughs stay clean & dramatic!)
+    float slopeMag = length(float2(dDyDx, dDyDz));
+    float stormSteepBreak = stormIntensity * saturate((slopeMag - 0.78f) * 1.15f) * saturate((Dy - 0.65f) * 0.65f) * 0.45f;
+    float nextFoam = saturate(max(prevFoam * decay, max(foldFoam, stormSteepBreak)));
 
     _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);
     _OceanDerivativesArray[coord]  = float4(dDyDx, dDyDz, dDxDx, dDzDz);

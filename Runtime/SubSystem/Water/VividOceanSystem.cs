@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Unity.Collections;
 using UnityEngine;
@@ -19,19 +20,29 @@ namespace VividRP.Runtime
     public static class VividOceanSystem
     {
         [StructLayout(LayoutKind.Sequential)]
-        private struct BuoyancyHalf4
+        private struct OceanBuoyancyProbeRequest
         {
-            public ushort x;
-            public ushort y;
-            public ushort z;
-            public ushort w;
+            public float WorldX;
+            public float WorldZ;
+            public float WaveHeightScale;
+            public float WaveChopScale;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct OceanBuoyancyProbeResult
+        {
+            public float HeightY;
+            public ushort DispXHalf;
+            public ushort DispZHalf;
+            public ushort SlopeXHalf;
+            public ushort SlopeZHalf;
+            public ushort FoamHalf;
+            public ushort ResidualHalf;
         }
 
         private const float MaxFrameDeltaSeconds = 0.05f;
         private const string FftCascadesKeywordName = "VIVID_OCEAN_FFT_CASCADES";
-        private const int BuoyancyResolution = 32;
-        private const int BuoyancyCascadeCount = 2;
-        private const int BuoyancyElementCount = BuoyancyResolution * BuoyancyResolution * BuoyancyCascadeCount;
+        public const int MaxBuoyancyProbes = 256; // 256 probes x 16 B = 4,096 B (4 KB exact readback!)
         private const int BuoyancyRingDepth = 3;
 
         private static readonly ProfilingSampler s_OceanFftSampler = new("Ocean.StockhamFFT");
@@ -46,7 +57,9 @@ namespace VividRP.Runtime
         private static readonly int DisplacementOutId = Shader.PropertyToID("_OceanDisplacementArray");
         private static readonly int DerivativesOutId = Shader.PropertyToID("_OceanDerivativesArray");
         private static readonly int SlopeMomentsOutId = Shader.PropertyToID("_OceanSlopeMomentsArray");
-        private static readonly int BuoyancyBufferId = Shader.PropertyToID("_OceanBuoyancyBuffer");
+        private static readonly int BuoyancyProbeRequestsId = Shader.PropertyToID("_OceanBuoyancyProbeRequests");
+        private static readonly int BuoyancyProbeResultsId = Shader.PropertyToID("_OceanBuoyancyProbeResults");
+        private static readonly int BuoyancyProbeParamsId = Shader.PropertyToID("_OceanBuoyancyProbeParams");
 
         private static readonly int DispMipSrcId = Shader.PropertyToID("_OceanDispMipSrc");
         private static readonly int DispMipDstId = Shader.PropertyToID("_OceanDispMipDst");
@@ -108,7 +121,8 @@ namespace VividRP.Runtime
             public int SpectrumSeed;
             public int Groups8;
             public bool NeedRebuildH0;
-            public bool RunBuoyancyDownsample;
+            public bool RunBuoyancyProbes;
+            public int ActiveProbeCount;
             public Vector4 PatchSizes;
             public Vector4 CutoffLow;
             public Vector4 CutoffHigh;
@@ -136,14 +150,14 @@ namespace VividRP.Runtime
             public TextureHandle DisplacementArray;
             public TextureHandle DerivativesArray;
             public TextureHandle SlopeMomentsArray;
-            public BufferHandle BuoyancyBuffer;
+            public BufferHandle BuoyancyRequestBuffer;
+            public BufferHandle BuoyancyResultBuffer;
         }
 
         private sealed class OceanBuoyancyReadbackPassData
         {
             public int BuoyancySlot;
-            public float PatchSize0;
-            public float PatchSize1;
+            public int ProbeCount;
             public int FrameCount;
         }
 
@@ -152,15 +166,22 @@ namespace VividRP.Runtime
         private static PendingGraphJob s_PendingJob;
         private static bool s_HasPendingGraphJob;
         private static int s_PendingBuoyancySlot = -1;
-        private static Vector4 s_PendingBuoyancyPatchSizes;
+        private static int s_PendingBuoyancyProbeCount;
         private static int s_PendingBuoyancyFrame = -1;
 
-        // Zero-GC AsyncGPUReadback 3-slot NativeArray ring buffer for Cascade 0 & 1 buoyancy (32x32x2 packed half = 16 KB)
-        private static GraphicsBuffer s_BuoyancyGpuBuffer;
-        private static readonly NativeArray<BuoyancyHalf4>[] s_BuoyancyRing = new NativeArray<BuoyancyHalf4>[BuoyancyRingDepth];
+        // WaveWorks P1 Zero-GC On-Demand GPU Compute Buoyancy Probe Pool (256 probes x 16 B = 4 KB readback!)
+        private static GraphicsBuffer s_BuoyancyRequestGpuBuffer;
+        private static GraphicsBuffer s_BuoyancyResultGpuBuffer;
+        private static NativeArray<OceanBuoyancyProbeRequest> s_CpuProbeRequests;
+        private static readonly bool[] s_ProbeAllocated = new bool[MaxBuoyancyProbes];
+        private static readonly float[] s_ProbeLastQueryX = new float[MaxBuoyancyProbes];
+        private static readonly float[] s_ProbeLastQueryZ = new float[MaxBuoyancyProbes];
+        private static int s_AllocatedProbeCount;
+        private static int s_HighWaterProbeCount;
+
+        private static readonly NativeArray<OceanBuoyancyProbeResult>[] s_BuoyancyRing = new NativeArray<OceanBuoyancyProbeResult>[BuoyancyRingDepth];
         private static readonly bool[] s_BuoyancySlotInFlight = new bool[BuoyancyRingDepth];
-        private static readonly float[] s_SlotPatchSize0 = new float[BuoyancyRingDepth];
-        private static readonly float[] s_SlotPatchSize1 = new float[BuoyancyRingDepth];
+        private static readonly int[] s_SlotProbeCount = new int[BuoyancyRingDepth];
         private static readonly Action<AsyncGPUReadbackRequest>[] s_BuoyancyCallbacks =
         {
             OnBuoyancyReadbackSlot0,
@@ -169,9 +190,8 @@ namespace VividRP.Runtime
         };
         private static bool s_BuoyancyRingAllocated;
         private static int s_ReadableBuoyancySlot = -1;
+        private static int s_ReadableProbeCount;
         private static int s_NextBuoyancyWriteSlot;
-        private static float s_ReadablePatchSize0 = 250.0f;
-        private static float s_ReadablePatchSize1 = 67.0f;
         private static bool s_HasCpuBuoyancyData;
         private static int s_CompletedBuoyancyReadbacks;
         private static int s_LastBuoyancyReadbackFrame = -1;
@@ -192,6 +212,7 @@ namespace VividRP.Runtime
 
         private static readonly int[] s_GridIntScratch = new int[4];
         private static readonly int[] s_MipParamsScratch = new int[4];
+        private static readonly int[] s_ProbeParamsScratch = new int[4];
 
         public static bool IsReady =>
             s_Compute != null && s_InitKernel >= 0 && s_EvolveKernel >= 0 && s_FftHorizKernel >= 0 && s_FftVertKernel >= 0;
@@ -199,6 +220,8 @@ namespace VividRP.Runtime
         public static bool IsActive => s_IsActiveThisFrame && IsReady && s_DisplacementArray != null && s_DerivativesArray != null && s_SlopeMomentsArray != null;
         public static bool HasCpuBuoyancyData => s_HasCpuBuoyancyData && s_BuoyancyRingAllocated && s_ReadableBuoyancySlot >= 0;
         public static int CompletedBuoyancyReadbacks => s_CompletedBuoyancyReadbacks;
+        public static int ActiveBuoyancyProbeCount => s_AllocatedProbeCount;
+        public static int BuoyancyReadbackSizeBytes => MaxBuoyancyProbes * 16;
         public static RenderTexture DisplacementArray => s_DisplacementArray;
         public static RenderTexture DerivativesArray => s_DerivativesArray;
         public static RenderTexture SlopeMomentsArray => s_SlopeMomentsArray;
@@ -207,7 +230,7 @@ namespace VividRP.Runtime
         internal static RTHandle SlopeMomentsRTHandle => s_SlopeMomentsRTH;
         internal static bool HasPendingRenderGraphDispatch => s_HasPendingGraphJob;
         internal static bool HasPendingBuoyancyReadback => s_PendingBuoyancySlot >= 0;
-        internal static GraphicsBuffer PendingBuoyancyGpuBuffer => s_PendingBuoyancySlot >= 0 ? s_BuoyancyGpuBuffer : null;
+        internal static GraphicsBuffer PendingBuoyancyGpuBuffer => s_PendingBuoyancySlot >= 0 ? s_BuoyancyResultGpuBuffer : null;
         public static int ActiveResolution => s_AllocatedResolution;
         public static int ActiveCascadeCount => s_AllocatedCascadeCount;
         public static float SimTime => s_SimTime;
@@ -230,7 +253,7 @@ namespace VividRP.Runtime
                 s_EvolveKernel = s_Compute.HasKernel("TimeEvolveSpectrumCS") ? s_Compute.FindKernel("TimeEvolveSpectrumCS") : -1;
                 s_FftHorizKernel = s_Compute.HasKernel("StockhamFftHorizontalCS") ? s_Compute.FindKernel("StockhamFftHorizontalCS") : -1;
                 s_FftVertKernel = s_Compute.HasKernel("StockhamFftVerticalCS") ? s_Compute.FindKernel("StockhamFftVerticalCS") : -1;
-                s_BuoyancyKernel = s_Compute.HasKernel("DownsampleBuoyancyCS") ? s_Compute.FindKernel("DownsampleBuoyancyCS") : -1;
+                s_BuoyancyKernel = s_Compute.HasKernel("SampleBuoyancyProbesCS") ? s_Compute.FindKernel("SampleBuoyancyProbesCS") : -1;
                 s_DownsampleMipsKernel = s_Compute.HasKernel("DownsampleOceanMipsCS") ? s_Compute.FindKernel("DownsampleOceanMipsCS") : -1;
             }
 
@@ -357,16 +380,20 @@ namespace VividRP.Runtime
                 ComputeCascadeCutoffs(patchSizes, cascadeCount, resolution, out Vector4 kLow, out Vector4 kHigh);
 
                 bool runBuoyancy = false;
-                if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && VividOceanBuoyancyBody.HasActiveBodies)
+                int activeProbeCount = 0;
+                if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && (s_AllocatedProbeCount > 0 || VividOceanBuoyancyBody.HasActiveBodies))
                 {
-                    if (TrySelectBuoyancySlot(
+                    GatherBodyBuoyancyProbes(windSpeed);
+                    activeProbeCount = s_HighWaterProbeCount;
+                    if (activeProbeCount > 0 && TrySelectBuoyancySlot(
                             Mathf.Clamp(settings.buoyancyReadbackInterval, 1, 4),
                             forceImmediate: overrideDeltaTime.HasValue || !s_HasCpuBuoyancyData,
                             out int targetSlot))
                     {
+                        UploadActiveBuoyancyProbeRequests(activeProbeCount);
                         runBuoyancy = true;
                         s_PendingBuoyancySlot = targetSlot;
-                        s_PendingBuoyancyPatchSizes = patchSizes;
+                        s_PendingBuoyancyProbeCount = activeProbeCount;
                         s_PendingBuoyancyFrame = Time.frameCount;
                     }
                 }
@@ -379,7 +406,8 @@ namespace VividRP.Runtime
                     SpectrumSeed = settings.spectrumSeed,
                     Groups8 = (resolution + 7) / 8,
                     NeedRebuildH0 = needRebuildH0,
-                    RunBuoyancyDownsample = runBuoyancy,
+                    RunBuoyancyProbes = runBuoyancy,
+                    ActiveProbeCount = activeProbeCount,
                     PatchSizes = patchSizes,
                     CutoffLow = kLow,
                     CutoffHigh = kHigh,
@@ -444,10 +472,18 @@ namespace VividRP.Runtime
             }
 
             PendingGraphJob job = s_PendingJob;
-            if (job.RunBuoyancyDownsample && !buoyancyHandle.IsValid())
+            BufferHandle buoyancyReqHandle = default;
+            if (job.RunBuoyancyProbes)
             {
-                job.RunBuoyancyDownsample = false;
-                s_PendingBuoyancySlot = -1;
+                if (!buoyancyHandle.IsValid() || s_BuoyancyRequestGpuBuffer == null || job.ActiveProbeCount <= 0)
+                {
+                    job.RunBuoyancyProbes = false;
+                    s_PendingBuoyancySlot = -1;
+                }
+                else
+                {
+                    buoyancyReqHandle = renderGraph.ImportBuffer(s_BuoyancyRequestGpuBuffer);
+                }
             }
 
             TextureHandle h0Handle = renderGraph.ImportTexture(s_H0SpectrumRTH);
@@ -477,7 +513,8 @@ namespace VividRP.Runtime
             passData.DisplacementArray = displacementHandle;
             passData.DerivativesArray = derivativesHandle;
             passData.SlopeMomentsArray = slopeMomentsHandle;
-            passData.BuoyancyBuffer = buoyancyHandle;
+            passData.BuoyancyRequestBuffer = buoyancyReqHandle;
+            passData.BuoyancyResultBuffer = buoyancyHandle;
 
             builder.UseTexture(h0Handle, job.NeedRebuildH0 ? AccessFlags.ReadWrite : AccessFlags.Read);
             builder.UseTexture(specAHandle, AccessFlags.ReadWrite);
@@ -487,8 +524,11 @@ namespace VividRP.Runtime
             builder.UseTexture(displacementHandle, AccessFlags.ReadWrite);
             builder.UseTexture(derivativesHandle, AccessFlags.ReadWrite);
             builder.UseTexture(slopeMomentsHandle, AccessFlags.ReadWrite);
-            if (job.RunBuoyancyDownsample)
+            if (job.RunBuoyancyProbes)
+            {
+                builder.UseBuffer(buoyancyReqHandle, AccessFlags.Read);
                 builder.UseBuffer(buoyancyHandle, AccessFlags.Write);
+            }
 
             builder.AllowPassCulling(false);
             if (enableAsyncCompute && SystemInfo.supportsAsyncCompute)
@@ -511,7 +551,7 @@ namespace VividRP.Runtime
             int slot = s_PendingBuoyancySlot;
             s_PendingBuoyancySlot = -1;
 
-            if (renderGraph == null || !buoyancyHandle.IsValid() || s_BuoyancyGpuBuffer == null || !s_BuoyancyRingAllocated)
+            if (renderGraph == null || !buoyancyHandle.IsValid() || s_BuoyancyResultGpuBuffer == null || !s_BuoyancyRingAllocated)
                 return;
 
             using var builder = renderGraph.AddUnsafePass<OceanBuoyancyReadbackPassData>(
@@ -520,8 +560,7 @@ namespace VividRP.Runtime
                 s_OceanBuoyancyReadbackSampler);
 
             passData.BuoyancySlot = slot;
-            passData.PatchSize0 = s_PendingBuoyancyPatchSizes.x;
-            passData.PatchSize1 = s_PendingBuoyancyPatchSizes.y;
+            passData.ProbeCount = s_PendingBuoyancyProbeCount;
             passData.FrameCount = s_PendingBuoyancyFrame;
 
             builder.UseBuffer(buoyancyHandle, AccessFlags.Read);
@@ -597,32 +636,39 @@ namespace VividRP.Runtime
                 }
             }
 
-            // 4. Optional P2 buoyancy downsample (32x32x2 packed half = 16 KB) on Async Compute
-            if (job.RunBuoyancyDownsample && data.BuoyancyKernel >= 0 && data.BuoyancyBuffer.IsValid())
+            // 4. WaveWorks P1: On-demand GPU buoyancy probe sampling (256 probes x 16 B = 4 KB, 3-iter Lagrangian inversion)
+            if (job.RunBuoyancyProbes && job.ActiveProbeCount > 0 && data.BuoyancyKernel >= 0
+                && data.BuoyancyRequestBuffer.IsValid() && data.BuoyancyResultBuffer.IsValid())
             {
-                int groups = BuoyancyResolution / 8;
+                s_ProbeParamsScratch[0] = job.ActiveProbeCount;
+                s_ProbeParamsScratch[1] = job.CascadeCount;
+                s_ProbeParamsScratch[2] = 0;
+                s_ProbeParamsScratch[3] = 0;
+                cmd.SetComputeIntParams(cs, BuoyancyProbeParamsId, s_ProbeParamsScratch);
                 cmd.SetComputeTextureParam(cs, data.BuoyancyKernel, DisplacementOutId, data.DisplacementArray, 0);
-                cmd.SetComputeBufferParam(cs, data.BuoyancyKernel, BuoyancyBufferId, data.BuoyancyBuffer);
-                cmd.DispatchCompute(cs, data.BuoyancyKernel, groups, groups, BuoyancyCascadeCount);
+                cmd.SetComputeTextureParam(cs, data.BuoyancyKernel, DerivativesOutId, data.DerivativesArray, 0);
+                cmd.SetComputeBufferParam(cs, data.BuoyancyKernel, BuoyancyProbeRequestsId, data.BuoyancyRequestBuffer);
+                cmd.SetComputeBufferParam(cs, data.BuoyancyKernel, BuoyancyProbeResultsId, data.BuoyancyResultBuffer);
+                int groups = (job.ActiveProbeCount + 63) / 64;
+                cmd.DispatchCompute(cs, data.BuoyancyKernel, groups, 1, 1);
             }
         }
 
         private static void ExecuteBuoyancyReadbackPass(OceanBuoyancyReadbackPassData data, UnsafeGraphContext ctx)
         {
             int slot = data.BuoyancySlot;
-            if (slot < 0 || slot >= BuoyancyRingDepth || !s_BuoyancyRingAllocated || s_BuoyancyGpuBuffer == null || s_BuoyancySlotInFlight[slot])
+            if (slot < 0 || slot >= BuoyancyRingDepth || !s_BuoyancyRingAllocated || s_BuoyancyResultGpuBuffer == null || s_BuoyancySlotInFlight[slot])
                 return;
 
             s_BuoyancySlotInFlight[slot] = true;
-            s_SlotPatchSize0[slot] = data.PatchSize0;
-            s_SlotPatchSize1[slot] = data.PatchSize1;
+            s_SlotProbeCount[slot] = data.ProbeCount;
             s_NextBuoyancyWriteSlot = (slot + 1) % BuoyancyRingDepth;
             s_LastBuoyancyReadbackFrame = data.FrameCount;
 
             var nativeCmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
             nativeCmd.RequestAsyncReadbackIntoNativeArray(
                 ref s_BuoyancyRing[slot],
-                s_BuoyancyGpuBuffer,
+                s_BuoyancyResultGpuBuffer,
                 s_BuoyancyCallbacks[slot]);
         }
 
@@ -776,10 +822,19 @@ namespace VividRP.Runtime
                         }
                     }
 
-                    // 4. P2: Downsample Cascade 0 & 1 (32x32x2 packed half = 16 KB) & enqueue throttled AsyncGPUReadback only when buoyancy bodies are active
-                    if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && VividOceanBuoyancyBody.HasActiveBodies)
+                    // 4. WaveWorks P1: On-demand GPU buoyancy probes (256 x 16 B = 4 KB readback, 3-iter Lagrangian inversion)
+                    if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && (s_AllocatedProbeCount > 0 || VividOceanBuoyancyBody.HasActiveBodies))
                     {
-                        EnqueueBuoyancyReadback(cmd, patchSizes, Mathf.Clamp(settings.buoyancyReadbackInterval, 1, 4), forceImmediate: overrideDeltaTime.HasValue || !s_HasCpuBuoyancyData);
+                        GatherBodyBuoyancyProbes(windSpeed);
+                        if (s_HighWaterProbeCount > 0)
+                        {
+                            EnqueueBuoyancyReadback(
+                                cmd,
+                                cascadeCount,
+                                s_HighWaterProbeCount,
+                                Mathf.Clamp(settings.buoyancyReadbackInterval, 1, 4),
+                                forceImmediate: overrideDeltaTime.HasValue || !s_HasCpuBuoyancyData);
+                        }
                     }
 
                     s_HasValidFoamHistory = true;
@@ -1096,30 +1151,207 @@ namespace VividRP.Runtime
         }
 
         // ====================================================================
-        // Phase 3: Zero-GC AsyncGPUReadback Ring Buffer & CPU Buoyancy Queries
+        // WaveWorks P1: Zero-GC On-Demand 4 KB GPU Buoyancy Probe Ring Buffer
         // ====================================================================
+
+        /// <summary>
+        /// Reserves a contiguous block of GPU buoyancy probe slots (0 B GC).
+        /// Returns the base slot index, or -1 if the 256-probe pool is exhausted.
+        /// </summary>
+        public static int AcquireBuoyancyProbeBlock(int count)
+        {
+            if (count <= 0 || count > MaxBuoyancyProbes)
+                return -1;
+
+            int runStart = -1;
+            int runLen = 0;
+            for (int i = 0; i < MaxBuoyancyProbes; i++)
+            {
+                if (!s_ProbeAllocated[i])
+                {
+                    if (runStart < 0)
+                        runStart = i;
+                    runLen++;
+                    if (runLen == count)
+                    {
+                        for (int j = runStart; j < runStart + count; j++)
+                            s_ProbeAllocated[j] = true;
+                        s_AllocatedProbeCount += count;
+                        if (runStart + count > s_HighWaterProbeCount)
+                            s_HighWaterProbeCount = runStart + count;
+                        return runStart;
+                    }
+                }
+                else
+                {
+                    runStart = -1;
+                    runLen = 0;
+                }
+            }
+
+            return -1;
+        }
+
+        /// <summary>
+        /// Releases a previously acquired contiguous block of GPU buoyancy probe slots (0 B GC).
+        /// </summary>
+        public static void ReleaseBuoyancyProbeBlock(int baseIndex, int count)
+        {
+            if (baseIndex < 0 || count <= 0)
+                return;
+
+            int end = Mathf.Min(baseIndex + count, MaxBuoyancyProbes);
+            for (int i = baseIndex; i < end; i++)
+            {
+                if (s_ProbeAllocated[i])
+                {
+                    s_ProbeAllocated[i] = false;
+                    if (s_AllocatedProbeCount > 0)
+                        s_AllocatedProbeCount--;
+                }
+            }
+
+            // Recompute tight active prefix length so Compute only dispatches active probes
+            int newHigh = 0;
+            for (int i = MaxBuoyancyProbes - 1; i >= 0; i--)
+            {
+                if (s_ProbeAllocated[i])
+                {
+                    newHigh = i + 1;
+                    break;
+                }
+            }
+            s_HighWaterProbeCount = newHigh;
+        }
+
+        /// <summary>
+        /// Updates the world-space XZ query coordinates and wave scale parameters for a registered probe slot (0 B GC).
+        /// </summary>
+        public static void SetBuoyancyProbeQuery(
+            int probeIndex,
+            float worldX,
+            float worldZ,
+            float effectiveWaveHeightScale,
+            float waveChopScale)
+        {
+            if (probeIndex < 0 || probeIndex >= MaxBuoyancyProbes)
+                return;
+
+            EnsureBuoyancyReadbackResources();
+            s_CpuProbeRequests[probeIndex] = new OceanBuoyancyProbeRequest
+            {
+                WorldX = worldX,
+                WorldZ = worldZ,
+                WaveHeightScale = Mathf.Max(effectiveWaveHeightScale, 0.0f),
+                WaveChopScale = Mathf.Max(waveChopScale, 0.0f)
+            };
+            s_ProbeLastQueryX[probeIndex] = worldX;
+            s_ProbeLastQueryZ[probeIndex] = worldZ;
+        }
+
+        /// <summary>
+        /// Zero-GC O(1) lookup of the latest GPU-solved centimeter-accurate ocean surface height,
+        /// horizontal orbital surge, analytical choppy normal, breaking foam, and Lagrangian
+        /// inverse-displacement convergence residual for a registered probe slot.
+        /// </summary>
+        public static bool TryGetBuoyancyProbeResult(
+            int probeIndex,
+            float seaLevelY,
+            out Vector3 surfacePointWS,
+            out Vector3 surfaceNormalWS,
+            out float foam,
+            out float convergenceErrorMeters)
+        {
+            if (!HasCpuBuoyancyData
+                || probeIndex < 0
+                || probeIndex >= s_ReadableProbeCount
+                || !s_ProbeAllocated[probeIndex])
+            {
+                surfacePointWS = new Vector3(
+                    probeIndex >= 0 && probeIndex < MaxBuoyancyProbes ? s_ProbeLastQueryX[probeIndex] : 0.0f,
+                    seaLevelY,
+                    probeIndex >= 0 && probeIndex < MaxBuoyancyProbes ? s_ProbeLastQueryZ[probeIndex] : 0.0f);
+                surfaceNormalWS = Vector3.up;
+                foam = 0.0f;
+                convergenceErrorMeters = 0.0f;
+                return false;
+            }
+
+            OceanBuoyancyProbeResult r = s_BuoyancyRing[s_ReadableBuoyancySlot][probeIndex];
+            float dispX = Mathf.HalfToFloat(r.DispXHalf);
+            float dispZ = Mathf.HalfToFloat(r.DispZHalf);
+            float slopeX = Mathf.HalfToFloat(r.SlopeXHalf);
+            float slopeZ = Mathf.HalfToFloat(r.SlopeZHalf);
+            foam = Mathf.Clamp01(Mathf.HalfToFloat(r.FoamHalf));
+            convergenceErrorMeters = Mathf.Max(Mathf.HalfToFloat(r.ResidualHalf), 0.0f);
+
+            surfacePointWS = new Vector3(
+                s_ProbeLastQueryX[probeIndex] + dispX,
+                seaLevelY + r.HeightY,
+                s_ProbeLastQueryZ[probeIndex] + dispZ);
+
+            float invLen = 1.0f / Mathf.Sqrt(slopeX * slopeX + 1.0f + slopeZ * slopeZ);
+            surfaceNormalWS = new Vector3(-slopeX * invLen, invLen, -slopeZ * invLen);
+            return true;
+        }
+
+        private static void GatherBodyBuoyancyProbes(float windSpeed)
+        {
+            List<VividOceanBuoyancyBody> bodies = VividOceanBuoyancyBody.ActiveBodies;
+            for (int i = 0; i < bodies.Count; i++)
+            {
+                VividOceanBuoyancyBody body = bodies[i];
+                if (body != null && body.isActiveAndEnabled)
+                    body.WriteBuoyancyProbes(windSpeed);
+            }
+        }
+
+        private static void UploadActiveBuoyancyProbeRequests(int activeProbeCount)
+        {
+            if (activeProbeCount <= 0 || s_BuoyancyRequestGpuBuffer == null || !s_CpuProbeRequests.IsCreated)
+                return;
+
+            int count = Mathf.Min(activeProbeCount, MaxBuoyancyProbes);
+            s_BuoyancyRequestGpuBuffer.SetData(s_CpuProbeRequests, 0, 0, count);
+        }
 
         private static void EnsureBuoyancyReadbackResources()
         {
-            if (s_BuoyancyGpuBuffer == null)
+            if (s_BuoyancyRequestGpuBuffer == null)
             {
-                s_BuoyancyGpuBuffer = new GraphicsBuffer(
+                s_BuoyancyRequestGpuBuffer = new GraphicsBuffer(
                     GraphicsBuffer.Target.Structured,
-                    BuoyancyElementCount,
-                    sizeof(uint) * 2);
+                    MaxBuoyancyProbes,
+                    sizeof(float) * 4);
+            }
+
+            if (s_BuoyancyResultGpuBuffer == null)
+            {
+                s_BuoyancyResultGpuBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    MaxBuoyancyProbes,
+                    sizeof(uint) * 4);
+            }
+
+            if (!s_CpuProbeRequests.IsCreated)
+            {
+                s_CpuProbeRequests = new NativeArray<OceanBuoyancyProbeRequest>(
+                    MaxBuoyancyProbes,
+                    Allocator.Persistent,
+                    NativeArrayOptions.ClearMemory);
             }
 
             if (!s_BuoyancyRingAllocated)
             {
                 for (int i = 0; i < BuoyancyRingDepth; i++)
                 {
-                    s_BuoyancyRing[i] = new NativeArray<BuoyancyHalf4>(BuoyancyElementCount, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+                    s_BuoyancyRing[i] = new NativeArray<OceanBuoyancyProbeResult>(MaxBuoyancyProbes, Allocator.Persistent, NativeArrayOptions.ClearMemory);
                     s_BuoyancySlotInFlight[i] = false;
-                    s_SlotPatchSize0[i] = 250.0f;
-                    s_SlotPatchSize1[i] = 67.0f;
+                    s_SlotProbeCount[i] = 0;
                 }
                 s_BuoyancyRingAllocated = true;
                 s_ReadableBuoyancySlot = -1;
+                s_ReadableProbeCount = 0;
                 s_NextBuoyancyWriteSlot = 0;
                 s_HasCpuBuoyancyData = false;
                 s_BuoyancyDispatchCounter = 0;
@@ -1136,17 +1368,28 @@ namespace VividRP.Runtime
                     if (s_BuoyancyRing[i].IsCreated)
                         s_BuoyancyRing[i].Dispose();
                     s_BuoyancySlotInFlight[i] = false;
+                    s_SlotProbeCount[i] = 0;
                 }
                 s_BuoyancyRingAllocated = false;
             }
 
-            if (s_BuoyancyGpuBuffer != null)
+            if (s_CpuProbeRequests.IsCreated)
+                s_CpuProbeRequests.Dispose();
+
+            if (s_BuoyancyRequestGpuBuffer != null)
             {
-                s_BuoyancyGpuBuffer.Release();
-                s_BuoyancyGpuBuffer = null;
+                s_BuoyancyRequestGpuBuffer.Release();
+                s_BuoyancyRequestGpuBuffer = null;
+            }
+
+            if (s_BuoyancyResultGpuBuffer != null)
+            {
+                s_BuoyancyResultGpuBuffer.Release();
+                s_BuoyancyResultGpuBuffer = null;
             }
 
             s_ReadableBuoyancySlot = -1;
+            s_ReadableProbeCount = 0;
             s_NextBuoyancyWriteSlot = 0;
             s_HasCpuBuoyancyData = false;
             s_CompletedBuoyancyReadbacks = 0;
@@ -1164,7 +1407,7 @@ namespace VividRP.Runtime
             if (Application.isPlaying && frame == s_LastBuoyancyReadbackFrame)
                 return false;
 
-            // P2 cadence throttling (default every 2nd dispatch = 30 Hz @ 60 FPS)
+            // Cadence throttling (default every 2nd dispatch = 30 Hz @ 60 FPS; 4 KB transfer)
             s_BuoyancyDispatchCounter++;
             if (!forceImmediate && intervalFrames > 1 && (s_BuoyancyDispatchCounter % intervalFrames) != 0)
                 return false;
@@ -1183,26 +1426,39 @@ namespace VividRP.Runtime
             return false;
         }
 
-        private static void EnqueueBuoyancyReadback(CommandBuffer cmd, Vector4 patchSizes, int intervalFrames, bool forceImmediate)
+        private static void EnqueueBuoyancyReadback(
+            CommandBuffer cmd,
+            int cascadeCount,
+            int activeProbeCount,
+            int intervalFrames,
+            bool forceImmediate)
         {
-            if (!TrySelectBuoyancySlot(intervalFrames, forceImmediate, out int targetSlot))
+            if (activeProbeCount <= 0 || !TrySelectBuoyancySlot(intervalFrames, forceImmediate, out int targetSlot))
                 return;
 
+            UploadActiveBuoyancyProbeRequests(activeProbeCount);
+
             int frame = Time.frameCount;
-            int groups = BuoyancyResolution / 8;
-            cmd.SetComputeTextureParam(s_Compute, s_BuoyancyKernel, DisplacementOutId, s_DisplacementArray);
-            cmd.SetComputeBufferParam(s_Compute, s_BuoyancyKernel, BuoyancyBufferId, s_BuoyancyGpuBuffer);
-            cmd.DispatchCompute(s_Compute, s_BuoyancyKernel, groups, groups, BuoyancyCascadeCount);
+            s_ProbeParamsScratch[0] = activeProbeCount;
+            s_ProbeParamsScratch[1] = cascadeCount;
+            s_ProbeParamsScratch[2] = 0;
+            s_ProbeParamsScratch[3] = 0;
+            cmd.SetComputeIntParams(s_Compute, BuoyancyProbeParamsId, s_ProbeParamsScratch);
+            cmd.SetComputeTextureParam(s_Compute, s_BuoyancyKernel, DisplacementOutId, s_DisplacementArray, 0);
+            cmd.SetComputeTextureParam(s_Compute, s_BuoyancyKernel, DerivativesOutId, s_DerivativesArray, 0);
+            cmd.SetComputeBufferParam(s_Compute, s_BuoyancyKernel, BuoyancyProbeRequestsId, s_BuoyancyRequestGpuBuffer);
+            cmd.SetComputeBufferParam(s_Compute, s_BuoyancyKernel, BuoyancyProbeResultsId, s_BuoyancyResultGpuBuffer);
+            int groups = (activeProbeCount + 63) / 64;
+            cmd.DispatchCompute(s_Compute, s_BuoyancyKernel, groups, 1, 1);
 
             s_BuoyancySlotInFlight[targetSlot] = true;
-            s_SlotPatchSize0[targetSlot] = patchSizes.x;
-            s_SlotPatchSize1[targetSlot] = patchSizes.y;
+            s_SlotProbeCount[targetSlot] = activeProbeCount;
             s_NextBuoyancyWriteSlot = (targetSlot + 1) % BuoyancyRingDepth;
             s_LastBuoyancyReadbackFrame = frame;
 
             cmd.RequestAsyncReadbackIntoNativeArray(
                 ref s_BuoyancyRing[targetSlot],
-                s_BuoyancyGpuBuffer,
+                s_BuoyancyResultGpuBuffer,
                 s_BuoyancyCallbacks[targetSlot]);
         }
 
@@ -1227,15 +1483,15 @@ namespace VividRP.Runtime
                 return;
 
             s_ReadableBuoyancySlot = slot;
-            s_ReadablePatchSize0 = s_SlotPatchSize0[slot];
-            s_ReadablePatchSize1 = s_SlotPatchSize1[slot];
+            s_ReadableProbeCount = s_SlotProbeCount[slot];
             s_HasCpuBuoyancyData = true;
             s_CompletedBuoyancyReadbacks++;
         }
 
         /// <summary>
-        /// Zero-GC CPU query of the displaced GPU FFT ocean surface (Cascade 0 + Cascade 1) at world XZ.
-        /// Uses 2-iteration fixed-point horizontal-chop inversion so buoyancy tracks steep Trochoidal crests accurately.
+        /// Backward-compatible zero-GC CPU query: resolves the nearest registered GPU buoyancy probe
+        /// within 6 m of <paramref name="worldPos"/>. For exact per-pontoon queries, prefer
+        /// <see cref="AcquireBuoyancyProbeBlock"/> + <see cref="TryGetBuoyancyProbeResult"/>.
         /// </summary>
         public static bool TrySampleOceanSurface(
             Vector3 worldPos,
@@ -1245,42 +1501,31 @@ namespace VividRP.Runtime
             out Vector3 surfacePointWS,
             out Vector3 surfaceNormalWS)
         {
-            if (!HasCpuBuoyancyData)
+            if (HasCpuBuoyancyData && s_ReadableProbeCount > 0)
             {
-                surfacePointWS = new Vector3(worldPos.x, seaLevelY, worldPos.z);
-                surfaceNormalWS = Vector3.up;
-                return false;
+                int bestIdx = -1;
+                float bestDistSq = 36.0f; // 6m matching tolerance
+                for (int i = 0; i < s_ReadableProbeCount; i++)
+                {
+                    if (!s_ProbeAllocated[i])
+                        continue;
+                    float dx = worldPos.x - s_ProbeLastQueryX[i];
+                    float dz = worldPos.z - s_ProbeLastQueryZ[i];
+                    float dSq = dx * dx + dz * dz;
+                    if (dSq < bestDistSq)
+                    {
+                        bestDistSq = dSq;
+                        bestIdx = i;
+                    }
+                }
+
+                if (bestIdx >= 0 && TryGetBuoyancyProbeResult(bestIdx, seaLevelY, out surfacePointWS, out surfaceNormalWS, out _, out _))
+                    return true;
             }
 
-            NativeArray<BuoyancyHalf4> buf = s_BuoyancyRing[s_ReadableBuoyancySlot];
-            float hScale = Mathf.Max(waveHeightScale, 0.0f);
-            float chopScale = Mathf.Max(waveChoppinessScale, 0.0f);
-
-            // 2-iteration fixed-point inversion: find undisplaced (x0, z0) whose displaced XZ hits (worldPos.x, worldPos.z)
-            float x0 = worldPos.x;
-            float z0 = worldPos.z;
-            Vector3 disp = SampleCombinedDisplacement(buf, x0, z0, hScale, chopScale);
-            x0 = worldPos.x - disp.x;
-            z0 = worldPos.z - disp.z;
-            disp = SampleCombinedDisplacement(buf, x0, z0, hScale, chopScale);
-            x0 = worldPos.x - disp.x;
-            z0 = worldPos.z - disp.z;
-            disp = SampleCombinedDisplacement(buf, x0, z0, hScale, chopScale);
-
-            surfacePointWS = new Vector3(worldPos.x + disp.x * 0.15f, seaLevelY + disp.y, worldPos.z + disp.z * 0.15f);
-
-            // Smooth central-difference surface normal around inverted rest coordinate
-            const float eps = 0.55f;
-            float hL = SampleCombinedDisplacement(buf, x0 - eps, z0, hScale, chopScale).y;
-            float hR = SampleCombinedDisplacement(buf, x0 + eps, z0, hScale, chopScale).y;
-            float hD = SampleCombinedDisplacement(buf, x0, z0 - eps, hScale, chopScale).y;
-            float hU = SampleCombinedDisplacement(buf, x0, z0 + eps, hScale, chopScale).y;
-
-            float inv2Eps = 0.5f / eps;
-            float dHdx = (hR - hL) * inv2Eps;
-            float dHdz = (hU - hD) * inv2Eps;
-            surfaceNormalWS = new Vector3(-dHdx, 1.0f, -dHdz).normalized;
-            return true;
+            surfacePointWS = new Vector3(worldPos.x, seaLevelY, worldPos.z);
+            surfaceNormalWS = Vector3.up;
+            return false;
         }
 
         public static float SampleOceanHeight(
@@ -1298,66 +1543,6 @@ namespace VividRP.Runtime
                 out Vector3 pt,
                 out _);
             return pt.y;
-        }
-
-        private static Vector3 SampleCombinedDisplacement(
-            NativeArray<BuoyancyHalf4> buf,
-            float worldX,
-            float worldZ,
-            float hScale,
-            float chopScale)
-        {
-            Vector4 c0 = SampleCascadeBilinear(buf, 0, worldX, worldZ, s_ReadablePatchSize0);
-            Vector4 c1 = SampleCascadeBilinear(buf, 1, worldX, worldZ, s_ReadablePatchSize1);
-            float dx = (c0.x + c1.x) * (hScale * chopScale);
-            float dy = (c0.y + c1.y) * hScale;
-            float dz = (c0.z + c1.z) * (hScale * chopScale);
-            return new Vector3(dx, dy, dz);
-        }
-
-        private static Vector4 UnpackHalf4(BuoyancyHalf4 h)
-        {
-            return new Vector4(
-                Mathf.HalfToFloat(h.x),
-                Mathf.HalfToFloat(h.y),
-                Mathf.HalfToFloat(h.z),
-                Mathf.HalfToFloat(h.w));
-        }
-
-        private static Vector4 SampleCascadeBilinear(
-            NativeArray<BuoyancyHalf4> buf,
-            int cascade,
-            float worldX,
-            float worldZ,
-            float patchSize)
-        {
-            const int res = BuoyancyResolution;
-            const int mask = res - 1;
-            float invPatch = 1.0f / Mathf.Max(patchSize, 0.5f);
-
-            // Match HLSL sampler_LinearRepeat half-texel convention: u * res - 0.5
-            float fx = worldX * invPatch * res - 0.5f;
-            float fy = worldZ * invPatch * res - 0.5f;
-
-            int ix0 = Mathf.FloorToInt(fx);
-            int iy0 = Mathf.FloorToInt(fy);
-            float tx = fx - ix0;
-            float ty = fy - iy0;
-
-            int x0 = ix0 & mask;
-            int y0 = iy0 & mask;
-            int x1 = (x0 + 1) & mask;
-            int y1 = (y0 + 1) & mask;
-
-            int sliceOffset = cascade * (res * res);
-            Vector4 v00 = UnpackHalf4(buf[sliceOffset + y0 * res + x0]);
-            Vector4 v10 = UnpackHalf4(buf[sliceOffset + y0 * res + x1]);
-            Vector4 v01 = UnpackHalf4(buf[sliceOffset + y1 * res + x0]);
-            Vector4 v11 = UnpackHalf4(buf[sliceOffset + y1 * res + x1]);
-
-            Vector4 a = v00 + (v10 - v00) * tx;
-            Vector4 b = v01 + (v11 - v01) * tx;
-            return a + (b - a) * ty;
         }
     }
 }

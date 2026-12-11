@@ -1013,10 +1013,37 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float maxSafeHoriz = max(shoreDist - 0.60f, 0.0f) * 0.30f;
     float horizPitch = clamp(rawHorizPitch, -maxSafeHoriz, maxSafeHoriz);
 
-    o.displacementWS = float3(inwardDir.x * horizPitch, eta * amp, inwardDir.y * horizPitch);
+    // 3b. Distance-Field Rock-Impact Dynamics:
+    //     (a) Outgoing Reflected Clapotis Wave (shoreDist*k - omega*t) rebounding off steep windward rocks
+    //         and interfering with incoming swells over 0.5..9m seaward;
+    //     (b) Safe vertical Wave Run-Up surge piling water against the windward rock base on crest impact
+    //         (strictly vertical & bounded so triangles never fold up cliff walls!).
+    float windwardHit = smoothstep(-0.18f, 0.78f, cosAttack);
+    float kRefl = kDeep * 1.72f;
+    float phiRefl = shoreDist * kRefl - omega1 * (time * 1.16f) - organicWarp * 0.85f;
+    float sRefl, cRefl;
+    sincos(phiRefl, sRefl, cRefl);
+    float reflDecay = exp(-shoreDist * 0.26f) * smoothstep(0.18f, 0.95f, shoreDist) * (1.0f - smoothstep(7.5f, 12.0f, shoreDist));
+    float reflAmp = breakerAmp * waveScaleClamp * 0.36f * windwardHit * reflDecay * setMod * saturate(refractionStrength);
 
-    // 4. Analytical surface gradient for crisp glossy roller wave faces
-    if (evalFragmentDetail && amp > 1e-4f)
+    // High-frequency impact chop ripples radiating outward right around the rock waterline (0.2..5.5m)
+    float kImpactRipple = kDeep * 3.45f;
+    float phiRipple = shoreDist * kImpactRipple - omega1 * (time * 1.75f) + organicWarp * 1.35f;
+    float sRip, cRip;
+    sincos(phiRipple, sRip, cRip);
+    float rippleDecay = exp(-shoreDist * 0.52f) * smoothstep(0.10f, 0.55f, shoreDist);
+    float rippleAmp = breakerAmp * waveScaleClamp * 0.14f * (0.35f + 0.65f * windwardHit) * rippleDecay * saturate(refractionStrength);
+
+    // Safe vertical wave-impact run-up right at the rock foot when crest slams into the windward face
+    float crestPulse = pow(saturate(s1 * 0.50f + 0.50f), 1.65f);
+    float runUpBand = exp(-shoreDist * 0.85f) * smoothstep(0.12f, 0.72f, shoreDist);
+    float runUpY = min(breakerAmp * waveScaleClamp * 0.62f, 0.24f) * windwardHit * runUpBand * crestPulse * setMod * saturate(refractionStrength);
+
+    float totalCoastalY = eta * amp + sRefl * reflAmp + sRip * rippleAmp + runUpY;
+    o.displacementWS = float3(inwardDir.x * horizPitch, totalCoastalY, inwardDir.y * horizPitch);
+
+    // 4. Analytical surface gradient for crisp glossy roller wave faces + reflected interference chop
+    if (evalFragmentDetail && (amp > 1e-4f || reflAmp > 1e-4f || rippleAmp > 1e-4f))
     {
         float2 gradPhase1 = nShore * kEff - deepDir * (kDeep * obliqueWeight);
         float2 gradPhase2 = nShore * (k2 * kCompress) - deepDir * (k2 * obliqueWeight * 1.12f);
@@ -1025,15 +1052,19 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
         float dEta2 = (0.30f * c2) * (amp * normProfile);
         // Mild Trochoidal crest sharpening on the steep shoreward face
         float crestSharpen = rcp(max(1.0f - s1 * 0.32f * saturate(1.0f - cRatio), 0.58f));
-        o.slopeXZ = (gradPhase1 * dEta1 + gradPhase2 * dEta2) * crestSharpen;
+        float2 rollerSlope = (gradPhase1 * dEta1 + gradPhase2 * dEta2) * crestSharpen;
+        // Outward-radiating reflected clapotis & impact ripple slopes
+        float2 impactSlope = nShore * (cRefl * reflAmp * kRefl + cRip * rippleAmp * kImpactRipple);
+        o.slopeXZ = rollerSlope + impactSlope;
     }
 
-    // 5. Miche H/d > 0.78 breaking roller foam energy & dynamic splash runup for wet coastal rock
+    // 5. Miche H/d > 0.78 breaking roller foam energy + windward rock-slam boiling surf boost
     float crestPeak = pow(saturate(s1 * 0.52f + 0.52f), 2.1f);
     float breakBand = smoothstep(4.5f, 1.25f, shoreDist) * smoothstep(0.10f, 0.75f, shoreDist);
     float micheExcess = saturate((amp * 2.6f) / max(trueDepth, 0.25f) - 0.38f);
-    o.breakingEnergy = saturate(crestPeak * max(breakBand * 0.85f, micheExcess * enterShoal) * exposure * 1.20f);
-    o.swashRunup = saturate((0.52f + 0.48f * sin(omega1 * time + organicWarp * 0.65f)) * setMod * exposure);
+    float rockSlamBurst = saturate(runUpBand * (0.45f + 0.85f * crestPulse) * windwardHit * (0.75f + 0.35f * saturate(sRefl * 0.5f + 0.5f)));
+    o.breakingEnergy = saturate(max(crestPeak * max(breakBand * 0.85f, micheExcess * enterShoal) * exposure * 1.20f, rockSlamBurst * 1.15f));
+    o.swashRunup = saturate((0.46f + 0.54f * crestPulse) * setMod * (0.35f + 0.65f * windwardHit));
     return o;
 }
 

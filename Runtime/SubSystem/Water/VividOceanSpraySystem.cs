@@ -48,6 +48,8 @@ namespace VividRP.Runtime
         private static readonly int EmittersId = Shader.PropertyToID("_SprayEmitters");
         private static readonly int OceanDispId = Shader.PropertyToID("_SprayOceanDisplacement");
         private static readonly int OceanDerivId = Shader.PropertyToID("_SprayOceanDerivatives");
+        private static readonly int ShoreFieldMapId = Shader.PropertyToID("_SprayShoreFieldMap");
+        private static readonly int ShoreFieldParamsId = Shader.PropertyToID("_SprayShoreFieldParams");
 
         private static readonly int CountsId = Shader.PropertyToID("_SprayCounts");
         private static readonly int SimParamsId = Shader.PropertyToID("_SpraySimParams");
@@ -130,6 +132,8 @@ namespace VividRP.Runtime
             public TextureHandle SdfFar;
             public TextureHandle SdfMip;
             public BufferHandle SdfPages;
+            public TextureHandle ShoreFieldMap;
+            public Vector4 ShoreFieldParams;
         }
 
         private sealed class SprayRenderPassData
@@ -165,6 +169,8 @@ namespace VividRP.Runtime
         private static GraphicsBuffer s_FallbackSdfPagesBuffer;
         private static Texture3D s_FallbackSdf3D;
         private static RTHandle s_FallbackSdf3DRTH;
+        private static Texture2D s_FallbackShore2D;
+        private static RTHandle s_FallbackShore2DRTH;
 
         private static bool s_BuffersInitialized;
         private static bool s_HasActiveSpray;
@@ -234,6 +240,16 @@ namespace VividRP.Runtime
             {
                 CoreUtils.Destroy(s_FallbackSdf3D);
                 s_FallbackSdf3D = null;
+            }
+            if (s_FallbackShore2DRTH != null)
+            {
+                s_FallbackShore2DRTH.Release();
+                s_FallbackShore2DRTH = null;
+            }
+            if (s_FallbackShore2D != null)
+            {
+                CoreUtils.Destroy(s_FallbackShore2D);
+                s_FallbackShore2D = null;
             }
             if (s_Material != null)
             {
@@ -412,6 +428,15 @@ namespace VividRP.Runtime
             TextureHandle fallbackSdfHandle = renderGraph.ImportTexture(s_FallbackSdf3DRTH);
             BufferHandle fallbackPagesHandle = renderGraph.ImportBuffer(s_FallbackSdfPagesBuffer);
 
+            bool hasShoreField = VividOceanShoreFieldSystem.IsActive && VividOceanShoreFieldSystem.ShoreFieldRTHandle != null;
+            TextureHandle shoreFieldHandle = hasShoreField
+                ? renderGraph.ImportTexture(VividOceanShoreFieldSystem.ShoreFieldRTHandle)
+                : renderGraph.ImportTexture(s_FallbackShore2DRTH);
+            Vector2 shoreOrigin = VividOceanShoreFieldSystem.CachedOriginMinXZ;
+            Vector4 shoreFieldParams = hasShoreField
+                ? new Vector4(shoreOrigin.x, shoreOrigin.y, 1.0f / VividOceanShoreFieldSystem.WorldSizeMeters, 1.0f)
+                : Vector4.zero;
+
             TextureHandle sdfNear = fallbackSdfHandle;
             TextureHandle sdfMid = fallbackSdfHandle;
             TextureHandle sdfFar = fallbackSdfHandle;
@@ -470,6 +495,8 @@ namespace VividRP.Runtime
             passData.SdfFar = sdfFar;
             passData.SdfMip = sdfMip;
             passData.SdfPages = sdfPages;
+            passData.ShoreFieldMap = shoreFieldHandle;
+            passData.ShoreFieldParams = shoreFieldParams;
 
             builder.UseBuffer(particlesHandle, AccessFlags.ReadWrite);
             builder.UseBuffer(aliveHandle, AccessFlags.ReadWrite);
@@ -489,6 +516,7 @@ namespace VividRP.Runtime
                 builder.UseTexture(sdfMip, AccessFlags.Read);
             }
             builder.UseBuffer(sdfPages, AccessFlags.Read);
+            builder.UseTexture(shoreFieldHandle, AccessFlags.Read);
 
             builder.AllowPassCulling(false);
             if (enableAsyncCompute && SystemInfo.supportsAsyncCompute)
@@ -593,15 +621,22 @@ namespace VividRP.Runtime
             cmd.SetComputeTextureParam(cs, data.EmitKernel, GlobalSdfFarId, data.SdfFar);
             cmd.SetComputeTextureParam(cs, data.EmitKernel, GlobalSdfMipId, data.SdfMip);
             cmd.SetComputeBufferParam(cs, data.EmitKernel, GlobalSdfPagesId, data.SdfPages);
+            cmd.SetComputeTextureParam(cs, data.EmitKernel, ShoreFieldMapId, data.ShoreFieldMap);
+            cmd.SetComputeVectorParam(cs, ShoreFieldParamsId, data.ShoreFieldParams);
             cmd.SetComputeVectorArrayParam(cs, GlobalSdfLevelsId, data.SdfLevels);
             cmd.SetComputeVectorArrayParam(cs, GlobalSdfScrollId, data.SdfScroll);
             cmd.SetComputeIntParam(cs, GlobalSdfUseMipTraceId, data.UseMipTrace);
             cmd.DispatchCompute(cs, data.EmitKernel, EmitThreadGroups, 1, 1);
 
-            // 3. Integrate wind drag + gravity, cull submerged/expired, and compact alive index buffer
+            // 3. Integrate wind drag + gravity + 3D GlobalSDF rock bounce, cull submerged/expired, and compact alive indices
             cmd.SetComputeBufferParam(cs, data.SimCompactKernel, ParticlesId, data.Particles);
             cmd.SetComputeBufferParam(cs, data.SimCompactKernel, AliveIndicesId, data.AliveIndices);
             cmd.SetComputeBufferParam(cs, data.SimCompactKernel, IndirectArgsId, data.IndirectArgs);
+            cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfNearId, data.SdfNear);
+            cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfMiddleId, data.SdfMid);
+            cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfFarId, data.SdfFar);
+            cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfMipId, data.SdfMip);
+            cmd.SetComputeBufferParam(cs, data.SimCompactKernel, GlobalSdfPagesId, data.SdfPages);
             cmd.DispatchCompute(cs, data.SimCompactKernel, simGroups, 1, 1);
         }
 
@@ -819,6 +854,21 @@ namespace VividRP.Runtime
             }
             if (s_FallbackSdf3DRTH == null)
                 s_FallbackSdf3DRTH = RTHandles.Alloc(s_FallbackSdf3D);
+
+            if (s_FallbackShore2D == null)
+            {
+                s_FallbackShore2D = new Texture2D(1, 1, GraphicsFormat.R16G16B16A16_SFloat, TextureCreationFlags.None)
+                {
+                    name = "VividOceanSpray_FallbackShore2D",
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_FallbackShore2D.SetPixel(0, 0, new Color(100.0f, 40.0f, 0.0f, 1.0f));
+                s_FallbackShore2D.Apply(false, true);
+            }
+            if (s_FallbackShore2DRTH == null)
+                s_FallbackShore2DRTH = RTHandles.Alloc(s_FallbackShore2D);
         }
 
         private static void ReleaseBuffer(ref GraphicsBuffer buf)

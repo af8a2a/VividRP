@@ -74,6 +74,7 @@ namespace VividRP.Runtime
         private static RenderTexture s_JfaPingRT;
         private static RenderTexture s_JfaPongRT;
         private static RenderTexture s_ShoreFieldRT;
+        private static RTHandle s_ShoreFieldRTH;
 
         private static GlobalKeyword s_ShoreFieldKeyword;
         private static bool s_KeywordInitialized;
@@ -96,6 +97,7 @@ namespace VividRP.Runtime
         public static Vector2 CachedOriginMinXZ => new(s_CachedCenterXZ.x - HalfSizeMeters, s_CachedCenterXZ.y - HalfSizeMeters);
         public static int TotalCaptureCount => s_CaptureCount;
         internal static RenderTexture ShoreFieldTexture => s_ShoreFieldRT;
+        internal static RTHandle ShoreFieldRTHandle => s_ShoreFieldRTH;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -140,6 +142,11 @@ namespace VividRP.Runtime
 
         public static void Deinitialize()
         {
+            if (s_ShoreFieldRTH != null)
+            {
+                s_ShoreFieldRTH.Release();
+                s_ShoreFieldRTH = null;
+            }
             ReleaseRT(ref s_HeightRT);
             ReleaseRT(ref s_DepthRT);
             ReleaseRT(ref s_JfaPingRT);
@@ -430,7 +437,16 @@ namespace VividRP.Runtime
             }
             if (s_ShoreFieldRT == null || !s_ShoreFieldRT.IsCreated())
             {
+                if (s_ShoreFieldRTH != null)
+                {
+                    s_ShoreFieldRTH.Release();
+                    s_ShoreFieldRTH = null;
+                }
                 s_ShoreFieldRT = CreateRT("VividOceanShoreField", GraphicsFormat.R16G16B16A16_SFloat, DepthBits.None, true, FilterMode.Bilinear);
+            }
+            if (s_ShoreFieldRTH == null && s_ShoreFieldRT != null)
+            {
+                s_ShoreFieldRTH = RTHandles.Alloc(s_ShoreFieldRT);
             }
         }
 

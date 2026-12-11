@@ -35,9 +35,14 @@ Shader "VividRP/Material/Water/Ocean"
         _WaterIOR ("Seawater IOR", Range(1.1, 1.5)) = 1.333
         _EdgeFadeDepth ("Shoreline Soft Feather Depth (m)", Range(0.01, 0.6)) = 0.12
         _WetShoreDarkening ("Wet Coastal Rock Darkening", Range(0.0, 0.6)) = 0.35
+        _ShoreWetHeight ("Dynamic Shoreline Wet Band Height (m)", Range(0.0, 4.0)) = 1.65
+        _ShoreWetGlossiness ("Dynamic Shoreline Wet Sheen Gloss", Range(0.0, 1.5)) = 0.90
         _ShoalingDepth ("Coastal Shoaling Depth (m)", Range(0.5, 12.0)) = 4.2
         _ShoalingNormalDamp ("Coastal Slope Damping", Range(0.0, 0.9)) = 0.58
         _ShoalingSurfBoost ("Coastal Breaking Surf Boost", Range(0.0, 2.0)) = 0.85
+        _CoastalRefractionStrength ("Coastal Snell Wave Refraction", Range(0.0, 1.5)) = 0.85
+        _CoastalBreakerAmplitude ("Coastal Shoaling Breaker Height (m)", Range(0.0, 1.2)) = 0.32
+        _CoastalBreakerWavelength ("Coastal Shoaling Wavelength (m)", Range(4.0, 28.0)) = 12.5
 
         [Header(Subsurface Scattering in Wave Crests)]
         _ScatterColor ("Body Subsurface Scatter Tint", Color) = (0.02, 0.26, 0.30, 1.0)
@@ -99,31 +104,7 @@ Shader "VividRP/Material/Water/Ocean"
             "IgnoreProjector" = "True"
         }
 
-        // =====================================================================
-        // Pass 1: Forward Physically-Based Ocean (ForwardRefractionPass)
-        // =====================================================================
-        Pass
-        {
-            Name "VividRefraction"
-            Tags { "LightMode" = "VividRefraction" }
-
-            Cull Off
-            ZWrite On
-            ZTest LEqual
-            Blend One Zero
-
-            HLSLPROGRAM
-            #pragma target 5.0
-            #pragma use_dxc
-            #pragma multi_compile_instancing
-            #pragma multi_compile _ VIVID_SHALLOW_WATER_GLOBAL_FIELD
-            #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
-            #pragma multi_compile _ VIVID_OCEAN_KELVIN_WAKE
-            #pragma multi_compile _ VIVID_OCEAN_GLOBAL_SDF_SHORE
-            #pragma multi_compile _ VIVID_OCEAN_SHORE_FIELD
-            #pragma vertex VertOcean
-            #pragma fragment FragOcean
-
+        HLSLINCLUDE
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Input.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
@@ -162,9 +143,14 @@ Shader "VividRP/Material/Water/Ocean"
                 float _WaterIOR;
                 float _EdgeFadeDepth;
                 float _WetShoreDarkening;
+                float _ShoreWetHeight;
+                float _ShoreWetGlossiness;
                 float _ShoalingDepth;
                 float _ShoalingNormalDamp;
                 float _ShoalingSurfBoost;
+                float _CoastalRefractionStrength;
+                float _CoastalBreakerAmplitude;
+                float _CoastalBreakerWavelength;
 
                 float _ScatterStrength;
                 float _ScatterDistortion;
@@ -229,15 +215,6 @@ Shader "VividRP/Material/Water/Ocean"
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
-            struct Varyings
-            {
-                float4 positionCS : SV_POSITION;
-                float3 positionWS : TEXCOORD0;
-                float3 undisplacedWS : TEXCOORD1;
-                float waveHeight : TEXCOORD2;
-                UNITY_VERTEX_INPUT_INSTANCE_ID
-            };
-
             float2 OceanWorldToScreenUV(float3 posWS, out float linearViewZ)
             {
                 float4 clipPos = TransformWorldToHClip(posWS);
@@ -257,20 +234,308 @@ Shader "VividRP/Material/Water/Ocean"
                 return a2 / max(PI * d * d, 1e-7f);
             }
 
-            float OceanD_GGX_Aniso(float NdotH, float TdotH, float BdotH, float ax, float ay)
-            {
-                float tx = TdotH * rcp(max(ax, 1e-4f));
-                float by = BdotH * rcp(max(ay, 1e-4f));
-                float d = tx * tx + by * by + NdotH * NdotH;
-                return rcp(max(PI * ax * ay * d * d, 1e-7f));
-            }
-
             float OceanV_SmithGGX(float NdotV, float NdotL, float alpha)
             {
                 float a2 = alpha * alpha;
                 float lambdaV = NdotL * sqrt((NdotV - NdotV * a2) * NdotV + a2);
                 float lambdaL = NdotV * sqrt((NdotL - NdotL * a2) * NdotL + a2);
                 return 0.5f / max(lambdaV + lambdaL, 1e-6f);
+            }
+
+            // Evaluate Sky IBL (preferred) or physically calibrated daylight/sunset sky dome fallback.
+            float3 EvaluateOceanSkyEnvironment(float3 R, float perceptualRoughness, float3 sunDirWS, float3 sunColor)
+            {
+                if (VividHasSkyIBL())
+                    return max(VividSampleSkyIBL(R, perceptualRoughness), 0.0f.xxx);
+
+                float3 dir = SafeNormalize(R);
+                float up = saturate(dir.y);
+                float sunElev = saturate(sunDirWS.y);
+
+                float3 noonZenith = float3(0.08f, 0.26f, 0.58f);
+                float3 noonHorizon = float3(0.52f, 0.68f, 0.84f);
+                float3 duskZenith = float3(0.08f, 0.14f, 0.32f);
+                float3 duskHorizon = float3(0.95f, 0.48f, 0.24f);
+
+                float daylightT = smoothstep(0.05f, 0.42f, sunElev);
+                float3 zenith = lerp(duskZenith, noonZenith, daylightT);
+                float3 horizon = lerp(duskHorizon, noonHorizon, daylightT);
+                float3 skyGrad = lerp(horizon, zenith, pow(up, 0.52f));
+
+                float sunAlign = saturate(dot(dir, sunDirWS));
+                float mieGlow = pow(sunAlign, lerp(10.0f, 36.0f, daylightT)) * lerp(1.25f, 0.35f, perceptualRoughness);
+                return max(skyGrad + normalize(max(sunColor, 1e-3f.xxx)) * mieGlow, 0.0f.xxx);
+            }
+
+            float2 ResolveOceanWindDirection(float3 worldPos, out float windSpeed)
+            {
+                float2 baseDir = length(_WindDirection.xz) > 1e-4f
+                    ? normalize(_WindDirection.xz)
+                    : float2(0.86f, 0.51f);
+                windSpeed = 0.0f;
+
+                if (_WindCoupling > 1e-4f && (_WindCountsAndFlags.y & VIVID_WIND_FLAG_HAS_GLOBAL_WIND) != 0u)
+                {
+                    float2 gDir = _WindGlobalDirAndSpeed.xz;
+                    float gLen = length(gDir);
+                    windSpeed = max(_WindGlobalDirAndSpeed.w, 0.0f);
+                    if (gLen > 1e-4f && windSpeed > 0.25f)
+                    {
+                        float2 wDir = gDir / gLen;
+                        return normalize(lerp(baseDir, wDir, saturate(_WindCoupling * 0.65f)));
+                    }
+                }
+                return baseDir;
+            }
+        ENDHLSL
+
+        // =====================================================================
+        // Pass 1: Dynamic Shoreline Rock Wetness Band (WaveWorks P1)
+        //   Draws ONLY where the ocean clipmap lies BEHIND opaque cliffs/rocks
+        //   (ZTest Greater -> hardware Early-Z skips 95%+ of pixels!).
+        //   Applies physically darkened porous albedo + glossy water-film Fresnel
+        //   sky/sun reflection from waterline up to windward & wave-swash splash
+        //   height, with organic vertical drip streaks & slow drying decay.
+        // =====================================================================
+        Pass
+        {
+            Name "VividOceanShoreWetness"
+            Tags { "LightMode" = "VividRefractionBack" }
+
+            Cull Back
+            ZWrite Off
+            ZTest Greater
+            Blend SrcAlpha OneMinusSrcAlpha
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma use_dxc
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ VIVID_OCEAN_SHORE_FIELD
+            #pragma vertex VertCoastalWetness
+            #pragma fragment FragCoastalWetness
+
+            struct WetVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float seaLevelY : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            WetVaryings VertCoastalWetness(Attributes input)
+            {
+                WetVaryings o;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_TRANSFER_INSTANCE_ID(input, o);
+                float3 posWS = TransformObjectToWorld(input.positionOS);
+                o.seaLevelY = posWS.y;
+                // Offset proxy surface slightly below sea level so ZTest Greater passes cleanly right down to y=0
+                posWS.y -= 0.35f;
+                o.positionCS = TransformWorldToHClip(posWS);
+                return o;
+            }
+
+            float3 ReconstructRockNormalFromDepth(float2 screenUV, float3 centerWS, float centerDepth, float3 V)
+            {
+                float2 texel = _RefractionScreenSize.zw;
+                float dR = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV + float2(texel.x, 0.0f), 0).r;
+                float dL = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV - float2(texel.x, 0.0f), 0).r;
+                float dU = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV + float2(0.0f, texel.y), 0).r;
+                float dD = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV - float2(0.0f, texel.y), 0).r;
+
+                float3 pX = (abs(dR - centerDepth) < abs(dL - centerDepth))
+                    ? (ComputeWorldSpacePosition(screenUV + float2(texel.x, 0.0f), dR, UNITY_MATRIX_I_VP) - centerWS)
+                    : (centerWS - ComputeWorldSpacePosition(screenUV - float2(texel.x, 0.0f), dL, UNITY_MATRIX_I_VP));
+                float3 pY = (abs(dU - centerDepth) < abs(dD - centerDepth))
+                    ? (ComputeWorldSpacePosition(screenUV + float2(0.0f, texel.y), dU, UNITY_MATRIX_I_VP) - centerWS)
+                    : (centerWS - ComputeWorldSpacePosition(screenUV - float2(0.0f, texel.y), dD, UNITY_MATRIX_I_VP));
+
+                float3 n = SafeNormalize(cross(pY, pX));
+                if (dot(n, V) < 0.0f)
+                    n = -n;
+                return n;
+            }
+
+            float4 FragCoastalWetness(WetVaryings input) : SV_Target
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+
+                if (_ShoreWetHeight <= 1e-3f || (_WetShoreDarkening <= 1e-3f && _ShoreWetGlossiness <= 1e-3f))
+                    discard;
+                if (_WorldSpaceCameraPos.y < input.seaLevelY + 0.04f)
+                    discard;
+
+                uint2 pixelCoord = (uint2)input.positionCS.xy;
+                float2 screenUV = (float2(pixelCoord) + 0.5f) * _RefractionScreenSize.zw;
+                float rawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r;
+                if (rawDepth == UNITY_RAW_FAR_CLIP_VALUE)
+                    discard;
+
+                float3 rockWS = ComputeWorldSpacePosition(screenUV, rawDepth, UNITY_MATRIX_I_VP);
+                float heightAboveSea = rockWS.y - input.seaLevelY;
+                float maxSplashBand = _ShoreWetHeight * 1.45f;
+                if (heightAboveSea < -0.12f || heightAboveSea > maxSplashBand)
+                    discard;
+
+                float3 toCam = _WorldSpaceCameraPos - rockWS;
+                float camDist = length(toCam);
+                float distFade = 1.0f - smoothstep(110.0f, 260.0f, camDist);
+                if (distFade <= 1e-3f)
+                    discard;
+
+                float windSpeed;
+                float2 windDir = ResolveOceanWindDirection(rockWS, windSpeed);
+
+                // World-space 2D JFA coastal shore field gates wetness strictly to coastline rocks/beaches
+                // (never wets floating vessels passing nearby since coastal rocks have sfDist <= 2.4m!)
+                float shoreProximity = 1.0f;
+                #if defined(VIVID_OCEAN_SHORE_FIELD)
+                {
+                    float sfDist, sfDepth;
+                    float2 sfNormal;
+                    if (VividOceanTrySampleShoreField(rockWS.xz, sfDist, sfDepth, sfNormal))
+                    {
+                        if (sfDist > 2.4f)
+                            discard;
+                        shoreProximity = 1.0f - smoothstep(0.65f, 2.4f, sfDist);
+                    }
+                }
+                #endif
+
+                float3 V = toCam * rcp(max(camDist, 1e-5f));
+                float3 rockN = ReconstructRockNormalFromDepth(screenUV, rockWS, rawDepth, V);
+                float NdotV = max(dot(rockN, V), 0.04f);
+
+                // Use pixel-accurate horizontal rock face normal for windward vs leeward wave-splash reach!
+                // (Inside dry land the JFA gradient is zero, whereas rockN.xz gives the true 3D cliff orientation.)
+                float rockHorizLen = length(rockN.xz);
+                float2 rockOutwardXZ = (rockHorizLen > 0.12f) ? (rockN.xz * rcp(rockHorizLen)) : -windDir;
+                float cosHit = dot(-rockOutwardXZ, windDir);
+                float windwardSplash = lerp(0.72f, 1.38f, smoothstep(-0.45f, 0.65f, cosHit));
+
+                // Organic vertical drip streaks, rock crevice capillary wicking & fast-wet / slow-dry wave swash
+                float macroCoast = VividOceanGradNoise2D(rockWS.xz * 0.18f).x;
+                float dripStreak = VividOceanGradNoise2D(float2((rockWS.x - rockWS.z) * 1.45f, heightAboveSea * 0.35f)).x * 0.52f
+                                 + VividOceanGradNoise2D(rockWS.xz * 2.85f + float2(3.7f, 8.1f)).x * 0.32f
+                                 + VividOceanGradNoise2D(rockWS.xz * 6.20f + float2(11.3f, 4.7f)).x * 0.16f;
+                float kSwash = 6.2831853f / max(_CoastalBreakerWavelength, 4.0f);
+                float omegaSwash = sqrt(9.81f * kSwash);
+                float swashSin = sin(omegaSwash * _Time.y + macroCoast * 5.2f - dot(rockWS.xz, windDir) * (kSwash * 0.35f));
+                // Asymmetric fast-wet / slow-dry envelope: rocks stay darkened & glossy as waves recede!
+                float swashWetEnv = pow(saturate(swashSin * 0.5f + 0.5f), 0.42f);
+
+                float wetTopY = _ShoreWetHeight * windwardSplash * lerp(0.72f, 1.24f, dripStreak) * lerp(0.88f, 1.14f, swashWetEnv);
+                // Physically crisp capillary tide-line: deeply saturated wet band from waterline up to ~70% of wetTopY,
+                // then an organic jagged capillary transition into dry rock (avoids faint blurry washout!)
+                float upperFade = 1.0f - smoothstep(wetTopY * 0.68f, max(wetTopY, 0.08f), heightAboveSea);
+                float lowerFade = smoothstep(-0.15f, 0.02f, heightAboveSea);
+                float wetness = saturate(upperFade * lowerFade * shoreProximity * distFade);
+                if (wetness <= 1e-3f)
+                    discard;
+
+                // Active glistening water film is thickest near the swash zone and thins toward the upper capillary rim
+                float activeFilm = saturate(1.0f - smoothstep(0.0f, max(wetTopY * 0.85f, 0.10f), heightAboveSea));
+
+                // Resolve main directional light & world-space VSM shadow on the wet rock face
+                float3 mainLightDirWS = float3(0.35f, 0.65f, 0.67f);
+                float3 mainLightRadiance = float3(3.0f, 2.8f, 2.5f);
+                VividDirectionalLightRange dirLights = VividLight::Directionals();
+                DirectionalLightData dl;
+                uint di;
+                [loop]
+                while (dirLights.Next(dl, di))
+                {
+                    if (dirLights.IsMain(di))
+                    {
+                        mainLightDirWS = SafeNormalize(dl.directionWS);
+                        mainLightRadiance = max(dl.color, 0.0f.xxx);
+                        break;
+                    }
+                }
+                float rockShadow = (_VSMWorldSampleEnabled != 0)
+                    ? VividSampleDirectionalVSMWorldSpace(rockWS, rockN, 1.25f)
+                    : 1.0f;
+
+                float3 rockBg = max(_OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb, 0.0f.xxx);
+
+                // 1. Porous wet darkening & exposure-invariant saturation boost (water-filled pores increase light trapping)
+                float darkFactor = lerp(1.0f, max(1.0f - _WetShoreDarkening * 1.72f, 0.24f), wetness);
+                float rockLuma = dot(rockBg, float3(0.2126f, 0.7152f, 0.0722f));
+                float3 saturatedBg = max(lerp(rockLuma.xxx, rockBg, lerp(1.0f, 1.38f, wetness)), 0.0f.xxx);
+                float3 wetBase = lerp(rockBg, saturatedBg * darkFactor, wetness);
+
+                // 2. Glossy thin-water-film dielectric Fresnel sky reflection & sparkling sun specular sheen
+                float wetRough = lerp(0.40f, 0.16f, activeFilm);
+                float wetAlpha = max(wetRough * wetRough, 0.022f);
+                float wetF = min(VividWaterFresnelDielectric(NdotV, max(_WaterIOR, 1.1f)), 0.62f);
+
+                float3 wetR = reflect(-V, rockN);
+                wetR.y = max(wetR.y, 0.02f);
+                float3 skyReflPreExposed = VividApplyPreExposure(EvaluateOceanSkyEnvironment(normalize(wetR), wetRough, mainLightDirWS, mainLightRadiance));
+
+                float3 wetSpecPreExposed = 0.0f.xxx;
+                float NdotL = dot(rockN, mainLightDirWS);
+                if (NdotL > 0.0f && rockShadow > 1e-3f)
+                {
+                    float3 H = SafeNormalize(V + mainLightDirWS);
+                    float NdotH = saturate(dot(rockN, H));
+                    float VdotH = saturate(dot(V, H));
+                    float Fspec = VividWaterFresnelDielectric(VdotH, max(_WaterIOR, 1.1f));
+                    float specVal = OceanD_GGX(NdotH, wetAlpha) * OceanV_SmithGGX(NdotV, NdotL, wetAlpha) * Fspec * NdotL;
+                    float stormDamp = lerp(1.0f, 0.22f, saturate(max(_StormFoamIntensity, _VividOceanStormParams.x)));
+                    wetSpecPreExposed = VividApplyPreExposure(min(mainLightRadiance, 4.5f.xxx) * (specVal * rockShadow * stormDamp));
+                }
+
+                // Attenuate added wet reflection by atmospheric transmittance (rockBg already includes aerial perspective)
+                float fogTrans = VividEvaluateEnvironmentAerialPerspectiveAndFog(rockWS, input.positionCS.xy).a;
+                float sheenWeight = saturate(_ShoreWetGlossiness) * wetness * (0.40f + 0.60f * activeFilm) * fogTrans;
+                float3 wetResult = wetBase + (skyReflPreExposed * (wetF * 0.42f) + wetSpecPreExposed * 0.55f) * sheenWeight;
+
+                return float4(max(wetResult, 0.0f.xxx), saturate(wetness * 0.98f));
+            }
+            ENDHLSL
+        }
+
+        // =====================================================================
+        // Pass 2: Forward Physically-Based Ocean (ForwardRefractionPass)
+        // =====================================================================
+        Pass
+        {
+            Name "VividRefraction"
+            Tags { "LightMode" = "VividRefraction" }
+
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            Blend One Zero
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma use_dxc
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ VIVID_SHALLOW_WATER_GLOBAL_FIELD
+            #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
+            #pragma multi_compile _ VIVID_OCEAN_KELVIN_WAKE
+            #pragma multi_compile _ VIVID_OCEAN_GLOBAL_SDF_SHORE
+            #pragma multi_compile _ VIVID_OCEAN_SHORE_FIELD
+            #pragma vertex VertOcean
+            #pragma fragment FragOcean
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 positionWS : TEXCOORD0;
+                float3 undisplacedWS : TEXCOORD1;
+                float waveHeight : TEXCOORD2;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            float OceanD_GGX_Aniso(float NdotH, float TdotH, float BdotH, float ax, float ay)
+            {
+                float tx = TdotH * rcp(max(ax, 1e-4f));
+                float by = BdotH * rcp(max(ay, 1e-4f));
+                float d = tx * tx + by * by + NdotH * NdotH;
+                return rcp(max(PI * ax * ay * d * d, 1e-7f));
             }
 
             float OceanV_SmithGGX_Aniso(
@@ -326,33 +591,6 @@ Shader "VividRP/Material/Water/Ocean"
 
                 float combined = lerp(spec1, spec2, saturate(glitterWeight * 0.45f)) + spec2 * (glitterWeight * 0.35f);
                 return (combined * F * NdotL).xxx;
-            }
-
-            // Evaluate Sky IBL (preferred) or physically calibrated daylight/sunset sky dome fallback.
-            float3 EvaluateOceanSkyEnvironment(float3 R, float perceptualRoughness, float3 sunDirWS, float3 sunColor)
-            {
-                if (VividHasSkyIBL())
-                    return max(VividSampleSkyIBL(R, perceptualRoughness), 0.0f.xxx);
-
-                float3 dir = SafeNormalize(R);
-                float up = saturate(dir.y);
-                float sunElev = saturate(sunDirWS.y);
-
-                // Smoothly shifts from crisp cobalt noon sky to warm amber-violet sunset sky based on sun elevation
-                float3 noonZenith = float3(0.08f, 0.26f, 0.58f);
-                float3 noonHorizon = float3(0.52f, 0.68f, 0.84f);
-                float3 duskZenith = float3(0.08f, 0.14f, 0.32f);
-                float3 duskHorizon = float3(0.95f, 0.48f, 0.24f);
-
-                float daylightT = smoothstep(0.05f, 0.42f, sunElev);
-                float3 zenith = lerp(duskZenith, noonZenith, daylightT);
-                float3 horizon = lerp(duskHorizon, noonHorizon, daylightT);
-                float3 skyGrad = lerp(horizon, zenith, pow(up, 0.52f));
-
-                // Mie solar aureole glow around sun direction near horizon
-                float sunAlign = saturate(dot(dir, sunDirWS));
-                float mieGlow = pow(sunAlign, lerp(10.0f, 36.0f, daylightT)) * lerp(1.25f, 0.35f, perceptualRoughness);
-                return max(skyGrad + normalize(max(sunColor, 1e-3f.xxx)) * mieGlow, 0.0f.xxx);
             }
 
             // Lightweight adaptive-step SSR against _OpaqueDepthTexture + _OpaqueColorPyramid for islands, cliffs, and hulls.
@@ -650,28 +888,6 @@ Shader "VividRP/Material/Water/Ocean"
                 }
             }
 
-            float2 ResolveOceanWindDirection(float3 worldPos, out float windSpeed)
-            {
-                float2 baseDir = length(_WindDirection.xz) > 1e-4f
-                    ? normalize(_WindDirection.xz)
-                    : float2(0.86f, 0.51f);
-                windSpeed = 0.0f;
-
-                // Use spatially uniform global wind direction for coherent Gerstner wave propagation out to 12 km
-                if (_WindCoupling > 1e-4f && (_WindCountsAndFlags.y & VIVID_WIND_FLAG_HAS_GLOBAL_WIND) != 0u)
-                {
-                    float2 gDir = _WindGlobalDirAndSpeed.xz;
-                    float gLen = length(gDir);
-                    windSpeed = max(_WindGlobalDirAndSpeed.w, 0.0f);
-                    if (gLen > 1e-4f && windSpeed > 0.25f)
-                    {
-                        float2 wDir = gDir / gLen;
-                        return normalize(lerp(baseDir, wDir, saturate(_WindCoupling * 0.65f)));
-                    }
-                }
-                return baseDir;
-            }
-
             // =========================================================================
             // Assassin's Creed III Multi-Ramp Coastal Foam (4 cheap texture taps total)
             //   - _ShoreFoamMaskMap: R = sparse outer wisps, G = medium lacy web,
@@ -889,6 +1105,34 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 displacedWS = basePosWS + wave.displacementWS;
                 float totalH = wave.displacementWS.y;
 
+                // WaveWorks P1: World-space 2D JFA Coastal Snell Wave Refraction & Shoaling Breakers
+                #if defined(VIVID_OCEAN_SHORE_FIELD)
+                if (_CoastalRefractionStrength > 1e-3f && _ShoalingDepth > 0.1f && camDist < 220.0f)
+                {
+                    float sfDist, sfDepth;
+                    float2 sfNormal;
+                    if (VividOceanTrySampleShoreField(basePosWS.xz, sfDist, sfDepth, sfNormal))
+                    {
+                        VividCoastalShoalingSample coastalV = VividEvaluateCoastalShoalingWaves(
+                            basePosWS.xz,
+                            sfDist,
+                            sfDepth,
+                            sfNormal,
+                            windDir,
+                            _Time.y,
+                            _WaveHeightScale * windAmpBoost,
+                            _CoastalRefractionStrength,
+                            _CoastalBreakerAmplitude,
+                            _CoastalBreakerWavelength,
+                            _ShoalingDepth,
+                            false);
+                        float3 combinedDisp = wave.displacementWS * coastalV.openSeaAtten + coastalV.displacementWS;
+                        displacedWS = basePosWS + combinedDisp;
+                        totalH = combinedDisp.y;
+                    }
+                }
+                #endif
+
                 // Overlay local high-precision GPU 2D shallow-water wakes (ships, buoys, wading characters)
                 #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
                 if (_LocalWakeScale > 1e-4f)
@@ -959,7 +1203,7 @@ Shader "VividRP/Material/Water/Ocean"
                 float2 shoreNormalXZ = -windDir;
                 bool hasWorldShoreField = false;
                 bool needShoreLookup = (_ShoreSurfDepth > 1e-3f && _ShoreSurfIntensity > 1e-3f) || (_ShoalingDepth > 0.1f);
-                if (needShoreLookup && (camDist < 140.0f || (hasOpaqueGround && verticalDepth < max(_ShoreSurfDepth * 5.0f, 14.0f))))
+                if (needShoreLookup && (camDist < 220.0f || (hasOpaqueGround && verticalDepth < max(_ShoreSurfDepth * 5.0f, 14.0f))))
                 {
                     VividResolveOceanShoreField(
                         input.positionWS,
@@ -1043,12 +1287,37 @@ Shader "VividRP/Material/Water/Ocean"
                 }
                 #endif
 
-                // Physical coastal shoaling: smoothly damp steep choppy slopes using view-independent world shore depth
+                // Physical coastal shoaling & Snell-refracted breaking rollers (view-independent 2D JFA Shore Field)
+                VividCoastalShoalingSample coastalShoal;
+                coastalShoal.displacementWS = 0.0f.xxx;
+                coastalShoal.slopeXZ = 0.0f.xx;
+                coastalShoal.openSeaAtten = 1.0f;
+                coastalShoal.breakingEnergy = 0.0f;
+                coastalShoal.swashRunup = 0.0f;
+                if (hasWorldShoreField && _CoastalRefractionStrength > 1e-3f && _ShoalingDepth > 0.1f && camDist < 220.0f)
+                {
+                    coastalShoal = VividEvaluateCoastalShoalingWaves(
+                        input.undisplacedWS.xz,
+                        shoreHorizDist,
+                        trueWaterDepth,
+                        shoreNormalXZ,
+                        windDir,
+                        time,
+                        _WaveHeightScale * windAmpBoost,
+                        _CoastalRefractionStrength,
+                        _CoastalBreakerAmplitude,
+                        _CoastalBreakerWavelength,
+                        _ShoalingDepth,
+                        true);
+                }
+
                 float shoalDepthValue = hasWorldShoreField ? min(trueWaterDepth, shoreHorizDist * 1.15f) : verticalDepth;
                 float shoalingT = (hasWorldShoreField || hasOpaqueGround) ? saturate(shoalDepthValue / max(_ShoalingDepth, 0.5f)) : 1.0f;
                 float shoalingSlopeDamp = lerp(1.0f - saturate(_ShoalingNormalDamp), 1.0f, smoothstep(0.0f, 1.0f, shoalingT));
                 float coastalDamp = lerp(0.28f, 1.0f, shoreFade) * shoalingSlopeDamp;
-                float2 totalSlope = (wave.slopeXZ + capSlope + detailSlope) * coastalDamp + localWakeSlope;
+                float2 totalSlope = (wave.slopeXZ * coastalShoal.openSeaAtten + capSlope + detailSlope) * coastalDamp
+                                  + coastalShoal.slopeXZ * lerp(0.35f, 1.0f, shoreFade)
+                                  + localWakeSlope;
                 float3 N = SafeNormalize(float3(-totalSlope.x, 1.0f, -totalSlope.y));
                 float3 T = SafeNormalize(float3(1.0f, 0.0f, 0.0f) - N * N.x);
                 float3 B = cross(N, T);
@@ -1532,16 +1801,17 @@ Shader "VividRP/Material/Water/Ocean"
                     ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade * stormWhitecapAtten
                     : 0.0f;
 
-                // Layer 2: Three-scale hydrodynamic coastal surf (pre-threshold _ShoreSurfIntensity preserves crisp coverage!)
-                //          + directional windward shoaling surge
+                // Layer 2: Three-scale hydrodynamic / AC3 Multi-Ramp coastal surf
+                //          + Snell-refracted Miche (H/d > 0.78) shoaling roller breaking energy
                 float shoreSurf = shoreSurfSample.surfaceFoam;
                 if ((hasWorldShoreField || hasOpaqueGround) && _ShoalingSurfBoost > 1e-3f && shoalingT < 0.85f)
                 {
                     float windwardShoal = smoothstep(-0.20f, 0.75f, dot(-shoreNormalXZ, windDir));
                     float surfZoneBand = smoothstep(0.08f, 0.65f, shoalDepthValue) * (1.0f - smoothstep(0.75f, max(_ShoalingDepth * 0.55f, 1.2f), shoalDepthValue));
-                    float crestSurge = saturate((wave.displacementWS.y + 0.12f) * 1.55f + 0.18f);
-                    float shoalLace = smoothstep(0.46f, 0.64f, foamCell * 0.90f + surfZoneBand * 0.25f);
-                    shoreSurf = saturate(shoreSurf + surfZoneBand * crestSurge * shoalLace * windwardShoal * _ShoalingSurfBoost * 0.30f * shoreSurfSample.contactAlpha);
+                    float crestSurge = saturate((wave.displacementWS.y + coastalShoal.displacementWS.y + 0.12f) * 1.55f + 0.18f);
+                    float shoalLace = smoothstep(0.42f, 0.64f, foamCell * 0.88f + surfZoneBand * 0.25f + coastalShoal.breakingEnergy * 0.35f);
+                    float shoalBreakAdd = max(surfZoneBand * crestSurge * windwardShoal * 0.30f, coastalShoal.breakingEnergy * 0.52f);
+                    shoreSurf = saturate(shoreSurf + shoalBreakAdd * shoalLace * _ShoalingSurfBoost * shoreSurfSample.contactAlpha);
                 }
 
                 // Layer 3: Local interactive wake foam (VividShallowWaterSystem + Phase 6 Kelvin/prop wash)

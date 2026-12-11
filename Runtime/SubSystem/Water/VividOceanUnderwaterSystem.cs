@@ -152,6 +152,11 @@ namespace VividRP.Runtime
             if (camera.transform.position.y > activationCeiling)
                 return false;
 
+            // WaveWorks P2: If the camera stands inside a dry below-waterline open-deck/ship cabin,
+            // skip fullscreen underwater optical post-processing completely (0 GPU passes!).
+            if (VividOceanHullCutoutSystem.IsPointInsideAnyDryHull(camera.transform.position))
+                return false;
+
             if (!EnsureMaterial())
                 return false;
 

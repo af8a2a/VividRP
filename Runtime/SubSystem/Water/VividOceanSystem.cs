@@ -50,6 +50,7 @@ namespace VividRP.Runtime
 
         // Compute shader parameter IDs
         private static readonly int H0SpectrumId = Shader.PropertyToID("_OceanH0Spectrum");
+        private static readonly int H0SpectrumBId = Shader.PropertyToID("_OceanH0SpectrumB");
         private static readonly int SpectrumAId = Shader.PropertyToID("_OceanSpectrumA");
         private static readonly int SpectrumBId = Shader.PropertyToID("_OceanSpectrumB");
         private static readonly int TempAId = Shader.PropertyToID("_OceanTempA");
@@ -77,6 +78,7 @@ namespace VividRP.Runtime
         private static readonly int SpectrumParamsId = Shader.PropertyToID("_OceanSpectrumParams");
         private static readonly int TimeParamsId = Shader.PropertyToID("_OceanTimeParams");
         private static readonly int FoamParamsId = Shader.PropertyToID("_OceanFoamParams");
+        private static readonly int BlendParamsId = Shader.PropertyToID("_OceanBlendParams");
 
         // Global shader contract IDs (matching VividOceanSampling.hlsl)
         private static readonly int GlobalDisplacementArrayId = Shader.PropertyToID("_VividOceanDisplacementArray");
@@ -95,6 +97,7 @@ namespace VividRP.Runtime
         private static int s_DownsampleMipsKernel = -1;
 
         private static RenderTexture s_H0Spectrum;
+        private static RenderTexture s_H0SpectrumB;
         private static RenderTexture s_SpectrumA;
         private static RenderTexture s_SpectrumB;
         private static RenderTexture s_TempA;
@@ -105,6 +108,7 @@ namespace VividRP.Runtime
 
         // Cached RTHandle wrappers for zero-GC RenderGraph import & Async Compute execution
         private static RTHandle s_H0SpectrumRTH;
+        private static RTHandle s_H0SpectrumBRTH;
         private static RTHandle s_SpectrumARTH;
         private static RTHandle s_SpectrumBRTH;
         private static RTHandle s_TempARTH;
@@ -119,8 +123,11 @@ namespace VividRP.Runtime
             public int Log2N;
             public int CascadeCount;
             public int SpectrumSeed;
+            public int SpectrumSeedB;
             public int Groups8;
             public bool NeedRebuildH0;
+            public bool NeedRebuildH0B;
+            public bool DualSpectrumEnabled;
             public bool RunBuoyancyProbes;
             public int ActiveProbeCount;
             public Vector4 PatchSizes;
@@ -128,8 +135,11 @@ namespace VividRP.Runtime
             public Vector4 CutoffHigh;
             public Vector4 WindParams;
             public Vector4 SpectrumParams;
+            public Vector4 WindParamsB;
+            public Vector4 SpectrumParamsB;
             public Vector4 TimeParams;
             public Vector4 FoamParams;
+            public Vector4 BlendParams;
         }
 
         private sealed class OceanFftPassData
@@ -143,6 +153,7 @@ namespace VividRP.Runtime
             public int DownsampleMipsKernel;
             public PendingGraphJob Job;
             public TextureHandle H0Spectrum;
+            public TextureHandle H0SpectrumB;
             public TextureHandle SpectrumA;
             public TextureHandle SpectrumB;
             public TextureHandle TempA;
@@ -203,7 +214,10 @@ namespace VividRP.Runtime
         private static int s_AllocatedResolution;
         private static int s_AllocatedCascadeCount;
         private static int s_LastSpectrumHash;
+        private static int s_LastSpectrumHashB;
         private static bool s_HasValidH0;
+        private static bool s_HasValidH0B;
+        private static int s_H0RebuildCount;
         private static bool s_HasValidFoamHistory;
         private static int s_LastSimulatedFrame = -1;
         private static double s_LastEditorClock = -1.0;
@@ -234,6 +248,7 @@ namespace VividRP.Runtime
         public static int ActiveResolution => s_AllocatedResolution;
         public static int ActiveCascadeCount => s_AllocatedCascadeCount;
         public static float SimTime => s_SimTime;
+        public static int H0RebuildCount => s_H0RebuildCount;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -264,6 +279,7 @@ namespace VividRP.Runtime
         {
             ReleaseBuoyancyReadbackResources();
             DestroyRT(ref s_H0Spectrum, ref s_H0SpectrumRTH);
+            DestroyRT(ref s_H0SpectrumB, ref s_H0SpectrumBRTH);
             DestroyRT(ref s_SpectrumA, ref s_SpectrumARTH);
             DestroyRT(ref s_SpectrumB, ref s_SpectrumBRTH);
             DestroyRT(ref s_TempA, ref s_TempARTH);
@@ -285,6 +301,8 @@ namespace VividRP.Runtime
             s_AllocatedResolution = 0;
             s_AllocatedCascadeCount = 0;
             s_HasValidH0 = false;
+            s_HasValidH0B = false;
+            s_H0RebuildCount = 0;
             s_HasValidFoamHistory = false;
             s_LastSimulatedFrame = -1;
             s_LastEditorClock = -1.0;
@@ -373,9 +391,41 @@ namespace VividRP.Runtime
 
             bool needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
 
-            ComputeEffectiveStormState(settings, windSpeed, out float stormIntensity, out float effectiveDecayRate);
+            bool dualEnabled = settings.enableDualSpectrumBlend;
+            float dualBlend = dualEnabled ? Mathf.Clamp01(settings.secondaryBlend) : 0.0f;
+            int seedB = settings.crossSeaEnergyPreserving ? (settings.spectrumSeed + 7919) : settings.spectrumSeed;
+            Vector2 windDirB = AzimuthDegreesToDirXZ(settings.secondaryWindDirectionDegrees);
+            float windSpeedB = Mathf.Max(settings.secondaryWindSpeed, 1.0f);
+            bool needRebuildH0B = false;
+            int specHashB = s_LastSpectrumHashB;
+            if (dualEnabled)
+            {
+                EnsureSecondaryH0Texture(resolution, cascadeCount);
+                specHashB = ComputeSpectrumHash(
+                    resolution, cascadeCount, seedB,
+                    patchSizes, windDirB, windSpeedB,
+                    settings.secondaryFetchKilometers, settings.waterDepthMeters,
+                    settings.secondarySwell, settings.secondarySpreadBlend, settings.secondaryAmplitudeScale);
+                needRebuildH0B = !s_HasValidH0B || specHashB != s_LastSpectrumHashB;
+            }
 
-            if (shouldDispatch || needRebuildH0)
+            float effectiveWindSpeed = Mathf.Lerp(windSpeed, windSpeedB, dualBlend);
+            float effectiveChoppiness = Mathf.Lerp(settings.choppiness, settings.secondaryChoppiness, dualBlend);
+            float effectiveFoamBias = Mathf.Lerp(settings.foamBias, settings.secondaryFoamBias, dualBlend);
+            float effectiveAmplitudeScale = Mathf.Lerp(settings.amplitudeScale, settings.secondaryAmplitudeScale, dualBlend);
+
+            ComputeEffectiveStormState(settings, effectiveWindSpeed, out float baseStormIntensity, out float effectiveDecayRate);
+            float stormIntensity = dualEnabled
+                ? Mathf.Clamp(Mathf.Lerp(baseStormIntensity, Mathf.Clamp(settings.secondaryStormIntensity, 0.0f, 1.5f), dualBlend), 0.0f, 1.5f)
+                : baseStormIntensity;
+            if (dualEnabled && stormIntensity > baseStormIntensity)
+            {
+                float stormLerp = Mathf.Clamp01(stormIntensity);
+                float stormDecay = Mathf.Max(settings.stormFoamDecayRate, 0.05f);
+                effectiveDecayRate = Mathf.Lerp(Mathf.Max(settings.foamDecayRate, 0.05f), stormDecay, stormLerp);
+            }
+
+            if (shouldDispatch || needRebuildH0 || needRebuildH0B)
             {
                 ComputeCascadeCutoffs(patchSizes, cascadeCount, resolution, out Vector4 kLow, out Vector4 kHigh);
 
@@ -383,7 +433,7 @@ namespace VividRP.Runtime
                 int activeProbeCount = 0;
                 if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && (s_AllocatedProbeCount > 0 || VividOceanBuoyancyBody.HasActiveBodies))
                 {
-                    GatherBodyBuoyancyProbes(windSpeed);
+                    GatherBodyBuoyancyProbes(effectiveWindSpeed);
                     activeProbeCount = s_HighWaterProbeCount;
                     if (activeProbeCount > 0 && TrySelectBuoyancySlot(
                             Mathf.Clamp(settings.buoyancyReadbackInterval, 1, 4),
@@ -404,8 +454,11 @@ namespace VividRP.Runtime
                     Log2N = log2N,
                     CascadeCount = cascadeCount,
                     SpectrumSeed = settings.spectrumSeed,
+                    SpectrumSeedB = seedB,
                     Groups8 = (resolution + 7) / 8,
                     NeedRebuildH0 = needRebuildH0,
+                    NeedRebuildH0B = needRebuildH0B,
+                    DualSpectrumEnabled = dualEnabled,
                     RunBuoyancyProbes = runBuoyancy,
                     ActiveProbeCount = activeProbeCount,
                     PatchSizes = patchSizes,
@@ -413,8 +466,11 @@ namespace VividRP.Runtime
                     CutoffHigh = kHigh,
                     WindParams = new Vector4(windDir.x, windDir.y, windSpeed, settings.fetchKilometers * 1000.0f),
                     SpectrumParams = new Vector4(settings.waterDepthMeters, settings.swell, settings.spreadBlend, settings.amplitudeScale),
-                    TimeParams = new Vector4(s_SimTime, dt, settings.choppiness, settings.foamBias),
-                    FoamParams = new Vector4(effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity)
+                    WindParamsB = new Vector4(windDirB.x, windDirB.y, windSpeedB, settings.secondaryFetchKilometers * 1000.0f),
+                    SpectrumParamsB = new Vector4(settings.waterDepthMeters, settings.secondarySwell, settings.secondarySpreadBlend, settings.secondaryAmplitudeScale),
+                    TimeParams = new Vector4(s_SimTime, dt, effectiveChoppiness, effectiveFoamBias),
+                    FoamParams = new Vector4(effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity),
+                    BlendParams = new Vector4(dualBlend, settings.crossSeaEnergyPreserving ? 1.0f : 0.0f, 0.0f, 0.0f)
                 };
                 s_HasPendingGraphJob = true;
 
@@ -422,6 +478,13 @@ namespace VividRP.Runtime
                 {
                     s_LastSpectrumHash = specHash;
                     s_HasValidH0 = true;
+                    s_H0RebuildCount++;
+                }
+                if (needRebuildH0B)
+                {
+                    s_LastSpectrumHashB = specHashB;
+                    s_HasValidH0B = true;
+                    s_H0RebuildCount++;
                 }
                 s_HasValidFoamHistory = true;
             }
@@ -432,15 +495,15 @@ namespace VividRP.Runtime
             preGraphCmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
             preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
-                settings.choppiness,
+                effectiveChoppiness,
                 cascadeCount,
-                windSpeed,
+                effectiveWindSpeed,
                 settings.foamScale));
             preGraphCmd.SetGlobalVector(GlobalStormParamsId, new Vector4(
                 stormIntensity,
                 Mathf.Clamp(settings.stormCrestJadeGlow, 0.0f, 2.0f),
-                settings.amplitudeScale,
-                0.0f));
+                effectiveAmplitudeScale,
+                dualBlend));
             preGraphCmd.SetKeyword(s_FftKeyword, true);
             s_IsActiveThisFrame = true;
         }
@@ -487,6 +550,9 @@ namespace VividRP.Runtime
             }
 
             TextureHandle h0Handle = renderGraph.ImportTexture(s_H0SpectrumRTH);
+            TextureHandle h0BHandle = (job.DualSpectrumEnabled && s_H0SpectrumBRTH != null)
+                ? renderGraph.ImportTexture(s_H0SpectrumBRTH)
+                : h0Handle;
             TextureHandle specAHandle = renderGraph.ImportTexture(s_SpectrumARTH);
             TextureHandle specBHandle = renderGraph.ImportTexture(s_SpectrumBRTH);
             TextureHandle tempAHandle = renderGraph.ImportTexture(s_TempARTH);
@@ -506,6 +572,7 @@ namespace VividRP.Runtime
             passData.DownsampleMipsKernel = s_DownsampleMipsKernel;
             passData.Job = job;
             passData.H0Spectrum = h0Handle;
+            passData.H0SpectrumB = h0BHandle;
             passData.SpectrumA = specAHandle;
             passData.SpectrumB = specBHandle;
             passData.TempA = tempAHandle;
@@ -517,6 +584,8 @@ namespace VividRP.Runtime
             passData.BuoyancyResultBuffer = buoyancyHandle;
 
             builder.UseTexture(h0Handle, job.NeedRebuildH0 ? AccessFlags.ReadWrite : AccessFlags.Read);
+            if (job.DualSpectrumEnabled && s_H0SpectrumBRTH != null)
+                builder.UseTexture(h0BHandle, job.NeedRebuildH0B ? AccessFlags.ReadWrite : AccessFlags.Read);
             builder.UseTexture(specAHandle, AccessFlags.ReadWrite);
             builder.UseTexture(specBHandle, AccessFlags.ReadWrite);
             builder.UseTexture(tempAHandle, AccessFlags.ReadWrite);
@@ -591,10 +660,22 @@ namespace VividRP.Runtime
                 cmd.DispatchCompute(cs, data.InitKernel, job.Groups8, job.Groups8, job.CascadeCount);
             }
 
-            // 1. Time evolve spectrum + pack 8 real spatial fields into 4 complex signals
+            if (job.NeedRebuildH0B && job.DualSpectrumEnabled)
+            {
+                s_GridIntScratch[3] = job.SpectrumSeedB;
+                cmd.SetComputeIntParams(cs, GridId, s_GridIntScratch);
+                cmd.SetComputeVectorParam(cs, WindParamsId, job.WindParamsB);
+                cmd.SetComputeVectorParam(cs, SpectrumParamsId, job.SpectrumParamsB);
+                cmd.SetComputeTextureParam(cs, data.InitKernel, H0SpectrumId, data.H0SpectrumB);
+                cmd.DispatchCompute(cs, data.InitKernel, job.Groups8, job.Groups8, job.CascadeCount);
+            }
+
+            // 1. Time evolve spectrum (with optional phase-continuous Dual-H0 cross-fade) + pack 8 real spatial fields
             cmd.SetComputeVectorParam(cs, TimeParamsId, job.TimeParams);
             cmd.SetComputeVectorParam(cs, FoamParamsId, job.FoamParams);
+            cmd.SetComputeVectorParam(cs, BlendParamsId, job.BlendParams);
             cmd.SetComputeTextureParam(cs, data.EvolveKernel, H0SpectrumId, data.H0Spectrum);
+            cmd.SetComputeTextureParam(cs, data.EvolveKernel, H0SpectrumBId, data.H0SpectrumB);
             cmd.SetComputeTextureParam(cs, data.EvolveKernel, SpectrumAId, data.SpectrumA);
             cmd.SetComputeTextureParam(cs, data.EvolveKernel, SpectrumBId, data.SpectrumB);
             cmd.DispatchCompute(cs, data.EvolveKernel, job.Groups8, job.Groups8, job.CascadeCount);
@@ -779,8 +860,10 @@ namespace VividRP.Runtime
                         s_SimTime, dt, settings.choppiness, settings.foamBias));
                     cmd.SetComputeVectorParam(s_Compute, FoamParamsId, new Vector4(
                         effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity));
+                    cmd.SetComputeVectorParam(s_Compute, BlendParamsId, Vector4.zero);
 
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumId, s_H0Spectrum);
+                    cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumBId, s_H0Spectrum);
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, SpectrumAId, s_SpectrumA);
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, SpectrumBId, s_SpectrumB);
                     cmd.DispatchCompute(s_Compute, s_EvolveKernel, groups8, groups8, cascadeCount);
@@ -1067,6 +1150,7 @@ namespace VividRP.Runtime
             }
 
             DestroyRT(ref s_H0Spectrum, ref s_H0SpectrumRTH);
+            DestroyRT(ref s_H0SpectrumB, ref s_H0SpectrumBRTH);
             DestroyRT(ref s_SpectrumA, ref s_SpectrumARTH);
             DestroyRT(ref s_SpectrumB, ref s_SpectrumBRTH);
             DestroyRT(ref s_TempA, ref s_TempARTH);
@@ -1099,7 +1183,29 @@ namespace VividRP.Runtime
             s_AllocatedResolution = resolution;
             s_AllocatedCascadeCount = cascadeCount;
             s_HasValidH0 = false;
+            s_HasValidH0B = false;
             s_HasValidFoamHistory = false;
+        }
+
+        private static void EnsureSecondaryH0Texture(int resolution, int cascadeCount)
+        {
+            if (s_H0SpectrumB != null && s_H0SpectrumBRTH != null
+                && s_H0SpectrumB.width == resolution
+                && s_H0SpectrumB.volumeDepth == cascadeCount)
+            {
+                return;
+            }
+
+            DestroyRT(ref s_H0SpectrumB, ref s_H0SpectrumBRTH);
+            s_H0SpectrumB = CreateArrayRT("VividOcean_H0SpectrumB", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
+            s_H0SpectrumBRTH = RTHandles.Alloc(s_H0SpectrumB);
+            s_HasValidH0B = false;
+        }
+
+        private static Vector2 AzimuthDegreesToDirXZ(float azimuthDeg)
+        {
+            float rad = azimuthDeg * Mathf.Deg2Rad;
+            return new Vector2(Mathf.Sin(rad), Mathf.Cos(rad));
         }
 
         private static RenderTexture CreateArrayRT(

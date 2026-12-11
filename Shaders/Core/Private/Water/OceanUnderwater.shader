@@ -9,6 +9,7 @@ Shader "Hidden/VividRP/OceanUnderwater"
     #pragma use_dxc
     #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
     #pragma multi_compile _ VIVID_SHALLOW_WATER_GLOBAL_FIELD
+    #pragma multi_compile _ VIVID_OCEAN_HULL_CUTOUT
 
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
@@ -323,8 +324,8 @@ Shader "Hidden/VividRP/OceanUnderwater"
         float meniscusHalf = max(_OceanUnderSeaParams.w, 0.015f);
         float signedNearHeight = nearPosWS.y - liveWaveNear;
 
-        // Fast-path: pixel's near-plane point is cleanly in air -> leave above-water scene 100% untouched!
-        if (signedNearHeight > meniscusHalf)
+        // Fast-path: pixel's near-plane point is cleanly in air or inside a dry below-waterline hull cabin
+        if (signedNearHeight > meniscusHalf || VividIsInsideOceanHullCutout(nearPosWS))
         {
             return _OceanUnderSceneColor.SampleLevel(sampler_PointClamp, uv, 0);
         }

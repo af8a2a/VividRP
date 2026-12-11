@@ -24,7 +24,8 @@ static const float OCEAN_TWO_PI = 6.28318530718f;
 static const float OCEAN_G      = 9.81f;
 
 // Resources
-RWTexture2DArray<float4> _OceanH0Spectrum;        // (h0.re, h0.im, omega, kMag)
+RWTexture2DArray<float4> _OceanH0Spectrum;        // State A: (h0.re, h0.im, omega, kMag)
+RWTexture2DArray<float4> _OceanH0SpectrumB;       // State B (WaveWorks P2 Dual-H0 cross-sea blend): (h0B.re, h0B.im, omega, kMag)
 RWTexture2DArray<float4> _OceanSpectrumA;         // Complex pairs: (Dy + i*dDy/dx,   Dx + i*Dz)
 RWTexture2DArray<float4> _OceanSpectrumB;         // Complex pairs: (dDy/dz + i*dDx/dx, dDz/dz + i*dDx/dz)
 RWTexture2DArray<float4> _OceanTempA;             // Post-horizontal-FFT complex pairs A
@@ -57,7 +58,8 @@ float4 _OceanCascadeCutoffHigh;   // Upper wavenumber cutoff per cascade (rad/m)
 float4 _OceanWindParams;          // (windDirX, windDirZ, windSpeed, fetchMeters)
 float4 _OceanSpectrumParams;      // (waterDepth, swell, spreadBlend, amplitudeScale)
 float4 _OceanTimeParams;          // (simTime, deltaTime, choppiness, foamBias)
-float4 _OceanFoamParams;          // (foamDecayRate, foamAddScale, resetHistoryFlag, 0)
+float4 _OceanFoamParams;          // (foamDecayRate, foamAddScale, resetHistoryFlag, stormIntensity)
+float4 _OceanBlendParams;         // (dualSpectrumBlend01, energyPreservingCrossSeaFlag, 0, 0)
 
 // ============================================================================
 // Helpers: Complex Math & Deterministic Box-Muller Gaussian PRNG
@@ -274,6 +276,37 @@ void TimeEvolveSpectrumCS(uint3 id : SV_DispatchThreadID)
     float2 h0NegConj = float2(h0NegData.x, -h0NegData.y);
     float omega = h0Data.z;
     float kMag = h0Data.w;
+
+    // WaveWorks P2: Phase-continuous Dual-H0 spectral cross-fade (0 extra IFFTs, 0 per-frame H0 rebuilds!)
+    float blendB = saturate(_OceanBlendParams.x);
+    if (blendB > 1e-4f)
+    {
+        float4 h0BData = _OceanH0SpectrumB[id];
+        float4 h0BNegData = _OceanH0SpectrumB[uint3(mirX, mirY, id.z)];
+        float2 h0B = h0BData.xy;
+        float2 h0BNegConj = float2(h0BNegData.x, -h0BNegData.y);
+
+        if (_OceanBlendParams.y > 0.5f)
+        {
+            // Independent-seed cross-sea: sqrt(1-a)*hA + sqrt(a)*hB preserves exact Parseval variance without mid-dip
+            float wA = sqrt(max(1.0f - blendB, 0.0f));
+            float wB = sqrt(blendB);
+            h0 = h0 * wA + h0B * wB;
+            h0NegConj = h0NegConj * wA + h0BNegConj * wB;
+        }
+        else
+        {
+            // Same-seed coherent wind-ramp transition: linear complex interpolation
+            h0 = lerp(h0, h0B, blendB);
+            h0NegConj = lerp(h0NegConj, h0BNegConj, blendB);
+        }
+
+        if (kMag <= 1e-5f)
+        {
+            omega = h0BData.z;
+            kMag = h0BData.w;
+        }
+    }
 
     float phase = omega * _OceanTimeParams.x;
     float s, c;

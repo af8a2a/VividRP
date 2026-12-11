@@ -1831,4 +1831,80 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
 }
 #endif // VIVID_OCEAN_KELVIN_WAKE
 
+// ============================================================================
+// WaveWorks P2: 3D Open-Deck Vessel Hull Water-Exclusion Volumes
+//   - Driven by VividOceanHullCutoutSystem (StructuredBuffer <= 16 hulls, < 2 KB)
+//   - Zero RenderGraph / .vrdg / Depth-format changes
+//   - O(1) world-space bounding-sphere early-reject skips 99%+ of open-ocean pixels
+//   - Tests exact 3D point inside tapered V-hull interior (zero false distant-ocean masking!)
+// ============================================================================
+
+#if defined(VIVID_OCEAN_HULL_CUTOUT)
+struct VividOceanHullCutoutVolume
+{
+    float4 worldToLocalRow0;
+    float4 worldToLocalRow1;
+    float4 worldToLocalRow2;
+    float4 boundsCenterAndRadiusSq; // (centerWS.xyz, radiusSq)
+    float4 localCenterAndFloodY;    // (localCenter.xyz, floodLocalRelativeY)
+    float4 halfExtents;             // (halfWidthX, halfHeightY, halfLengthZ, 0)
+    float4 shapeParams;             // (bowTaper, sternTaper, keelRise, 0)
+};
+
+StructuredBuffer<VividOceanHullCutoutVolume> _VividOceanHullCutouts;
+float4 _VividOceanHullCutoutParams; // (activeCount, 0, 0, 0)
+
+bool VividIsInsideOceanHullCutout(float3 posWS)
+{
+    int count = clamp((int)round(_VividOceanHullCutoutParams.x), 0, 16);
+    if (count <= 0)
+        return false;
+
+    [loop]
+    for (int i = 0; i < count; i++)
+    {
+        VividOceanHullCutoutVolume h = _VividOceanHullCutouts[i];
+        float3 d = posWS - h.boundsCenterAndRadiusSq.xyz;
+        if (dot(d, d) > h.boundsCenterAndRadiusSq.w)
+            continue;
+
+        float4 p4 = float4(posWS, 1.0f);
+        float3 localPos = float3(
+            dot(h.worldToLocalRow0, p4),
+            dot(h.worldToLocalRow1, p4),
+            dot(h.worldToLocalRow2, p4));
+        float3 p = localPos - h.localCenterAndFloodY.xyz;
+
+        float hx = max(h.halfExtents.x, 1e-4f);
+        float hy = max(h.halfExtents.y, 1e-4f);
+        float hz = max(h.halfExtents.z, 1e-4f);
+
+        float u = p.z * rcp(hz);
+        float zAbs = abs(u);
+        if (zAbs > 1.0f || p.y > hy || p.y < -hy)
+            continue;
+
+        float taper = (u >= 0.0f) ? h.shapeParams.x : h.shapeParams.y;
+        float zExp = 2.0f * rcp(max(taper, 0.25f));
+        float wProfile = sqrt(max(1.0f - pow(max(zAbs, 1e-6f), zExp), 0.0f));
+        float halfW = hx * wProfile;
+        if (halfW <= 1e-4f || abs(p.x) > halfW)
+            continue;
+
+        float xNorm = saturate(abs(p.x) * rcp(halfW));
+        float floorY = -hy + hy * h.shapeParams.z * (zAbs * zAbs * 0.65f + xNorm * xNorm * 0.35f);
+        float minDryY = max(floorY, h.localCenterAndFloodY.w);
+        if (p.y >= minDryY)
+            return true;
+    }
+
+    return false;
+}
+#else
+bool VividIsInsideOceanHullCutout(float3 posWS)
+{
+    return false;
+}
+#endif // VIVID_OCEAN_HULL_CUTOUT
+
 #endif // VIVID_OCEAN_SAMPLING_INCLUDED

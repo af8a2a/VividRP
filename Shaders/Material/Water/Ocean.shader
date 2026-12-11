@@ -312,6 +312,7 @@ Shader "VividRP/Material/Water/Ocean"
             #pragma use_dxc
             #pragma multi_compile_instancing
             #pragma multi_compile _ VIVID_OCEAN_SHORE_FIELD
+            #pragma multi_compile _ VIVID_OCEAN_HULL_CUTOUT
             #pragma vertex VertCoastalWetness
             #pragma fragment FragCoastalWetness
 
@@ -372,6 +373,10 @@ Shader "VividRP/Material/Water/Ocean"
                     discard;
 
                 float3 rockWS = ComputeWorldSpacePosition(screenUV, rawDepth, UNITY_MATRIX_I_VP);
+                #if defined(VIVID_OCEAN_HULL_CUTOUT)
+                if (VividIsInsideOceanHullCutout(rockWS))
+                    discard;
+                #endif
                 float heightAboveSea = rockWS.y - input.seaLevelY;
                 float maxSplashBand = _ShoreWetHeight * 1.45f;
                 if (heightAboveSea < -0.12f || heightAboveSea > maxSplashBand)
@@ -518,6 +523,7 @@ Shader "VividRP/Material/Water/Ocean"
             #pragma multi_compile _ VIVID_OCEAN_KELVIN_WAKE
             #pragma multi_compile _ VIVID_OCEAN_GLOBAL_SDF_SHORE
             #pragma multi_compile _ VIVID_OCEAN_SHORE_FIELD
+            #pragma multi_compile _ VIVID_OCEAN_HULL_CUTOUT
             #pragma vertex VertOcean
             #pragma fragment FragOcean
 
@@ -1165,6 +1171,12 @@ Shader "VividRP/Material/Water/Ocean"
             float4 FragOcean(Varyings input, bool isFrontFace : SV_IsFrontFace) : SV_Target
             {
                 UNITY_SETUP_INSTANCE_ID(input);
+
+                // WaveWorks P2: 3D Open-Deck Vessel Hull Water-Exclusion (0 false distant-ocean masking!)
+                #if defined(VIVID_OCEAN_HULL_CUTOUT)
+                if (VividIsInsideOceanHullCutout(input.positionWS))
+                    discard;
+                #endif
 
                 uint2 pixelCoord = (uint2)input.positionCS.xy;
                 float2 screenUV = (float2(pixelCoord) + 0.5f) * _RefractionScreenSize.zw;

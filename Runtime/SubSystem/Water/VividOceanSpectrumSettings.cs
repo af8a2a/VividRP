@@ -108,6 +108,53 @@ namespace VividRP.Runtime
         [Tooltip("Overcast/sky-transmitted storm-jade subsurface glow intensity inside tall thin wave peaks.")]
         public float stormCrestJadeGlow = 1.0f;
 
+        [Header("Dual-Spectrum Sea State Blending (WaveWorks P2)")]
+        [Tooltip("Enable zero-rebuild GPU Dual-H0 spectral cross-fade between primary sea state (A) and secondary sea state (B) inside TimeEvolveSpectrumCS.")]
+        public bool enableDualSpectrumBlend = false;
+
+        [Range(0.0f, 1.0f)]
+        [Tooltip("Smooth spectral blend weight (0 = Primary Sea State A, 1 = Secondary Sea State B). Transitions with 0 H0 rebuilds and 0 phase popping.")]
+        public float secondaryBlend = 0.0f;
+
+        [Tooltip("When true, State B uses an independent Gaussian seed and variance-preserving sqrt(1-a)/sqrt(a) weights for authentic cross-sea swell transitions.")]
+        public bool crossSeaEnergyPreserving = true;
+
+        [Range(1.5f, 32.0f)]
+        [Tooltip("Secondary sea state wind speed at 10m altitude (m/s), e.g., 24.5 m/s Beaufort 9-10 gale.")]
+        public float secondaryWindSpeed = 24.5f;
+
+        [Range(0.0f, 360.0f)]
+        [Tooltip("Secondary sea state swell propagation azimuth in degrees (offset from primary for realistic cross-swell).")]
+        public float secondaryWindDirectionDegrees = 215.0f;
+
+        [Range(10.0f, 800.0f)]
+        [Tooltip("Secondary sea state wind fetch distance (kilometers).")]
+        public float secondaryFetchKilometers = 420.0f;
+
+        [Range(0.0f, 1.0f)]
+        [Tooltip("Secondary sea state directional swell elongation.")]
+        public float secondarySwell = 0.62f;
+
+        [Range(0.0f, 1.0f)]
+        [Tooltip("Secondary sea state Hasselmann directional spreading concentration.")]
+        public float secondarySpreadBlend = 0.62f;
+
+        [Range(0.2f, 2.5f)]
+        [Tooltip("Secondary sea state overall amplitude multiplier.")]
+        public float secondaryAmplitudeScale = 1.65f;
+
+        [Range(0.0f, 2.2f)]
+        [Tooltip("Secondary sea state horizontal Trochoidal choppiness lambda.")]
+        public float secondaryChoppiness = 1.48f;
+
+        [Range(-0.5f, 1.0f)]
+        [Tooltip("Secondary sea state Jacobian whitecap threshold.")]
+        public float secondaryFoamBias = 0.08f;
+
+        [Range(0.0f, 1.5f)]
+        [Tooltip("Secondary sea state storm giant-wave braided foam intensity.")]
+        public float secondaryStormIntensity = 1.0f;
+
         [Header("Async GPU Buoyancy Readback")]
         [Tooltip("Asynchronously read back compact 32x32x2 packed-half Cascade 0 & 1 displacement fields (16 KB) when active VividOceanBuoyancyBody components exist.")]
         public bool enableBuoyancyReadback = true;

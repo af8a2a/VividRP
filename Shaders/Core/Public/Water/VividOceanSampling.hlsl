@@ -917,7 +917,8 @@ struct VividCoastalShoalingSample
 {
     float3 displacementWS;  // Refracted & shoaled 3D coastal roller displacement (meters)
     float2 slopeXZ;         // Analytical steepened coastal wave slope (dh/dx, dh/dz)
-    float openSeaAtten;     // Deep-water FFT amplitude attenuation in shallow water (0.18..1.0)
+    float openSeaAttenY;    // Vertical swell retention across waterline (kept ~1.0 to avoid rock craters/mounds!)
+    float openSeaAttenXZ;   // Horizontal Trochoidal chop damping near cliffs (prevents triangle fold-over)
     float breakingEnergy;   // Miche H/d > 0.78 breaking roller foam injection (0..1)
     float swashRunup;       // Dynamic wave-set runup intensity (0..1) driving wet shoreline splash
 };
@@ -939,7 +940,8 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     VividCoastalShoalingSample o;
     o.displacementWS = 0.0f.xxx;
     o.slopeXZ = 0.0f.xx;
-    o.openSeaAtten = 1.0f;
+    o.openSeaAttenY = 1.0f;
+    o.openSeaAttenXZ = 1.0f;
     o.breakingEnergy = 0.0f;
     o.swashRunup = 0.0f;
 
@@ -947,11 +949,15 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     if (shoreDist > shoalZoneDist && trueDepth > max(shoalingDepth * 2.2f, 9.0f))
         return o;
 
-    // 1. Shallow-water & near-cliff attenuation of deep-ocean FFT swells (prevents unphysical spikes climbing rocks)
+    // 1. Separate vertical vs horizontal attenuation around rocks & beaches:
+    //    - NEVER crush long-wavelength vertical swell height (Y) to 0 at shoreDist=0 (doing so pins
+    //      inside-rock vertices to y=0, causing a deep sinkhole crater on crests & volcano cone on troughs!).
+    //    - Damp ONLY horizontal Trochoidal chop (XZ) near steep rock walls so mesh triangles stay clean.
     float shallowAttenDepth = max(shoalingDepth * 1.45f, 2.8f);
     float depthAtten = smoothstep(0.15f, shallowAttenDepth, trueDepth);
-    float wallAtten = smoothstep(0.25f, 3.6f, shoreDist);
-    o.openSeaAtten = lerp(0.16f, 1.0f, min(depthAtten, wallAtten));
+    float wallAtten = smoothstep(0.25f, 4.2f, shoreDist);
+    o.openSeaAttenY = 1.0f;
+    o.openSeaAttenXZ = lerp(0.20f, 1.0f, min(depthAtten, wallAtten));
 
     if (refractionStrength <= 1e-3f || breakerAmp <= 1e-4f)
         return o;
@@ -1035,9 +1041,10 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float rippleAmp = breakerAmp * waveScaleClamp * 0.14f * (0.35f + 0.65f * windwardHit) * rippleDecay * saturate(refractionStrength);
 
     // Safe vertical wave-impact run-up right at the rock foot when crest slams into the windward face
+    // (smooth across shoreDist=0 so vertices inside the rock share the same elevation -> zero seam/dip!)
     float crestPulse = pow(saturate(s1 * 0.50f + 0.50f), 1.65f);
-    float runUpBand = exp(-shoreDist * 0.85f) * smoothstep(0.12f, 0.72f, shoreDist);
-    float runUpY = min(breakerAmp * waveScaleClamp * 0.62f, 0.24f) * windwardHit * runUpBand * crestPulse * setMod * saturate(refractionStrength);
+    float runUpBand = exp(-shoreDist * 0.72f);
+    float runUpY = min(breakerAmp * waveScaleClamp * 0.55f, 0.22f) * windwardHit * runUpBand * crestPulse * setMod * saturate(refractionStrength);
 
     float totalCoastalY = eta * amp + sRefl * reflAmp + sRip * rippleAmp + runUpY;
     o.displacementWS = float3(inwardDir.x * horizPitch, totalCoastalY, inwardDir.y * horizPitch);

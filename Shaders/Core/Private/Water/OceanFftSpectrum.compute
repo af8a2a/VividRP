@@ -17,6 +17,7 @@
 #pragma kernel StockhamFftHorizontalCS
 #pragma kernel StockhamFftVerticalCS
 #pragma kernel DownsampleBuoyancyCS
+#pragma kernel DownsampleOceanMipsCS
 
 static const float OCEAN_PI     = 3.14159265359f;
 static const float OCEAN_TWO_PI = 6.28318530718f;
@@ -30,7 +31,17 @@ RWTexture2DArray<float4> _OceanTempA;             // Post-horizontal-FFT complex
 RWTexture2DArray<float4> _OceanTempB;             // Post-horizontal-FFT complex pairs B
 RWTexture2DArray<float4> _OceanDisplacementArray; // Final output: (Dx, Dy, Dz, TemporalFoam)
 RWTexture2DArray<float4> _OceanDerivativesArray;  // Final output: (dDy/dx, dDy/dz, dDx/dx, dDz/dz)
+RWTexture2DArray<float4> _OceanSlopeMomentsArray; // LEADR moments: (Sx, Sz, Sx^2, Sz^2) for exact mipmapped anisotropic roughness
 RWStructuredBuffer<uint2> _OceanBuoyancyBuffer;   // P2: Packed RGBAHalf 32x32x2 = 16 KB (Dx*lambda, Dy, Dz*lambda, Foam)
+
+// Per-mip UAV pairs for DownsampleOceanMipsCS (6 UAVs total <= D3D11 8-UAV limit; distinct subresources on D3D12)
+RWTexture2DArray<float4> _OceanDispMipSrc;
+RWTexture2DArray<float4> _OceanDispMipDst;
+RWTexture2DArray<float4> _OceanDerivMipSrc;
+RWTexture2DArray<float4> _OceanDerivMipDst;
+RWTexture2DArray<float4> _OceanMomentsMipSrc;
+RWTexture2DArray<float4> _OceanMomentsMipDst;
+uint4 _OceanMipParams; // (dstWidth, dstHeight, cascadeCount, srcMip)
 
 // Uniforms
 uint4  _OceanFftGrid;             // (N, log2N, cascadeCount, seed)
@@ -467,6 +478,13 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
 
     _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);
     _OceanDerivativesArray[coord]  = float4(dDyDx, dDyDz, dDxDx, dDzDz);
+
+    // LEADR (Dupuy 2013) physical choppy slope moments for exact hardware-mipmapped anisotropic Specular AA:
+    //   Sx = dDy/dx / (1 + lambda * dDx/dx), Sz = dDy/dz / (1 + lambda * dDz/dz)
+    //   Store (Sx, Sz, Sx^2, Sz^2); linear mip averaging yields E[S] and Var[S] = max(E[S^2] - E[S]^2, 0).
+    float sx = clamp(dDyDx / max(jxx, 0.38f), -6.0f, 6.0f);
+    float sz = clamp(dDyDz / max(jzz, 0.38f), -6.0f, 6.0f);
+    _OceanSlopeMomentsArray[coord] = float4(sx, sz, sx * sx, sz * sz);
 }
 
 [numthreads(128, 1, 1)]
@@ -546,4 +564,48 @@ void DownsampleBuoyancyCS(uint3 id : SV_DispatchThreadID)
 
     uint outIdx = id.z * (kBuoyRes * kBuoyRes) + id.y * kBuoyRes + id.x;
     _OceanBuoyancyBuffer[outIdx] = half4Packed;
+}
+
+// ============================================================================
+// Kernel 6: DownsampleOceanMipsCS
+//   2x2 periodic box-filter downsample across Displacement, Derivatives, and
+//   LEADR Slope Moments arrays (exact linear expectation preservation for LEADR!).
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void DownsampleOceanMipsCS(uint3 id : SV_DispatchThreadID)
+{
+    uint dstW = _OceanMipParams.x;
+    uint dstH = _OceanMipParams.y;
+    uint cascadeCount = _OceanMipParams.z;
+    if (id.x >= dstW || id.y >= dstH || id.z >= cascadeCount)
+        return;
+
+    uint2 s00 = id.xy * 2u;
+    uint2 s10 = s00 + uint2(1u, 0u);
+    uint2 s01 = s00 + uint2(0u, 1u);
+    uint2 s11 = s00 + uint2(1u, 1u);
+    uint slice = id.z;
+
+    float4 dispAvg = 0.25f * (
+        _OceanDispMipSrc[uint3(s00, slice)] +
+        _OceanDispMipSrc[uint3(s10, slice)] +
+        _OceanDispMipSrc[uint3(s01, slice)] +
+        _OceanDispMipSrc[uint3(s11, slice)]);
+
+    float4 derivAvg = 0.25f * (
+        _OceanDerivMipSrc[uint3(s00, slice)] +
+        _OceanDerivMipSrc[uint3(s10, slice)] +
+        _OceanDerivMipSrc[uint3(s01, slice)] +
+        _OceanDerivMipSrc[uint3(s11, slice)]);
+
+    float4 momAvg = 0.25f * (
+        _OceanMomentsMipSrc[uint3(s00, slice)] +
+        _OceanMomentsMipSrc[uint3(s10, slice)] +
+        _OceanMomentsMipSrc[uint3(s01, slice)] +
+        _OceanMomentsMipSrc[uint3(s11, slice)]);
+
+    _OceanDispMipDst[id]    = dispAvg;
+    _OceanDerivMipDst[id]   = derivAvg;
+    _OceanMomentsMipDst[id] = momAvg;
 }

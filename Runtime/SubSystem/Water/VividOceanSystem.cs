@@ -45,7 +45,16 @@ namespace VividRP.Runtime
         private static readonly int TempBId = Shader.PropertyToID("_OceanTempB");
         private static readonly int DisplacementOutId = Shader.PropertyToID("_OceanDisplacementArray");
         private static readonly int DerivativesOutId = Shader.PropertyToID("_OceanDerivativesArray");
+        private static readonly int SlopeMomentsOutId = Shader.PropertyToID("_OceanSlopeMomentsArray");
         private static readonly int BuoyancyBufferId = Shader.PropertyToID("_OceanBuoyancyBuffer");
+
+        private static readonly int DispMipSrcId = Shader.PropertyToID("_OceanDispMipSrc");
+        private static readonly int DispMipDstId = Shader.PropertyToID("_OceanDispMipDst");
+        private static readonly int DerivMipSrcId = Shader.PropertyToID("_OceanDerivMipSrc");
+        private static readonly int DerivMipDstId = Shader.PropertyToID("_OceanDerivMipDst");
+        private static readonly int MomentsMipSrcId = Shader.PropertyToID("_OceanMomentsMipSrc");
+        private static readonly int MomentsMipDstId = Shader.PropertyToID("_OceanMomentsMipDst");
+        private static readonly int MipParamsId = Shader.PropertyToID("_OceanMipParams");
 
         private static readonly int GridId = Shader.PropertyToID("_OceanFftGrid");
         private static readonly int PatchSizesId = Shader.PropertyToID("_OceanPatchSizes");
@@ -59,6 +68,7 @@ namespace VividRP.Runtime
         // Global shader contract IDs (matching VividOceanSampling.hlsl)
         private static readonly int GlobalDisplacementArrayId = Shader.PropertyToID("_VividOceanDisplacementArray");
         private static readonly int GlobalDerivativesArrayId = Shader.PropertyToID("_VividOceanDerivativesArray");
+        private static readonly int GlobalSlopeMomentsArrayId = Shader.PropertyToID("_VividOceanSlopeMomentsArray");
         private static readonly int GlobalCascadePatchSizesId = Shader.PropertyToID("_VividOceanCascadePatchSizes");
         private static readonly int GlobalCascadeParamsId = Shader.PropertyToID("_VividOceanCascadeParams");
         private static readonly int GlobalStormParamsId = Shader.PropertyToID("_VividOceanStormParams");
@@ -69,6 +79,7 @@ namespace VividRP.Runtime
         private static int s_FftHorizKernel = -1;
         private static int s_FftVertKernel = -1;
         private static int s_BuoyancyKernel = -1;
+        private static int s_DownsampleMipsKernel = -1;
 
         private static RenderTexture s_H0Spectrum;
         private static RenderTexture s_SpectrumA;
@@ -77,6 +88,7 @@ namespace VividRP.Runtime
         private static RenderTexture s_TempB;
         private static RenderTexture s_DisplacementArray;
         private static RenderTexture s_DerivativesArray;
+        private static RenderTexture s_SlopeMomentsArray;
 
         // Cached RTHandle wrappers for zero-GC RenderGraph import & Async Compute execution
         private static RTHandle s_H0SpectrumRTH;
@@ -86,6 +98,7 @@ namespace VividRP.Runtime
         private static RTHandle s_TempBRTH;
         private static RTHandle s_DisplacementRTH;
         private static RTHandle s_DerivativesRTH;
+        private static RTHandle s_SlopeMomentsRTH;
 
         private struct PendingGraphJob
         {
@@ -113,6 +126,7 @@ namespace VividRP.Runtime
             public int FftHorizKernel;
             public int FftVertKernel;
             public int BuoyancyKernel;
+            public int DownsampleMipsKernel;
             public PendingGraphJob Job;
             public TextureHandle H0Spectrum;
             public TextureHandle SpectrumA;
@@ -121,6 +135,7 @@ namespace VividRP.Runtime
             public TextureHandle TempB;
             public TextureHandle DisplacementArray;
             public TextureHandle DerivativesArray;
+            public TextureHandle SlopeMomentsArray;
             public BufferHandle BuoyancyBuffer;
         }
 
@@ -176,17 +191,20 @@ namespace VividRP.Runtime
         private static bool s_IsActiveThisFrame;
 
         private static readonly int[] s_GridIntScratch = new int[4];
+        private static readonly int[] s_MipParamsScratch = new int[4];
 
         public static bool IsReady =>
             s_Compute != null && s_InitKernel >= 0 && s_EvolveKernel >= 0 && s_FftHorizKernel >= 0 && s_FftVertKernel >= 0;
 
-        public static bool IsActive => s_IsActiveThisFrame && IsReady && s_DisplacementArray != null && s_DerivativesArray != null;
+        public static bool IsActive => s_IsActiveThisFrame && IsReady && s_DisplacementArray != null && s_DerivativesArray != null && s_SlopeMomentsArray != null;
         public static bool HasCpuBuoyancyData => s_HasCpuBuoyancyData && s_BuoyancyRingAllocated && s_ReadableBuoyancySlot >= 0;
         public static int CompletedBuoyancyReadbacks => s_CompletedBuoyancyReadbacks;
         public static RenderTexture DisplacementArray => s_DisplacementArray;
         public static RenderTexture DerivativesArray => s_DerivativesArray;
+        public static RenderTexture SlopeMomentsArray => s_SlopeMomentsArray;
         internal static RTHandle DisplacementRTHandle => s_DisplacementRTH;
         internal static RTHandle DerivativesRTHandle => s_DerivativesRTH;
+        internal static RTHandle SlopeMomentsRTHandle => s_SlopeMomentsRTH;
         internal static bool HasPendingRenderGraphDispatch => s_HasPendingGraphJob;
         internal static bool HasPendingBuoyancyReadback => s_PendingBuoyancySlot >= 0;
         internal static GraphicsBuffer PendingBuoyancyGpuBuffer => s_PendingBuoyancySlot >= 0 ? s_BuoyancyGpuBuffer : null;
@@ -213,6 +231,7 @@ namespace VividRP.Runtime
                 s_FftHorizKernel = s_Compute.HasKernel("StockhamFftHorizontalCS") ? s_Compute.FindKernel("StockhamFftHorizontalCS") : -1;
                 s_FftVertKernel = s_Compute.HasKernel("StockhamFftVerticalCS") ? s_Compute.FindKernel("StockhamFftVerticalCS") : -1;
                 s_BuoyancyKernel = s_Compute.HasKernel("DownsampleBuoyancyCS") ? s_Compute.FindKernel("DownsampleBuoyancyCS") : -1;
+                s_DownsampleMipsKernel = s_Compute.HasKernel("DownsampleOceanMipsCS") ? s_Compute.FindKernel("DownsampleOceanMipsCS") : -1;
             }
 
             EnsureKeyword();
@@ -228,6 +247,7 @@ namespace VividRP.Runtime
             DestroyRT(ref s_TempB, ref s_TempBRTH);
             DestroyRT(ref s_DisplacementArray, ref s_DisplacementRTH);
             DestroyRT(ref s_DerivativesArray, ref s_DerivativesRTH);
+            DestroyRT(ref s_SlopeMomentsArray, ref s_SlopeMomentsRTH);
 
             if (s_KeywordInitialized)
                 Shader.DisableKeyword(s_FftKeyword);
@@ -238,6 +258,7 @@ namespace VividRP.Runtime
             s_FftHorizKernel = -1;
             s_FftVertKernel = -1;
             s_BuoyancyKernel = -1;
+            s_DownsampleMipsKernel = -1;
             s_AllocatedResolution = 0;
             s_AllocatedCascadeCount = 0;
             s_HasValidH0 = false;
@@ -380,6 +401,7 @@ namespace VividRP.Runtime
             // Publish global FFT cascade contract on Graphics pre-graph cmd (ComputeCommandBuffer does not allow SetGlobal*/SetKeyword)
             preGraphCmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
             preGraphCmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
+            preGraphCmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
             preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
                 settings.choppiness,
@@ -404,6 +426,7 @@ namespace VividRP.Runtime
             RenderGraph renderGraph,
             TextureHandle displacementHandle,
             TextureHandle derivativesHandle,
+            TextureHandle slopeMomentsHandle,
             BufferHandle buoyancyHandle,
             bool enableAsyncCompute)
         {
@@ -412,7 +435,7 @@ namespace VividRP.Runtime
 
             s_HasPendingGraphJob = false;
 
-            if (renderGraph == null || !IsReady || !displacementHandle.IsValid() || !derivativesHandle.IsValid()
+            if (renderGraph == null || !IsReady || !displacementHandle.IsValid() || !derivativesHandle.IsValid() || !slopeMomentsHandle.IsValid()
                 || s_H0SpectrumRTH == null || s_SpectrumARTH == null || s_SpectrumBRTH == null
                 || s_TempARTH == null || s_TempBRTH == null)
             {
@@ -444,6 +467,7 @@ namespace VividRP.Runtime
             passData.FftHorizKernel = s_FftHorizKernel;
             passData.FftVertKernel = s_FftVertKernel;
             passData.BuoyancyKernel = s_BuoyancyKernel;
+            passData.DownsampleMipsKernel = s_DownsampleMipsKernel;
             passData.Job = job;
             passData.H0Spectrum = h0Handle;
             passData.SpectrumA = specAHandle;
@@ -452,6 +476,7 @@ namespace VividRP.Runtime
             passData.TempB = tempBHandle;
             passData.DisplacementArray = displacementHandle;
             passData.DerivativesArray = derivativesHandle;
+            passData.SlopeMomentsArray = slopeMomentsHandle;
             passData.BuoyancyBuffer = buoyancyHandle;
 
             builder.UseTexture(h0Handle, job.NeedRebuildH0 ? AccessFlags.ReadWrite : AccessFlags.Read);
@@ -460,7 +485,8 @@ namespace VividRP.Runtime
             builder.UseTexture(tempAHandle, AccessFlags.ReadWrite);
             builder.UseTexture(tempBHandle, AccessFlags.ReadWrite);
             builder.UseTexture(displacementHandle, AccessFlags.ReadWrite);
-            builder.UseTexture(derivativesHandle, AccessFlags.Write);
+            builder.UseTexture(derivativesHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(slopeMomentsHandle, AccessFlags.ReadWrite);
             if (job.RunBuoyancyDownsample)
                 builder.UseBuffer(buoyancyHandle, AccessFlags.Write);
 
@@ -541,18 +567,41 @@ namespace VividRP.Runtime
             cmd.SetComputeTextureParam(cs, data.FftHorizKernel, TempBId, data.TempB);
             cmd.DispatchCompute(cs, data.FftHorizKernel, 1, job.Resolution, job.CascadeCount);
 
-            // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam
+            // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam + LEADR moments (mip 0)
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, TempAId, data.TempA);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, TempBId, data.TempB);
-            cmd.SetComputeTextureParam(cs, data.FftVertKernel, DisplacementOutId, data.DisplacementArray);
-            cmd.SetComputeTextureParam(cs, data.FftVertKernel, DerivativesOutId, data.DerivativesArray);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, DisplacementOutId, data.DisplacementArray, 0);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, DerivativesOutId, data.DerivativesArray, 0);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, SlopeMomentsOutId, data.SlopeMomentsArray, 0);
             cmd.DispatchCompute(cs, data.FftVertKernel, job.Resolution, 1, job.CascadeCount);
+
+            // 3b. Generate complete Mip Chain for Displacement, Derivatives, and LEADR Slope Moments (Async Compute)
+            if (data.DownsampleMipsKernel >= 0)
+            {
+                int dstRes = job.Resolution >> 1;
+                for (int mip = 1; mip <= job.Log2N && dstRes >= 1; mip++, dstRes >>= 1)
+                {
+                    s_MipParamsScratch[0] = dstRes;
+                    s_MipParamsScratch[1] = dstRes;
+                    s_MipParamsScratch[2] = job.CascadeCount;
+                    s_MipParamsScratch[3] = mip - 1;
+                    cmd.SetComputeIntParams(cs, MipParamsId, s_MipParamsScratch);
+                    cmd.SetComputeTextureParam(cs, data.DownsampleMipsKernel, DispMipSrcId, data.DisplacementArray, mip - 1);
+                    cmd.SetComputeTextureParam(cs, data.DownsampleMipsKernel, DispMipDstId, data.DisplacementArray, mip);
+                    cmd.SetComputeTextureParam(cs, data.DownsampleMipsKernel, DerivMipSrcId, data.DerivativesArray, mip - 1);
+                    cmd.SetComputeTextureParam(cs, data.DownsampleMipsKernel, DerivMipDstId, data.DerivativesArray, mip);
+                    cmd.SetComputeTextureParam(cs, data.DownsampleMipsKernel, MomentsMipSrcId, data.SlopeMomentsArray, mip - 1);
+                    cmd.SetComputeTextureParam(cs, data.DownsampleMipsKernel, MomentsMipDstId, data.SlopeMomentsArray, mip);
+                    int groups = (dstRes + 7) / 8;
+                    cmd.DispatchCompute(cs, data.DownsampleMipsKernel, groups, groups, job.CascadeCount);
+                }
+            }
 
             // 4. Optional P2 buoyancy downsample (32x32x2 packed half = 16 KB) on Async Compute
             if (job.RunBuoyancyDownsample && data.BuoyancyKernel >= 0 && data.BuoyancyBuffer.IsValid())
             {
                 int groups = BuoyancyResolution / 8;
-                cmd.SetComputeTextureParam(cs, data.BuoyancyKernel, DisplacementOutId, data.DisplacementArray);
+                cmd.SetComputeTextureParam(cs, data.BuoyancyKernel, DisplacementOutId, data.DisplacementArray, 0);
                 cmd.SetComputeBufferParam(cs, data.BuoyancyKernel, BuoyancyBufferId, data.BuoyancyBuffer);
                 cmd.DispatchCompute(cs, data.BuoyancyKernel, groups, groups, BuoyancyCascadeCount);
             }
@@ -697,12 +746,35 @@ namespace VividRP.Runtime
                     cmd.SetComputeTextureParam(s_Compute, s_FftHorizKernel, TempBId, s_TempB);
                     cmd.DispatchCompute(s_Compute, s_FftHorizKernel, 1, resolution, cascadeCount);
 
-                    // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam
+                    // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam + LEADR moments
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, TempAId, s_TempA);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, TempBId, s_TempB);
-                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DisplacementOutId, s_DisplacementArray);
-                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DerivativesOutId, s_DerivativesArray);
+                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DisplacementOutId, s_DisplacementArray, 0);
+                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DerivativesOutId, s_DerivativesArray, 0);
+                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, SlopeMomentsOutId, s_SlopeMomentsArray, 0);
                     cmd.DispatchCompute(s_Compute, s_FftVertKernel, resolution, 1, cascadeCount);
+
+                    // 3b. Generate complete Mip Chain for Displacement, Derivatives, and LEADR Slope Moments
+                    if (s_DownsampleMipsKernel >= 0)
+                    {
+                        int dstRes = resolution >> 1;
+                        for (int mip = 1; mip <= log2N && dstRes >= 1; mip++, dstRes >>= 1)
+                        {
+                            s_MipParamsScratch[0] = dstRes;
+                            s_MipParamsScratch[1] = dstRes;
+                            s_MipParamsScratch[2] = cascadeCount;
+                            s_MipParamsScratch[3] = mip - 1;
+                            cmd.SetComputeIntParams(s_Compute, MipParamsId, s_MipParamsScratch);
+                            cmd.SetComputeTextureParam(s_Compute, s_DownsampleMipsKernel, DispMipSrcId, s_DisplacementArray, mip - 1);
+                            cmd.SetComputeTextureParam(s_Compute, s_DownsampleMipsKernel, DispMipDstId, s_DisplacementArray, mip);
+                            cmd.SetComputeTextureParam(s_Compute, s_DownsampleMipsKernel, DerivMipSrcId, s_DerivativesArray, mip - 1);
+                            cmd.SetComputeTextureParam(s_Compute, s_DownsampleMipsKernel, DerivMipDstId, s_DerivativesArray, mip);
+                            cmd.SetComputeTextureParam(s_Compute, s_DownsampleMipsKernel, MomentsMipSrcId, s_SlopeMomentsArray, mip - 1);
+                            cmd.SetComputeTextureParam(s_Compute, s_DownsampleMipsKernel, MomentsMipDstId, s_SlopeMomentsArray, mip);
+                            int groups = (dstRes + 7) / 8;
+                            cmd.DispatchCompute(s_Compute, s_DownsampleMipsKernel, groups, groups, cascadeCount);
+                        }
+                    }
 
                     // 4. P2: Downsample Cascade 0 & 1 (32x32x2 packed half = 16 KB) & enqueue throttled AsyncGPUReadback only when buoyancy bodies are active
                     if (settings.enableBuoyancyReadback && s_BuoyancyKernel >= 0 && VividOceanBuoyancyBody.HasActiveBodies)
@@ -717,6 +789,7 @@ namespace VividRP.Runtime
             // Publish global FFT cascade contract to Ocean.shader / VividOceanSampling.hlsl
             cmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
             cmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
+            cmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
             cmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             cmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
                 settings.choppiness,
@@ -932,7 +1005,8 @@ namespace VividRP.Runtime
                 && s_TempA != null && s_TempARTH != null
                 && s_TempB != null && s_TempBRTH != null
                 && s_DisplacementArray != null && s_DisplacementRTH != null
-                && s_DerivativesArray != null && s_DerivativesRTH != null)
+                && s_DerivativesArray != null && s_DerivativesRTH != null
+                && s_SlopeMomentsArray != null && s_SlopeMomentsRTH != null)
             {
                 return;
             }
@@ -944,17 +1018,19 @@ namespace VividRP.Runtime
             DestroyRT(ref s_TempB, ref s_TempBRTH);
             DestroyRT(ref s_DisplacementArray, ref s_DisplacementRTH);
             DestroyRT(ref s_DerivativesArray, ref s_DerivativesRTH);
+            DestroyRT(ref s_SlopeMomentsArray, ref s_SlopeMomentsRTH);
 
             // Float32 for spectral/FFT working buffers ensures zero half-precision butterfly drift
-            s_H0Spectrum = CreateArrayRT("VividOcean_H0Spectrum", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point);
-            s_SpectrumA = CreateArrayRT("VividOcean_SpectrumA", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point);
-            s_SpectrumB = CreateArrayRT("VividOcean_SpectrumB", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point);
-            s_TempA = CreateArrayRT("VividOcean_FftTempA", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point);
-            s_TempB = CreateArrayRT("VividOcean_FftTempB", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point);
+            s_H0Spectrum = CreateArrayRT("VividOcean_H0Spectrum", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
+            s_SpectrumA = CreateArrayRT("VividOcean_SpectrumA", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
+            s_SpectrumB = CreateArrayRT("VividOcean_SpectrumB", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
+            s_TempA = CreateArrayRT("VividOcean_FftTempA", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
+            s_TempB = CreateArrayRT("VividOcean_FftTempB", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
 
-            // Half16 repeat+bilinear for final sampled Displacement & Derivatives cascade arrays
-            s_DisplacementArray = CreateArrayRT("VividOcean_DisplacementArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear);
-            s_DerivativesArray = CreateArrayRT("VividOcean_DerivativesArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear);
+            // Half16 repeat + trilinear + Aniso 8x + full Mip Chain for WaveWorks-grade grazing-angle anti-aliasing & LEADR moments
+            s_DisplacementArray = CreateArrayRT("VividOcean_DisplacementArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear, useMipMap: true, anisoLevel: 8);
+            s_DerivativesArray = CreateArrayRT("VividOcean_DerivativesArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear, useMipMap: true, anisoLevel: 8);
+            s_SlopeMomentsArray = CreateArrayRT("VividOcean_SlopeMomentsArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear, useMipMap: true, anisoLevel: 8);
 
             s_H0SpectrumRTH = RTHandles.Alloc(s_H0Spectrum);
             s_SpectrumARTH = RTHandles.Alloc(s_SpectrumA);
@@ -963,6 +1039,7 @@ namespace VividRP.Runtime
             s_TempBRTH = RTHandles.Alloc(s_TempB);
             s_DisplacementRTH = RTHandles.Alloc(s_DisplacementArray);
             s_DerivativesRTH = RTHandles.Alloc(s_DerivativesArray);
+            s_SlopeMomentsRTH = RTHandles.Alloc(s_SlopeMomentsArray);
 
             s_AllocatedResolution = resolution;
             s_AllocatedCascadeCount = cascadeCount;
@@ -975,14 +1052,16 @@ namespace VividRP.Runtime
             int resolution,
             int slices,
             GraphicsFormat format,
-            FilterMode filterMode)
+            FilterMode filterMode,
+            bool useMipMap,
+            int anisoLevel)
         {
             var desc = new RenderTextureDescriptor(resolution, resolution, format, 0)
             {
                 dimension = TextureDimension.Tex2DArray,
                 volumeDepth = slices,
                 enableRandomWrite = true,
-                useMipMap = false,
+                useMipMap = useMipMap,
                 autoGenerateMips = false,
                 msaaSamples = 1,
                 sRGB = false
@@ -993,6 +1072,7 @@ namespace VividRP.Runtime
                 name = name,
                 filterMode = filterMode,
                 wrapMode = TextureWrapMode.Repeat,
+                anisoLevel = anisoLevel,
                 hideFlags = HideFlags.HideAndDontSave
             };
             rt.Create();

@@ -26,14 +26,19 @@ struct VividOceanWaveSample
     float jacobian;          // Horizontal folding determinant J (1 = flat, < 0.55 = breaking crest)
     float whitecapMask;      // Deep-sea whitecap foam energy (0..1)
     float trailingFoam;      // Persistent temporal FFT breaking foam trail (0..1)
-    float subpixelSlopeVar;  // Filtered sub-pixel slope variance for Specular AA
+    float subpixelSlopeVar;  // Total filtered sub-pixel slope variance for isotropic Specular AA
+    float2 leadrSlopeVarXZ;  // Exact LEADR directional 2D slope variance (Var[Sx], Var[Sz]) for anisotropic GGX
 };
 
 float4 _VividOceanStormParams; // (stormIntensity, stormCrestJadeGlow, spectrumAmpScale, 0)
 
 #if defined(VIVID_OCEAN_FFT_CASCADES)
-Texture2DArray<float4> _VividOceanDisplacementArray; // (Dx, Dy, Dz, FoamBias)
-Texture2DArray<float4> _VividOceanDerivativesArray;  // (dDy/dx, dDy/dz, dDx/dx, dDz/dz)
+Texture2DArray<float4> _VividOceanDisplacementArray; // (Dx, Dy, Dz, TemporalFoam) — Trilinear + Aniso 8x + full Mip Chain
+SamplerState sampler_VividOceanDisplacementArray;
+Texture2DArray<float4> _VividOceanDerivativesArray;  // (dDy/dx, dDy/dz, dDx/dx, dDz/dz) — Trilinear + Aniso 8x + full Mip Chain
+SamplerState sampler_VividOceanDerivativesArray;
+Texture2DArray<float4> _VividOceanSlopeMomentsArray; // LEADR (Sx, Sz, Sx^2, Sz^2) — Trilinear + Aniso 8x + full Mip Chain
+SamplerState sampler_VividOceanSlopeMomentsArray;
 float4 _VividOceanCascadePatchSizes;                 // (L0, L1, L2, L3) meters
 float4 _VividOceanCascadeParams;                     // (choppiness, cascadeCount, windSpeed, foamScale)
 #endif
@@ -47,13 +52,16 @@ float VividOceanWavelengthFade(float camDist, float wavelength, float fadeFactor
 }
 
 #if defined(VIVID_OCEAN_FFT_CASCADES)
-VividOceanWaveSample VividSampleOceanFftCascades(
+VividOceanWaveSample VividSampleOceanFftCascadesGrad(
     float3 worldPos,
     float camDist,
     float amplitudeScale,
     float choppinessScale,
     float whitecapThreshold,
-    bool fragmentDetail)
+    bool fragmentDetail,
+    bool useAnisoGrad,
+    float2 dWorldXZ_dx,
+    float2 dWorldXZ_dy)
 {
     VividOceanWaveSample o;
     o.displacementWS = 0.0f.xxx;
@@ -62,6 +70,7 @@ VividOceanWaveSample VividSampleOceanFftCascades(
     o.whitecapMask = 0.0f;
     o.trailingFoam = 0.0f;
     o.subpixelSlopeVar = 0.0f;
+    o.leadrSlopeVarXZ = 0.0f.xx;
 
     float patchSizes[4] = {
         max(_VividOceanCascadePatchSizes.x, 0.5f),
@@ -72,10 +81,12 @@ VividOceanWaveSample VividSampleOceanFftCascades(
 
     int cascadeCount = clamp((int)round(_VividOceanCascadeParams.y), 1, 4);
     float lambda = max(_VividOceanCascadeParams.x * choppinessScale, 0.0f);
+    float ampSq = amplitudeScale * amplitudeScale;
     float2 rawSlope = 0.0f.xx;
     float dDxDx = 0.0f;
     float dDzDz = 0.0f;
     float foamAccum = 0.0f;
+    float2 leadrVar = 0.0f.xx;
 
     // Vertex skips finest micro-chop cascade (c == 3) which sits below Clipmap vertex spacing
     int maxCascade = fragmentDetail ? cascadeCount : min(cascadeCount, 3);
@@ -87,35 +98,50 @@ VividOceanWaveSample VividSampleOceanFftCascades(
             break;
 
         float L = patchSizes[c];
-        float2 uv = worldPos.xz / L;
+        float invL = rcp(L);
+        float2 uv = worldPos.xz * invL;
 
-        // Smooth distance-based cascade attenuation so high-frequency cascades never alias in mid/far view
-        float dispFade = VividOceanWavelengthFade(camDist, L, (c == 0) ? 9.0f : 3.6f);
-        float normFade = fragmentDetail ? VividOceanWavelengthFade(camDist, L, (c == 0) ? 16.0f : 6.5f) : 0.0f;
+        // With full hardware Mipmaps + Aniso 8x + LEADR, cascades stay alias-free much further than mip-0 sampling;
+        // smooth far-horizon fade prevents popping while exact 1x1 top-mip moments preserve total roughness energy.
+        float dispFade = VividOceanWavelengthFade(camDist, L, (c == 0) ? 10.0f : 4.2f);
+        float normFade = fragmentDetail ? VividOceanWavelengthFade(camDist, L, (c == 0) ? 24.0f : 11.0f) : 0.0f;
 
-        // P1: Skip texture array fetches completely once a high-frequency cascade has faded out at distance
         if (dispFade > 1e-3f || normFade > 1e-3f)
         {
-            float4 disp = _VividOceanDisplacementArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
+            float2 uvDx = dWorldXZ_dx * invL;
+            float2 uvDy = dWorldXZ_dy * invL;
+
+            float4 disp = (fragmentDetail && useAnisoGrad)
+                ? _VividOceanDisplacementArray.SampleGrad(sampler_VividOceanDisplacementArray, float3(uv, (float)c), uvDx, uvDy)
+                : _VividOceanDisplacementArray.SampleLevel(sampler_VividOceanDisplacementArray, float3(uv, (float)c), 0.0f);
             if (dispFade > 1e-3f)
                 o.displacementWS += float3(disp.x * lambda, disp.y, disp.z * lambda) * (amplitudeScale * dispFade);
 
             if (normFade > 1e-3f)
             {
-                float4 deriv = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
+                float4 deriv = useAnisoGrad
+                    ? _VividOceanDerivativesArray.SampleGrad(sampler_VividOceanDerivativesArray, float3(uv, (float)c), uvDx, uvDy)
+                    : _VividOceanDerivativesArray.SampleLevel(sampler_VividOceanDerivativesArray, float3(uv, (float)c), 0.0f);
                 rawSlope += deriv.xy * (amplitudeScale * normFade);
                 dDxDx += deriv.z * (lambda * amplitudeScale * normFade);
                 dDzDz += deriv.w * (lambda * amplitudeScale * normFade);
                 foamAccum = max(foamAccum, disp.a * normFade);
+
+                // Exact LEADR directional slope variance from hardware-filtered (E[Sx], E[Sz], E[Sx^2], E[Sz^2])
+                float4 mom = useAnisoGrad
+                    ? _VividOceanSlopeMomentsArray.SampleGrad(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), uvDx, uvDy)
+                    : _VividOceanSlopeMomentsArray.SampleLevel(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), 0.0f);
+                float2 mipVar = max(mom.zw - mom.xy * mom.xy, 0.0f.xx);
+                // Any residual resolved slope energy attenuated by normFade transfers smoothly into LEADR variance
+                float2 fadedSlopeEnergy = (mom.xy * mom.xy) * saturate(1.0f - normFade);
+                leadrVar += (mipVar + fadedSlopeEnergy) * ampSq;
             }
         }
-
-        if (fragmentDetail)
+        else if (fragmentDetail)
         {
-            // Filtered-out high-frequency cascade slope energy converts into sub-pixel Specular AA variance
-            float filteredOut = saturate(1.0f - normFade);
-            float bandVarWeight = (c >= 2) ? 0.024f : 0.014f;
-            o.subpixelSlopeVar += filteredOut * bandVarWeight * (amplitudeScale * amplitudeScale);
+            // Far horizon: fetch single cached 1x1 top-mip LEADR second moments so directional roughness stays 100% energy-conserving
+            float4 topMom = _VividOceanSlopeMomentsArray.SampleLevel(sampler_VividOceanSlopeMomentsArray, float3(0.5f, 0.5f, (float)c), 8.0f);
+            leadrVar += max(topMom.zw - topMom.xy * topMom.xy, 0.0f.xx) * ampSq;
         }
     }
 
@@ -126,6 +152,8 @@ VividOceanWaveSample VividSampleOceanFftCascades(
         float jzz = 1.0f + dDzDz;
         o.slopeXZ = float2(rawSlope.x / max(jxx, 0.38f), rawSlope.y / max(jzz, 0.38f));
         o.jacobian = jxx * jzz;
+        o.leadrSlopeVarXZ = min(leadrVar, 1.25f.xx);
+        o.subpixelSlopeVar = 0.5f * (o.leadrSlopeVarXZ.x + o.leadrSlopeVarXZ.y);
 
         // Strict Jacobian-gated wave breaking: calm non-folding swells (J >= whitecapThreshold) stay 100% foam-free;
         // tall crest elevation amplifies breaking energy ONLY after horizontal folding triggers (J < whitecapThreshold).
@@ -144,6 +172,26 @@ VividOceanWaveSample VividSampleOceanFftCascades(
         o.whitecapMask = saturate(max(instantBreak, trailingFoam));
     }
     return o;
+}
+
+VividOceanWaveSample VividSampleOceanFftCascades(
+    float3 worldPos,
+    float camDist,
+    float amplitudeScale,
+    float choppinessScale,
+    float whitecapThreshold,
+    bool fragmentDetail)
+{
+    return VividSampleOceanFftCascadesGrad(
+        worldPos,
+        camDist,
+        amplitudeScale,
+        choppinessScale,
+        whitecapThreshold,
+        fragmentDetail,
+        false,
+        0.0f.xx,
+        0.0f.xx);
 }
 #endif
 
@@ -225,6 +273,7 @@ VividOceanWaveSample VividEvaluateAnalyticOceanWaves(
     o.whitecapMask = 0.0f;
     o.trailingFoam = 0.0f;
     o.subpixelSlopeVar = 0.0f;
+    o.leadrSlopeVarXZ = 0.0f.xx;
 
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
     float2 right = float2(-fwd.y, fwd.x);
@@ -306,7 +355,46 @@ VividOceanWaveSample VividEvaluateAnalyticOceanWaves(
     float foldEnergy = saturate((whitecapThreshold - o.jacobian) / foldDenom);
     float crestHeightNorm = saturate((o.displacementWS.y / max(0.85f * hScale, 0.20f) - 0.26f) * 1.50f);
     o.whitecapMask = saturate(foldEnergy * (0.45f + 1.05f * crestHeightNorm));
+    o.leadrSlopeVarXZ = o.subpixelSlopeVar.xx;
     return o;
+}
+
+// Fragment-precision entry point with hardware Aniso 8x Trilinear Mipmap + LEADR slope moments.
+VividOceanWaveSample VividSampleOceanWavesGrad(
+    float3 worldPos,
+    float time,
+    float camDist,
+    float2 windDirXZ,
+    float waveHeightScale,
+    float choppiness,
+    float waveSpeedScale,
+    float whitecapThreshold,
+    float2 dWorldXZ_dx,
+    float2 dWorldXZ_dy)
+{
+    #if defined(VIVID_OCEAN_FFT_CASCADES)
+        return VividSampleOceanFftCascadesGrad(
+            worldPos,
+            camDist,
+            waveHeightScale,
+            choppiness,
+            whitecapThreshold,
+            true,
+            true,
+            dWorldXZ_dx,
+            dWorldXZ_dy);
+    #else
+        return VividEvaluateAnalyticOceanWaves(
+            worldPos,
+            time,
+            camDist,
+            windDirXZ,
+            waveHeightScale,
+            choppiness,
+            waveSpeedScale,
+            whitecapThreshold,
+            true);
+    #endif
 }
 
 // Unified entry point used by both VertOcean and FragOcean (automatically switches to GPU FFT when enabled).

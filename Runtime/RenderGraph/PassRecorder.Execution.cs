@@ -1952,6 +1952,9 @@ namespace VividRP.Runtime
             TextureHandle oceanDerivHandle = VividOceanSystem.IsActive && VividOceanSystem.DerivativesRTHandle != null
                 ? ImportTextureHandle(VividOceanSystem.DerivativesRTHandle)
                 : default;
+            TextureHandle oceanSlopeMomentsHandle = VividOceanSystem.IsActive && VividOceanSystem.SlopeMomentsRTHandle != null
+                ? ImportTextureHandle(VividOceanSystem.SlopeMomentsRTHandle)
+                : default;
             BufferHandle oceanBuoyHandle = default;
             if (VividOceanSystem.HasPendingRenderGraphDispatch)
             {
@@ -1962,6 +1965,7 @@ namespace VividRP.Runtime
                     renderGraph,
                     oceanDispHandle,
                     oceanDerivHandle,
+                    oceanSlopeMomentsHandle,
                     oceanBuoyHandle,
                     enableAsyncCompute);
             }

@@ -4,6 +4,7 @@ using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.VirtualShadowMap;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
@@ -190,6 +191,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private Vector4 m_SkyTextureParams;
         private VividClusteredDecalData m_ClusteredDecalData;
         private VividGlobalSdfFrameData m_GlobalSdfFrameData;
+        private VividShadowData m_ShadowData;
+        private bool m_VsmWorldShadowPrepared;
+        private TextureHandle m_VsmWorldPoolHandle;
         private Camera m_ActiveCamera;
 
         public ForwardRefractionPass()
@@ -295,7 +299,14 @@ namespace VividRP.Runtime.RenderPass.Core
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.DisplacementRTHandle, AccessFlags.Read);
                 if (VividOceanSystem.DerivativesRTHandle != null)
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.DerivativesRTHandle, AccessFlags.Read);
+                if (VividOceanSystem.SlopeMomentsRTHandle != null)
+                    PassRecorder.ImportTextureForPass(this, VividOceanSystem.SlopeMomentsRTHandle, AccessFlags.Read);
             }
+
+            // Declare RenderGraph read dependency on world-space directional VSM shadow pool & page table
+            // so ocean surfaces sample accurate hull/cliff/bridge shadows at 3D water positionWS (0 seabed-depth acne!)
+            m_ShadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
+            m_VsmWorldShadowPrepared = VirtualShadowMapWorldSampleBinding.PrepareForPass(this, m_ShadowData, out m_VsmWorldPoolHandle);
 
             if (VividShallowWaterSystem.IsActive && VividShallowWaterSystem.OutputFieldRTHandle != null)
             {
@@ -417,6 +428,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 nativeCmd.SetGlobalInt(ClusteredProbesEnabledId, m_SupportsClusteredProbes ? 1 : 0);
 
                 VividClusteredDecalGlobalBinder.BindActiveGlobals(nativeCmd, m_ClusteredDecalData, m_ActiveCamera);
+                VirtualShadowMapWorldSampleBinding.BindGlobal(nativeCmd, m_ShadowData, m_VsmWorldShadowPrepared, m_VsmWorldPoolHandle);
 
                 // Bind GlobalSDF clipmap for physically accurate horizontal coastal shore distance & shoreline normal
                 if (!s_OceanGlobalSdfShoreKeywordInitialized)
@@ -460,6 +472,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_CulledProbeDataGridBuffer = null;
             m_ClusteredDecalData = null;
             m_GlobalSdfFrameData = null;
+            m_ShadowData = null;
+            m_VsmWorldShadowPrepared = false;
+            m_VsmWorldPoolHandle = default;
             m_ActiveCamera = null;
         }
 

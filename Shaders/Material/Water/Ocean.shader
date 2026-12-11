@@ -85,7 +85,7 @@ Shader "VividRP/Material/Water/Ocean"
         _StormCrestJadeGlow ("Storm Thin-Crest Jade Glow", Range(0.0, 2.0)) = 1.0
 
         [Header(Debug)]
-        [Enum(Final, 0, WaterDepth, 1, WorldNormal, 2, WaveCrestSSS, 3, FoamAndJacobian, 4, SpecularAA, 5, ReflectionOnly, 6)]
+        [Enum(Final, 0, WaterDepth, 1, WorldNormal, 2, WaveCrestSSS, 3, FoamAndJacobian, 4, SpecularAA, 5, ReflectionOnly, 6, WaveHeight, 7, WorldShadowAndLEADR, 8)]
         _DebugMode ("Debug View Mode", Float) = 0.0
     }
 
@@ -135,6 +135,7 @@ Shader "VividRP/Material/Water/Ocean"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Wind/VividWindSampling.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividShallowWaterSampling.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividOceanSampling.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapWorldSample.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 float4 _WindDirection;
@@ -256,6 +257,14 @@ Shader "VividRP/Material/Water/Ocean"
                 return a2 / max(PI * d * d, 1e-7f);
             }
 
+            float OceanD_GGX_Aniso(float NdotH, float TdotH, float BdotH, float ax, float ay)
+            {
+                float tx = TdotH * rcp(max(ax, 1e-4f));
+                float by = BdotH * rcp(max(ay, 1e-4f));
+                float d = tx * tx + by * by + NdotH * NdotH;
+                return rcp(max(PI * ax * ay * d * d, 1e-7f));
+            }
+
             float OceanV_SmithGGX(float NdotV, float NdotL, float alpha)
             {
                 float a2 = alpha * alpha;
@@ -264,12 +273,30 @@ Shader "VividRP/Material/Water/Ocean"
                 return 0.5f / max(lambdaV + lambdaL, 1e-6f);
             }
 
-            // Dual-lobe GGX specular: crisp wave highlight + broad sun glitter path stretching to the horizon.
-            float3 EvaluateOceanDualLobeSpec(
+            float OceanV_SmithGGX_Aniso(
+                float NdotV,
+                float NdotL,
+                float TdotV,
+                float BdotV,
+                float TdotL,
+                float BdotL,
+                float ax,
+                float ay)
+            {
+                float lambdaV = NdotL * length(float3(ax * TdotV, ay * BdotV, NdotV));
+                float lambdaL = NdotV * length(float3(ax * TdotL, ay * BdotL, NdotL));
+                return 0.5f / max(lambdaV + lambdaL, 1e-6f);
+            }
+
+            // Dual-lobe Anisotropic LEADR GGX specular: crisp wave highlight with directional sub-pixel
+            // slope-variance elongation + broad sun glitter path stretching smoothly to the horizon.
+            float3 EvaluateOceanDualLobeSpecAniso(
                 float3 N,
+                float3 T,
+                float3 B,
                 float3 V,
                 float3 L,
-                float alphaPrimary,
+                float2 alphaPrimaryXZ,
                 float alphaGlitter,
                 float glitterWeight,
                 float ior)
@@ -284,7 +311,15 @@ Shader "VividRP/Material/Water/Ocean"
                 float VdotH = saturate(dot(V, H));
                 float F = VividWaterFresnelDielectric(VdotH, ior);
 
-                float spec1 = OceanD_GGX(NdotH, alphaPrimary) * OceanV_SmithGGX(NdotV, NdotL, alphaPrimary);
+                float TdotH = dot(T, H);
+                float BdotH = dot(B, H);
+                float TdotV = dot(T, V);
+                float BdotV = dot(B, V);
+                float TdotL = dot(T, L);
+                float BdotL = dot(B, L);
+
+                float spec1 = OceanD_GGX_Aniso(NdotH, TdotH, BdotH, alphaPrimaryXZ.x, alphaPrimaryXZ.y)
+                            * OceanV_SmithGGX_Aniso(NdotV, NdotL, TdotV, BdotV, TdotL, BdotL, alphaPrimaryXZ.x, alphaPrimaryXZ.y);
                 float spec2 = glitterWeight > 1e-4f
                     ? (OceanD_GGX(NdotH, alphaGlitter) * OceanV_SmithGGX(NdotV, NdotL, alphaGlitter))
                     : 0.0f;
@@ -417,30 +452,125 @@ Shader "VividRP/Material/Water/Ocean"
                 return 0.0f.xxxx;
             }
 
+            // World-space directional VSM shadow (4-tap rotated Vogel-disk PCF directly at 3D water positionWS,
+            // zero seabed depth-buffer mismatch!) + lightweight 2-tap FFT Cascade 0 giant-wave horizon self-shadowing.
+            float EvaluateOceanWorldAndWaveShadow(
+                float3 posWS,
+                float3 undisplacedWS,
+                float3 N,
+                float3 L,
+                float camDist,
+                float currWaveH,
+                float effectiveAmp,
+                float2 screenUV,
+                float shallowShadowFade,
+                uint2 pixelCoord,
+                out float outVsmShadow,
+                out float outWaveSelfShadow)
+            {
+                outVsmShadow = 1.0f;
+                outWaveSelfShadow = 1.0f;
+
+                // 1. World-space VSM shadow cast by vessels, cliffs, sea stacks, bridges & lighthouses onto open water
+                if (_VSMWorldSampleEnabled != 0 && camDist < 360.0f)
+                {
+                    float filterRadius = clamp(0.14f + camDist * 0.0038f, 0.14f, 0.65f);
+                    float ign = frac(52.9829189f * frac(dot(float2(pixelCoord), float2(0.06711056f, 0.00583715f))));
+                    float baseAngle = ign * 6.2831853f;
+
+                    float3 shadowN = float3(0.0f, 1.0f, 0.0f);
+                    float sumVis = 0.0f;
+                    [unroll]
+                    for (int s = 0; s < 4; s++)
+                    {
+                        float r = sqrt(((float)s + 0.5f) * 0.25f) * filterRadius;
+                        float ang = baseAngle + (float)s * 2.3999632f;
+                        float sa, ca;
+                        sincos(ang, sa, ca);
+                        float3 samplePos = posWS + float3(ca * r, 0.0f, sa * r);
+                        sumVis += VividSampleDirectionalVSMWorldSpace(samplePos, shadowN, 1.0f);
+                    }
+                    float vsmDistFade = 1.0f - smoothstep(260.0f, 360.0f, camDist);
+                    outVsmShadow = lerp(1.0f, sumVis * 0.25f, vsmDistFade);
+                }
+                else
+                {
+                    float rawScreenShadow = saturate(_DirectionalShadowTexture.SampleLevel(sampler_LinearClamp, screenUV, 0).r);
+                    outVsmShadow = lerp(1.0f, rawScreenShadow, shallowShadowFade);
+                }
+
+                // 2. Lightweight 2-tap FFT Cascade 0 horizon giant-wave self-shadowing (darkens troughs behind steep crests)
+                #if defined(VIVID_OCEAN_FFT_CASCADES)
+                if (L.y > 0.015f && L.y < 0.80f && camDist < 650.0f && effectiveAmp > 0.15f)
+                {
+                    float horizLen = length(L.xz);
+                    if (horizLen > 1e-4f)
+                    {
+                        float2 sunDirXZ = L.xz * rcp(horizLen);
+                        float tanElev = L.y * rcp(horizLen);
+                        float invL0 = rcp(max(_VividOceanCascadePatchSizes.x, 1.0f));
+
+                        // Sample mip 2 of Cascade 0 along solar ray (2 ultra-cheap L1-cached taps)
+                        const float d1 = 7.5f;
+                        const float d2 = 17.5f;
+                        float h1 = _VividOceanDisplacementArray.SampleLevel(
+                            sampler_VividOceanDisplacementArray,
+                            float3((undisplacedWS.xz + sunDirXZ * d1) * invL0, 0.0f),
+                            2.0f).y * effectiveAmp;
+                        float h2 = _VividOceanDisplacementArray.SampleLevel(
+                            sampler_VividOceanDisplacementArray,
+                            float3((undisplacedWS.xz + sunDirXZ * d2) * invL0, 0.0f),
+                            2.0f).y * effectiveAmp;
+
+                        float rayH1 = currWaveH + tanElev * (d1 * 0.82f);
+                        float rayH2 = currWaveH + tanElev * (d2 * 0.82f);
+                        float occ1 = saturate((h1 - rayH1) / max(effectiveAmp * 0.90f, 0.40f));
+                        float occ2 = saturate((h2 - rayH2) / max(effectiveAmp * 1.15f, 0.55f));
+                        float backFaceOcc = smoothstep(0.16f, -0.32f, dot(N, L)) * saturate(effectiveAmp * 0.55f);
+
+                        float selfDistFade = 1.0f - smoothstep(420.0f, 650.0f, camDist);
+                        float occ = saturate(max(max(occ1, occ2) * 0.85f, backFaceOcc * 0.52f)) * selfDistFade;
+                        outWaveSelfShadow = lerp(1.0f, 0.28f, occ);
+                    }
+                }
+                #endif
+
+                return outVsmShadow * outWaveSelfShadow;
+            }
+
             void EvaluateOceanDirectLighting(
                 float3 posWS,
+                float3 undisplacedWS,
                 float3 N,
+                float3 T,
+                float3 B,
                 float3 V,
                 float2 screenUV,
                 uint2 pixelCoord,
                 float linearViewZ,
+                float camDist,
+                float currWaveH,
+                float effectiveAmp,
                 float shadowFade,
-                float alphaPrimary,
+                float2 alphaPrimaryXZ,
                 float alphaGlitter,
                 float glitterWeight,
                 float ior,
                 out float3 directSpec,
                 out float3 mainLightDirWS,
                 out float3 mainLightRadiance,
-                out float mainShadow)
+                out float mainShadow,
+                out float outVsmShadow,
+                out float outWaveSelfShadow)
             {
                 directSpec = 0.0f.xxx;
                 mainLightDirWS = float3(0.35f, 0.65f, 0.67f);
                 mainLightRadiance = float3(3.2f, 3.0f, 2.7f);
-                float rawScreenShadow = saturate(_DirectionalShadowTexture.SampleLevel(sampler_LinearClamp, screenUV, 0).r);
-                mainShadow = lerp(1.0f, rawScreenShadow, shadowFade);
+                mainShadow = 1.0f;
+                outVsmShadow = 1.0f;
+                outWaveSelfShadow = 1.0f;
 
-                // 1. Directional Lights + CSM/VSM Shadow
+                // 1. Directional Lights + World-Space VSM Shadow + Giant-Wave Self-Shadow
                 VividDirectionalLightRange dirLights = VividLight::Directionals();
                 DirectionalLightData dl;
                 uint di;
@@ -450,9 +580,26 @@ Shader "VividRP/Material/Water/Ocean"
                 {
                     float3 L = SafeNormalize(dl.directionWS);
                     bool isMain = dirLights.IsMain(di);
-                    float shadow = isMain ? mainShadow : 1.0f;
+                    float shadow = 1.0f;
+                    if (isMain)
+                    {
+                        shadow = EvaluateOceanWorldAndWaveShadow(
+                            posWS,
+                            undisplacedWS,
+                            N,
+                            L,
+                            camDist,
+                            currWaveH,
+                            effectiveAmp,
+                            screenUV,
+                            shadowFade,
+                            pixelCoord,
+                            outVsmShadow,
+                            outWaveSelfShadow);
+                        mainShadow = shadow;
+                    }
                     float3 radiance = max(dl.color, 0.0f.xxx) * shadow;
-                    directSpec += EvaluateOceanDualLobeSpec(N, V, L, alphaPrimary, alphaGlitter, glitterWeight, ior) * radiance;
+                    directSpec += EvaluateOceanDualLobeSpecAniso(N, T, B, V, L, alphaPrimaryXZ, alphaGlitter, glitterWeight, ior) * radiance;
 
                     if (isMain || !capturedMain)
                     {
@@ -477,7 +624,7 @@ Shader "VividRP/Material/Water/Ocean"
                     float atten = VividPunctualLightAttenuationWithDistanceModification(pl, posWS - pl.positionWS, distances);
                     if (atten <= 0.0f)
                         continue;
-                    directSpec += EvaluateOceanDualLobeSpec(N, V, L, alphaPrimary, alphaGlitter, glitterWeight * 0.4f, ior)
+                    directSpec += EvaluateOceanDualLobeSpecAniso(N, T, B, V, L, alphaPrimaryXZ, alphaGlitter, glitterWeight * 0.4f, ior)
                                 * (max(pl.color, 0.0f.xxx) * atten);
                 }
 
@@ -485,7 +632,6 @@ Shader "VividRP/Material/Water/Ocean"
                 VividLocalLightRange areas = cluster.Areas();
                 if (areas.HasAny())
                 {
-                    float3 R = reflect(-V, N);
                     AreaLightData al;
                     [loop]
                     while (areas.NextArea(al))
@@ -499,7 +645,7 @@ Shader "VividRP/Material/Water/Ocean"
                         float atten = rcp(distSq) * saturate(1.0f - pow(centerDist / max(al.range, 1e-3f), 4.0f));
                         float solidAngle = max(al.width * max(al.height, 0.05f), 0.01f);
                         float3 radiance = max(al.color, 0.0f.xxx) * (atten * min(solidAngle, 4.0f));
-                        directSpec += EvaluateOceanDualLobeSpec(N, V, L, max(alphaPrimary, 0.03f), alphaGlitter, 0.0f, ior) * radiance;
+                        directSpec += EvaluateOceanDualLobeSpecAniso(N, T, B, V, L, max(alphaPrimaryXZ, 0.03f.xx), alphaGlitter, 0.0f, ior) * radiance;
                     }
                 }
             }
@@ -828,10 +974,14 @@ Shader "VividRP/Material/Water/Ocean"
                 }
 
                 // -----------------------------------------------------------------
-                // 2. Multi-Band Waves + Capillary Ripples + Local SWE Wake + Specular AA
+                // 2. Multi-Band Waves + Hardware Aniso Mipmaps + LEADR + Specular AA
                 // -----------------------------------------------------------------
-                // Evaluate fragment-precision multi-band ocean spectrum at undisplaced horizontal coordinates
-                VividOceanWaveSample wave = VividSampleOceanWaves(
+                // Compute undisplaced worldXZ screen derivatives uniformly before any branch for exact hardware Aniso 8x Mipmaps
+                float2 dUndisplacedXZ_dx = ddx(input.undisplacedWS.xz);
+                float2 dUndisplacedXZ_dy = ddy(input.undisplacedWS.xz);
+
+                // Evaluate fragment-precision multi-band ocean spectrum with Aniso Trilinear Mipmaps + LEADR moments
+                VividOceanWaveSample wave = VividSampleOceanWavesGrad(
                     input.undisplacedWS,
                     time,
                     camDist,
@@ -840,7 +990,8 @@ Shader "VividRP/Material/Water/Ocean"
                     _WaveChoppiness,
                     _WaveSpeed,
                     _WhitecapThreshold,
-                    true);
+                    dUndisplacedXZ_dx,
+                    dUndisplacedXZ_dy);
 
                 float capVariance;
                 float2 capSlope = VividEvaluateOceanCapillaryRipples(
@@ -899,20 +1050,24 @@ Shader "VividRP/Material/Water/Ocean"
                 float coastalDamp = lerp(0.28f, 1.0f, shoreFade) * shoalingSlopeDamp;
                 float2 totalSlope = (wave.slopeXZ + capSlope + detailSlope) * coastalDamp + localWakeSlope;
                 float3 N = SafeNormalize(float3(-totalSlope.x, 1.0f, -totalSlope.y));
+                float3 T = SafeNormalize(float3(1.0f, 0.0f, 0.0f) - N * N.x);
+                float3 B = cross(N, T);
 
-                // Horizon & screen-space Specular Anti-Aliasing (Toksvig / curvature variance -> filtered roughness)
+                // WaveWorks-grade LEADR directional slope variance + screen-space curvature Specular Anti-Aliasing
                 float3 dNdx = ddx(N);
                 float3 dNdy = ddy(N);
-                float screenCurvatureVar = clamp(max(dot(dNdx, dNdx), dot(dNdy, dNdy)) * _SpecularAAStrength, 0.0f, 0.28f);
-                float horizonDistT = smoothstep(80.0f, 1400.0f, camDist);
+                float screenCurvatureVar = clamp(max(dot(dNdx, dNdx), dot(dNdy, dNdy)) * _SpecularAAStrength, 0.0f, 0.24f);
+                float horizonDistT = smoothstep(100.0f, 1600.0f, camDist);
                 float baseRoughness = clamp(1.0f - _Smoothness, 0.015f, 0.65f);
-                float filteredAlphaSq = baseRoughness * baseRoughness
-                                      + wave.subpixelSlopeVar * 0.55f
-                                      + capVariance
-                                      + screenCurvatureVar
-                                      + horizonDistT * (_HorizonRoughness * _HorizonRoughness);
-                float effectiveRoughness = clamp(sqrt(filteredAlphaSq), baseRoughness, 0.72f);
-                float alphaPrimary = max(effectiveRoughness * effectiveRoughness, 0.0012f);
+                float isoBaseAlphaSq = baseRoughness * baseRoughness
+                                     + capVariance
+                                     + screenCurvatureVar
+                                     + horizonDistT * (_HorizonRoughness * _HorizonRoughness * 0.65f);
+                float2 leadrAlphaSqXZ = isoBaseAlphaSq.xx + wave.leadrSlopeVarXZ * 0.72f;
+                float2 effectiveRoughXZ = clamp(sqrt(leadrAlphaSqXZ), baseRoughness.xx, 0.72f.xx);
+                float effectiveRoughness = 0.5f * (effectiveRoughXZ.x + effectiveRoughXZ.y);
+                float2 alphaPrimaryXZ = max(effectiveRoughXZ * effectiveRoughXZ, 0.0012f.xx);
+                float alphaPrimary = 0.5f * (alphaPrimaryXZ.x + alphaPrimaryXZ.y);
                 float alphaGlitter = max(_GlitterRoughness * _GlitterRoughness, alphaPrimary * 2.5f);
                 float NdotV = max(dot(N, V), 1e-4f);
 
@@ -923,12 +1078,12 @@ Shader "VividRP/Material/Water/Ocean"
                 if (debugMode == 2u)
                     return float4(VividApplyPreExposure(N * 0.5f + 0.5f), 1.0f);
                 if (debugMode == 5u)
-                    return float4(VividApplyPreExposure(float3(effectiveRoughness, sqrt(screenCurvatureVar), horizonDistT)), 1.0f);
+                    return float4(VividApplyPreExposure(float3(effectiveRoughXZ.x, effectiveRoughXZ.y, sqrt(screenCurvatureVar))), 1.0f);
                 if (debugMode == 7u)
                     return float4(VividApplyPreExposure(saturate(input.waveHeight / max(1.5f * _WaveHeightScale, 0.25f) * 0.5f + 0.5f).xxx), 1.0f);
 
                 // -----------------------------------------------------------------
-                // 3. Direct Lighting, Dual-Lobe Sun Glint & Sky Ambient
+                // 3. Direct Lighting, Dual-Lobe Aniso LEADR Sun Glint & World Shadow
                 // -----------------------------------------------------------------
                 float stormIntensity = clamp(max(_StormFoamIntensity, _VividOceanStormParams.x), 0.0f, 1.5f);
                 float storm01 = saturate(stormIntensity);
@@ -936,7 +1091,7 @@ Shader "VividRP/Material/Water/Ocean"
                 // Under heavy overcast storm clouds, the solar disc is diffused rather than a razor-sharp
                 // mirror glint highway: broaden the direct specular lobe and dampen glitter cleanly
                 // (zero change when storm01 == 0!).
-                float specAlphaPrimary = lerp(alphaPrimary, max(alphaPrimary, 0.068f), storm01);
+                float2 specAlphaPrimaryXZ = lerp(alphaPrimaryXZ, max(alphaPrimaryXZ, 0.068f.xx), storm01);
                 float specAlphaGlitter = lerp(alphaGlitter, max(alphaGlitter, 0.26f), storm01);
                 float specGlitterWeight = _GlitterStrength * lerp(1.0f, 0.06f, storm01);
 
@@ -945,26 +1100,37 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 mainLightDirWS;
                 float3 mainLightRadiance;
                 float mainShadow;
-                // Screen-space directional shadow comes from the opaque seabed depth buffer:
-                // only trust it where the water surface is physically close to the opaque seabed/shoreline (< 0.8m)
-                // so submerged cliff faces meters below the water NEVER project polygon shadow acne onto floating foam!
+                float vsmWorldShadow;
+                float waveSelfShadow;
+                float effectiveWaveAmp = max(_WaveHeightScale * windAmpBoost * max(_VividOceanStormParams.z, 1.0f), 0.25f);
                 float shadowFade = smoothstep(0.08f, 0.62f, shallowBlend) * exp(-verticalDepth * 1.45f);
                 EvaluateOceanDirectLighting(
                     input.positionWS,
+                    input.undisplacedWS,
                     N,
+                    T,
+                    B,
                     V,
                     screenUV,
                     pixelCoord,
                     frontViewZ,
+                    camDist,
+                    wave.displacementWS.y,
+                    effectiveWaveAmp,
                     shadowFade,
-                    specAlphaPrimary,
+                    specAlphaPrimaryXZ,
                     specAlphaGlitter,
                     specGlitterWeight,
                     ior,
                     directSpec,
                     mainLightDirWS,
                     mainLightRadiance,
-                    mainShadow);
+                    mainShadow,
+                    vsmWorldShadow,
+                    waveSelfShadow);
+
+                if (debugMode == 8u)
+                    return float4(VividApplyPreExposure(float3(vsmWorldShadow, waveSelfShadow, saturate(wave.subpixelSlopeVar * 2.5f))), 1.0f);
 
                 float3 skyAmbient = EvaluateOceanSkyEnvironment(float3(0.0f, 1.0f, 0.0f), 0.92f, mainLightDirWS, mainLightRadiance);
                 float sunElevation = saturate(mainLightDirWS.y * 2.6f + 0.08f);

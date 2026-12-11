@@ -534,7 +534,20 @@ Shader "VividRP/Material/Water/Ocean"
             //                        RGB = staggered activation ramps, A = subsurface veil
             //   - Driven by world-space 2D JFA shore field (shoreHorizDist, shoreNormalXZ)
             //     for 100% view-independent coastal surf with dual-phase flow advection.
+            //   - Coverage is produced by threshold EROSION of the ramp-weighted pattern: strands thin
+            //     and break apart toward open water instead of dimming into grey scribbles.
             // =========================================================================
+
+            // Average RGB of the default generated mask (OceanShoreFoamTextureGenerator); used as the
+            // histogram pivot for the contrast-preserving dual-phase flow blend.
+            static const float3 kShoreFoamMaskMean = float3(0.076f, 0.203f, 0.641f);
+
+            // Single source of truth for the shore-surf evaluation radius (caller gate + apron clamp)
+            float OceanShoreFoamMaxZone()
+            {
+                return max(_ShoreSurfDepth * 8.5f, 8.8f);
+            }
+
             VividOceanShoreSurfSample EvaluateOceanShoreSurfMultiRamp(
                 float2 worldXZ,
                 float2 dWorldXZ_dx,
@@ -563,18 +576,28 @@ Shader "VividRP/Material/Water/Ocean"
                 float tileScale = max(_ShoreFoamTileScale, 0.015f);
                 float flowSpeed = max(_ShoreFoamFlowSpeed, 0.0f);
 
-                // 1. Coarse organic coastal breakup tap (breaks uniform concentric rings into natural bays & tongues)
+                // 1. Two-scale organic coastal breakup (coarse bays ~20 m + rotated meso lobes ~6 m).
+                //    The generated A channel is already high-contrast (mean ~0.49, std ~0.27); the blend of two
+                //    taps loses some variance, so re-center and expand it slightly so the apron reach varies
+                //    enough to never collapse into a concentric disc around the rock.
                 float macroScale = tileScale * 0.34f;
                 float2 macroUV = worldXZ * macroScale - windDir * (time * flowSpeed * 0.10f);
                 float4 macroSample = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, macroUV, dWorldXZ_dx * macroScale, dWorldXZ_dy * macroScale);
-                float organicBreakup = macroSample.a;
+                const float2x2 kMesoRot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+                float mesoScale = tileScale * 0.92f;
+                float2 mesoUV = mul(kMesoRot, worldXZ) * mesoScale + float2(0.29f, 0.71f) + windDir * (time * flowSpeed * 0.06f);
+                float mesoA = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, mesoUV,
+                    mul(kMesoRot, dWorldXZ_dx) * mesoScale, mul(kMesoRot, dWorldXZ_dy) * mesoScale).a;
+                float organicBreakup = saturate((macroSample.a * 0.62f + mesoA * 0.38f - 0.487f) * 1.3f + 0.5f);
 
                 // Directional windward exposure: wave-facing cliff walls build a wider foam apron;
                 // sheltered leeward flanks recede into sparse R/G drifting lace with no solid white pancake.
                 float windAlign = dot(-nShore, windDir);
                 float windward01 = saturate(windAlign * 0.5f + 0.5f);
                 float windwardFactor = lerp(0.45f, 1.32f, windward01);
-                float maxReach = max(_ShoreSurfDepth * 5.6f, 5.4f) * windwardFactor * lerp(0.62f, 1.42f, organicBreakup);
+                float maxReach = max(_ShoreSurfDepth * 5.6f, 5.4f) * windwardFactor * lerp(0.42f, 1.48f, organicBreakup);
+                // Keep the whole apron (incl. warp) inside the caller's shore zone so it never hard-clips into a circle
+                maxReach = min(maxReach, OceanShoreFoamMaxZone() * 0.84f);
 
                 if (shoreHorizDist > maxReach * 1.18f && verticalDepth > _ShoreSurfDepth * 1.45f)
                     return result;
@@ -587,7 +610,7 @@ Shader "VividRP/Material/Water/Ocean"
                 //    Concave pow(..., 1.55) keeps 75%+ of the apron in the crisp lacy G/R zone while reserving
                 //    dense B froth strictly for narrow irregular impact pockets right against the rock!
                 float linearDistGrad = saturate(1.0f - shoreHorizDist / max(maxReach, 0.5f));
-                float baseDistGrad = pow(linearDistGrad, 1.55f);
+                float baseDistGrad = pow(linearDistGrad, 1.40f);
                 float shallowDepthGrad = smoothstep(max(_ShoreSurfDepth * 1.15f, 0.30f), 0.0f, verticalDepth) * 0.28f;
                 float baseMask = max(baseDistGrad, shallowDepthGrad);
 
@@ -600,13 +623,14 @@ Shader "VividRP/Material/Water/Ocean"
                 float surfLine = exp(-pow((linearDistGrad - (0.58f + swashWave * 0.08f)) / 0.10f, 2.0f)) * 0.14f * smoothstep(0.20f, 0.85f, windward01);
 
                 // Narrow irregular impact froth collar strictly on windward cliff faces (broken by organicBreakup)
-                float impactCollar = smoothstep(0.75f, 0.05f, shoreHorizDist)
-                    * smoothstep(0.25f, 0.85f, windward01)
-                    * lerp(0.10f, 0.26f, organicBreakup);
+                float impactCollar = smoothstep(1.10f, 0.05f, shoreHorizDist)
+                    * lerp(0.35f, 1.0f, smoothstep(0.25f, 0.85f, windward01))
+                    * lerp(0.16f, 0.38f, organicBreakup);
 
                 float rawAmount = saturate(baseMask + organicWarp + swashSurge + surfLine + impactCollar);
                 // Scale before the Multi-Ramp lookup so intensity recedes naturally: Dense(B) -> Lace(G) -> Wisps(R)!
-                float foamAmount = saturate(rawAmount * saturate(_ShoreSurfIntensity * 0.88f));
+                // (x1.15 lets default intensities (~0.9) still reach the dense B froth band at the rock contact.)
+                float foamAmount = saturate(rawAmount * _ShoreSurfIntensity * 1.15f);
                 if (foamAmount <= 0.02f)
                     return result;
 
@@ -615,7 +639,8 @@ Shader "VividRP/Material/Water/Ocean"
 
                 // 4. Dual-phase flow advection along shore normal + tangential flank shear + wind drift (2 taps total)
                 //    Zero static sliding, continuous outward expansion & shearing around sea stacks!
-                float flankSign = (dot(tShore, windDir) >= 0.0f) ? 1.0f : -1.0f;
+                // Smooth signed flank shear (a hard sign() flip leaves a straight UV seam through the apron)
+                float flankSign = clamp(dot(tShore, windDir) * 4.0f, -1.0f, 1.0f);
                 float nearRock = smoothstep(0.35f, 0.92f, baseDistGrad);
                 float2 rawFlow = nShore * lerp(0.35f, 0.78f, nearRock)
                                + tShore * (flankSign * lerp(0.55f, 0.32f, nearRock))
@@ -639,28 +664,54 @@ Shader "VividRP/Material/Water/Ocean"
 
                 float4 mask0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, uvDx, uvDy);
                 float4 mask1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, uvDx, uvDy);
-                float4 foamMask = lerp(mask0, mask1, phaseBlend);
 
-                // 5. Core Assassin's Creed III Multi-Ramp combination:
-                //    dot(ramp.rgb, foamMask.rgb) = R_ramp * Wisps + G_ramp * LaceWeb + B_ramp * DenseFroth
-                float combinedRaw = dot(ramp.rgb, foamMask.rgb);
+                // 5. Normalized AC3 Multi-Ramp pattern: ramp RGB acts as per-layer weights, so the pattern stays in
+                //    [0, 1] in every zone (R wisps outside -> G lace mid-apron -> B froth at impact).
+                float3 layerW = ramp.rgb / max(ramp.r + ramp.g + ramp.b, 1e-3f);
+                float p0 = dot(layerW, mask0.rgb);
+                float p1 = dot(layerW, mask1.rgb);
+
+                // Contrast-preserving dual-phase blend: a sharpened cross-fade window (40% of the cycle) plus
+                // variance re-normalization around the layer mean, so two uncorrelated lace webs never average
+                // into a doubled, low-contrast scribble while both phases are visible.
+                float w1 = smoothstep(0.30f, 0.70f, phaseBlend);
+                float w0 = 1.0f - w1;
+                float patternMean = dot(layerW, kShoreFoamMaskMean);
+                float pattern = patternMean + (p0 * w0 + p1 * w1 - patternMean) * rsqrt(max(w0 * w0 + w1 * w1, 0.5f));
+                float relief01 = mask0.a * w0 + mask1.a * w1;
+
+                // 6. Threshold erosion: dense near the rock (only pores stay open), progressively thinner
+                //    strands toward open water that break into isolated wisps instead of fading to grey.
                 float contrast = max(_ShoreFoamContrast, 0.35f);
-                float surfaceFoam = saturate(smoothstep(0.10f, 0.96f / contrast, combinedRaw));
+                // Small floor keeps a few dark bubble pores open even in the densest impact froth.
+                float erodeThreshold = 0.70f * pow(1.0f - foamAmount, 1.6f) + 0.06f;
+                float softness = (0.22f / contrast) * lerp(1.0f, 2.2f, saturate(camDist / 90.0f));
+                float edge = saturate((pattern - erodeThreshold) / softness);
+                // Outer wisps are thin, wet and partly translucent; only the inner apron reaches full opacity.
+                float outerOpacity = lerp(0.55f, 1.0f, smoothstep(0.10f, 0.55f, foamAmount));
+                float surfaceFoam = edge * edge * (3.0f - 2.0f * edge) * smoothstep(0.02f, 0.12f, foamAmount) * outerOpacity;
 
-                // Layer-aware thickness & 3D relief for Ocean.shader's separate matte foam PBR:
-                //   - Dense B froth = thick opaque matte foam piles (0.85..1.0)
-                //   - Medium G lace = crisp webbed foam ridges (0.50..0.72)
-                //   - Outer R wisps = wet airy translucent filaments (0.20..0.38)
-                float layerWeightSum = max(combinedRaw, 1e-4f);
-                float denseShare = (ramp.b * foamMask.b) / layerWeightSum;
-                float laceShare  = (ramp.g * foamMask.g) / layerWeightSum;
-                float foamThickness = saturate(0.24f + laceShare * 0.42f + denseShare * 0.72f) * surfaceFoam;
-                float foamRelief = saturate(surfaceFoam * (0.45f + 0.55f * foamMask.a) * (0.55f + 0.45f * denseShare));
+                // Thickness/relief grow with depth inside a strand (soft core) rather than with its hard edge,
+                // so the foam normal sees rounded piles instead of 1-pixel crinkle rims.
+                float coreDensity = saturate((pattern - erodeThreshold) / max(softness * 3.0f, 1e-3f));
+                float impactDense = smoothstep(0.55f, 1.0f, foamAmount);
+                float foamThickness = saturate(0.20f + coreDensity * 0.45f + impactDense * 0.40f) * surfaceFoam;
+                float foamRelief = saturate(coreDensity * (0.55f + 0.45f * relief01)) * surfaceFoam;
 
-                result.surfaceFoam = saturate(surfaceFoam * contactAlpha * distFade);
-                result.foamThickness = saturate(foamThickness * contactAlpha * distFade);
-                result.foamRelief = saturate(foamRelief * contactAlpha * distFade);
-                result.subsurfaceVeil = saturate(ramp.a * lerp(0.45f, 1.0f, foamMask.a) * contactAlpha * distFade);
+                // 7. Blurred foam density (coarse-mip taps) drives the aerated bubble cloud, so the turquoise veil
+                //    hugs the dense foam body instead of glowing as a uniform disc under the whole apron.
+                float2 blurDx = float2(max(length(uvDx) * 10.0f, 0.035f), 0.0f);
+                float2 blurDy = float2(0.0f, max(length(uvDy) * 10.0f, 0.035f));
+                float3 blur0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, blurDx, blurDy).rgb;
+                float3 blur1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, blurDx, blurDy).rgb;
+                float blurPattern = dot(layerW, blur0 * w0 + blur1 * w1);
+                float veilDensity = saturate((blurPattern - erodeThreshold * 0.55f) / 0.30f);
+
+                float fade = contactAlpha * distFade;
+                result.surfaceFoam = saturate(surfaceFoam * fade);
+                result.foamThickness = saturate(foamThickness * fade);
+                result.foamRelief = saturate(foamRelief * fade);
+                result.subsurfaceVeil = saturate(ramp.a * lerp(0.20f, 1.0f, veilDensity) * smoothstep(0.12f, 0.70f, foamAmount) * fade);
                 return result;
             }
 
@@ -1149,7 +1200,7 @@ Shader "VividRP/Material/Water/Ocean"
                 // 6. Coastal Shore Surf & High-Crest Boiling Whitecap Evaluation
                 // -----------------------------------------------------------------
                 float distFoamFade = 1.0f - smoothstep(180.0f, 950.0f, camDist);
-                float shoreMaxZone = max(_ShoreSurfDepth * 8.5f, 8.8f);
+                float shoreMaxZone = OceanShoreFoamMaxZone();
                 bool needShoreSurf = _ShoreSurfDepth > 1e-3f
                     && _ShoreSurfIntensity > 1e-3f
                     && (hasWorldShoreField || hasOpaqueGround)
@@ -1362,7 +1413,9 @@ Shader "VividRP/Material/Water/Ocean"
 
                     // Distinct foam normal: combines macro wave normal + clamped 3D clump/pore-rim height relief +
                     // world-space granular micro-bubble bump (smooth sculpted wave-draped foam in storm mode!)
-                    float bumpStrength = saturate(1.0f - camDist * 0.011f) * lerp(2.45f, 1.35f, storm01);
+                    // Calm-sea relief bump is kept moderate: strong derivative normals turn thin foam strands into
+                    // glossy "crumpled foil" glints instead of soft porous foam.
+                    float bumpStrength = saturate(1.0f - camDist * 0.011f) * lerp(1.15f, 1.35f, storm01);
                     float2 foamBumpXZ = lerp(input.positionWS.xz, input.undisplacedWS.xz, storm01 * 0.85f);
                     float3 bubbleGrad = (nearFoamDetail > 1e-3f)
                         ? VividOceanGradNoise2D(foamBumpXZ * (_FoamScale * 6.5f) - windDir * (time * 0.22f))
@@ -1374,9 +1427,9 @@ Shader "VividRP/Material/Water/Ocean"
                         - camUp * (dFoamDy * bumpStrength)
                         + microBubbleN);
 
-                    // Distinct foam roughness: matte porous foam piles (0.80..0.84) vs wet translucent thin filaments (0.44),
+                    // Distinct foam roughness: matte porous foam piles (0.80..0.84) vs wet thin filaments (0.58),
                     // contrasting sharply against liquid ocean water's mirror-like roughness (0.03..0.08).
-                    float foamRoughness = lerp(0.44f, lerp(0.80f, 0.85f, storm01), foamThickness);
+                    float foamRoughness = lerp(0.58f, lerp(0.80f, 0.85f, storm01), foamThickness);
                     float foamAlpha = max(foamRoughness * foamRoughness, 0.16f);
 
                     // Broad rough GGX sun specular sheen on porous foam micro-bubbles

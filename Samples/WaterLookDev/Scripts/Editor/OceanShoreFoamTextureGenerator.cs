@@ -9,10 +9,10 @@ namespace VividRP.Samples.WaterLookDev.Editor
     /// <summary>
     /// Generates seamless tileable Assassin's Creed III style Multi-Ramp coastal foam textures:
     ///   - <c>OceanShoreFoam_MultiRampMask.png</c> (512x512 Linear RGBA8, Repeat):
-    ///       R = sparse wispy outer tendrils (~12% coverage)
-    ///       G = medium interconnected lacy cellular web (~36% coverage)
+    ///       R = sparse outer wisps: broken fragments of the primary foam-cell walls + drifting flecks (~10% coverage)
+    ///       G = interconnected polygonal foam lace with mixed cell sizes and torn gaps (~30% coverage)
     ///       B = dense boiling frothy impact foam (~78% coverage)
-    ///       A = low-frequency organic shoreline breakup & height relief
+    ///       A = high-contrast low-frequency organic shoreline breakup & height relief
     ///   - <c>OceanShoreFoam_MultiRampLUT.png</c> (256x8 Linear RGBA8, Clamp):
     ///       U = coastal foamAmount [0..1]
     ///       R = outer wisps activation ramp
@@ -85,41 +85,56 @@ namespace VividRP.Samples.WaterLookDev.Editor
                 {
                     float u = (x + 0.5f) * invSize;
 
-                    // Divergence-free periodic curl warp so cellular ridges twist & stretch like real turbulent surf
-                    PeriodicCurlWarp(u, v, 3, 17u, out float cu1, out float cv1);
-                    PeriodicCurlWarp(u, v, 7, 53u, out float cu2, out float cv2);
-                    float wu = cu1 * 0.068f + cu2 * 0.022f;
-                    float wv = cv1 * 0.068f + cv2 * 0.022f;
+                    // Gentle, LOW-frequency curl warp only: cells stay organic and slightly sheared, but the warp
+                    // period is several cells wide, so walls never twist into curly scribbles.
+                    PeriodicCurlWarp(u, v, 2, 17u, out float cu1, out float cv1);
+                    PeriodicCurlWarp(u, v, 4, 53u, out float cu2, out float cv2);
+                    float wu = cu1 * 0.034f + cu2 * 0.008f;
+                    float wv = cv1 * 0.034f + cv2 * 0.008f;
 
                     // --- Channel A: Seamless low-frequency organic shoreline breakup & height relief ---
-                    float breakupA = Clamp01(PeriodicFbm(u, v, 3, 4, 901u));
+                    // Raw fBm has std ~0.10; remap ~+/-2 sigma to [0, 1] for a high-contrast (but unclipped) breakup mask.
+                    float breakupRaw = Clamp01(PeriodicFbm(u, v, 3, 4, 901u));
+                    float breakupA = SmoothStep(0.22f, 0.70f, breakupRaw);
 
-                    // --- Channel R: Sparse outer wispy tendrils (AC3 top thumbnail: ~10-15% crisp white veins on black) ---
-                    float ru = u + wu * 1.25f;
-                    float rv = v + wv * 1.25f;
-                    PeriodicVoronoi(ru, rv, 5, 111u, out _, out float rf2a, out float rf1a);
-                    PeriodicVoronoi(ru + 0.19f, rv + 0.37f, 11, 223u, out _, out float rf2b, out float rf1b);
-                    float ridgeCoarse = SmoothStep(0.105f, 0.012f, rf2a - rf1a);
-                    float ridgeBranch = SmoothStep(0.085f, 0.010f, rf2b - rf1b) * 0.85f;
-                    float wispPatch = SmoothStep(0.40f, 0.74f, PeriodicFbm(u + wu * 0.45f, v + wv * 0.45f, 3, 3, 307u));
-                    float wispErode = SmoothStep(0.30f, 0.72f, PeriodicFbm(ru, rv, 8, 2, 409u));
-                    float rRaw = MathF.Max(ridgeCoarse, ridgeBranch * wispErode) * wispPatch;
-                    float rVal = Clamp01(SmoothStep(0.18f, 0.76f, rRaw));
+                    // --- Shared polygonal foam-cell network (R and G reuse the same primary cells, so the outer
+                    //     wisps are literally fragments of the lace that fills in toward the rock) ---
+                    // A tiny cell-scale wobble keeps walls from looking like straight cracked-glass Voronoi edges.
+                    PeriodicCurlWarp(u, v, 12, 211u, out float cu3, out float cv3);
+                    float gu = u + wu + cu3 * 0.0045f;
+                    float gv = v + wv + cv3 * 0.0045f;
+                    PeriodicVoronoi3(gu, gv, 9, 503u, out float gf3a, out float gf2a, out float gf1a);
+                    PeriodicVoronoi(gu + 0.31f, gv + 0.13f, 19, 617u, out _, out float gf2b, out float gf1b);
+                    PeriodicVoronoi(gu + 0.53f, gv + 0.71f, 40, 733u, out _, out float gf2c, out float gf1c);
+                    float edgeA = gf2a - gf1a;
+                    float edgeB = gf2b - gf1b;
+                    float edgeC = gf2c - gf1c;
+                    // Plateau-border nodes: where three cells meet (F3 ~ F1) foam walls swell into small clumps
+                    float nodeA = SmoothStep(0.20f, 0.05f, gf3a - gf1a);
 
-                    // --- Channel G: Medium interconnected lacy cellular web (AC3 middle thumbnail: ~32-40% white lace) ---
-                    float gu = u + wu * 0.88f;
-                    float gv = v + wv * 0.88f;
-                    PeriodicVoronoi(gu, gv, 7, 503u, out _, out float gf2a, out float gf1a);
-                    PeriodicVoronoi(gu + 0.31f, gv + 0.13f, 15, 617u, out _, out float gf2b, out float gf1b);
-                    PeriodicVoronoi(gu + 0.53f, gv + 0.71f, 30, 733u, out _, out float gf2c, out float gf1c);
+                    // --- Channel R: Sparse outer wisps (~10% coverage): broken fragments of the primary cell walls;
+                    //     where walls erode away the swollen junction nodes survive as drifting foam flecks ---
+                    float rWall = SmoothStep(0.10f, 0.012f, edgeA);
+                    float rErode = SmoothStep(0.36f, 0.54f, PeriodicFbm(gu, gv, 10, 2, 409u));
+                    float rNodes = nodeA * SmoothStep(0.30f, 0.50f, PeriodicFbm(gu + 0.23f, gv + 0.59f, 14, 2, 1511u)) * 0.9f;
+                    float rPatch = SmoothStep(0.40f, 0.64f, PeriodicFbm(u + wu * 0.5f, v + wv * 0.5f, 3, 3, 307u));
+                    float rVal = Clamp01(MathF.Max(rWall * rErode, rNodes) * rPatch);
 
-                    float strandThick = Lerp(0.10f, 0.175f, breakupA);
-                    float webPrimary = SmoothStep(strandThick, 0.016f, gf2a - gf1a);
-                    float webSecondary = SmoothStep(strandThick * 0.86f, 0.014f, gf2b - gf1b) * 0.84f;
-                    float webFine = SmoothStep(0.11f, 0.012f, gf2c - gf1c) * 0.55f * SmoothStep(0.32f, 0.68f, breakupA);
-                    float webVoid = SmoothStep(0.20f, 0.44f, PeriodicFbm(u + wu * 0.35f, v + wv * 0.35f, 4, 3, 821u));
-                    float gRaw = MathF.Max(webPrimary, MathF.Max(webSecondary, webFine)) * Lerp(0.42f, 1.0f, webVoid);
-                    float gVal = Clamp01(SmoothStep(0.14f, 0.82f, gRaw + rVal * 0.22f));
+                    // --- Channel G: Interconnected polygonal foam lace (~25% coverage) ---
+                    //   * primary cell walls with noise-varied thickness and swollen junction nodes
+                    //   * secondary subdivision only inside part of the cells -> mixed large/small bubbles
+                    //   * fine micro-bubble lace only where breakup is dense
+                    //   * occasional wall gaps so the network reads as torn lace, not a perfect grid
+                    float thickN = PeriodicFbm(gu + 0.71f, gv + 0.29f, 6, 3, 811u);
+                    float primaryThick = Lerp(0.10f, 0.22f, thickN) * Lerp(0.85f, 1.15f, breakupA);
+                    float primaryWall = MathF.Max(SmoothStep(primaryThick, 0.014f, edgeA), nodeA);
+                    float subdivMask = SmoothStep(0.40f, 0.60f, PeriodicFbm(gu, gv, 5, 2, 907u));
+                    float secondaryWall = SmoothStep(0.12f, 0.012f, edgeB) * 0.85f * subdivMask;
+                    float fineWall = SmoothStep(0.14f, 0.016f, edgeC) * 0.42f * subdivMask * SmoothStep(0.45f, 0.85f, breakupA);
+                    float wallKeep = SmoothStep(0.32f, 0.46f, PeriodicFbm(gu + 0.17f, gv + 0.41f, 12, 2, 1009u));
+                    float webVoid = SmoothStep(0.24f, 0.48f, PeriodicFbm(u + wu * 0.5f, v + wv * 0.5f, 4, 3, 821u));
+                    float gRaw = MathF.Max(primaryWall * Lerp(0.55f, 1.0f, wallKeep), MathF.Max(secondaryWall, fineWall) * wallKeep);
+                    float gVal = Clamp01(MathF.Max(gRaw * Lerp(0.45f, 1.0f, webVoid), rVal * 0.9f));
 
                     // --- Channel B: Dense boiling frothy impact foam (mottled bubbly clusters with dark micro-pores) ---
                     float bu = u + wu * 0.45f;
@@ -135,7 +150,7 @@ namespace VividRP.Samples.WaterLookDev.Editor
                     float cavityMask = SmoothStep(0.38f, 0.78f, PeriodicFbm(bu, bv, 9, 2, 1423u));
                     float microPores = SmoothStep(0.26f, 0.04f, bf1b) * 0.50f * cavityMask
                                      + SmoothStep(0.22f, 0.03f, bf1c) * 0.32f;
-                    float bVal = Clamp01((frothBody + bubbleWalls - microPores) * Lerp(0.68f, 1.06f, breakupA));
+                    float bVal = Clamp01((frothBody + bubbleWalls - microPores) * Lerp(0.68f, 1.06f, breakupRaw));
 
                     pixels[rowOffset + x] = new Color32(
                         (byte)Mathf.RoundToInt(rVal * 255.0f),
@@ -263,6 +278,60 @@ namespace VividRP.Samples.WaterLookDev.Editor
             f1 = best1;
             f2 = best2;
             cellId = bestId;
+        }
+
+        // Periodic Voronoi returning the three nearest feature distances (F3 locates triple-cell junctions).
+        private static void PeriodicVoronoi3(
+            float u,
+            float v,
+            int period,
+            uint seed,
+            out float f3,
+            out float f2,
+            out float f1)
+        {
+            float px = Wrap01(u) * period;
+            float py = Wrap01(v) * period;
+            int ix = (int)MathF.Floor(px);
+            int iy = (int)MathF.Floor(py);
+            float fx = px - ix;
+            float fy = py - iy;
+
+            float best1 = 8.0f;
+            float best2 = 8.0f;
+            float best3 = 8.0f;
+
+            for (int oy = -1; oy <= 1; oy++)
+            {
+                int cy = Mod(iy + oy, period);
+                for (int ox = -1; ox <= 1; ox++)
+                {
+                    int cx = Mod(ix + ox, period);
+                    Hash2(cx, cy, seed, out float rx, out float ry);
+                    float dx = ox + (0.10f + 0.80f * rx) - fx;
+                    float dy = oy + (0.10f + 0.80f * ry) - fy;
+                    float d = MathF.Sqrt(dx * dx + dy * dy);
+                    if (d < best1)
+                    {
+                        best3 = best2;
+                        best2 = best1;
+                        best1 = d;
+                    }
+                    else if (d < best2)
+                    {
+                        best3 = best2;
+                        best2 = d;
+                    }
+                    else if (d < best3)
+                    {
+                        best3 = d;
+                    }
+                }
+            }
+
+            f1 = best1;
+            f2 = best2;
+            f3 = best3;
         }
 
         private static void PeriodicCurlWarp(float u, float v, int basePeriod, uint seed, out float wu, out float wv)

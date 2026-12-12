@@ -76,6 +76,7 @@ namespace VividRP.Runtime
         public const string ClusteredLightGridName = "Vivid.Frame.ClusteredLightGrid";
         public const string ClusteredDecalGridName = "Vivid.Frame.ClusteredDecalGrid";
         public const string VirtualShadowMapLocalMaskName = "Vivid.Frame.VirtualShadowMapLocalMask";
+        public const string ToonBangDepthName = "Vivid.Frame.ToonBangDepth";
 
         public static readonly FrameResourceSlotId SubstrateClosureBuffer =
             FrameResourceSlotId.Create(SubstrateClosureBufferName);
@@ -100,6 +101,9 @@ namespace VividRP.Runtime
 
         public static readonly FrameResourceSlotId OpaqueDepthTexture =
             FrameResourceSlotId.Create(OpaqueDepthTextureName);
+
+        public static readonly FrameResourceSlotId ToonBangDepth =
+            FrameResourceSlotId.Create(ToonBangDepthName);
     }
 
     /// <summary>

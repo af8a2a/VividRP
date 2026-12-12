@@ -1,0 +1,325 @@
+#ifndef VIVIDRP_TOON_SKIN_FORWARD_INCLUDED
+#define VIVIDRP_TOON_SKIN_FORWARD_INCLUDED
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonLighting.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonBangShadow.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Texture.hlsl"
+
+struct ToonSkinAttributes
+{
+    float3 positionOS : POSITION;
+    float3 normalOS   : NORMAL;
+    float4 tangentOS  : TANGENT;
+    float2 uv0        : TEXCOORD0;
+    float2 uv1        : TEXCOORD1;
+    float4 color      : COLOR;
+    UNITY_VERTEX_INPUT_INSTANCE_ID
+};
+
+struct ToonSkinVaryings
+{
+    float4 positionCS : SV_POSITION;
+    float3 positionWS : TEXCOORD0;
+    float3 normalWS   : TEXCOORD1;
+    float4 tangentWS  : TEXCOORD2;
+    float4 uv01       : TEXCOORD3;
+    float4 color      : TEXCOORD4;
+    UNITY_VERTEX_INPUT_INSTANCE_ID
+    UNITY_VERTEX_OUTPUT_STEREO
+};
+
+ToonSkinVaryings VertToonSkin(ToonSkinAttributes input)
+{
+    ToonSkinVaryings o = (ToonSkinVaryings)0;
+    UNITY_SETUP_INSTANCE_ID(input);
+    UNITY_TRANSFER_INSTANCE_ID(input, o);
+    UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+
+#if defined(CHAR_FACE_SHADOW_PASS)
+    // ToonSkin covers two material types. Only face materials receive the shadow.
+    if (_ToonSkinMode >= 0.5f)
+    {
+        o.positionCS = float4(2, 2, 2, 1);
+        return o;
+    }
+#endif
+    o.positionWS = TransformObjectToWorld(input.positionOS);
+    o.positionCS = TransformWorldToHClip(o.positionWS);
+#if defined(CHAR_FACE_SHADOW_PASS)
+    o.positionCS.z += 1e-7;
+#endif
+    o.normalWS = TransformObjectToWorldNormal(input.normalOS);
+    o.tangentWS = float4(
+        TransformObjectToWorldDir(input.tangentOS.xyz),
+        input.tangentOS.w * GetOddNegativeScale());
+    o.uv01.xy = input.uv0 * _BaseMap_ST.xy + _BaseMap_ST.zw;
+    o.uv01.zw = input.uv1;
+    o.color = input.color;
+    return o;
+}
+
+float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FACE_SEMANTIC) : SV_Target
+{
+    UNITY_SETUP_INSTANCE_ID(input);
+    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+    VividToonSetupPerObject();
+
+    float2 uv = input.uv01.xy;
+    float4 baseSample = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, uv) * _BaseColor;
+#if defined(_ALPHATEST_ON)
+    clip(baseSample.a - _Cutoff);
+#else
+    if (_AlphaClip > 0.5f)
+        clip(baseSample.a - _Cutoff);
+#endif
+
+    float skinRoughness = clamp(_Roughness, 0.15f, 0.95f);
+    float skinMetallic = 0.0f;
+    float rmoAO = 1.0f;
+    float rmoAlphaMask = 1.0f;
+#if defined(_RMOMAP)
+    float4 rmoSample = SAMPLE_TEXTURE2D(_RMOMap, sampler_RMOMap, uv);
+    VividToonRMOData rmo = VividToonUnpackRMO(
+        rmoSample,
+        _RoughnessRemapMin, _RoughnessRemapMax,
+        _MetallicRemapMin, _MetallicRemapMax,
+        _AORemapMin, _AORemapMax);
+    skinRoughness = rmo.perceptualRoughness;
+    skinMetallic = rmo.metallic;
+    rmoAO = rmo.occlusion;
+    if (_UseRmoAlphaMask > 0.5f)
+        rmoAlphaMask = rmo.alphaMask;
+#endif
+
+    float faceSign = IS_FRONT_VFACE(frontFace, 1.0f, -1.0f);
+    float3 geomN = SafeNormalize(input.normalWS) * faceSign;
+    float3 geomT = SafeNormalize(input.tangentWS.xyz);
+    float3 geomB = SafeNormalize(cross(geomN, geomT) * input.tangentWS.w);
+
+    float3 N = geomN;
+#if defined(_TOONSKINMODE_BODY)
+    float3 normalTS = UnpackNormalScale(SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, uv), _BumpScale);
+    if (_DetailNormalScale > 1e-4f)
+    {
+        float detailMask = (_DetailNormalMaskMode > 0.5f) ? saturate(1.0f - rmoAlphaMask) : 1.0f;
+        float effDetailScale = _DetailNormalScale * detailMask;
+        if (effDetailScale > 1e-4f)
+        {
+            float3 detailTS = UnpackNormalScale(
+                SAMPLE_TEXTURE2D(_DetailNormalMap, sampler_DetailNormalMap, uv * _DetailNormalTiling),
+                effDetailScale);
+            normalTS = VividToonBlendDetailNormalTS(normalTS, detailTS);
+        }
+    }
+    N = SafeNormalize(geomT * normalTS.x + geomB * normalTS.y + geomN * normalTS.z);
+#endif
+    float3 V = SafeNormalize(GetWorldSpaceCameraViewDir(input.positionWS));
+
+    // Skin mask: R = Blush mask, G = Lip / Skin specular mask, B = Intrinsic AO, A = Rim mask.
+    // When _UseSkinMask is disabled, default safely to (0 blush, 0 lipSpec, 1 AO, 1 Rim) so unassigned white maps never stamp nose spots.
+    float4 skinMask = float4(0.0f, 0.0f, 1.0f, 1.0f);
+#if defined(_USE_SKIN_MASK)
+    skinMask = SAMPLE_TEXTURE2D(_SkinMaskMap, sampler_SkinMaskMap, uv);
+#else
+    if (_UseSkinMask > 0.5f)
+        skinMask = SAMPLE_TEXTURE2D(_SkinMaskMap, sampler_SkinMaskMap, uv);
+#endif
+    float3 albedo = saturate(baseSample.rgb);
+    albedo = lerp(albedo, albedo * _BlushColor.rgb, saturate(skinMask.r * _BlushStrength));
+
+    float bodySheerNonSkinMask = 0.0f;
+#if defined(_TOONSKINMODE_BODY)
+    if (_UseRmoAlphaMask > 0.5f)
+    {
+        bodySheerNonSkinMask = saturate(1.0f - rmoAlphaMask);
+        if (_BodySheerStrength > 1e-4f && bodySheerNonSkinMask > 1e-4f)
+        {
+            // Unified GFL2 Dorm Body+Stocking transmission driven by RMO.A:
+            //   A = 1.0 (bare skin)      -> nonSkinMask = 0 (untouched bare skin)
+            //   A = 0.25..0.65 (sheer)   -> facing warms toward underlying skin, grazing thickens to dark fabric
+            //   A = 0.0 (opaque hem/toe) -> sheerSkinFactor = 0 (100% opaque fabric)
+            float bodyNdotV = saturate(dot(N, V));
+            float sheerGrazing = pow(saturate(1.0f - bodyNdotV), max(_BodySheerPower, 0.25f));
+            float sheerRegion = smoothstep(0.02f, 0.20f, bodySheerNonSkinMask);
+            float sheerSkinFactor = saturate(rmoAlphaMask * 1.45f) * sheerRegion * (1.0f - sheerGrazing) * _BodySheerStrength;
+            albedo = lerp(albedo, _BodySheerSkinColor.rgb, sheerSkinFactor);
+        }
+    }
+#endif
+
+    float2 screenUV = VividToonComputeScreenUV(input.positionCS.xy);
+    float linearEyeZ = max(-TransformWorldToView(input.positionWS).z, 1e-4f);
+
+    float3 mainL, mainLCol;
+    float unusedShadowStr;
+    VividToonGetMainDirectionalLight(mainL, mainLCol, unusedShadowStr);
+    float3 clampedMainLCol = VividToonSoftClampRadiance(mainLCol, _ToonGlobalParams0.x);
+
+    float customMainShadow = -1.0f;
+    float bangShadowTintWeight = 0.0f;
+    float terminatorSignal = dot(N, mainL) * 0.5f + 0.5f;
+    float faceSdfSpecMask = 0.0f;
+
+#if !defined(_TOONSKINMODE_BODY)
+    // Face Mode: Head-space Face SDF + GFL2 Dual-Channel Nose/Lip SDF Specular + Screen-Space Bang Shadow
+    float3 headF, headR, headU;
+    VividToonGetHeadBasisWS(headF, headR, headU);
+    float2 sdfUV = (_FaceSDFUseUV1 > 0.5f) ? input.uv01.zw : uv;
+
+#if defined(CHAR_FACE_SHADOW_PASS)
+    // P10's shadowAttenuation is the face ramp input in the receiver pass.
+    customMainShadow = 0.0f;
+#else
+    float faceLit = terminatorSignal;
+    if (_UseFaceSDF > 0.5f)
+    {
+        faceLit = VividToonEvaluateFaceSDF(
+            sdfUV,
+            mainL,
+            headF,
+            headR,
+            headU,
+            _FaceSDFSoftness,
+            _FaceSDFFlipX,
+            _FaceSDFPitchFade,
+            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+    }
+
+    float rawBangVis = VividToonEvaluateScreenSpaceBangShadow(
+        screenUV,
+        linearEyeZ,
+        mainL,
+        headU,
+        _BangShadowOffset,
+        _BangShadowDepthBias,
+        _BangShadowMaxThickness,
+        _BangShadowFilterRadius,
+        _BangShadowMaxElevation);
+    float bangVis = lerp(1.0f, rawBangVis, saturate(_BangShadowStrength));
+
+    customMainShadow = min(faceLit, bangVis);
+    // Apply dedicated translucent bang shadow tint where bangs cast shadow onto lit skin.
+    bangShadowTintWeight = saturate((1.0f - bangVis) * faceLit);
+#endif
+    terminatorSignal = customMainShadow;
+
+    if (_UseFaceSDF > 0.5f && _UseFaceSDFSpecular > 0.5f && _FaceSpecIntensity > 1e-4f)
+    {
+        float rawFaceSpec = VividToonEvaluateFaceSDFSpecular(
+            sdfUV,
+            mainL,
+            V,
+            headF,
+            headR,
+            headU,
+            _FaceSpecViewBlend,
+            _FaceSpecShiftScale,
+            _FaceSpecWidth,
+            _FaceSpecSoftness,
+            _FaceSDFFlipX,
+            _FaceSpecPitchFade,
+            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+        float specShadowVis = lerp(1.0f, saturate(customMainShadow), saturate(_FaceSpecShadowMask));
+        faceSdfSpecMask = rawFaceSpec * specShadowVis;
+    }
+
+    if (_UseFaceNoseLine > 0.5f && (_NoseLineStrength > 1e-4f || _NoseSideShadowStrength > 1e-4f))
+    {
+        float2 noseShadow = VividToonEvaluateFaceNoseShadow(
+            sdfUV,
+            mainL,
+            V,
+            headF,
+            headR,
+            headU,
+            _NoseLineCenterUV,
+            _NoseLineViewShift,
+            _NoseLineViewFade,
+            _NoseLineSoftness,
+            _FaceSDFFlipX,
+            faceSdfSpecMask,
+            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+        // Soft translucent nose-flank shadow wedge on the side opposite the lit highlight
+        albedo = lerp(albedo, albedo * _ShadowTint.rgb, saturate(noseShadow.y * _NoseSideShadowStrength));
+        // Delicate crisp anime nose-tip vertical shadow slit (harmonized with skin albedo)
+        albedo = lerp(albedo, albedo * _NoseLineColor.rgb, saturate(noseShadow.x * _NoseLineStrength));
+        // Keep specular cleanly suppressed right on the dark nose-tip underside slit
+        faceSdfSpecMask *= (1.0f - saturate(noseShadow.x * _NoseLineStrength));
+    }
+#endif
+
+    // Zero-bandwidth stylized subsurface warmth along the skin light/shadow terminator.
+    // When RMO.A is enabled, bare skin (A=1) gets full SSS, sheer stockings attenuate cleanly, opaque hems/boots get 0.
+    float sssBand = saturate(1.0f - abs(terminatorSignal - 0.5f) * 5.0f);
+    float3 warmSssGlow = albedo * _SkinSssBandColor.rgb * (sssBand * _SkinSssBandStrength * rmoAlphaMask * 0.65f) * clampedMainLCol;
+
+    // Soft masked lip / clavicle glossy sheen + GFL2 dual-SDF nose/lip moving specular highlight.
+    float3 H = SafeNormalize(mainL + V);
+    float lipSpec = pow(saturate(dot(N, H)), max(_LipSpecularPower, 8.0f)) * smoothstep(0.0f, 0.35f, dot(N, mainL));
+    float3 faceSdfSpec = _FaceSpecColor.rgb * (faceSdfSpecMask * _FaceSpecIntensity) * clampedMainLCol;
+    float3 bodySheerMatCap = 0.0f.xxx;
+#if defined(_TOONSKINMODE_BODY)
+    if (_BodySheerMatCapIntensity > 1e-4f && bodySheerNonSkinMask > 1e-4f)
+    {
+        float2 matCapUV = VividToonComputeMatCapUV(N);
+        bodySheerMatCap = SAMPLE_TEXTURE2D(_BodySheerMatCapMap, sampler_BodySheerMatCapMap, matCapUV).rgb
+            * (_BodySheerMatCapIntensity * bodySheerNonSkinMask) * clampedMainLCol;
+    }
+#endif
+    float3 directSpec = _LipSpecularColor.rgb * (lipSpec * skinMask.g * _LipSpecularIntensity) * clampedMainLCol
+        + faceSdfSpec
+        + bodySheerMatCap
+        + warmSssGlow;
+
+    VividToonSurfaceData s = VividCreateDefaultToonSurfaceData();
+    s.baseColor = albedo;
+    s.shadowTint = _ShadowTint.rgb;
+    s.normalWS = N;
+    s.viewDirWS = V;
+    s.positionWS = input.positionWS;
+    s.screenUV = screenUV;
+    s.pixelCoord = (uint2)clamp(input.positionCS.xy, 0.0f.xx, VividToonGetScreenDimensions() - 1.0f.xx);
+    s.linearEyeZ = linearEyeZ;
+    s.metallic = skinMetallic;
+    s.perceptualRoughness = skinRoughness;
+    s.occlusion = rmoAO * saturate(skinMask.b) * lerp(0.65f, 1.0f, input.color.b);
+    s.celDiffuseBlend = _CelDiffuseBlend;
+    s.pbrDiffuseWrap = _PbrDiffuseWrap * lerp(0.35f, 1.0f, rmoAlphaMask);
+#if !defined(_TOONSKINMODE_BODY)
+    // Keep anime face skin smooth and luminous with gentle pearlescent response.
+    s.pbrSpecularIntensity = _PbrSpecularIntensity * 0.55f;
+#else
+    s.pbrSpecularIntensity = _PbrSpecularIntensity;
+#endif
+    s.specularStylize = _SpecularStylize;
+    s.envSpecIntensity = _EnvSpecIntensity;
+    s.gtaoWeight = _GTAOWeight;
+    s.lumenGiWeight = _LumenGIWeight;
+    s.indirectChromaPreserve = _IndirectChromaPreserve;
+    s.useRampAtlas = _UseRampAtlas;
+    s.rampRowUV = _RampRowIndex;
+    s.rampOffset = _RampOffset + (rmoAO - 1.0f) * 0.18f + (skinMask.b - 1.0f) * 0.20f + (input.color.b - 1.0f) * 0.20f;
+    s.rampSoftness = _RampSoftness;
+    s.customMainShadow = customMainShadow;
+    s.customShadowTint = _BangShadowTint.rgb;
+    s.customShadowTintWeight = bangShadowTintWeight;
+    s.envShadowWeight = _EnvShadowWeight;
+    s.directSpecular = directSpec;
+    s.rimColor = _RimColor.rgb;
+    s.rimWidthPx = _RimWidthPx;
+    s.rimDepthThreshold = _RimDepthThreshold;
+    s.rimDistanceFalloff = _RimDistanceFalloff;
+    s.rimIntensity = _RimIntensity * skinMask.a;
+    s.rimLightDirMask = _RimLightDirMask;
+    s.fresnelRimPower = _FresnelRimPower;
+    s.fresnelRimWeight = _FresnelRimWeight;
+    s.emission = 0.0f.xxx;
+    s.minAmbientFloor = _MinAmbientFloor;
+    s.ambientWeight = _AmbientWeight;
+    s.fogWeight = _FogWeight;
+
+    float3 finalColor = VividToonEvaluateLighting(s, TEXTURE2D_ARGS(_RampAtlas, sampler_RampAtlas));
+    return float4(finalColor, 1.0f);
+}
+
+#endif // VIVIDRP_TOON_SKIN_FORWARD_INCLUDED

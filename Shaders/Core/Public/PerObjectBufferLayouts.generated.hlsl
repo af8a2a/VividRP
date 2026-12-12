@@ -27,4 +27,50 @@ float4 VividPerObject_PerObjectColorExample_Get__PerObjectColor()
 #endif
 #endif
 
+// VividRP.Runtime.ToonCharacter.ToonCharacterPerObjectLayout
+#if defined(VIVID_PER_OBJECT_LAYOUT_ToonCharacter)
+#define VIVID_PER_OBJECT_ToonCharacter_SIGNATURE 0xA776D9FFu
+#define VIVID_PER_OBJECT_ToonCharacter_STRIDE 96u
+static VividPerObjectContext VividPerObjectContext_ToonCharacter;
+#define VIVID_SETUP_PER_OBJECT_ToonCharacter() \
+    VividPerObjectContext_ToonCharacter = VividPerObjectCreateContext(VIVID_PER_OBJECT_ToonCharacter_SIGNATURE)
+
+float4 VividPerObject_ToonCharacter_Get__ToonHeadForwardAndId()
+{
+    return VividPerObjectLoadFloat4(VividPerObjectContext_ToonCharacter, 4u, float4(asfloat(0x00000000u), asfloat(0x00000000u), asfloat(0x3F800000u), asfloat(0x00000000u)));
+}
+
+float4 VividPerObject_ToonCharacter_Get__ToonHeadRightAndShadowSlot()
+{
+    return VividPerObjectLoadFloat4(VividPerObjectContext_ToonCharacter, 20u, float4(asfloat(0x3F800000u), asfloat(0x00000000u), asfloat(0x00000000u), asfloat(0xBF800000u)));
+}
+
+float4 VividPerObject_ToonCharacter_Get__ToonHeadUpAndBangScale()
+{
+    return VividPerObjectLoadFloat4(VividPerObjectContext_ToonCharacter, 36u, float4(asfloat(0x00000000u), asfloat(0x3F800000u), asfloat(0x00000000u), asfloat(0x3F800000u)));
+}
+
+float4 VividPerObject_ToonCharacter_Get__ToonDynamicParams()
+{
+    return VividPerObjectLoadFloat4(VividPerObjectContext_ToonCharacter, 52u, float4(asfloat(0x3F800000u), asfloat(0x3F800000u), asfloat(0x00000000u), asfloat(0x00000000u)));
+}
+
+float4 VividPerObject_ToonCharacter_Get__ToonOverrideTint()
+{
+    return VividPerObjectLoadFloat4(VividPerObjectContext_ToonCharacter, 68u, float4(asfloat(0x3F800000u), asfloat(0x3F800000u), asfloat(0x3F800000u), asfloat(0x3F800000u)));
+}
+
+#if !defined(VIVID_PER_OBJECT_NO_PROPERTY_ALIASES)
+    #if defined(VIVID_PER_OBJECT_LAYOUT_ALIASES_SELECTED)
+        #error Only one VIVID_PER_OBJECT_LAYOUT_<Identifier> may enable property aliases per shader program.
+    #endif
+    #define VIVID_PER_OBJECT_LAYOUT_ALIASES_SELECTED 1
+    #define _ToonHeadForwardAndId VividPerObject_ToonCharacter_Get__ToonHeadForwardAndId()
+    #define _ToonHeadRightAndShadowSlot VividPerObject_ToonCharacter_Get__ToonHeadRightAndShadowSlot()
+    #define _ToonHeadUpAndBangScale VividPerObject_ToonCharacter_Get__ToonHeadUpAndBangScale()
+    #define _ToonDynamicParams VividPerObject_ToonCharacter_Get__ToonDynamicParams()
+    #define _ToonOverrideTint VividPerObject_ToonCharacter_Get__ToonOverrideTint()
+#endif
+#endif
+
 #endif

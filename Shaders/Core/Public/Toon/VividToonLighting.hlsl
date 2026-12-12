@@ -1,0 +1,597 @@
+#ifndef VIVIDRP_TOON_LIGHTING_INCLUDED
+#define VIVIDRP_TOON_LIGHTING_INCLUDED
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/BakedGI.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/PunctualLightCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividAreaLightCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividLightFetch.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividProbeVolume.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+
+struct VividToonSurfaceData
+{
+    float3 baseColor;
+    float3 shadowTint;          // Shadow color tint (multiplied with baseColor in shadow zone)
+    float3 normalWS;
+    float3 viewDirWS;
+    float3 positionWS;
+    float2 screenUV;
+    uint2  pixelCoord;
+    float  linearEyeZ;
+
+    // Stylized PBR core material parameters (energy-conserving)
+    float  metallic;                // [0..1]: splits diffuseAlbedo = baseColor*(1-m) and F0 = lerp(0.04, baseColor, m)
+    float  perceptualRoughness;     // [0.06..0.98]: drives GGX direct specular & Sky/Probe IBL mip selection
+    float  occlusion;               // [0..1]: intrinsic material / vertex AO
+    float  celDiffuseBlend;         // 0 = smooth wrapped PBR diffuse (tinted), 1 = crisp Cel Ramp
+    float  pbrDiffuseWrap;          // [0..1]: wrap factor for smooth anime form curvature in PBR diffuse
+    float  pbrSpecularIntensity;    // > 0 enables built-in Cook-Torrance Stylized GGX direct specular
+    float  specularStylize;         // 0 = smooth physical GGX, 1 = focused stylized anime specular
+    float3 sheenColor;              // Fabric / stocking micro-fuzz tint (Charlie sheen)
+    float  sheenWeight;             // > 0 enables Charlie fabric sheen lobe
+    float  envSpecIntensity;        // Sky IBL + Clustered ReflectionProbe specular intensity
+    float  gtaoWeight;              // Per-part GTAO strength (Face~0.05, Body~0.35, Hair~0.45, Cloth/Metal~0.75)
+    float  lumenGiWeight;           // Per-part Lumen real-time indirect diffuse GI weight
+    float  indirectChromaPreserve;  // Preserves anime palette saturation in real-time GI/Sky ambient
+    float3 envNormalWS;             // Optional dedicated reflection normal (e.g. convex eye cornea); 0 -> normalWS
+
+    // Stylized Ramp & Shadow controls
+    float  useRampAtlas;            // > 0.5 samples rampAtlas; <= 0.5 uses analytic smoothstep ramp
+    float  rampRowUV;               // V coordinate in rampAtlas [0..1]
+    float  rampOffset;              // Shifts terminator / intrinsic AO bias
+    float  rampSoftness;            // Width of the terminator transition when analytic or blending
+    float  customMainShadow;        // >= 0 overrides main light lit factor (e.g. min(FaceSDF, BangShadow)); < 0 uses NdotL
+    float3 customShadowTint;        // Optional secondary tint (e.g. BangShadow color) blended by customShadowTintWeight
+    float  customShadowTintWeight;
+    float  envShadowWeight;         // Weight of _DirectionalShadowTexture on this material
+
+    // Custom specular / Rim / Emission
+    float3 directSpecular;          // Additional bespoke specular response (Hair AngelRing / Eye Caustic / MatCap)
+    float  directSpecShadowWeight;  // [0..1]: how strongly cast/contact shadows & AO^2 suppress directSpecular (0 = legacy)
+    float  contactShadow;           // [0..1]: short-range screen-space contact shadow visibility (1 = unoccluded)
+    float3 rimColor;
+    float  rimWidthPx;
+    float  rimDepthThreshold;
+    float  rimDistanceFalloff;
+    float  rimIntensity;
+    float  rimLightDirMask;         // 0 = omnidirectional, >0 = lit side, <0 = backlit side
+    float  fresnelRimPower;
+    float  fresnelRimWeight;
+
+    float3 emission;
+    float  minAmbientFloor;
+    float  ambientWeight;
+    float  fogWeight;
+};
+
+VividToonSurfaceData VividCreateDefaultToonSurfaceData()
+{
+    VividToonSurfaceData s = (VividToonSurfaceData)0;
+    s.baseColor = 1.0f.xxx;
+    s.shadowTint = float3(0.62f, 0.56f, 0.66f);
+    s.normalWS = float3(0.0f, 1.0f, 0.0f);
+    s.viewDirWS = float3(0.0f, 0.0f, 1.0f);
+    s.metallic = 0.0f;
+    s.perceptualRoughness = 0.55f;
+    s.occlusion = 1.0f;
+    s.celDiffuseBlend = 0.55f;
+    s.pbrDiffuseWrap = 0.35f;
+    s.pbrSpecularIntensity = 0.0f;
+    s.specularStylize = 0.35f;
+    s.sheenColor = 1.0f.xxx;
+    s.sheenWeight = 0.0f;
+    s.envSpecIntensity = 0.35f;
+    s.gtaoWeight = 0.45f;
+    s.lumenGiWeight = 0.85f;
+    s.indirectChromaPreserve = 0.65f;
+    s.envNormalWS = 0.0f.xxx;
+    s.useRampAtlas = 0.0f;
+    s.rampRowUV = 0.5f;
+    s.rampOffset = 0.0f;
+    s.rampSoftness = 0.06f;
+    s.customMainShadow = -1.0f;
+    s.customShadowTint = float3(0.62f, 0.56f, 0.66f);
+    s.customShadowTintWeight = 0.0f;
+    s.envShadowWeight = 1.0f;
+    s.directSpecShadowWeight = 0.0f;
+    s.contactShadow = 1.0f;
+    s.rimColor = 1.0f.xxx;
+    s.rimWidthPx = 2.0f;
+    s.rimDepthThreshold = 0.08f;
+    s.rimDistanceFalloff = 0.65f;
+    s.rimIntensity = 0.0f;
+    s.rimLightDirMask = 0.5f;
+    s.fresnelRimPower = 4.0f;
+    s.fresnelRimWeight = 0.25f;
+    s.minAmbientFloor = 0.03f;
+    s.ambientWeight = 0.85f;
+    s.fogWeight = 1.0f;
+    return s;
+}
+
+void VividToonGetMainDirectionalLight(out float3 lightDirWS, out float3 lightColor, out float shadowStrength)
+{
+    lightDirWS = float3(0.35f, 0.80f, 0.48f);
+    lightColor = 1.0f.xxx;
+    shadowStrength = 1.0f;
+
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dl;
+    uint di;
+    [loop]
+    while (dirLights.Next(dl, di))
+    {
+        if (dirLights.IsMain(di) || di == 0u)
+        {
+            lightDirWS = SafeNormalize(dl.directionWS);
+            lightColor = max(dl.color, 0.0f.xxx);
+            shadowStrength = saturate(dl.shadowStrength);
+            if (dirLights.IsMain(di))
+                break;
+        }
+    }
+}
+
+float3 VividToonSampleRampColor(
+    float litFactor,
+    float useRampAtlas,
+    float rampRowUV,
+    float rampSoftness,
+    float3 shadowTint,
+    TEXTURE2D_PARAM(rampAtlas, sampler_rampAtlas))
+{
+    if (useRampAtlas > 0.5f)
+    {
+        float u = clamp(litFactor, 0.005f, 0.995f);
+        float v = clamp(rampRowUV, 0.005f, 0.995f);
+        float3 rampSample = SAMPLE_TEXTURE2D_LOD(rampAtlas, sampler_rampAtlas, float2(u, v), 0.0f).rgb;
+        return lerp(rampSample * shadowTint, rampSample, saturate(litFactor));
+    }
+
+    float halfSoft = max(rampSoftness, 0.004f) * 0.5f;
+    float toonStep = smoothstep(0.5f - halfSoft, 0.5f + halfSoft, litFactor);
+    return lerp(shadowTint, 1.0f.xxx, toonStep);
+}
+
+// Karis / UE4 analytic split-sum EnvBRDF approximation for real-time Sky IBL & Reflection Probes.
+float3 VividToonEnvBRDFApprox(float3 f0, float perceptualRoughness, float ndotv)
+{
+    const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
+    const float4 c1 = float4( 1.0f,  0.0425f,  1.04f, -0.04f);
+    float4 r = perceptualRoughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28f * ndotv)) * r.x + r.y;
+    float2 ab = float2(-1.04f, 1.04f) * a004 + r.zw;
+    float f90 = saturate(50.0f * f0.g);
+    return f0 * ab.x + f90 * ab.y;
+}
+
+// Lagarde specular occlusion prevents deep GTAO folds from leaking bright sky reflections.
+float VividToonComputeSpecularOcclusion(float ndotv, float ao, float roughness)
+{
+    return saturate(pow(max(ndotv + ao, 1e-4f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
+}
+
+// Energy-conserving Cook-Torrance GGX direct specular with controllable anime stylization.
+float3 VividToonEvalStylizedGGX(
+    float3 N,
+    float3 V,
+    float3 L,
+    float3 f0,
+    float roughness,
+    float stylize)
+{
+    float ndotl = saturate(dot(N, L));
+    float ndotv = max(dot(N, V), 1e-4f);
+    if (ndotl <= 1e-4f)
+        return 0.0f.xxx;
+
+    float3 H = SafeNormalize(L + V);
+    float ndoth = saturate(dot(N, H));
+    float ldoth = saturate(dot(L, H));
+
+    float a2 = max(roughness * roughness, 1e-4f);
+    float dDenom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+    float D = a2 * rcp(PI * max(dDenom * dDenom, 1e-6f));
+
+    // Optional anime focus shaping: tightens lobe tail cleanly while keeping physical roughness/angle response.
+    if (stylize > 1e-4f)
+    {
+        float peakD = rcp(PI * a2);
+        float normD = saturate(D * rcp(max(peakD, 1e-4f)));
+        float shapedD = smoothstep(0.18f, 0.62f, normD) * peakD * 0.72f;
+        D = lerp(D, shapedD, saturate(stylize));
+    }
+
+    float k = (roughness + 1.0f);
+    k = (k * k) * 0.125f;
+    float gV = ndotv * rcp(ndotv * (1.0f - k) + k);
+    float gL = ndotl * rcp(ndotl * (1.0f - k) + k);
+    float vis = (gV * gL) * rcp(max(4.0f * ndotv * ndotl, 1e-4f));
+
+    float3 F = f0 + (1.0f.xxx - f0) * pow(1.0f - ldoth, 5.0f);
+    return (D * vis) * F * ndotl;
+}
+
+// Charlie micro-fuzz sheen for anime cloth, velvet, and stockings.
+float3 VividToonEvalCharlieSheen(
+    float3 N,
+    float3 V,
+    float3 L,
+    float3 sheenColor,
+    float perceptualRoughness)
+{
+    float ndotl = saturate(dot(N, L) * 0.65f + 0.35f);
+    float ndotv = saturate(dot(N, V));
+    float3 H = SafeNormalize(L + V);
+    float ndoth = saturate(dot(N, H));
+
+    float sheenRough = clamp(perceptualRoughness, 0.25f, 0.95f);
+    float invR = rcp(sheenRough);
+    float cos2h = ndoth * ndoth;
+    float sin2h = max(1.0f - cos2h, 0.0078125f);
+    float D = (2.0f + invR) * pow(sin2h, invR * 0.5f) * (0.5f * INV_PI);
+    float grazing = pow(1.0f - ndotv, 2.2f) * 0.65f + 0.35f;
+    return sheenColor * (D * grazing * ndotl * 0.28f);
+}
+
+// Depth-aware 9-tap bilateral sample of _DirectionalShadowTexture to remove raw VSM/SMRT
+// stochastic penumbra stippling while preventing cast-shadow bleed across depth silhouettes.
+float VividToonSampleFilteredDirShadow(float2 screenUV, float centerLinearZ, float envShadowWeight)
+{
+    if (envShadowWeight <= 1e-4f)
+        return 1.0f;
+
+    float centerShadow = saturate(_DirectionalShadowTexture.SampleLevel(sampler_PointClamp, screenUV, 0).r);
+    if (_ToonHasOpaqueDepth == 0u)
+        return centerShadow;
+
+    float2 invScreen = VividToonGetInvScreenSize();
+    float depthTol = max(centerLinearZ * 0.015f, 0.012f);
+    float invDepthTol = rcp(depthTol);
+
+    static const float2 kOffsets[8] =
+    {
+        float2( 1.0f,  0.0f), float2(-1.0f,  0.0f),
+        float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
+        float2( 1.0f,  1.0f), float2(-1.0f,  1.0f),
+        float2( 1.0f, -1.0f), float2(-1.0f, -1.0f),
+    };
+    static const float kWeights[8] =
+    {
+        0.85f, 0.85f, 0.85f, 0.85f,
+        0.60f, 0.60f, 0.60f, 0.60f,
+    };
+
+    float shadowSum = centerShadow;
+    float weightSum = 1.0f;
+
+    [unroll]
+    for (int i = 0; i < 8; i++)
+    {
+        float2 sampleUV = saturate(screenUV + kOffsets[i] * invScreen);
+        float rawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, sampleUV, 0).r;
+        if (rawDepth == UNITY_RAW_FAR_CLIP_VALUE)
+            continue;
+
+        float sampleLinearZ = VividToonRawDepthToLinearEyeDepth(rawDepth);
+        float depthDelta = abs(sampleLinearZ - centerLinearZ) * invDepthTol;
+        float bilateralWeight = exp(-depthDelta * depthDelta) * kWeights[i];
+        float sampleShadow = saturate(_DirectionalShadowTexture.SampleLevel(sampler_PointClamp, sampleUV, 0).r);
+        shadowSum += sampleShadow * bilateralWeight;
+        weightSum += bilateralWeight;
+    }
+
+    return saturate(shadowSum * rcp(max(weightSum, 1e-4f)));
+}
+
+float3 VividToonEvaluateLighting(
+    VividToonSurfaceData s,
+    TEXTURE2D_PARAM(rampAtlas, sampler_rampAtlas))
+{
+    float3 N = SafeNormalize(s.normalWS);
+    float3 V = SafeNormalize(s.viewDirWS);
+    float NdotV = saturate(dot(N, V));
+
+    float metallic = saturate(s.metallic);
+    float perceptualRoughness = clamp(s.perceptualRoughness, 0.06f, 0.98f);
+    float roughness = max(perceptualRoughness * perceptualRoughness, 0.004f);
+
+    // Energy-conserving diffuse/specular albedo split
+    float3 diffuseAlbedo = s.baseColor * (1.0f - metallic);
+    float3 F0 = lerp(0.04f.xxx, s.baseColor, metallic);
+    float3 envBRDF = VividToonEnvBRDFApprox(F0, perceptualRoughness, NdotV);
+    float3 kD = saturate(1.0f.xxx - envBRDF * lerp(0.30f, 1.0f, metallic));
+
+    float maxDirectLum = _ToonGlobalParams0.x;
+    float globalMinAmbient = _ToonGlobalParams0.y;
+    float globalRimScale = _ToonGlobalParams0.w;
+    float maxLocalLum = _ToonGlobalParams1.w;
+
+    float sceneDirShadow = VividToonSampleFilteredDirShadow(s.screenUV, max(s.linearEyeZ, 1e-4f), s.envShadowWeight);
+
+    // 1. Main Directional Light + Secondary Directional Lights
+    float3 mainLightDirWS = float3(0.35f, 0.80f, 0.48f);
+    float3 mainLightColor = 0.0f.xxx;
+    float3 extraDirDiffuse = 0.0f.xxx;
+    float3 extraDirSpec = 0.0f.xxx;
+    bool foundMainLight = false;
+
+    VividDirectionalLightRange dirLights = VividLight::Directionals();
+    DirectionalLightData dl;
+    uint di;
+    [loop]
+    while (dirLights.Next(dl, di))
+    {
+        float3 L = SafeNormalize(dl.directionWS);
+        float3 clampedCol = VividToonSoftClampRadiance(dl.color, maxDirectLum);
+        if (!foundMainLight && (dirLights.IsMain(di) || di == 0u))
+        {
+            mainLightDirWS = L;
+            mainLightColor = clampedCol;
+            foundMainLight = true;
+            if (!dirLights.IsMain(di))
+                continue;
+        }
+        else
+        {
+            float wrapL = saturate((dot(N, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
+            float celL = smoothstep(0.45f, 0.65f, dot(N, L) * 0.5f + 0.5f);
+            extraDirDiffuse += clampedCol * (lerp(wrapL, celL, saturate(s.celDiffuseBlend)) * 0.55f);
+            if (s.pbrSpecularIntensity > 1e-4f)
+            {
+                extraDirSpec += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize)
+                    * (clampedCol * s.pbrSpecularIntensity * 0.65f);
+            }
+        }
+    }
+
+    // Protect curved low-poly meshes against VSM/CSM shadow-terminator self-shadowing:
+    // flat triangle faces become grazing/backlit earlier than smoothly interpolated vertex normals.
+    float3 dpdxWS = ddx(s.positionWS);
+    float3 dpdyWS = ddy(s.positionWS);
+    float3 rawFaceN = cross(dpdyWS, dpdxWS);
+    float rawFaceLenSq = dot(rawFaceN, rawFaceN);
+    float3 geomFaceN = rawFaceLenSq > 1e-12f ? rawFaceN * rsqrt(rawFaceLenSq) : N;
+    if (dot(geomFaceN, N) < 0.0f)
+        geomFaceN = -geomFaceN;
+
+    float smoothNdotL = dot(N, mainLightDirWS);
+    float geomNdotL = dot(geomFaceN, mainLightDirWS);
+    float terminatorGuard = smoothstep(0.02f, 0.28f, min(smoothNdotL, geomNdotL));
+
+    // Intrinsic cel terminator (Half-Lambert or custom FaceSDF/BangShadow)
+    float intrinsicLitFactor;
+    if (s.customMainShadow >= 0.0f)
+    {
+        intrinsicLitFactor = saturate(s.customMainShadow + s.rampOffset);
+    }
+    else
+    {
+        float halfLambert = smoothNdotL * 0.5f + 0.5f;
+        intrinsicLitFactor = saturate(halfLambert + s.rampOffset);
+    }
+
+    float3 effectiveShadowTint = lerp(s.shadowTint, s.customShadowTint, saturate(s.customShadowTintWeight));
+    float3 celRamp = VividToonSampleRampColor(
+        intrinsicLitFactor,
+        s.useRampAtlas,
+        s.rampRowUV,
+        s.rampSoftness,
+        effectiveShadowTint,
+        TEXTURE2D_ARGS(rampAtlas, sampler_rampAtlas));
+
+    float3 shadowFloorRamp = VividToonSampleRampColor(
+        0.0f,
+        s.useRampAtlas,
+        s.rampRowUV,
+        s.rampSoftness,
+        effectiveShadowTint,
+        TEXTURE2D_ARGS(rampAtlas, sampler_rampAtlas));
+
+    // Hybrid PBR-Wrapped Diffuse x Cel Ramp: keeps physical 3D form curvature while preserving anime shadow chroma
+    float wrappedPbrLit = (s.customMainShadow >= 0.0f)
+        ? saturate(s.customMainShadow + s.rampOffset * 0.5f)
+        : saturate((smoothNdotL + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap) + s.rampOffset * 0.5f);
+    float3 pbrDiffuseResponse = lerp(shadowFloorRamp, 1.0f.xxx, wrappedPbrLit);
+    float3 intrinsicResponse = lerp(pbrDiffuseResponse, celRamp, saturate(s.celDiffuseBlend));
+
+    // Decoupled stylized cast shadow + optional short-range screen-space contact shadow (e.g. hair locks)
+    float castShadowWeight = saturate(s.envShadowWeight) * terminatorGuard;
+    float castShadowMix = 1.0f;
+    if (castShadowWeight > 1e-4f)
+    {
+        float cleanCastVis = smoothstep(0.18f, 0.82f, sceneDirShadow);
+        castShadowMix = lerp(1.0f, cleanCastVis, castShadowWeight);
+    }
+    castShadowMix *= saturate(s.contactShadow);
+    float3 diffuseResponse = lerp(shadowFloorRamp, intrinsicResponse, castShadowMix);
+
+    // Match VividRP physical PBR radiometric light units (1/PI Lambertian diffuse) with subtle stylized anime clarity lift.
+    float diffuseEnergyScale = INV_PI * lerp(1.0f, 1.24f, saturate(s.celDiffuseBlend));
+    float3 directColor = diffuseAlbedo * kD * diffuseResponse * mainLightColor * diffuseEnergyScale;
+    directColor += diffuseAlbedo * kD * extraDirDiffuse * diffuseEnergyScale;
+
+    // Built-in energy-conserving Stylized GGX + Charlie fabric sheen for main directional light
+    float3 pbrDirectSpec = extraDirSpec;
+    float specVis = lerp(0.25f, 1.0f, castShadowMix);
+    if (s.pbrSpecularIntensity > 1e-4f && foundMainLight)
+    {
+        pbrDirectSpec += VividToonEvalStylizedGGX(N, V, mainLightDirWS, F0, roughness, s.specularStylize)
+            * (mainLightColor * s.pbrSpecularIntensity * specVis);
+    }
+    if (s.sheenWeight > 1e-4f && foundMainLight)
+    {
+        pbrDirectSpec += VividToonEvalCharlieSheen(N, V, mainLightDirWS, s.sheenColor, perceptualRoughness)
+            * (mainLightColor * s.sheenWeight * specVis);
+    }
+
+    // 2. Clustered Punctual & Area Local Lights (Hybrid PBR Diffuse + Stylized GGX Specular)
+    float3 localDiffuseAccum = 0.0f.xxx;
+    float3 localSpecAccum = 0.0f.xxx;
+    VividLightCluster cluster = VividLight::Cluster(s.pixelCoord, max(s.linearEyeZ, 1e-4f));
+
+    VividLocalLightRange punctuals = cluster.Punctuals();
+    PunctualLightData pl;
+    [loop]
+    while (punctuals.NextPunctual(pl))
+    {
+        float3 L;
+        float4 distances;
+        GetVividPunctualLightVectors(s.positionWS, pl, L, distances);
+        if (distances.y <= 1e-6f)
+            continue;
+        float atten = VividPunctualLightAttenuationWithDistanceModification(pl, s.positionWS - pl.positionWS, distances);
+        if (atten <= 0.0f)
+            continue;
+
+        float3 pCol = max(pl.color, 0.0f.xxx) * atten;
+        float wrapLocal = saturate((dot(N, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
+        float celLocal = smoothstep(0.28f, 0.72f, dot(N, L) * 0.5f + 0.5f);
+        localDiffuseAccum += pCol * lerp(wrapLocal, celLocal, saturate(s.celDiffuseBlend));
+
+        if (s.pbrSpecularIntensity > 1e-4f)
+            localSpecAccum += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize) * (pCol * s.pbrSpecularIntensity);
+    }
+
+    VividLocalLightRange areas = cluster.Areas();
+    if (areas.HasAny())
+    {
+        AreaLightData al;
+        [loop]
+        while (areas.NextArea(al))
+        {
+            float3 toCenter = al.positionWS - s.positionWS;
+            float centerDist = length(toCenter);
+            if (centerDist <= 1e-4f || centerDist > max(al.range, 1e-3f))
+                continue;
+
+            float3 L = toCenter * rcp(centerDist);
+            float distSq = max(centerDist * centerDist, 1e-4f);
+            float atten = rcp(distSq) * saturate(1.0f - pow(centerDist / max(al.range, 1e-3f), 4.0f));
+            float solidAngle = max(al.width * max(al.height, 0.05f), 0.01f);
+            float3 aCol = max(al.color, 0.0f.xxx) * (atten * min(solidAngle, 4.0f));
+            float wrapArea = saturate((dot(N, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
+            float celArea = smoothstep(0.25f, 0.75f, dot(N, L) * 0.5f + 0.5f);
+            localDiffuseAccum += aCol * lerp(wrapArea, celArea, saturate(s.celDiffuseBlend));
+
+            if (s.pbrSpecularIntensity > 1e-4f)
+                localSpecAccum += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize) * (aCol * s.pbrSpecularIntensity);
+        }
+    }
+
+    localDiffuseAccum = VividToonSoftClampRadiance(localDiffuseAccum, maxLocalLum);
+    localSpecAccum = VividToonSoftClampRadiance(localSpecAccum, maxLocalLum * 1.25f);
+    float3 localLightColor = diffuseAlbedo * kD * localDiffuseAccum * diffuseEnergyScale + localSpecAccum;
+
+    // 3. Indirect Lighting: Per-Part GTAO + Lumen Real-Time Diffuse GI + APV / Sky SH + Real Sky/Probe Specular IBL
+    float rawGTAO = VividToonSampleGTAO(s.screenUV);
+    float effectiveAO = saturate(s.occlusion) * lerp(1.0f, rawGTAO, saturate(s.gtaoWeight));
+
+    // 3a. Indirect Diffuse (Lumen Screen-Probe GI -> APV -> Sky SH; all already PI-normalized in VividRP!)
+    float3 fallbackIrradiance = VividHasProbeVolumeGI()
+        ? SampleVividProbeVolume(s.positionWS, N, V, 0xFFFFFFFFu, true)
+        : max(VividSampleAmbientProbe(N), 0.0f.xxx);
+
+    float4 lumenGI = VividToonSampleRealtimeDiffuseGI(s.screenUV);
+    float lumenBlend = saturate(lumenGI.a * saturate(s.lumenGiWeight));
+    float3 diffuseIrradiance = lerp(fallbackIrradiance, lumenGI.rgb, lumenBlend);
+    diffuseIrradiance = VividToonSoftClampRadiance(diffuseIrradiance, max(maxDirectLum * 0.65f, 1.0f));
+    diffuseIrradiance = VividToonStylizeIndirectIrradiance(diffuseIrradiance, effectiveShadowTint, s.indirectChromaPreserve);
+
+    // Subtle colored AO tinting so occluded cloth folds & hair pockets stay chromatically rich rather than charcoal black.
+    float3 coloredAO = lerp(effectiveShadowTint * 0.45f, 1.0f.xxx, effectiveAO);
+    float ambientFloor = max(s.minAmbientFloor, globalMinAmbient * 0.35f);
+    float3 ambientTerm = max(diffuseIrradiance * s.ambientWeight * coloredAO, ambientFloor.xxx * effectiveShadowTint * effectiveAO);
+    float3 indirectDiffuseColor = diffuseAlbedo * kD * ambientTerm;
+
+    // 3b. Indirect Specular (Pre-Filtered Sky IBL + Clustered Reflection Probes via Split-Sum EnvBRDF!)
+    float3 indirectSpecularColor = 0.0f.xxx;
+    if (s.envSpecIntensity > 1e-4f)
+    {
+        float3 reflN = dot(s.envNormalWS, s.envNormalWS) > 0.25f ? SafeNormalize(s.envNormalWS) : N;
+        float reflNdotV = saturate(dot(reflN, V));
+        float3 R = reflect(-V, reflN);
+        float3 envRadiance = VividSampleSkyIBL(R, perceptualRoughness);
+
+        float3 probeRadiance;
+        float probeWeight;
+        if (cluster.TryEvaluateReflectionProbes(s.positionWS, reflN, R, perceptualRoughness, probeRadiance, probeWeight))
+        {
+            float pw = saturate(probeWeight);
+            envRadiance = envRadiance * (1.0f - pw) + probeRadiance;
+        }
+
+        // Keep metallic bevels & dark crevices luminous by blending a gentle studio GI bounce floor on grazing/downward reflections.
+        if (dot(envRadiance, envRadiance) <= 1e-6f)
+            envRadiance = diffuseIrradiance * 0.55f;
+        else
+            envRadiance = lerp(envRadiance, max(envRadiance, diffuseIrradiance * 0.65f), metallic * 0.50f);
+
+        envRadiance = VividToonSoftClampRadiance(envRadiance, max(maxDirectLum * 1.15f, 1.5f));
+        float rawSpecAO = VividToonComputeSpecularOcclusion(reflNdotV, effectiveAO, roughness);
+        float specAO = lerp(0.45f, 1.0f, rawSpecAO);
+        float3 reflBRDF = dot(s.envNormalWS, s.envNormalWS) > 0.25f
+            ? VividToonEnvBRDFApprox(F0, perceptualRoughness, reflNdotV)
+            : envBRDF;
+        indirectSpecularColor = envRadiance * reflBRDF * (specAO * saturate(s.envSpecIntensity));
+    }
+
+    // 4. Stylized Rim Light (Screen-Space Depth Offset + Fresnel Blend)
+    float effectiveRimScale = s.rimIntensity * globalRimScale * VividToonGetDynamicParams().y;
+    float3 rimResult = 0.0f.xxx;
+    if (effectiveRimScale > 1e-4f)
+    {
+        float3 normalVS = TransformWorldToViewDir(N, true);
+        float depthRim = VividToonEvaluateDepthRim(
+            s.screenUV,
+            normalVS,
+            s.linearEyeZ,
+            s.rimWidthPx,
+            s.rimDepthThreshold,
+            s.rimDistanceFalloff);
+
+        float fresnel = pow(saturate(1.0f - NdotV), max(s.fresnelRimPower, 0.5f));
+        float fresnelStep = smoothstep(0.42f, 0.62f, fresnel) * saturate(s.fresnelRimWeight);
+        float rimMask = max(depthRim, fresnelStep);
+
+        float ndlRim = dot(N, mainLightDirWS);
+        float dirFactor = 1.0f;
+        if (s.rimLightDirMask > 0.01f)
+            dirFactor = lerp(1.0f, smoothstep(-0.2f, 0.55f, ndlRim), saturate(s.rimLightDirMask));
+        else if (s.rimLightDirMask < -0.01f)
+            dirFactor = lerp(1.0f, smoothstep(-0.2f, 0.55f, -ndlRim), saturate(-s.rimLightDirMask));
+
+        float3 rimLightTint = foundMainLight ? lerp(1.0f.xxx, mainLightColor, 0.45f) : 1.0f.xxx;
+        rimResult = s.rimColor * rimLightTint * (rimMask * dirFactor * effectiveRimScale * lerp(0.55f, 1.0f, effectiveAO));
+    }
+
+    // 5. Combine + Per-Character Tint / HitFlash + PreExposure + Atmospheric Fog
+    float directSpecShadowW = saturate(s.directSpecShadowWeight);
+    float directSpecShadowVis = lerp(1.0f, castShadowMix, directSpecShadowW);
+    float directSpecAO = lerp(lerp(0.55f, 1.0f, effectiveAO), effectiveAO * effectiveAO, directSpecShadowW);
+
+    float3 finalLinear = directColor
+        + localLightColor
+        + indirectDiffuseColor
+        + indirectSpecularColor
+        + pbrDirectSpec
+        + s.directSpecular * (INV_PI * 1.15f * directSpecAO * directSpecShadowVis)
+        + rimResult * (INV_PI * 1.35f)
+        + s.emission;
+    finalLinear *= VividToonGetOverrideTint().rgb;
+    finalLinear = VividToonApplyHitFlash(finalLinear, VividToonGetDynamicParams().z);
+
+    float3 preExposed = VividApplyPreExposure(max(finalLinear, 0.0f.xxx));
+    if (s.fogWeight > 1e-4f)
+    {
+        float4 envFog = VividEvaluateEnvironmentAerialPerspectiveAndFog(s.positionWS, float2(s.pixelCoord) + 0.5f);
+        float3 fogged = preExposed * envFog.a + envFog.rgb;
+        preExposed = lerp(preExposed, fogged, saturate(s.fogWeight));
+    }
+
+    return preExposed;
+}
+
+#endif // VIVIDRP_TOON_LIGHTING_INCLUDED

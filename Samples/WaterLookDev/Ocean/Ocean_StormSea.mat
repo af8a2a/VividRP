@@ -45,6 +45,9 @@ Material:
     - _CausticsScale: 1.65
     - _CausticsSpeed: 0.85
     - _CausticsStrength: 0.45
+    - _CoastalBreakerAmplitude: 0.32
+    - _CoastalBreakerWavelength: 12.5
+    - _CoastalRefractionStrength: 0.85
     - _DebugMode: 0
     - _DetailNormalScale: 0
     - _DetailNormalTiling: 0.25
@@ -56,6 +59,7 @@ Material:
     - _LocalWakeScale: 1.1
     - _ReflectionIntensity: 0.58
     - _RefractionStrength: 0.95
+    - _RockCrashWashIntensity: 1.15
     - _SSRMaxDistance: 28
     - _SSRStrength: 0.75
     - _SSRThickness: 0.42
@@ -74,6 +78,8 @@ Material:
     - _ShoreSurfDepth: 1.35
     - _ShoreSurfIntensity: 0.96
     - _ShoreSurfSpeed: 1.85
+    - _ShoreWetGlossiness: 0.85
+    - _ShoreWetHeight: 1.35
     - _Smoothness: 0.885
     - _SpecularAAStrength: 0.68
     - _StormCrestJadeGlow: 0.72

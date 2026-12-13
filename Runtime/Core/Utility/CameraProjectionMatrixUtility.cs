@@ -43,12 +43,13 @@ namespace VividRP.Runtime
                 return Matrix4x4.identity;
             }
 
-            if (ShouldUseCameraProjectionMatrix(camera))
+            if (TryGetProjectionStateMode(camera, out var nativeMode)
+                && nativeMode != CameraProjectionStateMode.Explicit)
             {
-                var projectionMatrix = camera.projectionMatrix;
-                if (IsProjectionMatrixUsable(projectionMatrix))
+                var nativeProjectionMatrix = camera.projectionMatrix;
+                if (IsProjectionMatrixUsable(nativeProjectionMatrix))
                 {
-                    return projectionMatrix;
+                    return nativeProjectionMatrix;
                 }
             }
 
@@ -77,18 +78,15 @@ namespace VividRP.Runtime
                 return Matrix4x4.identity;
             }
 
-            if (ShouldUseCameraProjectionMatrix(camera))
+            if (TryGetProjectionStateMode(camera, out var nativeMode)
+                && nativeMode != CameraProjectionStateMode.Explicit)
             {
-                var projectionMatrix = camera.projectionMatrix;
-                if (IsProjectionMatrixUsable(projectionMatrix))
+                // In Implicit/Physical mode, Unity keeps camera.projectionMatrix live and unjittered,
+                // whereas camera.nonJitteredProjectionMatrix can retain a stale explicit snapshot from prior frames.
+                var nativeProjectionMatrix = camera.projectionMatrix;
+                if (IsProjectionMatrixUsable(nativeProjectionMatrix))
                 {
-                    return projectionMatrix;
-                }
-
-                var nonJitteredProjectionMatrix = camera.nonJitteredProjectionMatrix;
-                if (IsProjectionMatrixUsable(nonJitteredProjectionMatrix))
-                {
-                    return nonJitteredProjectionMatrix;
+                    return nativeProjectionMatrix;
                 }
             }
 
@@ -108,13 +106,6 @@ namespace VividRP.Runtime
             }
 
             return BuildProjectionMatrix(camera);
-        }
-
-        private static bool ShouldUseCameraProjectionMatrix(Camera camera)
-        {
-            // SceneView projection can carry editor-specific viewport/aspect state that is not
-            // represented by Camera parameters. HDRP keeps this raw matrix for view constants.
-            return camera != null && camera.cameraType == CameraType.SceneView;
         }
 
         public static bool IsProjectionMatrixUsable(this Matrix4x4 matrix)
@@ -207,6 +198,7 @@ namespace VividRP.Runtime
                 return;
 
             camera.ResetProjectionMatrix();
+            camera.nonJitteredProjectionMatrix = camera.projectionMatrix;
         }
 
         private static bool IsParameterDrivenProjectionAlreadyRestored(Camera camera, CameraProjectionStateMode mode)
@@ -217,9 +209,12 @@ namespace VividRP.Runtime
             if (!TryGetProjectionStateMode(camera, out var currentMode) || currentMode != mode)
                 return false;
 
-            var expectedProjection = BuildProjectionMatrix(camera);
-            return MaxAbsDiff(camera.projectionMatrix, expectedProjection) <= MatrixTolerance
-                && MaxAbsDiff(camera.nonJitteredProjectionMatrix, expectedProjection) <= MatrixTolerance;
+            if (mode == CameraProjectionStateMode.PhysicalPropertiesBased && !camera.usePhysicalProperties)
+                return false;
+
+            var liveProjection = camera.projectionMatrix;
+            return IsProjectionMatrixUsable(liveProjection)
+                && MaxAbsDiff(camera.nonJitteredProjectionMatrix, liveProjection) <= MatrixTolerance;
         }
 
         private static void RestorePhysicalPropertiesBasedProjection(Camera camera)
@@ -229,7 +224,10 @@ namespace VividRP.Runtime
 
             var currentMode = ResolveProjectionStateMode(camera);
             if (camera.usePhysicalProperties && currentMode == CameraProjectionStateMode.PhysicalPropertiesBased)
+            {
+                camera.nonJitteredProjectionMatrix = camera.projectionMatrix;
                 return;
+            }
 
             // Unity clears usePhysicalProperties when ResetProjectionMatrix() is called on a camera
             // that currently has an explicit projection. Re-enable the physical mode immediately after.
@@ -239,6 +237,8 @@ namespace VividRP.Runtime
 
             if (ResolveProjectionStateMode(camera) != CameraProjectionStateMode.PhysicalPropertiesBased)
                 TrySetProjectionStateMode(camera, CameraProjectionStateMode.PhysicalPropertiesBased);
+
+            camera.nonJitteredProjectionMatrix = camera.projectionMatrix;
         }
 
         private static Matrix4x4 BuildProjectionMatrix(Camera camera, float aspect)
@@ -256,20 +256,25 @@ namespace VividRP.Runtime
 
             if (camera.usePhysicalProperties)
             {
-                Matrix4x4 projectionMatrix;
-                Camera.CalculateProjectionMatrixFromPhysicalProperties(
-                    out projectionMatrix,
-                    camera.focalLength,
-                    camera.sensorSize,
-                    camera.lensShift,
-                    nearClip,
-                    farClip,
-                    new Camera.GateFitParameters(camera.gateFit, aspect));
-                return projectionMatrix;
+                return BuildPhysicalProjectionMatrix(camera, aspect, nearClip, farClip);
             }
 
             var fieldOfView = Mathf.Clamp(camera.fieldOfView, 0.0001f, 179.0f);
             return Matrix4x4.Perspective(fieldOfView, aspect, nearClip, farClip);
+        }
+
+        private static Matrix4x4 BuildPhysicalProjectionMatrix(Camera camera, float aspect, float nearClip, float farClip)
+        {
+            Matrix4x4 projectionMatrix;
+            Camera.CalculateProjectionMatrixFromPhysicalProperties(
+                out projectionMatrix,
+                camera.focalLength,
+                camera.sensorSize,
+                camera.lensShift,
+                nearClip,
+                farClip,
+                new Camera.GateFitParameters(camera.gateFit, aspect));
+            return projectionMatrix;
         }
 
         private static CameraProjectionStateMode ResolveProjectionStateMode(Camera camera)
@@ -312,8 +317,11 @@ namespace VividRP.Runtime
             if (camera == null)
                 return CameraProjectionStateMode.Implicit;
 
-            if (ShouldUseCameraProjectionMatrix(camera))
-                return CameraProjectionStateMode.Explicit;
+            if (TryGetProjectionStateMode(camera, out var nativeMode)
+                && nativeMode != CameraProjectionStateMode.Explicit)
+            {
+                return nativeMode;
+            }
 
             var nonJitteredProjectionMatrix = camera.nonJitteredProjectionMatrix;
             var projectionMatrix = camera.projectionMatrix;
@@ -462,14 +470,8 @@ namespace VividRP.Runtime
                 return false;
 
             var currentAspect = ResolveAspect(camera);
-            if (ProjectionMatchesCameraParameters(camera, projectionMatrix, currentAspect)
-                || ProjectionMatchesCameraParametersIgnoringDepthMapping(camera, projectionMatrix, currentAspect))
-            {
-                mode = camera.usePhysicalProperties
-                    ? CameraProjectionStateMode.PhysicalPropertiesBased
-                    : CameraProjectionStateMode.Implicit;
+            if (TryMatchParameterDrivenModeForAspect(camera, projectionMatrix, currentAspect, out mode))
                 return true;
-            }
 
             if (!TryGetProjectionMatrixAspect(projectionMatrix, out var inferredAspect)
                 || Mathf.Abs(inferredAspect - currentAspect) <= MatrixTolerance)
@@ -477,31 +479,51 @@ namespace VividRP.Runtime
                 return false;
             }
 
-            if (!ProjectionMatchesCameraParameters(camera, projectionMatrix, inferredAspect)
-                && !ProjectionMatchesCameraParametersIgnoringDepthMapping(camera, projectionMatrix, inferredAspect))
-                return false;
-
-            mode = camera.usePhysicalProperties
-                ? CameraProjectionStateMode.PhysicalPropertiesBased
-                : CameraProjectionStateMode.Implicit;
-            return true;
+            return TryMatchParameterDrivenModeForAspect(camera, projectionMatrix, inferredAspect, out mode);
         }
 
-        private static bool ProjectionMatchesCameraParameters(
+        private static bool TryMatchParameterDrivenModeForAspect(
             Camera camera,
             Matrix4x4 projectionMatrix,
-            float aspect)
+            float aspect,
+            out CameraProjectionStateMode mode)
         {
             var expectedProjection = BuildProjectionMatrix(camera, aspect);
-            return MaxAbsDiff(projectionMatrix, expectedProjection) <= MatrixTolerance;
+            if (MatchesProjection(projectionMatrix, expectedProjection))
+            {
+                mode = camera.usePhysicalProperties
+                    ? CameraProjectionStateMode.PhysicalPropertiesBased
+                    : CameraProjectionStateMode.Implicit;
+                return true;
+            }
+
+            // Unity 7 clears Camera.usePhysicalProperties while projectionMatrixMode is Explicit,
+            // while retaining focalLength / sensorSize / lensShift / gateFit.
+            if (!camera.orthographic
+                && !camera.usePhysicalProperties
+                && camera.focalLength > 0.0f
+                && camera.sensorSize.x > 0.0f
+                && camera.sensorSize.y > 0.0f)
+            {
+                var nearClip = Mathf.Max(0.0001f, camera.nearClipPlane);
+                var farClip = Mathf.Max(nearClip + 0.0001f, camera.farClipPlane);
+                var physicalProjection = BuildPhysicalProjectionMatrix(camera, Mathf.Max(aspect, 0.0001f), nearClip, farClip);
+                if (MatchesProjection(projectionMatrix, physicalProjection))
+                {
+                    mode = CameraProjectionStateMode.PhysicalPropertiesBased;
+                    return true;
+                }
+            }
+
+            mode = CameraProjectionStateMode.Explicit;
+            return false;
         }
 
-        private static bool ProjectionMatchesCameraParametersIgnoringDepthMapping(
-            Camera camera,
-            Matrix4x4 projectionMatrix,
-            float aspect)
+        private static bool MatchesProjection(Matrix4x4 projectionMatrix, Matrix4x4 expectedProjection)
         {
-            var expectedProjection = BuildProjectionMatrix(camera, aspect);
+            if (MaxAbsDiff(projectionMatrix, expectedProjection) <= MatrixTolerance)
+                return true;
+
             for (var row = 0; row < 4; row++)
             {
                 for (var column = 0; column < 4; column++)

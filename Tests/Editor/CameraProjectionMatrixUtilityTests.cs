@@ -365,6 +365,96 @@ namespace VividRP.Editor.Tests
             Assert.That(allocatedBytes, Is.Zero);
         }
 
+        [Test]
+        public void SceneViewCamera_RestoreProjectionState_KeepsImplicitMode_AndUpdatesOnClipFovAspectChanges()
+        {
+            var camera = m_GameObject.AddComponent<Camera>();
+            camera.cameraType = CameraType.SceneView;
+            camera.aspect = 16.0f / 9.0f;
+            camera.nearClipPlane = 0.01f;
+            camera.farClipPlane = 1000.0f;
+            camera.fieldOfView = 60.0f;
+
+            var originalState = camera.CaptureProjectionState();
+            var originalProjection = camera.GetNonJitteredProjectionMatrix();
+            var jitterMatrix = Matrix4x4.Translate(new Vector3(0.015625f, -0.03125f, 0.0f));
+            camera.SetProjectionMatrices(jitterMatrix * originalProjection, originalProjection);
+
+            Assert.That(
+                MaxAbsDiff(camera.GetProjectionMatrix(), jitterMatrix * originalProjection),
+                Is.LessThan(0.0001f));
+            Assert.That(
+                MaxAbsDiff(camera.GetNonJitteredProjectionMatrix(), originalProjection),
+                Is.LessThan(0.0001f));
+
+            camera.RestoreProjectionState(originalState);
+
+            camera.nearClipPlane = 0.5f;
+            camera.farClipPlane = 500.0f;
+            camera.fieldOfView = 40.0f;
+            camera.aspect = 2.0f;
+
+            var updatedProjection = camera.GetProjectionMatrix();
+            var updatedNonJittered = camera.GetNonJitteredProjectionMatrix();
+            var expectedProjection = Matrix4x4.Perspective(
+                camera.fieldOfView,
+                camera.aspect,
+                camera.nearClipPlane,
+                camera.farClipPlane);
+
+            Assert.That(originalState.Mode, Is.EqualTo(CameraProjectionMatrixUtility.CameraProjectionStateMode.Implicit));
+            Assert.That(MaxAbsDiff(updatedProjection, expectedProjection), Is.LessThan(0.0001f));
+            Assert.That(MaxAbsDiff(updatedNonJittered, expectedProjection), Is.LessThan(0.0001f));
+        }
+
+        [Test]
+        public void SceneViewCamera_HealsStaleParameterDrivenExplicitProjection_AfterClipAndAspectChange()
+        {
+            var camera = m_GameObject.AddComponent<Camera>();
+            camera.cameraType = CameraType.SceneView;
+            camera.aspect = 2.0f;
+            camera.nearClipPlane = 0.01f;
+            camera.farClipPlane = 1000.0f;
+            camera.fieldOfView = 60.0f;
+
+            var staleProjection = Matrix4x4.Perspective(60.0f, 1.5f, 0.01f, 1000.0f);
+            camera.SetProjectionMatrices(staleProjection, staleProjection);
+
+            camera.nearClipPlane = 0.35f;
+            camera.farClipPlane = 2000.0f;
+
+            var state = camera.CaptureProjectionState();
+            camera.RestoreProjectionState(state);
+
+            var expectedProjection = Matrix4x4.Perspective(
+                camera.fieldOfView,
+                camera.aspect,
+                camera.nearClipPlane,
+                camera.farClipPlane);
+
+            Assert.That(state.Mode, Is.EqualTo(CameraProjectionMatrixUtility.CameraProjectionStateMode.Implicit));
+            Assert.That(MaxAbsDiff(camera.projectionMatrix, expectedProjection), Is.LessThan(0.0001f));
+            Assert.That(MaxAbsDiff(camera.nonJitteredProjectionMatrix, expectedProjection), Is.LessThan(0.0001f));
+        }
+
+        [Test]
+        public void SceneViewCamera_PreservesCustomExplicitProjection()
+        {
+            var camera = m_GameObject.AddComponent<Camera>();
+            camera.cameraType = CameraType.SceneView;
+            var customProjection = Matrix4x4.Frustum(-0.25f, 0.35f, -0.15f, 0.25f, 0.2f, 200.0f);
+            camera.SetProjectionMatrices(customProjection, customProjection);
+
+            var state = camera.CaptureProjectionState();
+            var jittered = Matrix4x4.Translate(new Vector3(0.01f, -0.01f, 0.0f)) * customProjection;
+            camera.SetProjectionMatrices(jittered, customProjection);
+            camera.RestoreProjectionState(state);
+
+            Assert.That(state.Mode, Is.EqualTo(CameraProjectionMatrixUtility.CameraProjectionStateMode.Explicit));
+            Assert.That(MaxAbsDiff(camera.projectionMatrix, customProjection), Is.LessThan(0.0001f));
+            Assert.That(MaxAbsDiff(camera.nonJitteredProjectionMatrix, customProjection), Is.LessThan(0.0001f));
+        }
+
         private static float MaxAbsDiff(Matrix4x4 lhs, Matrix4x4 rhs)
         {
             var maxDiff = 0.0f;

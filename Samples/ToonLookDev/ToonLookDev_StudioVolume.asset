@@ -1,0 +1,575 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &-6128590615900228507
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 452f34d5875993f44b92bd735581e084, type: 3}
+  m_Name: Bloom
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.Bloom
+  active: 0
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  threshold:
+    m_OverrideState: 1
+    m_Value: 0
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0
+  scatter:
+    m_OverrideState: 1
+    m_Value: 0.7
+  tint:
+    m_OverrideState: 1
+    m_Value: {r: 1, g: 1, b: 1, a: 1}
+  dirtTexture:
+    m_OverrideState: 1
+    m_Value: {fileID: 0}
+  dirtIntensity:
+    m_OverrideState: 1
+    m_Value: 0
+  anamorphic:
+    m_OverrideState: 1
+    m_Value: 0
+  resolution:
+    m_OverrideState: 1
+    m_Value: 2
+  highQualityPrefiltering:
+    m_OverrideState: 1
+    m_Value: 0
+  highQualityFiltering:
+    m_OverrideState: 1
+    m_Value: 1
+  experimentalSpdDownsample:
+    m_OverrideState: 1
+    m_Value: 0
+  convolutionKernel:
+    m_OverrideState: 1
+    m_Value: {fileID: 0}
+  convolutionSize:
+    m_OverrideState: 1
+    m_Value: 0.15
+  convolutionBufferScale:
+    m_OverrideState: 1
+    m_Value: 0.25
+  convolutionCenter:
+    m_OverrideState: 1
+    m_Value: {x: 0.5, y: 0.5}
+  convolutionKernelClamp:
+    m_OverrideState: 1
+    m_Value: 0.1
+  convolutionResolutionScale:
+    m_OverrideState: 1
+    m_Value: 0.25
+--- !u!114 &-4539339629037896246
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 13cc0f780af89674e8dbee2c2a909e84, type: 3}
+  m_Name: VirtualShadowMapVolume
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.VirtualShadowMapVolume
+  active: 1
+  enableCSM:
+    m_OverrideState: 1
+    m_Value: 0
+  enableVirtualShadowMapPrototype:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapLocalLights:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapLocalResolution:
+    m_OverrideState: 1
+    m_Value: 4096
+  virtualShadowMapResolutionLodBiasLocal:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapDistantLightPixelThreshold:
+    m_OverrideState: 1
+    m_Value: 128
+  virtualShadowMapDistantLightRefreshBudget:
+    m_OverrideState: 1
+    m_Value: 8
+  virtualShadowMapLocalFinePageQuotaRatio:
+    m_OverrideState: 1
+    m_Value: 0.85
+  virtualShadowMapLocalFullFaceBudget:
+    m_OverrideState: 1
+    m_Value: 36
+  virtualShadowMapResolution:
+    m_OverrideState: 1
+    m_Value: 16384
+  virtualShadowMapPhysicalPageBudget:
+    m_OverrideState: 1
+    m_Value: 2048
+  virtualShadowMapCacheInvalidateUseHZB:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapCacheDeformableMeshesInvalidate:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapCacheFramesStaticThreshold:
+    m_OverrideState: 1
+    m_Value: 100
+  virtualShadowMapPageUpdateBudget:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapRasterVertexBudget:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapFirstLevel:
+    m_OverrideState: 1
+    m_Value: 2
+  virtualShadowMapViewCoverage:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapClipmapFirstLevel:
+    m_OverrideState: 1
+    m_Value: 6
+  virtualShadowMapClipmapLastLevel:
+    m_OverrideState: 1
+    m_Value: 22
+  virtualShadowMapClipmapZRangeScale:
+    m_OverrideState: 1
+    m_Value: 1000
+  virtualShadowMapScreenDensity:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapPagePressure:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapCullBackfacingPixels:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapTargetTexelPixels:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapResolutionLodBias:
+    m_OverrideState: 1
+    m_Value: -2
+  virtualShadowMapThrottleLoadBudget:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapThrottleHistoryWeight:
+    m_OverrideState: 1
+    m_Value: 0.9
+  virtualShadowMapThrottleMaxBias:
+    m_OverrideState: 1
+    m_Value: 99999
+  virtualShadowMapPCF:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapStochasticFiltering:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapSMRT:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapSMRTJointSampling:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapSMRTTemporalDenoise:
+    m_OverrideState: 1
+    m_Value: 0
+  virtualShadowMapSMRTAdaptiveRays:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapSMRTRayCount:
+    m_OverrideState: 1
+    m_Value: 7
+  virtualShadowMapSMRTSamplesPerRay:
+    m_OverrideState: 1
+    m_Value: 8
+  virtualShadowMapSMRTRayCountLocal:
+    m_OverrideState: 1
+    m_Value: 4
+  virtualShadowMapSMRTSamplesPerRayLocal:
+    m_OverrideState: 1
+    m_Value: 4
+  virtualShadowMapSMRTMaxRayLength:
+    m_OverrideState: 1
+    m_Value: 10
+  virtualShadowMapSMRTRayLengthScale:
+    m_OverrideState: 1
+    m_Value: 1.5
+  virtualShadowMapSMRTExtrapolateMaxSlope:
+    m_OverrideState: 1
+    m_Value: 5
+  virtualShadowMapSMRTTexelDitherScale:
+    m_OverrideState: 1
+    m_Value: 2
+  virtualShadowMapSMRTAdaptiveRayCount:
+    m_OverrideState: 1
+    m_Value: 1
+  virtualShadowMapTransition:
+    m_OverrideState: 1
+    m_Value: 0.2
+  virtualShadowMapCoverageTransition:
+    m_OverrideState: 1
+    m_Value: 0.2
+  cascadeCount:
+    m_OverrideState: 1
+    m_Value: 4
+  maxShadowDistance:
+    m_OverrideState: 1
+    m_Value: 150
+  cascadeSplit1:
+    m_OverrideState: 1
+    m_Value: 0.067
+  cascadeSplit2:
+    m_OverrideState: 1
+    m_Value: 0.2
+  cascadeSplit3:
+    m_OverrideState: 1
+    m_Value: 0.467
+  cascadeBorder1:
+    m_OverrideState: 1
+    m_Value: 0.2
+  cascadeBorder2:
+    m_OverrideState: 1
+    m_Value: 0.2
+  cascadeBorder3:
+    m_OverrideState: 1
+    m_Value: 0.2
+  cascadeBorder4:
+    m_OverrideState: 1
+    m_Value: 0.2
+  screenSpaceShadowDenoise:
+    m_OverrideState: 1
+    m_Value: 1
+  shadowResolution:
+    m_OverrideState: 1
+    m_Value: 2048
+  depthBias:
+    m_OverrideState: 1
+    m_Value: 1
+  normalBias:
+    m_OverrideState: 1
+    m_Value: 1
+--- !u!114 &-4341666718126414706
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 5a2cc29f5500429eb17a204c18cdb62a, type: 3}
+  m_Name: Tonemapping
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.Tonemapping
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 7
+  useFullACES:
+    m_OverrideState: 1
+    m_Value: 0
+  aces2SceneColorMultiplier:
+    m_OverrideState: 1
+    m_Value: 1
+  maxBrightness:
+    m_OverrideState: 1
+    m_Value: 1
+  contrast:
+    m_OverrideState: 1
+    m_Value: 1.11
+  linearSectionStart:
+    m_OverrideState: 1
+    m_Value: 0.2
+  linearSectionLength:
+    m_OverrideState: 1
+    m_Value: 0.4
+  blackPow:
+    m_OverrideState: 1
+    m_Value: 1.29
+  blackMin:
+    m_OverrideState: 1
+    m_Value: 0
+  lpmShoulder:
+    m_OverrideState: 1
+    m_Value: 0
+  lpmHdrMax:
+    m_OverrideState: 1
+    m_Value: 16
+  lpmColorGamut:
+    m_OverrideState: 1
+    m_Value: 0
+  lpmSoftGap:
+    m_OverrideState: 1
+    m_Value: 0.0009765625
+  lpmExposure:
+    m_OverrideState: 1
+    m_Value: 0
+  lpmContrast:
+    m_OverrideState: 1
+    m_Value: 0
+  lpmShoulderContrast:
+    m_OverrideState: 1
+    m_Value: 1
+  lpmSaturation:
+    m_OverrideState: 1
+    m_Value: {x: 0, y: 0, z: 0}
+  lpmCrosstalk:
+    m_OverrideState: 1
+    m_Value: {x: 1, y: 1, z: 1}
+  toeStrength:
+    m_OverrideState: 1
+    m_Value: 0
+  toeLength:
+    m_OverrideState: 1
+    m_Value: 0.5
+  shoulderStrength:
+    m_OverrideState: 1
+    m_Value: 0
+  shoulderLength:
+    m_OverrideState: 1
+    m_Value: 0.5
+  shoulderAngle:
+    m_OverrideState: 1
+    m_Value: 0
+  gamma:
+    m_OverrideState: 1
+    m_Value: 1
+  lutTexture:
+    m_OverrideState: 1
+    m_Value: {fileID: 0}
+  lutContribution:
+    m_OverrideState: 1
+    m_Value: 1
+  neutralHDRRangeReductionMode:
+    m_OverrideState: 1
+    m_Value: 2
+  acesPreset:
+    m_OverrideState: 1
+    m_Value: 3
+  fallbackMode:
+    m_OverrideState: 1
+    m_Value: 1
+  hueShiftAmount:
+    m_OverrideState: 1
+    m_Value: 0
+  detectPaperWhite:
+    m_OverrideState: 1
+    m_Value: 0
+  paperWhite:
+    m_OverrideState: 1
+    m_Value: 300
+  detectBrightnessLimits:
+    m_OverrideState: 1
+    m_Value: 1
+  minNits:
+    m_OverrideState: 1
+    m_Value: 0.005
+  maxNits:
+    m_OverrideState: 1
+    m_Value: 1000
+--- !u!114 &-1959731344497002858
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f4ee3354863942144839e6e3259c4cc2, type: 3}
+  m_Name: SkySettingsVolume
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.SkySettingsVolume
+  active: 1
+  skyType:
+    m_OverrideState: 1
+    m_Value: 0
+  updateMode:
+    m_OverrideState: 1
+    m_Value: 0
+  updatePeriod:
+    m_OverrideState: 1
+    m_Value: 0
+  includeSunInBaking:
+    m_OverrideState: 1
+    m_Value: 0
+  generatedCubemapQuality:
+    m_OverrideState: 1
+    m_Value: 0
+  renderingSpace:
+    m_OverrideState: 1
+    m_Value: 1
+  centerMode:
+    m_OverrideState: 1
+    m_Value: 0
+  planetCenter:
+    m_OverrideState: 1
+    m_Value: {x: 0, y: -6378100, z: 0}
+--- !u!114 &-44807165581774182
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7a2d4f6695fc8694ebc7b52a2851df3c, type: 3}
+  m_Name: AutoExposure
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.AutoExposure
+  active: 1
+  m_UnrealDefaultProfileVersion: 0
+  enabled:
+    m_OverrideState: 1
+    m_Value: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 1
+  percent:
+    m_OverrideState: 1
+    m_Value: {x: 10, y: 90}
+  minBrightness:
+    m_OverrideState: 1
+    m_Value: 0.03
+  maxBrightness:
+    m_OverrideState: 1
+    m_Value: 8
+  minEV100:
+    m_OverrideState: 1
+    m_Value: -10
+  maxEV100:
+    m_OverrideState: 1
+    m_Value: 20
+  speedUp:
+    m_OverrideState: 1
+    m_Value: 3
+  speedDown:
+    m_OverrideState: 1
+    m_Value: 1
+  manualEV100:
+    m_OverrideState: 1
+    m_Value: 0
+  applyPhysicalCameraExposure:
+    m_OverrideState: 1
+    m_Value: 0
+  exposureCompensation:
+    m_OverrideState: 1
+    m_Value: 0.25
+  exposureMeteringMask:
+    m_OverrideState: 1
+    m_Value: {fileID: 0}
+  exposureCompensationCurve:
+    m_OverrideState: 1
+    m_Value:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: -16
+        value: 0
+        inSlope: 0
+        outSlope: 0
+        tangentMode: 0
+        weightedMode: 0
+        inWeight: 0
+        outWeight: 0
+      - serializedVersion: 3
+        time: 16
+        value: 0
+        inSlope: 0
+        outSlope: 0
+        tangentMode: 0
+        weightedMode: 0
+        inWeight: 0
+        outWeight: 0
+      m_PreInfinity: 2
+      m_PostInfinity: 2
+      m_RotationOrder: 4
+  histogramLogRange:
+    m_OverrideState: 1
+    m_Value: {x: -10, y: 20}
+  histogramLogMin:
+    m_OverrideState: 1
+    m_Value: -10
+  histogramLogMax:
+    m_OverrideState: 1
+    m_Value: 20
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d7fd9488000d3734a9e00ee676215985, type: 3}
+  m_Name: ToonLookDev_StudioVolume
+  m_EditorClassIdentifier: Unity.RenderPipelines.Core.Runtime::UnityEngine.Rendering.VolumeProfile
+  components:
+  - {fileID: 7558158383664289380}
+  - {fileID: -1959731344497002858}
+  - {fileID: -44807165581774182}
+  - {fileID: -4341666718126414706}
+  - {fileID: -6128590615900228507}
+  - {fileID: -4539339629037896246}
+  - {fileID: 0}
+  - {fileID: 0}
+--- !u!114 &7558158383664289380
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f66a548095611934784ad9db2df1078d, type: 3}
+  m_Name: VividToonRenderingVolume
+  m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.ToonCharacter.VividToonRenderingVolume
+  active: 1
+  enableToonRendering:
+    m_OverrideState: 1
+    m_Value: 1
+  enableBangDepthShadow:
+    m_OverrideState: 1
+    m_Value: 1
+  useStencilBangShadow:
+    m_OverrideState: 1
+    m_Value: 1
+  enableOutline:
+    m_OverrideState: 1
+    m_Value: 1
+  enableEyeOverlay:
+    m_OverrideState: 1
+    m_Value: 1
+  maxDirectLuminance:
+    m_OverrideState: 1
+    m_Value: 2.6
+  maxLocalLightLuminance:
+    m_OverrideState: 1
+    m_Value: 2
+  minAmbientFloor:
+    m_OverrideState: 1
+    m_Value: 0.04
+  outlineGlobalScale:
+    m_OverrideState: 1
+    m_Value: 1
+  rimGlobalScale:
+    m_OverrideState: 1
+    m_Value: 0.82
+  bangShadowGlobalStrength:
+    m_OverrideState: 1
+    m_Value: 1
+  eyeOverlayGlobalAlpha:
+    m_OverrideState: 1
+    m_Value: 1
+  eyeOverlayMaxDepthGapMeters:
+    m_OverrideState: 1
+    m_Value: 0.16

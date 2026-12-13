@@ -1,0 +1,109 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Toon_05a_ClothNavy
+  m_Shader: {fileID: 4800000, guid: 9b7a997064607404b968d9af53ae0be7, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords:
+  - _TOONMATERIALTYPE_CLOTH
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap:
+    RenderType: Opaque
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _EmissionMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _LightMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MainTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MatCapMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RampAtlas:
+        m_Texture: {fileID: 2800000, guid: 94d5a9ba41c34974f8d97cff13942e31, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _AlphaClip: 0
+    - _AmbientWeight: 0.4
+    - _BaseInputs: 1
+    - _BumpScale: 1
+    - _Cull: 2
+    - _Cutoff: 0.5
+    - _EmissionGroup: 0
+    - _EnvShadowWeight: 0.85
+    - _FogWeight: 1
+    - _FresnelRimPower: 4
+    - _FresnelRimWeight: 0.25
+    - _MatCapIntensity: 0
+    - _MinAmbientFloor: 0.08
+    - _OutlineColorBlend: 0.75
+    - _OutlineDistanceScale: 0.7
+    - _OutlineGroup: 1
+    - _OutlineWidth: 2.1
+    - _OutlineZOffset: 0.5
+    - _RampOffset: 0
+    - _RampRowIndex: 0.625
+    - _RampSoftness: 0.06
+    - _ReceiveDecals: 0
+    - _RimDepthThreshold: 0.08
+    - _RimDistanceFalloff: 0.65
+    - _RimGroup: 1
+    - _RimIntensity: 1.15
+    - _RimLightDirMask: 0.5
+    - _RimWidthPx: 2.6
+    - _SilkAnisoShift: 0.15
+    - _SpecularGroup: 1
+    - _SpecularIntensity: 0.45
+    - _SpecularPower: 32
+    - _SpecularStepSoftness: 0.06
+    - _SpecularStepThreshold: 0.65
+    - _StockingDenier: 0.45
+    - _StockingPower: 1.6
+    - _SurfaceOptions: 1
+    - _ToonMaterialType: 0
+    - _ToonShading: 1
+    - _UseLightMap: 0
+    - _UseRampAtlas: 1
+    m_Colors:
+    - _BaseColor: {r: 0.24, g: 0.32, b: 0.58, a: 1}
+    - _Color: {r: 0.23999995, g: 0.31999996, b: 0.58, a: 1}
+    - _EmissionColor: {r: 0, g: 0, b: 0, a: 1}
+    - _OutlineColor: {r: 0.14, g: 0.12, b: 0.22, a: 1}
+    - _RimColor: {r: 0.85, g: 0.95, b: 1, a: 1}
+    - _ShadowTint: {r: 0.45, g: 0.44, b: 0.66, a: 1}
+    - _SpecularColor: {r: 1, g: 0.97999996, b: 0.95, a: 1}
+    - _StockingSkinColor: {r: 0.95, g: 0.78, b: 0.69, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

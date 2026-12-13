@@ -1,0 +1,111 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Toon_04a_SkinFace
+  m_Shader: {fileID: 4800000, guid: 3dad6037980c3c248b3f6d2099e59249, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords:
+  - _TOONSKINMODE_FACE
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap:
+    RenderType: Opaque
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _FaceSDFMap:
+        m_Texture: {fileID: 2800000, guid: 42d92afe9dff957448a9480ea495fd13, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MainTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RampAtlas:
+        m_Texture: {fileID: 2800000, guid: 94d5a9ba41c34974f8d97cff13942e31, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _SkinMaskMap:
+        m_Texture: {fileID: 2800000, guid: 63984c55e06d1924fa517de415decb85, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _AlphaClip: 0
+    - _AmbientWeight: 0.38
+    - _BangShadowDepthBias: 0.004
+    - _BangShadowFilterRadius: 1.15
+    - _BangShadowMaxElevation: 0.65
+    - _BangShadowMaxThickness: 0.16
+    - _BangShadowOffset: 1.65
+    - _BangShadowStrength: 0.96
+    - _BaseInputs: 1
+    - _BlushStrength: 0.46
+    - _BumpScale: 0.25
+    - _Cull: 2
+    - _Cutoff: 0.5
+    - _EnvShadowWeight: 0.18
+    - _FaceGroup: 1
+    - _FaceSDFFlipX: 0
+    - _FaceSDFPitchFade: 0.85
+    - _FaceSDFSoftness: 0.04
+    - _FaceSDFUseUV1: 0
+    - _FogWeight: 1
+    - _FresnelRimPower: 5
+    - _FresnelRimWeight: 0.15
+    - _LipSpecularIntensity: 0.25
+    - _LipSpecularPower: 42
+    - _MinAmbientFloor: 0.12
+    - _OutlineColorBlend: 0.55
+    - _OutlineDistanceScale: 0.75
+    - _OutlineGroup: 1
+    - _OutlineWidth: 1.35
+    - _OutlineZOffset: 1
+    - _RampOffset: 0.04
+    - _RampRowIndex: 0.125
+    - _RampSoftness: 0.08
+    - _ReceiveDecals: 0
+    - _RimDepthThreshold: 0.08
+    - _RimDistanceFalloff: 0.7
+    - _RimGroup: 1
+    - _RimIntensity: 0.45
+    - _RimLightDirMask: 0.65
+    - _RimWidthPx: 1.8
+    - _SkinSssBandStrength: 0.34
+    - _SurfaceOptions: 1
+    - _ToonShading: 1
+    - _ToonSkinMode: 0
+    - _UseFaceSDF: 1
+    - _UseRampAtlas: 1
+    m_Colors:
+    - _BangShadowTint: {r: 0.56, g: 0.42, b: 0.64, a: 1}
+    - _BaseColor: {r: 1, g: 0.9, b: 0.85, a: 1}
+    - _BlushColor: {r: 0.97999996, g: 0.52, b: 0.53999996, a: 1}
+    - _Color: {r: 1, g: 0.9, b: 0.85, a: 1}
+    - _LipSpecularColor: {r: 1, g: 0.92, b: 0.9, a: 1}
+    - _OutlineColor: {r: 0.45, g: 0.24, b: 0.22, a: 1}
+    - _RimColor: {r: 1, g: 0.92, b: 0.88, a: 1}
+    - _ShadowTint: {r: 0.88, g: 0.68, b: 0.68, a: 1}
+    - _SkinSssBandColor: {r: 0.97999996, g: 0.47999996, b: 0.35999998, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

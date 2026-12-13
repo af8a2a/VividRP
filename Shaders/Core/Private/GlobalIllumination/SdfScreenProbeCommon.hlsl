@@ -182,11 +182,14 @@ bool LoadReceiverWithDepthAndRoughness(uint2 pixel, out float depth, out float3 
     float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(pixel, 0));
     if (!VividIsSurfaceSummaryGBufferABIValid(rt1.a))
         return false;
-    uint surfaceClass = VividGetDeferredExportClass(
-        VividDecodeDeferredExportHeader(_SdfDiffuseGBuffer0.Load(int3(pixel, 0)).a));
+    uint exportHeader = VividDecodeDeferredExportHeader(_SdfDiffuseGBuffer0.Load(int3(pixel, 0)).a);
+    uint surfaceClass = VividGetDeferredExportClass(exportHeader);
+    bool isStylizedDiffuseGiReceiver = (surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_UNLIT)
+        && VividHasDeferredExportFlag(exportHeader, VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_SSR);
     if (surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_FAST_SLAB
         && surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_DUAL_SLAB
-        && surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE)
+        && surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE
+        && !isStylizedDiffuseGiReceiver)
         return false;
 
     float2 uv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw;

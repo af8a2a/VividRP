@@ -25,6 +25,7 @@ namespace VividRP.Runtime
         private static readonly int s_ShellHeightId = Shader.PropertyToID("_ShellHeight");
         private static readonly int s_ShellStepId = Shader.PropertyToID("_ShellStep");
         private static readonly int s_FurLengthId = Shader.PropertyToID("_FurLength");
+        private static readonly int s_CombBendStrengthId = Shader.PropertyToID("_CombBendStrength");
         private static readonly int s_GravityWSId = Shader.PropertyToID("_GravityWS");
         private static readonly int s_GravityStrengthId = Shader.PropertyToID("_GravityStrength");
         private static readonly int s_WindStrengthId = Shader.PropertyToID("_WindStrength");
@@ -119,6 +120,7 @@ namespace VividRP.Runtime
         private MeshRenderer m_CachedSiblingRenderer;
         private Material m_CachedBoundsMaterial;
         private bool m_HasFurLengthProp;
+        private bool m_HasCombBendStrengthProp;
         private bool m_HasGravityWSProp;
         private bool m_HasGravityStrengthProp;
         private bool m_HasWindStrengthProp;
@@ -619,17 +621,19 @@ namespace VividRP.Runtime
             {
                 m_CachedBoundsMaterial = material;
                 m_HasFurLengthProp = material.HasProperty(s_FurLengthId);
+                m_HasCombBendStrengthProp = material.HasProperty(s_CombBendStrengthId);
                 m_HasGravityWSProp = material.HasProperty(s_GravityWSId);
                 m_HasGravityStrengthProp = material.HasProperty(s_GravityStrengthId);
                 m_HasWindStrengthProp = material.HasProperty(s_WindStrengthId);
             }
 
             float furLength = m_HasFurLengthProp ? material.GetFloat(s_FurLengthId) : 0.0f;
+            float combBendStrength = m_HasCombBendStrengthProp ? material.GetFloat(s_CombBendStrengthId) : 0.0f;
             Vector3 gravityWS = m_HasGravityWSProp ? (Vector3)material.GetVector(s_GravityWSId) : Vector3.down;
             float gravityStrength = m_HasGravityStrengthProp ? material.GetFloat(s_GravityStrengthId) : 0.0f;
             float windStrength = m_HasWindStrengthProp ? material.GetFloat(s_WindStrengthId) : 0.0f;
 
-            return ComputeMaxFurWorldExtrusion(furLength, gravityWS, gravityStrength, windStrength, m_ExtraBoundsPadding);
+            return ComputeMaxFurWorldExtrusion(furLength, gravityWS, gravityStrength, windStrength, m_ExtraBoundsPadding, combBendStrength);
         }
 
         /// <summary>
@@ -711,13 +715,15 @@ namespace VividRP.Runtime
             Vector3 gravityWS,
             float gravityStrength,
             float windStrength,
-            float extraPadding)
+            float extraPadding,
+            float combBendStrength = 0.0f)
         {
             float length = Mathf.Max(0.0f, furLength);
+            float combOffset = Mathf.Max(0.0f, combBendStrength);
             float gravityMag = gravityWS.magnitude;
             float gravityOffset = Mathf.Max(0.0f, gravityStrength) * gravityMag;
             float windOffset = Mathf.Max(0.0f, windStrength) * k_MaxWindGustAmplitude;
-            return length * (1.0f + gravityOffset + windOffset) + Mathf.Max(0.0f, extraPadding);
+            return length * (1.0f + combOffset + gravityOffset + windOffset) + Mathf.Max(0.0f, extraPadding);
         }
 
         /// <summary>

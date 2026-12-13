@@ -1,0 +1,93 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Toon_03a_EyeIris
+  m_Shader: {fileID: 4800000, guid: 7b186d81386847b4ea3487cefb830a6d, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords:
+  - _TOONEYEPART_IRIS
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap:
+    RenderType: Opaque
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 2800000, guid: c77ef48b1a7761e4c8655a9c5041769a, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MainTex:
+        m_Texture: {fileID: 2800000, guid: c77ef48b1a7761e4c8655a9c5041769a, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MatCapMap:
+        m_Texture: {fileID: 2800000, guid: b449eddfd455348428da90b9a4b4ff43, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RampAtlas:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _AlphaClip: 0
+    - _AmbientWeight: 0.45
+    - _BangShadowDepthBias: 0.004
+    - _BangShadowFilterRadius: 1.15
+    - _BangShadowGroup: 1
+    - _BangShadowMaxElevation: 0.65
+    - _BangShadowMaxThickness: 0.16
+    - _BangShadowOffset: 1.15
+    - _BangShadowStrength: 0.48
+    - _BaseInputs: 1
+    - _CatchlightIntensity: 1.15
+    - _CatchlightParallax: 0.025
+    - _Cull: 2
+    - _Cutoff: 0.5
+    - _EnvShadowWeight: 0.2
+    - _EyeDetailGroup: 1
+    - _EyeOverlayAlpha: 0.48
+    - _EyeOverlayBrightness: 0.92
+    - _EyeOverlayGroup: 1
+    - _EyelidShadowStrength: 0.35
+    - _FogWeight: 1
+    - _IrisCausticStrength: 0.85
+    - _IrisMinBrightness: 0.25
+    - _IrisParallaxDepth: 0.035
+    - _MatCapIntensity: 0.25
+    - _MinAmbientFloor: 0.18
+    - _RampOffset: 0.12
+    - _RampRowIndex: 0.5
+    - _RampSoftness: 0.15
+    - _ReceiveDecals: 0
+    - _SurfaceOptions: 1
+    - _ToonEyePart: 0
+    - _ToonShading: 1
+    - _UseRampAtlas: 0
+    m_Colors:
+    - _BangShadowTint: {r: 0.72, g: 0.7, b: 0.8, a: 1}
+    - _BaseColor: {r: 1, g: 1, b: 1, a: 1}
+    - _CatchlightColor: {r: 1, g: 1, b: 1, a: 1}
+    - _CatchlightPrimary: {r: 0.62, g: 0.64, b: 0.075, a: 0.02}
+    - _CatchlightSecondary: {r: 0.38, g: 0.36, b: 0.04, a: 0.015}
+    - _Color: {r: 1, g: 1, b: 1, a: 1}
+    - _EyeOverlayTint: {r: 0.95, g: 0.92, b: 0.96, a: 1}
+    - _EyelidShadowColor: {r: 0.68, g: 0.65999997, b: 0.78, a: 1}
+    - _IrisCausticColor: {r: 0.92, g: 0.96, b: 1, a: 1}
+    - _IrisCenterUV: {r: 0.5, g: 0.5, b: 0, a: 0}
+    - _ShadowTint: {r: 0.74, g: 0.7, b: 0.82, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

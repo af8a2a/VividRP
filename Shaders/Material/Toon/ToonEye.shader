@@ -63,11 +63,15 @@ Shader "VividRP/Material/Toon/ToonEye"
 
         [Main(FaceSDFSync, _, on, off)] _FaceSdfSyncGroup("Shared Face SDF Shadow Sync (UV1)", Float) = 1
         [Tex(FaceSDFSync)] _FaceSDFMap("Shared Face SDF Map (Linear RGBA)", 2D) = "white" {}
+        [NoScaleOffset] [Tex(FaceSDFSync)] _FaceSDFOmniMap("Shared Face SDF Omni Map (R:Top G:Bot BA:BentN, Linear)", 2D) = "gray" {}
         [SubToggle(FaceSDFSync, _)] _UseFaceSDF("Sync Shadow With Face SDF", Float) = 0
         [SubToggle(FaceSDFSync, _)] _FaceSDFUseUV1("Sample Face SDF With UV1", Float) = 1
         [SubToggle(FaceSDFSync, _)] _FaceSDFFlipX("Flip Face SDF Left/Right", Float) = 0
         [Sub(FaceSDFSync)] _FaceSDFSoftness("Face SDF Softness", Range(0.004, 0.25)) = 0.06
-        [Sub(FaceSDFSync)] _FaceSDFPitchFade("Overhead Pitch Fade Start", Range(0.5, 0.98)) = 0.85
+        [Sub(FaceSDFSync)] _FaceSDFPitchStrength("Omnidirectional Pitch Strength", Range(0.0, 1.0)) = 1.0
+        [Sub(FaceSDFSync)] _FaceSDFMaxUpSin("Pitch Soft-Knee Max Up Sin", Range(0.15, 1.0)) = 1.0
+        [Sub(FaceSDFSync)] _FaceSDFMaxDownSin("Pitch Soft-Knee Max Down Sin", Range(0.15, 1.0)) = 1.0
+        [HideInInspector] _FaceSDFPitchFade("Overhead Pitch Fade Start (Legacy)", Range(0.5, 0.98)) = 0.85
         [Sub(FaceSDFSync)] _FaceSDFShadowWeight("Eye Face SDF Influence", Range(0.0, 1.0)) = 0.72
 
         [Main(ToonShading, _, on, off)] _ToonShading("Shading & Lighting", Float) = 1
@@ -161,6 +165,9 @@ Shader "VividRP/Material/Toon/ToonEye"
                 float _FaceSDFUseUV1;
                 float _FaceSDFFlipX;
                 float _FaceSDFSoftness;
+                float _FaceSDFPitchStrength;
+                float _FaceSDFMaxUpSin;
+                float _FaceSDFMaxDownSin;
                 float _FaceSDFPitchFade;
                 float _FaceSDFShadowWeight;
                 float _UseRampAtlas;
@@ -193,6 +200,7 @@ Shader "VividRP/Material/Toon/ToonEye"
             TEXTURE2D(_RMOMap);     SAMPLER(sampler_RMOMap);
             TEXTURE2D(_MatCapMap);  SAMPLER(sampler_MatCapMap);
             TEXTURE2D(_FaceSDFMap); SAMPLER(sampler_FaceSDFMap);
+            TEXTURE2D(_FaceSDFOmniMap);
             TEXTURE2D(_RampAtlas);  SAMPLER(sampler_RampAtlas);
 
             // Multi-layer Snell-refracted concave iris bowl POM + extra deep pupil layer parallax.
@@ -348,6 +356,7 @@ Shader "VividRP/Material/Toon/ToonEye"
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma shader_feature_local_fragment _RMOMAP
+                #pragma shader_feature_local_fragment _FACE_SDF_OMNI
                 #pragma shader_feature_local_fragment _TOONEYEPART_IRIS _TOONEYEPART_SCLERA _TOONEYEPART_BROWLASH _TOONEYEPART_CORNEABLEND _TOONEYEPART_EYESHADOW
                 #pragma vertex VertToonEye
                 #pragma fragment FragToonEyeForward
@@ -446,10 +455,20 @@ Shader "VividRP/Material/Toon/ToonEye"
                     if (_UseFaceSDF > 0.5f)
                     {
                         float2 ovFaceUV = (_FaceSDFUseUV1 > 0.5f) ? uv1 : uv0;
+                    #if defined(_FACE_SDF_OMNI)
+                        float ovSdfLit = VividToonEvaluateFaceSDFOmni(
+                            ovFaceUV, ovMainL, ovHeadF, ovHeadR, ovHeadU,
+                            _FaceSDFSoftness, _FaceSDFFlipX,
+                            _FaceSDFPitchStrength, _FaceSDFMaxUpSin, _FaceSDFMaxDownSin,
+                            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap),
+                            _FaceSDFOmniMap);
+                    #else
                         float ovSdfLit = VividToonEvaluateFaceSDF(
                             ovFaceUV, ovMainL, ovHeadF, ovHeadR, ovHeadU,
-                            _FaceSDFSoftness, _FaceSDFFlipX, _FaceSDFPitchFade,
+                            _FaceSDFSoftness, _FaceSDFFlipX,
+                            _FaceSDFPitchStrength, _FaceSDFMaxUpSin, _FaceSDFMaxDownSin,
                             TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+                    #endif
                         ovLit = lerp(ovLit, ovSdfLit, saturate(_FaceSDFShadowWeight));
                     }
 
@@ -635,6 +654,21 @@ Shader "VividRP/Material/Toon/ToonEye"
                     if (_UseFaceSDF > 0.5f)
                     {
                         float2 faceSdfUV = (_FaceSDFUseUV1 > 0.5f) ? uv1 : uv0;
+                    #if defined(_FACE_SDF_OMNI)
+                        float faceSdfLit = VividToonEvaluateFaceSDFOmni(
+                            faceSdfUV,
+                            mainL,
+                            headF,
+                            headR,
+                            headU,
+                            _FaceSDFSoftness,
+                            _FaceSDFFlipX,
+                            _FaceSDFPitchStrength,
+                            _FaceSDFMaxUpSin,
+                            _FaceSDFMaxDownSin,
+                            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap),
+                            _FaceSDFOmniMap);
+                    #else
                         float faceSdfLit = VividToonEvaluateFaceSDF(
                             faceSdfUV,
                             mainL,
@@ -643,8 +677,11 @@ Shader "VividRP/Material/Toon/ToonEye"
                             headU,
                             _FaceSDFSoftness,
                             _FaceSDFFlipX,
-                            _FaceSDFPitchFade,
+                            _FaceSDFPitchStrength,
+                            _FaceSDFMaxUpSin,
+                            _FaceSDFMaxDownSin,
                             TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+                    #endif
                         baseEyeLit = lerp(baseEyeLit, faceSdfLit, saturate(_FaceSDFShadowWeight));
                     }
                     s.customMainShadow = saturate(baseEyeLit * bangVis);

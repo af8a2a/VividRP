@@ -47,6 +47,7 @@ namespace VividRP.Editor
         private static readonly int s_OutlineWidthId = Shader.PropertyToID("_OutlineWidth");
         private static readonly int s_EyeOverlayAlphaId = Shader.PropertyToID("_EyeOverlayAlpha");
         private static readonly int s_RMOMapId = Shader.PropertyToID("_RMOMap");
+        private static readonly int s_FaceSdfOmniMapId = Shader.PropertyToID("_FaceSDFOmniMap");
         private static readonly int s_ToonMaterialTypeId = Shader.PropertyToID("_ToonMaterialType");
         private static readonly int s_ToonSkinModeId = Shader.PropertyToID("_ToonSkinMode");
         private static readonly int s_UseLightMapId = Shader.PropertyToID("_UseLightMap");
@@ -183,6 +184,15 @@ namespace VividRP.Editor
                     material.EnableKeyword("_RMOMAP");
                 else
                     material.DisableKeyword("_RMOMAP");
+            }
+
+            if (material.HasProperty(s_FaceSdfOmniMapId))
+            {
+                bool hasFaceSdfOmniMap = material.GetTexture(s_FaceSdfOmniMapId) != null;
+                if (hasFaceSdfOmniMap)
+                    material.EnableKeyword("_FACE_SDF_OMNI");
+                else
+                    material.DisableKeyword("_FACE_SDF_OMNI");
             }
 
             if (material.HasProperty(s_UseLightMapId))

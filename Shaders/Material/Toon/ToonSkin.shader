@@ -28,11 +28,16 @@ Shader "VividRP/Material/Toon/ToonSkin"
 
         [Main(FaceSDFAndBangShadow, _, on, off)] _FaceGroup("Face SDF & Screen-Space Bang Shadow", Float) = 1
         [Tex(FaceSDFAndBangShadow)] _FaceSDFMap("Face SDF Map (R:Shadow G:SpecL B:SpecR A:Mask)", 2D) = "white" {}
+        [NoScaleOffset] [Tex(FaceSDFAndBangShadow)] _FaceSDFOmniMap("Face SDF Omni Map (R:Top G:Bot BA:BentN, Linear)", 2D) = "gray" {}
         [SubToggle(FaceSDFAndBangShadow, _)] _UseFaceSDF("Enable Face SDF Shadow", Float) = 1
         [SubToggle(FaceSDFAndBangShadow, _)] _FaceSDFUseUV1("Sample Face SDF With UV1", Float) = 0
         [SubToggle(FaceSDFAndBangShadow, _)] _FaceSDFFlipX("Flip Face SDF Left/Right", Float) = 0
         [Sub(FaceSDFAndBangShadow)] _FaceSDFSoftness("Face SDF Softness", Range(0.005, 0.25)) = 0.045
-        [Sub(FaceSDFAndBangShadow)] _FaceSDFPitchFade("Overhead Pitch Fade Start", Range(0.55, 0.98)) = 0.85
+        [Sub(FaceSDFAndBangShadow)] _FaceSDFPitchStrength("Omnidirectional Pitch Strength", Range(0.0, 1.0)) = 1.0
+        [Sub(FaceSDFAndBangShadow)] _FaceSDFMaxUpSin("Pitch Soft-Knee Max Up Sin", Range(0.15, 1.0)) = 1.0
+        [Sub(FaceSDFAndBangShadow)] _FaceSDFMaxDownSin("Pitch Soft-Knee Max Down Sin", Range(0.15, 1.0)) = 1.0
+        [Sub(FaceSDFAndBangShadow)] _FaceLocalLightEllipsoidBlend("Local/Indirect Light Ellipsoid Blend", Range(0.0, 1.0)) = 0.75
+        [HideInInspector] _FaceSDFPitchFade("Overhead Pitch Fade Start (Legacy)", Range(0.55, 0.98)) = 0.85
         [SubToggle(FaceSDFAndBangShadow, _)] _UseFaceSDFSpecular("Enable GFL2 Nose/Lip SDF Specular (GB)", Float) = 0
         [Sub(FaceSDFAndBangShadow)] _FaceSpecColor("Nose / Lip SDF Highlight Color", Color) = (1.0, 0.97, 0.95, 1.0)
         [Sub(FaceSDFAndBangShadow)] _FaceSpecIntensity("Nose / Lip SDF Highlight Intensity", Range(0.0, 2.0)) = 0.48
@@ -158,6 +163,10 @@ Shader "VividRP/Material/Toon/ToonSkin"
                 float _FaceSDFUseUV1;
                 float _FaceSDFFlipX;
                 float _FaceSDFSoftness;
+                float _FaceSDFPitchStrength;
+                float _FaceSDFMaxUpSin;
+                float _FaceSDFMaxDownSin;
+                float _FaceLocalLightEllipsoidBlend;
                 float _FaceSDFPitchFade;
                 float _UseFaceSDFSpecular;
                 float4 _FaceSpecColor;
@@ -236,6 +245,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
             TEXTURE2D(_DetailNormalMap);     SAMPLER(sampler_DetailNormalMap);
             TEXTURE2D(_BodySheerMatCapMap);  SAMPLER(sampler_BodySheerMatCapMap);
             TEXTURE2D(_FaceSDFMap);          SAMPLER(sampler_FaceSDFMap);
+            TEXTURE2D(_FaceSDFOmniMap);
             TEXTURE2D(_RampAtlas);           SAMPLER(sampler_RampAtlas);
         ENDHLSL
 
@@ -359,6 +369,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma shader_feature_local_fragment _RMOMAP
                 #pragma shader_feature_local_fragment _USE_SKIN_MASK
+                #pragma shader_feature_local_fragment _FACE_SDF_OMNI
                 #pragma shader_feature_local_fragment _TOONSKINMODE_FACE _TOONSKINMODE_BODY
                 #pragma vertex VertToonSkin
                 #pragma fragment FragToonSkin
@@ -393,6 +404,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma shader_feature_local_fragment _RMOMAP
                 #pragma shader_feature_local_fragment _USE_SKIN_MASK
+                #pragma shader_feature_local_fragment _FACE_SDF_OMNI
                 #pragma shader_feature_local_fragment _TOONSKINMODE_FACE _TOONSKINMODE_BODY
                 #pragma vertex VertToonSkin
                 #pragma fragment FragToonSkin

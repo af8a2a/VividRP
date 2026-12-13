@@ -36,6 +36,7 @@ struct VividToonSurfaceData
     float  lumenGiWeight;           // Per-part Lumen real-time indirect diffuse GI weight
     float  indirectChromaPreserve;  // Preserves anime palette saturation in real-time GI/Sky ambient
     float3 envNormalWS;             // Optional dedicated reflection normal (e.g. convex eye cornea); 0 -> normalWS
+    float3 diffuseNormalWS;         // Optional smoothed diffuse normal (e.g. anime face ellipsoid proxy); 0 -> normalWS
 
     // Stylized Ramp & Shadow controls
     float  useRampAtlas;            // > 0.5 samples rampAtlas; <= 0.5 uses analytic smoothstep ramp
@@ -87,6 +88,7 @@ VividToonSurfaceData VividCreateDefaultToonSurfaceData()
     s.lumenGiWeight = 0.85f;
     s.indirectChromaPreserve = 0.65f;
     s.envNormalWS = 0.0f.xxx;
+    s.diffuseNormalWS = 0.0f.xxx;
     s.useRampAtlas = 0.0f;
     s.rampRowUV = 0.5f;
     s.rampOffset = 0.0f;
@@ -291,6 +293,7 @@ float3 VividToonEvaluateLighting(
     TEXTURE2D_PARAM(rampAtlas, sampler_rampAtlas))
 {
     float3 N = SafeNormalize(s.normalWS);
+    float3 diffuseN = dot(s.diffuseNormalWS, s.diffuseNormalWS) > 1e-4f ? SafeNormalize(s.diffuseNormalWS) : N;
     float3 V = SafeNormalize(s.viewDirWS);
     float NdotV = saturate(dot(N, V));
 
@@ -336,8 +339,8 @@ float3 VividToonEvaluateLighting(
         }
         else
         {
-            float wrapL = saturate((dot(N, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
-            float celL = smoothstep(0.45f, 0.65f, dot(N, L) * 0.5f + 0.5f);
+            float wrapL = saturate((dot(diffuseN, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
+            float celL = smoothstep(0.45f, 0.65f, dot(diffuseN, L) * 0.5f + 0.5f);
             extraDirDiffuse += clampedCol * (lerp(wrapL, celL, saturate(s.celDiffuseBlend)) * 0.55f);
             if (s.pbrSpecularIntensity > 1e-4f)
             {
@@ -447,8 +450,8 @@ float3 VividToonEvaluateLighting(
             continue;
 
         float3 pCol = max(pl.color, 0.0f.xxx) * atten;
-        float wrapLocal = saturate((dot(N, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
-        float celLocal = smoothstep(0.28f, 0.72f, dot(N, L) * 0.5f + 0.5f);
+        float wrapLocal = saturate((dot(diffuseN, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
+        float celLocal = smoothstep(0.28f, 0.72f, dot(diffuseN, L) * 0.5f + 0.5f);
         localDiffuseAccum += pCol * lerp(wrapLocal, celLocal, saturate(s.celDiffuseBlend));
 
         if (s.pbrSpecularIntensity > 1e-4f)
@@ -472,8 +475,8 @@ float3 VividToonEvaluateLighting(
             float atten = rcp(distSq) * saturate(1.0f - pow(centerDist / max(al.range, 1e-3f), 4.0f));
             float solidAngle = max(al.width * max(al.height, 0.05f), 0.01f);
             float3 aCol = max(al.color, 0.0f.xxx) * (atten * min(solidAngle, 4.0f));
-            float wrapArea = saturate((dot(N, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
-            float celArea = smoothstep(0.25f, 0.75f, dot(N, L) * 0.5f + 0.5f);
+            float wrapArea = saturate((dot(diffuseN, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
+            float celArea = smoothstep(0.25f, 0.75f, dot(diffuseN, L) * 0.5f + 0.5f);
             localDiffuseAccum += aCol * lerp(wrapArea, celArea, saturate(s.celDiffuseBlend));
 
             if (s.pbrSpecularIntensity > 1e-4f)
@@ -491,8 +494,8 @@ float3 VividToonEvaluateLighting(
 
     // 3a. Indirect Diffuse (Lumen Screen-Probe GI -> APV -> Sky SH; all already PI-normalized in VividRP!)
     float3 fallbackIrradiance = VividHasProbeVolumeGI()
-        ? SampleVividProbeVolume(s.positionWS, N, V, 0xFFFFFFFFu, true)
-        : max(VividSampleAmbientProbe(N), 0.0f.xxx);
+        ? SampleVividProbeVolume(s.positionWS, diffuseN, V, 0xFFFFFFFFu, true)
+        : max(VividSampleAmbientProbe(diffuseN), 0.0f.xxx);
 
     float4 lumenGI = VividToonSampleRealtimeDiffuseGI(s.screenUV);
     float lumenBlend = saturate(lumenGI.a * saturate(s.lumenGiWeight));

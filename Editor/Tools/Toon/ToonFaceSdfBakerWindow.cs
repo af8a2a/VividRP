@@ -6,36 +6,61 @@ namespace VividRP.Editor.Toon
 {
     /// <summary>
     /// Artist-facing Editor tool for auto-detecting Face UV1/nose/lip landmarks on any character mesh,
-    /// previewing all 4 channels (R:ShadowSDF, G:SpecL, B:SpecR, A:Mask) and simulated highlight sweep,
+    /// baking both the 4-channel GFL2 <c>_FaceSDFMap</c> and Phase 2 <c>3e-NonNeg</c> <c>_FaceSDFOmniMap</c>,
+    /// previewing full 3D spherical lighting (Azimuth x Pitch + beauty-clamp sliders) and individual channels,
     /// exporting Linear RGBA8 UNorm PNGs, and one-click applying to <c>ToonSkin</c> materials.
     /// </summary>
     public sealed class ToonFaceSdfBakerWindow : EditorWindow
     {
         private enum PreviewChannelMode
         {
-            SimulatedMotion = 0,
-            ChannelR_Shadow = 1,
-            ChannelG_SpecLeft = 2,
-            ChannelB_SpecRight = 3,
-            ChannelA_Mask = 4,
-            CompositeRGBA = 5,
+            [InspectorName("Combined 3D Omni Lit")]
+            Combined3DOmniLit = 0,
+            [InspectorName("Legacy Horizon Only")]
+            LegacyHorizonOnly = 1,
+            [InspectorName("Top Sweep (R)")]
+            OmniTopSweepR = 2,
+            [InspectorName("Bottom Sweep (G)")]
+            OmniBottomSweepG = 3,
+            [InspectorName("Bent Normal (BA)")]
+            OmniBentNormalBA = 4,
+            [InspectorName("Base: Nose/Lip Spec Motion")]
+            SimulatedMotion = 5,
+            [InspectorName("Base R: Shadow SDF")]
+            ChannelR_Shadow = 6,
+            [InspectorName("Base G: Spec Left")]
+            ChannelG_SpecLeft = 7,
+            [InspectorName("Base B: Spec Right")]
+            ChannelB_SpecRight = 8,
+            [InspectorName("Base A: Shadow Mask")]
+            ChannelA_Mask = 9,
+            [InspectorName("Base Composite RGBA")]
+            CompositeRGBA = 10,
         }
 
         private static readonly int[] s_ResolutionValues = { 512, 1024, 2048 };
         private static readonly string[] s_ResolutionLabels = { "512 x 512", "1024 x 1024 (Recommended)", "2048 x 2048" };
+        private static readonly int[] s_OmniResolutionValues = { 256, 512, 1024 };
+        private static readonly string[] s_OmniResolutionLabels = { "256 x 256 (NPC / Lightweight)", "512 x 512 (Recommended)", "1024 x 1024 (Hero)" };
 
         private GameObject m_SourceFaceObject;
         private Mesh m_FaceMesh;
         private Texture2D m_FaceAlbedoMap;
         private Texture2D m_BaseShadowSdfMap;
+        private Texture2D m_TopSweepOverrideMap;
+        private Texture2D m_BottomSweepOverrideMap;
         private Material m_TargetFaceMaterial;
         private string m_OutputAssetPath = "Assets/T_Character_FaceSDF.png";
+        private string m_OmniOutputAssetPath = "Assets/T_Character_FaceSDFOmni.png";
 
         private ToonFaceSdfBakeOptions m_Options = ToonFaceSdfBakeOptions.Default;
         private ToonFaceSdfBakeResult m_LastResult;
         private Texture2D m_PreviewTex;
-        private PreviewChannelMode m_PreviewMode = PreviewChannelMode.SimulatedMotion;
-        private float m_PreviewAzimuthDeg = 0.0f;
+        private PreviewChannelMode m_PreviewMode = PreviewChannelMode.Combined3DOmniLit;
+        private float m_PreviewAzimuthDeg = -35.0f;
+        private float m_PreviewPitchDeg = 20.0f;
+        private float m_PreviewMaxUpSin = 1.0f;
+        private float m_PreviewMaxDownSin = 1.0f;
         private string m_StatusMessage = "Assign a Face GameObject or Mesh, then click 'Detect & Preview' or 'Bake & Export'.";
         private Vector2 m_ScrollPos;
 
@@ -43,7 +68,7 @@ namespace VividRP.Editor.Toon
         public static void OpenWindow()
         {
             var window = GetWindow<ToonFaceSdfBakerWindow>("VividRP Face SDF Baker");
-            window.minSize = new Vector2(460.0f, 660.0f);
+            window.minSize = new Vector2(480.0f, 740.0f);
             window.Show();
         }
 
@@ -56,16 +81,18 @@ namespace VividRP.Editor.Toon
         {
             m_ScrollPos = EditorGUILayout.BeginScrollView(m_ScrollPos);
 
-            EditorGUILayout.LabelField("VividRP GFL2-Style 4-Channel Face SDF Baker", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("VividRP GFL2 + 3e-NonNeg Omnidirectional Face SDF Baker", EditorStyles.boldLabel);
             EditorGUILayout.HelpBox(
-                "Bakes a 4-channel Linear RGBA8 UNorm Face SDF map (R: Face Shadow SDF, G: Left Nose/Lip Spec SDF, " +
-                "B: Right Nose/Lip Spec SDF, A: Face Shadow Mask) aligned to your Face mesh UV1/UV0 and computes " +
-                "the recommended _NoseLineCenterUV for ToonSkin.",
+                "Bakes the 4-channel Linear RGBA8 UNorm _FaceSDFMap (R: Horizon Shadow SDF, G/B: Nose/Lip Spec SDF, " +
+                "A: Shadow Mask) plus the optional Phase 2 3e-NonNeg _FaceSDFOmniMap (R: Top Sweep, G: Bottom Sweep, " +
+                "BA: Octahedral Head-Space Bent Normal) in pure C#.",
                 MessageType.Info);
 
             DrawSourceSection();
             EditorGUILayout.Space(6.0f);
             DrawBakeSettingsSection();
+            EditorGUILayout.Space(6.0f);
+            DrawOmniSettingsSection();
             EditorGUILayout.Space(8.0f);
             DrawActionButtons();
 
@@ -111,7 +138,7 @@ namespace VividRP.Editor.Toon
                 typeof(Texture2D),
                 false);
             m_TargetFaceMaterial = (Material)EditorGUILayout.ObjectField(
-                new GUIContent("Target ToonSkin Material", "Optional material to receive _FaceSDFMap and _NoseLineCenterUV in one click."),
+                new GUIContent("Target ToonSkin Material", "Optional material to receive _FaceSDFMap, _FaceSDFOmniMap, and _NoseLineCenterUV in one click."),
                 m_TargetFaceMaterial,
                 typeof(Material),
                 false);
@@ -119,9 +146,9 @@ namespace VividRP.Editor.Toon
 
         private void DrawBakeSettingsSection()
         {
-            EditorGUILayout.LabelField("2. Bake & Landmark Options", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("2. Base _FaceSDFMap & Landmark Options", EditorStyles.boldLabel);
 
-            m_Options.Resolution = EditorGUILayout.IntPopup("Resolution", m_Options.Resolution, s_ResolutionLabels, s_ResolutionValues);
+            m_Options.Resolution = EditorGUILayout.IntPopup("Base Map Resolution", m_Options.Resolution, s_ResolutionLabels, s_ResolutionValues);
             m_Options.UseUv1 = EditorGUILayout.Toggle("Prefer UV1 (Fallback UV0)", m_Options.UseUv1);
             m_Options.AutoDetectFaceBasis = EditorGUILayout.Toggle("Auto-Detect Face Forward", m_Options.AutoDetectFaceBasis);
             if (!m_Options.AutoDetectFaceBasis)
@@ -151,15 +178,71 @@ namespace VividRP.Editor.Toon
             EditorGUILayout.Space(4.0f);
             using (new EditorGUILayout.HorizontalScope())
             {
-                m_OutputAssetPath = EditorGUILayout.TextField("Output PNG Path", m_OutputAssetPath);
+                m_OutputAssetPath = EditorGUILayout.TextField("Base Output PNG Path", m_OutputAssetPath);
                 if (GUILayout.Button("...", GUILayout.Width(32.0f)))
                 {
                     string initDir = string.IsNullOrEmpty(m_OutputAssetPath) ? "Assets" : Path.GetDirectoryName(m_OutputAssetPath);
                     string defaultName = string.IsNullOrEmpty(m_OutputAssetPath) ? "T_FaceSDF.png" : Path.GetFileName(m_OutputAssetPath);
                     string chosen = EditorUtility.SaveFilePanelInProject("Save 4-Channel Face SDF PNG", defaultName, "png", "Choose output path inside Assets/", initDir);
                     if (!string.IsNullOrEmpty(chosen))
+                    {
                         m_OutputAssetPath = chosen;
+                        m_OmniOutputAssetPath = DeriveOmniPathFromBasePath(chosen);
+                    }
                 }
+            }
+        }
+
+        private void DrawOmniSettingsSection()
+        {
+            EditorGUILayout.LabelField("3. Phase 2 Omnidirectional _FaceSDFOmniMap (3e-NonNeg)", EditorStyles.boldLabel);
+
+            m_Options.BakeOmniMap = EditorGUILayout.Toggle(
+                new GUIContent("Bake Omni Map", "Bake 2nd Linear Uncompressed RGBA8 PNG (R:TopSweep, G:BotSweep, BA:OctBentNormal) using pure-C# BVH raytracing."),
+                m_Options.BakeOmniMap);
+
+            using (new EditorGUI.DisabledScope(!m_Options.BakeOmniMap))
+            {
+                EditorGUI.indentLevel++;
+                m_Options.OmniResolution = EditorGUILayout.IntPopup("Omni Resolution", m_Options.OmniResolution, s_OmniResolutionLabels, s_OmniResolutionValues);
+                m_Options.StylizeNormalSmoothness = EditorGUILayout.Slider(
+                    new GUIContent("Stylize Normal Smoothness", "Blend between raw mesh normals and fitted head ellipsoid proxy normal for anime-clean shadows."),
+                    m_Options.StylizeNormalSmoothness, 0.0f, 1.0f);
+                m_Options.UnderEyeBeautySoften = EditorGUILayout.Slider(
+                    new GUIContent("Under-Eye Beauty Soften", "Gently softens harsh overhead orbital/raccoon-eye occlusion around the eye sockets."),
+                    m_Options.UnderEyeBeautySoften, 0.0f, 1.0f);
+                m_Options.UnderNoseBeautySoften = EditorGUILayout.Slider(
+                    new GUIContent("Under-Nose Beauty Soften", "Gently softens harsh overhead under-nose shadow triangle and uplight nose underside."),
+                    m_Options.UnderNoseBeautySoften, 0.0f, 1.0f);
+
+                m_TopSweepOverrideMap = (Texture2D)EditorGUILayout.ObjectField(
+                    new GUIContent("Top Sweep Override (Optional)", "Optional hand-painted grayscale override blended into R (S_top_sw)."),
+                    m_TopSweepOverrideMap,
+                    typeof(Texture2D),
+                    false);
+                m_BottomSweepOverrideMap = (Texture2D)EditorGUILayout.ObjectField(
+                    new GUIContent("Bottom Sweep Override (Optional)", "Optional hand-painted grayscale override blended into G (S_bot_sw)."),
+                    m_BottomSweepOverrideMap,
+                    typeof(Texture2D),
+                    false);
+                if (m_TopSweepOverrideMap != null || m_BottomSweepOverrideMap != null)
+                {
+                    m_Options.OmniOverrideBlendWeight = EditorGUILayout.Slider("Override Blend Weight", m_Options.OmniOverrideBlendWeight, 0.0f, 1.0f);
+                }
+
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    m_OmniOutputAssetPath = EditorGUILayout.TextField("Omni Output PNG Path", m_OmniOutputAssetPath);
+                    if (GUILayout.Button("...", GUILayout.Width(32.0f)))
+                    {
+                        string initDir = string.IsNullOrEmpty(m_OmniOutputAssetPath) ? "Assets" : Path.GetDirectoryName(m_OmniOutputAssetPath);
+                        string defaultName = string.IsNullOrEmpty(m_OmniOutputAssetPath) ? "T_FaceSDFOmni.png" : Path.GetFileName(m_OmniOutputAssetPath);
+                        string chosen = EditorUtility.SaveFilePanelInProject("Save Omnidirectional Face SDF PNG", defaultName, "png", "Choose output path inside Assets/", initDir);
+                        if (!string.IsNullOrEmpty(chosen))
+                            m_OmniOutputAssetPath = chosen;
+                    }
+                }
+                EditorGUI.indentLevel--;
             }
         }
 
@@ -172,13 +255,17 @@ namespace VividRP.Editor.Toon
                     if (GUILayout.Button("Detect & Preview (In-Memory)", GUILayout.Height(28.0f)))
                         RunBakePreview();
 
-                    if (GUILayout.Button("Bake & Export RGBA8 PNG", GUILayout.Height(28.0f)))
+                    string exportLabel = m_Options.BakeOmniMap ? "Bake & Export Base + Omni PNGs" : "Bake & Export RGBA8 PNG";
+                    if (GUILayout.Button(exportLabel, GUILayout.Height(28.0f)))
                         RunBakeAndExport(applyToMaterial: false);
                 }
 
                 using (new EditorGUI.DisabledScope(m_TargetFaceMaterial == null))
                 {
-                    if (GUILayout.Button("Bake, Export & Apply to ToonSkin Material", GUILayout.Height(30.0f)))
+                    string applyLabel = m_Options.BakeOmniMap
+                        ? "Bake, Export & Apply Both Maps to ToonSkin Material"
+                        : "Bake, Export & Apply to ToonSkin Material";
+                    if (GUILayout.Button(applyLabel, GUILayout.Height(30.0f)))
                         RunBakeAndExport(applyToMaterial: true);
                 }
             }
@@ -193,6 +280,7 @@ namespace VividRP.Editor.Toon
                 EditorGUILayout.LabelField($"UV Channel: {(lm.UsedUv1 ? "UV1 (_FaceSDFUseUV1 = 1)" : "UV0 (_FaceSDFUseUV1 = 0)")}  |  _FaceSDFFlipX: {(lm.SuggestedFlipHorizontal ? 1 : 0)}");
                 EditorGUILayout.LabelField($"Nose Peak UV: ({lm.NosePeakUV.x:F4}, {lm.NosePeakUV.y:F4})  ->  Highlight: ({lm.NoseHighlightCenterUV.x:F4}, {lm.NoseHighlightCenterUV.y:F4})");
                 EditorGUILayout.LabelField($"Mouth Line UV: ({lm.MouthLineUV.x:F4}, {lm.MouthLineUV.y:F4})  ->  Lower Lip: ({lm.LowerLipCenterUV.x:F4}, {lm.LowerLipCenterUV.y:F4})");
+                EditorGUILayout.LabelField($"Omni Map: {(m_LastResult.OmniPixels != null ? $"{m_LastResult.OmniResolution}x{m_LastResult.OmniResolution} 3e-NonNeg Ready" : "Not Baked")}");
                 EditorGUILayout.Vector4Field("Recommended _NoseLineCenterUV", lm.RecommendedNoseLineCenterUV);
 
                 using (new EditorGUILayout.HorizontalScope())
@@ -207,7 +295,7 @@ namespace VividRP.Editor.Toon
                     {
                         if (GUILayout.Button("Apply _NoseLineCenterUV Only"))
                         {
-                            ToonFaceSdfBaker.ApplyToMaterial(m_TargetFaceMaterial, null, in lm, out m_StatusMessage);
+                            ToonFaceSdfBaker.ApplyToMaterial(m_TargetFaceMaterial, null, null, in lm, out m_StatusMessage);
                         }
                     }
                 }
@@ -216,18 +304,38 @@ namespace VividRP.Editor.Toon
 
         private void DrawPreviewSection()
         {
-            EditorGUILayout.LabelField("4-Channel & Motion Preview", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("3D Spherical Lighting & Channel Preview", EditorStyles.boldLabel);
 
             EditorGUI.BeginChangeCheck();
             m_PreviewMode = (PreviewChannelMode)EditorGUILayout.EnumPopup("Preview Mode", m_PreviewMode);
-            if (m_PreviewMode == PreviewChannelMode.SimulatedMotion)
+
+            bool showSphericalControls = m_PreviewMode == PreviewChannelMode.Combined3DOmniLit
+                || m_PreviewMode == PreviewChannelMode.LegacyHorizonOnly;
+            if (showSphericalControls)
+            {
+                m_PreviewAzimuthDeg = EditorGUILayout.Slider("Light Azimuth (deg)", m_PreviewAzimuthDeg, -180.0f, 180.0f);
+                m_PreviewPitchDeg = EditorGUILayout.Slider("Light Pitch (deg)", m_PreviewPitchDeg, -90.0f, 90.0f);
+                if (m_PreviewMode == PreviewChannelMode.Combined3DOmniLit)
+                {
+                    m_PreviewMaxUpSin = EditorGUILayout.Slider(
+                        new GUIContent("Preview MaxUpSin (Beauty Clamp)", "Soft-clamps zenith overhead pitch (1.0 = full +90 deg; ~0.70 = anime beauty clamp)."),
+                        m_PreviewMaxUpSin, 0.05f, 1.0f);
+                    m_PreviewMaxDownSin = EditorGUILayout.Slider(
+                        new GUIContent("Preview MaxDownSin (Beauty Clamp)", "Soft-clamps nadir under-chin pitch (1.0 = full -90 deg; ~0.55 = anime beauty clamp)."),
+                        m_PreviewMaxDownSin, 0.05f, 1.0f);
+                }
+            }
+            else if (m_PreviewMode == PreviewChannelMode.SimulatedMotion)
+            {
                 m_PreviewAzimuthDeg = EditorGUILayout.Slider("Simulated Light/View Azimuth (deg)", m_PreviewAzimuthDeg, -65.0f, 65.0f);
+            }
+
             if (EditorGUI.EndChangeCheck() || m_PreviewTex == null)
                 RebuildPreviewTexture();
 
             if (m_PreviewTex != null)
             {
-                float previewSize = Mathf.Min(position.width - 36.0f, 320.0f);
+                float previewSize = Mathf.Min(position.width - 36.0f, 340.0f);
                 Rect rect = GUILayoutUtility.GetRect(previewSize, previewSize, GUILayout.ExpandWidth(false));
                 rect.x = (position.width - previewSize) * 0.5f;
                 EditorGUI.DrawPreviewTexture(rect, m_PreviewTex, null, ScaleMode.ScaleToFit);
@@ -272,6 +380,7 @@ namespace VividRP.Editor.Toon
             }
 
             m_FaceMesh = foundMesh;
+            bool foundExistingOmniPath = false;
             if (targetRenderer != null && targetRenderer.sharedMaterial != null)
             {
                 Material mat = targetRenderer.sharedMaterial;
@@ -288,6 +397,19 @@ namespace VividRP.Editor.Toon
                             m_OutputAssetPath = existingPath;
                     }
                 }
+                if (mat.HasProperty("_FaceSDFOmniMap"))
+                {
+                    var existingOmni = mat.GetTexture("_FaceSDFOmniMap") as Texture2D;
+                    if (existingOmni != null)
+                    {
+                        string existingOmniPath = AssetDatabase.GetAssetPath(existingOmni);
+                        if (!string.IsNullOrEmpty(existingOmniPath) && existingOmniPath.StartsWith("Assets/"))
+                        {
+                            m_OmniOutputAssetPath = existingOmniPath;
+                            foundExistingOmniPath = true;
+                        }
+                    }
+                }
             }
 
             if (string.IsNullOrEmpty(m_OutputAssetPath) || m_OutputAssetPath == "Assets/T_Character_FaceSDF.png")
@@ -297,7 +419,23 @@ namespace VividRP.Editor.Toon
                 m_OutputAssetPath = $"{dir}/T_{m_FaceMesh.name}_FaceSDF.png";
             }
 
+            if (!foundExistingOmniPath)
+                m_OmniOutputAssetPath = DeriveOmniPathFromBasePath(m_OutputAssetPath);
+
             m_StatusMessage = $"Auto-populated Face Mesh '{m_FaceMesh.name}' from '{go.name}'.";
+        }
+
+        private static string DeriveOmniPathFromBasePath(string basePath)
+        {
+            if (string.IsNullOrEmpty(basePath))
+                return "Assets/T_Character_FaceSDFOmni.png";
+
+            string dir = Path.GetDirectoryName(basePath)?.Replace('\\', '/');
+            string stem = Path.GetFileNameWithoutExtension(basePath);
+            string omniStem = stem.EndsWith("_FaceSDF", System.StringComparison.OrdinalIgnoreCase)
+                ? stem + "Omni"
+                : stem + "_Omni";
+            return string.IsNullOrEmpty(dir) ? $"Assets/{omniStem}.png" : $"{dir}/{omniStem}.png";
         }
 
         private static Mesh ExtractMesh(Renderer r)
@@ -310,14 +448,26 @@ namespace VividRP.Editor.Toon
 
         private void RunBakePreview()
         {
-            m_LastResult = ToonFaceSdfBaker.Bake(m_FaceMesh, m_FaceAlbedoMap, m_BaseShadowSdfMap, in m_Options);
+            m_LastResult = ToonFaceSdfBaker.Bake(
+                m_FaceMesh,
+                m_FaceAlbedoMap,
+                m_BaseShadowSdfMap,
+                in m_Options,
+                m_TopSweepOverrideMap,
+                m_BottomSweepOverrideMap);
             m_StatusMessage = m_LastResult.Diagnostic;
             RebuildPreviewTexture();
         }
 
         private void RunBakeAndExport(bool applyToMaterial)
         {
-            m_LastResult = ToonFaceSdfBaker.Bake(m_FaceMesh, m_FaceAlbedoMap, m_BaseShadowSdfMap, in m_Options);
+            m_LastResult = ToonFaceSdfBaker.Bake(
+                m_FaceMesh,
+                m_FaceAlbedoMap,
+                m_BaseShadowSdfMap,
+                in m_Options,
+                m_TopSweepOverrideMap,
+                m_BottomSweepOverrideMap);
             if (m_LastResult.Pixels == null)
             {
                 m_StatusMessage = m_LastResult.Diagnostic;
@@ -332,15 +482,27 @@ namespace VividRP.Editor.Toon
             }
 
             string msg = $"{m_LastResult.Diagnostic}\n{exportDiag}";
+            Texture2D exportedOmni = null;
+            if (m_Options.BakeOmniMap && m_LastResult.OmniPixels != null)
+            {
+                exportedOmni = ToonFaceSdfBaker.ExportOmniPngAsset(m_LastResult, m_OmniOutputAssetPath, out string omniExportDiag);
+                msg += "\n" + omniExportDiag;
+            }
+
             if (applyToMaterial && m_TargetFaceMaterial != null)
             {
-                ToonFaceSdfBaker.ApplyToMaterial(m_TargetFaceMaterial, exported, in m_LastResult.Landmarks, out string applyDiag);
+                ToonFaceSdfBaker.ApplyToMaterial(
+                    m_TargetFaceMaterial,
+                    exported,
+                    exportedOmni,
+                    in m_LastResult.Landmarks,
+                    out string applyDiag);
                 msg += "\n" + applyDiag;
             }
 
             m_StatusMessage = msg;
             RebuildPreviewTexture();
-            EditorGUIUtility.PingObject(exported);
+            EditorGUIUtility.PingObject(exportedOmni != null ? exportedOmni : exported);
         }
 
         private void RebuildPreviewTexture()
@@ -351,41 +513,144 @@ namespace VividRP.Editor.Toon
 
             int srcRes = m_LastResult.Resolution;
             int pvRes = Mathf.Min(srcRes, 512);
-            int stride = Mathf.Max(1, srcRes / pvRes);
             var outPixels = new Color32[pvRes * pvRes];
-            Color32[] src = m_LastResult.Pixels;
+            Color32[] baseSrc = m_LastResult.Pixels;
+            Color32[] omniSrc = m_LastResult.OmniPixels;
+            int omniRes = m_LastResult.OmniResolution;
+            bool hasOmni = omniSrc != null && omniRes > 0 && omniSrc.Length == omniRes * omniRes;
+
             Vector4 slit = m_LastResult.Landmarks.RecommendedNoseLineCenterUV;
+            bool flipHorizontal = m_LastResult.Landmarks.SuggestedFlipHorizontal;
             float invPv = 1.0f / (pvRes - 1);
+
+            float azRad = m_PreviewAzimuthDeg * Mathf.Deg2Rad;
+            float pitchRad = m_PreviewPitchDeg * Mathf.Deg2Rad;
+            float cosP = Mathf.Cos(pitchRad);
+            // Negative azimuth = viewer-left (+headRight); positive azimuth = viewer-right (-headRight).
+            Vector3 lightDirHS = new Vector3(-Mathf.Sin(azRad) * cosP, Mathf.Sin(pitchRad), Mathf.Cos(azRad) * cosP);
+            const float previewSoftness = 0.045f;
 
             for (int y = 0; y < pvRes; y++)
             {
-                int sy = Mathf.Min(y * stride, srcRes - 1);
                 float v = y * invPv;
+                int syBase = Mathf.Clamp(Mathf.RoundToInt(v * (srcRes - 1)), 0, srcRes - 1);
+                int syOmni = hasOmni ? Mathf.Clamp(Mathf.RoundToInt(v * (omniRes - 1)), 0, omniRes - 1) : 0;
+                int rowOut = y * pvRes;
+
                 for (int x = 0; x < pvRes; x++)
                 {
-                    int sx = Mathf.Min(x * stride, srcRes - 1);
-                    Color32 c = src[sy * srcRes + sx];
+                    float u = x * invPv;
+                    int sxBase = Mathf.Clamp(Mathf.RoundToInt(u * (srcRes - 1)), 0, srcRes - 1);
+                    Color32 c = baseSrc[syBase * srcRes + sxBase];
+
                     switch (m_PreviewMode)
                     {
+                        case PreviewChannelMode.Combined3DOmniLit:
+                        {
+                            int sxBaseFlip = Mathf.Clamp(Mathf.RoundToInt((1.0f - u) * (srcRes - 1)), 0, srcRes - 1);
+                            Color32 cFlip = baseSrc[syBase * srcRes + sxBaseFlip];
+
+                            Vector4 omniSample;
+                            if (hasOmni)
+                            {
+                                int sxOmni = Mathf.Clamp(Mathf.RoundToInt(u * (omniRes - 1)), 0, omniRes - 1);
+                                Color32 o = omniSrc[syOmni * omniRes + sxOmni];
+                                omniSample = new Vector4(o.r / 255.0f, o.g / 255.0f, o.b / 255.0f, o.a / 255.0f);
+                            }
+                            else
+                            {
+                                omniSample = new Vector4(ToonFaceSdfBaker.OmniPoleThreshold, ToonFaceSdfBaker.OmniPoleThreshold, 0.5f, 0.5f);
+                            }
+
+                            float lit = ToonFaceSdfBaker.EvaluateFaceSdfOmniCpu(
+                                c.r / 255.0f,
+                                cFlip.r / 255.0f,
+                                c.a / 255.0f,
+                                cFlip.a / 255.0f,
+                                omniSample,
+                                lightDirHS,
+                                previewSoftness,
+                                flipHorizontal,
+                                pitchStrength: 1.0f,
+                                maxUpSin: m_PreviewMaxUpSin,
+                                maxDownSin: m_PreviewMaxDownSin,
+                                out _);
+
+                            outPixels[rowOut + x] = ShadePreviewSkinPixel(c, u, v, slit, lit, m_PreviewAzimuthDeg, cosP);
+                            break;
+                        }
+                        case PreviewChannelMode.LegacyHorizonOnly:
+                        {
+                            int sxBaseFlip = Mathf.Clamp(Mathf.RoundToInt((1.0f - u) * (srcRes - 1)), 0, srcRes - 1);
+                            Color32 cFlip = baseSrc[syBase * srcRes + sxBaseFlip];
+                            float lit = ToonFaceSdfBaker.EvaluateFaceSdfLegacyHorizonCpu(
+                                c.r / 255.0f,
+                                cFlip.r / 255.0f,
+                                c.a / 255.0f,
+                                cFlip.a / 255.0f,
+                                lightDirHS,
+                                previewSoftness,
+                                flipHorizontal);
+
+                            outPixels[rowOut + x] = ShadePreviewSkinPixel(c, u, v, slit, lit, m_PreviewAzimuthDeg, cosP);
+                            break;
+                        }
+                        case PreviewChannelMode.OmniTopSweepR:
+                        {
+                            byte val = 199;
+                            if (hasOmni)
+                            {
+                                int sxOmni = Mathf.Clamp(Mathf.RoundToInt(u * (omniRes - 1)), 0, omniRes - 1);
+                                val = omniSrc[syOmni * omniRes + sxOmni].r;
+                            }
+                            outPixels[rowOut + x] = new Color32(val, val, val, 255);
+                            break;
+                        }
+                        case PreviewChannelMode.OmniBottomSweepG:
+                        {
+                            byte val = 199;
+                            if (hasOmni)
+                            {
+                                int sxOmni = Mathf.Clamp(Mathf.RoundToInt(u * (omniRes - 1)), 0, omniRes - 1);
+                                val = omniSrc[syOmni * omniRes + sxOmni].g;
+                            }
+                            outPixels[rowOut + x] = new Color32(val, val, val, 255);
+                            break;
+                        }
+                        case PreviewChannelMode.OmniBentNormalBA:
+                        {
+                            Vector3 nb = Vector3.forward;
+                            if (hasOmni)
+                            {
+                                int sxOmni = Mathf.Clamp(Mathf.RoundToInt(u * (omniRes - 1)), 0, omniRes - 1);
+                                Color32 o = omniSrc[syOmni * omniRes + sxOmni];
+                                nb = ToonFaceSdfBaker.OctDecodeNormal(new Vector2(o.b / 255.0f, o.a / 255.0f));
+                            }
+                            outPixels[rowOut + x] = new Color32(
+                                (byte)Mathf.Clamp(Mathf.RoundToInt((nb.x * 0.5f + 0.5f) * 255.0f), 0, 255),
+                                (byte)Mathf.Clamp(Mathf.RoundToInt((nb.y * 0.5f + 0.5f) * 255.0f), 0, 255),
+                                (byte)Mathf.Clamp(Mathf.RoundToInt((nb.z * 0.5f + 0.5f) * 255.0f), 0, 255),
+                                255);
+                            break;
+                        }
                         case PreviewChannelMode.ChannelR_Shadow:
-                            outPixels[y * pvRes + x] = new Color32(c.r, 0, 0, 255);
+                            outPixels[rowOut + x] = new Color32(c.r, 0, 0, 255);
                             break;
                         case PreviewChannelMode.ChannelG_SpecLeft:
-                            outPixels[y * pvRes + x] = new Color32(c.g, c.g, c.g, 255);
+                            outPixels[rowOut + x] = new Color32(c.g, c.g, c.g, 255);
                             break;
                         case PreviewChannelMode.ChannelB_SpecRight:
-                            outPixels[y * pvRes + x] = new Color32(c.b, c.b, c.b, 255);
+                            outPixels[rowOut + x] = new Color32(c.b, c.b, c.b, 255);
                             break;
                         case PreviewChannelMode.ChannelA_Mask:
-                            outPixels[y * pvRes + x] = new Color32(c.a, c.a, c.a, 255);
+                            outPixels[rowOut + x] = new Color32(c.a, c.a, c.a, 255);
                             break;
                         case PreviewChannelMode.CompositeRGBA:
-                            outPixels[y * pvRes + x] = new Color32(c.r, c.g, c.b, 255);
+                            outPixels[rowOut + x] = new Color32(c.r, c.g, c.b, 255);
                             break;
                         case PreviewChannelMode.SimulatedMotion:
                         default:
                         {
-                            float u = x * invPv;
                             float specL = c.g * (1.0f / 255.0f);
                             float specR = c.b * (1.0f / 255.0f);
                             float spec = ToonFaceSdfBaker.EvaluateSpecSdfCpu(specL, specR, m_PreviewAzimuthDeg);
@@ -399,7 +664,7 @@ namespace VividRP.Editor.Toon
                             float rr = Mathf.Clamp01(bg * 0.98f * (1.0f - slitVis * 0.40f) + spec * 0.45f);
                             float gg = Mathf.Clamp01(bg * 0.85f * (1.0f - slitVis * 0.62f) + spec * 0.45f);
                             float bb = Mathf.Clamp01(bg * 0.84f * (1.0f - slitVis * 0.62f) + spec * 0.45f);
-                            outPixels[y * pvRes + x] = new Color32(
+                            outPixels[rowOut + x] = new Color32(
                                 (byte)(rr * 255.0f),
                                 (byte)(gg * 255.0f),
                                 (byte)(bb * 255.0f),
@@ -418,6 +683,43 @@ namespace VividRP.Editor.Toon
             };
             m_PreviewTex.SetPixels32(outPixels);
             m_PreviewTex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+        }
+
+        private static Color32 ShadePreviewSkinPixel(
+            Color32 baseSample,
+            float u,
+            float v,
+            Vector4 slit,
+            float litFactor,
+            float azimuthDeg,
+            float cosPitch)
+        {
+            if (baseSample.a < 16)
+                return new Color32(36, 36, 40, 255);
+
+            // Warm anime lit skin vs cool shadow tint for crisp readability in preview
+            float r = Mathf.Lerp(0.56f, 0.97f, litFactor);
+            float g = Mathf.Lerp(0.45f, 0.85f, litFactor);
+            float b = Mathf.Lerp(0.52f, 0.81f, litFactor);
+
+            // Overlay nose/lip specular attenuated by litFactor and pitch cosine
+            float spec = ToonFaceSdfBaker.EvaluateSpecSdfCpu(baseSample.g / 255.0f, baseSample.b / 255.0f, azimuthDeg)
+                * litFactor * Mathf.Clamp01(cosPitch * 1.4f);
+
+            // Subtle nose-tip slit guide
+            float nx = (u - slit.x) / Mathf.Max(slit.z, 1e-4f);
+            float ny = (v - slit.y) / Mathf.Max(slit.w, 1e-4f);
+            float taper = Mathf.Pow(Mathf.Clamp01(1.0f - ny * ny), 0.72f);
+            float slitVis = (Mathf.Abs(ny) < 1.0f && Mathf.Abs(nx) < taper) ? 0.45f : 0.0f;
+
+            float rr = Mathf.Clamp01(r * (1.0f - slitVis * 0.35f) + spec * 0.35f);
+            float gg = Mathf.Clamp01(g * (1.0f - slitVis * 0.55f) + spec * 0.35f);
+            float bb = Mathf.Clamp01(b * (1.0f - slitVis * 0.55f) + spec * 0.35f);
+            return new Color32(
+                (byte)Mathf.Clamp(Mathf.RoundToInt(rr * 255.0f), 0, 255),
+                (byte)Mathf.Clamp(Mathf.RoundToInt(gg * 255.0f), 0, 255),
+                (byte)Mathf.Clamp(Mathf.RoundToInt(bb * 255.0f), 0, 255),
+                255);
         }
 
         private void DestroyPreviewTexture()

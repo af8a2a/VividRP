@@ -89,6 +89,7 @@ namespace VividRP.Editor.Toon
             "_RMOMap",
             "_LightMap",
             "_FaceSDFMap",
+            "_FaceSDFOmniMap",
             "_SkinMaskMap",
             "_HairMaskMap",
             "_ILMMap",
@@ -337,8 +338,18 @@ namespace VividRP.Editor.Toon
                     if (ti.sRGBTexture)
                         report.Add(ToonAssetAuditSeverity.Error, "Textures", $"Data texture '{tex.name}' ({prop}) has sRGB=True; must be imported as Linear (sRGB=False).");
 
-                    if (prop == "_FaceSDFMap" && ti.wrapMode != TextureWrapMode.Clamp)
-                        report.Add(ToonAssetAuditSeverity.Warning, "Textures", $"Face SDF texture '{tex.name}' should use WrapMode.Clamp to prevent edge wrap artifacts.");
+                    if (prop == "_FaceSDFMap" || prop == "_FaceSDFOmniMap")
+                    {
+                        if (ti.wrapMode != TextureWrapMode.Clamp)
+                            report.Add(ToonAssetAuditSeverity.Warning, "Textures", $"Face SDF texture '{tex.name}' ({prop}) should use WrapMode.Clamp to prevent edge wrap artifacts.");
+                        if (prop == "_FaceSDFOmniMap")
+                        {
+                            if (ti.textureCompression != TextureImporterCompression.Uncompressed)
+                                report.Add(ToonAssetAuditSeverity.Warning, "Textures", $"Face SDF Omni texture '{tex.name}' ({prop}) should use Uncompressed RGBA8 to preserve crisp cel thresholds and octahedral bent normals.");
+                            if (ti.mipmapEnabled)
+                                report.Add(ToonAssetAuditSeverity.Warning, "Textures", $"Face SDF Omni texture '{tex.name}' ({prop}) should disable MipMaps to avoid border bleed.");
+                        }
+                    }
                 }
             }
 

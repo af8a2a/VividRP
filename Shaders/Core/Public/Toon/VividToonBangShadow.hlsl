@@ -3,8 +3,155 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonCommon.hlsl"
 
-// Evaluates anime Face SDF shadow from head-space horizontal light azimuth with smooth
-// pitch-angle protection so overhead or nadir lights never cause sudden left/right snapping.
+// Analytic head-space face ellipsoid proxy normal from front-projected Face SDF UV.
+// Standard UV1 (_FaceSDFFlipX == 0) maps u=0 -> viewer-left (+headRightWS), u=1 -> viewer-right (-headRightWS).
+// Flipped UV1  (_FaceSDFFlipX > 0.5) maps u=0 -> viewer-right (-headRightWS), u=1 -> viewer-left (+headRightWS).
+// Returns unit normal in head space (x = headRightWS, y = headUpWS, z = headForwardWS).
+float3 VividToonComputeFaceEllipsoidNormalHS(float2 sdfUV, float flipHorizontal)
+{
+    float uCentered = (flipHorizontal > 0.5f) ? (sdfUV.x - 0.5f) : (0.5f - sdfUV.x);
+    float xe = clamp(uCentered / 0.44f, -1.0f, 1.0f);
+    float ye = clamp((sdfUV.y - 0.5f) / 0.46f, -1.0f, 1.0f);
+    float ze = sqrt(max(1.0f - 0.85f * (xe * xe + ye * ye), 0.08f));
+    return SafeNormalize(float3(xe, ye, ze));
+}
+
+float3 VividToonComputeFaceEllipsoidNormalHS(float2 sdfUV)
+{
+    return VividToonComputeFaceEllipsoidNormalHS(sdfUV, 0.0f);
+}
+
+// Smooth rational soft-knee pitch remapping for omnidirectional anime Face SDF.
+// Default (pitchStrength=1, maxUpSin=1, maxDownSin=1) is exact identity Lu == lightUpRaw (full [-90, +90] deg).
+// When maxUpSin < 1 or maxDownSin < 1, smoothly compresses elevation toward +/-limit with unit slope
+// (f'(0) = 1, f''(0) = 0 -> C2 across the equator even for asymmetric limits) and zero slider jump as limit -> 1.
+float VividToonRemapFacePitch(
+    float lightUpRaw,
+    float pitchStrength,
+    float maxUpSin,
+    float maxDownSin)
+{
+    float x = clamp(lightUpRaw, -1.0f, 1.0f);
+    float limit = (x >= 0.0f) ? clamp(maxUpSin, 0.05f, 1.0f) : clamp(maxDownSin, 0.05f, 1.0f);
+    float mapped = x;
+    if (limit < 0.9999f)
+    {
+        float l2 = limit * limit;
+        mapped = (limit * x) * rsqrt(max(l2 + (1.0f - l2) * (x * x), 1e-6f));
+    }
+    return clamp(mapped * saturate(pitchStrength), -1.0f, 1.0f);
+}
+
+// Standard Cigolle octahedral decode from [0, 1]^2 to unit canonical head-space bent normal (headR, headU, headF).
+// Neutral fallback (0.5, 0.5) decodes to (0, 0, +1) = +headForwardWS.
+float3 VividToonOctDecodeNormal(float2 encoded01)
+{
+    float2 p = encoded01 * 2.0f - 1.0f;
+    float3 n = float3(p.x, p.y, 1.0f - abs(p.x) - abs(p.y));
+    if (n.z < 0.0f)
+    {
+        float2 sgn = float2(n.x >= 0.0f ? 1.0f : -1.0f, n.y >= 0.0f ? 1.0f : -1.0f);
+        n.xy = (1.0f - abs(n.yx)) * sgn;
+    }
+    return SafeNormalize(n);
+}
+
+struct VividToonFaceSDFHorizonData
+{
+    float  lu;
+    float  cos2Raw;
+    float  sin2Raw;
+    float  horizLenSq;
+    float  fwdDot;
+    float3 lightEffHS;
+    float  d0;
+    float  shadowMask;
+    float  softness;
+};
+
+// Shared horizon Face SDF evaluation used by both Phase 1 (4a-Fix3b) and Phase 2 (3e-NonNeg):
+// computes physical-pole-safe pitch/light terms, wave-uniform smooth midline mirror blend (delta = 0.08),
+// and localized Fix 3b front/back endpoint margins.
+VividToonFaceSDFHorizonData VividToonEvaluateFaceSDFHorizon(
+    float2 sdfUV,
+    float3 lightDirWS,
+    float3 headForwardWS,
+    float3 headRightWS,
+    float3 headUpWS,
+    float softness,
+    float flipHorizontal,
+    float pitchStrength,
+    float maxUpSin,
+    float maxDownSin,
+    bool hasUnflippedSample,
+    float4 preSampledUnflipped,
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+{
+    VividToonFaceSDFHorizonData o;
+    float3 L = SafeNormalize(lightDirWS);
+    float lightUpRaw = dot(L, headUpWS);
+    float rightDot = dot(L, headRightWS);
+    float forwardDot = dot(L, headForwardWS);
+
+    o.lu = VividToonRemapFacePitch(lightUpRaw, pitchStrength, maxUpSin, maxDownSin);
+    o.cos2Raw = saturate(1.0f - lightUpRaw * lightUpRaw);
+    o.sin2Raw = 1.0f - o.cos2Raw;
+    o.horizLenSq = rightDot * rightDot + forwardDot * forwardDot;
+    o.fwdDot = (o.horizLenSq > 1e-6f) ? clamp(forwardDot * rsqrt(o.horizLenSq), -1.0f, 1.0f) : 0.0f;
+
+    // Preserve physical pole continuity whenever pitch is soft-clamped (|lu| < |lightUpRaw|):
+    // physical sin2Raw/cos2Raw crush azimuth singularities as O(r^2) while converting any
+    // pitch deficit smoothly into symmetric front-fill (+F) near the poles.
+    float cosRaw = sqrt(o.cos2Raw);
+    float cosEff = sqrt(saturate(1.0f - o.lu * o.lu));
+    float forwardLift = max(cosEff - cosRaw, 0.0f);
+    o.lightEffHS = float3(rightDot, o.lu, forwardDot + forwardLift * o.sin2Raw);
+
+    // Smooth midline mirror blend with wave-uniform fast-path (delta = 0.08 avoids 2nd tap for ~95% of light angles).
+    // VividRP convention: flipHorizontal <= 0.5 flips UV when rightDot > 0; flipHorizontal > 0.5 flips when rightDot < 0.
+    float signedLr = (flipHorizontal > 0.5f) ? -rightDot : rightDot;
+    const float kMirrorBlendHalfWidth = 0.08f;
+
+    float s0Eff;
+    if (abs(signedLr) < kMirrorBlendHalfWidth)
+    {
+        float4 sampleUnflipped = hasUnflippedSample
+            ? preSampledUnflipped
+            : SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
+        float4 sampleFlipped = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, float2(1.0f - sdfUV.x, sdfUV.y));
+        float mirrorT = smoothstep(-kMirrorBlendHalfWidth, kMirrorBlendHalfWidth, signedLr);
+        s0Eff = lerp(sampleUnflipped.r, sampleFlipped.r, mirrorT);
+        o.shadowMask = lerp(sampleUnflipped.a, sampleFlipped.a, mirrorT);
+    }
+    else if (signedLr > 0.0f)
+    {
+        float4 sampleFlipped = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, float2(1.0f - sdfUV.x, sdfUV.y));
+        s0Eff = sampleFlipped.r;
+        o.shadowMask = sampleFlipped.a;
+    }
+    else
+    {
+        float4 sampleUnflipped = hasUnflippedSample
+            ? preSampledUnflipped
+            : SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
+        s0Eff = sampleUnflipped.r;
+        o.shadowMask = sampleUnflipped.a;
+    }
+
+    o.softness = max(softness, 0.004f);
+
+    // Fix 3b: localized endpoint margin eliminates front/back lighting leaks while keeping
+    // mid-azimuth thresholds [~23 deg, ~157 deg] strictly unshifted.
+    float tau01 = 1.0f - saturate(o.fwdDot * 0.5f + 0.5f);
+    float u = 2.0f * tau01 - 1.0f;
+    float tau0 = tau01 + o.softness * sign(u) * smoothstep(0.92f, 1.0f, abs(u));
+    o.d0 = s0Eff - tau0;
+    return o;
+}
+
+// Evaluates omnidirectional anime Face SDF shadow (Phase 1: 4a-Fix3b — Horizon SDF + Analytic UV-Ellipsoid Proxy)
+// with zero extra textures, wave-uniform smooth midline mirror blend, localized front/back endpoint margins (Fix 3b),
+// and C1-continuous zenith/nadir elevation response.
 // _FaceSDFMap RGBA8 UNorm layout (GFL2-compatible):
 //   R = Face Shadow SDF (0 dark -> 1 lit, authored for one horizontal side and mirrored automatically)
 //   G = Left-facing Nose/Lip Specular SDF  (1 on left flank -> 0 moving left-to-right, 0 outside)
@@ -18,44 +165,159 @@ float VividToonEvaluateFaceSDF(
     float3 headUpWS,
     float softness,
     float flipHorizontal,
-    float pitchFadeStart,
+    float pitchStrength,
+    float maxUpSin,
+    float maxDownSin,
+    bool hasUnflippedSample,
+    float4 preSampledUnflipped,
+    out float outShadowMask,
     TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
 {
-    float lightUp = dot(lightDirWS, headUpWS);
-    float3 lightHoriz = lightDirWS - headUpWS * lightUp;
-    float horizLenSq = dot(lightHoriz, lightHoriz);
+    VividToonFaceSDFHorizonData h = VividToonEvaluateFaceSDFHorizon(
+        sdfUV,
+        lightDirWS,
+        headForwardWS,
+        headRightWS,
+        headUpWS,
+        softness,
+        flipHorizontal,
+        pitchStrength,
+        maxUpSin,
+        maxDownSin,
+        hasUnflippedSample,
+        preSampledUnflipped,
+        TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
+    outShadowMask = h.shadowMask;
 
-    float litFactor;
-    float shadowMask = 1.0f;
-    if (horizLenSq > 1e-5f)
-    {
-        lightHoriz *= rsqrt(horizLenSq);
-        float forwardDot = dot(lightHoriz, headForwardWS);
-        float rightDot = dot(lightHoriz, headRightWS);
+    float3 nEllip = VividToonComputeFaceEllipsoidNormalHS(sdfUV, flipHorizontal);
+    float d = h.cos2Raw * (h.d0 + 0.28f * h.lu * nEllip.y) + h.sin2Raw * (0.55f * dot(nEllip, h.lightEffHS));
+    float faceLit = smoothstep(-h.softness, h.softness, d);
+    return lerp(1.0f, faceLit, saturate(h.shadowMask));
+}
 
-        bool sampleFlipped = (flipHorizontal > 0.5f) ? (rightDot < 0.0f) : (rightDot > 0.0f);
-        float2 sampleUV = sampleFlipped ? float2(1.0f - sdfUV.x, sdfUV.y) : sdfUV;
-        float4 sdfSample = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sampleUV);
-        float sdfValue = sdfSample.r;
-        shadowMask = sdfSample.a;
+float VividToonEvaluateFaceSDF(
+    float2 sdfUV,
+    float3 lightDirWS,
+    float3 headForwardWS,
+    float3 headRightWS,
+    float3 headUpWS,
+    float softness,
+    float flipHorizontal,
+    float pitchStrength,
+    float maxUpSin,
+    float maxDownSin,
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+{
+    float unusedShadowMask;
+    return VividToonEvaluateFaceSDF(
+        sdfUV,
+        lightDirWS,
+        headForwardWS,
+        headRightWS,
+        headUpWS,
+        softness,
+        flipHorizontal,
+        pitchStrength,
+        maxUpSin,
+        maxDownSin,
+        false,
+        0.0f.xxxx,
+        unusedShadowMask,
+        TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
+}
 
-        float threshold = 1.0f - saturate(forwardDot * 0.5f + 0.5f);
-        float s = max(softness, 0.004f);
-        litFactor = smoothstep(threshold - s, threshold + s, sdfValue);
-    }
-    else
-    {
-        shadowMask = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV).a;
-        litFactor = lightUp > 0.0f ? 0.85f : 0.15f;
-    }
+// Evaluates Phase 2 (3e-NonNeg) omnidirectional anime Face SDF shadow using intact _FaceSDFMap + optional
+// Linear Uncompressed RGBA8 _FaceSDFOmniMap (reusing sampler_FaceSDFMap, 0 extra samplers):
+//   R = Top-hemisphere vertical-sweep SDF S_top_sw    (pole threshold = 0.78)
+//   G = Bottom-hemisphere vertical-sweep SDF S_bot_sw (pole threshold = 0.78)
+//   B/A = OctEncode(N_bentHS) in canonical head space (+headR, +headU, +headF)
+// Guarantees exact 0.0 cross-hemisphere isolation, exact horizon parity at lu == 0,
+// and C1 azimuth-invariant pole continuity under both unconstrained and beauty-clamped pitch settings.
+float VividToonEvaluateFaceSDFOmni(
+    float2 sdfUV,
+    float3 lightDirWS,
+    float3 headForwardWS,
+    float3 headRightWS,
+    float3 headUpWS,
+    float softness,
+    float flipHorizontal,
+    float pitchStrength,
+    float maxUpSin,
+    float maxDownSin,
+    bool hasUnflippedSample,
+    float4 preSampledUnflipped,
+    float4 omniSample,
+    out float3 outBentNormalHS,
+    out float outShadowMask,
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+{
+    VividToonFaceSDFHorizonData h = VividToonEvaluateFaceSDFHorizon(
+        sdfUV,
+        lightDirWS,
+        headForwardWS,
+        headRightWS,
+        headUpWS,
+        softness,
+        flipHorizontal,
+        pitchStrength,
+        maxUpSin,
+        maxDownSin,
+        hasUnflippedSample,
+        preSampledUnflipped,
+        TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
+    outShadowMask = h.shadowMask;
 
-    // Smoothly attenuate azimuth dependence near zenith/nadir to eliminate pole discontinuity.
-    float absPitch = abs(lightUp);
-    float pitchStart = clamp(pitchFadeStart, 0.5f, 0.98f);
-    float pitchBlend = smoothstep(pitchStart, 0.995f, absPitch);
-    float poleFallback = lightUp >= 0.0f ? 0.85f : 0.15f;
-    float faceLit = lerp(litFactor, poleFallback, pitchBlend);
-    return lerp(1.0f, faceLit, saturate(shadowMask));
+    float st = omniSample.r;
+    float sb = omniSample.g;
+    float3 nBentHS = VividToonOctDecodeNormal(omniSample.ba);
+    outBentNormalHS = nBentHS;
+
+    float dtPole = (st - 0.78f * max(h.lu, 0.0f)) * 2.0f;
+    float dbPole = (sb - 0.78f * max(-h.lu, 0.0f)) * 2.0f;
+    float dBase = h.cos2Raw * h.d0 + h.sin2Raw * ((h.lu >= 0.0f) ? dtPole : dbPole);
+    float dVert = ((h.lu >= 0.0f) ? (st - 0.78f * h.lu) : (sb + 0.78f * h.lu)) * 1.6f;
+    float wFront = (h.horizLenSq > 1e-5f) ? smoothstep(0.55f, 0.98f, h.fwdDot) : 1.0f;
+    float wMid = 4.0f * h.cos2Raw * h.sin2Raw;
+    float dMid = lerp(0.55f * dot(nBentHS, h.lightEffHS), dVert, wFront);
+    float d = lerp(dBase, dMid, 0.40f * wMid);
+    float faceLit = smoothstep(-h.softness, h.softness, d);
+    return lerp(1.0f, faceLit, saturate(h.shadowMask));
+}
+
+float VividToonEvaluateFaceSDFOmni(
+    float2 sdfUV,
+    float3 lightDirWS,
+    float3 headForwardWS,
+    float3 headRightWS,
+    float3 headUpWS,
+    float softness,
+    float flipHorizontal,
+    float pitchStrength,
+    float maxUpSin,
+    float maxDownSin,
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap),
+    TEXTURE2D(faceSdfOmniMap))
+{
+    float4 omniSample = SAMPLE_TEXTURE2D(faceSdfOmniMap, sampler_faceSdfMap, sdfUV);
+    float3 unusedBentNormalHS;
+    float unusedShadowMask;
+    return VividToonEvaluateFaceSDFOmni(
+        sdfUV,
+        lightDirWS,
+        headForwardWS,
+        headRightWS,
+        headUpWS,
+        softness,
+        flipHorizontal,
+        pitchStrength,
+        maxUpSin,
+        maxDownSin,
+        false,
+        0.0f.xxxx,
+        omniSample,
+        unusedBentNormalHS,
+        unusedShadowMask,
+        TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
 }
 
 // Evaluates Girls' Frontline 2 (GFL2)-style dual-channel directional SDF specular highlight
@@ -65,7 +327,6 @@ float VividToonEvaluateFaceSDF(
 // anime teardrop highlight on the nose and specular dot on the lower lip that glide and taper
 // smoothly across camera and light rotations.
 float VividToonEvaluateFaceSDFSpecular(
-    float2 sdfUV,
     float3 lightDirWS,
     float3 viewDirWS,
     float3 headForwardWS,
@@ -77,7 +338,7 @@ float VividToonEvaluateFaceSDFSpecular(
     float softness,
     float flipHorizontal,
     float pitchFadeStart,
-    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+    float2 faceSpecGB)
 {
     // 0.0 = pure key light L, 0.5 = Blinn-Phong half-vector H, 1.0 = pure view vector V.
     float3 driveDir = SafeNormalize(lerp(lightDirWS, viewDirWS, saturate(viewBlend)));
@@ -94,10 +355,9 @@ float VividToonEvaluateFaceSDFSpecular(
         hRight = dot(dHorizN, headRightWS);
     }
 
-    // Sample unflipped sdfUV directly: G encodes left-side SDF, B encodes right-side SDF.
-    float4 sdfSample = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
-    float specLeft = sdfSample.g;
-    float specRight = sdfSample.b;
+    // G encodes left-side SDF, B encodes right-side SDF (sampled from unflipped sdfUV).
+    float specLeft = faceSpecGB.x;
+    float specRight = faceSpecGB.y;
 
     // Standard front-projected UV1 maps u=0 -> viewer-left (+headRightWS), u=1 -> viewer-right (-headRightWS).
     // Positive hRight (light/view on viewer-left) slides the highlight left (center < 0.5 -> higher G threshold).
@@ -123,6 +383,37 @@ float VividToonEvaluateFaceSDFSpecular(
     return specMask * frontFade * pitchFade;
 }
 
+float VividToonEvaluateFaceSDFSpecular(
+    float2 sdfUV,
+    float3 lightDirWS,
+    float3 viewDirWS,
+    float3 headForwardWS,
+    float3 headRightWS,
+    float3 headUpWS,
+    float viewBlend,
+    float shiftScale,
+    float specWidth,
+    float softness,
+    float flipHorizontal,
+    float pitchFadeStart,
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+{
+    float4 sdfSample = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
+    return VividToonEvaluateFaceSDFSpecular(
+        lightDirWS,
+        viewDirWS,
+        headForwardWS,
+        headRightWS,
+        headUpWS,
+        viewBlend,
+        shiftScale,
+        specWidth,
+        softness,
+        flipHorizontal,
+        pitchFadeStart,
+        sdfSample.gb);
+}
+
 // Evaluates Girls' Frontline 2 (GFL2)-style delicate anime nose-tip vertical shadow slit and
 // complementary nose-flank soft shadow linked to the G/B dual-SDF nose highlight:
 //   returns float2(noseSlitMask, noseFlankShadowMask)
@@ -131,7 +422,7 @@ float VividToonEvaluateFaceSDFSpecular(
 //     view-azimuth fade-out toward side profile so it never doubles the 3D nose outline.
 //   - noseFlankShadowMask: delicate translucent nose-side shadow wedge on the flank opposite
 //     the lit side (reusing _FaceSDFMap.gb with zero extra texture fetches), cleanly gated
-//     to the nose region above the lower lip.
+//     to the nose region above the lower lip and pitch-faded near zenith/nadir.
 float2 VividToonEvaluateFaceNoseShadow(
     float2 sdfUV,
     float3 lightDirWS,
@@ -145,7 +436,7 @@ float2 VividToonEvaluateFaceNoseShadow(
     float edgeSoftness,
     float flipHorizontal,
     float faceSpecMask,
-    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+    float2 faceSpecGB)
 {
     // 1. Project view and light into head horizontal plane
     float vUp = dot(viewDirWS, headUpWS);
@@ -207,19 +498,51 @@ float2 VividToonEvaluateFaceNoseShadow(
 
     // 2. Complementary delicate translucent nose-flank shadow wedge on the side opposite the key light.
     //    Reuses _FaceSDFMap.gb (zero extra samplers) and gates strictly to the nose region above the lower lip.
-    float4 sdfSample = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
-    float specLeft = sdfSample.g;
-    float specRight = sdfSample.b;
+    float specLeft = faceSpecGB.x;
+    float specRight = faceSpecGB.y;
     // When key light comes from viewer-left (signedLight < 0), right flank (B) receives soft nose shadow; mirror for right light.
     float lightSideT = smoothstep(-0.22f, 0.22f, signedLight);
     float shadowFlank = lerp(specRight, specLeft, lightSideT);
     // Gate strictly to the nose bridge/tip above the slit base so the lower lip is never shadowed.
     float noseOnlyGate = smoothstep(noseLineCenterAndSize.y - halfH * 0.4f, noseLineCenterAndSize.y + halfH * 1.5f, sdfUV.y);
     float sideLightFactor = smoothstep(0.12f, 0.56f, abs(signedLight)) * smoothstep(-0.15f, 0.30f, lFwd);
+    float lightPitchFade = 1.0f - smoothstep(0.65f, 0.92f, abs(lUp));
     float flankWedge = smoothstep(0.22f, 0.80f, shadowFlank) * (1.0f - saturate(faceSpecMask * 1.25f));
-    float noseFlankShadowMask = flankWedge * noseOnlyGate * sideLightFactor * viewFrontFade;
+    float noseFlankShadowMask = flankWedge * noseOnlyGate * sideLightFactor * viewFrontFade * lightPitchFade;
 
     return float2(noseSlitMask, noseFlankShadowMask);
+}
+
+float2 VividToonEvaluateFaceNoseShadow(
+    float2 sdfUV,
+    float3 lightDirWS,
+    float3 viewDirWS,
+    float3 headForwardWS,
+    float3 headRightWS,
+    float3 headUpWS,
+    float4 noseLineCenterAndSize, // xy = UV center, z = halfWidth, w = halfHeight
+    float viewShiftScale,
+    float viewFadeAngleSin,
+    float edgeSoftness,
+    float flipHorizontal,
+    float faceSpecMask,
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+{
+    float4 sdfSample = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
+    return VividToonEvaluateFaceNoseShadow(
+        sdfUV,
+        lightDirWS,
+        viewDirWS,
+        headForwardWS,
+        headRightWS,
+        headUpWS,
+        noseLineCenterAndSize,
+        viewShiftScale,
+        viewFadeAngleSin,
+        edgeSoftness,
+        flipHorizontal,
+        faceSpecMask,
+        sdfSample.gb);
 }
 
 // Evaluates pixel-sharp screen-space bang shadow cast onto face / sclera by offsetting screen UV
@@ -240,8 +563,13 @@ float VividToonEvaluateScreenSpaceBangShadow(
     if (_ToonHasBangDepth == 0u || globalStrength <= 1e-4f || offsetScale <= 1e-5f)
         return 1.0f;
 
-    // Clamp light elevation in head space so extreme overhead sun doesn't stretch shadows across the chin.
+    // Clamp light elevation in head space so extreme overhead sun doesn't stretch shadows across the chin,
+    // and smoothly fade out under-chin uplighting so bangs never project shadows upward onto the forehead.
     float lightUp = dot(lightDirWS, headUpWS);
+    float uplightFade = smoothstep(-0.30f, -0.05f, lightUp);
+    if (uplightFade <= 1e-4f)
+        return 1.0f;
+
     float maxSin = clamp(maxElevationSin, 0.15f, 0.95f);
     float clampedUp = clamp(lightUp, -maxSin * 0.5f, maxSin);
     float3 clampedLightWS = SafeNormalize(lightDirWS + headUpWS * (clampedUp - lightUp));
@@ -292,7 +620,7 @@ float VividToonEvaluateScreenSpaceBangShadow(
         shadowAccum += inFront * withinHead;
     }
 
-    float occluded = saturate(shadowAccum * 0.25f) * globalStrength;
+    float occluded = saturate(shadowAccum * 0.25f) * globalStrength * uplightFade;
     return 1.0f - occluded;
 }
 

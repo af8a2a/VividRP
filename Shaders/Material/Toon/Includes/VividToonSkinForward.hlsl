@@ -159,6 +159,7 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
     float bangShadowTintWeight = 0.0f;
     float terminatorSignal = dot(N, mainL) * 0.5f + 0.5f;
     float faceSdfSpecMask = 0.0f;
+    float3 faceDiffuseNormalWS = 0.0f.xxx;
 
 #if !defined(_TOONSKINMODE_BODY)
     // Face Mode: Head-space Face SDF + GFL2 Dual-Channel Nose/Lip SDF Specular + Screen-Space Bang Shadow
@@ -166,13 +167,56 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
     VividToonGetHeadBasisWS(headF, headR, headU);
     float2 sdfUV = (_FaceSDFUseUV1 > 0.5f) ? input.uv01.zw : uv;
 
+    bool useFaceSdf = (_UseFaceSDF > 0.5f);
+    bool needFaceSpec = (useFaceSdf && _UseFaceSDFSpecular > 0.5f && _FaceSpecIntensity > 1e-4f);
+    bool needFaceNose = (_UseFaceNoseLine > 0.5f && (_NoseLineStrength > 1e-4f || _NoseSideShadowStrength > 1e-4f));
+    bool needFaceDiffuseNormal = (useFaceSdf && _FaceLocalLightEllipsoidBlend > 1e-4f);
+    // Hoist a single unflipped _FaceSDFMap sample shared across Face SDF, G/B Specular, Nose-Flank Shadow, and diffuse proxy mask.
+    bool hasUnflippedSdf = needFaceSpec || (needFaceNose && _NoseSideShadowStrength > 1e-4f) || needFaceDiffuseNormal;
+    float4 sdfSampleUnflipped = float4(1.0f, 0.0f, 0.0f, 1.0f);
+    if (hasUnflippedSdf)
+        sdfSampleUnflipped = SAMPLE_TEXTURE2D(_FaceSDFMap, sampler_FaceSDFMap, sdfUV);
+
+    float faceMask = hasUnflippedSdf ? saturate(sdfSampleUnflipped.a) : 1.0f;
+#if defined(_FACE_SDF_OMNI)
+    float3 omniBentNormalHS = float3(0.0f, 0.0f, 1.0f);
+#endif
+
 #if defined(CHAR_FACE_SHADOW_PASS)
     // P10's shadowAttenuation is the face ramp input in the receiver pass.
     customMainShadow = 0.0f;
+#if defined(_FACE_SDF_OMNI)
+    if (needFaceDiffuseNormal)
+    {
+        float4 omniSample = SAMPLE_TEXTURE2D(_FaceSDFOmniMap, sampler_FaceSDFMap, sdfUV);
+        omniBentNormalHS = VividToonOctDecodeNormal(omniSample.ba);
+    }
+#endif
 #else
     float faceLit = terminatorSignal;
-    if (_UseFaceSDF > 0.5f)
+    if (useFaceSdf)
     {
+        float evalShadowMask = faceMask;
+#if defined(_FACE_SDF_OMNI)
+        float4 omniSample = SAMPLE_TEXTURE2D(_FaceSDFOmniMap, sampler_FaceSDFMap, sdfUV);
+        faceLit = VividToonEvaluateFaceSDFOmni(
+            sdfUV,
+            mainL,
+            headF,
+            headR,
+            headU,
+            _FaceSDFSoftness,
+            _FaceSDFFlipX,
+            _FaceSDFPitchStrength,
+            _FaceSDFMaxUpSin,
+            _FaceSDFMaxDownSin,
+            hasUnflippedSdf,
+            sdfSampleUnflipped,
+            omniSample,
+            omniBentNormalHS,
+            evalShadowMask,
+            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+#else
         faceLit = VividToonEvaluateFaceSDF(
             sdfUV,
             mainL,
@@ -181,8 +225,16 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
             headU,
             _FaceSDFSoftness,
             _FaceSDFFlipX,
-            _FaceSDFPitchFade,
+            _FaceSDFPitchStrength,
+            _FaceSDFMaxUpSin,
+            _FaceSDFMaxDownSin,
+            hasUnflippedSdf,
+            sdfSampleUnflipped,
+            evalShadowMask,
             TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+#endif
+        if (!hasUnflippedSdf)
+            faceMask = saturate(evalShadowMask);
     }
 
     float rawBangVis = VividToonEvaluateScreenSpaceBangShadow(
@@ -203,10 +255,22 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
 #endif
     terminatorSignal = customMainShadow;
 
-    if (_UseFaceSDF > 0.5f && _UseFaceSDFSpecular > 0.5f && _FaceSpecIntensity > 1e-4f)
+    if (needFaceDiffuseNormal)
+    {
+#if defined(_FACE_SDF_OMNI)
+        // Canonical head-space N_bentHS from _FaceSDFOmniMap.ba already uses (+headR, +headU, +headF),
+        // independent of _FaceSDFFlipX; feeds Punctuals()/Areas()/secondary/indirect diffuse at 0 taps/light.
+        float3 nProxyHS = omniBentNormalHS;
+#else
+        float3 nProxyHS = VividToonComputeFaceEllipsoidNormalHS(sdfUV, _FaceSDFFlipX);
+#endif
+        float3 nProxyWS = SafeNormalize(headR * nProxyHS.x + headU * nProxyHS.y + headF * nProxyHS.z);
+        faceDiffuseNormalWS = SafeNormalize(lerp(N, nProxyWS, saturate(_FaceLocalLightEllipsoidBlend) * faceMask));
+    }
+
+    if (needFaceSpec)
     {
         float rawFaceSpec = VividToonEvaluateFaceSDFSpecular(
-            sdfUV,
             mainL,
             V,
             headF,
@@ -218,12 +282,12 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
             _FaceSpecSoftness,
             _FaceSDFFlipX,
             _FaceSpecPitchFade,
-            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+            sdfSampleUnflipped.gb);
         float specShadowVis = lerp(1.0f, saturate(customMainShadow), saturate(_FaceSpecShadowMask));
         faceSdfSpecMask = rawFaceSpec * specShadowVis;
     }
 
-    if (_UseFaceNoseLine > 0.5f && (_NoseLineStrength > 1e-4f || _NoseSideShadowStrength > 1e-4f))
+    if (needFaceNose)
     {
         float2 noseShadow = VividToonEvaluateFaceNoseShadow(
             sdfUV,
@@ -238,7 +302,7 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
             _NoseLineSoftness,
             _FaceSDFFlipX,
             faceSdfSpecMask,
-            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+            sdfSampleUnflipped.gb);
         // Soft translucent nose-flank shadow wedge on the side opposite the lit highlight
         albedo = lerp(albedo, albedo * _ShadowTint.rgb, saturate(noseShadow.y * _NoseSideShadowStrength));
         // Delicate crisp anime nose-tip vertical shadow slit (harmonized with skin albedo)
@@ -275,6 +339,7 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
     s.baseColor = albedo;
     s.shadowTint = _ShadowTint.rgb;
     s.normalWS = N;
+    s.diffuseNormalWS = faceDiffuseNormalWS;
     s.viewDirWS = V;
     s.positionWS = input.positionWS;
     s.screenUV = screenUV;

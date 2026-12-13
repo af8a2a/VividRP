@@ -29,6 +29,10 @@ float4 _ToonScreenSize;
 float4 _ToonGlobalParams0;
 // x = bangShadowGlobalStrength, y = eyeOverlayGlobalAlpha, z = eyeOverlayMaxDepthGapMeters, w = maxLocalLightLuminance
 float4 _ToonGlobalParams1;
+// x = nearDist, y = midDist, z = farDist, w = referenceScreenHeight
+float4 _ToonOutlineDistanceParams0;
+// x = nearScale, y = farScale, z = minRasterWidthPx, w = farSoftenStrength
+float4 _ToonOutlineDistanceParams1;
 uint _ToonHasOpaqueDepth;
 uint _ToonHasBangDepth;
 uint _ToonHasGTAO;

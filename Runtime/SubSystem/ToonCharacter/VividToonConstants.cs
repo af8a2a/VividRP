@@ -52,6 +52,21 @@ namespace VividRP.Runtime.ToonCharacter
         //   z = eyeOverlayMaxDepthGapMeters
         //   w = localLightMaxLuminance (soft clamp for clustered punctual/area lights)
         public static readonly int ToonGlobalParams1Id = Shader.PropertyToID("_ToonGlobalParams1");
+
+        // _ToonOutlineDistanceParams0:
+        //   x = nearDistance (FOV-normalized effective meters at 60 deg)
+        //   y = midDistance  (reference distance where width scale = 1.0)
+        //   z = farDistance  (end of proportional decay / far transition point)
+        //   w = referenceScreenHeight (vertical pixels for resolution-independent scaling, default 1080)
+        public static readonly int ToonOutlineDistanceParams0Id = Shader.PropertyToID("_ToonOutlineDistanceParams0");
+
+        // _ToonOutlineDistanceParams1:
+        //   x = nearScale         (width multiplier at <= nearDistance)
+        //   y = farScale          (target width multiplier at farDistance; continues 1/d beyond)
+        //   z = minRasterWidthPx  (minimum geometric pixel extrusion to prevent sub-pixel breakup)
+        //   w = farSoftenStrength (sub-pixel color softening weight in FragToonOutline)
+        public static readonly int ToonOutlineDistanceParams1Id = Shader.PropertyToID("_ToonOutlineDistanceParams1");
+
         public static readonly int ToonOverlayLightColorId = Shader.PropertyToID("_ToonOverlayLightColor");
     }
 }

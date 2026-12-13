@@ -43,6 +43,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_Height = 1;
         private Vector4 m_GlobalParams0;
         private Vector4 m_GlobalParams1;
+        private Vector4 m_OutlineDistanceParams0;
+        private Vector4 m_OutlineDistanceParams1;
 
         public ToonOutlinePass()
         {
@@ -89,6 +91,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
             VividToonRenderingVolume.ResolveGlobalParameters(
                 out _, out _, out _, out _, out m_GlobalParams0, out m_GlobalParams1);
+            VividToonRenderingVolume.ResolveOutlineDistanceParameters(
+                out m_OutlineDistanceParams0, out m_OutlineDistanceParams1);
         }
 
         public override void Record(UnsafePassContext context)
@@ -111,6 +115,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     new Vector4(m_Width, m_Height, 1.0f / Mathf.Max(1, m_Width), 1.0f / Mathf.Max(1, m_Height)));
                 nativeCmd.SetGlobalVector(VividToonConstants.ToonGlobalParams0Id, m_GlobalParams0);
                 nativeCmd.SetGlobalVector(VividToonConstants.ToonGlobalParams1Id, m_GlobalParams1);
+                nativeCmd.SetGlobalVector(VividToonConstants.ToonOutlineDistanceParams0Id, m_OutlineDistanceParams0);
+                nativeCmd.SetGlobalVector(VividToonConstants.ToonOutlineDistanceParams1Id, m_OutlineDistanceParams1);
 
                 bool writeMotionVectors = !ReferenceEquals(m_MotionVectorTexture, m_LocalMotionVectorSentinel)
                     && m_MotionVectorTexture != null

@@ -406,18 +406,21 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float3 normalTS = UnpackNormalScale(packedNormal, bumpScale);
         float3 worldN = SafeNormalize(T * normalTS.x + B * normalTS.y + geomN * normalTS.z);
 
-        // Soften harsh cross-card fold discontinuities by blending gently toward an upward-biased canopy normal.
+        // Soften harsh cross-card fold discontinuities on upper-facing leaves without dragging
+        // horizontal or downward-facing underside leaves toward +Y (which triggers backlit grazing washout).
         if (canopyNormalBlend > 1e-4f)
         {
-            float3 canopyN = SafeNormalize(geomN + float3(0.0f, 0.85f, 0.0f));
-            worldN = SafeNormalize(lerp(worldN, canopyN, canopyNormalBlend));
+            float upwardMask = saturate(geomN.y * 0.85f + 0.15f);
+            float3 canopyN = SafeNormalize(geomN + float3(0.0f, 0.75f * upwardMask, 0.0f));
+            worldN = SafeNormalize(lerp(worldN, canopyN, canopyNormalBlend * upwardMask));
         }
 
-        // Guard grazing view angles so normal-map / canopy tilt never drops OpenPBR V2 lighting to black.
+        // Guard grazing view angles so normal-map / canopy tilt never drops OpenPBR V2 lighting to black
+        // or pins underside leaves to an extreme ~87 deg Schlick Fresnel mirror spike.
         float3 viewDirWS = SafeNormalize(_WorldSpaceCameraPos - ctx.positionWS);
-        float ndotv = dot(worldN, viewDirWS);
-        if (ndotv < 0.05f)
-            worldN = SafeNormalize(worldN + viewDirWS * (0.05f - ndotv));
+        float rawNdotV = dot(worldN, viewDirWS);
+        if (rawNdotV < 0.18f)
+            worldN = SafeNormalize(worldN + viewDirWS * (0.18f - rawNdotV));
 
         // Optional ORM / Specular map (Bistro format: G = Roughness, optional R = AO).
         float effectiveRoughness = baseRoughness;
@@ -443,12 +446,21 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
 
         float thicknessMask = saturate(VIVID_SLAB_SAMPLE_TEX2D_CACHED(ctx, vtSampleCache, _ThicknessMap, uv).r);
 
+        // Botanical abaxial (leaf underside) & grazing-angle foliage micro-roughness guard:
+        // real leaf undersides (spongy stomata) are matte rather than waxy, and foliage cards at
+        // grazing view angles exhibit dense micro-shadowing instead of smooth white Fresnel mirrors.
+        float grazingMask = saturate((0.45f - rawNdotV) / 0.35f);
+        float abaxialMask = saturate((0.15f - geomN.y) * 1.6f);
+        float lookingUpMask = saturate((-viewDirWS.y) * 2.4f + 0.15f);
+        float matteMask = saturate(max(abaxialMask * lookingUpMask, grazingMask * (0.45f + 0.55f * lookingUpMask)));
+        effectiveRoughness = lerp(effectiveRoughness, max(effectiveRoughness, 0.90f), matteMask * 0.92f);
+
         // OpenPBR V2 Core (leaf diffuse + waxy cuticle specular)
         v2.core.baseWeight = 1.0f;
         v2.core.baseColor = leafAlbedo;
         v2.core.baseDiffuseRoughness = 0.35f;
         v2.core.baseMetalness = 0.0f;
-        v2.core.specularWeight = 1.0f;
+        v2.core.specularWeight = lerp(1.0f, 0.15f, matteMask);
         v2.core.specularColor = 1.0f.xxx;
         v2.core.specularRoughness = effectiveRoughness;
         v2.core.specularIor = specularIor;
@@ -459,7 +471,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         v2.hasIndependentCoatNormal = 0u;
 
         // Subtle waxy cuticle / velvet fuzz sheen at grazing leaf edges
-        v2.fuzzWeight = fuzzWeight;
+        v2.fuzzWeight = fuzzWeight * lerp(1.0f, 0.12f, matteMask);
         v2.fuzzColor = saturate(lerp(fuzzColor, leafAlbedo, 0.35f));
         v2.fuzzRoughness = fuzzRoughness;
 

@@ -395,7 +395,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RasterVertexBudget = 0; // Vertex quotas are not UE Nanite load/time feedback.
             var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
             unityScene.BeginFrameUpdate();
-            m_HasLocalUnityShadowCasters = unityScene.StaticEntryCount > 0 || unityScene.DynamicEntryCount > 0;
+            m_HasLocalUnityShadowCasters = unityScene.StaticEntryCount > 0
+                || unityScene.DynamicEntryCount > 0
+                || unityScene.TrackedTerrainCount > 0;
             base.Prepare(frameData);
             var cameraData = frameData.GetOrCreate<VividCameraData>();
             m_CameraCullingMask = cameraData.camera != null ? cameraData.camera.cullingMask : ~0;
@@ -906,9 +908,20 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VirtualShadowMapStaticPoolNeedsFullRefresh =
                 VirtualShadowMapPrototypeRuntime.RequiresFullStaticCacheRefresh(
                     m_VirtualShadowMapPrototypeCacheKey);
-            if (gpuDrivenSystem != null)
+            var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
+            VividPrimitiveScene invalidationScene = gpuDrivenSystem?.PrimitiveScene
+                ?? VividGPUDrivenSystem.instance?.PrimitiveScene;
+            if (invalidationScene != null)
             {
-                VirtualShadowMapCacheInvalidation.Prepare(gpuDrivenSystem.PrimitiveScene,
+                // Unified control plane: feed loose Unity MeshRenderers/Terrains into PrimitiveScene
+                // so VSMCacheInvalidation runs one shared GPU HZB-culled invalidation pass
+                // (even in pure Unity-caster scenes with zero VividMeshletRenderers).
+                if (m_HasUnityShadowCasters && !unityScene.HasTrulyUnboundedCasters)
+                    unityScene.SyncInvalidationSourcesToPrimitiveScene(invalidationScene);
+                else
+                    invalidationScene.ClearExternalShadowInvalidationSources();
+
+                VirtualShadowMapCacheInvalidation.Prepare(invalidationScene,
                     m_VirtualShadowMapPageManagementCompute, (uint)cameraData.camera.cullingMask,
                     settings.virtualShadowMapCacheInvalidateUseHZB.value,
                     settings.virtualShadowMapCacheDeformableMeshesInvalidate.value);
@@ -926,9 +939,8 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             VividPrimitiveScene dynamicScene = gpuDrivenSystem?.PrimitiveScene;
             m_DynamicShadowRevision = dynamicScene?.DynamicShadowRevision ?? 0u;
-            var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
             m_UseSplitDirectionalUnityRaster = m_HasUnityShadowCasters && !unityScene.HasTrulyUnboundedCasters
-                && (unityScene.StaticEntryCount > 0 || unityScene.DynamicEntryCount > 0);
+                && (unityScene.StaticEntryCount > 0 || unityScene.DynamicEntryCount > 0 || unityScene.TrackedTerrainCount > 0);
             m_HasUntrackedDynamicCasters = m_HasUnityShadowCasters
                 && (unityScene.HasTrulyUnboundedCasters
                     || !VividShadowData.IsBoundsUsable(m_ShadowData.unityShadowCasterBounds));
@@ -936,9 +948,13 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_VirtualShadowMapPrototypeCacheKey, m_HasUntrackedDynamicCasters)
                 || (m_UseGPUCacheInvalidation && VirtualShadowMapCacheInvalidation.NeedsFullRefresh);
 
+            // When GPU cache invalidation is active on the split path, directional Unity static/dynamic
+            // invalidations are already executed inside VSMCacheInvalidation (with Static HZB culling).
+            bool useCpuDirectionalUnityInvalidation = !(m_UseGPUCacheInvalidation && m_UseSplitDirectionalUnityRaster);
+
             m_StaticUnityInvalidationBoundsCount = 0;
-            if (!m_VirtualShadowMapStaticPoolNeedsFullRefresh && m_UseSplitDirectionalUnityRaster
-                && unityScene.StaticInvalidationCount > 0)
+            if (useCpuDirectionalUnityInvalidation && !m_VirtualShadowMapStaticPoolNeedsFullRefresh
+                && m_UseSplitDirectionalUnityRaster && unityScene.StaticInvalidationCount > 0)
             {
                 if (!VirtualShadowMapPrototypeRuntime.UploadStaticInvalidationBounds(unityScene.StaticInvalidationBounds))
                 {
@@ -951,7 +967,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_DynamicInvalidationBoundsCount = 0;
             NativeArray<VividStaticShadowInvalidationBounds> dynamicBounds = default;
-            if (!m_DynamicPoolNeedsFullRefresh)
+            if (useCpuDirectionalUnityInvalidation && !m_DynamicPoolNeedsFullRefresh)
             {
                 dynamicBounds = m_UseSplitDirectionalUnityRaster
                     ? unityScene.DynamicInvalidationBounds
@@ -1971,7 +1987,10 @@ namespace VividRP.Runtime.RenderPass.Core
                         int dirProjCount = dirProjections.Count;
                         int dirPagesPerAxis = VirtualShadowMapPrototypeRuntime.PagesPerAxis;
                         int dirEntryCount = VirtualShadowMapPrototypeRuntime.PageTableEntryCount;
-                        if (m_NeedsStaticUnityRaster && unityScene.StaticIndirectLayer.InstanceCount > 0)
+                        // GPU indirect culling early-outs at zero GPU work when UncachedPageRectBounds has no dirty
+                        // static pages, while still rasterizing newly allocated static pages triggered by animating
+                        // receivers (ocean waves, wind-swaying foliage, moving occluders, TAA) on a stationary camera.
+                        if (unityScene.StaticIndirectLayer.InstanceCount > 0)
                         {
                             rigidIndirect.RecordLayer(
                                 nativeCmd, m_VirtualShadowMapPageManagementCompute, in m_UnityRigidKernels,
@@ -2019,7 +2038,8 @@ namespace VividRP.Runtime.RenderPass.Core
                         m_ShadowData.shadowCasterState,
                         m_CameraCullingMask,
                         m_NeedsStaticUnityRaster,
-                        fallbackOnly: useRigidIndirect);
+                        fallbackOnly: useRigidIndirect,
+                        uncachedPageRectBounds: VirtualShadowMapPrototypeRuntime.UncachedPageRectBounds);
                 }
                 else
                 {

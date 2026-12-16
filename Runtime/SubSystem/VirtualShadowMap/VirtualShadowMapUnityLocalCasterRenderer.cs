@@ -1,13 +1,20 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
 namespace VividRP.Runtime.VirtualShadowMap
 {
-    // Phase 1 & 2: Zero-GC CPU frustum-culled Unity MeshRenderer/SkinnedMeshRenderer rasterizer
-    // with Static (Slice 1) / Dynamic (Slice 0) layer separation for both Local VSMs and Directional Clipmaps.
+    // Phase 1 & 2: Zero-GC CPU frustum-culled, per-tile AABB-binned Unity MeshRenderer/SkinnedMeshRenderer
+    // rasterizer with empty-tile skipping, coarse sub-texel culling, and per-tile GPU Instancing
+    // (CommandBuffer.DrawMeshInstanced) for instancing-enabled fallback materials (e.g. FoliageSlab).
+    // Supports Static (Slice 1) / Dynamic (Slice 0) layer separation for both Local VSMs and Directional Clipmaps.
     internal sealed class VirtualShadowMapUnityLocalCasterRenderer
     {
+        internal const float SubTexelCullThreshold = 1.0f;
+        private const float TileGuardTexels = 1.0f;
+        private const int MaxInstancesPerDraw = 1023;
+
         private static readonly int PageTableId = Shader.PropertyToID("_VSMPrototypePageTable");
         private static readonly int PageMetadataId = Shader.PropertyToID("_VSMPrototypePageMetadata");
         private static readonly int PageSizeId = Shader.PropertyToID("_VSMPrototypePageSize");
@@ -20,16 +27,94 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int UnityVirtualResolutionId = Shader.PropertyToID("_VSMUnityVirtualResolution");
         private static readonly int ProjectionIndexId = Shader.PropertyToID("_VSMProjectionIndex");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
+        private static readonly int UncachedPageRectBoundsId = Shader.PropertyToID("_VSMUncachedPageRectBounds");
+        private static readonly int UncachedPageRectBoundsEnabledId = Shader.PropertyToID("_VSMUncachedPageRectBoundsEnabled");
         private static readonly GlobalKeyword CasterKeyword = GlobalKeyword.Create(
             VirtualShadowMapUnityCasterCompatibility.CasterKeywordName);
         private static readonly ProfilingSampler LocalUnityRasterSampler = new("VSM.LocalUnityRaster");
         private static readonly ProfilingSampler DirUnityRasterSampler = new("VSM.DirectionalUnityRaster");
 
+        private readonly struct InstancedBatchKey : IEquatable<InstancedBatchKey>
+        {
+            public readonly ulong MeshId;
+            public readonly ulong MaterialId;
+            public readonly int SubmeshIndex;
+            public readonly int ShadowCasterPassIndex;
+
+            public InstancedBatchKey(ulong meshId, ulong materialId, int submeshIndex, int shadowCasterPassIndex)
+            {
+                MeshId = meshId;
+                MaterialId = materialId;
+                SubmeshIndex = submeshIndex;
+                ShadowCasterPassIndex = shadowCasterPassIndex;
+            }
+
+            public bool Equals(InstancedBatchKey other)
+                => MeshId == other.MeshId
+                && MaterialId == other.MaterialId
+                && SubmeshIndex == other.SubmeshIndex
+                && ShadowCasterPassIndex == other.ShadowCasterPassIndex;
+
+            public override bool Equals(object obj) => obj is InstancedBatchKey other && Equals(other);
+
+            public override int GetHashCode()
+                => HashCode.Combine(MeshId, MaterialId, SubmeshIndex, ShadowCasterPassIndex);
+        }
+
+        private struct InstancedBatchDesc
+        {
+            public Mesh Mesh;
+            public Material Material;
+            public int SubmeshIndex;
+            public int ShadowCasterPassIndex;
+            public int TileHeadPreparedIdx;
+            public int TileInstanceCount;
+        }
+
+        private struct PreparedCaster
+        {
+            public int EntryIndex;
+            public int BatchGroupId;
+            public Vector3 BoundsCenter;
+            public Vector3 BoundsExtents;
+            public Matrix4x4 LocalToWorld;
+        }
+
+        private struct LocalVisibleCaster
+        {
+            public int PreparedIdx;
+            public float MinX;
+            public float MaxX;
+            public float MinY;
+            public float MaxY;
+            public bool SpansFullMap;
+        }
+
         private readonly Vector4[] m_FrustumPlanes = new Vector4[6];
         private int[] m_VisibleIndices = new int[64];
 
+        // Reusable zero-GC scratch storage for per-layer preparation, tile binning, and GPU instancing.
+        private PreparedCaster[] m_PreparedCasters = new PreparedCaster[64];
+        private int[] m_PerTileNextInGroup = new int[64];
+        private LocalVisibleCaster[] m_LocalVisible = new LocalVisibleCaster[64];
+        private InstancedBatchDesc[] m_BatchGroups = new InstancedBatchDesc[16];
+        private readonly Dictionary<InstancedBatchKey, int> m_BatchKeyToGroup = new(16);
+        private int[] m_TouchedGroups = new int[16];
+        private readonly Matrix4x4[] m_InstanceMatrices = new Matrix4x4[MaxInstancesPerDraw];
+
+        private int[] m_TileHead = new int[64];
+        private int[] m_TileCounts = new int[64];
+        private int[] m_TileNodePreparedIdx = new int[256];
+        private int[] m_TileNodeNext = new int[256];
+
         internal int LastStaticDrawCalls { get; private set; }
         internal int LastDynamicDrawCalls { get; private set; }
+        internal int LastInstancedDrawCalls { get; private set; }
+        internal int LastInstancedInstances { get; private set; }
+        internal int LastFallbackRendererDrawCalls { get; private set; }
+        internal int LastRenderedTileCount { get; private set; }
+        internal int LastSkippedEmptyTileCount { get; private set; }
+        internal int LastSubTexelCulledCount { get; private set; }
 
         // Extracts 6 inward-facing Reverse-Z GPU clip-space planes (DX12/Vulkan: x,y in [-w,w], z in [0,w]).
         internal static void ExtractReverseZFrustumPlanes(in Matrix4x4 worldToClip, Vector4[] planes)
@@ -92,6 +177,236 @@ namespace VividRP.Runtime.VirtualShadowMap
             return true;
         }
 
+        // Exact orthographic AABB projection into VirtualShadowMapProjectionSet.RasterTransform tile indices,
+        // with Reverse-Z / directional pancake Z-culling and coarse sub-texel culling.
+        internal static bool TryProjectOrthoBoundsToTileRect(
+            in Matrix4x4 worldToClip,
+            Vector3 center,
+            Vector3 extents,
+            int resolution,
+            int tileSize,
+            int tilesPerAxis,
+            bool uvStartsAtTop,
+            bool pancakeClamp,
+            bool reversedZ,
+            float minTexelSize,
+            out int tx0,
+            out int tx1,
+            out int ty0,
+            out int ty1,
+            out bool culledSubTexel)
+        {
+            tx0 = tx1 = ty0 = ty1 = 0;
+            culledSubTexel = false;
+            if (resolution <= 0 || tileSize <= 0 || tilesPerAxis <= 0)
+                return false;
+
+            float cx = worldToClip.m00 * center.x + worldToClip.m01 * center.y + worldToClip.m02 * center.z + worldToClip.m03;
+            float cy = worldToClip.m10 * center.x + worldToClip.m11 * center.y + worldToClip.m12 * center.z + worldToClip.m13;
+            float cz = worldToClip.m20 * center.x + worldToClip.m21 * center.y + worldToClip.m22 * center.z + worldToClip.m23;
+
+            float rx = Mathf.Abs(worldToClip.m00) * extents.x
+                     + Mathf.Abs(worldToClip.m01) * extents.y
+                     + Mathf.Abs(worldToClip.m02) * extents.z;
+            float ry = Mathf.Abs(worldToClip.m10) * extents.x
+                     + Mathf.Abs(worldToClip.m11) * extents.y
+                     + Mathf.Abs(worldToClip.m12) * extents.z;
+            float rz = Mathf.Abs(worldToClip.m20) * extents.x
+                     + Mathf.Abs(worldToClip.m21) * extents.y
+                     + Mathf.Abs(worldToClip.m22) * extents.z;
+
+            float minX = cx - rx;
+            float maxX = cx + rx;
+            if (maxX < -1.0f || minX > 1.0f)
+                return false;
+
+            float minY = cy - ry;
+            float maxY = cy + ry;
+            if (maxY < -1.0f || minY > 1.0f)
+                return false;
+
+            float minZ = cz - rz;
+            float maxZ = cz + rz;
+            if (reversedZ)
+            {
+                // Reverse-Z: far = 0, near = 1. When directional pancake clamping is active,
+                // casters in front of near (z > 1) are clamped onto z = 1 and still cast shadows.
+                if (maxZ < 0.0f)
+                    return false;
+                if (!pancakeClamp && minZ > 1.0f)
+                    return false;
+            }
+            else
+            {
+                if (minZ > 1.0f)
+                    return false;
+                if (!pancakeClamp && maxZ < -1.0f)
+                    return false;
+            }
+
+            // Projected full AABB span in virtual texels: (2 * rx) * 0.5 * resolution = rx * resolution.
+            if (minTexelSize > 0.0f)
+            {
+                float maxTexelSpan = (rx > ry ? rx : ry) * resolution;
+                if (maxTexelSpan < minTexelSize)
+                {
+                    culledSubTexel = true;
+                    return false;
+                }
+            }
+
+            return TryNdcRectToTileRect(
+                minX, maxX, minY, maxY,
+                resolution, tileSize, tilesPerAxis, uvStartsAtTop,
+                out tx0, out tx1, out ty0, out ty1);
+        }
+
+        // Exact 8-corner homogeneous perspective AABB projection to clip-space NDC.
+        // Conservatively marks spansFullMap=true when any AABB corner crosses w <= 0 near the light eye.
+        internal static bool TryProjectPerspectiveBoundsToNdc(
+            in Matrix4x4 worldToClip,
+            Vector3 center,
+            Vector3 extents,
+            bool reversedZ,
+            out float minX,
+            out float maxX,
+            out float minY,
+            out float maxY,
+            out bool spansFullMap)
+        {
+            minX = float.PositiveInfinity;
+            maxX = float.NegativeInfinity;
+            minY = float.PositiveInfinity;
+            maxY = float.NegativeInfinity;
+            spansFullMap = false;
+
+            Vector3 bMin = center - extents;
+            Vector3 size = extents * 2.0f;
+
+            Vector4 c000 = new Vector4(
+                worldToClip.m00 * bMin.x + worldToClip.m01 * bMin.y + worldToClip.m02 * bMin.z + worldToClip.m03,
+                worldToClip.m10 * bMin.x + worldToClip.m11 * bMin.y + worldToClip.m12 * bMin.z + worldToClip.m13,
+                worldToClip.m20 * bMin.x + worldToClip.m21 * bMin.y + worldToClip.m22 * bMin.z + worldToClip.m23,
+                worldToClip.m30 * bMin.x + worldToClip.m31 * bMin.y + worldToClip.m32 * bMin.z + worldToClip.m33);
+
+            Vector4 dx = new Vector4(worldToClip.m00 * size.x, worldToClip.m10 * size.x, worldToClip.m20 * size.x, worldToClip.m30 * size.x);
+            Vector4 dy = new Vector4(worldToClip.m01 * size.y, worldToClip.m11 * size.y, worldToClip.m21 * size.y, worldToClip.m31 * size.y);
+            Vector4 dz = new Vector4(worldToClip.m02 * size.z, worldToClip.m12 * size.z, worldToClip.m22 * size.z, worldToClip.m32 * size.z);
+
+            int allOut = 0x3F;
+            bool anyBehindOrNearEye = false;
+            bool allBehindEye = true;
+
+            for (int corner = 0; corner < 8; corner++)
+            {
+                Vector4 p = c000;
+                if ((corner & 1) != 0) p += dx;
+                if ((corner & 2) != 0) p += dy;
+                if ((corner & 4) != 0) p += dz;
+
+                int outCode = 0;
+                if (p.x < -p.w) outCode |= 1;
+                if (p.x >  p.w) outCode |= 2;
+                if (p.y < -p.w) outCode |= 4;
+                if (p.y >  p.w) outCode |= 8;
+                if (reversedZ)
+                {
+                    if (p.z < 0.0f) outCode |= 16;
+                    if (p.z > p.w)  outCode |= 32;
+                }
+                else
+                {
+                    if (p.z < -p.w) outCode |= 16;
+                    if (p.z >  p.w) outCode |= 32;
+                }
+                allOut &= outCode;
+
+                if (p.w <= 1e-4f)
+                {
+                    anyBehindOrNearEye = true;
+                }
+                else
+                {
+                    allBehindEye = false;
+                    float invW = 1.0f / p.w;
+                    float nx = p.x * invW;
+                    float ny = p.y * invW;
+                    if (nx < minX) minX = nx;
+                    if (nx > maxX) maxX = nx;
+                    if (ny < minY) minY = ny;
+                    if (ny > maxY) maxY = ny;
+                }
+            }
+
+            if (allOut != 0 || allBehindEye)
+                return false;
+
+            if (anyBehindOrNearEye)
+            {
+                minX = -1.0f;
+                maxX = 1.0f;
+                minY = -1.0f;
+                maxY = 1.0f;
+                spansFullMap = true;
+                return true;
+            }
+
+            return maxX >= -1.0f && minX <= 1.0f && maxY >= -1.0f && minY <= 1.0f;
+        }
+
+        // Maps an NDC rectangle [minX, maxX] x [minY, maxY] to inclusive tile indices matching
+        // VirtualShadowMapProjectionSet.RasterTransform(resolution, tileSize, originX, originY, uvStartsAtTop).
+        internal static bool TryNdcRectToTileRect(
+            float minX,
+            float maxX,
+            float minY,
+            float maxY,
+            int resolution,
+            int tileSize,
+            int tilesPerAxis,
+            bool uvStartsAtTop,
+            out int tx0,
+            out int tx1,
+            out int ty0,
+            out int ty1)
+        {
+            tx0 = tx1 = ty0 = ty1 = 0;
+            if (resolution <= 0 || tileSize <= 0 || tilesPerAxis <= 0)
+                return false;
+
+            float halfRes = resolution * 0.5f;
+            float pxMin = (minX + 1.0f) * halfRes;
+            float pxMax = (maxX + 1.0f) * halfRes;
+
+            float pyMin, pyMax;
+            if (uvStartsAtTop)
+            {
+                // RasterTransform(..., uvStartsAtTop: true) negates m13 so tile originY maps to
+                // py = 0.5 * (1 - ny) * resolution in [originY, originY + tileSize].
+                pyMin = (1.0f - maxY) * halfRes;
+                pyMax = (1.0f - minY) * halfRes;
+            }
+            else
+            {
+                pyMin = (minY + 1.0f) * halfRes;
+                pyMax = (maxY + 1.0f) * halfRes;
+            }
+
+            if (pxMax < -TileGuardTexels || pxMin > resolution + TileGuardTexels
+                || pyMax < -TileGuardTexels || pyMin > resolution + TileGuardTexels)
+            {
+                return false;
+            }
+
+            int maxTile = tilesPerAxis - 1;
+            float invTileSize = 1.0f / tileSize;
+            tx0 = Mathf.Clamp(Mathf.FloorToInt((pxMin - TileGuardTexels) * invTileSize), 0, maxTile);
+            tx1 = Mathf.Clamp(Mathf.FloorToInt((pxMax + TileGuardTexels) * invTileSize), 0, maxTile);
+            ty0 = Mathf.Clamp(Mathf.FloorToInt((pyMin - TileGuardTexels) * invTileSize), 0, maxTile);
+            ty1 = Mathf.Clamp(Mathf.FloorToInt((pyMax + TileGuardTexels) * invTileSize), 0, maxTile);
+            return tx0 <= tx1 && ty0 <= ty1;
+        }
+
         internal int CollectVisibleEntries(
             in VirtualShadowMapProjection proj,
             VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] entries,
@@ -115,7 +430,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if ((cameraCullingMask & (1 << entry.Layer)) == 0)
                     continue;
 
-                if (!IntersectsLocalProjection(in proj, m_FrustumPlanes, renderer.bounds))
+                Bounds bounds = renderer.bounds;
+                if (entry.WpoPadding > 0.0f)
+                    bounds.Expand(entry.WpoPadding * 2.0f);
+                if (!IntersectsLocalProjection(in proj, m_FrustumPlanes, bounds))
                     continue;
 
                 if (visibleCount >= m_VisibleIndices.Length)
@@ -125,38 +443,242 @@ namespace VividRP.Runtime.VirtualShadowMap
             return visibleCount;
         }
 
-        private int CollectVisibleDirectionalEntries(
-            in Matrix4x4 worldToClip,
+        private static float Matrix3x3Determinant(in Matrix4x4 m)
+        {
+            return m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+                - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+                + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
+        }
+
+        private void ResetFrameTelemetry()
+        {
+            LastStaticDrawCalls = 0;
+            LastDynamicDrawCalls = 0;
+            LastInstancedDrawCalls = 0;
+            LastInstancedInstances = 0;
+            LastFallbackRendererDrawCalls = 0;
+            LastRenderedTileCount = 0;
+            LastSkippedEmptyTileCount = 0;
+            LastSubTexelCulledCount = 0;
+        }
+
+        private void EnsureTileCapacity(int tileCount)
+        {
+            if (m_TileHead.Length < tileCount)
+            {
+                int newLen = Mathf.NextPowerOfTwo(tileCount);
+                m_TileHead = new int[newLen];
+                m_TileCounts = new int[newLen];
+            }
+            for (int t = 0; t < tileCount; t++)
+            {
+                m_TileHead[t] = -1;
+                m_TileCounts[t] = 0;
+            }
+        }
+
+        private void PushTileNode(int tileIndex, int preparedIdx, ref int tileNodeCount)
+        {
+            if (tileNodeCount >= m_TileNodePreparedIdx.Length)
+            {
+                int newLen = Mathf.NextPowerOfTwo(tileNodeCount + 1);
+                Array.Resize(ref m_TileNodePreparedIdx, newLen);
+                Array.Resize(ref m_TileNodeNext, newLen);
+            }
+            int node = tileNodeCount++;
+            m_TileNodePreparedIdx[node] = preparedIdx;
+            m_TileNodeNext[node] = m_TileHead[tileIndex];
+            m_TileHead[tileIndex] = node;
+            m_TileCounts[tileIndex]++;
+        }
+
+        // Single per-layer pass over entries: resolves world bounds (WPO-expanded), layer combined AABB,
+        // localToWorld matrices, and (Mesh, Submesh, Material, Pass) instancing groups once for all projections.
+        private int PrepareLayerCasters(
             VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] entries,
             int entryCount,
-            int cameraCullingMask)
+            int cameraCullingMask,
+            out Bounds layerBounds,
+            out int batchGroupCount)
         {
+            layerBounds = default;
+            batchGroupCount = 0;
+            m_BatchKeyToGroup.Clear();
+
             if (entries == null || entryCount <= 0)
                 return 0;
 
-            ExtractReverseZFrustumPlanes(in worldToClip, m_FrustumPlanes);
-            int visibleCount = 0;
+            bool supportsGpuInstancing = SystemInfo.supportsInstancing;
+            int preparedCount = 0;
+            Vector3 layerMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 layerMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+
             for (int i = 0; i < entryCount; i++)
             {
                 ref readonly var entry = ref entries[i];
                 Renderer renderer = entry.Renderer;
+                Material material = entry.Material;
                 if (renderer == null || !renderer.enabled || renderer.forceRenderingOff
-                    || entry.Material == null || entry.ShadowCasterPassIndex < 0)
+                    || material == null || entry.ShadowCasterPassIndex < 0)
                 {
                     continue;
                 }
                 if ((cameraCullingMask & (1 << entry.Layer)) == 0)
                     continue;
 
-                Bounds b = renderer.bounds;
-                if (!IntersectsFrustumPlanes(m_FrustumPlanes, b.center, b.extents.magnitude))
-                    continue;
+                Bounds bounds = renderer.bounds;
+                Vector3 extents = bounds.extents;
+                if (entry.WpoPadding > 0.0f)
+                {
+                    float pad = entry.WpoPadding;
+                    extents.x += pad;
+                    extents.y += pad;
+                    extents.z += pad;
+                }
+                Vector3 center = bounds.center;
 
-                if (visibleCount >= m_VisibleIndices.Length)
-                    Array.Resize(ref m_VisibleIndices, Mathf.NextPowerOfTwo(visibleCount + 1));
-                m_VisibleIndices[visibleCount++] = i;
+                Vector3 bMin = center - extents;
+                Vector3 bMax = center + extents;
+                if (bMin.x < layerMin.x) layerMin.x = bMin.x;
+                if (bMin.y < layerMin.y) layerMin.y = bMin.y;
+                if (bMin.z < layerMin.z) layerMin.z = bMin.z;
+                if (bMax.x > layerMax.x) layerMax.x = bMax.x;
+                if (bMax.y > layerMax.y) layerMax.y = bMax.y;
+                if (bMax.z > layerMax.z) layerMax.z = bMax.z;
+
+                int groupId = -1;
+                Matrix4x4 localToWorld = default;
+                Mesh sharedMesh = entry.SharedMesh;
+                if (supportsGpuInstancing
+                    && entry.SupportsInstancing
+                    && sharedMesh != null
+                    && entry.SubmeshIndex >= 0
+                    && entry.SubmeshIndex < sharedMesh.subMeshCount
+                    && material.enableInstancing
+                    && !renderer.HasPropertyBlock()
+                    && (renderer.shadowCastingMode != ShadowCastingMode.TwoSided || entry.MaterialDoubleSided))
+                {
+                    localToWorld = renderer.localToWorldMatrix;
+                    // Single-sided mirrored transforms need winding flip; keep them on DrawRenderer.
+                    if (entry.MaterialDoubleSided || Matrix3x3Determinant(in localToWorld) >= 0.0f)
+                    {
+                        var key = new InstancedBatchKey(
+                            EntityId.ToULong(sharedMesh.GetEntityId()),
+                            EntityId.ToULong(material.GetEntityId()),
+                            entry.SubmeshIndex,
+                            entry.ShadowCasterPassIndex);
+                        if (!m_BatchKeyToGroup.TryGetValue(key, out groupId))
+                        {
+                            groupId = batchGroupCount++;
+                            if (batchGroupCount > m_BatchGroups.Length)
+                                Array.Resize(ref m_BatchGroups, Mathf.NextPowerOfTwo(batchGroupCount));
+                            m_BatchGroups[groupId] = new InstancedBatchDesc
+                            {
+                                Mesh = sharedMesh,
+                                Material = material,
+                                SubmeshIndex = entry.SubmeshIndex,
+                                ShadowCasterPassIndex = entry.ShadowCasterPassIndex,
+                                TileHeadPreparedIdx = -1,
+                                TileInstanceCount = 0,
+                            };
+                            m_BatchKeyToGroup.Add(key, groupId);
+                        }
+                    }
+                }
+
+                if (preparedCount >= m_PreparedCasters.Length)
+                {
+                    int newLen = Mathf.NextPowerOfTwo(preparedCount + 1);
+                    Array.Resize(ref m_PreparedCasters, newLen);
+                    Array.Resize(ref m_PerTileNextInGroup, newLen);
+                }
+
+                m_PreparedCasters[preparedCount++] = new PreparedCaster
+                {
+                    EntryIndex = i,
+                    BatchGroupId = groupId,
+                    BoundsCenter = center,
+                    BoundsExtents = extents,
+                    LocalToWorld = localToWorld,
+                };
             }
-            return visibleCount;
+
+            if (preparedCount > 0)
+                layerBounds.SetMinMax(layerMin, layerMax);
+
+            return preparedCount;
+        }
+
+        private void ClearPreparedBatchReferences(int batchGroupCount)
+        {
+            if (batchGroupCount > 0)
+                Array.Clear(m_BatchGroups, 0, batchGroupCount);
+            m_BatchKeyToGroup.Clear();
+        }
+
+        private void SubmitTileBatches(
+            CommandBuffer cmd,
+            VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry[] entries,
+            int tileIndex,
+            ref int drawCalls,
+            ref int instancedDrawCalls,
+            ref int instancedInstances,
+            ref int fallbackRendererDrawCalls)
+        {
+            int touchedGroupCount = 0;
+
+            for (int node = m_TileHead[tileIndex]; node >= 0; node = m_TileNodeNext[node])
+            {
+                int pIdx = m_TileNodePreparedIdx[node];
+                int groupId = m_PreparedCasters[pIdx].BatchGroupId;
+                if (groupId < 0)
+                {
+                    ref readonly var entry = ref entries[m_PreparedCasters[pIdx].EntryIndex];
+                    cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
+                    drawCalls++;
+                    fallbackRendererDrawCalls++;
+                }
+                else
+                {
+                    ref InstancedBatchDesc grp = ref m_BatchGroups[groupId];
+                    if (grp.TileInstanceCount == 0)
+                    {
+                        if (touchedGroupCount >= m_TouchedGroups.Length)
+                            Array.Resize(ref m_TouchedGroups, Mathf.NextPowerOfTwo(touchedGroupCount + 1));
+                        m_TouchedGroups[touchedGroupCount++] = groupId;
+                    }
+                    m_PerTileNextInGroup[pIdx] = grp.TileHeadPreparedIdx;
+                    grp.TileHeadPreparedIdx = pIdx;
+                    grp.TileInstanceCount++;
+                }
+            }
+
+            for (int g = 0; g < touchedGroupCount; g++)
+            {
+                ref InstancedBatchDesc grp = ref m_BatchGroups[m_TouchedGroups[g]];
+                int cur = grp.TileHeadPreparedIdx;
+                while (cur >= 0)
+                {
+                    int batchCount = 0;
+                    while (cur >= 0 && batchCount < MaxInstancesPerDraw)
+                    {
+                        m_InstanceMatrices[batchCount++] = m_PreparedCasters[cur].LocalToWorld;
+                        cur = m_PerTileNextInGroup[cur];
+                    }
+                    cmd.DrawMeshInstanced(
+                        grp.Mesh,
+                        grp.SubmeshIndex,
+                        grp.Material,
+                        grp.ShadowCasterPassIndex,
+                        m_InstanceMatrices,
+                        batchCount);
+                    drawCalls++;
+                    instancedDrawCalls++;
+                    instancedInstances += batchCount;
+                }
+                grp.TileHeadPreparedIdx = -1;
+                grp.TileInstanceCount = 0;
+            }
         }
 
         internal int RecordLocalUnityRaster(
@@ -169,10 +691,10 @@ namespace VividRP.Runtime.VirtualShadowMap
             RTHandle unityRasterDepth,
             int cameraCullingMask,
             bool drawStaticLayer,
-            bool fallbackOnly = false)
+            bool fallbackOnly = false,
+            GraphicsBuffer uncachedPageRectBounds = null)
         {
-            LastStaticDrawCalls = 0;
-            LastDynamicDrawCalls = 0;
+            ResetFrameTelemetry();
 
             if (cmd == null || registry == null || unityScene == null
                 || localPhysicalPagePool == null || localPageTable == null || localPageMetadata == null
@@ -209,8 +731,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                         cmd, registry, startVsmId, projCount,
                         staticEntries, staticCount,
                         casterLayer: 0, localPhysicalPagePool, localPageTable, localPageMetadata,
-                        unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop, cameraCullingMask,
-                        ref stateBound);
+                        uncachedPageRectBounds, unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop,
+                        cameraCullingMask, ref stateBound);
                 }
 
                 if (runDynamic)
@@ -219,14 +741,15 @@ namespace VividRP.Runtime.VirtualShadowMap
                         cmd, registry, startVsmId, projCount,
                         dynamicEntries, dynamicCount,
                         casterLayer: 1, localPhysicalPagePool, localPageTable, localPageMetadata,
-                        unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop, cameraCullingMask,
-                        ref stateBound);
+                        uncachedPageRectBounds, unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop,
+                        cameraCullingMask, ref stateBound);
                 }
 
                 if (stateBound)
                 {
                     cmd.DisableKeyword(CasterKeyword);
                     cmd.SetGlobalInt(UnityRasterEnabledId, 0);
+                    cmd.SetGlobalInt(UncachedPageRectBoundsEnabledId, 0);
                     cmd.SetGlobalInt(UnityPageTableBaseId, 0);
                     cmd.SetGlobalInt(UnityPagesPerAxisId, 0);
                     cmd.SetGlobalInt(UnityVirtualResolutionId, 0);
@@ -247,6 +770,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             RTHandle localPhysicalPagePool,
             GraphicsBuffer localPageTable,
             GraphicsBuffer localPageMetadata,
+            GraphicsBuffer uncachedPageRectBounds,
             RTHandle unityRasterDepth,
             int pageSize,
             int maxTileSize,
@@ -254,78 +778,210 @@ namespace VividRP.Runtime.VirtualShadowMap
             int cameraCullingMask,
             ref bool stateBound)
         {
+            int preparedCount = PrepareLayerCasters(
+                entries, entryCount, cameraCullingMask,
+                out Bounds layerBounds, out int batchGroupCount);
+            if (preparedCount == 0)
+                return 0;
+
             int drawCalls = 0;
+            int instancedDrawCalls = 0;
+            int instancedInstances = 0;
+            int fallbackRendererDrawCalls = 0;
+            int renderedTiles = 0;
+            int skippedEmptyTiles = 0;
+            int subTexelCulled = 0;
             bool layerBound = false;
+            bool reversedZ = SystemInfo.usesReversedZBuffer;
 
-            for (int vsmId = startVsmId; vsmId < projCount; vsmId++)
+            try
             {
-                ref readonly VirtualShadowMapProjection proj = ref registry.Projections[vsmId];
-                if ((proj.Meta.y & (uint)VividVSMProjectionFlags.Unreferenced) != 0u)
-                    continue;
-
-                int visibleCount = CollectVisibleEntries(in proj, entries, entryCount, cameraCullingMask);
-                if (visibleCount == 0)
-                    continue;
-
-                if (!stateBound)
+                for (int vsmId = startVsmId; vsmId < projCount; vsmId++)
                 {
-                    cmd.SetGlobalBuffer(PageTableId, localPageTable);
-                    cmd.SetGlobalBuffer(PageMetadataId, localPageMetadata);
-                    cmd.SetGlobalInt(PageSizeId, pageSize);
-                    cmd.SetGlobalInt(UnityRasterEnabledId, 1);
-                    // Perspective local lights must not apply directional orthographic pancake clamping (z = 0).
-                    cmd.SetGlobalVector(ShadowBiasId, Vector4.zero);
-                    cmd.EnableKeyword(CasterKeyword);
-                    stateBound = true;
-                }
-                if (!layerBound)
-                {
-                    cmd.SetGlobalInt(CasterLayerId, casterLayer);
-                    layerBound = true;
-                }
+                    ref readonly VirtualShadowMapProjection proj = ref registry.Projections[vsmId];
+                    if ((proj.Meta.y & (uint)VividVSMProjectionFlags.Unreferenced) != 0u)
+                        continue;
 
-                bool isSinglePage = (proj.Meta.y & (uint)VividVSMProjectionFlags.SinglePage) != 0u;
-                int basePagesPerAxis = Mathf.Max(1, (int)proj.Addressing.z);
-                int mipCount = isSinglePage ? 1 : Mathf.Max(1, (int)proj.Addressing.w);
-                int basePageOffset = (int)proj.Addressing.x;
+                    ExtractReverseZFrustumPlanes(in proj.WorldToClip, m_FrustumPlanes);
+                    if (!IntersectsLocalProjection(in proj, m_FrustumPlanes, layerBounds))
+                        continue;
 
-                for (int mip = 0; mip < mipCount; mip++)
-                {
-                    int mipPagesPerAxis = isSinglePage ? 1 : Mathf.Max(1, basePagesPerAxis >> mip);
-                    int mipRes = mipPagesPerAxis * pageSize;
-                    int mipPageTableBase = basePageOffset
-                        + (isSinglePage ? 0 : VirtualShadowMapAddressing.CalculateMipEntryOffset(basePagesPerAxis, mip));
-
-                    cmd.SetGlobalInt(UnityPageTableBaseId, mipPageTableBase);
-                    cmd.SetGlobalInt(UnityPagesPerAxisId, mipPagesPerAxis);
-                    cmd.SetGlobalInt(UnityVirtualResolutionId, mipRes);
-
-                    int tileSize = Mathf.Min(mipRes, maxTileSize);
-                    int tilesPerAxis = CoreUtils.DivRoundUp(mipRes, tileSize);
-
-                    for (int ty = 0; ty < tilesPerAxis; ty++)
-                    for (int tx = 0; tx < tilesPerAxis; tx++)
+                    // Project each visible caster once per local VSM; reuse its tight NDC rect across all mip levels.
+                    int localVisibleCount = 0;
+                    for (int pIdx = 0; pIdx < preparedCount; pIdx++)
                     {
-                        int originX = tx * tileSize;
-                        int originY = ty * tileSize;
-                        CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
-                        cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
-                        cmd.SetGlobalMatrix(RasterViewProjectionId,
-                            VirtualShadowMapProjectionSet.RasterTransform(mipRes, tileSize, originX, originY, uvStartsAtTop)
-                            * proj.WorldToClip);
-                        cmd.SetGlobalVector(RasterOriginId, new Vector4(originX, originY, 0, 0));
-                        cmd.SetRandomWriteTarget(0, localPhysicalPagePool);
-                        for (int v = 0; v < visibleCount; v++)
+                        ref readonly PreparedCaster pc = ref m_PreparedCasters[pIdx];
+                        Bounds casterBounds = new Bounds(pc.BoundsCenter, pc.BoundsExtents * 2.0f);
+                        if (!IntersectsLocalProjection(in proj, m_FrustumPlanes, casterBounds))
+                            continue;
+
+                        if (!TryProjectPerspectiveBoundsToNdc(
+                                in proj.WorldToClip,
+                                pc.BoundsCenter,
+                                pc.BoundsExtents,
+                                reversedZ,
+                                out float minX,
+                                out float maxX,
+                                out float minY,
+                                out float maxY,
+                                out bool spansFullMap))
                         {
-                            ref readonly var entry = ref entries[m_VisibleIndices[v]];
-                            cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
-                            drawCalls++;
+                            continue;
                         }
-                        cmd.ClearRandomWriteTargets();
+
+                        if (localVisibleCount >= m_LocalVisible.Length)
+                            Array.Resize(ref m_LocalVisible, Mathf.NextPowerOfTwo(localVisibleCount + 1));
+
+                        m_LocalVisible[localVisibleCount++] = new LocalVisibleCaster
+                        {
+                            PreparedIdx = pIdx,
+                            MinX = minX,
+                            MaxX = maxX,
+                            MinY = minY,
+                            MaxY = maxY,
+                            SpansFullMap = spansFullMap,
+                        };
+                    }
+
+                    if (localVisibleCount == 0)
+                        continue;
+
+                    bool isSinglePage = (proj.Meta.y & (uint)VividVSMProjectionFlags.SinglePage) != 0u;
+                    int basePagesPerAxis = Mathf.Max(1, (int)proj.Addressing.z);
+                    int mipCount = isSinglePage ? 1 : Mathf.Max(1, (int)proj.Addressing.w);
+                    int basePageOffset = (int)proj.Addressing.x;
+
+                    for (int mip = 0; mip < mipCount; mip++)
+                    {
+                        int mipPagesPerAxis = isSinglePage ? 1 : Mathf.Max(1, basePagesPerAxis >> mip);
+                        int mipRes = mipPagesPerAxis * pageSize;
+                        int tileSize = Mathf.Min(mipRes, maxTileSize);
+                        int tilesPerAxis = CoreUtils.DivRoundUp(mipRes, tileSize);
+                        int tileCount = tilesPerAxis * tilesPerAxis;
+                        EnsureTileCapacity(tileCount);
+
+                        int tileNodeCount = 0;
+                        float halfMipRes = mipRes * 0.5f;
+
+                        for (int lvIdx = 0; lvIdx < localVisibleCount; lvIdx++)
+                        {
+                            ref readonly LocalVisibleCaster lv = ref m_LocalVisible[lvIdx];
+                            int tx0, tx1, ty0, ty1;
+                            if (lv.SpansFullMap)
+                            {
+                                tx0 = 0;
+                                tx1 = tilesPerAxis - 1;
+                                ty0 = 0;
+                                ty1 = tilesPerAxis - 1;
+                            }
+                            else
+                            {
+                                float spanX = (lv.MaxX - lv.MinX) * halfMipRes;
+                                float spanY = (lv.MaxY - lv.MinY) * halfMipRes;
+                                if ((spanX > spanY ? spanX : spanY) < SubTexelCullThreshold)
+                                {
+                                    subTexelCulled++;
+                                    continue;
+                                }
+
+                                if (!TryNdcRectToTileRect(
+                                        lv.MinX, lv.MaxX, lv.MinY, lv.MaxY,
+                                        mipRes, tileSize, tilesPerAxis, uvStartsAtTop,
+                                        out tx0, out tx1, out ty0, out ty1))
+                                {
+                                    continue;
+                                }
+                            }
+
+                            for (int ty = ty0; ty <= ty1; ty++)
+                            {
+                                int rowBase = ty * tilesPerAxis;
+                                for (int tx = tx0; tx <= tx1; tx++)
+                                    PushTileNode(rowBase + tx, lv.PreparedIdx, ref tileNodeCount);
+                            }
+                        }
+
+                        if (tileNodeCount == 0)
+                        {
+                            skippedEmptyTiles += tileCount;
+                            continue;
+                        }
+
+                        if (!stateBound)
+                        {
+                            cmd.SetGlobalBuffer(PageTableId, localPageTable);
+                            cmd.SetGlobalBuffer(PageMetadataId, localPageMetadata);
+                            cmd.SetGlobalInt(PageSizeId, pageSize);
+                            cmd.SetGlobalInt(UnityRasterEnabledId, 1);
+                            if (uncachedPageRectBounds != null)
+                            {
+                                cmd.SetGlobalBuffer(UncachedPageRectBoundsId, uncachedPageRectBounds);
+                                cmd.SetGlobalInt(UncachedPageRectBoundsEnabledId, 1);
+                            }
+                            else
+                            {
+                                cmd.SetGlobalInt(UncachedPageRectBoundsEnabledId, 0);
+                            }
+                            // Perspective local lights must not apply directional orthographic pancake clamping (z = 0).
+                            cmd.SetGlobalVector(ShadowBiasId, Vector4.zero);
+                            cmd.EnableKeyword(CasterKeyword);
+                            stateBound = true;
+                        }
+                        if (!layerBound)
+                        {
+                            cmd.SetGlobalInt(CasterLayerId, casterLayer);
+                            layerBound = true;
+                        }
+
+                        int mipPageTableBase = basePageOffset
+                            + (isSinglePage ? 0 : VirtualShadowMapAddressing.CalculateMipEntryOffset(basePagesPerAxis, mip));
+                        cmd.SetGlobalInt(UnityPageTableBaseId, mipPageTableBase);
+                        cmd.SetGlobalInt(UnityPagesPerAxisId, mipPagesPerAxis);
+                        cmd.SetGlobalInt(UnityVirtualResolutionId, mipRes);
+
+                        for (int ty = 0; ty < tilesPerAxis; ty++)
+                        {
+                            int rowBase = ty * tilesPerAxis;
+                            int originY = ty * tileSize;
+                            for (int tx = 0; tx < tilesPerAxis; tx++)
+                            {
+                                int tileIdx = rowBase + tx;
+                                if (m_TileCounts[tileIdx] == 0)
+                                {
+                                    skippedEmptyTiles++;
+                                    continue;
+                                }
+
+                                renderedTiles++;
+                                int originX = tx * tileSize;
+                                CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
+                                cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
+                                cmd.SetGlobalMatrix(RasterViewProjectionId,
+                                    VirtualShadowMapProjectionSet.RasterTransform(mipRes, tileSize, originX, originY, uvStartsAtTop)
+                                    * proj.WorldToClip);
+                                cmd.SetGlobalVector(RasterOriginId,
+                                    new Vector4(originX, originY, tileSize, (int)proj.Extended.y + mip));
+                                cmd.SetRandomWriteTarget(0, localPhysicalPagePool);
+                                SubmitTileBatches(
+                                    cmd, entries, tileIdx,
+                                    ref drawCalls, ref instancedDrawCalls, ref instancedInstances, ref fallbackRendererDrawCalls);
+                                cmd.ClearRandomWriteTargets();
+                            }
+                        }
                     }
                 }
             }
+            finally
+            {
+                ClearPreparedBatchReferences(batchGroupCount);
+            }
 
+            LastInstancedDrawCalls += instancedDrawCalls;
+            LastInstancedInstances += instancedInstances;
+            LastFallbackRendererDrawCalls += fallbackRendererDrawCalls;
+            LastRenderedTileCount += renderedTiles;
+            LastSkippedEmptyTileCount += skippedEmptyTiles;
+            LastSubTexelCulledCount += subTexelCulled;
             return drawCalls;
         }
 
@@ -338,10 +994,10 @@ namespace VividRP.Runtime.VirtualShadowMap
             Vector4 shadowBias,
             int cameraCullingMask,
             bool drawStaticLayer,
-            bool fallbackOnly = false)
+            bool fallbackOnly = false,
+            GraphicsBuffer uncachedPageRectBounds = null)
         {
-            LastStaticDrawCalls = 0;
-            LastDynamicDrawCalls = 0;
+            ResetFrameTelemetry();
 
             if (cmd == null || projections == null || unityScene == null
                 || physicalPagePool == null || unityRasterDepth == null || unityRasterDepth.rt == null)
@@ -371,7 +1027,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     LastStaticDrawCalls = RecordDirectionalUnityLayer(
                         cmd, projections, staticEntries, staticCount,
-                        casterLayer: 0, physicalPagePool, unityRasterDepth, shadowBias,
+                        casterLayer: 0, physicalPagePool, uncachedPageRectBounds, unityRasterDepth, shadowBias,
                         resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
                 }
 
@@ -379,7 +1035,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     LastDynamicDrawCalls = RecordDirectionalUnityLayer(
                         cmd, projections, dynamicEntries, dynamicCount,
-                        casterLayer: 1, physicalPagePool, unityRasterDepth, shadowBias,
+                        casterLayer: 1, physicalPagePool, uncachedPageRectBounds, unityRasterDepth, shadowBias,
                         resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
                 }
 
@@ -387,6 +1043,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     cmd.DisableKeyword(CasterKeyword);
                     cmd.SetGlobalInt(UnityRasterEnabledId, 0);
+                    cmd.SetGlobalInt(UncachedPageRectBoundsEnabledId, 0);
                 }
             }
 
@@ -400,6 +1057,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             int entryCount,
             int casterLayer,
             RTHandle physicalPagePool,
+            GraphicsBuffer uncachedPageRectBounds,
             RTHandle unityRasterDepth,
             Vector4 shadowBias,
             int resolution,
@@ -409,53 +1067,155 @@ namespace VividRP.Runtime.VirtualShadowMap
             int cameraCullingMask,
             ref bool stateBound)
         {
+            int preparedCount = PrepareLayerCasters(
+                entries, entryCount, cameraCullingMask,
+                out Bounds layerBounds, out int batchGroupCount);
+            if (preparedCount == 0)
+                return 0;
+
             int drawCalls = 0;
+            int instancedDrawCalls = 0;
+            int instancedInstances = 0;
+            int fallbackRendererDrawCalls = 0;
+            int renderedTiles = 0;
+            int skippedEmptyTiles = 0;
+            int subTexelCulled = 0;
             bool layerBound = false;
             int projCount = projections.Count;
+            int tileCount = tilesPerAxis * tilesPerAxis;
+            bool pancakeClamp = Mathf.RoundToInt(shadowBias.z) == 1;
+            bool reversedZ = SystemInfo.usesReversedZBuffer;
 
-            for (int projectionIndex = 0; projectionIndex < projCount; projectionIndex++)
+            try
             {
-                Matrix4x4 worldToClip = projections.GetWorldToClip(projectionIndex);
-                int visibleCount = CollectVisibleDirectionalEntries(in worldToClip, entries, entryCount, cameraCullingMask);
-                if (visibleCount == 0)
-                    continue;
+                for (int projectionIndex = 0; projectionIndex < projCount; projectionIndex++)
+                {
+                    Matrix4x4 worldToClip = projections.GetWorldToClip(projectionIndex);
 
-                if (!stateBound)
-                {
-                    cmd.SetGlobalInt(UnityPagesPerAxisId, 0);
-                    cmd.SetGlobalInt(UnityRasterEnabledId, 1);
-                    cmd.SetGlobalVector(ShadowBiasId, shadowBias);
-                    cmd.EnableKeyword(CasterKeyword);
-                    stateBound = true;
-                }
-                if (!layerBound)
-                {
-                    cmd.SetGlobalInt(CasterLayerId, casterLayer);
-                    layerBound = true;
-                }
-
-                cmd.SetGlobalInt(ProjectionIndexId, projectionIndex);
-                for (int ty = 0; ty < tilesPerAxis; ty++)
-                for (int tx = 0; tx < tilesPerAxis; tx++)
-                {
-                    int originX = tx * tileSize;
-                    int originY = ty * tileSize;
-                    CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
-                    cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
-                    cmd.SetGlobalMatrix(RasterViewProjectionId,
-                        projections.GetRasterMatrix(projectionIndex, resolution, tileSize, originX, originY, uvStartsAtTop));
-                    cmd.SetGlobalVector(RasterOriginId, new Vector4(originX, originY, 0, 0));
-                    cmd.SetRandomWriteTarget(0, physicalPagePool);
-                    for (int v = 0; v < visibleCount; v++)
+                    // O(1) layer-level frustum rejection before iterating individual casters.
+                    if (!TryProjectOrthoBoundsToTileRect(
+                            in worldToClip,
+                            layerBounds.center,
+                            layerBounds.extents,
+                            resolution,
+                            tileSize,
+                            tilesPerAxis,
+                            uvStartsAtTop,
+                            pancakeClamp,
+                            reversedZ,
+                            0.0f,
+                            out _, out _, out _, out _, out _))
                     {
-                        ref readonly var entry = ref entries[m_VisibleIndices[v]];
-                        cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
-                        drawCalls++;
+                        skippedEmptyTiles += tileCount;
+                        continue;
                     }
-                    cmd.ClearRandomWriteTargets();
+
+                    EnsureTileCapacity(tileCount);
+                    int tileNodeCount = 0;
+
+                    for (int pIdx = 0; pIdx < preparedCount; pIdx++)
+                    {
+                        ref readonly PreparedCaster pc = ref m_PreparedCasters[pIdx];
+                        if (!TryProjectOrthoBoundsToTileRect(
+                                in worldToClip,
+                                pc.BoundsCenter,
+                                pc.BoundsExtents,
+                                resolution,
+                                tileSize,
+                                tilesPerAxis,
+                                uvStartsAtTop,
+                                pancakeClamp,
+                                reversedZ,
+                                SubTexelCullThreshold,
+                                out int tx0,
+                                out int tx1,
+                                out int ty0,
+                                out int ty1,
+                                out bool culledSubTexel))
+                        {
+                            if (culledSubTexel)
+                                subTexelCulled++;
+                            continue;
+                        }
+
+                        for (int ty = ty0; ty <= ty1; ty++)
+                        {
+                            int rowBase = ty * tilesPerAxis;
+                            for (int tx = tx0; tx <= tx1; tx++)
+                                PushTileNode(rowBase + tx, pIdx, ref tileNodeCount);
+                        }
+                    }
+
+                    if (tileNodeCount == 0)
+                    {
+                        skippedEmptyTiles += tileCount;
+                        continue;
+                    }
+
+                    if (!stateBound)
+                    {
+                        cmd.SetGlobalInt(UnityPagesPerAxisId, 0);
+                        cmd.SetGlobalInt(UnityRasterEnabledId, 1);
+                        if (uncachedPageRectBounds != null)
+                        {
+                            cmd.SetGlobalBuffer(UncachedPageRectBoundsId, uncachedPageRectBounds);
+                            cmd.SetGlobalInt(UncachedPageRectBoundsEnabledId, 1);
+                        }
+                        else
+                        {
+                            cmd.SetGlobalInt(UncachedPageRectBoundsEnabledId, 0);
+                        }
+                        cmd.SetGlobalVector(ShadowBiasId, shadowBias);
+                        cmd.EnableKeyword(CasterKeyword);
+                        stateBound = true;
+                    }
+                    if (!layerBound)
+                    {
+                        cmd.SetGlobalInt(CasterLayerId, casterLayer);
+                        layerBound = true;
+                    }
+
+                    cmd.SetGlobalInt(ProjectionIndexId, projectionIndex);
+                    for (int ty = 0; ty < tilesPerAxis; ty++)
+                    {
+                        int rowBase = ty * tilesPerAxis;
+                        int originY = ty * tileSize;
+                        for (int tx = 0; tx < tilesPerAxis; tx++)
+                        {
+                            int tileIdx = rowBase + tx;
+                            if (m_TileCounts[tileIdx] == 0)
+                            {
+                                skippedEmptyTiles++;
+                                continue;
+                            }
+
+                            renderedTiles++;
+                            int originX = tx * tileSize;
+                            CoreUtils.SetRenderTarget(cmd, unityRasterDepth, ClearFlag.Depth);
+                            cmd.SetViewport(new Rect(0, 0, tileSize, tileSize));
+                            cmd.SetGlobalMatrix(RasterViewProjectionId,
+                                projections.GetRasterMatrix(projectionIndex, resolution, tileSize, originX, originY, uvStartsAtTop));
+                            cmd.SetGlobalVector(RasterOriginId, new Vector4(originX, originY, tileSize, projectionIndex));
+                            cmd.SetRandomWriteTarget(0, physicalPagePool);
+                            SubmitTileBatches(
+                                cmd, entries, tileIdx,
+                                ref drawCalls, ref instancedDrawCalls, ref instancedInstances, ref fallbackRendererDrawCalls);
+                            cmd.ClearRandomWriteTargets();
+                        }
+                    }
                 }
             }
+            finally
+            {
+                ClearPreparedBatchReferences(batchGroupCount);
+            }
 
+            LastInstancedDrawCalls += instancedDrawCalls;
+            LastInstancedInstances += instancedInstances;
+            LastFallbackRendererDrawCalls += fallbackRendererDrawCalls;
+            LastRenderedTileCount += renderedTiles;
+            LastSkippedEmptyTileCount += skippedEmptyTiles;
+            LastSubTexelCulledCount += subTexelCulled;
             return drawCalls;
         }
     }

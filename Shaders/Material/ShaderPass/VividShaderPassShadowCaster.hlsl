@@ -24,6 +24,12 @@ float4 ApplyVividShadowClamping(float4 positionCS)
 
 VividPackedVaryingsMesh Vert(VividAttributesMesh input)
 {
+    if (VividVSMShouldCullUnityTile())
+    {
+        VividPackedVaryingsMesh culled = (VividPackedVaryingsMesh)0;
+        culled.positionCS = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return culled;
+    }
     VividVaryingsMesh output = VividVertMesh(input);
     output.positionCS = ApplyVividShadowClamping(output.positionCS);
     return PackVividVaryingsMesh(output);

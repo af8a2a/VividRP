@@ -28,11 +28,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static GraphicsBuffer Args { get; private set; }
         internal static GraphicsBuffer DispatchArgs { get; private set; }
         internal static bool NeedsFullRefresh { get; private set; }
+        internal static int SourceCount => s_Count;
         private static readonly List<VividPrimitiveDirtyRange> s_Ranges = new();
+        private static readonly VirtualShadowMapInvalidationSource[] s_ZeroChunk = new VirtualShadowMapInvalidationSource[64];
         private static VividPrimitiveScene s_Scene;
         private static uint s_Epoch, s_PreparedEpoch, s_CameraMask;
         private static bool s_Reset = true, s_UseHZB, s_Deformable, s_RecordPending;
-        private static int s_Count;
+        private static int s_Count, s_ExternalBase;
         private static ComputeShader s_Shader;
         private static int s_ResetKernel, s_UpdateKernel, s_PrepareKernel, s_ProcessKernel;
         private static readonly int SourcesId = Shader.PropertyToID("_VSMInvalidationSources");
@@ -64,14 +66,21 @@ namespace VividRP.Runtime.VirtualShadowMap
                 s_Reset = true;
             }
             var table = scene.ShadowInvalidationTable;
+            var extTable = scene.ExternalShadowInvalidationTable;
             bool newScene = !ReferenceEquals(s_Scene, scene);
-            int capacity = Mathf.NextPowerOfTwo(Mathf.Max(1, table.Count));
-            bool recreate = Sources == null || Sources.count < capacity;
+            int primCount = table.Count;
+            int extCount = extTable.Count;
+            int externalBase = extCount > 0 ? Mathf.NextPowerOfTwo(Mathf.Max(primCount, 64)) : 0;
+            int totalCount = extCount > 0 ? externalBase + extCount : primCount;
+            int capacity = Mathf.NextPowerOfTwo(Mathf.Max(1, totalCount));
+            bool baseShifted = externalBase != s_ExternalBase;
+            bool recreate = Sources == null || Sources.count < capacity || baseShifted;
             if (recreate)
             {
                 ReleaseBuffers();
                 Sources = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 48) { name = "VSMInvalidationSources" };
                 States = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 48) { name = "VSMInvalidationStates" };
+                ZeroSourceRange(States, 0, capacity);
                 // At most old + new footprint per slot, even during slot reuse.
                 Queue = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity * 2, 48) { name = "VSMInvalidationQueue" };
                 // Dispatch xyz, item count, work cursor, tested/culled/written page visits.
@@ -84,7 +93,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             NeedsFullRefresh = s_Reset || s_Epoch != scene.ShadowInvalidationEpoch;
             if (recreate || newScene)
             {
-                if (table.Count > 0) Sources.SetData(table.Data, 0, 0, table.Count);
+                if (primCount > 0) Sources.SetData(table.Data, 0, 0, primCount);
+                if (externalBase > primCount) ZeroSourceRange(Sources, primCount, externalBase - primCount);
+                if (extCount > 0) Sources.SetData(extTable.Data, 0, externalBase, extCount);
             }
             else
             {
@@ -94,12 +105,23 @@ namespace VividRP.Runtime.VirtualShadowMap
                     var range = s_Ranges[i];
                     Sources.SetData(table.Data, range.Start, range.Start, range.Count);
                 }
+                if (extCount > 0)
+                {
+                    extTable.CollectDirtyRanges(s_Ranges);
+                    for (int i = 0; i < s_Ranges.Count; i++)
+                    {
+                        var range = s_Ranges[i];
+                        Sources.SetData(extTable.Data, range.Start, externalBase + range.Start, range.Count);
+                    }
+                }
             }
             table.ClearDirtyPages();
+            extTable.ClearDirtyPages();
             s_Scene = scene;
             s_PreparedEpoch = scene.ShadowInvalidationEpoch;
             s_CameraMask = cameraMask;
-            s_Count = table.Count;
+            s_ExternalBase = externalBase;
+            s_Count = totalCount;
             s_UseHZB = useHZB;
             s_Deformable = deformable;
         }
@@ -143,6 +165,19 @@ namespace VividRP.Runtime.VirtualShadowMap
             s_RecordPending = true;
         }
 
+        private static void ZeroSourceRange(GraphicsBuffer buffer, int startIndex, int count)
+        {
+            int offset = startIndex;
+            int remaining = count;
+            while (remaining > 0)
+            {
+                int chunk = remaining < s_ZeroChunk.Length ? remaining : s_ZeroChunk.Length;
+                buffer.SetData(s_ZeroChunk, 0, offset, chunk);
+                offset += chunk;
+                remaining -= chunk;
+            }
+        }
+
         private static void BindQueue(CommandBuffer cmd, int kernel)
         {
             cmd.SetComputeBufferParam(s_Shader, kernel, QueueId, Queue);
@@ -181,6 +216,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             s_Reset = true;
             NeedsFullRefresh = true;
             s_RecordPending = false;
+            s_ExternalBase = 0;
+            s_Count = 0;
             s_Ranges.Clear();
         }
     }

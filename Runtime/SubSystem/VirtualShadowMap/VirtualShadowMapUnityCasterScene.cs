@@ -40,9 +40,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         public Mesh Mesh;
         public int SubMeshIndex;
         public int CullMode; // 0 = Off, 1 = Front, 2 = Back
+        public Material CustomMaterial; // null -> shared UnityRigidPageCaster
+        public int CustomPassIndex;
+        public Terrain TerrainRef;      // non-null -> Heightmap Chunk TerrainPageCaster
         public uint IndexCount;
         public uint StartIndex;
         public int BaseVertex;
+        public float WpoPadding;
     }
 
     internal sealed class VSMUnityRigidIndirectLayerData : IDisposable
@@ -52,20 +56,32 @@ namespace VividRP.Runtime.VirtualShadowMap
             public readonly ulong MeshId;
             public readonly int SubMeshIndex;
             public readonly int CullMode;
+            public readonly ulong MaterialId;
+            public readonly int PassIndex;
+            public readonly ulong TerrainId;
 
-            public BatchKey(ulong meshId, int subMeshIndex, int cullMode)
+            public BatchKey(ulong meshId, int subMeshIndex, int cullMode, ulong materialId, int passIndex, ulong terrainId)
             {
                 MeshId = meshId;
                 SubMeshIndex = subMeshIndex;
                 CullMode = cullMode;
+                MaterialId = materialId;
+                PassIndex = passIndex;
+                TerrainId = terrainId;
             }
 
             public bool Equals(BatchKey other)
-                => MeshId == other.MeshId && SubMeshIndex == other.SubMeshIndex && CullMode == other.CullMode;
+                => MeshId == other.MeshId
+                && SubMeshIndex == other.SubMeshIndex
+                && CullMode == other.CullMode
+                && MaterialId == other.MaterialId
+                && PassIndex == other.PassIndex
+                && TerrainId == other.TerrainId;
 
             public override bool Equals(object obj) => obj is BatchKey other && Equals(other);
 
-            public override int GetHashCode() => HashCode.Combine(MeshId, SubMeshIndex, CullMode);
+            public override int GetHashCode()
+                => HashCode.Combine(MeshId, SubMeshIndex, CullMode, MaterialId, PassIndex, TerrainId);
         }
 
         private NativeList<VSMUnityRigidInstanceData> m_Instances;
@@ -73,6 +89,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private VSMUnityRigidBatchDesc[] m_Batches = new VSMUnityRigidBatchDesc[16];
         private int m_BatchCount;
         private Renderer[] m_InstanceRenderers = new Renderer[64];
+        private float[] m_InstanceWpoPadding = new float[64];
         private readonly Dictionary<BatchKey, int> m_BatchLookup = new(16);
         private uint m_Revision = 1u;
 
@@ -109,11 +126,17 @@ namespace VividRP.Runtime.VirtualShadowMap
             Mesh mesh,
             int subMeshIndex,
             int cullMode,
-            int layer)
+            int layer,
+            Material customMaterial = null,
+            int customPassIndex = 0,
+            float wpoPadding = 0.0f)
         {
             EnsureCreated();
+            float clampedWpo = Mathf.Max(wpoPadding, 0.0f);
             ulong meshId = EntityId.ToULong(mesh.GetEntityId());
-            var key = new BatchKey(meshId, subMeshIndex, cullMode);
+            ulong materialId = customMaterial != null ? EntityId.ToULong(customMaterial.GetEntityId()) : 0ul;
+            int resolvedPass = customMaterial != null ? customPassIndex : 0;
+            var key = new BatchKey(meshId, subMeshIndex, cullMode, materialId, resolvedPass, 0ul);
             if (!m_BatchLookup.TryGetValue(key, out int batchIndex))
             {
                 batchIndex = m_BatchCount++;
@@ -127,24 +150,33 @@ namespace VividRP.Runtime.VirtualShadowMap
                     Mesh = mesh,
                     SubMeshIndex = subMeshIndex,
                     CullMode = cullMode,
+                    CustomMaterial = customMaterial,
+                    CustomPassIndex = resolvedPass,
+                    TerrainRef = null,
                     IndexCount = indexCount,
                     StartIndex = startIndex,
                     BaseVertex = baseVertex,
+                    WpoPadding = clampedWpo,
                 };
                 m_BatchMeshInfos.Add(new VSMUnityRigidBatchMeshInfo
                 {
                     IndexCountPerInstance = indexCount,
                     StartIndexLocation = startIndex,
                     BaseVertexLocation = baseVertex,
-                    Reserved = 0u,
+                    Reserved = math.asuint(clampedWpo),
                 });
                 m_BatchLookup.Add(key, batchIndex);
             }
 
             int instIdx = m_Instances.Length;
             if (m_InstanceRenderers.Length <= instIdx)
-                Array.Resize(ref m_InstanceRenderers, Mathf.NextPowerOfTwo(instIdx + 1));
+            {
+                int newLen = Mathf.NextPowerOfTwo(instIdx + 1);
+                Array.Resize(ref m_InstanceRenderers, newLen);
+                Array.Resize(ref m_InstanceWpoPadding, newLen);
+            }
             m_InstanceRenderers[instIdx] = renderer;
+            m_InstanceWpoPadding[instIdx] = clampedWpo;
 
             Bounds localBounds = mesh.bounds;
             Bounds worldBounds = renderer.bounds;
@@ -166,8 +198,131 @@ namespace VividRP.Runtime.VirtualShadowMap
                     worldBounds.center.x,
                     worldBounds.center.y,
                     worldBounds.center.z,
-                    worldBounds.extents.magnitude),
+                    worldBounds.extents.magnitude + clampedWpo),
             });
+        }
+
+        // Emits heightmap-bounded terrain chunks into a single DrawMeshInstancedIndirect batch
+        // sharing a fixed unit grid mesh (16x16 quads), reusing the exact same GPU 4x4 page-window culler.
+        internal void AddTerrainChunks(Terrain terrain, Mesh unitChunkGridMesh, int targetChunkQuads)
+        {
+            if (terrain == null || unitChunkGridMesh == null)
+                return;
+            TerrainData td = terrain.terrainData;
+            if (td == null || td.heightmapTexture == null || td.heightmapResolution < 2)
+                return;
+
+            EnsureCreated();
+            int hmRes = td.heightmapResolution;
+            int totalCells = hmRes - 1;
+            int chunkCells = Mathf.Max(targetChunkQuads, 1);
+            // Keep per-terrain chunk count bounded (<= 32x32 = 1024 chunks) while covering full terrain.
+            while (CoreUtils.DivRoundUp(totalCells, chunkCells) > 32)
+                chunkCells <<= 1;
+
+            int chunksPerAxis = CoreUtils.DivRoundUp(totalCells, chunkCells);
+            Vector3 terrainPos = terrain.GetPosition();
+            Vector3 terrainSize = td.size;
+            int cullMode = terrain.shadowCastingMode == ShadowCastingMode.TwoSided ? 0 : 2;
+            int layer = terrain.gameObject.layer;
+            uint layerMaskBit = (uint)layer < 32u ? (1u << layer) : 0u;
+
+            ulong meshId = EntityId.ToULong(unitChunkGridMesh.GetEntityId());
+            ulong terrainId = EntityId.ToULong(terrain.GetEntityId());
+            var key = new BatchKey(meshId, 0, cullMode, 0ul, 0, terrainId);
+            if (!m_BatchLookup.TryGetValue(key, out int batchIndex))
+            {
+                batchIndex = m_BatchCount++;
+                if (m_Batches.Length < m_BatchCount)
+                    Array.Resize(ref m_Batches, Mathf.NextPowerOfTwo(m_BatchCount));
+                uint indexCount = unitChunkGridMesh.GetIndexCount(0);
+                uint startIndex = unitChunkGridMesh.GetIndexStart(0);
+                int baseVertex = (int)unitChunkGridMesh.GetBaseVertex(0);
+                m_Batches[batchIndex] = new VSMUnityRigidBatchDesc
+                {
+                    Mesh = unitChunkGridMesh,
+                    SubMeshIndex = 0,
+                    CullMode = cullMode,
+                    CustomMaterial = null,
+                    CustomPassIndex = 0,
+                    TerrainRef = terrain,
+                    IndexCount = indexCount,
+                    StartIndex = startIndex,
+                    BaseVertex = baseVertex,
+                    WpoPadding = 0.0f,
+                };
+                m_BatchMeshInfos.Add(new VSMUnityRigidBatchMeshInfo
+                {
+                    IndexCountPerInstance = indexCount,
+                    StartIndexLocation = startIndex,
+                    BaseVertexLocation = baseVertex,
+                    Reserved = 0u,
+                });
+                m_BatchLookup.Add(key, batchIndex);
+            }
+
+            float[,] heights = td.GetHeights(0, 0, hmRes, hmRes);
+            float invTotalCells = 1.0f / totalCells;
+            float heightScaleY = terrainSize.y;
+            float padY = Mathf.Max(heightScaleY * 0.002f, 0.05f);
+
+            for (int cz = 0; cz < chunksPerAxis; cz++)
+            {
+                int z0 = cz * chunkCells;
+                int z1 = Mathf.Min(z0 + chunkCells, totalCells);
+                float worldZ0 = terrainPos.z + z0 * invTotalCells * terrainSize.z;
+                float worldZ1 = terrainPos.z + z1 * invTotalCells * terrainSize.z;
+                float sizeZ = Mathf.Max(worldZ1 - worldZ0, 0.01f);
+
+                for (int cx = 0; cx < chunksPerAxis; cx++)
+                {
+                    int x0 = cx * chunkCells;
+                    int x1 = Mathf.Min(x0 + chunkCells, totalCells);
+                    float worldX0 = terrainPos.x + x0 * invTotalCells * terrainSize.x;
+                    float worldX1 = terrainPos.x + x1 * invTotalCells * terrainSize.x;
+                    float sizeX = Mathf.Max(worldX1 - worldX0, 0.01f);
+
+                    float minH = float.PositiveInfinity;
+                    float maxH = float.NegativeInfinity;
+                    for (int hz = z0; hz <= z1; hz++)
+                    {
+                        for (int hx = x0; hx <= x1; hx++)
+                        {
+                            float h = heights[hz, hx];
+                            if (h < minH) minH = h;
+                            if (h > maxH) maxH = h;
+                        }
+                    }
+
+                    float minY = terrainPos.y + minH * heightScaleY - padY;
+                    float maxY = terrainPos.y + maxH * heightScaleY + padY;
+                    float sizeY = Mathf.Max(maxY - minY, 0.1f);
+
+                    int instIdx = m_Instances.Length;
+                    if (m_InstanceRenderers.Length <= instIdx)
+                    {
+                        int newLen = Mathf.NextPowerOfTwo(instIdx + 1);
+                        Array.Resize(ref m_InstanceRenderers, newLen);
+                        Array.Resize(ref m_InstanceWpoPadding, newLen);
+                    }
+                    m_InstanceRenderers[instIdx] = null;
+                    m_InstanceWpoPadding[instIdx] = 0.0f;
+
+                    Vector3 originWS = new Vector3(worldX0, minY, worldZ0);
+                    Vector3 chunkSizeWS = new Vector3(sizeX, sizeY, sizeZ);
+                    Matrix4x4 o2w = Matrix4x4.TRS(originWS, Quaternion.identity, chunkSizeWS);
+                    Vector3 centerWS = originWS + chunkSizeWS * 0.5f;
+                    float radiusWS = (chunkSizeWS * 0.5f).magnitude;
+
+                    m_Instances.Add(new VSMUnityRigidInstanceData
+                    {
+                        ObjectToWorld = o2w,
+                        LocalBoundsCenterAndLayer = new Vector4(0.5f, 0.5f, 0.5f, math.asfloat(layerMaskBit)),
+                        LocalBoundsExtentAndBatch = new Vector4(0.5f, 0.5f, 0.5f, math.asfloat((uint)batchIndex)),
+                        WorldSphere = new Vector4(centerWS.x, centerWS.y, centerWS.z, radiusWS),
+                    });
+                }
+            }
         }
 
         internal void MarkChanged()
@@ -175,7 +330,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_Revision++;
         }
 
-        // Zero-GC in-place transform refresh for moving dynamic rigid instances.
+        // Zero-GC in-place transform refresh for moving dynamic rigid/WPO instances.
         internal void RefreshTransformsInPlace()
         {
             if (!m_Instances.IsCreated || m_Instances.Length == 0)
@@ -189,11 +344,12 @@ namespace VividRP.Runtime.VirtualShadowMap
                 VSMUnityRigidInstanceData data = m_Instances[i];
                 data.ObjectToWorld = r.localToWorldMatrix;
                 Bounds worldBounds = r.bounds;
+                float wpoPad = i < m_InstanceWpoPadding.Length ? m_InstanceWpoPadding[i] : 0.0f;
                 data.WorldSphere = new Vector4(
                     worldBounds.center.x,
                     worldBounds.center.y,
                     worldBounds.center.z,
-                    worldBounds.extents.magnitude);
+                    worldBounds.extents.magnitude + wpoPad);
                 m_Instances[i] = data;
             }
             m_Revision++;
@@ -230,14 +386,28 @@ namespace VividRP.Runtime.VirtualShadowMap
             public Renderer Renderer;
             public Bounds PreviousBounds;
             public Bounds CurrentBounds;
+            public float WpoPadding;
+            public int Layer;
             public bool IsRigidConservative;
             public bool IsDeformable;
             public bool IsStaticLayer;
             public bool MovedThisFrame;
             public bool SeenInSync;
+            public bool InvalidatedThisFrame;
             public int FramesSinceMove;
             public int EntryStart;
             public int EntryCount;
+        }
+
+        private struct TrackedTerrain
+        {
+            public ulong EntityId;
+            public Terrain Terrain;
+            public Bounds PreviousBounds;
+            public Bounds CurrentBounds;
+            public int Layer;
+            public bool SeenInSync;
+            public bool InvalidatedThisFrame;
         }
 
         private struct CameraSteadyState
@@ -271,6 +441,17 @@ namespace VividRP.Runtime.VirtualShadowMap
         private int m_CasterCount;
         private readonly Dictionary<ulong, int> m_EntityToSlot = new(64);
         private readonly List<ulong> m_PendingMovedIds = new(32);
+
+        private TrackedTerrain[] m_Terrains = new TrackedTerrain[4];
+        private int m_TerrainCount;
+        private readonly Dictionary<ulong, int> m_TerrainEntityToSlot = new(4);
+        private Mesh m_TerrainChunkUnitMesh;
+        private const int TerrainChunkQuads = 16;
+
+        // Tracks removed entity IDs pending removal from VividPrimitiveScene.ExternalShadowInvalidationTable.
+        private readonly List<ulong> m_PendingRemovedExternalIds = new(16);
+        private VividPrimitiveScene m_LastSyncedPrimitiveScene;
+        private uint m_LastSyncedPrimitiveSceneToken;
 
         private static readonly int CullPropertyId = Shader.PropertyToID("_Cull");
         private static readonly int DoubleSidedEnablePropertyId = Shader.PropertyToID("_DoubleSidedEnable");
@@ -317,6 +498,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal VSMUnityRigidIndirectLayerData StaticIndirectLayer => m_StaticIndirectLayer;
         internal VSMUnityRigidIndirectLayerData DynamicIndirectLayer => m_DynamicIndirectLayer;
         internal int TrackedCasterCount => m_CasterCount;
+        internal int TrackedTerrainCount => m_TerrainCount;
         internal uint StaticSceneRevision => m_StaticSceneRevision;
         internal bool HasTrulyUnboundedCasters => m_HasTrulyUnboundedCasters;
         internal bool HasTerrainCasters => m_HasTerrainCasters;
@@ -407,6 +589,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                     caster.MovedThisFrame = false;
                     caster.FramesSinceMove = 0;
                     Bounds newBounds = renderer.bounds;
+                    if (caster.WpoPadding > 0.0f)
+                        newBounds.Expand(caster.WpoPadding * 2.0f);
 
                     if (caster.IsStaticLayer)
                     {
@@ -427,16 +611,24 @@ namespace VividRP.Runtime.VirtualShadowMap
 
                     caster.PreviousBounds = newBounds;
                     caster.CurrentBounds = newBounds;
+                    caster.InvalidatedThisFrame = true;
                     continue;
                 }
 
                 if (caster.IsDeformable)
                 {
-                    // SkinnedMeshRenderer: always Dynamic with exact per-object previous+current bounds invalidation.
+                    // SkinnedMeshRenderer & WPO-animated casters (e.g. wind-swaying foliage):
+                    // always Dynamic with exact per-object previous+current bounds invalidation.
                     Bounds newBounds = renderer.bounds;
+                    if (caster.WpoPadding > 0.0f)
+                        newBounds.Expand(caster.WpoPadding * 2.0f);
                     EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
                     if (!newBounds.Equals(caster.PreviousBounds))
+                    {
                         EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
+                        caster.InvalidatedThisFrame = true;
+                        m_DynamicTransformsDirty = true;
+                    }
                     caster.PreviousBounds = newBounds;
                     caster.CurrentBounds = newBounds;
                     continue;
@@ -458,12 +650,16 @@ namespace VividRP.Runtime.VirtualShadowMap
                                 EmitInvalidation(newBounds, invalidateStatic: true, invalidateDynamic: true);
                             caster.PreviousBounds = newBounds;
                             caster.CurrentBounds = newBounds;
+                            caster.InvalidatedThisFrame = true;
                         }
                         else
                         {
                             EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
                             if (!newBounds.Equals(caster.PreviousBounds))
+                            {
                                 EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
+                                caster.InvalidatedThisFrame = true;
+                            }
                             caster.PreviousBounds = newBounds;
                             caster.CurrentBounds = newBounds;
                         }
@@ -473,7 +669,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                         Bounds newBounds = renderer.bounds;
                         EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
                         if (!newBounds.Equals(caster.PreviousBounds))
+                        {
                             EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
+                            caster.InvalidatedThisFrame = true;
+                        }
                         caster.PreviousBounds = newBounds;
                         caster.CurrentBounds = newBounds;
                     }
@@ -572,11 +771,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         {
             for (int i = 0; i < m_CasterCount; i++)
                 m_Casters[i].SeenInSync = false;
+            for (int i = 0; i < m_TerrainCount; i++)
+                m_Terrains[i].SeenInSync = false;
 
             int srcCount = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasterCount;
             var srcEntries = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasters;
             m_HasTerrainCasters = VirtualShadowMapUnityCasterCompatibility.HasActiveTerrainCasters;
-            m_HasTrulyUnboundedCasters = m_HasTerrainCasters;
+            m_HasTrulyUnboundedCasters = VirtualShadowMapUnityCasterCompatibility.HasUnboundedTerrainCasters;
 
             if (m_AllEntries.Length < srcCount)
                 Array.Resize(ref m_AllEntries, Mathf.NextPowerOfTwo(Mathf.Max(srcCount, 64)));
@@ -597,32 +798,52 @@ namespace VividRP.Runtime.VirtualShadowMap
                     continue;
 
                 ulong entityId = EntityId.ToULong(renderer.GetEntityId());
-                bool isDeformable = renderer is SkinnedMeshRenderer;
+                float wpoPadding = 0.0f;
+                for (int e = start; e < start + count; e++)
+                {
+                    float pad = m_AllEntries[e].WpoPadding;
+                    if (pad > wpoPadding)
+                        wpoPadding = pad;
+                }
+                bool isDeformable = renderer is SkinnedMeshRenderer || wpoPadding > 0.0f;
                 bool isRigidConservative = !isDeformable && VirtualShadowMapUnityCasterCompatibility.HasConservativeBounds(renderer);
                 if (!isRigidConservative && !isDeformable)
                     m_HasTrulyUnboundedCasters = true;
 
                 Bounds bounds = renderer.bounds;
+                if (wpoPadding > 0.0f)
+                    bounds.Expand(wpoPadding * 2.0f);
                 if (m_EntityToSlot.TryGetValue(entityId, out int existingSlot))
                 {
                     ref TrackedCaster existing = ref m_Casters[existingSlot];
+                    bool wasStatic = existing.IsStaticLayer;
                     existing.Renderer = renderer;
                     existing.SeenInSync = true;
+                    existing.WpoPadding = wpoPadding;
+                    existing.Layer = renderer.gameObject.layer;
                     existing.IsRigidConservative = isRigidConservative;
                     existing.IsDeformable = isDeformable;
+                    existing.InvalidatedThisFrame = true;
+                    if (isDeformable && existing.IsStaticLayer)
+                    {
+                        existing.IsStaticLayer = false;
+                        existing.FramesSinceMove = 0;
+                        m_EntryListsDirty = true;
+                    }
                     existing.EntryStart = start;
                     existing.EntryCount = count;
+                    bool invalidateStatic = wasStatic || existing.IsStaticLayer;
                     if (!bounds.Equals(existing.CurrentBounds))
                     {
-                        EmitInvalidation(existing.PreviousBounds, existing.IsStaticLayer, true);
-                        EmitInvalidation(bounds, existing.IsStaticLayer, true);
+                        EmitInvalidation(existing.PreviousBounds, invalidateStatic, true);
+                        EmitInvalidation(bounds, invalidateStatic, true);
                         existing.PreviousBounds = bounds;
                         existing.CurrentBounds = bounds;
                     }
                     else
                     {
                         // Material/renderer property may have changed; conservatively invalidate current footprint.
-                        EmitInvalidation(bounds, existing.IsStaticLayer, true);
+                        EmitInvalidation(bounds, invalidateStatic, true);
                     }
                 }
                 else
@@ -638,11 +859,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                         Renderer = renderer,
                         PreviousBounds = bounds,
                         CurrentBounds = bounds,
+                        WpoPadding = wpoPadding,
+                        Layer = renderer.gameObject.layer,
                         IsRigidConservative = isRigidConservative,
                         IsDeformable = isDeformable,
                         IsStaticLayer = startStatic,
                         MovedThisFrame = false,
                         SeenInSync = true,
+                        InvalidatedThisFrame = true,
                         FramesSinceMove = startStatic ? StationarySettleFrames : 0,
                         EntryStart = start,
                         EntryCount = count,
@@ -661,6 +885,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     EmitInvalidation(c.PreviousBounds, invalidateStatic: c.IsStaticLayer, invalidateDynamic: true);
                     m_EntityToSlot.Remove(c.EntityId);
+                    m_PendingRemovedExternalIds.Add(c.EntityId);
                     continue;
                 }
                 if (writeIdx != readIdx)
@@ -673,7 +898,247 @@ namespace VividRP.Runtime.VirtualShadowMap
             if (writeIdx < m_CasterCount)
                 Array.Clear(m_Casters, writeIdx, m_CasterCount - writeIdx);
             m_CasterCount = writeIdx;
+
+            // Sync bounded heightmap Terrains for GPU Heightmap Chunk DrawMeshInstancedIndirect.
+            int terrainSrcCount = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleTerrainCount;
+            var terrainSrc = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleTerrains;
+            for (int t = 0; t < terrainSrcCount; t++)
+            {
+                Terrain terrain = terrainSrc[t];
+                if (terrain == null || terrain.terrainData == null)
+                    continue;
+                ulong entityId = EntityId.ToULong(terrain.GetEntityId());
+                Vector3 tPos = terrain.GetPosition();
+                Vector3 tSize = terrain.terrainData.size;
+                Bounds tBounds = new Bounds(tPos + tSize * 0.5f, tSize);
+                if (m_TerrainEntityToSlot.TryGetValue(entityId, out int existingSlot))
+                {
+                    ref TrackedTerrain existing = ref m_Terrains[existingSlot];
+                    existing.Terrain = terrain;
+                    existing.Layer = terrain.gameObject.layer;
+                    existing.SeenInSync = true;
+                    existing.InvalidatedThisFrame = true;
+                    EmitInvalidation(existing.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
+                    if (!tBounds.Equals(existing.PreviousBounds))
+                        EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
+                    existing.PreviousBounds = tBounds;
+                    existing.CurrentBounds = tBounds;
+                }
+                else
+                {
+                    if (m_TerrainCount >= m_Terrains.Length)
+                        Array.Resize(ref m_Terrains, Mathf.NextPowerOfTwo(m_TerrainCount + 1));
+                    int slot = m_TerrainCount++;
+                    m_Terrains[slot] = new TrackedTerrain
+                    {
+                        EntityId = entityId,
+                        Terrain = terrain,
+                        PreviousBounds = tBounds,
+                        CurrentBounds = tBounds,
+                        Layer = terrain.gameObject.layer,
+                        SeenInSync = true,
+                        InvalidatedThisFrame = true,
+                    };
+                    m_TerrainEntityToSlot[entityId] = slot;
+                    EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
+                }
+            }
+
+            int terrainWrite = 0;
+            for (int readIdx = 0; readIdx < m_TerrainCount; readIdx++)
+            {
+                ref TrackedTerrain tt = ref m_Terrains[readIdx];
+                if (!tt.SeenInSync)
+                {
+                    EmitInvalidation(tt.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
+                    m_TerrainEntityToSlot.Remove(tt.EntityId);
+                    m_PendingRemovedExternalIds.Add(tt.EntityId);
+                    continue;
+                }
+                if (terrainWrite != readIdx)
+                {
+                    m_Terrains[terrainWrite] = tt;
+                    m_TerrainEntityToSlot[tt.EntityId] = terrainWrite;
+                }
+                terrainWrite++;
+            }
+            if (terrainWrite < m_TerrainCount)
+                Array.Clear(m_Terrains, terrainWrite, m_TerrainCount - terrainWrite);
+            m_TerrainCount = terrainWrite;
+
             m_EntryListsDirty = true;
+        }
+
+        // Control-plane unification: incrementally syncs loose Unity MeshRenderer/SkinnedMeshRenderer/Terrain
+        // shadow casters into VividPrimitiveScene.ExternalShadowInvalidationTable so VSMCacheInvalidation
+        // (with Static HZB occlusion culling) handles BOTH Meshlets and Unity casters in one unified GPU pass.
+        internal void SyncInvalidationSourcesToPrimitiveScene(VividPrimitiveScene primitiveScene)
+        {
+            if (primitiveScene == null)
+                return;
+
+            bool fullResync = !ReferenceEquals(primitiveScene, m_LastSyncedPrimitiveScene)
+                || primitiveScene.SceneToken != m_LastSyncedPrimitiveSceneToken;
+            if (fullResync)
+            {
+                primitiveScene.ClearExternalShadowInvalidationSources();
+                m_LastSyncedPrimitiveScene = primitiveScene;
+                m_LastSyncedPrimitiveSceneToken = primitiveScene.SceneToken;
+                m_PendingRemovedExternalIds.Clear();
+            }
+            else if (m_PendingRemovedExternalIds.Count > 0)
+            {
+                for (int i = 0; i < m_PendingRemovedExternalIds.Count; i++)
+                    primitiveScene.RemoveExternalShadowInvalidationSource(m_PendingRemovedExternalIds[i]);
+                m_PendingRemovedExternalIds.Clear();
+            }
+
+            for (int i = 0; i < m_CasterCount; i++)
+            {
+                ref TrackedCaster c = ref m_Casters[i];
+                if (!fullResync && !c.InvalidatedThisFrame)
+                    continue;
+                c.InvalidatedThisFrame = false;
+
+                Renderer r = c.Renderer;
+                bool active = r != null && r.enabled && !r.forceRenderingOff;
+                uint layerMask = (uint)c.Layer < 32u ? (1u << c.Layer) : 0u;
+                bool unbounded = !c.IsRigidConservative && !c.IsDeformable;
+                primitiveScene.UpsertExternalShadowInvalidationSource(
+                    c.EntityId,
+                    in c.CurrentBounds,
+                    layerMask,
+                    isStatic: c.IsStaticLayer,
+                    isDeformable: c.IsDeformable,
+                    isUnbounded: unbounded,
+                    active: active);
+            }
+
+            for (int i = 0; i < m_TerrainCount; i++)
+            {
+                ref TrackedTerrain t = ref m_Terrains[i];
+                if (!fullResync && !t.InvalidatedThisFrame)
+                    continue;
+                t.InvalidatedThisFrame = false;
+
+                Terrain terrain = t.Terrain;
+                bool active = terrain != null && terrain.enabled && terrain.terrainData != null;
+                uint layerMask = (uint)t.Layer < 32u ? (1u << t.Layer) : 0u;
+                primitiveScene.UpsertExternalShadowInvalidationSource(
+                    t.EntityId,
+                    in t.CurrentBounds,
+                    layerMask,
+                    isStatic: true,
+                    isDeformable: false,
+                    isUnbounded: false,
+                    active: active);
+            }
+        }
+
+        private Mesh EnsureTerrainChunkUnitMesh()
+        {
+            if (m_TerrainChunkUnitMesh != null)
+                return m_TerrainChunkUnitMesh;
+
+            const int n = TerrainChunkQuads;
+            int vertsPerSide = n + 1;
+            var vertices = new Vector3[vertsPerSide * vertsPerSide];
+            var indices = new int[n * n * 6];
+            float invN = 1.0f / n;
+            int vi = 0;
+            for (int z = 0; z < vertsPerSide; z++)
+            for (int x = 0; x < vertsPerSide; x++)
+                vertices[vi++] = new Vector3(x * invN, 0.0f, z * invN);
+
+            int ii = 0;
+            for (int z = 0; z < n; z++)
+            for (int x = 0; x < n; x++)
+            {
+                int v00 = z * vertsPerSide + x;
+                int v10 = v00 + 1;
+                int v01 = v00 + vertsPerSide;
+                int v11 = v01 + 1;
+                // Clockwise looking from +Y (left-handed Unity front-face +Y normal)
+                indices[ii++] = v00;
+                indices[ii++] = v01;
+                indices[ii++] = v11;
+                indices[ii++] = v00;
+                indices[ii++] = v11;
+                indices[ii++] = v10;
+            }
+
+            var mesh = new Mesh
+            {
+                name = "VSMTerrainChunkUnitGrid16x16",
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+            mesh.SetVertices(vertices);
+            mesh.SetIndices(indices, MeshTopology.Triangles, 0, calculateBounds: false);
+            mesh.bounds = new Bounds(new Vector3(0.5f, 0.5f, 0.5f), Vector3.one);
+            mesh.UploadMeshData(markNoLongerReadable: true);
+            m_TerrainChunkUnitMesh = mesh;
+            return mesh;
+        }
+
+        // Classifies custom-material MeshRenderers (e.g. FoliageSlab with WPO + AlphaTest,
+        // alpha-tested StandardLitSlab) whose shader implements the VividVSMUnityPageCaster pass
+        // onto the GPU 4x4 page-window DrawMeshInstancedIndirect pipeline.
+        internal static bool TryClassifyCustomMaterialIndirect(
+            in VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry entry,
+            out Mesh mesh,
+            out int cullMode,
+            out Material customMaterial,
+            out int customPassIndex)
+        {
+            mesh = null;
+            cullMode = 2;
+            customMaterial = null;
+            customPassIndex = -1;
+
+            if (entry.PageCasterPassIndex < 0 || entry.Renderer is not MeshRenderer mr)
+                return false;
+
+            Material mat = entry.Material;
+            if (mat == null)
+                return false;
+
+            // Renderers with MaterialPropertyBlock overrides stay on the DrawRenderer fallback path.
+            if (mr.HasPropertyBlock())
+                return false;
+
+            Mesh candidateMesh = entry.SharedMesh;
+            if (candidateMesh == null && mr.TryGetComponent(out MeshFilter mf))
+                candidateMesh = mf.sharedMesh;
+            if (candidateMesh == null
+                || entry.SubmeshIndex < 0
+                || entry.SubmeshIndex >= candidateMesh.subMeshCount
+                || candidateMesh.GetIndexCount(entry.SubmeshIndex) == 0u)
+            {
+                return false;
+            }
+
+            if (mr.shadowCastingMode == ShadowCastingMode.TwoSided && !entry.MaterialDoubleSided)
+                return false;
+
+            if (!entry.MaterialDoubleSided)
+            {
+                Matrix4x4 l2w = mr.localToWorldMatrix;
+                if (Matrix3x3Determinant(in l2w) < 0.0f)
+                    return false;
+            }
+
+            int resolvedCull = entry.MaterialDoubleSided ? 0 : 2;
+            if (!entry.MaterialDoubleSided && mat.HasProperty(CullPropertyId))
+            {
+                int propCull = Mathf.RoundToInt(mat.GetFloat(CullPropertyId));
+                resolvedCull = propCull == 0 ? 0 : (propCull == 1 ? 1 : 2);
+            }
+
+            mesh = candidateMesh;
+            cullMode = resolvedCull;
+            customMaterial = mat;
+            customPassIndex = entry.PageCasterPassIndex;
+            return true;
         }
 
         private static float Matrix3x3Determinant(in Matrix4x4 m)
@@ -776,6 +1241,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                         {
                             m_StaticIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
                         }
+                        else if (TryClassifyCustomMaterialIndirect(
+                                     in entry, out Mesh customMesh, out int customCull,
+                                     out Material customMat, out int customPass))
+                        {
+                            m_StaticIndirectLayer.AddInstance(
+                                entry.Renderer, customMesh, entry.SubmeshIndex, customCull,
+                                entry.Layer, customMat, customPass, entry.WpoPadding);
+                        }
                         else
                         {
                             if (m_StaticFallbackEntryCount >= m_StaticFallbackEntries.Length)
@@ -799,6 +1272,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                         {
                             m_DynamicIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
                         }
+                        else if (TryClassifyCustomMaterialIndirect(
+                                     in entry, out Mesh customMesh, out int customCull,
+                                     out Material customMat, out int customPass))
+                        {
+                            m_DynamicIndirectLayer.AddInstance(
+                                entry.Renderer, customMesh, entry.SubmeshIndex, customCull,
+                                entry.Layer, customMat, customPass, entry.WpoPadding);
+                        }
                         else
                         {
                             if (m_DynamicFallbackEntryCount >= m_DynamicFallbackEntries.Length)
@@ -806,6 +1287,18 @@ namespace VividRP.Runtime.VirtualShadowMap
                             m_DynamicFallbackEntries[m_DynamicFallbackEntryCount++] = entry;
                         }
                     }
+                }
+            }
+
+            // Append bounded heightmap Terrains into StaticIndirectLayer (1 DrawMeshInstancedIndirect batch per Terrain).
+            if (m_TerrainCount > 0)
+            {
+                Mesh chunkMesh = EnsureTerrainChunkUnitMesh();
+                for (int t = 0; t < m_TerrainCount; t++)
+                {
+                    Terrain terrain = m_Terrains[t].Terrain;
+                    if (terrain != null && terrain.enabled && terrain.terrainData != null)
+                        m_StaticIndirectLayer.AddTerrainChunks(terrain, chunkMesh, TerrainChunkQuads);
                 }
             }
 
@@ -852,8 +1345,20 @@ namespace VividRP.Runtime.VirtualShadowMap
             if (m_LocalInvalidationBounds.IsCreated) m_LocalInvalidationBounds.Dispose();
             m_StaticIndirectLayer.Dispose();
             m_DynamicIndirectLayer.Dispose();
+            if (m_TerrainChunkUnitMesh != null)
+            {
+                CoreUtils.Destroy(m_TerrainChunkUnitMesh);
+                m_TerrainChunkUnitMesh = null;
+            }
             m_EntityToSlot.Clear();
+            m_TerrainEntityToSlot.Clear();
             m_PendingMovedIds.Clear();
+            m_PendingRemovedExternalIds.Clear();
+            if (m_TerrainCount > 0)
+                Array.Clear(m_Terrains, 0, m_TerrainCount);
+            m_TerrainCount = 0;
+            m_LastSyncedPrimitiveScene = null;
+            m_LastSyncedPrimitiveSceneToken = 0u;
             m_CasterCount = 0;
             m_AllEntryCount = 0;
             m_StaticEntryCount = 0;

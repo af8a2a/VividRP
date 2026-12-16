@@ -549,7 +549,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                             fallbackDraws = m_UnityLocalCasterRenderer.RecordLocalUnityRaster(
                                 cmd, m_Registry, unityScene, m_PhysicalPagePool, m_PageTable, m_PageMetadata,
                                 unityRasterDepth, cameraCullingMask, drawStaticUnityLayer,
-                                fallbackOnly: useRigidIndirect);
+                                fallbackOnly: useRigidIndirect,
+                                uncachedPageRectBounds: m_UncachedPageRectBounds);
                         }
                         LastLocalUnityDrawCalls = LastLocalUnityStaticIndirectDraws + LastLocalUnityDynamicIndirectDraws + fallbackDraws;
                     }

@@ -11,6 +11,7 @@ namespace VividRP.Runtime.VirtualShadowMap
     internal sealed class VirtualShadowMapUnityRigidIndirectRenderer : IDisposable
     {
         internal const string ShaderName = "Hidden/VividRP/VirtualShadowMap/UnityRigidPageCaster";
+        internal const string TerrainShaderName = "Hidden/VividRP/VirtualShadowMap/TerrainPageCaster";
         private const int MaxActiveViews = 1024;
         private const int MaxJobs = 65536;
         private const int MaxPageRequests = 131072;
@@ -55,6 +56,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int PageTableEntryCountId = Shader.PropertyToID("_VSMPrototypePageTableEntryCount");
         private static readonly int CasterLayerId = Shader.PropertyToID("_VSMPrototypeCasterLayer");
         private static readonly int RasterWindowPagesId = Shader.PropertyToID("_VSMRasterWindowPages");
+        private static readonly int UnityPageWindowScaleId = Shader.PropertyToID("_VSMUnityPageWindowScale");
         private static readonly int CompactStartVSMId = Shader.PropertyToID("_VSMCompactStartVSMId");
         private static readonly int UnifiedMaxActiveViewsId = Shader.PropertyToID("_VSMUnifiedMaxActiveViews");
         private static readonly int UnifiedTotalHierarchyNodesId = Shader.PropertyToID("_VSMUnifiedTotalHierarchyNodes");
@@ -62,11 +64,17 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int PageTableId = Shader.PropertyToID("_VSMPrototypePageTable");
         private static readonly int PageMetadataId = Shader.PropertyToID("_VSMPrototypePageMetadata");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
+        private static readonly int TerrainHeightmapTexId = Shader.PropertyToID("_VSMTerrainHeightmapTex");
+        private static readonly int TerrainHolesTexId = Shader.PropertyToID("_VSMTerrainHolesTex");
+        private static readonly int TerrainOriginAndInvSizeId = Shader.PropertyToID("_VSMTerrainOriginAndInvSize");
+        private static readonly int TerrainHeightParamsId = Shader.PropertyToID("_VSMTerrainHeightParams");
 
         private static readonly ProfilingSampler RigidIndirectSampler = new("VSM.UnityRigidIndirect");
 
         private Shader m_Shader;
+        private Shader m_TerrainShader;
         private readonly Material[] m_Materials = new Material[3]; // 0=Off, 1=Front, 2=Back
+        private readonly Material[] m_TerrainMaterials = new Material[3]; // 0=Off, 1=Front, 2=Back
         private readonly MaterialPropertyBlock m_DrawProperties = new();
 
         private GraphicsBuffer m_StaticInstances;
@@ -126,6 +134,30 @@ namespace VividRP.Runtime.VirtualShadowMap
                     };
                     mat.SetFloat(CullPropId, c);
                     m_Materials[c] = mat;
+                }
+            }
+            return true;
+        }
+
+        private bool EnsureTerrainMaterials()
+        {
+            if (m_TerrainShader == null)
+                m_TerrainShader = Shader.Find(TerrainShaderName);
+            if (m_TerrainShader == null)
+                return false;
+
+            for (int c = 0; c < 3; c++)
+            {
+                if (m_TerrainMaterials[c] == null)
+                {
+                    var mat = new Material(m_TerrainShader)
+                    {
+                        name = c == 0 ? "VSMTerrainPageCaster_CullOff"
+                            : (c == 1 ? "VSMTerrainPageCaster_CullFront" : "VSMTerrainPageCaster_CullBack"),
+                        hideFlags = HideFlags.HideAndDontSave,
+                    };
+                    mat.SetFloat(CullPropId, c);
+                    m_TerrainMaterials[c] = mat;
                 }
             }
             return true;
@@ -292,6 +324,7 @@ namespace VividRP.Runtime.VirtualShadowMap
 
                 // Stage 2: Multi-view page-level culling & exact 4x4 window counting (0 threads if no dirty views).
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, InstancesId, instancesBuf);
+                cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, BatchMeshInfosId, batchInfosBuf);
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, VirtualShadowMapProjectionSet.BufferId, projectionsBuffer);
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, ActiveViewsId, m_ActiveViews);
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, VirtualShadowMapPrototypeRuntime.UncachedPageRectBoundsId, uncachedPageRectBounds);
@@ -315,6 +348,7 @@ namespace VividRP.Runtime.VirtualShadowMap
 
                 // Stage 4: Emit 4x4 page windows for surviving jobs only.
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, InstancesId, instancesBuf);
+                cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, BatchMeshInfosId, batchInfosBuf);
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, VirtualShadowMapProjectionSet.BufferId, projectionsBuffer);
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, ActiveViewsId, m_ActiveViews);
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, JobsId, m_Jobs);
@@ -330,10 +364,11 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, PageRequestsRWId, m_PageRequests);
                 cmd.DispatchCompute(computeShader, kernels.EmitWindows, m_EmitDispatchArgs, 0);
 
-                // Stage 5: One DrawMeshInstancedIndirect per unique (Mesh, SubMesh, CullMode) batch across all active views & windows.
+                // Stage 5: One DrawMeshInstancedIndirect per unique (Mesh, SubMesh, Material/Terrain, CullMode) batch.
                 cmd.SetGlobalInt(CasterLayerId, casterLayer);
                 cmd.SetGlobalInt(PageSizeId, pageSize);
                 cmd.SetGlobalInt(RasterWindowPagesId, rasterWindowPages);
+                cmd.SetGlobalInt(UnityPageWindowScaleId, rasterWindowPages);
                 cmd.SetGlobalVector(ShadowBiasId, shadowBias);
                 cmd.SetGlobalBuffer(VirtualShadowMapProjectionSet.BufferId, projectionsBuffer);
                 cmd.SetGlobalBuffer(PageTableId, pageTable);
@@ -350,18 +385,55 @@ namespace VividRP.Runtime.VirtualShadowMap
                     if (batch.Mesh == null || batch.IndexCount == 0u)
                         continue;
 
-                    Material mat = m_Materials[Mathf.Clamp(batch.CullMode, 0, 2)];
+                    Material mat;
+                    int passIndex = 0;
                     m_DrawProperties.Clear();
                     m_DrawProperties.SetBuffer(InstancesId, instancesBuf);
                     m_DrawProperties.SetBuffer(PageRequestsId, m_PageRequests);
                     m_DrawProperties.SetBuffer(BatchOffsetsId, m_BatchOffsets);
                     m_DrawProperties.SetInt(BatchIndexId, b);
 
+                    if (batch.TerrainRef != null)
+                    {
+                        Terrain terrain = batch.TerrainRef;
+                        TerrainData td = terrain != null ? terrain.terrainData : null;
+                        if (td == null || td.heightmapTexture == null || !EnsureTerrainMaterials())
+                            continue;
+
+                        Vector3 tPos = terrain.GetPosition();
+                        Vector3 tSize = td.size;
+                        Texture holesTex = td.holesTexture;
+                        bool hasHoles = holesTex != null;
+                        mat = m_TerrainMaterials[Mathf.Clamp(batch.CullMode, 0, 2)];
+                        m_DrawProperties.SetTexture(TerrainHeightmapTexId, td.heightmapTexture);
+                        m_DrawProperties.SetTexture(TerrainHolesTexId, hasHoles ? holesTex : Texture2D.whiteTexture);
+                        m_DrawProperties.SetVector(TerrainOriginAndInvSizeId, new Vector4(
+                            tPos.x,
+                            tPos.z,
+                            tSize.x > 1e-5f ? 1.0f / tSize.x : 0.0f,
+                            tSize.z > 1e-5f ? 1.0f / tSize.z : 0.0f));
+                        // Unity R16_UNorm heightmap encodes [0..1] height into [0..0.5], matching 2 * size.y.
+                        m_DrawProperties.SetVector(TerrainHeightParamsId, new Vector4(
+                            tPos.y,
+                            tSize.y * 2.0f,
+                            Mathf.Max(td.heightmapResolution - 1, 1),
+                            hasHoles ? 1.0f : 0.0f));
+                    }
+                    else if (batch.CustomMaterial != null)
+                    {
+                        mat = batch.CustomMaterial;
+                        passIndex = batch.CustomPassIndex;
+                    }
+                    else
+                    {
+                        mat = m_Materials[Mathf.Clamp(batch.CullMode, 0, 2)];
+                    }
+
                     cmd.DrawMeshInstancedIndirect(
                         batch.Mesh,
                         batch.SubMeshIndex,
                         mat,
-                        0,
+                        passIndex,
                         m_IndirectArgs,
                         b * 20,
                         m_DrawProperties);
@@ -480,7 +552,16 @@ namespace VividRP.Runtime.VirtualShadowMap
                     m_Materials[c] = null;
                 }
             }
+            for (int c = 0; c < m_TerrainMaterials.Length; c++)
+            {
+                if (m_TerrainMaterials[c] != null)
+                {
+                    CoreUtils.Destroy(m_TerrainMaterials[c]);
+                    m_TerrainMaterials[c] = null;
+                }
+            }
             m_Shader = null;
+            m_TerrainShader = null;
 
             m_StaticInstances?.Dispose(); m_StaticInstances = null;
             m_StaticBatchMeshInfos?.Dispose(); m_StaticBatchMeshInfos = null;

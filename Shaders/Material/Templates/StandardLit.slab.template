@@ -74,6 +74,98 @@ SubShader
 
     Pass
     {
+        Name "VividVSMUnityPageCaster"
+        Tags { "LightMode" = "VividVSMUnityPageCaster" "VividVSMPageCaster" = "1" }
+
+        ZWrite Off
+        ZTest Always
+        Cull [_Cull]
+        ColorMask 0
+
+        HLSLPROGRAM
+            #pragma target 5.0
+            #pragma require randomwrite
+            #pragma use_dxc
+            #pragma shader_feature_local_fragment _ALPHATEST_ON
+            #pragma shader_feature_local_fragment _OPACITYMAP
+            #pragma vertex VertStdVSMPageCaster
+            #pragma fragment FragStdVSMPageCaster
+
+            #define VIVIDRP_SHADERPASS_SHADOW_CASTER 1
+            #define VIVID_VSM_PAGE_CASTER 1
+            #include "Packages/com.vivid.render-pipelines/Shaders/Material/StandardLit/StandardLitInput.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapUnityPageCaster.hlsl"
+
+            float4 _ShadowBias;
+
+            struct StdPageCasterAttributes
+            {
+                float3 positionOS : POSITION;
+                float2 uv0 : TEXCOORD0;
+                uint instanceID : SV_InstanceID;
+            };
+
+            struct StdPageCasterVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv0 : TEXCOORD0;
+                nointerpolation uint virtualPageIndex : TEXCOORD1;
+                nointerpolation uint2 windowExtent : TEXCOORD2;
+                nointerpolation uint2 mipAddressing : TEXCOORD3;
+            };
+
+            StdPageCasterVaryings VertStdVSMPageCaster(StdPageCasterAttributes input)
+            {
+                StdPageCasterVaryings o = (StdPageCasterVaryings)0;
+                o.positionCS = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+
+                VividVSMUnityPageWindow win;
+                if (!VividVSMTryUnpackUnityPageWindow(input.instanceID, win))
+                    return o;
+
+                float3 positionWS = mul(win.instance.objectToWorld, float4(input.positionOS, 1.0f)).xyz;
+                o.positionCS = VividVSMProjectToWindowClip(positionWS, win, _ShadowBias);
+                o.uv0 = input.uv0 * _BaseMap_ST.xy + _BaseMap_ST.zw;
+                o.virtualPageIndex = win.originPage;
+                o.windowExtent = win.windowExtent;
+                o.mipAddressing = uint2(win.mipBase, win.mipPages);
+                return o;
+            }
+
+            void FragStdVSMPageCaster(StdPageCasterVaryings input)
+            {
+                #if defined(_ALPHATEST_ON)
+                    float2 uvDdx = ddx(input.uv0);
+                    float2 uvDdy = ddy(input.uv0);
+                #endif
+
+                uint2 physicalTexel;
+                if (!VividTryResolveVSMWindowPhysicalTexelAxis(
+                        input.positionCS,
+                        input.virtualPageIndex,
+                        input.windowExtent,
+                        input.mipAddressing.x,
+                        input.mipAddressing.y,
+                        physicalTexel))
+                {
+                    return;
+                }
+
+                #if defined(_ALPHATEST_ON)
+                    float alpha = SAMPLE_TEXTURE2D_GRAD(_BaseMap, sampler_BaseMap, input.uv0, uvDdx, uvDdy).a * _BaseColor.a;
+                    #if defined(_OPACITYMAP)
+                        alpha *= SAMPLE_TEXTURE2D_GRAD(_OpacityMap, sampler_OpacityMap, input.uv0, uvDdx, uvDdy).r;
+                    #endif
+                    clip(alpha - _Cutoff);
+                #endif
+
+                VividInsertVSMDepth(physicalTexel, asuint(saturate(input.positionCS.z)));
+            }
+        ENDHLSL
+    }
+
+    Pass
+    {
         Name "VividGBuffer"
         Tags { "LightMode" = "VividGBuffer" }
 

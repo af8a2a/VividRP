@@ -295,6 +295,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
                 cmd.DispatchCompute(cs, kernels.Prepare, 1, 1, 1);
 
                 cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidInstances", instBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidBatchMeshInfos", batchInfoBuf);
                 cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMProjections", projBuf);
                 cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidActiveViews", activeViewsBuf);
                 cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUncachedPageRectBounds", boundsBuf);
@@ -315,6 +316,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
                 cmd.DispatchCompute(cs, kernels.PrefixSumArgs, 1, 1, 1);
 
                 cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidInstances", instBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidBatchMeshInfos", batchInfoBuf);
                 cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMProjections", projBuf);
                 cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidActiveViews", activeViewsBuf);
                 cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidJobs", jobsBuf);
@@ -375,6 +377,137 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
                 LocalBoundsExtentAndBatch = new Vector4(halfExtents.x, halfExtents.y, halfExtents.z, math.asfloat(batchIndex)),
                 WorldSphere = new Vector4(position.x, position.y, position.z, halfExtents.magnitude),
             };
+        }
+
+        [Test]
+        public void CPU_CustomSlabIndirect_TerrainChunks_AndPrimitiveSceneControlPlane()
+        {
+            // 1. Custom Slab PageCaster classification + SRP Batcher compatibility + WPO padding in BatchMeshInfo.Reserved (ABI preserved).
+            Shader foliageShader = Shader.Find("VividRP/Material/Foliage/FoliageSlab");
+            Assert.That(foliageShader, Is.Not.Null, "FoliageSlab shader must be loadable.");
+            var getSrpCode = typeof(ShaderUtil).GetMethod("GetSRPBatcherCompatibilityCode",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            var getSrpReason = typeof(ShaderUtil).GetMethod("GetSRPBatcherCompatibilityIssueReason",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            if (getSrpCode != null)
+            {
+                int foliageSrpCode = (int)getSrpCode.Invoke(null, new object[] { foliageShader, 0 });
+                string reason = getSrpReason != null
+                    ? (string)getSrpReason.Invoke(null, new object[] { foliageShader, 0, foliageSrpCode })
+                    : foliageSrpCode.ToString();
+                // 0 = Compatible, 1 = Not initialized yet (headless test before first draw); >= 2 = real SRP Batcher break.
+                Assert.That(foliageSrpCode == 0 || foliageSrpCode == 1, Is.True,
+                    $"FoliageSlab lost SRP Batcher compatibility (code={foliageSrpCode}, reason='{reason}').");
+            }
+            Material foliageMat = new Material(foliageShader);
+            GameObject foliageGo = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            foliageGo.name = "_UnitTest_Phase3_FoliageSlab";
+            var mr = foliageGo.GetComponent<MeshRenderer>();
+            mr.sharedMaterial = foliageMat;
+            var mf = foliageGo.GetComponent<MeshFilter>();
+
+            int pageCasterPass = VirtualShadowMapUnityCasterCompatibility.FindCompatiblePageCasterPassIndex(foliageMat);
+            Assert.That(pageCasterPass, Is.GreaterThanOrEqualTo(0),
+                "FoliageSlab must expose a compatible VividVSMUnityPageCaster pass.");
+
+            var entry = new VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry
+            {
+                Renderer = mr,
+                Material = foliageMat,
+                SharedMesh = mf.sharedMesh,
+                SubmeshIndex = 0,
+                ShadowCasterPassIndex = VirtualShadowMapUnityCasterCompatibility.FindCompatibleShadowCasterPassIndex(foliageMat),
+                PageCasterPassIndex = pageCasterPass,
+                Layer = foliageGo.layer,
+                WpoPadding = 0.25f,
+                SupportsInstancing = true,
+                MaterialDoubleSided = true,
+            };
+
+            Assert.That(VirtualShadowMapUnityCasterScene.TryClassifyCustomMaterialIndirect(
+                in entry, out Mesh outMesh, out int outCull, out Material outMat, out int outPass), Is.True);
+            Assert.That(outMesh, Is.SameAs(mf.sharedMesh));
+            Assert.That(outCull, Is.EqualTo(0));
+            Assert.That(outMat, Is.SameAs(foliageMat));
+            Assert.That(outPass, Is.EqualTo(pageCasterPass));
+
+            // MaterialPropertyBlock override must stay on DrawRenderer fallback path.
+            var mpb = new MaterialPropertyBlock();
+            mpb.SetFloat("_Cutoff", 0.3f);
+            mr.SetPropertyBlock(mpb);
+            Assert.That(VirtualShadowMapUnityCasterScene.TryClassifyCustomMaterialIndirect(
+                in entry, out _, out _, out _, out _), Is.False,
+                "Renderer with MaterialPropertyBlock must remain on fallback DrawRenderer path.");
+            mr.SetPropertyBlock(null);
+
+            using var layer = new VSMUnityRigidIndirectLayerData();
+            layer.AddInstance(mr, outMesh, 0, outCull, foliageGo.layer, outMat, outPass, entry.WpoPadding);
+            Assert.That(layer.BatchCount, Is.EqualTo(1));
+            Assert.That(layer.Batches[0].CustomMaterial, Is.SameAs(foliageMat));
+            Assert.That(math.asfloat(layer.BatchMeshInfos[0].Reserved), Is.EqualTo(0.25f).Within(1e-6f));
+
+            // 2. Terrain Heightmap Chunk indirect batching & TerrainPageCaster shader presence.
+            Assert.That(Shader.Find(VirtualShadowMapUnityRigidIndirectRenderer.TerrainShaderName), Is.Not.Null,
+                "TerrainPageCaster shader must be loadable.");
+            TerrainData td = new TerrainData
+            {
+                heightmapResolution = 33,
+                size = new Vector3(64f, 20f, 64f),
+            };
+            float[,] heights = new float[33, 33];
+            for (int z = 0; z < 33; z++)
+                for (int x = 0; x < 33; x++)
+                    heights[z, x] = (x >= 16 && z >= 16) ? 0.8f : 0.1f;
+            td.SetHeights(0, 0, heights);
+            GameObject terrainGo = Terrain.CreateTerrainGameObject(td);
+            terrainGo.name = "_UnitTest_Phase3_Terrain";
+            Terrain terrain = terrainGo.GetComponent<Terrain>();
+
+            // Build unit quad mesh for chunk test
+            Mesh unitMesh = new Mesh();
+            unitMesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.forward, new Vector3(1, 0, 1) });
+            unitMesh.SetIndices(new[] { 0, 2, 3, 0, 3, 1 }, MeshTopology.Triangles, 0);
+            unitMesh.bounds = new Bounds(new Vector3(0.5f, 0.5f, 0.5f), Vector3.one);
+
+            using var primScene = new VividRP.Runtime.PrimitiveScene.VividPrimitiveScene();
+            try
+            {
+                int prevBatches = layer.BatchCount;
+                int prevInsts = layer.InstanceCount;
+                layer.AddTerrainChunks(terrain, unitMesh, 16);
+                Assert.That(layer.BatchCount, Is.EqualTo(prevBatches + 1), "Terrain must emit 1 Indirect batch.");
+                Assert.That(layer.InstanceCount - prevInsts, Is.EqualTo(4), "33x33 heightmap with 16-cell chunks must emit 2x2 = 4 chunks.");
+                Assert.That(layer.Batches[prevBatches].TerrainRef, Is.SameAs(terrain));
+
+                // 3. Unified VividPrimitiveScene external shadow invalidation table (0B GC in steady updates).
+                Bounds b = new Bounds(new Vector3(5f, 2f, 5f), new Vector3(2f, 4f, 2f));
+                primScene.UpsertExternalShadowInvalidationSource(9001ul, in b, 1u, isStatic: false, isDeformable: true, isUnbounded: false, active: true);
+                Assert.That(primScene.ExternalShadowInvalidationTable.Count, Is.GreaterThanOrEqualTo(1));
+                var src = primScene.ExternalShadowInvalidationTable[0];
+                Assert.That(src.State.z & VirtualShadowMapInvalidationSource.Active, Is.Not.Zero);
+                Assert.That(src.State.z & VirtualShadowMapInvalidationSource.Deformable, Is.Not.Zero);
+                Assert.That(src.State.z & VirtualShadowMapInvalidationSource.Static, Is.Zero);
+
+                for (int w = 0; w < 8; w++)
+                    primScene.UpsertExternalShadowInvalidationSource(9001ul, in b, 1u, false, true, false, true);
+                _ = GC.GetAllocatedBytesForCurrentThread();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int it = 0; it < 64; it++)
+                    primScene.UpsertExternalShadowInvalidationSource(9001ul, in b, 1u, false, true, false, true);
+                long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(alloc, Is.Zero, "Steady UpsertExternalShadowInvalidationSource must allocate 0 bytes.");
+
+                primScene.RemoveExternalShadowInvalidationSource(9001ul);
+                Assert.That(primScene.ExternalShadowInvalidationTable[0].State.z, Is.Zero);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(terrainGo);
+                UnityEngine.Object.DestroyImmediate(td);
+                UnityEngine.Object.DestroyImmediate(unitMesh);
+                UnityEngine.Object.DestroyImmediate(foliageGo);
+                UnityEngine.Object.DestroyImmediate(foliageMat);
+            }
         }
     }
 }

@@ -233,6 +233,12 @@ SubShader
 
         Varyings VertSlabShadow(Attributes input)
         {
+            if (VividVSMShouldCullUnityTile())
+            {
+                Varyings culled = (Varyings)0;
+                culled.positionCS = float4(2.0f, 2.0f, 2.0f, 1.0f);
+                return culled;
+            }
             Varyings o;
             UNITY_SETUP_INSTANCE_ID(input);
             UNITY_TRANSFER_INSTANCE_ID(input, o);
@@ -275,11 +281,33 @@ SubShader
         {
             UNITY_SETUP_INSTANCE_ID(input);
             #if defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE)
+                const float2 uv0Ddx = ddx(input.uv0);
+                const float2 uv0Ddy = ddy(input.uv0);
+                const float3 posWSDdx = ddx(input.positionWS);
+                const float3 posWSDdy = ddy(input.positionWS);
+            #endif
+
+            #if defined(VIVID_VSM_CASTER)
+                // Early-out on unallocated, clean, or deferred VSM pages before alpha-test
+                // texture fetches and coverage evaluation (mirrors FragSlabVisShadow).
+                float4 vsmPosCS = input.positionCS;
+                vsmPosCS.xy += _VSMRasterOrigin.xy;
+                const uint boundResolution = (uint)max(
+                    _VSMUnityPagesPerAxis > 0 ? _VSMUnityVirtualResolution : _VSMPrototypeVirtualResolution,
+                    1);
+                if (any(vsmPosCS.xy >= (float)boundResolution))
+                    return;
+                uint2 physicalTexel;
+                if (!VividTryResolveVSMPhysicalTexel(vsmPosCS, (uint)_VSMProjectionIndex, physicalTexel))
+                    return;
+            #endif
+
+            #if defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE)
             {
                 VividSlabEvalContext ctx;
                 ctx.uv0 = input.uv0;
-                ctx.uv0Ddx = ddx(input.uv0);
-                ctx.uv0Ddy = ddy(input.uv0);
+                ctx.uv0Ddx = uv0Ddx;
+                ctx.uv0Ddy = uv0Ddy;
                 ctx.uv1 = input.uv1;
                 ctx.vertexColor = input.vertexColor;
                 ctx.geometryNormalWS = SafeNormalize(input.normalWS);
@@ -287,8 +315,8 @@ SubShader
                     SafeNormalize(input.tangentWS.xyz),
                     input.tangentWS.w);
                 ctx.positionWS = input.positionWS;
-                ctx.positionWSDdx = ddx(input.positionWS);
-                ctx.positionWSDdy = ddy(input.positionWS);
+                ctx.positionWSDdx = posWSDdx;
+                ctx.positionWSDdy = posWSDdy;
                 ctx.positionCS = input.positionCS;
                 ctx.parameterAddress = 0u;
                 ctx.resourceAddress = 0u;
@@ -304,7 +332,192 @@ SubShader
                 clip(alpha - cutoff);
             }
             #endif
-            VividWriteVSMDepth(input.positionCS);
+
+            #if defined(VIVID_VSM_CASTER)
+                VividInsertVSMDepth(physicalTexel, asuint(saturate(input.positionCS.z)));
+            #else
+                VividWriteVSMDepth(input.positionCS);
+            #endif
+        }
+        ENDHLSL
+    }
+
+    Pass
+    {
+        Name "VividVSMUnityPageCaster"
+        Tags { "LightMode" = "VividVSMUnityPageCaster" "VividVSMPageCaster" = "1" }
+
+        ZWrite Off
+        ZTest Always
+        Cull [_Cull]
+        ColorMask 0
+
+        HLSLPROGRAM
+        #pragma target 5.0
+        #pragma require randomwrite
+        #pragma use_dxc
+        #pragma vertex VertSlabVSMPageCaster
+        #pragma fragment FragSlabVSMPageCaster
+
+        #define VIVID_SLAB_TARGET_RASTER 1
+        #define VIVIDRP_SHADERPASS_SHADOW_CASTER 1
+        #define VIVID_VSM_PAGE_CASTER 1
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+        #define VIVIDRP_STANDARD_LIT_TO_OPENPBR_SUBSTRATE_ONLY 1
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl"
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSlabSurfaceContract.hlsl"
+        #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapUnityPageCaster.hlsl"
+
+        float4 _ShadowBias;
+
+        CBUFFER_START(UnityPerMaterial)
+            VIVID_SLAB_GRAPH_CBUFFER
+            VIVID_SLAB_USER_CBUFFER
+        CBUFFER_END
+
+        VIVID_SLAB_USER_INSTANCING
+        VIVID_SLAB_GRAPH_TEXTURES
+        VIVID_SLAB_USER_TEXTURES
+
+        VIVID_SLAB_REFLECTED_ACCESSORS
+        VIVID_SLAB_USER_VERTEX_HOOK
+        VIVID_SLAB_USER_COVERAGE_HOOK
+
+        struct Attributes
+        {
+            float3 positionOS : POSITION;
+            float3 normalOS : NORMAL;
+            float4 tangentOS : TANGENT;
+            float2 uv0 : TEXCOORD0;
+            float2 uv1 : TEXCOORD1;
+            float4 color : COLOR;
+            uint instanceID : SV_InstanceID;
+        };
+
+        struct Varyings
+        {
+            float4 positionCS : SV_POSITION;
+            float3 positionWS : TEXCOORD0;
+            float3 normalWS : TEXCOORD1;
+            float4 tangentWS : TEXCOORD2;
+            float2 uv0 : TEXCOORD3;
+            float2 uv1 : TEXCOORD4;
+            float4 vertexColor : COLOR0;
+            nointerpolation uint virtualPageIndex : TEXCOORD5;
+            nointerpolation uint2 windowExtent : TEXCOORD6;
+            nointerpolation uint2 mipAddressing : TEXCOORD7;
+            nointerpolation uint2 originTexel : TEXCOORD8;
+        };
+
+        Varyings VertSlabVSMPageCaster(Attributes input)
+        {
+            Varyings o = (Varyings)0;
+            o.positionCS = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+
+            VividVSMUnityPageWindow win;
+            if (!VividVSMTryUnpackUnityPageWindow(input.instanceID, win))
+                return o;
+
+            float4x4 o2w = win.instance.objectToWorld;
+            float3 positionWS = mul(o2w, float4(input.positionOS, 1.0f)).xyz;
+            float handednessSign = 1.0f;
+            float3 normalWS = VividVSMTransformNormalCofactor(o2w, input.normalOS, handednessSign);
+
+            #if defined(VIVID_SLAB_HAS_VERTEX_OFFSET)
+            {
+                VividSlabVertexContext vctx;
+                vctx.positionOS = input.positionOS;
+                vctx.positionWS = positionWS;
+                vctx.normalOS = input.normalOS;
+                vctx.normalWS = normalWS;
+                vctx.uv0 = input.uv0;
+                vctx.uv1 = input.uv1;
+                vctx.vertexColor = input.color;
+                vctx.parameterAddress = 0u;
+                vctx.resourceAddress = 0u;
+                vctx.materialIndex = 0u;
+                vctx.instancePositionWS = float3(o2w[0][3], o2w[1][3], o2w[2][3]);
+                vctx.shellHeight = 0.0f;
+                vctx.shellStep = 1.0f;
+                vctx.shellIndex = 0u;
+                vctx.shellCount = 1u;
+                positionWS += VividSlabEvaluateVertexOffset(vctx);
+            }
+            #endif
+
+            o.positionWS = positionWS;
+            o.positionCS = VividVSMProjectToWindowClip(positionWS, win, _ShadowBias);
+            o.normalWS = normalWS;
+            o.tangentWS = float4(
+                SafeNormalize(mul((float3x3)o2w, input.tangentOS.xyz)),
+                input.tangentOS.w * handednessSign);
+            o.uv0 = input.uv0;
+            o.uv1 = input.uv1;
+            o.vertexColor = input.color;
+            o.virtualPageIndex = win.originPage;
+            o.windowExtent = win.windowExtent;
+            o.mipAddressing = uint2(win.mipBase, win.mipPages);
+            o.originTexel = win.originTexel;
+            return o;
+        }
+
+        void FragSlabVSMPageCaster(Varyings input)
+        {
+            #if defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE)
+                const float2 uv0Ddx = ddx(input.uv0);
+                const float2 uv0Ddy = ddy(input.uv0);
+                const float3 posWSDdx = ddx(input.positionWS);
+                const float3 posWSDdy = ddy(input.positionWS);
+            #endif
+
+            uint2 physicalTexel;
+            if (!VividTryResolveVSMWindowPhysicalTexelAxis(
+                    input.positionCS,
+                    input.virtualPageIndex,
+                    input.windowExtent,
+                    input.mipAddressing.x,
+                    input.mipAddressing.y,
+                    physicalTexel))
+            {
+                return;
+            }
+
+            #if defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE)
+            {
+                VividSlabEvalContext ctx;
+                ctx.uv0 = input.uv0;
+                ctx.uv0Ddx = uv0Ddx;
+                ctx.uv0Ddy = uv0Ddy;
+                ctx.uv1 = input.uv1;
+                ctx.vertexColor = input.vertexColor;
+                ctx.geometryNormalWS = SafeNormalize(input.normalWS);
+                ctx.geometryTangentWS = float4(
+                    SafeNormalize(input.tangentWS.xyz),
+                    input.tangentWS.w);
+                ctx.positionWS = input.positionWS;
+                ctx.positionWSDdx = posWSDdx;
+                ctx.positionWSDdy = posWSDdy;
+                // Keep IGN coverage dither invariant to 4x4 window origin shifts.
+                ctx.positionCS = float4(
+                    (float2)input.originTexel + input.positionCS.xy,
+                    input.positionCS.z,
+                    input.positionCS.w);
+                ctx.parameterAddress = 0u;
+                ctx.resourceAddress = 0u;
+                ctx.materialIndex = 0u;
+                ctx.shellHeight = 0.0f;
+                ctx.shellStep = 1.0f;
+                ctx.shellIndex = 0u;
+                ctx.shellCount = 1u;
+
+                float alpha = 1.0f;
+                float cutoff = 0.5f;
+                VividSlabEvaluateCoverage(ctx, alpha, cutoff);
+                clip(alpha - cutoff);
+            }
+            #endif
+
+            VividInsertVSMDepth(physicalTexel, asuint(saturate(input.positionCS.z)));
         }
         ENDHLSL
     }

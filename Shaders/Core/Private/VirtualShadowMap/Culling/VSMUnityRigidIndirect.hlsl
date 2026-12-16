@@ -165,6 +165,11 @@ bool TryProjectUnityRigidInstanceToView(
         return false;
     }
 
+    uint batchIdx = asuint(inst.localBoundsExtentAndBatch.w);
+    float wpoPadWS = batchIdx < _VSMUnityRigidBatchCount
+        ? max(asfloat(_VSMUnityRigidBatchMeshInfos[batchIdx].reserved), 0.0)
+        : 0.0;
+
     float4x4 localToShadow = mul(proj.worldToShadow, inst.objectToWorld);
     uint2 lowTexel, highTexel;
     if (!VividVSMProjectCasterBoundsUnified(
@@ -174,7 +179,7 @@ bool TryProjectUnityRigidInstanceToView(
             0.0,
             false,
             localToShadow,
-            0.0,
+            wpoPadWS,
             view.virtualResolution,
             lowTexel,
             highTexel))

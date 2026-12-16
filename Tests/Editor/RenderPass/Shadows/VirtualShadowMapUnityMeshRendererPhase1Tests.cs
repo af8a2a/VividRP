@@ -173,5 +173,142 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
             Assert.That(localGrid.AreaVSMInfoUpload[0].x, Is.GreaterThanOrEqualTo(0));
             Assert.That(localGrid.PunctualVSMInfoUpload[0].x, Is.Not.EqualTo(localGrid.AreaVSMInfoUpload[0].x));
         }
+
+        [Test]
+        public void TileBinningProjection_MatchesRasterTransform_SubTexelAndZeroGC()
+        {
+            const int resolution = 16384;
+            const int tileSize = 2048;
+            const int tilesPerAxis = resolution / tileSize;
+
+            Matrix4x4 view = Matrix4x4.LookAt(new Vector3(0f, 50f, 0f), Vector3.zero, Vector3.forward).inverse;
+            view.m20 = -view.m20; view.m21 = -view.m21; view.m22 = -view.m22; view.m23 = -view.m23;
+            Matrix4x4 ortho = Matrix4x4.Ortho(-100f, 100f, -100f, 100f, 1f, 200f);
+
+            Vector3[] testCenters =
+            {
+                new Vector3(-80f, 0f, -70f),
+                new Vector3(-30f, 0f, 45f),
+                Vector3.zero,
+                new Vector3(62f, 0f, -55f),
+                new Vector3(88f, 0f, 82f),
+            };
+            Vector3 extents = new Vector3(0.5f, 0.5f, 0.5f);
+
+            for (int flipMode = 0; flipMode < 2; flipMode++)
+            {
+                bool uvStartsAtTop = flipMode == 0;
+                Matrix4x4 proj = ortho;
+                // Explicit Reverse-Z [0, 1] with far=200 -> 0, near=1 -> 1.
+                proj.m22 = 1f / (200f - 1f);
+                proj.m23 = 200f / (200f - 1f);
+                if (uvStartsAtTop)
+                {
+                    proj.m11 = -proj.m11;
+                    proj.m13 = -proj.m13;
+                }
+                Matrix4x4 worldToClip = proj * view;
+
+                for (int c = 0; c < testCenters.Length; c++)
+                {
+                    Vector3 pt = testCenters[c];
+                    bool visible = VirtualShadowMapUnityLocalCasterRenderer.TryProjectOrthoBoundsToTileRect(
+                        in worldToClip, pt, extents,
+                        resolution, tileSize, tilesPerAxis, uvStartsAtTop,
+                        pancakeClamp: true, reversedZ: true,
+                        minTexelSize: VirtualShadowMapUnityLocalCasterRenderer.SubTexelCullThreshold,
+                        out int tx0, out int tx1, out int ty0, out int ty1, out bool subTexel);
+                    Assert.That(visible, Is.True);
+                    Assert.That(subTexel, Is.False);
+
+                    int matchedTiles = 0;
+                    for (int ty = 0; ty < tilesPerAxis; ty++)
+                    for (int tx = 0; tx < tilesPerAxis; tx++)
+                    {
+                        Matrix4x4 raster = VirtualShadowMapProjectionSet.RasterTransform(
+                            resolution, tileSize, tx * tileSize, ty * tileSize, uvStartsAtTop);
+                        Vector4 clip = (raster * worldToClip) * new Vector4(pt.x, pt.y, pt.z, 1f);
+                        bool insideTile = clip.x >= -1f && clip.x <= 1f && clip.y >= -1f && clip.y <= 1f;
+                        bool insideBinned = tx >= tx0 && tx <= tx1 && ty >= ty0 && ty <= ty1;
+                        if (insideTile)
+                        {
+                            Assert.That(insideBinned, Is.True,
+                                $"uvStartsAtTop={uvStartsAtTop}: point {pt} lands inside tile ({tx},{ty}) outside binned rect [{tx0}..{tx1}]x[{ty0}..{ty1}].");
+                            matchedTiles++;
+                        }
+                    }
+                    Assert.That(matchedTiles, Is.GreaterThanOrEqualTo(1));
+                }
+
+                // Directional pancake clamping preserves casters in front of near plane (z > 1 in Reverse-Z).
+                Vector3 inFrontOfNear = new Vector3(0f, 60f, 0f);
+                Assert.That(VirtualShadowMapUnityLocalCasterRenderer.TryProjectOrthoBoundsToTileRect(
+                    in worldToClip, inFrontOfNear, extents,
+                    resolution, tileSize, tilesPerAxis, uvStartsAtTop,
+                    pancakeClamp: true, reversedZ: true,
+                    minTexelSize: VirtualShadowMapUnityLocalCasterRenderer.SubTexelCullThreshold,
+                    out _, out _, out _, out _, out _), Is.True);
+                Assert.That(VirtualShadowMapUnityLocalCasterRenderer.TryProjectOrthoBoundsToTileRect(
+                    in worldToClip, inFrontOfNear, extents,
+                    resolution, tileSize, tilesPerAxis, uvStartsAtTop,
+                    pancakeClamp: false, reversedZ: true,
+                    minTexelSize: VirtualShadowMapUnityLocalCasterRenderer.SubTexelCullThreshold,
+                    out _, out _, out _, out _, out _), Is.False);
+
+                // Sub-texel casters (< 1 texel across both axes) are culled cleanly on coarse clipmaps.
+                bool tinyVisible = VirtualShadowMapUnityLocalCasterRenderer.TryProjectOrthoBoundsToTileRect(
+                    in worldToClip, Vector3.zero, new Vector3(0.004f, 0.004f, 0.004f),
+                    resolution, tileSize, tilesPerAxis, uvStartsAtTop,
+                    pancakeClamp: true, reversedZ: true,
+                    minTexelSize: VirtualShadowMapUnityLocalCasterRenderer.SubTexelCullThreshold,
+                    out _, out _, out _, out _, out bool culledSubTexel);
+                Assert.That(tinyVisible, Is.False);
+                Assert.That(culledSubTexel, Is.True);
+            }
+
+            // Perspective local VSM projection: normal AABB produces tight NDC rect; near-straddling box spans full map.
+            Matrix4x4 perspView = Matrix4x4.LookAt(Vector3.zero, Vector3.forward, Vector3.up).inverse;
+            perspView.m20 = -perspView.m20; perspView.m21 = -perspView.m21; perspView.m22 = -perspView.m22; perspView.m23 = -perspView.m23;
+            Matrix4x4 perspProj = GL.GetGPUProjectionMatrix(Matrix4x4.Perspective(60f, 1f, 0.2f, 20f), true);
+            Matrix4x4 perspWtc = perspProj * perspView;
+            bool reversedZ = SystemInfo.usesReversedZBuffer;
+
+            Assert.That(VirtualShadowMapUnityLocalCasterRenderer.TryProjectPerspectiveBoundsToNdc(
+                in perspWtc, new Vector3(0.5f, 0.5f, 6f), new Vector3(0.4f, 0.4f, 0.4f), reversedZ,
+                out float minX, out float maxX, out float minY, out float maxY, out bool spansFull), Is.True);
+            Assert.That(spansFull, Is.False);
+            Assert.That(maxX - minX, Is.LessThan(1.0f));
+            Assert.That(maxY - minY, Is.LessThan(1.0f));
+
+            Assert.That(VirtualShadowMapUnityLocalCasterRenderer.TryProjectPerspectiveBoundsToNdc(
+                in perspWtc, new Vector3(0f, 0f, 0.1f), new Vector3(1f, 1f, 1f), reversedZ,
+                out _, out _, out _, out _, out bool nearSpansFull), Is.True);
+            Assert.That(nearSpansFull, Is.True);
+
+            // Steady-state 0B GC check for both tile-projection helpers.
+            Matrix4x4 orthoWtc = ortho * view;
+            for (int w = 0; w < 16; w++)
+            {
+                VirtualShadowMapUnityLocalCasterRenderer.TryProjectOrthoBoundsToTileRect(
+                    in orthoWtc, Vector3.zero, extents, resolution, tileSize, tilesPerAxis, true, true, true, 1f,
+                    out _, out _, out _, out _, out _);
+                VirtualShadowMapUnityLocalCasterRenderer.TryProjectPerspectiveBoundsToNdc(
+                    in perspWtc, new Vector3(0.5f, 0.5f, 6f), extents, reversedZ,
+                    out _, out _, out _, out _, out _);
+            }
+            _ = GC.GetAllocatedBytesForCurrentThread();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 128; i++)
+            {
+                VirtualShadowMapUnityLocalCasterRenderer.TryProjectOrthoBoundsToTileRect(
+                    in orthoWtc, Vector3.zero, extents, resolution, tileSize, tilesPerAxis, true, true, true, 1f,
+                    out _, out _, out _, out _, out _);
+                VirtualShadowMapUnityLocalCasterRenderer.TryProjectPerspectiveBoundsToNdc(
+                    in perspWtc, new Vector3(0.5f, 0.5f, 6f), extents, reversedZ,
+                    out _, out _, out _, out _, out _);
+            }
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.That(allocated, Is.Zero);
+        }
     }
 }

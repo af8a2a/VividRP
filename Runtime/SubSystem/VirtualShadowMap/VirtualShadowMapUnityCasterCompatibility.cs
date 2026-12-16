@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Rendering;
+using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.ObjectDispatching;
 using Object = UnityEngine.Object;
 
@@ -78,18 +79,30 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal const string CapabilityTagName = "VividVSMCaster";
         internal const string CapabilityTagValue = "2";
         internal const string CasterKeywordName = "VIVID_VSM_CASTER";
+        internal const string PageCasterLightModeName = "VividVSMUnityPageCaster";
+        internal const string PageCasterCapabilityTagName = "VividVSMPageCaster";
+        internal const string PageCasterCapabilityTagValue = "1";
         // Opt-in contract: the ShadowCaster vertex path stays inside the
         // renderer's culling bounds, including any vertex deformation.
         internal const string ConservativeBoundsTagName = "VividVSMConservativeBounds";
 
         private const string ShadowCasterLightModeName = "ShadowCaster";
+        private const string InstancingKeywordName = "INSTANCING_ON";
+        private static readonly int CullPropertyId = Shader.PropertyToID("_Cull");
+        private static readonly int DoubleSidedEnablePropertyId = Shader.PropertyToID("_DoubleSidedEnable");
         private static readonly ShaderTagId s_LightModeTag = new("LightMode");
         private static readonly ShaderTagId s_ShadowCasterLightMode =
             new(ShadowCasterLightModeName);
+        private static readonly ShaderTagId s_PageCasterLightMode =
+            new(PageCasterLightModeName);
         private static readonly ShaderTagId s_CapabilityTag =
             new(CapabilityTagName);
         private static readonly ShaderTagId s_CapabilityValue =
             new(CapabilityTagValue);
+        private static readonly ShaderTagId s_PageCasterCapabilityTag =
+            new(PageCasterCapabilityTagName);
+        private static readonly ShaderTagId s_PageCasterCapabilityValue =
+            new(PageCasterCapabilityTagValue);
         private static readonly ShaderTagId s_ConservativeBoundsTag = new(ConservativeBoundsTagName);
         private static readonly ShaderTagId s_ConservativeBoundsValue = new("1");
         private static readonly List<Material> s_SharedMaterials = new();
@@ -99,9 +112,14 @@ namespace VividRP.Runtime.VirtualShadowMap
         {
             internal Renderer Renderer;
             internal Material Material;
+            internal Mesh SharedMesh;
             internal int SubmeshIndex;
             internal int ShadowCasterPassIndex;
+            internal int PageCasterPassIndex;
             internal int Layer;
+            internal float WpoPadding;
+            internal bool SupportsInstancing;
+            internal bool MaterialDoubleSided;
         }
 
         private static RendererTracker s_RendererTracker;
@@ -113,6 +131,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static bool s_IsCompatible = true;
         private static bool s_HasUnboundedCasters = true;
         private static bool s_HasActiveTerrainCasters;
+        private static bool s_HasUnboundedTerrainCasters;
         private static bool s_CollectCasterMaterials;
         private static bool s_HasReportedFailure;
         private static uint s_ValidationRevision;
@@ -120,6 +139,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static VirtualShadowMapUnityCasterFailure s_ReportedFailure;
         private static UnityLocalCasterEntry[] s_ActiveCompatibleLocalCasters = new UnityLocalCasterEntry[32];
         private static int s_ActiveCompatibleLocalCasterCount;
+        private static Terrain[] s_ActiveCompatibleTerrains = new Terrain[4];
+        private static int s_ActiveCompatibleTerrainCount;
 
         internal static void EnsureUpdated()
         {
@@ -138,10 +159,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static bool IsCompatible => s_IsCompatible;
         internal static bool HasUnboundedCasters => s_HasUnboundedCasters;
         internal static bool HasActiveTerrainCasters => s_HasActiveTerrainCasters;
+        internal static bool HasUnboundedTerrainCasters => s_HasUnboundedTerrainCasters;
         internal static uint ValidationRevision => s_ValidationRevision;
         internal static VirtualShadowMapUnityCasterFailure LastFailure => s_LastFailure;
         internal static int ActiveCompatibleLocalCasterCount => s_ActiveCompatibleLocalCasterCount;
         internal static UnityLocalCasterEntry[] ActiveCompatibleLocalCasters => s_ActiveCompatibleLocalCasters;
+        internal static int ActiveCompatibleTerrainCount => s_ActiveCompatibleTerrainCount;
+        internal static Terrain[] ActiveCompatibleTerrains => s_ActiveCompatibleTerrains;
 
         internal static bool TryValidateRenderer(
             Renderer renderer,
@@ -332,6 +356,42 @@ namespace VividRP.Runtime.VirtualShadowMap
             return -1;
         }
 
+        internal static int FindCompatiblePageCasterPassIndex(Material material)
+        {
+            Shader shader = material != null ? material.shader : null;
+            if (shader == null)
+                return -1;
+
+            int passCount = material.passCount;
+            for (int passIndex = 0; passIndex < passCount; passIndex++)
+            {
+                if (!shader.FindPassTagValue(passIndex, s_LightModeTag).Equals(s_PageCasterLightMode))
+                    continue;
+                string passName = material.GetPassName(passIndex);
+                if (!string.IsNullOrEmpty(passName) && !material.GetShaderPassEnabled(passName))
+                    continue;
+                if (shader.FindPassTagValue(passIndex, s_PageCasterCapabilityTag).Equals(s_PageCasterCapabilityValue))
+                    return passIndex;
+            }
+            return -1;
+        }
+
+        private static bool HasTerrainTreesOrDetails(TerrainData td)
+        {
+            if (td == null)
+                return false;
+            if (td.treeInstanceCount > 0)
+                return true;
+            var details = td.detailPrototypes;
+            return details != null && details.Length > 0 && td.detailResolution > 0;
+        }
+
+        private static void OnTerrainHeightmapChanged(Terrain terrain, RectInt heightRegion, bool synched)
+        {
+            if (terrain != null && IsSceneCaster(terrain))
+                s_IsDirty = true;
+        }
+
         private static void AppendCompatibleLocalCasterEntries(Renderer renderer)
         {
             if (renderer == null
@@ -347,6 +407,9 @@ namespace VividRP.Runtime.VirtualShadowMap
 
             s_SharedMaterials.Clear();
             renderer.GetSharedMaterials(s_SharedMaterials);
+            Mesh sharedMesh = null;
+            if (renderer is MeshRenderer meshRenderer && meshRenderer.TryGetComponent(out MeshFilter meshFilter))
+                sharedMesh = meshFilter.sharedMesh;
             int layer = renderer.gameObject.layer;
             for (int submeshIndex = 0; submeshIndex < s_SharedMaterials.Count; submeshIndex++)
             {
@@ -355,6 +418,17 @@ namespace VividRP.Runtime.VirtualShadowMap
                 if (passIndex < 0)
                     continue;
 
+                int pageCasterPassIndex = FindCompatiblePageCasterPassIndex(material);
+                Shader shader = material != null ? material.shader : null;
+                bool supportsInstancing = shader != null
+                    && shader.keywordSpace.FindKeyword(InstancingKeywordName).isValid;
+                bool materialDoubleSided = material != null
+                    && ((material.HasProperty(DoubleSidedEnablePropertyId)
+                            && material.GetFloat(DoubleSidedEnablePropertyId) > 0.5f)
+                        || (material.HasProperty(CullPropertyId)
+                            && Mathf.RoundToInt(material.GetFloat(CullPropertyId)) == 0));
+                float wpoPadding = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(material);
+
                 if (s_ActiveCompatibleLocalCasterCount >= s_ActiveCompatibleLocalCasters.Length)
                     Array.Resize(ref s_ActiveCompatibleLocalCasters, Mathf.NextPowerOfTwo(s_ActiveCompatibleLocalCasterCount + 1));
 
@@ -362,9 +436,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                 {
                     Renderer = renderer,
                     Material = material,
+                    SharedMesh = sharedMesh,
                     SubmeshIndex = submeshIndex,
                     ShadowCasterPassIndex = passIndex,
+                    PageCasterPassIndex = pageCasterPassIndex,
                     Layer = layer,
+                    WpoPadding = wpoPadding,
+                    SupportsInstancing = supportsInstancing,
+                    MaterialDoubleSided = materialDoubleSided,
                 };
             }
             s_SharedMaterials.Clear();
@@ -410,6 +489,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetTracking()
         {
+            TerrainCallbacks.heightmapChanged -= OnTerrainHeightmapChanged;
             ObjectDispatcherService.UnregisterObjectTracker(s_RendererTracker);
             ObjectDispatcherService.UnregisterObjectTracker(s_TerrainTracker);
             ObjectDispatcherService.UnregisterObjectTracker(s_MaterialTracker);
@@ -422,11 +502,14 @@ namespace VividRP.Runtime.VirtualShadowMap
             s_SharedMaterials.Clear();
             Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
             s_ActiveCompatibleLocalCasterCount = 0;
+            Array.Clear(s_ActiveCompatibleTerrains, 0, s_ActiveCompatibleTerrainCount);
+            s_ActiveCompatibleTerrainCount = 0;
             s_TrackingInitialized = false;
             s_IsDirty = true;
             s_IsCompatible = true;
             s_HasUnboundedCasters = true;
             s_HasActiveTerrainCasters = false;
+            s_HasUnboundedTerrainCasters = false;
             s_CollectCasterMaterials = false;
             s_HasReportedFailure = false;
             s_ValidationRevision = 0u;
@@ -448,6 +531,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             ObjectDispatcherService.RegisterObjectTracker(s_TerrainTracker);
             ObjectDispatcherService.RegisterObjectTracker(s_MaterialTracker);
             ObjectDispatcherService.RegisterObjectTracker(s_ShaderTracker);
+            TerrainCallbacks.heightmapChanged += OnTerrainHeightmapChanged;
             s_IsDirty = true;
         }
 
@@ -457,9 +541,12 @@ namespace VividRP.Runtime.VirtualShadowMap
             bool compatible = true;
             s_HasUnboundedCasters = false;
             s_HasActiveTerrainCasters = false;
+            s_HasUnboundedTerrainCasters = false;
             s_TrackedCasterMaterials.Clear();
             Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
             s_ActiveCompatibleLocalCasterCount = 0;
+            Array.Clear(s_ActiveCompatibleTerrains, 0, s_ActiveCompatibleTerrainCount);
+            s_ActiveCompatibleTerrainCount = 0;
             s_CollectCasterMaterials = true;
             try
             {
@@ -495,12 +582,28 @@ namespace VividRP.Runtime.VirtualShadowMap
                          terrainIndex++)
                     {
                         Terrain terrain = terrains[terrainIndex];
-                        // Trees/detail rendering is not covered by the mesh tag.
+                        // Pure heightmap terrains run through GPU Heightmap Chunk DrawMeshInstancedIndirect.
+                        // Only terrains with Unity Terrain Trees/Details (or missing heightmapTexture) stay unbounded.
                         if (IsSceneCaster(terrain) && terrain.enabled && terrain.gameObject.activeInHierarchy
                             && terrain.shadowCastingMode != ShadowCastingMode.Off)
                         {
-                            s_HasUnboundedCasters = true;
                             s_HasActiveTerrainCasters = true;
+                            TerrainData td = terrain.terrainData;
+                            bool canChunkIndirect = td != null
+                                && td.heightmapTexture != null
+                                && td.heightmapResolution >= 2
+                                && !(terrain.drawTreesAndFoliage && HasTerrainTreesOrDetails(td));
+                            if (canChunkIndirect)
+                            {
+                                if (s_ActiveCompatibleTerrainCount >= s_ActiveCompatibleTerrains.Length)
+                                    Array.Resize(ref s_ActiveCompatibleTerrains, Mathf.NextPowerOfTwo(s_ActiveCompatibleTerrainCount + 1));
+                                s_ActiveCompatibleTerrains[s_ActiveCompatibleTerrainCount++] = terrain;
+                            }
+                            else
+                            {
+                                s_HasUnboundedTerrainCasters = true;
+                                s_HasUnboundedCasters = true;
+                            }
                         }
                         if (TryValidateTerrain(
                                 terrain,

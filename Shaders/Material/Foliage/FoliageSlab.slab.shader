@@ -277,15 +277,15 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
 
         float4 baseMapST = VIVID_SLAB_PARAM(ctx, _BaseMap_ST);
         float2 uv = ctx.uv0 * baseMapST.xy + baseMapST.zw;
-        alpha = VIVID_SLAB_SAMPLE_TEX2D(ctx, _BaseMap, uv).a;
+        float2 ddxUv = ctx.uv0Ddx * baseMapST.xy;
+        float2 ddyUv = ctx.uv0Ddy * baseMapST.xy;
+        alpha = VIVID_SLAB_SAMPLE_TEX2D_GRAD(ctx, _BaseMap, uv, ddxUv, ddyUv).a;
 
         float baseCutoff = clamp(VIVID_SLAB_PARAM(ctx, _Cutoff), 0.01f, 0.99f);
         float mipCoverageScale = saturate(VIVID_SLAB_PARAM(ctx, _MipAlphaCoverageScale));
 
         // Preserve foliage canopy coverage across mip levels (inspired by UE bPreserveArea):
         // relax alpha cutoff slightly as UV footprint grows at distance so canopies do not thin out.
-        float2 ddxUv = ctx.uv0Ddx * baseMapST.xy;
-        float2 ddyUv = ctx.uv0Ddy * baseMapST.xy;
         float uvFootprint = sqrt(max(dot(ddxUv, ddxUv), dot(ddyUv, ddyUv)));
         float approxMip = max(0.0f, log2(max(uvFootprint * 1024.0f, 1.0f)));
         float mipRelax = min(mipCoverageScale * approxMip * 0.065f, 0.55f);

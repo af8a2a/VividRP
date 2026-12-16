@@ -20,6 +20,9 @@ namespace VividRP.Runtime.PrimitiveScene
         internal uint FramesStaticThreshold { get; set; } = ShadowCacheFramesStaticThreshold;
         internal uint ShadowInvalidationEpoch { get; private set; }
         internal VividPrimitiveGpuTable<VirtualShadowMapInvalidationSource> ShadowInvalidationTable { get; } = new();
+        internal VividPrimitiveGpuTable<VirtualShadowMapInvalidationSource> ExternalShadowInvalidationTable { get; } = new();
+        private readonly VividVersionedSlotAllocator m_ExternalShadowSlots = new();
+        private readonly Dictionary<ulong, VividPrimitiveHandle> m_ExternalShadowByEntityId = new(64);
         private readonly List<uint> m_LastShadowInvalidatedFrame = new();
         private readonly List<bool> m_PendingShadowCacheInvalidation = new();
 
@@ -731,7 +734,66 @@ namespace VividRP.Runtime.PrimitiveScene
                 m_PendingStaticShadowInvalidationBounds.Dispose();
             if (m_PendingDynamicShadowInvalidationBounds.IsCreated)
                 m_PendingDynamicShadowInvalidationBounds.Dispose();
+            m_ExternalShadowByEntityId.Clear();
             m_IsDisposed = true;
+        }
+
+        internal void UpsertExternalShadowInvalidationSource(
+            ulong entityId,
+            in Bounds worldBounds,
+            uint cameraLayerMask,
+            bool isStatic,
+            bool isDeformable,
+            bool isUnbounded,
+            bool active)
+        {
+            ThrowIfDisposed();
+            if (!m_ExternalShadowByEntityId.TryGetValue(entityId, out VividPrimitiveHandle handle)
+                || !m_ExternalShadowSlots.IsValid(handle.Index, handle.Generation))
+            {
+                int slot = m_ExternalShadowSlots.Allocate(out uint generation);
+                handle = new VividPrimitiveHandle(slot, generation, SceneToken);
+                m_ExternalShadowByEntityId[entityId] = handle;
+            }
+
+            int idx = handle.Index;
+            uint revision = idx < ExternalShadowInvalidationTable.Count
+                ? ExternalShadowInvalidationTable[idx].State.x + 1u
+                : 1u;
+            uint flags = active ? VirtualShadowMapInvalidationSource.Active : 0u;
+            if (isStatic) flags |= VirtualShadowMapInvalidationSource.Static;
+            if (isDeformable) flags |= VirtualShadowMapInvalidationSource.Deformable;
+            if (isUnbounded) flags |= VirtualShadowMapInvalidationSource.Unbounded;
+
+            ExternalShadowInvalidationTable.Set(idx, new VirtualShadowMapInvalidationSource
+            {
+                BoundsMin = new float4(worldBounds.min, 0.0f),
+                BoundsMax = new float4(worldBounds.max, 0.0f),
+                State = new uint4(revision, handle.Generation, flags, cameraLayerMask),
+            });
+        }
+
+        internal void RemoveExternalShadowInvalidationSource(ulong entityId)
+        {
+            ThrowIfDisposed();
+            if (!m_ExternalShadowByEntityId.TryGetValue(entityId, out VividPrimitiveHandle handle))
+                return;
+            m_ExternalShadowByEntityId.Remove(entityId);
+            if (m_ExternalShadowSlots.Free(handle.Index, handle.Generation, out _))
+                ExternalShadowInvalidationTable.Set(handle.Index, default);
+        }
+
+        internal void ClearExternalShadowInvalidationSources()
+        {
+            ThrowIfDisposed();
+            if (m_ExternalShadowByEntityId.Count == 0)
+                return;
+            foreach (var kv in m_ExternalShadowByEntityId)
+            {
+                if (m_ExternalShadowSlots.Free(kv.Value.Index, kv.Value.Generation, out _))
+                    ExternalShadowInvalidationTable.Set(kv.Value.Index, default);
+            }
+            m_ExternalShadowByEntityId.Clear();
         }
 
         private VividPrimitiveHandle Register(in VividPrimitiveSourceDescriptor descriptor)
@@ -742,12 +804,14 @@ namespace VividRP.Runtime.PrimitiveScene
 
             int sectionCount = descriptor.DrawSections.Count;
             int sectionOffset = AllocateSections(handle, descriptor.DrawSections);
+            bool hasWpo = HasWorldPositionOffset(descriptor.DrawSections);
             m_ActiveDrawSectionCount += sectionCount;
             m_PrimitiveRecords[primitiveSlot] = new PrimitiveRecord(
                 descriptor.SourceEntityId,
                 handle,
                 sectionOffset,
-                sectionCount);
+                sectionCount,
+                hasWpo);
             m_PrimitivesByEntityId.Add(descriptor.SourceEntityId, handle);
 
             float4x4 objectToWorld = ToFloat4x4(descriptor.ObjectToWorldMatrix);
@@ -759,7 +823,7 @@ namespace VividRP.Runtime.PrimitiveScene
             m_LastShadowInvalidatedFrame[primitiveSlot] = uint.MaxValue;
             m_PendingShadowCacheInvalidation[primitiveSlot] = false;
             var initialData = CreatePrimitiveData(descriptor, handle, sectionOffset, sectionCount);
-            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0) initialData.Flags |= ShadowCacheStaticFlag;
+            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !hasWpo) initialData.Flags |= ShadowCacheStaticFlag;
             PrimitiveTable.Set(primitiveSlot, initialData);
             TransformTable.Set(primitiveSlot, new VividPrimitiveTransformData
             {
@@ -798,7 +862,8 @@ namespace VividRP.Runtime.PrimitiveScene
                     descriptor.SourceEntityId,
                     handle,
                     newSectionOffset,
-                    newSectionCount);
+                    newSectionCount,
+                    HasWorldPositionOffset(descriptor.DrawSections));
                 m_PrimitiveRecords[handle.Index] = record;
                 IncrementSceneRevision();
             }
@@ -827,7 +892,8 @@ namespace VividRP.Runtime.PrimitiveScene
 
             var nextData = CreatePrimitiveData(descriptor, handle, record.DrawSectionOffset, record.DrawSectionCount);
             VividPrimitiveData currentData = PrimitiveTable[handle.Index];
-            nextData.Flags |= currentData.Flags & ShadowCacheStaticFlag;
+            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !record.HasWorldPositionOffset)
+                nextData.Flags |= currentData.Flags & ShadowCacheStaticFlag;
             bool batchRelevantChanged = sectionsChanged
                 || currentData.PassMask != nextData.PassMask
                 || (currentData.Flags & ~ShadowCacheStaticFlag) != (nextData.Flags & ~ShadowCacheStaticFlag);
@@ -1409,6 +1475,8 @@ namespace VividRP.Runtime.PrimitiveScene
             // conservative animated envelope. Do not silently trust it for skinning.
             if ((primitive.Flags & VividPrimitiveFlags.Skinned) != 0)
                 flags |= VirtualShadowMapInvalidationSource.Deformable | VirtualShadowMapInvalidationSource.Unbounded;
+            else if (m_PrimitiveRecords[slot].HasWorldPositionOffset)
+                flags |= VirtualShadowMapInvalidationSource.Deformable;
             ShadowInvalidationTable.Set(slot, new VirtualShadowMapInvalidationSource
             {
                 BoundsMin = primitive.WorldBoundsMin, BoundsMax = primitive.WorldBoundsMax,
@@ -1447,8 +1515,9 @@ namespace VividRP.Runtime.PrimitiveScene
                 uint last = m_LastShadowInvalidatedFrame[slot];
                 bool pending = m_PendingShadowCacheInvalidation[slot];
                 uint age = frame >= last ? frame - last : uint.MaxValue;
-                bool wantStatic = !pending && (cull.Flags & VividPrimitiveFlags.Skinned) == 0
-                    && age > FramesStaticThreshold;
+                bool isDeformable = (cull.Flags & VividPrimitiveFlags.Skinned) != 0
+                    || m_PrimitiveRecords[slot].HasWorldPositionOffset;
+                bool wantStatic = !pending && !isDeformable && age > FramesStaticThreshold;
                 bool wasStatic = (cull.Flags & ShadowCacheStaticFlag) != 0;
                 m_PendingShadowCacheInvalidation[slot] = false;
                 if (wantStatic == wasStatic) continue;
@@ -1528,24 +1597,39 @@ namespace VividRP.Runtime.PrimitiveScene
                 records.Add(default);
         }
 
+        private static bool HasWorldPositionOffset(IReadOnlyList<VividPrimitiveDrawSectionDescriptor> descriptors)
+        {
+            if (descriptors == null)
+                return false;
+            for (int i = 0; i < descriptors.Count; i++)
+            {
+                if (descriptors[i].WorldPositionOffsetPadding > 0.0f)
+                    return true;
+            }
+            return false;
+        }
+
         private readonly struct PrimitiveRecord
         {
             internal PrimitiveRecord(
                 EntityId sourceEntityId,
                 VividPrimitiveHandle handle,
                 int drawSectionOffset,
-                int drawSectionCount)
+                int drawSectionCount,
+                bool hasWorldPositionOffset)
             {
                 SourceEntityId = sourceEntityId;
                 Handle = handle;
                 DrawSectionOffset = drawSectionOffset;
                 DrawSectionCount = drawSectionCount;
+                HasWorldPositionOffset = hasWorldPositionOffset;
             }
 
             internal EntityId SourceEntityId { get; }
             internal VividPrimitiveHandle Handle { get; }
             internal int DrawSectionOffset { get; }
             internal int DrawSectionCount { get; }
+            internal bool HasWorldPositionOffset { get; }
         }
 
         private struct GeometryRecord

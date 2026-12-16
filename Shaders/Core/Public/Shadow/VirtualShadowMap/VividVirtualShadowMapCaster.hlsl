@@ -3,22 +3,57 @@
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapAddressing.hlsl"
 
+int _VSMPrototypePageSize;
+int _VSMPrototypeCasterLayer;
+int _VSMProjectionIndex;
+int _VSMUnityPagesPerAxis;
+float4 _VSMRasterOrigin;
+int _VSMUncachedPageRectBoundsEnabled;
+#if SHADER_TARGET >= 45
+StructuredBuffer<uint4> _VSMUncachedPageRectBounds;
+#endif
+
+// Uniform per-tile GPU early-cull for Unity compatibility raster tiles (Directional + Local):
+// rejects every vertex before WPO/transforms/rasterization when the tile overlaps zero dirty pages
+// in _VSMUncachedPageRectBounds (zero CPU readback, 100% cache-coherent).
+bool VividVSMShouldCullUnityTile()
+{
+#if SHADER_TARGET >= 45
+    if (_VSMUncachedPageRectBoundsEnabled != 0)
+    {
+        int tileSize = (int)_VSMRasterOrigin.z;
+        if (tileSize > 0)
+        {
+            uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
+            uint2 tileMinPage = (uint2)_VSMRasterOrigin.xy / pageSize;
+            uint2 tileMaxPage = ((uint2)_VSMRasterOrigin.xy + (uint)tileSize - 1u) / pageSize;
+            uint boundRectIndex = _VSMUnityPagesPerAxis > 0
+                ? (uint)_VSMRasterOrigin.w
+                : (uint)_VSMProjectionIndex;
+            uint4 uncachedRect = _VSMUncachedPageRectBounds[boundRectIndex * 2u + (uint)_VSMPrototypeCasterLayer];
+            if (uncachedRect.x > uncachedRect.z || uncachedRect.y > uncachedRect.w
+                || tileMaxPage.x < uncachedRect.x || tileMinPage.x > uncachedRect.z
+                || tileMaxPage.y < uncachedRect.y || tileMinPage.y > uncachedRect.w)
+            {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
 #if defined(VIVID_VSM_CASTER) || defined(VIVID_VSM_PAGE_CASTER)
 RWTexture2DArray<uint> _VSMPrototypePhysicalPage : register(u0);
 StructuredBuffer<uint> _VSMPrototypePageTable;
 StructuredBuffer<uint4> _VSMPrototypePageMetadata;
 StructuredBuffer<uint2> _VSMPageReceiverMasks;
 int _VSMReceiverMaskEnabled;
-int _VSMPrototypePageSize;
 int _VSMPrototypeVirtualResolution;
 int _VSMPrototypePagesPerAxis;
 int _VSMPrototypePhysicalPagesPerRow;
-int _VSMPrototypeCasterLayer;
-int _VSMProjectionIndex;
 int _VSMUnityPageTableBase;
-int _VSMUnityPagesPerAxis;
 int _VSMUnityVirtualResolution;
-float4 _VSMRasterOrigin;
 
 static const uint kVividVSMPageDirty = 1u << 2;
 static const uint kVividVSMPageDynamicDirty = 1u << 15;

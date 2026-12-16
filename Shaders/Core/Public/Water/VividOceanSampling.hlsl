@@ -18,6 +18,7 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividShallowWaterSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividOceanShelter.hlsl"
 
 struct VividOceanWaveSample
 {
@@ -81,6 +82,8 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
 
     int cascadeCount = clamp((int)round(_VividOceanCascadeParams.y), 1, 4);
     float lambda = max(_VividOceanCascadeParams.x * choppinessScale, 0.0f);
+    float swellScale = VividOceanSwellScale(worldPos.xz);
+    amplitudeScale *= swellScale;
     float ampSq = amplitudeScale * amplitudeScale;
     float2 rawSlope = 0.0f.xx;
     float dDxDx = 0.0f;
@@ -167,7 +170,7 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
 
         float calmElevGate = saturate(o.displacementWS.y * 0.78f + 0.32f);
         float stormElevGate = 0.46f + 0.54f * saturate(o.displacementWS.y * 0.26f + 0.56f);
-        float trailingFoam = saturate(foamAccum * _VividOceanCascadeParams.w * lerp(calmElevGate, stormElevGate, stormT));
+        float trailingFoam = saturate(foamAccum * swellScale * _VividOceanCascadeParams.w * lerp(calmElevGate, stormElevGate, stormT));
         o.trailingFoam = trailingFoam;
         o.whitecapMask = saturate(max(instantBreak, trailingFoam));
     }

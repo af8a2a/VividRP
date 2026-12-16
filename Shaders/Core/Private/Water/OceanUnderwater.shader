@@ -98,7 +98,7 @@ Shader "Hidden/VividRP/OceanUnderwater"
             float4 disp = _VividOceanDisplacementArray.SampleLevel(sampler_LinearRepeat, float3(uv, (float)c), 0.0f);
             total += float3(disp.x * lambda, disp.y, disp.z * lambda) * ampScale;
         }
-        return total;
+        return total * VividOceanSwellScale(worldXZ);
     #else
         return 0.0f.xxx;
     #endif

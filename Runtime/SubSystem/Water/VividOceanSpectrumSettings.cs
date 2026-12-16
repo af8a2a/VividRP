@@ -92,6 +92,21 @@ namespace VividRP.Runtime
         [Tooltip("Multiplier applied to FFT temporal foam output in Ocean.shader.")]
         public float foamScale = 1.0f;
 
+        [Header("Local FFT Wave Shelter")]
+        [Tooltip("World XZ center of a protected bay in metres.")]
+        public Vector2 swellShelterCenter;
+
+        [Min(0.0f), Tooltip("Full protection inside half this radius, fading to open sea at the boundary. Zero disables shelter.")]
+        public float swellShelterRadius;
+
+        [Range(0.0f, 1.0f), Tooltip("Fraction of FFT wave amplitude removed in the protected area.")]
+        public float swellShelterStrength;
+
+        internal Vector4 SwellShelterParams => swellShelterRadius > 0.01f && swellShelterStrength > 0.0f
+            ? new Vector4(swellShelterCenter.x, swellShelterCenter.y,
+                1.0f / (swellShelterRadius * swellShelterRadius), Mathf.Clamp01(swellShelterStrength))
+            : Vector4.zero;
+
         [Header("Storm Giant Waves & Gale Foam (Sea of Thieves Style)")]
         [Range(0.0f, 1.5f)]
         [Tooltip("Manual storm giant-wave foam intensity (0 = calm/moderate sea, 1 = Beaufort 9-10 gale braided windrows, persistent draped trough foam & translucent storm-jade crests).")]

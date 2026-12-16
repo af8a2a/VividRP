@@ -19,6 +19,8 @@
 #pragma kernel SampleBuoyancyProbesCS
 #pragma kernel DownsampleOceanMipsCS
 
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividOceanShelter.hlsl"
+
 static const float OCEAN_PI     = 3.14159265359f;
 static const float OCEAN_TWO_PI = 6.28318530718f;
 static const float OCEAN_G      = 9.81f;
@@ -626,7 +628,7 @@ float4 SampleOceanDispAllCascades(
         maxFoam = max(maxFoam, d.w);
     }
 
-    return float4(totalDisp, maxFoam);
+    return float4(totalDisp, maxFoam) * VividOceanSwellScale(restXZ);
 }
 
 float2 SampleOceanChoppySlopeAllCascades(
@@ -637,6 +639,7 @@ float2 SampleOceanChoppySlopeAllCascades(
     uint res)
 {
     float2 rawSlope = 0.0f.xx;
+    hScale *= VividOceanSwellScale(restXZ);
     float dDxDx = 0.0f;
     float dDzDz = 0.0f;
 

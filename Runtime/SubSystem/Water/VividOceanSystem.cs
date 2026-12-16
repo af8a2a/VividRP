@@ -86,6 +86,7 @@ namespace VividRP.Runtime
         private static readonly int GlobalSlopeMomentsArrayId = Shader.PropertyToID("_VividOceanSlopeMomentsArray");
         private static readonly int GlobalCascadePatchSizesId = Shader.PropertyToID("_VividOceanCascadePatchSizes");
         private static readonly int GlobalCascadeParamsId = Shader.PropertyToID("_VividOceanCascadeParams");
+        private static readonly int GlobalSwellShelterId = Shader.PropertyToID("_VividOceanSwellShelter");
         private static readonly int GlobalStormParamsId = Shader.PropertyToID("_VividOceanStormParams");
 
         private static ComputeShader s_Compute;
@@ -354,6 +355,7 @@ namespace VividRP.Runtime
                 return;
             }
 
+            preGraphCmd.SetGlobalVector(GlobalSwellShelterId, settings.SwellShelterParams);
             int resolution = settings.resolution == VividOceanFftResolution.Res128 ? 128 : 256;
             int log2N = resolution == 128 ? 7 : 8;
             int cascadeCount = Mathf.Clamp(settings.cascadeCount, 3, 4);
@@ -785,6 +787,7 @@ namespace VividRP.Runtime
                 return;
             }
 
+            cmd.SetGlobalVector(GlobalSwellShelterId, settings.SwellShelterParams);
             int resolution = settings.resolution == VividOceanFftResolution.Res128 ? 128 : 256;
             int log2N = resolution == 128 ? 7 : 8;
             int cascadeCount = Mathf.Clamp(settings.cascadeCount, 3, 4);
@@ -964,6 +967,7 @@ namespace VividRP.Runtime
         {
             s_IsActiveThisFrame = false;
             cmd.SetGlobalVector(GlobalStormParamsId, Vector4.zero);
+            cmd.SetGlobalVector(GlobalSwellShelterId, Vector4.zero);
             if (s_KeywordInitialized)
                 cmd.SetKeyword(s_FftKeyword, false);
         }

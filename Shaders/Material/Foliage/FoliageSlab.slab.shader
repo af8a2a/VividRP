@@ -249,6 +249,10 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
 
     // @vivid-coverage-begin
     #define VIVID_SLAB_HAS_CUSTOM_COVERAGE 1
+    // VividPreDepth, ShadowCaster, and VisibilityRaster evaluate coverage + clip(alpha - cutoff),
+    // while VividGBuffer and MotionVectors reuse PreDepth via ZWrite Off + ZTest Equal + [earlydepthstencil]
+    // (avoids redundant alpha sampling and prevents D3D12 early-Z depth writes before clip() in MotionVectors).
+    #define VIVID_SLAB_GBUFFER_PREDEPTH_EARLY_Z 1
 
     float VividFoliageInterleavedGradientNoise(float2 pixelCoord, float2 jitterXY, bool temporalEnabled)
     {

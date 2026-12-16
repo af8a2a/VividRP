@@ -30,6 +30,7 @@ SubShader
         ColorMask 0
 
         HLSLPROGRAM
+        #pragma target 5.0
         #pragma use_dxc
         #pragma multi_compile_instancing
         #pragma vertex VertSlabDepth
@@ -67,7 +68,7 @@ SubShader
 
         struct Varyings
         {
-            float4 positionCS : SV_POSITION;
+            precise float4 positionCS : SV_POSITION;
             float3 positionWS : TEXCOORD0;
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
@@ -363,7 +364,7 @@ SubShader
 
         struct Varyings
         {
-            float4 positionCS : SV_POSITION;
+            precise float4 positionCS : SV_POSITION;
             float3 positionWS : TEXCOORD0;
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
@@ -609,7 +610,7 @@ SubShader
 
         struct Varyings
         {
-            float4 positionCS : SV_POSITION;
+            precise float4 positionCS : SV_POSITION;
             float3 positionWS : TEXCOORD0;
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
@@ -829,6 +830,7 @@ SubShader
         }
 
         HLSLPROGRAM
+        #pragma target 5.0
         #pragma use_dxc
         #pragma multi_compile_instancing
         #pragma vertex VertSlabMotion
@@ -869,7 +871,7 @@ SubShader
 
         struct Varyings
         {
-            float4 positionCS : SV_POSITION;
+            precise float4 positionCS : SV_POSITION;
             float3 positionWS : TEXCOORD0;
             float3 normalWS : TEXCOORD1;
             float4 tangentWS : TEXCOORD2;
@@ -956,7 +958,9 @@ SubShader
             return o;
         }
 
+        #if !defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE) || defined(VIVID_SLAB_GBUFFER_PREDEPTH_EARLY_Z)
         VIVID_SLAB_EARLY_DEPTH_ATTR
+        #endif
         float4 FragSlabMotion(Varyings input) : SV_Target
         {
             UNITY_SETUP_INSTANCE_ID(input);

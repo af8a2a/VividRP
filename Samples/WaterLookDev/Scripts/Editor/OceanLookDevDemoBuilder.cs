@@ -384,11 +384,11 @@ namespace VividRP.Samples.WaterLookDev.Editor
                 buoyancy.pitchRollResponsiveness = 7.4f;
                 buoyancy.maxTiltDegrees = 38.0f;
                 buoyancy.waveSurgeWeight = 0.24f;
-                buoyancy.cruiseCenterXZ = new Vector2(-4.0f, 18.0f);
-                buoyancy.cruiseRadiusX = 22.0f;
-                buoyancy.cruiseRadiusZ = 16.0f;
+                buoyancy.cruiseCenterXZ = new Vector2(9.0f, 14.0f);
+                buoyancy.cruiseRadiusX = 18.0f;
+                buoyancy.cruiseRadiusZ = 13.5f;
                 buoyancy.cruiseSpeed = 5.4f;
-                buoyancy.initialOrbitAngleDegrees = 212.0f;
+                buoyancy.initialOrbitAngleDegrees = 200.0f;
                 buoyancy.turnBankDegrees = 7.5f;
                 buoyancy.InitializeStateFromTransform();
             }
@@ -1162,11 +1162,11 @@ namespace VividRP.Samples.WaterLookDev.Editor
             buoyancy.maxTiltDegrees = 24.0f;
             buoyancy.waveSurgeWeight = 0.08f;
             buoyancy.enableAutopilotCruise = true;
-            buoyancy.cruiseCenterXZ = new Vector2(1.5f, 20.0f);
-            buoyancy.cruiseRadiusX = 14.0f;
+            buoyancy.cruiseCenterXZ = new Vector2(12.0f, 17.5f);
+            buoyancy.cruiseRadiusX = 12.5f;
             buoyancy.cruiseRadiusZ = 10.5f;
             buoyancy.cruiseSpeed = 4.6f;
-            buoyancy.initialOrbitAngleDegrees = 205.0f;
+            buoyancy.initialOrbitAngleDegrees = 195.0f;
             buoyancy.turnBankDegrees = 4.5f;
             buoyancy.InitializeStateFromTransform();
 

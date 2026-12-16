@@ -2275,6 +2275,18 @@ MonoBehaviour:
   autoStormFromWind: 1
   stormFoamDecayRate: 0.22
   stormCrestJadeGlow: 1
+  enableDualSpectrumBlend: 0
+  secondaryBlend: 0
+  crossSeaEnergyPreserving: 1
+  secondaryWindSpeed: 24.5
+  secondaryWindDirectionDegrees: 215
+  secondaryFetchKilometers: 420
+  secondarySwell: 0.62
+  secondarySpreadBlend: 0.62
+  secondaryAmplitudeScale: 1.65
+  secondaryChoppiness: 1.48
+  secondaryFoamBias: 0.08
+  secondaryStormIntensity: 1
   enableBuoyancyReadback: 1
   buoyancyReadbackInterval: 2
   enableUnderwaterOptics: 1
@@ -2411,8 +2423,8 @@ Transform:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 2018169434}
   serializedVersion: 2
-  m_LocalRotation: {x: -0, y: 0.9615714, z: -0, w: 0.27455518}
-  m_LocalPosition: {x: -11.18831, y: -0.52, z: 15.562508}
+  m_LocalRotation: {x: -0, y: 0.98810524, z: -0, w: 0.15377933}
+  m_LocalPosition: {x: -0.07407284, y: -0.52, z: 14.7824}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children:
@@ -2452,11 +2464,11 @@ MonoBehaviour:
   maxTiltDegrees: 24
   waveSurgeWeight: 0.08
   enableAutopilotCruise: 1
-  cruiseCenterXZ: {x: 1.5, y: 20}
-  cruiseRadiusX: 14
+  cruiseCenterXZ: {x: 12, y: 17.5}
+  cruiseRadiusX: 12.5
   cruiseRadiusZ: 10.5
   cruiseSpeed: 4.6
-  initialOrbitAngleDegrees: 205
+  initialOrbitAngleDegrees: 195
   turnBankDegrees: 4.5
   bowLiftDegreesPerMps: 0.72
   maxBowLiftDegrees: 8.5

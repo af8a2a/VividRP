@@ -2410,8 +2410,8 @@ Transform:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1612497051}
   serializedVersion: 2
-  m_LocalRotation: {x: -0, y: 0.9376798, z: -0, w: 0.34750047}
-  m_LocalPosition: {x: -22.657059, y: -0.52, z: 9.521292}
+  m_LocalRotation: {x: -0, y: 0.9745848, z: -0, w: 0.2240188}
+  m_LocalPosition: {x: -7.91447, y: -0.52, z: 9.38273}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children:
@@ -2451,11 +2451,11 @@ MonoBehaviour:
   maxTiltDegrees: 38
   waveSurgeWeight: 0.24
   enableAutopilotCruise: 1
-  cruiseCenterXZ: {x: -4, y: 18}
-  cruiseRadiusX: 22
-  cruiseRadiusZ: 16
+  cruiseCenterXZ: {x: 9, y: 14}
+  cruiseRadiusX: 18
+  cruiseRadiusZ: 13.5
   cruiseSpeed: 5.4
-  initialOrbitAngleDegrees: 212
+  initialOrbitAngleDegrees: 200
   turnBankDegrees: 7.5
   bowLiftDegreesPerMps: 0.72
   maxBowLiftDegrees: 8.5

@@ -333,8 +333,8 @@ Shader "VividRP/Material/Water/Ocean"
                 UNITY_TRANSFER_INSTANCE_ID(input, o);
                 float3 posWS = TransformObjectToWorld(input.positionOS);
                 o.seaLevelY = posWS.y;
-                // Offset proxy surface well below lowest wave trough so ZTest Greater covers wet rock even during deep troughs
-                posWS.y -= 2.5f;
+                // Offset proxy surface well below lowest wave trough so ZTest Greater covers wet rock & exposed beach troughs
+                posWS.y -= 2.8f;
                 o.positionCS = TransformWorldToHClip(posWS);
                 return o;
             }
@@ -382,7 +382,7 @@ Shader "VividRP/Material/Water/Ocean"
                 #endif
                 float heightAboveSea = rockWS.y - input.seaLevelY;
                 float maxSplashBand = _ShoreWetHeight * 1.85f + 1.25f;
-                if (heightAboveSea < -2.2f || heightAboveSea > maxSplashBand)
+                if (heightAboveSea < -2.65f || heightAboveSea > maxSplashBand)
                     discard;
 
                 float3 toCam = _WorldSpaceCameraPos - rockWS;
@@ -394,8 +394,11 @@ Shader "VividRP/Material/Water/Ocean"
                 float windSpeed;
                 float2 windDir = ResolveOceanWindDirection(rockWS, windSpeed);
 
-                // World-space 2D JFA coastal shore field gates wetness strictly to coastline rocks/beaches
-                // (never wets floating vessels passing nearby since coastal rocks have sfDist <= 2.4m!)
+                // World-space 2D JFA coastal shore field gates wetness strictly to coastline rocks & exposed beach seabed:
+                //   - Steep coastal rocks/sea stacks stay wet within 2.4m of the JFA shoreline seed
+                //   - Gently sloping beach seabed exposed during deep receding wave troughs (even 5-8m seaward of y=0)
+                //     sits right on the seabed height (heightAboveSea + sfDepthRock ~= 0), whereas floating vessels in
+                //     deeper water sit well above the seabed and remain 100% dry!
                 float shoreProximity = 1.0f;
                 float sfDistRock = 0.0f;
                 float sfDepthRock = 0.0f;
@@ -404,9 +407,14 @@ Shader "VividRP/Material/Water/Ocean"
                 {
                     if (VividOceanTrySampleShoreField(rockWS.xz, sfDistRock, sfDepthRock, sfNormalRock))
                     {
-                        if (sfDistRock > 2.4f)
+                        float rockShoreProx = 1.0f - smoothstep(0.65f, 2.4f, sfDistRock);
+                        float heightAboveSeabed = abs(heightAboveSea + sfDepthRock);
+                        float exposedSeabedProx = (1.0f - smoothstep(0.28f, 0.75f, heightAboveSeabed))
+                            * smoothstep(0.35f, -0.05f, heightAboveSea)
+                            * (1.0f - smoothstep(2.2f, 2.65f, sfDepthRock));
+                        shoreProximity = max(rockShoreProx, exposedSeabedProx);
+                        if (shoreProximity <= 1e-3f)
                             discard;
-                        shoreProximity = 1.0f - smoothstep(0.65f, 2.4f, sfDistRock);
                     }
                 }
                 #endif
@@ -454,24 +462,37 @@ Shader "VividRP/Material/Water/Ocean"
                 float exactWaveY = wExact.displacementWS.y * cShore.openSeaAttenY + cShore.displacementWS.y;
                 float hAboveLiveWater = heightAboveSea - exactWaveY;
 
-                // Organic vertical drip streaks & rock crevice capillary wicking
-                float macroCoast = VividOceanGradNoise2D(rockWS.xz * 0.18f).x;
+                // Organic vertical drip streaks on cliffs + sweeping curved swash scallops on sandy beaches
+                float macroCoast = VividOceanGradNoise2D(rockWS.xz * 0.14f).x;
+                float beachScallop = VividOceanGradNoise2D(rockWS.xz * 0.34f + float2(5.2f, 2.9f)).x * 0.65f
+                                   + VividOceanGradNoise2D(rockWS.xz * 0.85f + float2(11.3f, 4.7f)).x * 0.35f;
                 float dripStreak = VividOceanGradNoise2D(float2((rockWS.x - rockWS.z) * 1.45f, heightAboveSea * 0.35f)).x * 0.52f
                                  + VividOceanGradNoise2D(rockWS.xz * 2.85f + float2(3.7f, 8.1f)).x * 0.32f
                                  + VividOceanGradNoise2D(rockWS.xz * 6.20f + float2(11.3f, 4.7f)).x * 0.16f;
-                // Wet tidal envelope rides high enough to cover both recent high wave crests and slow drying on troughs
-                float waveHighEnvelope = max(exactWaveY * 0.65f, 0.0f);
-                float wetTopY = waveHighEnvelope + _ShoreWetHeight * windwardSplash * lerp(0.72f, 1.24f, dripStreak);
-                // Physically crisp capillary tide-line: deeply saturated wet band from exposed wave trough up to ~70% of wetTopY,
-                // then an organic jagged capillary transition into dry rock (avoids faint blurry washout!)
-                float upperFade = 1.0f - smoothstep(wetTopY * 0.68f, max(wetTopY, 0.08f), heightAboveSea);
-                float lowerFade = smoothstep(-2.15f, -1.65f, heightAboveSea);
+
+                // Adapt tidal envelope & drying transition continuously between gentle sandy beaches (steepness ~ 0)
+                // and steep coastal basalt cliffs/boulders (steepness ~ 1):
+                //   - Steep cliffs keep dramatic splash height & crisp capillary tide-line
+                //   - Gentle sandy beaches get a realistic swash run-up height with a wide, silky-smooth drying gradient!
+                float surfaceSteepness = smoothstep(0.15f, 0.62f, rockHorizLen);
+                float patternMix = lerp(beachScallop, dripStreak, surfaceSteepness);
+                float waveHighEnvelope = max(exactWaveY * lerp(0.55f, 0.65f, surfaceSteepness), 0.0f);
+                float slopeReachScale = lerp(0.54f, 1.0f, surfaceSteepness);
+                float wetTopY = waveHighEnvelope + _ShoreWetHeight * slopeReachScale * windwardSplash * lerp(0.76f, 1.24f, patternMix);
+
+                // On beaches, fade smoothly across the full swash width (zero abrupt tide step);
+                // on vertical cliffs, keep a crisper capillary meniscus near the upper splash line.
+                float fadeStartFrac = lerp(-0.18f, 0.66f, surfaceSteepness);
+                float upperFade = 1.0f - smoothstep(wetTopY * fadeStartFrac, max(wetTopY, 0.10f), heightAboveSea);
+                upperFade = lerp(upperFade * upperFade * (1.35f - 0.35f * upperFade), upperFade, surfaceSteepness);
+                float lowerFade = smoothstep(-2.60f, -2.15f, heightAboveSea);
                 float wetness = saturate(upperFade * lowerFade * shoreProximity * distFade);
                 if (wetness <= 1e-3f)
                     discard;
 
-                // Active glistening water film is thickest immediately above the live moving waterline
-                float activeFilm = saturate(1.0f - smoothstep(0.0f, max(_ShoreWetHeight * 0.95f, 0.12f), max(hAboveLiveWater, 0.0f)));
+                // Active glistening water film is thickest right behind the live receding wave edge (hAboveLiveWater <= 0..0.35m)
+                float filmReach = max(_ShoreWetHeight * lerp(0.42f, 0.95f, surfaceSteepness), 0.14f);
+                float activeFilm = saturate(1.0f - smoothstep(-0.08f, filmReach, hAboveLiveWater));
 
                 // Resolve main directional light & world-space VSM shadow on the wet rock face
                 float3 mainLightDirWS = float3(0.35f, 0.65f, 0.67f);
@@ -496,9 +517,11 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 rockBg = max(_OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb, 0.0f.xxx);
 
                 // 1. Porous wet darkening & exposure-invariant saturation boost (water-filled pores increase light trapping)
-                float darkFactor = lerp(1.0f, max(1.0f - _WetShoreDarkening * 1.72f, 0.24f), wetness);
+                //    Gentle porous coral sand darkens softly (~32-38%) to match Pass 2 waterline continuously; steep wet basalt deepens further.
+                float wetDarkStrength = lerp(1.00f, 1.62f, surfaceSteepness);
+                float darkFactor = lerp(1.0f, max(1.0f - _WetShoreDarkening * wetDarkStrength, 0.28f), wetness);
                 float rockLuma = dot(rockBg, float3(0.2126f, 0.7152f, 0.0722f));
-                float3 saturatedBg = max(lerp(rockLuma.xxx, rockBg, lerp(1.0f, 1.38f, wetness)), 0.0f.xxx);
+                float3 saturatedBg = max(lerp(rockLuma.xxx, rockBg, lerp(1.0f, lerp(1.18f, 1.38f, surfaceSteepness), wetness)), 0.0f.xxx);
                 float3 wetBase = lerp(rockBg, saturatedBg * darkFactor, wetness);
 
                 // 2. Glossy thin-water-film dielectric Fresnel sky reflection & sparkling sun specular sheen
@@ -1732,7 +1755,8 @@ Shader "VividRP/Material/Water/Ocean"
                         ? max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, tapUV, turbidityMip).rgb, 0.0f.xxx)
                         : max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, screenUV, 0).rgb, 0.0f.xxx);
 
-                    float wetFactor = smoothstep(0.0f, max(_EdgeFadeDepth * 0.5f, 0.01f), verticalDepth);
+                    float wetRimFloor = saturate(_ShoreWetHeight * 4.0f);
+                    float wetFactor = lerp(smoothstep(0.0f, max(_EdgeFadeDepth * 0.5f, 0.01f), verticalDepth), 1.0f, wetRimFloor);
                     float wetDarken = lerp(1.0f, 1.0f - _WetShoreDarkening, wetFactor);
 
                     float3 causticsPreExposed = 0.0f.xxx;
@@ -2034,11 +2058,12 @@ Shader "VividRP/Material/Water/Ocean"
                     oceanPreExposed = lerp(oceanPreExposed, VividApplyPreExposure(foamLit), foamBlend);
                 }
 
-                // Seamless noise-feathered blend into wet shoreline rock/sand (zero triangle intersection aliasing!)
+                // Seamless noise-feathered blend into wet shoreline rock/sand (zero triangle intersection or dry-rim step!)
                 if (hasOpaqueGround && shoreFade < 0.999f)
                 {
                     float3 untouchedBg = _OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb;
-                    float wetRim = smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.01f), verticalDepth);
+                    float wetRimFloor = saturate(_ShoreWetHeight * 4.0f);
+                    float wetRim = lerp(smoothstep(0.0f, max(_EdgeFadeDepth * 0.45f, 0.01f), verticalDepth), 1.0f, wetRimFloor);
                     float edgeAlpha = saturate(shoreFade + totalFoam * shoreSurfSample.contactAlpha);
                     oceanPreExposed = lerp(untouchedBg * lerp(1.0f, 1.0f - _WetShoreDarkening, wetRim), oceanPreExposed, edgeAlpha);
                 }

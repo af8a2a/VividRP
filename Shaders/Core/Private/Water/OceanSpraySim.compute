@@ -1,34 +1,49 @@
-// VividRP Phase 5: Pure GPU Zero-GC Ocean Spray & Breaking Surf Particle Simulation
-//   - Kernel 0 (InitOceanSprayCS):                Initializes fixed-size particle ring pool & indirect args.
+// VividRP Phase 5 (P0 Upgrade): Pure GPU Zero-GC 3-Layer Ocean Spray & Breaking Surf Simulation
+//   - Kernel 0 (InitOceanSprayCS):                Initializes fixed-size 16,384-particle ring pool & indirect args.
 //   - Kernel 1 (ResetSprayIndirectArgsCS):        Resets compacted alive instance count to 0 each frame.
-//   - Kernel 2 (EmitOceanSprayCS):                Three physical GPU emission sources:
+//   - Kernel 2 (EmitOceanSprayCS):                Coherent multi-layer fan bursts (Sheet + Ballistic Droplet Streaks + Mist Veil)
+//                                                 from three physical GPU sources:
 //                                                   (0) FFT Jacobian breaking wave crests (spindrift)
 //                                                   (1) Vessel bow wave-slam & hull cut emitters
-//                                                   (2) GlobalSDF coastal reef/sea-stack wave crash (+ coastal emitters)
-//   - Kernel 3 (SimulateAndCompactOceanSprayCS):  Integrates VividWindSystem aerodynamic drag + gravity,
-//                                                 re-entry culling, and compacts alive indices for DrawProceduralIndirect.
+//                                                   (2) 2D JFA snap-to-shore & GlobalSDF windward reef/sea-stack crashes
+//   - Kernel 3 (SimulateAndCompactOceanSprayCS):  Layer-aware aerodynamic drag + gravity + 3D GlobalSDF rock bounce,
+//                                                 re-entry culling, and alive compaction for DrawProceduralIndirect.
+//   - Kernel 4 (BakeOceanSprayAtlasCS):           One-time startup GPU bake of a 512x512 (2x2) 4-variant RGBA splash atlas:
+//                                                   R = Directional torn liquid splash sheet with branching ligaments & cavities
+//                                                   G = Crisp satellite water droplets & rim pearls
+//                                                   B = Multi-scale organic Voronoi/gradient threshold-erosion field
+//                                                   A = Liquid-sheet thickness/relief height map (drives micro-normals)
 
 #pragma kernel InitOceanSprayCS
 #pragma kernel ResetSprayIndirectArgsCS
 #pragma kernel EmitOceanSprayCS
 #pragma kernel SimulateAndCompactOceanSprayCS
+#pragma kernel BakeOceanSprayAtlasCS
 #pragma use_dxc
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividOceanShelter.hlsl"
 
 #define SPRAY_MAX_EMITTERS 16u
-#define SPRAY_KIND_CREST   0.0f
-#define SPRAY_KIND_BOW     1.0f
-#define SPRAY_KIND_REEF    2.0f
 
-// 64 bytes (4 x float4) - GPU-resident particle state
+// Source kinds (packed in low 2 bits of sizeSeedKind.z)
+#define SPRAY_KIND_CREST     0.0f
+#define SPRAY_KIND_BOW       1.0f
+#define SPRAY_KIND_REEF      2.0f
+
+// Visual layers (packed in bits 2..3 of sizeSeedKind.z: encoded = sourceKind + visualLayer * 4.0)
+#define SPRAY_LAYER_SHEET    0.0f // Cohesive directional torn liquid splash sheet (atlas + alpha erosion)
+#define SPRAY_LAYER_DROPLET  1.0f // High-speed velocity-stretched ballistic droplet streak cluster
+#define SPRAY_LAYER_MIST     2.0f // Low-alpha wind-sheared fine airborne sea-mist veil
+
+// 64 bytes (4 x float4) - GPU-resident particle state (ABI unchanged)
 struct OceanSprayParticle
 {
     float4 posAndAge;     // (worldPos.xyz, ageSeconds; < 0 = dead)
     float4 velAndMaxAge;  // (velWS.xyz, maxAgeSeconds)
-    float4 sizeSeedKind;  // (baseSizeMeters, seed01, kind, opacityScale)
+    float4 sizeSeedKind;  // (baseSizeMeters, seed01, packedKindLayer, opacityScale)
     float4 spinAndDensity;// (spinAngleRad, spinVelRad, density, expansionRate)
 };
 
@@ -49,6 +64,7 @@ StructuredBuffer<VividOceanSprayEmitterData> _SprayEmitters;
 Texture2DArray<float4> _SprayOceanDisplacement;
 Texture2DArray<float4> _SprayOceanDerivatives;
 Texture2D<float4> _SprayShoreFieldMap; // 2D JFA Coastal Shore Field: (shoreDist, trueDepth, shoreNormalX, shoreNormalZ)
+RWTexture2D<float4> _SprayAtlasOut;    // 512x512 (2x2 tiles) procedural RGBA splash sheet atlas
 
 uint4  _SprayCounts;           // (maxParticles, emitterCount, frameSeed, hasFft)
 float4 _SpraySimParams;        // (dt, simTime, seaLevelY, gravity)
@@ -59,6 +75,17 @@ float4 _SprayCameraAndRange;   // (camPos.xyz, emissionRadiusMeters)
 float4 _SprayRates;            // (crestEmitRate, bowEmitRate, reefEmitRate, hasGlobalSdf)
 float4 _SpraySizeAndLife;      // (baseSizeMeters, lifeMin, lifeMax, globalIntensity)
 float4 _SprayShoreFieldParams; // (originMinX, originMinZ, invWorldSize, hasShoreField)
+
+float PackSprayKindLayer(float sourceKind, float visualLayer)
+{
+    return sourceKind + visualLayer * 4.0f;
+}
+
+void UnpackSprayKindLayer(float packedVal, out float sourceKind, out float visualLayer)
+{
+    visualLayer = floor(packedVal * 0.25f + 1e-4f);
+    sourceKind = packedVal - visualLayer * 4.0f;
+}
 
 uint SprayHash(uint x)
 {
@@ -86,6 +113,35 @@ float3 SprayWindTurbulence(float3 p, float t)
         cos(a.x - sin(a.y)) + 0.5f * sin(b.y + cos(b.x)));
 }
 
+float3 SampleOceanDispFast(float2 worldXZ)
+{
+    float L0 = max(_SprayOceanPatchSizes.x, 1.0f);
+    float L1 = max(_SprayOceanPatchSizes.y, 1.0f);
+    float L2 = max(_SprayOceanPatchSizes.z, 1.0f);
+    float lambda = max(_SprayOceanParams.x, 0.0f);
+    float ampScale = max(_SprayOceanParams.z, 0.0f) * VividOceanSwellScale(worldXZ);
+
+    float4 d0 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L0, 0.0f), 0.0f);
+    float4 d1 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L1, 1.0f), 0.0f);
+    float4 d2 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L2, 2.0f), 0.0f);
+
+    return float3(
+        (d0.x + d1.x + d2.x) * lambda,
+        (d0.y + d1.y + d2.y),
+        (d0.z + d1.z + d2.z) * lambda) * ampScale;
+}
+
+// Evaluates live displaced ocean surface Y at worldXZ via 1-iteration Trochoidal horizontal-chop inversion
+float EvaluateLiveWaveSurfaceY(float2 worldXZ, float seaLevelY)
+{
+    if (_SprayCounts.w == 0u)
+        return seaLevelY;
+
+    float3 d0 = SampleOceanDispFast(worldXZ);
+    float3 d1 = SampleOceanDispFast(worldXZ - d0.xz);
+    return seaLevelY + d1.y;
+}
+
 void SampleOceanCrestState(
     float2 worldXZ,
     out float3 dispWS,
@@ -103,7 +159,8 @@ void SampleOceanCrestState(
     float L1 = max(_SprayOceanPatchSizes.y, 1.0f);
     float L2 = max(_SprayOceanPatchSizes.z, 1.0f);
     float lambda = max(_SprayOceanParams.x, 0.0f);
-    float ampScale = max(_SprayOceanParams.z, 0.0f);
+    float swellScale = VividOceanSwellScale(worldXZ);
+    float ampScale = max(_SprayOceanParams.z, 0.0f) * swellScale;
 
     float4 d0 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L0, 0.0f), 0.0f);
     float4 d1 = _SprayOceanDisplacement.SampleLevel(sampler_LinearRepeat, float3(worldXZ / L1, 1.0f), 0.0f);
@@ -120,7 +177,7 @@ void SampleOceanCrestState(
     float dDxDx = (g1.z + g2.z) * (lambda * ampScale);
     float dDzDz = (g1.w + g2.w) * (lambda * ampScale);
     jacobian = (1.0f + dDxDx) * (1.0f + dDzDz);
-    foam = max(d0.a, max(d1.a, d2.a));
+    foam = max(d0.a, max(d1.a, d2.a)) * swellScale;
 }
 
 void SpawnSprayParticle(
@@ -128,7 +185,8 @@ void SpawnSprayParticle(
     float3 velWS,
     float baseSize,
     float maxAge,
-    float kind,
+    float sourceKind,
+    float visualLayer,
     float opacityScale,
     float expansionRate,
     inout uint rng)
@@ -138,16 +196,116 @@ void SpawnSprayParticle(
     InterlockedAdd(_SprayCursorBuffer[0], 1u, slot);
     uint idx = slot % maxCount;
 
+    // Layer-specific orientation/spin:
+    //   Sheet: small tilt bias around velocity fan axis (never spins like a propeller!)
+    //   Droplet: strictly velocity-aligned (spin stores random sub-cluster phase)
+    //   Mist: gentle full-angle rotation for soft billowing drift
+    float spinAngle = (visualLayer < 0.5f)
+        ? (SprayRand01(rng) - 0.5f) * 0.42f
+        : (SprayRand01(rng) * 6.2831853f);
+    float spinVel = (visualLayer < 0.5f)
+        ? (SprayRand01(rng) - 0.5f) * 0.45f
+        : ((visualLayer < 1.5f) ? 0.0f : (SprayRand01(rng) - 0.5f) * 1.15f);
+
     OceanSprayParticle p;
     p.posAndAge = float4(posWS, 0.0f);
     p.velAndMaxAge = float4(velWS, maxAge);
-    p.sizeSeedKind = float4(baseSize, SprayRand01(rng), kind, opacityScale);
+    p.sizeSeedKind = float4(baseSize, SprayRand01(rng), PackSprayKindLayer(sourceKind, visualLayer), opacityScale);
     p.spinAndDensity = float4(
-        SprayRand01(rng) * 6.2831853f,
-        (SprayRand01(rng) - 0.5f) * 2.4f,
-        0.75f + 0.5f * SprayRand01(rng),
+        spinAngle,
+        spinVel,
+        0.78f + 0.44f * SprayRand01(rng),
         expansionRate);
     _SprayParticles[idx] = p;
+}
+
+// Emits a spatially & temporally coherent 3-layer fan burst for coastal reef/sea-stack wave slams:
+//   - 2 cohesive torn liquid Splash Sheets surging up & outward along the cliff face
+//   - 5..6 high-speed ballistic velocity-stretched Droplet Streak clusters arcing in a fan
+//   - 1 delicate low-alpha airborne Sea-Mist veil whipping downwind over the surf
+void EmitReefCoherentFanBurst(
+    float3 originPos,
+    float2 outNormalXZ,
+    float2 windDir,
+    float windSpeed,
+    float windwardImpact,
+    float crestSurge,
+    float baseSize,
+    float lifeMin,
+    float lifeMax,
+    inout uint rng)
+{
+    float2 tangentXZ = float2(-outNormalXZ.y, outNormalXZ.x);
+    // Scale burst height & vigor realistically by sea state / wind speed:
+    //   Calm trade winds (~11 m/s): crisp 2..4m surf eruptions hugging the wet cliff base
+    //   Beaufort 9-10 storm (~22 m/s): powerful 5..8m wave-wall slams sheared downwind
+    float seaEnergy = saturate((windSpeed - 5.0f) / 16.0f);
+    float impactBoost = 0.65f + 0.65f * windwardImpact;
+    float surgeBoost = 0.65f + 0.45f * crestSurge;
+    float energy = impactBoost * surgeBoost * lerp(0.76f, 1.28f, seaEnergy);
+
+    // 1. Cohesive Aerated Splash Sheet Core (3 overlapping softer liquid plumes fuse into one sculpted burst!)
+    [unroll]
+    for (int s = 0; s < 3; s++)
+    {
+        float side = ((float)s - 1.0f) * (0.38f + 0.25f * SprayRand01(rng));
+        float3 sPos = originPos
+            + float3(tangentXZ.x * side + outNormalXZ.x * (0.06f + 0.14f * SprayRand01(rng)),
+                     0.06f + 0.14f * SprayRand01(rng),
+                     tangentXZ.y * side + outNormalXZ.y * (0.06f + 0.14f * SprayRand01(rng)));
+
+        float upSpd = (2.95f + 2.45f * SprayRand01(rng)) * energy * (s == 1 ? 1.12f : 0.88f);
+        float outSpd = (1.05f + 1.45f * SprayRand01(rng)) * impactBoost;
+        float latSpd = side * (1.05f + 0.70f * SprayRand01(rng));
+        float3 sVel = float3(
+            outNormalXZ.x * outSpd + tangentXZ.x * latSpd,
+            upSpd,
+            outNormalXZ.y * outSpd + tangentXZ.y * latSpd)
+            + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.22f);
+
+        float sSize = baseSize * (1.50f + 0.95f * SprayRand01(rng)) * (0.90f + 0.30f * seaEnergy);
+        float sLife = lerp(lifeMin * 0.72f, lifeMax * 0.78f, SprayRand01(rng));
+        SpawnSprayParticle(sPos, sVel, sSize, sLife, SPRAY_KIND_REEF, SPRAY_LAYER_SHEET, 0.96f, 2.05f, rng);
+    }
+
+    // 2. Ballistic Droplet Spray Fan (5..6 organic 2D droplet-cluster cones arcing out from surf crash)
+    int dropletCount = (windwardImpact > 0.58f && crestSurge > 0.45f) ? 6 : 4;
+    for (int d = 0; d < dropletCount; d++)
+    {
+        float fanT = ((float)d + SprayRand01(rng)) / (float)dropletCount - 0.5f; // [-0.5, +0.5]
+        float fanAngle = fanT * 1.55f; // +-45 deg coherent fan
+        float ca = cos(fanAngle);
+        float sa = sin(fanAngle);
+        float2 dirXZ = outNormalXZ * ca + tangentXZ * sa;
+
+        float3 dPos = originPos
+            + float3(tangentXZ.x * fanT * 0.95f + outNormalXZ.x * 0.12f,
+                     0.14f + 0.26f * SprayRand01(rng),
+                     tangentXZ.y * fanT * 0.95f + outNormalXZ.y * 0.12f);
+
+        float upSpd = (3.45f + 3.05f * SprayRand01(rng)) * energy * (1.06f - 0.30f * abs(fanT));
+        float outSpd = (1.45f + 2.35f * SprayRand01(rng)) * impactBoost;
+        float3 dVel = float3(dirXZ.x * outSpd, upSpd, dirXZ.y * outSpd)
+            + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.16f);
+
+        // Generous cluster footprint so analytical droplets form an organic 2D spray cone (never a 1D dashed line!)
+        float dSize = baseSize * (0.58f + 0.46f * SprayRand01(rng));
+        float dLife = lerp(lifeMin * 0.52f, lifeMax * 0.56f, SprayRand01(rng));
+        SpawnSprayParticle(dPos, dVel, dSize, dLife, SPRAY_KIND_REEF, SPRAY_LAYER_DROPLET, 0.95f, 1.30f, rng);
+    }
+
+    // 3. Gossamer Trailing Sea-Mist Veil (2 airy low-opacity clouds drifting downwind off the crash)
+    [unroll]
+    for (int m = 0; m < 2; m++)
+    {
+        float mSide = (m == 0 ? -0.45f : 0.45f) * SprayRand01(rng);
+        float3 mPos = originPos + float3(outNormalXZ.x * 0.25f + tangentXZ.x * mSide, 0.38f + 0.35f * SprayRand01(rng), outNormalXZ.y * 0.25f + tangentXZ.y * mSide);
+        float3 mVel = float3(outNormalXZ.x * (0.65f * impactBoost), (1.55f + 1.15f * SprayRand01(rng)) * energy, outNormalXZ.y * (0.65f * impactBoost))
+            + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.36f);
+        float mSize = baseSize * (1.75f + 1.10f * SprayRand01(rng));
+        float mLife = lerp(lifeMin * 0.92f, lifeMax * 1.05f, SprayRand01(rng));
+        SpawnSprayParticle(mPos, mVel, mSize, mLife, SPRAY_KIND_REEF, SPRAY_LAYER_MIST, 0.32f, 2.55f, rng);
+    }
 }
 
 [numthreads(64, 1, 1)]
@@ -183,7 +341,7 @@ void ResetSprayIndirectArgsCS(uint3 id : SV_DispatchThreadID)
     _SprayIndirectArgs[3] = 0u;
 }
 
-// Dispatched as (16, 1, 1) -> 1024 candidate probe threads per frame (< 0.01 ms)
+// Dispatched as (16, 1, 1) -> 1024 candidate probe threads per frame (< 0.015 ms)
 [numthreads(64, 1, 1)]
 void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
 {
@@ -200,6 +358,7 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
     float lifeMin = max(_SpraySizeAndLife.y, 0.25f);
     float lifeMax = max(_SpraySizeAndLife.z, lifeMin + 0.15f);
     float globalIntensity = _SpraySizeAndLife.w;
+    bool hasShoreField = (_SprayShoreFieldParams.w > 0.5f);
 
     // -----------------------------------------------------------------
     // Source A (Threads 0..255): Explicit Vessel Bow Slam & Coastal Reef Emitters
@@ -222,8 +381,13 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
 
         bool isBow = (em.forwardAndKind.w < 1.5f);
         float rateScale = isBow ? _SprayRates.y : _SprayRates.z;
-        // Scale emission probability by dt so spawn rate is framerate-independent and airy (no over-dense stacking)
-        float prob = saturate(intensity * rateScale * dt * (isBow ? 0.45f : 0.36f));
+
+        // When 2D JFA ShoreField is active (Source B1 handles every rock waterline automatically),
+        // throttle redundant circular ReefCrash emitters so rocks don't triple-emit stray mid-rock puffs.
+        float reefDedupScale = (!isBow && hasShoreField) ? 0.16f : 1.0f;
+
+        // Lower per-thread probability because each hit spawns a coherent 6..8 particle multi-layer burst!
+        float prob = saturate(intensity * rateScale * dt * (isBow ? 0.13f : 0.11f * reefDedupScale));
         if (SprayRand01(rng) > prob)
             return;
 
@@ -238,43 +402,70 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
 
         if (isBow)
         {
-            // Vessel Bow Wave-Slam & Hull Cut Spray: dual port/starboard parabolic V-fan sheets
+            // Coherent V-Wing Bow Wave-Slam Burst: 1 torn Splash Sheet + 4 ballistic Droplet Streaks + 1 airy Mist
             float sideSign = (SprayRand01(rng) < 0.5f) ? -1.0f : 1.0f;
-            float alongBow = (SprayRand01(rng) - 0.35f) * radius * 1.4f;
-            float lateralSpread = (0.35f + 0.65f * SprayRand01(rng)) * radius;
+            float alongBow = (SprayRand01(rng) - 0.35f) * radius * 1.25f;
+            float lateralSpread = (0.35f + 0.55f * SprayRand01(rng)) * radius;
 
-            float3 spawnPos = float3(
+            float3 originPos = float3(
                 em.posAndRadius.x,
-                max(em.posAndRadius.y, seaLevelY + dispWS.y - 0.10f),
+                max(em.posAndRadius.y, seaLevelY + dispWS.y - 0.08f),
                 em.posAndRadius.z)
                 + fwd * alongBow
                 + right * (sideSign * lateralSpread)
-                + float3(0.0f, 0.12f + 0.28f * SprayRand01(rng), 0.0f);
+                + float3(0.0f, 0.10f + 0.18f * SprayRand01(rng), 0.0f);
 
             float hullSpeed = length(em.velAndIntensity.xz);
-            float outSpeed = (1.5f + 2.3f * SprayRand01(rng)) * (0.65f + 0.14f * hullSpeed) * saturate(0.6f + 0.4f * intensity);
-            float upSpeed = (1.35f + 2.15f * SprayRand01(rng)) * saturate(0.65f + 0.35f * intensity);
+            float speedFactor = (0.65f + 0.16f * hullSpeed) * saturate(0.65f + 0.35f * intensity);
+            float3 windCarry = float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.20f);
 
-            float3 spawnVel = em.velAndIntensity.xyz * 0.40f
-                + right * (sideSign * outSpeed)
-                + fwd * (0.35f + 0.75f * SprayRand01(rng))
-                + float3(0.0f, upSpeed, 0.0f)
-                + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.22f);
+            // 1. Directional Splash Sheet wing peeling off bow stem
+            float outSheet = (1.65f + 1.85f * SprayRand01(rng)) * speedFactor;
+            float upSheet = (1.75f + 1.85f * SprayRand01(rng)) * saturate(0.65f + 0.35f * intensity);
+            float3 sheetVel = em.velAndIntensity.xyz * 0.38f
+                + right * (sideSign * outSheet)
+                + fwd * (0.45f + 0.65f * SprayRand01(rng))
+                + float3(0.0f, upSheet, 0.0f)
+                + windCarry;
+            float sheetSize = baseSize * (0.85f + 0.65f * SprayRand01(rng));
+            float sheetLife = lerp(lifeMin * 0.62f, lifeMax * 0.68f, SprayRand01(rng));
+            SpawnSprayParticle(originPos, sheetVel, sheetSize, sheetLife, SPRAY_KIND_BOW, SPRAY_LAYER_SHEET, 0.92f, 1.55f, rng);
 
-            float pSize = baseSize * (0.55f + 0.75f * SprayRand01(rng));
-            float pLife = lerp(lifeMin * 0.72f, lifeMax * 0.78f, SprayRand01(rng));
-            SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_BOW, 0.85f, 1.65f, rng);
+            // 2. 4 high-speed ballistic droplet streaks arcing outward from bow cut
+            [unroll]
+            for (int b = 0; b < 4; b++)
+            {
+                float jitter = ((float)b - 1.5f) * 0.22f + (SprayRand01(rng) - 0.5f) * 0.18f;
+                float outDrop = (2.15f + 2.85f * SprayRand01(rng)) * speedFactor;
+                float upDrop = (2.25f + 2.65f * SprayRand01(rng)) * saturate(0.65f + 0.35f * intensity);
+                float3 dropPos = originPos + fwd * (jitter * 0.85f) + float3(0.0f, 0.08f * SprayRand01(rng), 0.0f);
+                float3 dropVel = em.velAndIntensity.xyz * 0.32f
+                    + right * (sideSign * outDrop)
+                    + fwd * (0.35f + jitter * 1.4f)
+                    + float3(0.0f, upDrop, 0.0f)
+                    + windCarry * 0.75f;
+                float dropSize = baseSize * (0.48f + 0.36f * SprayRand01(rng));
+                float dropLife = lerp(lifeMin * 0.45f, lifeMax * 0.54f, SprayRand01(rng));
+                SpawnSprayParticle(dropPos, dropVel, dropSize, dropLife, SPRAY_KIND_BOW, SPRAY_LAYER_DROPLET, 0.96f, 1.22f, rng);
+            }
+
+            // 3. Light airborne mist trailing astern
+            if (SprayRand01(rng) < 0.65f)
+            {
+                float3 mistVel = em.velAndIntensity.xyz * 0.25f + right * (sideSign * outSheet * 0.65f) + float3(0.0f, upSheet * 0.72f, 0.0f) + windCarry * 1.6f;
+                SpawnSprayParticle(originPos + float3(0.0f, 0.25f, 0.0f), mistVel, baseSize * 1.25f, lerp(lifeMin * 0.85f, lifeMax * 0.95f, SprayRand01(rng)), SPRAY_KIND_BOW, SPRAY_LAYER_MIST, 0.28f, 2.20f, rng);
+            }
         }
         else
         {
-            // Coastal Reef / Sea Stack Windward Surf Crash Plume
-            // Coupled 1-to-1 with Ocean.shader windward exposure so wave-impact faces erupt
-            // with misty breaking plumes while leeward coves remain calm.
+            // Explicit Coastal Reef Emitter (strictly windward-gated, coherent 3-layer fan burst)
             float angle = SprayRand01(rng) * 6.2831853f;
             float2 radialDir = float2(cos(angle), sin(angle));
-            float windwardImpact = saturate(dot(-radialDir, windDir) * 0.65f + 0.48f);
+            float windwardImpact = smoothstep(-0.12f, 0.82f, dot(-radialDir, windDir));
+            if (windwardImpact <= 0.05f)
+                return;
 
-            float ringDist = radius * (0.88f + 0.24f * SprayRand01(rng));
+            float ringDist = radius * (0.90f + 0.18f * SprayRand01(rng));
             float2 probeXZ = em.posAndRadius.xz + radialDir * ringDist;
 
             float3 localDisp;
@@ -282,45 +473,25 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
             float localFoam;
             SampleOceanCrestState(probeXZ, localDisp, localJ, localFoam);
 
-            // Surge-modulated breaking crash: bursts strongest when swell crest rises against windward rock
-            float surge = saturate((localDisp.y + 0.26f) * 1.55f + localFoam * 0.70f);
-            float burstGate = saturate((0.20f + 0.80f * surge) * (0.38f + 0.98f * windwardImpact));
-            if (SprayRand01(rng) > burstGate)
+            float surge = saturate((localDisp.y + 0.16f) * 1.75f + localFoam * 0.72f);
+            if (SprayRand01(rng) > windwardImpact * (0.22f + 0.88f * surge))
                 return;
 
-            bool highCrashPlume = (windwardImpact > 0.62f && SprayRand01(rng) < 0.38f * surge);
-            float3 spawnPos = float3(
-                probeXZ.x,
-                seaLevelY + max(localDisp.y, -0.12f) + (highCrashPlume ? 0.28f : 0.12f),
-                probeXZ.y);
-
-            float impactBoost = 0.60f + 0.85f * windwardImpact;
-            float outSpeed = (1.05f + 1.85f * SprayRand01(rng)) * (0.62f + 0.52f * surge) * impactBoost;
-            float upSpeed = highCrashPlume
-                ? (2.9f + 2.4f * SprayRand01(rng)) * (0.65f + 0.55f * surge) * impactBoost
-                : (1.45f + 2.10f * SprayRand01(rng)) * (0.55f + 0.55f * surge) * impactBoost;
-
-            // Wind carries breaking reef mist slightly upslope & over the surf zone
-            float3 spawnVel = float3(radialDir.x * outSpeed, upSpeed, radialDir.y * outSpeed)
-                + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (highCrashPlume ? 0.36f : 0.24f));
-
-            float pSize = baseSize * (highCrashPlume ? (0.95f + 1.15f * SprayRand01(rng)) : (0.78f + 0.88f * SprayRand01(rng)));
-            float pLife = lerp(lifeMin * 0.82f, lifeMax * (highCrashPlume ? 1.12f : 0.92f), SprayRand01(rng));
-            float pOpacity = highCrashPlume ? 0.82f : 0.74f;
-            SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_REEF, pOpacity, highCrashPlume ? 2.25f : 1.80f, rng);
+            float3 originPos = float3(probeXZ.x, seaLevelY + max(localDisp.y, -0.08f) + 0.16f, probeXZ.y);
+            EmitReefCoherentFanBurst(originPos, radialDir, windDir, windSpeed, windwardImpact, surge, baseSize, lifeMin, lifeMax, rng);
         }
         return;
     }
 
     // -----------------------------------------------------------------
-    // Source B1 (Threads 256..511): 2D JFA Distance-Field Snap-to-Shore Wave-on-Rock Crash Plumes!
+    // Source B1 (Threads 256..511): 2D JFA Distance-Field Snap-to-Shore Coherent Wave-on-Rock Fan Bursts!
     //   Projects random sea probes directly onto the nearest coastline/rock waterline in 1 JFA step
-    //   (p_shore = p - n_shore * (shoreDist - 0.30m)), boosting rock-impact hit rate from ~0.15% to >85%
-    //   automatically for EVERY rock/cliff/reef in the scene with ZERO manual emitters!
+    //   (p_shore = p - n_shore * (shoreDist - 0.28m)), then strictly gates by windward impact & swell surge
+    //   to erupt sculpted multi-layer water sheets + ballistic droplet fans with ZERO leeward smoke dots!
     // -----------------------------------------------------------------
     if (tid >= 256u && tid < 512u)
     {
-        if (_SprayShoreFieldParams.w <= 0.5f || _SprayRates.z <= 1e-3f)
+        if (!hasShoreField || _SprayRates.z <= 1e-3f)
             return;
 
         float jfaRange = min(max(_SprayCameraAndRange.w, 16.0f), 78.0f);
@@ -351,62 +522,42 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
             return;
 
         float4 sfSnap = _SprayShoreFieldMap.SampleLevel(sampler_LinearClamp, uvSnap, 0.0f);
-        if (sfSnap.x > 1.85f)
+        if (sfSnap.x > 1.65f)
             return;
 
         float2 nOut = sfSnap.zw;
         float nOutLen = length(nOut);
         nOut = (nOutLen > 1e-3f) ? (nOut / nOutLen) : n0;
 
+        // Strict windward exposure gate: eliminates stray gray smoke dots on calm leeward cliff backs!
+        float windwardDot = dot(-nOut, windDir);
+        float windwardImpact = smoothstep(-0.15f, 0.85f, windwardDot);
+        if (windwardImpact <= 0.04f)
+            return;
+
         float3 rockDisp;
         float rockJ;
         float rockFoam;
         SampleOceanCrestState(shoreXZ, rockDisp, rockJ, rockFoam);
 
-        float windwardImpact = saturate(dot(-nOut, windDir) * 0.72f + 0.36f);
-        float crestSurge = saturate((rockDisp.y + 0.18f) * 1.75f + rockFoam * 0.65f);
-        // Stronger bursts on wave-battered steep windward rocks when swell crests surge in
-        float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 2.85f
-            * (0.28f + 1.25f * windwardImpact)
-            * (0.30f + 0.95f * crestSurge));
+        // Swell-surge gate: fire explosive bursts when real swell crests & surf foam surge against the rock
+        float crestSurge = saturate((rockDisp.y + 0.14f) * 1.85f + rockFoam * 0.75f);
+        if (crestSurge <= 0.12f)
+            return;
+
+        // Tuned burst trigger rate (each trigger writes a coherent 9..11 particle 3-layer fan burst)
+        float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 0.95f
+            * (0.04f + 1.15f * windwardImpact)
+            * (0.14f + 1.05f * crestSurge));
         if (SprayRand01(rng) > crashProb)
             return;
 
-        bool isHeavyColumn = (SprayRand01(rng) < 0.64f);
-        float impactBoost = 0.72f + 0.95f * windwardImpact;
-        float surgeBoost = 0.70f + 0.65f * crestSurge;
-        float2 tangentXZ = float2(-nOut.y, nOut.x);
-        float lateralJitter = (SprayRand01(rng) - 0.5f) * 1.35f;
+        float3 originPos = float3(
+            shoreXZ.x + nOut.x * (0.10f * SprayRand01(rng)),
+            seaLevelY + max(rockDisp.y, -0.08f) + 0.18f,
+            shoreXZ.y + nOut.y * (0.10f * SprayRand01(rng)));
 
-        float upSpeed = isHeavyColumn
-            ? (3.2f + 3.4f * SprayRand01(rng)) * impactBoost * surgeBoost
-            : (2.3f + 2.5f * SprayRand01(rng)) * impactBoost * surgeBoost;
-        float outSpeed = isHeavyColumn
-            ? (0.95f + 1.65f * SprayRand01(rng)) * impactBoost
-            : (0.55f + 1.15f * SprayRand01(rng)) * impactBoost;
-
-        float3 spawnPos = float3(
-            shoreXZ.x + nOut.x * (0.12f * SprayRand01(rng)),
-            seaLevelY + max(rockDisp.y, -0.10f) + (isHeavyColumn ? 0.24f : 0.42f),
-            shoreXZ.y + nOut.y * (0.12f * SprayRand01(rng)));
-
-        // Wind whips lighter mist crowns slightly up & over the rock crest while dense plumes burst steeply upward
-        float3 spawnVel = float3(nOut.x * outSpeed + tangentXZ.x * lateralJitter, upSpeed, nOut.y * outSpeed + tangentXZ.y * lateralJitter)
-            + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (isHeavyColumn ? 0.22f : 0.42f));
-
-        float pSize = baseSize * (isHeavyColumn ? (0.85f + 0.92f * SprayRand01(rng)) : (1.30f + 1.25f * SprayRand01(rng)));
-        float pLife = lerp(lifeMin * (isHeavyColumn ? 0.78f : 1.00f), lifeMax * (isHeavyColumn ? 1.05f : 1.30f), SprayRand01(rng));
-        float pOpacity = isHeavyColumn ? 0.94f : 0.70f;
-        float pExpand = isHeavyColumn ? 1.95f : 2.65f;
-        SpawnSprayParticle(spawnPos, spawnVel, pSize, pLife, SPRAY_KIND_REEF, pOpacity, pExpand, rng);
-
-        // Cohesive twin-droplet burst on peak windward wave slams for rich sculpted 3D splash columns
-        if (windwardImpact > 0.55f && crestSurge > 0.45f)
-        {
-            float3 twinPos = spawnPos + float3(tangentXZ.x * (SprayRand01(rng) - 0.5f) * 0.65f, 0.22f * SprayRand01(rng), tangentXZ.y * (SprayRand01(rng) - 0.5f) * 0.65f);
-            float3 twinVel = spawnVel * float3(0.75f, 0.82f + 0.35f * SprayRand01(rng), 0.75f);
-            SpawnSprayParticle(twinPos, twinVel, pSize * 1.18f, pLife * 0.92f, SPRAY_KIND_REEF, 0.78f, 2.35f, rng);
-        }
+        EmitReefCoherentFanBurst(originPos, nOut, windDir, windSpeed, windwardImpact, crestSurge, baseSize, lifeMin, lifeMax, rng);
         return;
     }
 
@@ -426,68 +577,81 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
 
     float3 surfPosWS = float3(probeXZ.x + dispWS.x, seaLevelY + dispWS.y, probeXZ.y + dispWS.z);
 
-    // Check GlobalSDF Reef Crash first when GlobalSDF is active in the scene
-    if (_SprayRates.w > 0.5f && _SprayRates.z > 1e-3f && dist < 65.0f)
+    // GlobalSDF Reef Crash fallback (only when 2D JFA ShoreField is unavailable, avoiding double-emission)
+    if (!hasShoreField && _SprayRates.w > 0.5f && _SprayRates.z > 1e-3f && dist < 65.0f)
     {
         float sdfDist = 0.0f;
         uint sdfLevel = 0u;
         float3 sdfProbe = float3(surfPosWS.x, seaLevelY + 0.18f, surfPosWS.z);
         if (VividGlobalSdfTrySample(sdfProbe, sdfDist, sdfLevel))
         {
-            if (sdfDist > 0.02f && sdfDist < 1.45f && dispWS.y > -0.12f)
+            if (sdfDist > 0.02f && sdfDist < 1.45f && dispWS.y > -0.10f)
             {
-                // Estimate outward rock normal from GlobalSDF gradient for windward wave-slam coupling
                 float dX = sdfDist, dZ = sdfDist;
                 uint tmpLvl = 0u;
                 VividGlobalSdfTrySample(sdfProbe + float3(0.35f, 0.0f, 0.0f), dX, tmpLvl);
                 VividGlobalSdfTrySample(sdfProbe + float3(0.0f, 0.0f, 0.35f), dZ, tmpLvl);
                 float2 outXZ = normalize(float2(dX - sdfDist, dZ - sdfDist) + float2(1e-4f, 0.0f));
 
-                float windwardImpact = saturate(dot(-outXZ, windDir) * 0.65f + 0.48f);
-                float swellSurge = saturate((dispWS.y + 0.22f) * 1.45f + foam * 0.55f);
-                float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 2.55f
+                float windwardImpact = smoothstep(-0.15f, 0.85f, dot(-outXZ, windDir));
+                float swellSurge = saturate((dispWS.y + 0.16f) * 1.65f + foam * 0.65f);
+                float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 0.68f
                     * saturate(1.0f - sdfDist / 1.45f)
-                    * (0.38f + 0.95f * windwardImpact)
-                    * (0.45f + 0.55f * swellSurge));
-                if (SprayRand01(rng) <= crashProb)
+                    * windwardImpact
+                    * (0.20f + 0.85f * swellSurge));
+                if (windwardImpact > 0.05f && SprayRand01(rng) <= crashProb)
                 {
-                    float impactBoost = 0.62f + 0.78f * windwardImpact;
-                    float upSpeed = (2.2f + 3.4f * SprayRand01(rng)) * impactBoost;
-                    float outSpeed = (1.25f + 1.95f * SprayRand01(rng)) * impactBoost;
-                    float3 velWS = float3(outXZ.x * outSpeed, upSpeed, outXZ.y * outSpeed)
-                        + float3(windDir.x, 0.0f, windDir.y) * (windSpeed * 0.30f);
-                    float pSize = baseSize * (1.0f + 1.05f * SprayRand01(rng));
-                    float pLife = lerp(lifeMin, lifeMax * 1.12f, SprayRand01(rng));
-                    SpawnSprayParticle(surfPosWS + float3(0.0f, 0.20f, 0.0f), velWS, pSize, pLife, SPRAY_KIND_REEF, 0.85f, 2.35f, rng);
+                    EmitReefCoherentFanBurst(surfPosWS + float3(0.0f, 0.16f, 0.0f), outXZ, windDir, windSpeed, windwardImpact, swellSurge, baseSize, lifeMin, lifeMax, rng);
                     return;
                 }
             }
         }
     }
 
-    // Strict Jacobian-gated FFT Breaking Wave Crest Spindrift (calm non-folding swells emit zero spindrift)
+    // Strict Jacobian-gated FFT Breaking Wave Crest Spindrift (coherent crest-ripper burst!)
     float crestRate = _SprayRates.x * globalIntensity;
     if (crestRate <= 1e-3f)
         return;
 
     float jThresh = _SprayOceanParams.w;
     float foldStrength = saturate((jThresh - jacobian) / max(abs(jThresh) + 0.35f, 0.35f));
-    float crestEnergy = max(foldStrength, saturate((foam - 0.32f) * 1.35f))
-                      * saturate((dispWS.y + 0.02f) * 1.45f + 0.25f);
+    float crestEnergy = max(foldStrength, saturate((foam - 0.30f) * 1.45f))
+                      * saturate((dispWS.y + 0.04f) * 1.45f + 0.25f);
     if (crestEnergy <= 0.14f)
         return;
 
-    float windFactor = saturate((windSpeed - 2.0f) * 0.10f + 0.35f);
-    float spawnProb = saturate(crestEnergy * windFactor * crestRate * dt * 1.85f);
+    float stormWindBoost = 1.0f + saturate((windSpeed - 13.0f) / 10.0f) * 1.35f;
+    float windFactor = saturate((windSpeed - 2.5f) * 0.10f + 0.32f) * stormWindBoost;
+    float spawnProb = saturate(crestEnergy * windFactor * crestRate * dt * 0.62f);
     if (SprayRand01(rng) > spawnProb)
         return;
 
-    float3 spinVel = float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (0.42f + 0.32f * SprayRand01(rng)))
-        + float3((SprayRand01(rng) - 0.5f) * 1.4f, 1.35f + 2.15f * crestEnergy * SprayRand01(rng), (SprayRand01(rng) - 0.5f) * 1.4f);
+    float3 crestOrigin = surfPosWS + float3(0.0f, 0.14f, 0.0f);
+    float2 crestTangent = float2(-windDir.y, windDir.x);
 
-    float pSize = baseSize * (0.95f + 1.15f * SprayRand01(rng));
-    float pLife = lerp(lifeMin, lifeMax, SprayRand01(rng));
-    SpawnSprayParticle(surfPosWS + float3(0.0f, 0.15f, 0.0f), spinVel, pSize, pLife, SPRAY_KIND_CREST, 0.62f, 2.8f, rng);
+    // 1. Low wind-sheared breaking lip sheet
+    float3 sheetVel = float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (0.38f + 0.24f * SprayRand01(rng)))
+        + float3(crestTangent.x * (SprayRand01(rng) - 0.5f) * 1.1f, 1.15f + 1.45f * crestEnergy * SprayRand01(rng), crestTangent.y * (SprayRand01(rng) - 0.5f) * 1.1f);
+    SpawnSprayParticle(crestOrigin, sheetVel, baseSize * (1.20f + 0.90f * SprayRand01(rng)), lerp(lifeMin * 0.62f, lifeMax * 0.74f, SprayRand01(rng)), SPRAY_KIND_CREST, SPRAY_LAYER_SHEET, 0.72f, 2.05f, rng);
+
+    // 2. 3 wind-whipped spindrift droplet cones racing downwind off the curling crest
+    [unroll]
+    for (int c = 0; c < 3; c++)
+    {
+        float off = ((float)c - 1.0f) * 0.55f + (SprayRand01(rng) - 0.5f) * 0.35f;
+        float3 dPos = crestOrigin + float3(crestTangent.x * off, 0.08f * SprayRand01(rng), crestTangent.y * off);
+        float3 dVel = float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (0.48f + 0.32f * SprayRand01(rng)))
+            + float3(crestTangent.x * off * 1.0f, 1.25f + 1.75f * crestEnergy * SprayRand01(rng), crestTangent.y * off * 1.0f);
+        SpawnSprayParticle(dPos, dVel, baseSize * (0.50f + 0.38f * SprayRand01(rng)), lerp(lifeMin * 0.48f, lifeMax * 0.58f, SprayRand01(rng)), SPRAY_KIND_CREST, SPRAY_LAYER_DROPLET, 0.88f, 1.25f, rng);
+    }
+
+    // 3. Gossamer wind-sheared spindrift mist ribbon
+    if (SprayRand01(rng) < 0.85f)
+    {
+        float3 mVel = float3(windDir.x, 0.0f, windDir.y) * (windSpeed * (0.46f + 0.30f * SprayRand01(rng)))
+            + float3((SprayRand01(rng) - 0.5f) * 1.4f, 0.85f + 1.05f * crestEnergy * SprayRand01(rng), (SprayRand01(rng) - 0.5f) * 1.4f);
+        SpawnSprayParticle(crestOrigin + float3(0.0f, 0.18f, 0.0f), mVel, baseSize * (1.65f + 1.25f * SprayRand01(rng)), lerp(lifeMin * 0.90f, lifeMax * 1.10f, SprayRand01(rng)), SPRAY_KIND_CREST, SPRAY_LAYER_MIST, 0.32f, 2.80f, rng);
+    }
 }
 
 [numthreads(64, 1, 1)]
@@ -518,27 +682,34 @@ void SimulateAndCompactOceanSprayCS(uint3 id : SV_DispatchThreadID)
 
     float3 pos = p.posAndAge.xyz;
     float3 vel = p.velAndMaxAge.xyz;
-    float kind = p.sizeSeedKind.z;
+
+    float sourceKind;
+    float visualLayer;
+    UnpackSprayKindLayer(p.sizeSeedKind.z, sourceKind, visualLayer);
 
     // Aerodynamic coupling to VividWindSystem global wind + 3D gust turbulence
     float2 windDir = _SprayWindAndDrag.xy;
     float windSpeed = _SprayWindAndDrag.z;
     float airDrag = max(_SprayWindAndDrag.w, 0.05f);
 
+    float turbScale = (visualLayer > 1.5f) ? 1.15f : ((visualLayer > 0.5f) ? 0.35f : 0.65f);
     float3 windVel = float3(windDir.x * windSpeed, 0.15f * windSpeed * 0.12f, windDir.y * windSpeed)
-        + SprayWindTurbulence(pos, simTime) * (0.35f + 0.12f * windSpeed);
+        + SprayWindTurbulence(pos, simTime) * ((0.35f + 0.12f * windSpeed) * turbScale);
 
-    // Finer mist (crest spindrift) experiences stronger wind drag & gentler gravity than heavy bow splash droplets
-    float kindDrag = (kind < 0.5f) ? (airDrag * 1.35f) : ((kind < 1.5f) ? (airDrag * 0.85f) : (airDrag * 1.05f));
-    float kindGravity = (kind < 0.5f) ? (gravity * 0.52f) : ((kind < 1.5f) ? (gravity * 0.88f) : (gravity * 0.72f));
+    // Layer-specific physics:
+    //   Layer 1 (Ballistic Droplets): heavy snappy gravity + low air drag -> crisp parabolic liquid arcs!
+    //   Layer 0 (Splash Sheets):      stronger gravity so crashing water plumes erupt & collapse back into the surf!
+    //   Layer 2 (Sea-Mist Veil):      gentle buoyancy-like low gravity + high wind drag -> airy wind-sheared haze
+    float layerDrag = (visualLayer < 0.5f) ? 0.78f : ((visualLayer < 1.5f) ? 0.36f : 1.55f);
+    float layerGrav = (visualLayer < 0.5f) ? 1.08f : ((visualLayer < 1.5f) ? 1.28f : 0.34f);
+    float kindDragMod = (sourceKind < 0.5f) ? 1.18f : ((sourceKind < 1.5f) ? 0.90f : 1.0f);
 
-    vel += (windVel - vel) * saturate(kindDrag * dt);
-    vel.y -= kindGravity * dt;
+    vel += (windVel - vel) * saturate(airDrag * layerDrag * kindDragMod * dt);
+    vel.y -= (gravity * layerGrav) * dt;
     pos += vel * dt;
 
-    // 3D GlobalSDF rock-wall collision bounce for coastal reef crash spray (prevents particles penetrating into rocks
-    // and deflects crashing water upward & outward along steep cliff faces!)
-    if (_SprayRates.w > 0.5f && kind >= 1.5f)
+    // 3D GlobalSDF rock-wall collision bounce for coastal reef crash spray
+    if (_SprayRates.w > 0.5f && sourceKind >= 1.5f)
     {
         float sdfD = 0.0f;
         uint sdfLvl = 0u;
@@ -565,8 +736,12 @@ void SimulateAndCompactOceanSprayCS(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // Recycle particles that plunge cleanly back beneath the ocean trough
-    if (pos.y < seaLevelY - 0.85f && age > 0.18f)
+    // Live displaced wave-surface re-entry culling (1-step Trochoidal chop-compensated FFT surface Y):
+    //   - Recycles falling droplets/sheets cleanly when plunging back into towering +3m storm crests
+    //   - Allows particles to arc all the way down into deep -2.5m storm wave troughs without mid-air popping
+    float liveWaveY = EvaluateLiveWaveSurfaceY(pos.xz, seaLevelY);
+    float reEntryMargin = (visualLayer > 1.5f) ? 0.34f : ((visualLayer < 0.5f) ? 0.16f : 0.08f);
+    if (pos.y < liveWaveY - reEntryMargin && age > 0.14f)
     {
         p.posAndAge.w = -1.0f;
         _SprayParticles[idx] = p;
@@ -582,4 +757,229 @@ void SimulateAndCompactOceanSprayCS(uint3 id : SV_DispatchThreadID)
     InterlockedAdd(_SprayIndirectArgs[1], 1u, aliveSlot);
     if (aliveSlot < _SprayCounts.x)
         _SprayAliveIndices[aliveSlot] = idx;
+}
+
+// =========================================================================
+// Kernel 4: One-Time Startup GPU Bake of 512x512 (2x2) Procedural Splash Atlas
+//   Eliminates square value-noise artifacts & circular cotton-ball puffs completely!
+//   Tile Layout (256x256 per tile, 16px zero-padded border for clean mipmaps):
+//     R = Directional torn liquid splash fan with branching ligaments & rupture cavities
+//     G = High-frequency discrete satellite water droplets & crown pearls
+//     B = Multi-scale organic Voronoi/gradient threshold-erosion dissolve field
+//     A = Liquid-sheet thickness/relief height map (for micro-normal derivation)
+// =========================================================================
+
+float2 AtlasHash22(float2 p, float seed)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f) + seed * 0.1731f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+// True 2D Gradient Noise (Perlin-style unit gradients -> zero square lattice artifacts!)
+float AtlasGradNoise(float2 p, float seed)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f); // C2 quintic curve
+
+    float2 ga = AtlasHash22(i + float2(0.0f, 0.0f), seed) * 2.0f - 1.0f;
+    float2 gb = AtlasHash22(i + float2(1.0f, 0.0f), seed) * 2.0f - 1.0f;
+    float2 gc = AtlasHash22(i + float2(0.0f, 1.0f), seed) * 2.0f - 1.0f;
+    float2 gd = AtlasHash22(i + float2(1.0f, 1.0f), seed) * 2.0f - 1.0f;
+
+    ga = normalize(ga + 1e-4f);
+    gb = normalize(gb + 1e-4f);
+    gc = normalize(gc + 1e-4f);
+    gd = normalize(gd + 1e-4f);
+
+    float va = dot(ga, f - float2(0.0f, 0.0f));
+    float vb = dot(gb, f - float2(1.0f, 0.0f));
+    float vc = dot(gc, f - float2(0.0f, 1.0f));
+    float vd = dot(gd, f - float2(1.0f, 1.0f));
+
+    return lerp(lerp(va, vb, u.x), lerp(vc, vd, u.x), u.y) * 0.7071f + 0.5f;
+}
+
+float AtlasFbm(float2 p, float seed)
+{
+    const float2x2 rot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+    float sum = 0.0f;
+    float amp = 0.50f;
+    [unroll]
+    for (int i = 0; i < 5; i++)
+    {
+        sum += AtlasGradNoise(p, seed + (float)i * 3.17f) * amp;
+        p = mul(rot, p) * 2.04f + float2(1.7f, 2.3f);
+        amp *= 0.50f;
+    }
+    return saturate(sum);
+}
+
+// 2D Voronoi returning (F1 = dist to nearest bubble center, F2 - F1 = thin liquid web wall)
+float2 AtlasVoronoi(float2 p, float seed)
+{
+    float2 n = floor(p);
+    float2 f = frac(p);
+    float f1 = 8.0f;
+    float f2 = 8.0f;
+
+    [unroll]
+    for (int j = -1; j <= 1; j++)
+    {
+        [unroll]
+        for (int i = -1; i <= 1; i++)
+        {
+            float2 g = float2((float)i, (float)j);
+            float2 o = AtlasHash22(n + g, seed);
+            float2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < f1)
+            {
+                f2 = f1;
+                f1 = d;
+            }
+            else if (d < f2)
+            {
+                f2 = d;
+            }
+        }
+    }
+    return float2(sqrt(f1), sqrt(f2) - sqrt(f1));
+}
+
+[numthreads(8, 8, 1)]
+void BakeOceanSprayAtlasCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint atlasSize = 512u;
+    if (id.x >= atlasSize || id.y >= atlasSize)
+        return;
+
+    const uint tileSize = 256u;
+    uint tileX = id.x / tileSize;
+    uint tileY = id.y / tileSize;
+    uint tileIdx = tileY * 2u + tileX;
+    float tileSeed = (float)tileIdx * 13.73f + 4.19f;
+
+    // Local tile UV in [0, 1], with origin at bottom-center (0.5, 0.22) and exploding crown toward +Y
+    float2 uv = (float2(id.x % tileSize, id.y % tileSize) + 0.5f) / (float)tileSize;
+
+    // Strict zero-padding border (outer 7% = ~18 px per 256px tile) so mipmaps never bleed across tiles!
+    float edgeDist = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y));
+    float borderSafe = smoothstep(0.045f, 0.115f, edgeDist);
+    if (borderSafe <= 1e-4f)
+    {
+        _SprayAtlasOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    // Distinct asymmetric plume silhouettes per tile (0=tall narrow spout, 1=wide skewed fan, 2=twin-tongue splash, 3=airy lacy curtain)
+    float2 originOffsets[4] = {
+        float2(0.50f, 0.22f),
+        float2(0.45f, 0.28f),
+        float2(0.53f, 0.25f),
+        float2(0.48f, 0.32f)
+    };
+    float2 aspectScales[4] = {
+        float2(1.32f, 0.82f),
+        float2(0.92f, 1.04f),
+        float2(1.06f, 0.90f),
+        float2(0.98f, 0.96f)
+    };
+    float skewAngles[4] = { 0.04f, -0.26f, 0.18f, -0.10f };
+
+    float2 origin = originOffsets[tileIdx];
+    float2 rel = uv - origin;
+    // Apply per-tile organic skew so the 4 variants read completely distinct
+    float sk = skewAngles[tileIdx];
+    rel = float2(rel.x + rel.y * sk, rel.y);
+
+    // Rich domain curl-warp so liquid filaments & mist wisps curve naturally
+    float2 warp = float2(
+        AtlasFbm(uv * 4.6f + float2(1.3f, 0.7f), tileSeed + 1.1f) - 0.5f,
+        AtlasFbm(uv * 4.6f + float2(5.9f, 3.2f), tileSeed + 2.7f) - 0.5f);
+    float2 fineWarp = float2(
+        AtlasFbm(uv * 10.5f + float2(2.1f, 8.3f), tileSeed + 5.5f) - 0.5f,
+        AtlasFbm(uv * 10.5f + float2(7.4f, 1.9f), tileSeed + 6.9f) - 0.5f);
+    float2 warpedRel = rel + warp * float2(0.14f, 0.16f) + fineWarp * 0.045f;
+
+    float rad = length(warpedRel * aspectScales[tileIdx]);
+    float ang = atan2(warpedRel.x, max(warpedRel.y, -0.32f));
+
+    // Fan angular envelope: broad upward burst crown, softly feathered base
+    float fanEnvelope = smoothstep(2.05f, 0.68f, abs(ang));
+
+    // Asymmetric irregular breaking water tongues (not symmetric maple-leaf petals!)
+    float angWarp = (AtlasFbm(float2(ang * 1.9f, rad * 3.6f), tileSeed + 4.3f) - 0.5f) * 1.65f;
+    float fingers = 0.48f
+        + 0.28f * sin(ang * (4.0f + (float)tileIdx * 0.9f) + angWarp + tileSeed)
+        + 0.24f * cos(ang * (8.5f + (float)tileIdx * 1.3f) - angWarp * 1.5f + tileSeed * 2.1f);
+    fingers = saturate(fingers);
+
+    // Soft aerated radial density gradient (never saturates entire interior into a flat opaque sticker!)
+    float maxReach = lerp(0.24f, 0.62f, fanEnvelope) * (0.62f + 0.52f * fingers);
+    float radialBody = pow(smoothstep(maxReach, maxReach * 0.06f, rad), 1.35f);
+
+    // Deep multi-scale Voronoi rupture cavities penetrating right through the core -> frothy lacy foam!
+    float2 polarCoord = float2(ang * 2.4f, rad * 6.8f) + warp * 1.6f;
+    float2 vorCoarse = AtlasVoronoi(polarCoord * 1.25f, tileSeed + 7.1f);
+    float2 vorFine = AtlasVoronoi(uv * 12.5f + warp * 2.2f, tileSeed + 11.3f);
+
+    float coarseWeb = 1.0f - smoothstep(0.02f, 0.26f, vorCoarse.y);
+    float fineWeb = 1.0f - smoothstep(0.02f, 0.24f, vorFine.y);
+    float innerCoreMist = pow(smoothstep(0.26f, 0.02f, rad), 1.8f) * fanEnvelope * 0.28f;
+
+    // Perforated frothy texture across ENTIRE sheet (feathered, aerated, organic!)
+    float tearMix = smoothstep(0.03f, 0.42f, rad);
+    float cavities = lerp(0.75f, saturate(coarseWeb * 0.68f + fineWeb * 0.56f + 0.14f), tearMix * 0.88f);
+
+    float detailFbm = AtlasFbm(uv * 7.8f + warp * 1.8f, tileSeed + 15.7f);
+    float fineMistFbm = AtlasFbm(uv * 16.0f - fineWarp * 2.4f, tileSeed + 19.3f);
+
+    // Combine airy mist gradient + frothy torn ligaments with NO hard binary cutoff!
+    float aeratedDensity = radialBody * cavities * (0.38f + 0.72f * detailFbm) * (0.68f + 0.48f * fineMistFbm) + innerCoreMist * detailFbm;
+    float sheetMask = saturate(smoothstep(0.03f, 0.88f, aeratedDensity * 1.22f) * borderSafe);
+
+    // G: Crisp high-frequency satellite water droplets & pearls shooting off the crown tips!
+    float droplets = 0.0f;
+    // Two cellular pearl layers concentrated in the halo & outer fingers
+    float haloZone = smoothstep(0.68f, 0.22f, rad) * smoothstep(0.08f, 0.24f, rad) * smoothstep(2.10f, 0.65f, abs(ang));
+    [unroll]
+    for (int dl = 0; dl < 2; dl++)
+    {
+        float scale = (dl == 0) ? 16.0f : 28.0f;
+        float2 pCell = uv * scale;
+        float2 n = floor(pCell);
+        float2 f = frac(pCell);
+        float2 randPos = AtlasHash22(n, tileSeed + 23.0f + (float)dl * 9.7f);
+        float2 randMeta = AtlasHash22(n + 19.3f, tileSeed + 31.0f + (float)dl * 5.3f);
+
+        // Only populate ~42% of cells so droplets are discrete sparkling pearls, not wallpaper!
+        if (randMeta.x < 0.44f)
+        {
+            float2 cellOffset = f - (0.22f + 0.56f * randPos);
+            // Slightly elongate droplets radially away from origin!
+            float2 radDir = normalize(rel + float2(1e-4f, 1e-4f));
+            float along = dot(cellOffset, radDir);
+            float across = dot(cellOffset, float2(-radDir.y, radDir.x));
+            float dropR = lerp(0.11f, 0.23f, randMeta.y);
+            float dEllip = length(float2(across, along * 0.62f));
+            float bead = 1.0f - smoothstep(dropR * 0.45f, dropR, dEllip);
+            droplets = max(droplets, bead * saturate(haloZone * 1.45f + sheetMask * 0.65f));
+        }
+    }
+    droplets *= borderSafe;
+
+    // B: Organic multi-scale threshold-erosion field (higher in core ligaments, lower in thin films -> tears gracefully over age!)
+    float erosionField = saturate(
+        detailFbm * 0.45f
+        + coarseWeb * 0.30f
+        + fineWeb * 0.18f
+        + innerCoreMist * 0.35f
+        + droplets * 0.26f);
+
+    // A: Liquid thickness/relief height map (smoothly sculpted aerated density + ligament ridges + pearls)
+    float reliefHeight = saturate((sheetMask * (0.40f + 0.60f * detailFbm) + innerCoreMist * 0.35f + droplets * 0.45f) * borderSafe);
+
+    _SprayAtlasOut[id.xy] = float4(sheetMask, droplets, erosionField, reliefHeight);
 }

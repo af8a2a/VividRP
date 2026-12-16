@@ -4,6 +4,7 @@ using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.VirtualShadowMap;
 
 namespace VividRP.Runtime
 {
@@ -22,6 +23,7 @@ namespace VividRP.Runtime
     {
         public const int MaxParticles = 16384;
         public const int MaxEmitters = 16;
+        public const int SplashAtlasSize = 512;
 
         private const int ParticleStrideBytes = 64; // 4 x float4 (OceanSprayParticle)
         private const int EmitThreadGroups = 16;    // 16 * 64 = 1024 probe threads
@@ -50,6 +52,7 @@ namespace VividRP.Runtime
         private static readonly int OceanDerivId = Shader.PropertyToID("_SprayOceanDerivatives");
         private static readonly int ShoreFieldMapId = Shader.PropertyToID("_SprayShoreFieldMap");
         private static readonly int ShoreFieldParamsId = Shader.PropertyToID("_SprayShoreFieldParams");
+        private static readonly int SplashAtlasOutId = Shader.PropertyToID("_SprayAtlasOut");
 
         private static readonly int CountsId = Shader.PropertyToID("_SprayCounts");
         private static readonly int SimParamsId = Shader.PropertyToID("_SpraySimParams");
@@ -72,10 +75,13 @@ namespace VividRP.Runtime
 
         // Render shader property IDs
         private static readonly int SceneDepthId = Shader.PropertyToID("_SpraySceneDepth");
+        private static readonly int DirShadowId = Shader.PropertyToID("_SprayDirShadow");
         private static readonly int RenderViewportId = Shader.PropertyToID("_SprayRenderViewport");
         private static readonly int SunDirAndElevId = Shader.PropertyToID("_SpraySunDirAndElev");
         private static readonly int SunRadianceId = Shader.PropertyToID("_SpraySunRadiance");
         private static readonly int AmbientAndTintId = Shader.PropertyToID("_SprayAmbientAndTint");
+        private static readonly int ClimateParamsId = Shader.PropertyToID("_SprayClimateParams");
+        private static readonly int SplashAtlasId = Shader.PropertyToID("_SprayAtlasTex");
 
         private static readonly VividOceanSprayEmitterGpuData[] s_EmitterScratch = new VividOceanSprayEmitterGpuData[MaxEmitters];
         private static readonly int[] s_CountsIntScratch = new int[4];
@@ -106,6 +112,7 @@ namespace VividRP.Runtime
             public Vector4 SunDirAndElev;
             public Vector4 SunRadiance;
             public Vector4 AmbientAndTint;
+            public Vector4 ClimateParams;
         }
 
         private sealed class SpraySimPassData
@@ -127,6 +134,7 @@ namespace VividRP.Runtime
             public BufferHandle Emitters;
             public TextureHandle OceanDisp;
             public TextureHandle OceanDeriv;
+            public TextureHandle FallbackOceanArray;
             public TextureHandle SdfNear;
             public TextureHandle SdfMid;
             public TextureHandle SdfFar;
@@ -138,12 +146,17 @@ namespace VividRP.Runtime
 
         private sealed class SprayRenderPassData
         {
+            public ComputeShader Compute;
+            public int BakeAtlasKernel;
             public Material Material;
             public PendingSprayJob Job;
+            public VividShadowData ShadowData;
+            public bool HasDirShadow;
             public int Width;
             public int Height;
             public TextureHandle ColorTarget;
             public TextureHandle SceneDepth;
+            public TextureHandle DirShadow;
             public BufferHandle Particles;
             public BufferHandle AliveIndices;
             public BufferHandle IndirectArgs;
@@ -157,6 +170,7 @@ namespace VividRP.Runtime
         private static int s_ResetArgsKernel = -1;
         private static int s_EmitKernel = -1;
         private static int s_SimCompactKernel = -1;
+        private static int s_BakeAtlasKernel = -1;
 
         private static Material s_Material;
         private static MaterialPropertyBlock s_Mpb;
@@ -171,8 +185,12 @@ namespace VividRP.Runtime
         private static RTHandle s_FallbackSdf3DRTH;
         private static Texture2D s_FallbackShore2D;
         private static RTHandle s_FallbackShore2DRTH;
+        private static Texture2DArray s_FallbackOceanArray;
+        private static RTHandle s_FallbackOceanArrayRTH;
+        private static RenderTexture s_SplashAtlasRT;
 
         private static bool s_BuffersInitialized;
+        private static bool s_AtlasBaked;
         private static bool s_HasActiveSpray;
         private static bool s_HasPendingSimJob;
         private static bool s_LastUsedGlobalSdf;
@@ -191,6 +209,7 @@ namespace VividRP.Runtime
         public static int LastEmitterCount => s_PendingJob.EmitterCount;
         internal static bool HasPendingSimulateJob => s_HasPendingSimJob;
         internal static bool HasActiveRenderJob => s_HasActiveSpray && IsReady;
+        internal static RenderTexture SplashAtlasTexture => s_SplashAtlasRT;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -210,6 +229,7 @@ namespace VividRP.Runtime
                 s_ResetArgsKernel = s_Compute.HasKernel("ResetSprayIndirectArgsCS") ? s_Compute.FindKernel("ResetSprayIndirectArgsCS") : -1;
                 s_EmitKernel = s_Compute.HasKernel("EmitOceanSprayCS") ? s_Compute.FindKernel("EmitOceanSprayCS") : -1;
                 s_SimCompactKernel = s_Compute.HasKernel("SimulateAndCompactOceanSprayCS") ? s_Compute.FindKernel("SimulateAndCompactOceanSprayCS") : -1;
+                s_BakeAtlasKernel = s_Compute.HasKernel("BakeOceanSprayAtlasCS") ? s_Compute.FindKernel("BakeOceanSprayAtlasCS") : -1;
             }
 
             if (s_Material == null)
@@ -251,6 +271,22 @@ namespace VividRP.Runtime
                 CoreUtils.Destroy(s_FallbackShore2D);
                 s_FallbackShore2D = null;
             }
+            if (s_FallbackOceanArrayRTH != null)
+            {
+                s_FallbackOceanArrayRTH.Release();
+                s_FallbackOceanArrayRTH = null;
+            }
+            if (s_FallbackOceanArray != null)
+            {
+                CoreUtils.Destroy(s_FallbackOceanArray);
+                s_FallbackOceanArray = null;
+            }
+            if (s_SplashAtlasRT != null)
+            {
+                s_SplashAtlasRT.Release();
+                CoreUtils.Destroy(s_SplashAtlasRT);
+                s_SplashAtlasRT = null;
+            }
             if (s_Material != null)
             {
                 CoreUtils.Destroy(s_Material);
@@ -263,7 +299,9 @@ namespace VividRP.Runtime
             s_ResetArgsKernel = -1;
             s_EmitKernel = -1;
             s_SimCompactKernel = -1;
+            s_BakeAtlasKernel = -1;
             s_BuffersInitialized = false;
+            s_AtlasBaked = false;
             s_HasActiveSpray = false;
             s_HasPendingSimJob = false;
             s_LastUsedGlobalSdf = false;
@@ -350,19 +388,20 @@ namespace VividRP.Runtime
                     if (dl.directionWS.sqrMagnitude > 1e-4f)
                         sunDirWS = dl.directionWS.normalized;
                     sunColor = new Vector3(
-                        Mathf.Clamp(dl.color.x, 0.0f, 6.0f),
-                        Mathf.Clamp(dl.color.y, 0.0f, 6.0f),
-                        Mathf.Clamp(dl.color.z, 0.0f, 6.0f));
+                        Mathf.Clamp(dl.color.x, 0.0f, 8.5f),
+                        Mathf.Clamp(dl.color.y, 0.0f, 8.5f),
+                        Mathf.Clamp(dl.color.z, 0.0f, 8.5f));
                 }
             }
             else if (RenderSettings.sun != null)
             {
                 sunDirWS = (-RenderSettings.sun.transform.forward).normalized;
-                Color c = RenderSettings.sun.color.linear * Mathf.Clamp(RenderSettings.sun.intensity, 0.0f, 6.0f);
+                Color c = RenderSettings.sun.color.linear * Mathf.Clamp(RenderSettings.sun.intensity, 0.0f, 8.5f);
                 sunColor = new Vector3(c.r, c.g, c.b);
             }
 
-            float sunElev = Mathf.Clamp01(sunDirWS.y * 2.5f + 0.08f);
+            float sunElev = Mathf.Clamp01(sunDirWS.y * 4.2f + 0.18f);
+            ResolveDynamicAmbientAndClimate(camera, settings, sunDirWS, sunColor, out Vector3 ambientSky, out Vector4 climateParams);
             Vector3 camPos = camera != null ? camera.transform.position : Vector3.zero;
             Vector4 patchSizes = settings.cascadePatchSizes;
             patchSizes.x = Mathf.Max(patchSizes.x, 40.0f);
@@ -399,7 +438,8 @@ namespace VividRP.Runtime
                     Mathf.Clamp(settings.sprayGlobalIntensity, 0.0f, 3.0f)),
                 SunDirAndElev = new Vector4(sunDirWS.x, sunDirWS.y, sunDirWS.z, sunElev),
                 SunRadiance = new Vector4(sunColor.x, sunColor.y, sunColor.z, Mathf.Clamp(settings.sprayOpacity, 0.05f, 1.5f)),
-                AmbientAndTint = new Vector4(0.38f, 0.56f, 0.72f, 1.0f / Mathf.Clamp(settings.spraySoftDepthRange, 0.08f, 2.5f))
+                AmbientAndTint = new Vector4(ambientSky.x, ambientSky.y, ambientSky.z, 1.0f / Mathf.Clamp(settings.spraySoftDepthRange, 0.08f, 2.5f)),
+                ClimateParams = climateParams
             };
 
             s_HasActiveSpray = true;
@@ -427,6 +467,7 @@ namespace VividRP.Runtime
 
             TextureHandle fallbackSdfHandle = renderGraph.ImportTexture(s_FallbackSdf3DRTH);
             BufferHandle fallbackPagesHandle = renderGraph.ImportBuffer(s_FallbackSdfPagesBuffer);
+            TextureHandle fallbackOceanArrayHandle = renderGraph.ImportTexture(s_FallbackOceanArrayRTH);
 
             bool hasShoreField = VividOceanShoreFieldSystem.IsActive && VividOceanShoreFieldSystem.ShoreFieldRTHandle != null;
             TextureHandle shoreFieldHandle = hasShoreField
@@ -490,6 +531,7 @@ namespace VividRP.Runtime
             passData.Emitters = emittersHandle;
             passData.OceanDisp = oceanDispHandle;
             passData.OceanDeriv = oceanDerivHandle;
+            passData.FallbackOceanArray = fallbackOceanArrayHandle;
             passData.SdfNear = sdfNear;
             passData.SdfMid = sdfMid;
             passData.SdfFar = sdfFar;
@@ -507,6 +549,10 @@ namespace VividRP.Runtime
             {
                 builder.UseTexture(oceanDispHandle, AccessFlags.Read);
                 builder.UseTexture(oceanDerivHandle, AccessFlags.Read);
+            }
+            else
+            {
+                builder.UseTexture(fallbackOceanArrayHandle, AccessFlags.Read);
             }
             builder.UseTexture(sdfNear, AccessFlags.Read);
             if (hasGlobalSdf)
@@ -527,8 +573,10 @@ namespace VividRP.Runtime
 
         internal static void RecordRenderPass(
             RenderGraph renderGraph,
+            ContextContainer frameData,
             TextureHandle colorHandle,
             TextureHandle sceneDepthHandle,
+            TextureHandle dirShadowHandle,
             int width,
             int height)
         {
@@ -544,23 +592,53 @@ namespace VividRP.Runtime
             BufferHandle aliveHandle = renderGraph.ImportBuffer(s_AliveIndexBuffer);
             BufferHandle indirectArgsHandle = renderGraph.ImportBuffer(s_IndirectArgsBuffer);
 
+            VividShadowData shadowData = frameData != null && frameData.Contains<VividShadowData>()
+                ? frameData.Get<VividShadowData>()
+                : null;
+            bool hasVsmWorld = shadowData != null
+                && shadowData.virtualShadowMapRendered
+                && VirtualShadowMapPrototypeRuntime.IsSupportedOnCurrentPlatform()
+                && VirtualShadowMapPrototypeRuntime.EnsurePhysicalPageForBinding()
+                && VirtualShadowMapPrototypeRuntime.PhysicalPagePool != null
+                && VirtualShadowMapPrototypeRuntime.PageTable != null
+                && VirtualShadowMapPrototypeRuntime.PageTable.IsValid()
+                && VirtualShadowMapPrototypeRuntime.Projections.Buffer != null
+                && VirtualShadowMapPrototypeRuntime.Projections.Buffer.IsValid();
+            bool hasDirShadow = dirShadowHandle.IsValid();
+
             using var builder = renderGraph.AddUnsafePass<SprayRenderPassData>(
                 "Ocean.SprayRender",
                 out var passData,
                 s_RenderSampler);
 
+            passData.Compute = s_Compute;
+            passData.BakeAtlasKernel = s_BakeAtlasKernel;
             passData.Material = s_Material;
             passData.Job = s_PendingJob;
+            passData.ShadowData = shadowData;
+            passData.HasDirShadow = hasDirShadow;
             passData.Width = width;
             passData.Height = height;
             passData.ColorTarget = colorHandle;
             passData.SceneDepth = sceneDepthHandle;
+            passData.DirShadow = dirShadowHandle;
             passData.Particles = particlesHandle;
             passData.AliveIndices = aliveHandle;
             passData.IndirectArgs = indirectArgsHandle;
 
             builder.UseTexture(colorHandle, AccessFlags.ReadWrite);
             builder.UseTexture(sceneDepthHandle, AccessFlags.Read);
+            if (hasDirShadow)
+                builder.UseTexture(dirShadowHandle, AccessFlags.Read);
+            if (hasVsmWorld)
+            {
+                TextureHandle vsmPool = renderGraph.ImportTexture(VirtualShadowMapPrototypeRuntime.PhysicalPagePool);
+                BufferHandle vsmPageTable = renderGraph.ImportBuffer(VirtualShadowMapPrototypeRuntime.PageTable);
+                BufferHandle vsmProjections = renderGraph.ImportBuffer(VirtualShadowMapPrototypeRuntime.Projections.Buffer);
+                builder.UseTexture(vsmPool, AccessFlags.Read);
+                builder.UseBuffer(vsmPageTable, AccessFlags.Read);
+                builder.UseBuffer(vsmProjections, AccessFlags.Read);
+            }
             builder.UseBuffer(particlesHandle, AccessFlags.Read);
             builder.UseBuffer(aliveHandle, AccessFlags.Read);
             builder.UseBuffer(indirectArgsHandle, AccessFlags.Read);
@@ -611,11 +689,10 @@ namespace VividRP.Runtime
             cmd.SetComputeBufferParam(cs, data.EmitKernel, ParticlesId, data.Particles);
             cmd.SetComputeBufferParam(cs, data.EmitKernel, CursorBufferId, data.Cursor);
             cmd.SetComputeBufferParam(cs, data.EmitKernel, EmittersId, data.Emitters);
-            if (job.HasFft)
-            {
-                cmd.SetComputeTextureParam(cs, data.EmitKernel, OceanDispId, data.OceanDisp);
-                cmd.SetComputeTextureParam(cs, data.EmitKernel, OceanDerivId, data.OceanDeriv);
-            }
+            TextureHandle boundOceanDisp = job.HasFft ? data.OceanDisp : data.FallbackOceanArray;
+            TextureHandle boundOceanDeriv = job.HasFft ? data.OceanDeriv : data.FallbackOceanArray;
+            cmd.SetComputeTextureParam(cs, data.EmitKernel, OceanDispId, boundOceanDisp);
+            cmd.SetComputeTextureParam(cs, data.EmitKernel, OceanDerivId, boundOceanDeriv);
             cmd.SetComputeTextureParam(cs, data.EmitKernel, GlobalSdfNearId, data.SdfNear);
             cmd.SetComputeTextureParam(cs, data.EmitKernel, GlobalSdfMiddleId, data.SdfMid);
             cmd.SetComputeTextureParam(cs, data.EmitKernel, GlobalSdfFarId, data.SdfFar);
@@ -628,10 +705,11 @@ namespace VividRP.Runtime
             cmd.SetComputeIntParam(cs, GlobalSdfUseMipTraceId, data.UseMipTrace);
             cmd.DispatchCompute(cs, data.EmitKernel, EmitThreadGroups, 1, 1);
 
-            // 3. Integrate wind drag + gravity + 3D GlobalSDF rock bounce, cull submerged/expired, and compact alive indices
+            // 3. Integrate wind drag + gravity + 3D GlobalSDF rock bounce, live wave-surface re-entry cull, and compact alive indices
             cmd.SetComputeBufferParam(cs, data.SimCompactKernel, ParticlesId, data.Particles);
             cmd.SetComputeBufferParam(cs, data.SimCompactKernel, AliveIndicesId, data.AliveIndices);
             cmd.SetComputeBufferParam(cs, data.SimCompactKernel, IndirectArgsId, data.IndirectArgs);
+            cmd.SetComputeTextureParam(cs, data.SimCompactKernel, OceanDispId, boundOceanDisp);
             cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfNearId, data.SdfNear);
             cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfMiddleId, data.SdfMid);
             cmd.SetComputeTextureParam(cs, data.SimCompactKernel, GlobalSdfFarId, data.SdfFar);
@@ -646,15 +724,38 @@ namespace VividRP.Runtime
                 return;
 
             var nativeCmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+
+            // One-time GPU bake of the 512x512 (2x2) 4-variant RGBA splash atlas + hardware mip chain on Graphics queue
+            if (s_SplashAtlasRT != null && (!s_AtlasBaked || !s_SplashAtlasRT.IsCreated())
+                && data.Compute != null && data.BakeAtlasKernel >= 0)
+            {
+                if (!s_SplashAtlasRT.IsCreated())
+                    s_SplashAtlasRT.Create();
+                int atlasGroups = (SplashAtlasSize + 7) / 8;
+                nativeCmd.SetComputeTextureParam(data.Compute, data.BakeAtlasKernel, SplashAtlasOutId, s_SplashAtlasRT);
+                nativeCmd.DispatchCompute(data.Compute, data.BakeAtlasKernel, atlasGroups, atlasGroups, 1);
+                nativeCmd.GenerateMips(s_SplashAtlasRT);
+                s_AtlasBaked = true;
+            }
+
+            Vector4 climate = data.Job.ClimateParams;
+            climate.y = data.HasDirShadow ? 1.0f : 0.0f;
+
             s_Mpb.Clear();
             s_Mpb.SetBuffer(ParticlesId, s_ParticleBuffer);
             s_Mpb.SetBuffer(AliveIndicesId, s_AliveIndexBuffer);
+            if (s_SplashAtlasRT != null)
+                s_Mpb.SetTexture(SplashAtlasId, s_SplashAtlasRT);
             s_Mpb.SetVector(RenderViewportId, new Vector4(data.Width, data.Height, 1.0f / data.Width, 1.0f / data.Height));
             s_Mpb.SetVector(SunDirAndElevId, data.Job.SunDirAndElev);
             s_Mpb.SetVector(SunRadianceId, data.Job.SunRadiance);
             s_Mpb.SetVector(AmbientAndTintId, data.Job.AmbientAndTint);
+            s_Mpb.SetVector(ClimateParamsId, climate);
+            VirtualShadowMapWorldSampleBinding.Bind(s_Mpb, data.ShadowData);
 
             nativeCmd.SetGlobalTexture(SceneDepthId, (RenderTargetIdentifier)data.SceneDepth);
+            if (data.HasDirShadow)
+                nativeCmd.SetGlobalTexture(DirShadowId, (RenderTargetIdentifier)data.DirShadow);
 
             CoreUtils.SetRenderTarget(nativeCmd, data.ColorTarget, data.SceneDepth, ClearFlag.None);
             nativeCmd.DrawProceduralIndirect(
@@ -713,6 +814,85 @@ namespace VividRP.Runtime
             }
 
             return count;
+        }
+
+        /// <summary>
+        /// Zero-GC dynamic sky, weather, sunset &amp; lightning ambient resolver.
+        /// Synchronizes spray fill lighting directly with active <see cref="VividSkyAtmosphere"/>,
+        /// <see cref="VividExponentialHeightFog"/>, main directional light elevation/color, and Dual-H0 storm blend.
+        /// </summary>
+        private static void ResolveDynamicAmbientAndClimate(
+            Camera camera,
+            VividOceanSpectrumSettings settings,
+            Vector3 sunDirWS,
+            Vector3 sunColor,
+            out Vector3 ambientSky,
+            out Vector4 climateParams)
+        {
+            float storm01 = Mathf.Clamp01(settings.enableDualSpectrumBlend
+                ? Mathf.Lerp(settings.stormIntensity, settings.secondaryStormIntensity, settings.secondaryBlend)
+                : settings.stormIntensity);
+
+            // Physically calibrated daylight -> golden sunset -> night sky dome baseline (aligned with Ocean.shader)
+            float sunY = sunDirWS.y;
+            float daylightT = Mathf.SmoothStep(0.05f, 0.42f, Mathf.Clamp01(sunY));
+            float horizonDayT = Mathf.SmoothStep(-0.08f, 0.06f, sunY);
+
+            Vector3 noonSky = new Vector3(0.34f, 0.50f, 0.72f);
+            Vector3 duskSky = new Vector3(0.62f, 0.35f, 0.22f);
+            Vector3 nightSky = new Vector3(0.04f, 0.06f, 0.11f);
+            Vector3 clearSky = Vector3.Lerp(nightSky, Vector3.Lerp(duskSky, noonSky, daylightT), horizonDayT);
+
+            // Warm horizon sky scatter at low golden-hour sun angles
+            float sunMag = Mathf.Max(sunColor.magnitude, 1e-4f);
+            Vector3 sunHue = sunColor / sunMag;
+            float duskWarmWeight = (1.0f - daylightT) * horizonDayT * (1.0f - storm01);
+            clearSky = Vector3.Lerp(clearSky, Vector3.Scale(clearSky, sunHue * 1.45f), duskWarmWeight * 0.42f);
+
+            // Moody overcast storm sky baseline
+            Vector3 stormSky = new Vector3(0.14f, 0.20f, 0.24f);
+            Vector3 baseSky = Vector3.Lerp(clearSky, stormSky, storm01);
+
+            // Couple directly to live VividSkyAtmosphere (automatically tracks VividOceanWeatherController & lightning flashes!)
+            float skyLumScale = 1.0f;
+            VividSkyAtmosphere skyAtmos = VividEnvironmentSceneRegistry.ResolveSkyAtmosphere(camera, out _);
+            if (skyAtmos != null)
+            {
+                Color lf = skyAtmos.skyLuminanceFactor;
+                Vector3 skyScale = new Vector3(
+                    Mathf.Clamp(lf.r, 0.05f, 4.5f),
+                    Mathf.Clamp(lf.g, 0.05f, 4.5f),
+                    Mathf.Clamp(lf.b, 0.05f, 4.5f));
+                baseSky = Vector3.Scale(baseSky, skyScale);
+                skyLumScale = Mathf.Clamp(0.2126f * skyScale.x + 0.7152f * skyScale.y + 0.0722f * skyScale.z, 0.08f, 4.5f);
+            }
+
+            // Couple softly to VividExponentialHeightFog inscattering (illuminates storm mist during fog & lightning surges)
+            VividExponentialHeightFog heightFog = VividEnvironmentSceneRegistry.ResolveExponentialHeightFog(camera, out _);
+            if (heightFog != null)
+            {
+                Color fi = heightFog.fogInscatteringLuminance;
+                float fogWeight = Mathf.Clamp(heightFog.fogDensity * 22.0f, 0.0f, 0.65f);
+                baseSky += new Vector3(
+                    Mathf.Max(fi.r, 0.0f),
+                    Mathf.Max(fi.g, 0.0f),
+                    Mathf.Max(fi.b, 0.0f)) * (fogWeight * 0.55f);
+            }
+
+            // Detect transient storm lightning surges (main directional light intensity jumps sharply above overcast baseline)
+            float sunLuma = 0.2126f * sunColor.x + 0.7152f * sunColor.y + 0.0722f * sunColor.z;
+            float lightningSurge = storm01 * Mathf.Clamp01((sunLuma - 2.30f) * 0.75f);
+            if (lightningSurge > 1e-4f)
+            {
+                Vector3 boltFill = new Vector3(0.75f, 0.88f, 1.0f) * (lightningSurge * 0.52f);
+                baseSky += boltFill;
+            }
+
+            ambientSky = new Vector3(
+                Mathf.Clamp(baseSky.x, 0.02f, 3.5f),
+                Mathf.Clamp(baseSky.y, 0.02f, 3.5f),
+                Mathf.Clamp(baseSky.z, 0.02f, 3.5f));
+            climateParams = new Vector4(storm01, 0.0f, skyLumScale, lightningSurge);
         }
 
         private static void ResolveWindState(
@@ -869,6 +1049,46 @@ namespace VividRP.Runtime
             }
             if (s_FallbackShore2DRTH == null)
                 s_FallbackShore2DRTH = RTHandles.Alloc(s_FallbackShore2D);
+
+            if (s_FallbackOceanArray == null)
+            {
+                s_FallbackOceanArray = new Texture2DArray(1, 1, 4, GraphicsFormat.R16G16B16A16_SFloat, TextureCreationFlags.None)
+                {
+                    name = "VividOceanSpray_FallbackOceanArray",
+                    wrapMode = TextureWrapMode.Repeat,
+                    filterMode = FilterMode.Bilinear,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                var zeroPixels = new[] { Color.clear };
+                for (int slice = 0; slice < 4; slice++)
+                    s_FallbackOceanArray.SetPixels(zeroPixels, slice, 0);
+                s_FallbackOceanArray.Apply(false, true);
+            }
+            if (s_FallbackOceanArrayRTH == null)
+                s_FallbackOceanArrayRTH = RTHandles.Alloc(s_FallbackOceanArray);
+
+            if (s_SplashAtlasRT == null)
+            {
+                var atlasDesc = new RenderTextureDescriptor(SplashAtlasSize, SplashAtlasSize, GraphicsFormat.R8G8B8A8_UNorm, 0)
+                {
+                    dimension = TextureDimension.Tex2D,
+                    useMipMap = true,
+                    autoGenerateMips = false,
+                    enableRandomWrite = true,
+                    msaaSamples = 1,
+                    sRGB = false
+                };
+                s_SplashAtlasRT = new RenderTexture(atlasDesc)
+                {
+                    name = "VividOceanSpray_SplashAtlas512",
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Trilinear,
+                    anisoLevel = 4,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_SplashAtlasRT.Create();
+                s_AtlasBaked = false;
+            }
         }
 
         private static void ReleaseBuffer(ref GraphicsBuffer buf)

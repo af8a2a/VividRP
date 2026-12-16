@@ -2053,8 +2053,10 @@ namespace VividRP.Runtime
                         {
                             VividOceanSpraySystem.RecordRenderPass(
                                 renderGraph,
+                                s_FrameData,
                                 targetColorHandle,
                                 pendingUnderwaterDepthHandle,
+                                pendingUnderwaterDirShadowHandle,
                                 pendingUnderwaterWidth,
                                 pendingUnderwaterHeight);
                         }
@@ -2277,8 +2279,10 @@ namespace VividRP.Runtime
                     {
                         VividOceanSpraySystem.RecordRenderPass(
                             renderGraph,
+                            s_FrameData,
                             pendingUnderwaterColorHandle,
                             pendingUnderwaterDepthHandle,
+                            pendingUnderwaterDirShadowHandle,
                             pendingUnderwaterWidth,
                             pendingUnderwaterHeight);
                     }

@@ -12,7 +12,7 @@ namespace VividRP.Runtime.VirtualShadowMap
     {
         internal const string ShaderName = "Hidden/VividRP/VirtualShadowMap/UnityRigidPageCaster";
         internal const string TerrainShaderName = "Hidden/VividRP/VirtualShadowMap/TerrainPageCaster";
-        private const int MaxActiveViews = 1024;
+        private const int MaxActiveViews = 2048;
         private const int MaxJobs = 65536;
         private const int MaxPageRequests = 131072;
 
@@ -28,6 +28,10 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         private static readonly int CullPropId = Shader.PropertyToID("_Cull");
         private static readonly int IsLocalId = Shader.PropertyToID("_VSMUnityRigidIsLocal");
+        private static readonly int CombinedLayersId = Shader.PropertyToID("_VSMUnityRigidCombinedLayers");
+        private static readonly int LayerMaskId = Shader.PropertyToID("_VSMUnityRigidLayerMask");
+        private static readonly int StaticInstanceCountId = Shader.PropertyToID("_VSMUnityRigidStaticInstanceCount");
+        private static readonly int StaticBatchCountId = Shader.PropertyToID("_VSMUnityRigidStaticBatchCount");
         private static readonly int InstanceCountId = Shader.PropertyToID("_VSMUnityRigidInstanceCount");
         private static readonly int BatchCountId = Shader.PropertyToID("_VSMUnityRigidBatchCount");
         private static readonly int MaxJobsId = Shader.PropertyToID("_VSMUnityRigidMaxJobs");
@@ -77,13 +81,12 @@ namespace VividRP.Runtime.VirtualShadowMap
         private readonly Material[] m_TerrainMaterials = new Material[3]; // 0=Off, 1=Front, 2=Back
         private readonly MaterialPropertyBlock m_DrawProperties = new();
 
-        private GraphicsBuffer m_StaticInstances;
-        private GraphicsBuffer m_StaticBatchMeshInfos;
+        private GraphicsBuffer m_CombinedInstances;
+        private GraphicsBuffer m_CombinedBatchMeshInfos;
         private uint m_UploadedStaticRevision;
-
-        private GraphicsBuffer m_DynamicInstances;
-        private GraphicsBuffer m_DynamicBatchMeshInfos;
         private uint m_UploadedDynamicRevision;
+        private int m_UploadedStaticInstanceCount;
+        private int m_UploadedStaticBatchCount;
 
         private GraphicsBuffer m_ActiveViews;
         private GraphicsBuffer m_CullDispatchArgs;
@@ -186,21 +189,18 @@ namespace VividRP.Runtime.VirtualShadowMap
             int staticBatches = unityScene.StaticIndirectLayer.BatchCount;
             int dynInst = unityScene.DynamicIndirectLayer.InstanceCount;
             int dynBatches = unityScene.DynamicIndirectLayer.BatchCount;
-            if (staticInst == 0 && dynInst == 0)
+            int totalInst = staticInst + dynInst;
+            int totalBatches = staticBatches + dynBatches;
+            if (totalInst == 0 || totalBatches == 0)
                 return false;
 
-            EnsureLayerBuffers(ref m_StaticInstances, ref m_StaticBatchMeshInfos, ref m_UploadedStaticRevision,
-                Mathf.Max(staticInst, 16), Mathf.Max(staticBatches, 8), "VSMUnityRigidStatic");
-            EnsureLayerBuffers(ref m_DynamicInstances, ref m_DynamicBatchMeshInfos, ref m_UploadedDynamicRevision,
-                Mathf.Max(dynInst, 16), Mathf.Max(dynBatches, 8), "VSMUnityRigidDynamic");
-            EnsureScratchBuffers(Mathf.Max(Mathf.Max(staticBatches, dynBatches), 16));
+            EnsureCombinedBuffers(Mathf.Max(totalInst, 16), Mathf.Max(totalBatches, 8));
+            EnsureScratchBuffers(Mathf.Max(totalBatches, 16));
 
             if (pass != null)
             {
-                PassRecorder.ImportBufferForPass(pass, m_StaticInstances, AccessFlags.ReadWrite);
-                PassRecorder.ImportBufferForPass(pass, m_StaticBatchMeshInfos, AccessFlags.ReadWrite);
-                PassRecorder.ImportBufferForPass(pass, m_DynamicInstances, AccessFlags.ReadWrite);
-                PassRecorder.ImportBufferForPass(pass, m_DynamicBatchMeshInfos, AccessFlags.ReadWrite);
+                PassRecorder.ImportBufferForPass(pass, m_CombinedInstances, AccessFlags.ReadWrite);
+                PassRecorder.ImportBufferForPass(pass, m_CombinedBatchMeshInfos, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_ActiveViews, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_CullDispatchArgs, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_EmitDispatchArgs, AccessFlags.ReadWrite);
@@ -214,12 +214,14 @@ namespace VividRP.Runtime.VirtualShadowMap
             return true;
         }
 
-        internal int RecordLayer(
+        internal void RecordCombinedLayers(
             CommandBuffer cmd,
             ComputeShader computeShader,
             in Kernels kernels,
-            VSMUnityRigidIndirectLayerData layerData,
-            int casterLayer,
+            VSMUnityRigidIndirectLayerData staticLayer,
+            VSMUnityRigidIndirectLayerData dynamicLayer,
+            bool includeStatic,
+            bool includeDynamic,
             bool isLocal,
             GraphicsBuffer projectionsBuffer,
             int projectionCount,
@@ -238,10 +240,14 @@ namespace VividRP.Runtime.VirtualShadowMap
             bool receiverMaskEnabled,
             bool pageCullHierarchyEnabled,
             int cameraCullingMask,
-            Vector4 shadowBias)
+            Vector4 shadowBias,
+            out int submittedStaticBatches,
+            out int submittedDynamicBatches)
         {
+            submittedStaticBatches = 0;
+            submittedDynamicBatches = 0;
+
             if (cmd == null || computeShader == null || !kernels.IsValid || !EnsureMaterials()
-                || layerData == null || layerData.InstanceCount <= 0 || layerData.BatchCount <= 0
                 || projectionsBuffer == null || !projectionsBuffer.IsValid()
                 || pageTable == null || !pageTable.IsValid()
                 || pageMetadata == null || !pageMetadata.IsValid()
@@ -249,56 +255,81 @@ namespace VividRP.Runtime.VirtualShadowMap
                 || pageCullHierarchy == null || !pageCullHierarchy.IsValid()
                 || physicalPagePool == null || rasterDepth == null || rasterDepth.rt == null)
             {
-                return 0;
+                return;
             }
 
-            bool isStaticLayer = casterLayer == 0;
-            int instanceCount = layerData.InstanceCount;
-            int batchCount = layerData.BatchCount;
+            int staticInstCount = staticLayer != null ? staticLayer.InstanceCount : 0;
+            int staticBatchCount = staticLayer != null ? staticLayer.BatchCount : 0;
+            int dynamicInstCount = dynamicLayer != null ? dynamicLayer.InstanceCount : 0;
+            int dynamicBatchCount = dynamicLayer != null ? dynamicLayer.BatchCount : 0;
 
-            GraphicsBuffer instancesBuf;
-            GraphicsBuffer batchInfosBuf;
-            if (isStaticLayer)
+            bool runStatic = includeStatic && staticInstCount > 0 && staticBatchCount > 0;
+            bool runDynamic = includeDynamic && dynamicInstCount > 0 && dynamicBatchCount > 0;
+            if (!runStatic && !runDynamic)
+                return;
+
+            int totalInstCount = staticInstCount + dynamicInstCount;
+            int totalBatchCount = staticBatchCount + dynamicBatchCount;
+            EnsureCombinedBuffers(totalInstCount, totalBatchCount);
+            EnsureScratchBuffers(totalBatchCount);
+
+            // Keep [Static, Dynamic] layout invariant across Directional and Local calls so
+            // toggling includeStatic on Local never churns or re-uploads Static data.
+            if (m_UploadedStaticInstanceCount != staticInstCount || m_UploadedStaticBatchCount != staticBatchCount)
             {
-                EnsureLayerBuffers(ref m_StaticInstances, ref m_StaticBatchMeshInfos, ref m_UploadedStaticRevision,
-                    instanceCount, batchCount, "VSMUnityRigidStatic");
-                if (m_UploadedStaticRevision != layerData.Revision)
+                m_UploadedStaticRevision = 0u;
+                m_UploadedDynamicRevision = 0u;
+            }
+
+            if (staticInstCount > 0 && staticBatchCount > 0)
+            {
+                if (m_UploadedStaticRevision != staticLayer.Revision)
                 {
-                    cmd.SetBufferData(m_StaticInstances, layerData.Instances, 0, 0, instanceCount);
-                    cmd.SetBufferData(m_StaticBatchMeshInfos, layerData.BatchMeshInfos, 0, 0, batchCount);
-                    m_UploadedStaticRevision = layerData.Revision;
+                    cmd.SetBufferData(m_CombinedInstances, staticLayer.Instances, 0, 0, staticInstCount);
+                    cmd.SetBufferData(m_CombinedBatchMeshInfos, staticLayer.BatchMeshInfos, 0, 0, staticBatchCount);
+                    m_UploadedStaticRevision = staticLayer.Revision;
+                    m_UploadedStaticInstanceCount = staticInstCount;
+                    m_UploadedStaticBatchCount = staticBatchCount;
                 }
-                instancesBuf = m_StaticInstances;
-                batchInfosBuf = m_StaticBatchMeshInfos;
             }
             else
             {
-                EnsureLayerBuffers(ref m_DynamicInstances, ref m_DynamicBatchMeshInfos, ref m_UploadedDynamicRevision,
-                    instanceCount, batchCount, "VSMUnityRigidDynamic");
-                if (m_UploadedDynamicRevision != layerData.Revision)
-                {
-                    cmd.SetBufferData(m_DynamicInstances, layerData.Instances, 0, 0, instanceCount);
-                    cmd.SetBufferData(m_DynamicBatchMeshInfos, layerData.BatchMeshInfos, 0, 0, batchCount);
-                    m_UploadedDynamicRevision = layerData.Revision;
-                }
-                instancesBuf = m_DynamicInstances;
-                batchInfosBuf = m_DynamicBatchMeshInfos;
+                m_UploadedStaticRevision = 0u;
+                m_UploadedStaticInstanceCount = 0;
+                m_UploadedStaticBatchCount = 0;
             }
 
-            EnsureScratchBuffers(batchCount);
+            if (dynamicInstCount > 0 && dynamicBatchCount > 0)
+            {
+                if (m_UploadedDynamicRevision != dynamicLayer.Revision)
+                {
+                    cmd.SetBufferData(m_CombinedInstances, dynamicLayer.Instances, 0, staticInstCount, dynamicInstCount);
+                    cmd.SetBufferData(m_CombinedBatchMeshInfos, dynamicLayer.BatchMeshInfos, 0, staticBatchCount, dynamicBatchCount);
+                    m_UploadedDynamicRevision = dynamicLayer.Revision;
+                }
+            }
+            else
+            {
+                m_UploadedDynamicRevision = 0u;
+            }
 
+            int layerMask = (runStatic ? 1 : 0) | (runDynamic ? 2 : 0);
             int pageSize = VirtualShadowMapPrototypeRuntime.PageSize;
             int rasterWindowPages = VirtualShadowMapPrototypeRuntime.RasterWindowScale;
 
             using (new ProfilingScope(cmd, RigidIndirectSampler))
             {
                 cmd.SetComputeIntParam(computeShader, IsLocalId, isLocal ? 1 : 0);
-                cmd.SetComputeIntParam(computeShader, InstanceCountId, instanceCount);
-                cmd.SetComputeIntParam(computeShader, BatchCountId, batchCount);
+                cmd.SetComputeIntParam(computeShader, CombinedLayersId, 1);
+                cmd.SetComputeIntParam(computeShader, LayerMaskId, layerMask);
+                cmd.SetComputeIntParam(computeShader, StaticInstanceCountId, staticInstCount);
+                cmd.SetComputeIntParam(computeShader, StaticBatchCountId, staticBatchCount);
+                cmd.SetComputeIntParam(computeShader, InstanceCountId, totalInstCount);
+                cmd.SetComputeIntParam(computeShader, BatchCountId, totalBatchCount);
                 cmd.SetComputeIntParam(computeShader, MaxJobsId, MaxJobs);
                 cmd.SetComputeIntParam(computeShader, MaxPageRequestsId, MaxPageRequests);
                 cmd.SetComputeIntParam(computeShader, CameraCullingMaskId, cameraCullingMask);
-                cmd.SetComputeIntParam(computeShader, CasterLayerId, casterLayer);
+                cmd.SetComputeIntParam(computeShader, CasterLayerId, runStatic ? 0 : 1);
                 cmd.SetComputeIntParam(computeShader, PageSizeId, pageSize);
                 cmd.SetComputeIntParam(computeShader, PagesPerAxisId, Mathf.Max(pagesPerAxis, 1));
                 cmd.SetComputeIntParam(computeShader, PageTableEntryCountId, pageTableEntryCount);
@@ -311,10 +342,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(computeShader, VirtualShadowMapPrototypeRuntime.ReceiverMaskEnabledId, receiverMaskEnabled ? 1 : 0);
                 cmd.SetComputeIntParam(computeShader, VirtualShadowMapPrototypeRuntime.PageCullHierarchyEnabledId, pageCullHierarchyEnabled ? 1 : 0);
 
-                // Stage 1: Compact dirty views & reset batch counters/args.
+                // Stage 1: Compact dirty Static + Dynamic views & reset batch counters/args in one dispatch.
                 cmd.SetComputeBufferParam(computeShader, kernels.Prepare, VirtualShadowMapProjectionSet.BufferId, projectionsBuffer);
                 cmd.SetComputeBufferParam(computeShader, kernels.Prepare, VirtualShadowMapPrototypeRuntime.UncachedPageRectBoundsId, uncachedPageRectBounds);
-                cmd.SetComputeBufferParam(computeShader, kernels.Prepare, BatchMeshInfosId, batchInfosBuf);
+                cmd.SetComputeBufferParam(computeShader, kernels.Prepare, BatchMeshInfosId, m_CombinedBatchMeshInfos);
                 cmd.SetComputeBufferParam(computeShader, kernels.Prepare, ActiveViewsRWId, m_ActiveViews);
                 cmd.SetComputeBufferParam(computeShader, kernels.Prepare, CullDispatchArgsRWId, m_CullDispatchArgs);
                 cmd.SetComputeBufferParam(computeShader, kernels.Prepare, EmitDispatchArgsRWId, m_EmitDispatchArgs);
@@ -322,9 +353,9 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(computeShader, kernels.Prepare, IndirectArgsRWId, m_IndirectArgs);
                 cmd.DispatchCompute(computeShader, kernels.Prepare, 1, 1, 1);
 
-                // Stage 2: Multi-view page-level culling & exact 4x4 window counting (0 threads if no dirty views).
-                cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, InstancesId, instancesBuf);
-                cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, BatchMeshInfosId, batchInfosBuf);
+                // Stage 2: Combined multi-view page-level culling & exact 4x4 window counting (0 Static groups when Static cache hits).
+                cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, InstancesId, m_CombinedInstances);
+                cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, BatchMeshInfosId, m_CombinedBatchMeshInfos);
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, VirtualShadowMapProjectionSet.BufferId, projectionsBuffer);
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, ActiveViewsId, m_ActiveViews);
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, VirtualShadowMapPrototypeRuntime.UncachedPageRectBoundsId, uncachedPageRectBounds);
@@ -338,17 +369,17 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(computeShader, kernels.CullAndCount, EmitDispatchArgsRWId, m_EmitDispatchArgs);
                 cmd.DispatchCompute(computeShader, kernels.CullAndCount, m_CullDispatchArgs, 0);
 
-                // Stage 3: Exclusive prefix sum -> per-batch request offsets & emit dispatch args.
+                // Stage 3: Exclusive prefix sum across all Static + Dynamic batches -> per-batch request offsets & emit dispatch args.
                 cmd.SetComputeBufferParam(computeShader, kernels.PrefixSumArgs, BatchWindowCountsId, m_BatchWindowCounts);
-                cmd.SetComputeBufferParam(computeShader, kernels.PrefixSumArgs, BatchMeshInfosId, batchInfosBuf);
+                cmd.SetComputeBufferParam(computeShader, kernels.PrefixSumArgs, BatchMeshInfosId, m_CombinedBatchMeshInfos);
                 cmd.SetComputeBufferParam(computeShader, kernels.PrefixSumArgs, EmitDispatchArgsRWId, m_EmitDispatchArgs);
                 cmd.SetComputeBufferParam(computeShader, kernels.PrefixSumArgs, BatchOffsetsRWId, m_BatchOffsets);
                 cmd.SetComputeBufferParam(computeShader, kernels.PrefixSumArgs, IndirectArgsRWId, m_IndirectArgs);
                 cmd.DispatchCompute(computeShader, kernels.PrefixSumArgs, 1, 1, 1);
 
-                // Stage 4: Emit 4x4 page windows for surviving jobs only.
-                cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, InstancesId, instancesBuf);
-                cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, BatchMeshInfosId, batchInfosBuf);
+                // Stage 4: Emit compacted 4x4 page windows for all surviving Static + Dynamic jobs.
+                cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, InstancesId, m_CombinedInstances);
+                cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, BatchMeshInfosId, m_CombinedBatchMeshInfos);
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, VirtualShadowMapProjectionSet.BufferId, projectionsBuffer);
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, ActiveViewsId, m_ActiveViews);
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, JobsId, m_Jobs);
@@ -364,8 +395,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(computeShader, kernels.EmitWindows, PageRequestsRWId, m_PageRequests);
                 cmd.DispatchCompute(computeShader, kernels.EmitWindows, m_EmitDispatchArgs, 0);
 
-                // Stage 5: One DrawMeshInstancedIndirect per unique (Mesh, SubMesh, Material/Terrain, CullMode) batch.
-                cmd.SetGlobalInt(CasterLayerId, casterLayer);
+                // Stage 5: Single Graphics scope submitting Static (Slice 1) then Dynamic (Slice 0) DrawMeshInstancedIndirect batches.
                 cmd.SetGlobalInt(PageSizeId, pageSize);
                 cmd.SetGlobalInt(RasterWindowPagesId, rasterWindowPages);
                 cmd.SetGlobalInt(UnityPageWindowScaleId, rasterWindowPages);
@@ -377,114 +407,129 @@ namespace VividRP.Runtime.VirtualShadowMap
                 CoreUtils.SetRenderTarget(cmd, rasterDepth, ClearFlag.None, Color.black, depthSlice: -1);
                 cmd.SetRandomWriteTarget(0, physicalPagePool);
 
-                var batches = layerData.Batches;
-                int submittedBatches = 0;
-                for (int b = 0; b < batchCount; b++)
+                if (runStatic)
                 {
-                    ref readonly VSMUnityRigidBatchDesc batch = ref batches[b];
-                    if (batch.Mesh == null || batch.IndexCount == 0u)
-                        continue;
+                    cmd.SetGlobalInt(CasterLayerId, 0);
+                    submittedStaticBatches = SubmitBatchRange(cmd, staticLayer.Batches, staticBatchCount, globalBatchOffset: 0);
+                }
 
-                    Material mat;
-                    int passIndex = 0;
-                    m_DrawProperties.Clear();
-                    m_DrawProperties.SetBuffer(InstancesId, instancesBuf);
-                    m_DrawProperties.SetBuffer(PageRequestsId, m_PageRequests);
-                    m_DrawProperties.SetBuffer(BatchOffsetsId, m_BatchOffsets);
-                    m_DrawProperties.SetInt(BatchIndexId, b);
-
-                    if (batch.TerrainRef != null)
-                    {
-                        Terrain terrain = batch.TerrainRef;
-                        TerrainData td = terrain != null ? terrain.terrainData : null;
-                        if (td == null || td.heightmapTexture == null || !EnsureTerrainMaterials())
-                            continue;
-
-                        Vector3 tPos = terrain.GetPosition();
-                        Vector3 tSize = td.size;
-                        Texture holesTex = td.holesTexture;
-                        bool hasHoles = holesTex != null;
-                        mat = m_TerrainMaterials[Mathf.Clamp(batch.CullMode, 0, 2)];
-                        m_DrawProperties.SetTexture(TerrainHeightmapTexId, td.heightmapTexture);
-                        m_DrawProperties.SetTexture(TerrainHolesTexId, hasHoles ? holesTex : Texture2D.whiteTexture);
-                        m_DrawProperties.SetVector(TerrainOriginAndInvSizeId, new Vector4(
-                            tPos.x,
-                            tPos.z,
-                            tSize.x > 1e-5f ? 1.0f / tSize.x : 0.0f,
-                            tSize.z > 1e-5f ? 1.0f / tSize.z : 0.0f));
-                        // Unity R16_UNorm heightmap encodes [0..1] height into [0..0.5], matching 2 * size.y.
-                        m_DrawProperties.SetVector(TerrainHeightParamsId, new Vector4(
-                            tPos.y,
-                            tSize.y * 2.0f,
-                            Mathf.Max(td.heightmapResolution - 1, 1),
-                            hasHoles ? 1.0f : 0.0f));
-                    }
-                    else if (batch.CustomMaterial != null)
-                    {
-                        mat = batch.CustomMaterial;
-                        passIndex = batch.CustomPassIndex;
-                    }
-                    else
-                    {
-                        mat = m_Materials[Mathf.Clamp(batch.CullMode, 0, 2)];
-                    }
-
-                    cmd.DrawMeshInstancedIndirect(
-                        batch.Mesh,
-                        batch.SubMeshIndex,
-                        mat,
-                        passIndex,
-                        m_IndirectArgs,
-                        b * 20,
-                        m_DrawProperties);
-                    submittedBatches++;
+                if (runDynamic)
+                {
+                    cmd.SetGlobalInt(CasterLayerId, 1);
+                    submittedDynamicBatches = SubmitBatchRange(cmd, dynamicLayer.Batches, dynamicBatchCount, globalBatchOffset: staticBatchCount);
                 }
 
                 cmd.ClearRandomWriteTargets();
 
                 if (isLocal)
                 {
-                    if (isStaticLayer) LastLocalStaticBatchDraws = submittedBatches;
-                    else LastLocalDynamicBatchDraws = submittedBatches;
+                    LastLocalStaticBatchDraws = submittedStaticBatches;
+                    LastLocalDynamicBatchDraws = submittedDynamicBatches;
                 }
                 else
                 {
-                    if (isStaticLayer) LastDirectionalStaticBatchDraws = submittedBatches;
-                    else LastDirectionalDynamicBatchDraws = submittedBatches;
+                    LastDirectionalStaticBatchDraws = submittedStaticBatches;
+                    LastDirectionalDynamicBatchDraws = submittedDynamicBatches;
                 }
-
-                return submittedBatches;
             }
         }
 
-        private static void EnsureLayerBuffers(
-            ref GraphicsBuffer instances,
-            ref GraphicsBuffer batchInfos,
-            ref uint uploadedRevision,
-            int minInstances,
-            int minBatches,
-            string prefix)
+        private int SubmitBatchRange(
+            CommandBuffer cmd,
+            VSMUnityRigidBatchDesc[] batches,
+            int batchCount,
+            int globalBatchOffset)
         {
-            if (instances == null || !instances.IsValid() || instances.count < minInstances)
+            int submitted = 0;
+            for (int b = 0; b < batchCount; b++)
             {
-                instances?.Dispose();
-                instances = new GraphicsBuffer(
+                ref readonly VSMUnityRigidBatchDesc batch = ref batches[b];
+                if (batch.Mesh == null || batch.IndexCount == 0u)
+                    continue;
+
+                int globalBatchIdx = globalBatchOffset + b;
+                Material mat;
+                int passIndex = 0;
+                m_DrawProperties.Clear();
+                m_DrawProperties.SetBuffer(InstancesId, m_CombinedInstances);
+                m_DrawProperties.SetBuffer(PageRequestsId, m_PageRequests);
+                m_DrawProperties.SetBuffer(BatchOffsetsId, m_BatchOffsets);
+                m_DrawProperties.SetInt(BatchIndexId, globalBatchIdx);
+
+                if (batch.TerrainRef != null)
+                {
+                    Terrain terrain = batch.TerrainRef;
+                    TerrainData td = terrain != null ? terrain.terrainData : null;
+                    if (td == null || td.heightmapTexture == null || !EnsureTerrainMaterials())
+                        continue;
+
+                    Vector3 tPos = terrain.GetPosition();
+                    Vector3 tSize = td.size;
+                    Texture holesTex = td.holesTexture;
+                    bool hasHoles = holesTex != null;
+                    mat = m_TerrainMaterials[Mathf.Clamp(batch.CullMode, 0, 2)];
+                    m_DrawProperties.SetTexture(TerrainHeightmapTexId, td.heightmapTexture);
+                    m_DrawProperties.SetTexture(TerrainHolesTexId, hasHoles ? holesTex : Texture2D.whiteTexture);
+                    m_DrawProperties.SetVector(TerrainOriginAndInvSizeId, new Vector4(
+                        tPos.x,
+                        tPos.z,
+                        tSize.x > 1e-5f ? 1.0f / tSize.x : 0.0f,
+                        tSize.z > 1e-5f ? 1.0f / tSize.z : 0.0f));
+                    // Unity R16_UNorm heightmap encodes [0..1] height into [0..0.5], matching 2 * size.y.
+                    m_DrawProperties.SetVector(TerrainHeightParamsId, new Vector4(
+                        tPos.y,
+                        tSize.y * 2.0f,
+                        Mathf.Max(td.heightmapResolution - 1, 1),
+                        hasHoles ? 1.0f : 0.0f));
+                }
+                else if (batch.CustomMaterial != null)
+                {
+                    mat = batch.CustomMaterial;
+                    passIndex = batch.CustomPassIndex;
+                }
+                else
+                {
+                    mat = m_Materials[Mathf.Clamp(batch.CullMode, 0, 2)];
+                }
+
+                cmd.DrawMeshInstancedIndirect(
+                    batch.Mesh,
+                    batch.SubMeshIndex,
+                    mat,
+                    passIndex,
+                    m_IndirectArgs,
+                    globalBatchIdx * 20,
+                    m_DrawProperties);
+                submitted++;
+            }
+
+            return submitted;
+        }
+
+        private void EnsureCombinedBuffers(int minInstances, int minBatches)
+        {
+            if (m_CombinedInstances == null || !m_CombinedInstances.IsValid() || m_CombinedInstances.count < minInstances)
+            {
+                m_CombinedInstances?.Dispose();
+                m_CombinedInstances = new GraphicsBuffer(
                     GraphicsBuffer.Target.Structured,
                     Mathf.NextPowerOfTwo(Mathf.Max(minInstances, 16)),
                     VSMUnityRigidInstanceData.Stride)
-                { name = prefix + "Instances" };
-                uploadedRevision = 0u;
+                { name = "VSMUnityRigidCombinedInstances" };
+                m_UploadedStaticRevision = 0u;
+                m_UploadedDynamicRevision = 0u;
             }
 
-            if (batchInfos == null || !batchInfos.IsValid() || batchInfos.count < minBatches)
+            if (m_CombinedBatchMeshInfos == null || !m_CombinedBatchMeshInfos.IsValid() || m_CombinedBatchMeshInfos.count < minBatches)
             {
-                batchInfos?.Dispose();
-                batchInfos = new GraphicsBuffer(
+                m_CombinedBatchMeshInfos?.Dispose();
+                m_CombinedBatchMeshInfos = new GraphicsBuffer(
                     GraphicsBuffer.Target.Structured,
                     Mathf.NextPowerOfTwo(Mathf.Max(minBatches, 8)),
                     VSMUnityRigidBatchMeshInfo.Stride)
-                { name = prefix + "BatchMeshInfos" };
-                uploadedRevision = 0u;
+                { name = "VSMUnityRigidCombinedBatchMeshInfos" };
+                m_UploadedStaticRevision = 0u;
+                m_UploadedDynamicRevision = 0u;
             }
         }
 
@@ -563,10 +608,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_Shader = null;
             m_TerrainShader = null;
 
-            m_StaticInstances?.Dispose(); m_StaticInstances = null;
-            m_StaticBatchMeshInfos?.Dispose(); m_StaticBatchMeshInfos = null;
-            m_DynamicInstances?.Dispose(); m_DynamicInstances = null;
-            m_DynamicBatchMeshInfos?.Dispose(); m_DynamicBatchMeshInfos = null;
+            m_CombinedInstances?.Dispose(); m_CombinedInstances = null;
+            m_CombinedBatchMeshInfos?.Dispose(); m_CombinedBatchMeshInfos = null;
             m_ActiveViews?.Dispose(); m_ActiveViews = null;
             m_CullDispatchArgs?.Dispose(); m_CullDispatchArgs = null;
             m_EmitDispatchArgs?.Dispose(); m_EmitDispatchArgs = null;
@@ -577,6 +620,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_PageRequests?.Dispose(); m_PageRequests = null;
             m_UploadedStaticRevision = 0u;
             m_UploadedDynamicRevision = 0u;
+            m_UploadedStaticInstanceCount = 0;
+            m_UploadedStaticBatchCount = 0;
         }
     }
 }

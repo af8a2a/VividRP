@@ -1993,14 +1993,15 @@ namespace VividRP.Runtime.RenderPass.Core
                         int dirProjCount = dirProjections.Count;
                         int dirPagesPerAxis = VirtualShadowMapPrototypeRuntime.PagesPerAxis;
                         int dirEntryCount = VirtualShadowMapPrototypeRuntime.PageTableEntryCount;
-                        // GPU indirect culling early-outs at zero GPU work when UncachedPageRectBounds has no dirty
-                        // static pages, while still rasterizing newly allocated static pages triggered by animating
-                        // receivers (ocean waves, wind-swaying foliage, moving occluders, TAA) on a stationary camera.
-                        if (unityScene.StaticIndirectLayer.InstanceCount > 0)
+                        // Unified single-pass GPU indirect culling + windowed draw across Static (Slice 1) and
+                        // Dynamic (Slice 0): halves compute dispatches (8 -> 4) and eliminates mid-pass Graphics->Compute
+                        // flushes, while emitting 0 Static culling threads whenever Static pages are 100% cache-hit.
+                        if (unityScene.StaticIndirectLayer.InstanceCount > 0 || unityScene.DynamicIndirectLayer.InstanceCount > 0)
                         {
-                            rigidIndirect.RecordLayer(
+                            rigidIndirect.RecordCombinedLayers(
                                 nativeCmd, m_VirtualShadowMapPageManagementCompute, in m_UnityRigidKernels,
-                                unityScene.StaticIndirectLayer, casterLayer: 0, isLocal: false,
+                                unityScene.StaticIndirectLayer, unityScene.DynamicIndirectLayer,
+                                includeStatic: true, includeDynamic: true, isLocal: false,
                                 dirProjections.Buffer, dirProjCount, compactStartVsmId: 0,
                                 dirEntryCount, dirPagesPerAxis,
                                 VirtualShadowMapPrototypeRuntime.PageCullHierarchy.count, dirProjCount,
@@ -2012,26 +2013,8 @@ namespace VividRP.Runtime.RenderPass.Core
                                 physicalPagePool, rasterDepth,
                                 receiverMaskEnabled: true,
                                 pageCullHierarchyEnabled: true,
-                                m_CameraCullingMask, m_ShadowData.shadowCasterState);
-                        }
-
-                        if (unityScene.DynamicIndirectLayer.InstanceCount > 0)
-                        {
-                            rigidIndirect.RecordLayer(
-                                nativeCmd, m_VirtualShadowMapPageManagementCompute, in m_UnityRigidKernels,
-                                unityScene.DynamicIndirectLayer, casterLayer: 1, isLocal: false,
-                                dirProjections.Buffer, dirProjCount, compactStartVsmId: 0,
-                                dirEntryCount, dirPagesPerAxis,
-                                VirtualShadowMapPrototypeRuntime.PageCullHierarchy.count, dirProjCount,
-                                VirtualShadowMapPrototypeRuntime.PageTable,
-                                VirtualShadowMapPrototypeRuntime.PageMetadata,
-                                VirtualShadowMapPrototypeRuntime.PageReceiverMasks,
-                                VirtualShadowMapPrototypeRuntime.UncachedPageRectBounds,
-                                VirtualShadowMapPrototypeRuntime.PageCullHierarchy,
-                                physicalPagePool, rasterDepth,
-                                receiverMaskEnabled: true,
-                                pageCullHierarchyEnabled: true,
-                                m_CameraCullingMask, m_ShadowData.shadowCasterState);
+                                m_CameraCullingMask, m_ShadowData.shadowCasterState,
+                                out _, out _);
                         }
                     }
 

@@ -22,11 +22,17 @@ struct VSMUnityRigidBatchMeshInfo
 };
 
 int _VSMUnityRigidIsLocal;
+int _VSMUnityRigidCombinedLayers;
+uint _VSMUnityRigidLayerMask;
+uint _VSMUnityRigidStaticInstanceCount;
+uint _VSMUnityRigidStaticBatchCount;
 uint _VSMUnityRigidInstanceCount;
 uint _VSMUnityRigidBatchCount;
 uint _VSMUnityRigidMaxJobs;
 uint _VSMUnityRigidMaxPageRequests;
 uint _VSMUnityRigidCameraCullingMask;
+
+#define VIVID_VSM_UNITY_RIGID_VIEW_LAYER_BIT 0x80000000u
 
 StructuredBuffer<VSMUnityRigidInstanceData> _VSMUnityRigidInstances;
 StructuredBuffer<VSMUnityRigidBatchMeshInfo> _VSMUnityRigidBatchMeshInfos;
@@ -52,16 +58,44 @@ uint VividVSMEncodeUnityRigidViewExtent(uint vsmId, uint mipPages, uint2 extent)
         | (((clamp(extent.y, 1u, 16u) - 1u) & 0xFu) << 28u);
 }
 
-// Stage 1: Compact dirty (VSMId, Mip) views for current caster layer and reset counters/args.
-// Dispatch: (1, 1, 1)
-[numthreads(1, 1, 1)]
-void VSMUnityRigidPrepareCS(uint3 id : SV_DispatchThreadID)
+uint DecodeUnityRigidViewLayer(VividVSMActiveView view)
 {
-    uint activeCount = 0u;
-    uint layer = (uint)_VSMPrototypeCasterLayer;
-    uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
-    uint maxViews = (uint)max(_VSMUnifiedMaxActiveViews, 1);
+    return _VSMUnityRigidCombinedLayers != 0
+        ? ((view.mipLevel & VIVID_VSM_UNITY_RIGID_VIEW_LAYER_BIT) != 0u ? 1u : 0u)
+        : (uint)_VSMPrototypeCasterLayer;
+}
 
+uint DecodeUnityRigidViewMip(VividVSMActiveView view)
+{
+    return view.mipLevel & ~VIVID_VSM_UNITY_RIGID_VIEW_LAYER_BIT;
+}
+
+bool IsVSMUnityRigidPageRelevant(uint virtualPageIndex, uint layer)
+{
+    if (virtualPageIndex >= (uint)_VSMPrototypePageTableEntryCount
+        || !VividVSMPageTableIsRenderable(_VSMPrototypePageTable[virtualPageIndex]))
+    {
+        return false;
+    }
+
+    const uint flags = _VSMPrototypePageMetadata[virtualPageIndex].x;
+    if ((flags & kVSMPageAllocated) == 0u || (flags & kVSMPageDeferred) != 0u)
+        return false;
+
+    return (flags & (layer == 0u ? kVSMPageDirty : kVSMPageDynamicDirty)) != 0u;
+}
+
+bool VSMUnityRigidOverlapsReceiverMask(uint page, uint2 coord, uint2 low, uint2 high, uint layer)
+{
+    return _VSMReceiverMaskEnabled == 0 || layer == 0u
+        || VividVSMReceiverMaskOverlapsRect(_VSMPageReceiverMasks[page], coord, low, high,
+            (uint)_VSMPrototypePageSize);
+}
+
+uint CompactUnityRigidViewsForLayer(uint layer, bool encodeLayerBit, uint pageSize, uint maxViews, inout uint activeCount)
+{
+    uint added = 0u;
+    uint layerTag = (encodeLayerBit && layer != 0u) ? VIVID_VSM_UNITY_RIGID_VIEW_LAYER_BIT : 0u;
     if (_VSMUnityRigidIsLocal == 0)
     {
         uint axis = (uint)max(_VSMPrototypePagesPerAxis, 1);
@@ -74,10 +108,11 @@ void VSMUnityRigidPrepareCS(uint3 id : SV_DispatchThreadID)
             {
                 VividVSMActiveView view;
                 view.vsmId = vsmId;
-                view.mipLevel = 0u;
+                view.mipLevel = layerTag;
                 view.virtualResolution = virtRes;
                 view.boundRectIndex = vsmId;
                 _VSMUnityRigidActiveViewsRW[activeCount++] = view;
+                added++;
             }
         }
     }
@@ -105,17 +140,60 @@ void VSMUnityRigidPrepareCS(uint3 id : SV_DispatchThreadID)
                     uint mipPages = isSingle ? 1u : VividVSMMipPagesPerAxis(proj.addressing.z, mip);
                     VividVSMActiveView view;
                     view.vsmId = vsmId;
-                    view.mipLevel = mip;
+                    view.mipLevel = mip | layerTag;
                     view.virtualResolution = mipPages * pageSize;
                     view.boundRectIndex = boundRectIndex;
                     _VSMUnityRigidActiveViewsRW[activeCount++] = view;
+                    added++;
                 }
             }
         }
     }
+    return added;
+}
 
-    uint instGroups = (activeCount > 0u && _VSMUnityRigidInstanceCount > 0u)
-        ? (_VSMUnityRigidInstanceCount + 63u) / 64u : 0u;
+// Stage 1: Compact dirty (VSMId, Mip) views for active caster layer(s) and reset counters/args.
+// Dispatch: (1, 1, 1)
+[numthreads(1, 1, 1)]
+void VSMUnityRigidPrepareCS(uint3 id : SV_DispatchThreadID)
+{
+    uint activeCount = 0u;
+    uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
+    uint maxViews = (uint)max(_VSMUnifiedMaxActiveViews, 1);
+    uint maxLayerInstances = 0u;
+
+    if (_VSMUnityRigidCombinedLayers == 0)
+    {
+        CompactUnityRigidViewsForLayer((uint)_VSMPrototypeCasterLayer, false, pageSize, maxViews, activeCount);
+        if (activeCount > 0u)
+            maxLayerInstances = _VSMUnityRigidInstanceCount;
+    }
+    else
+    {
+        uint layerMask = _VSMUnityRigidLayerMask != 0u ? _VSMUnityRigidLayerMask : 3u;
+        uint staticInstCount = _VSMUnityRigidStaticInstanceCount;
+        uint dynamicInstCount = _VSMUnityRigidInstanceCount > staticInstCount
+            ? (_VSMUnityRigidInstanceCount - staticInstCount) : 0u;
+        uint staticBatchCount = _VSMUnityRigidStaticBatchCount;
+        uint dynamicBatchCount = _VSMUnityRigidBatchCount > staticBatchCount
+            ? (_VSMUnityRigidBatchCount - staticBatchCount) : 0u;
+
+        if ((layerMask & 1u) != 0u && staticInstCount > 0u && staticBatchCount > 0u)
+        {
+            uint staticViews = CompactUnityRigidViewsForLayer(0u, true, pageSize, maxViews, activeCount);
+            if (staticViews > 0u)
+                maxLayerInstances = max(maxLayerInstances, staticInstCount);
+        }
+        if ((layerMask & 2u) != 0u && dynamicInstCount > 0u && dynamicBatchCount > 0u)
+        {
+            uint dynamicViews = CompactUnityRigidViewsForLayer(1u, true, pageSize, maxViews, activeCount);
+            if (dynamicViews > 0u)
+                maxLayerInstances = max(maxLayerInstances, dynamicInstCount);
+        }
+    }
+
+    uint instGroups = (activeCount > 0u && maxLayerInstances > 0u)
+        ? (maxLayerInstances + 63u) / 64u : 0u;
     _VSMUnityRigidCullDispatchArgsRW.Store4(0u, uint4(instGroups, activeCount, 1u, activeCount));
     _VSMUnityRigidEmitDispatchArgsRW.Store4(0u, uint4(0u, 1u, 1u, 0u));
 
@@ -135,6 +213,8 @@ void VSMUnityRigidPrepareCS(uint3 id : SV_DispatchThreadID)
 bool TryProjectUnityRigidInstanceToView(
     VSMUnityRigidInstanceData inst,
     VividVSMActiveView view,
+    uint layer,
+    uint globalBatchIdx,
     out VividVSMProjection proj,
     out uint mipBase,
     out uint mipPages,
@@ -165,9 +245,8 @@ bool TryProjectUnityRigidInstanceToView(
         return false;
     }
 
-    uint batchIdx = asuint(inst.localBoundsExtentAndBatch.w);
-    float wpoPadWS = batchIdx < _VSMUnityRigidBatchCount
-        ? max(asfloat(_VSMUnityRigidBatchMeshInfos[batchIdx].reserved), 0.0)
+    float wpoPadWS = globalBatchIdx < _VSMUnityRigidBatchCount
+        ? max(asfloat(_VSMUnityRigidBatchMeshInfos[globalBatchIdx].reserved), 0.0)
         : 0.0;
 
     float4x4 localToShadow = mul(proj.worldToShadow, inst.objectToWorld);
@@ -188,7 +267,6 @@ bool TryProjectUnityRigidInstanceToView(
     }
 
     uint pageSize = (uint)max(_VSMPrototypePageSize, 1);
-    uint layer = (uint)_VSMPrototypeCasterLayer;
     mipPages = max(view.virtualResolution / pageSize, 1u);
     minPage = min(lowTexel / pageSize, mipPages - 1u);
     maxPage = min(highTexel / pageSize, mipPages - 1u);
@@ -210,9 +288,10 @@ bool TryProjectUnityRigidInstanceToView(
     }
     else
     {
-        if (!VividVSMHierarchyOverlapsUnified(proj, view.mipLevel, dirtyFlag, useReceiverMask, lowTexel, highTexel))
+        uint viewMip = DecodeUnityRigidViewMip(view);
+        if (!VividVSMHierarchyOverlapsUnified(proj, viewMip, dirtyFlag, useReceiverMask, lowTexel, highTexel))
             return false;
-        mipBase = VividVSMCalcProjectionPageIndex(proj, view.mipLevel, 0u);
+        mipBase = VividVSMCalcProjectionPageIndex(proj, viewMip, 0u);
     }
 
     minTexel = lowTexel;
@@ -225,19 +304,44 @@ bool TryProjectUnityRigidInstanceToView(
 [numthreads(64, 1, 1)]
 void VSMUnityRigidCullAndCountCS(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _VSMUnityRigidInstanceCount)
-        return;
-
-    VSMUnityRigidInstanceData inst = _VSMUnityRigidInstances[id.x];
-    uint batchIdx = asuint(inst.localBoundsExtentAndBatch.w);
-    if (batchIdx >= _VSMUnityRigidBatchCount)
-        return;
-
     VividVSMActiveView view = _VSMUnityRigidActiveViews[id.y];
+    uint layer = DecodeUnityRigidViewLayer(view);
+
+    uint layerInstOffset = 0u;
+    uint layerInstCount = _VSMUnityRigidInstanceCount;
+    uint layerBatchOffset = 0u;
+    uint layerBatchCount = _VSMUnityRigidBatchCount;
+    if (_VSMUnityRigidCombinedLayers != 0)
+    {
+        if (layer == 0u)
+        {
+            layerInstCount = _VSMUnityRigidStaticInstanceCount;
+            layerBatchCount = _VSMUnityRigidStaticBatchCount;
+        }
+        else
+        {
+            layerInstOffset = _VSMUnityRigidStaticInstanceCount;
+            layerInstCount = _VSMUnityRigidInstanceCount > layerInstOffset
+                ? (_VSMUnityRigidInstanceCount - layerInstOffset) : 0u;
+            layerBatchOffset = _VSMUnityRigidStaticBatchCount;
+            layerBatchCount = _VSMUnityRigidBatchCount > layerBatchOffset
+                ? (_VSMUnityRigidBatchCount - layerBatchOffset) : 0u;
+        }
+    }
+    if (id.x >= layerInstCount)
+        return;
+
+    uint globalInstIdx = layerInstOffset + id.x;
+    VSMUnityRigidInstanceData inst = _VSMUnityRigidInstances[globalInstIdx];
+    uint localBatchIdx = asuint(inst.localBoundsExtentAndBatch.w);
+    if (localBatchIdx >= layerBatchCount)
+        return;
+    uint globalBatchIdx = layerBatchOffset + localBatchIdx;
+
     VividVSMProjection proj;
     uint mipBase, mipPages;
     uint2 minPage, maxPage, minTexel, maxTexel;
-    if (!TryProjectUnityRigidInstanceToView(inst, view, proj, mipBase, mipPages, minPage, maxPage, minTexel, maxTexel))
+    if (!TryProjectUnityRigidInstanceToView(inst, view, layer, globalBatchIdx, proj, mipBase, mipPages, minPage, maxPage, minTexel, maxTexel))
         return;
 
     uint windowSize = (uint)max(_VSMRasterWindowPages, 1);
@@ -256,8 +360,8 @@ void VSMUnityRigidCullAndCountCS(uint3 id : SV_DispatchThreadID)
         for (uint px = low.x; px <= high.x; px++)
         {
             uint pageIdx = mipBase + py * mipPages + px;
-            if (IsVSMCasterPageRelevant(pageIdx)
-                && VSMCasterOverlapsReceiverMask(pageIdx, uint2(px, py), minTexel, maxTexel))
+            if (IsVSMUnityRigidPageRelevant(pageIdx, layer)
+                && VSMUnityRigidOverlapsReceiverMask(pageIdx, uint2(px, py), minTexel, maxTexel, layer))
             {
                 nonempty = true;
                 break;
@@ -270,12 +374,12 @@ void VSMUnityRigidCullAndCountCS(uint3 id : SV_DispatchThreadID)
     if (windowCount == 0u)
         return;
 
-    InterlockedAdd(_VSMUnityRigidBatchWindowCountsRW[batchIdx], windowCount);
+    InterlockedAdd(_VSMUnityRigidBatchWindowCountsRW[globalBatchIdx], windowCount);
 
     uint jobIdx = 0u;
     _VSMUnityRigidEmitDispatchArgsRW.InterlockedAdd(12u, 1u, jobIdx);
     if (jobIdx < _VSMUnityRigidMaxJobs)
-        _VSMUnityRigidJobsRW[jobIdx] = uint2(id.x, id.y);
+        _VSMUnityRigidJobsRW[jobIdx] = uint2(globalInstIdx, id.y);
 }
 
 // Stage 3: Exclusive prefix sum across batches -> per-batch request offsets & indirect emit dispatch args.
@@ -319,29 +423,33 @@ void VSMUnityRigidEmitWindowsCS(uint3 id : SV_DispatchThreadID)
         return;
 
     uint2 job = _VSMUnityRigidJobs[id.x];
-    uint instanceIdx = job.x;
+    uint globalInstIdx = job.x;
     uint activeViewIdx = job.y;
-    if (instanceIdx >= _VSMUnityRigidInstanceCount)
-        return;
-
-    VSMUnityRigidInstanceData inst = _VSMUnityRigidInstances[instanceIdx];
-    uint batchIdx = asuint(inst.localBoundsExtentAndBatch.w);
-    if (batchIdx >= _VSMUnityRigidBatchCount)
-        return;
-
-    uint2 batchRange = _VSMUnityRigidBatchOffsets[batchIdx];
-    if (batchRange.y == 0u)
+    if (globalInstIdx >= _VSMUnityRigidInstanceCount)
         return;
 
     VividVSMActiveView view = _VSMUnityRigidActiveViews[activeViewIdx];
+    uint layer = DecodeUnityRigidViewLayer(view);
+    uint layerBatchOffset = (_VSMUnityRigidCombinedLayers != 0 && layer != 0u)
+        ? _VSMUnityRigidStaticBatchCount : 0u;
+
+    VSMUnityRigidInstanceData inst = _VSMUnityRigidInstances[globalInstIdx];
+    uint globalBatchIdx = layerBatchOffset + asuint(inst.localBoundsExtentAndBatch.w);
+    if (globalBatchIdx >= _VSMUnityRigidBatchCount)
+        return;
+
+    uint2 batchRange = _VSMUnityRigidBatchOffsets[globalBatchIdx];
+    if (batchRange.y == 0u)
+        return;
+
     VividVSMProjection proj;
     uint mipBase, mipPages;
     uint2 minPage, maxPage, minTexel, maxTexel;
-    if (!TryProjectUnityRigidInstanceToView(inst, view, proj, mipBase, mipPages, minPage, maxPage, minTexel, maxTexel))
+    if (!TryProjectUnityRigidInstanceToView(inst, view, layer, globalBatchIdx, proj, mipBase, mipPages, minPage, maxPage, minTexel, maxTexel))
         return;
 
     uint windowSize = (uint)max(_VSMRasterWindowPages, 1);
-    uint argsInstanceCountOffset = batchIdx * 20u + 4u;
+    uint argsInstanceCountOffset = globalBatchIdx * 20u + 4u;
 
     [loop]
     for (uint wy = minPage.y; wy <= maxPage.y; wy += windowSize)
@@ -359,8 +467,8 @@ void VSMUnityRigidEmitWindowsCS(uint3 id : SV_DispatchThreadID)
         for (uint px = low.x; px <= high.x; px++)
         {
             uint pageIdx = mipBase + py * mipPages + px;
-            if (IsVSMCasterPageRelevant(pageIdx)
-                && VSMCasterOverlapsReceiverMask(pageIdx, uint2(px, py), minTexel, maxTexel))
+            if (IsVSMUnityRigidPageRelevant(pageIdx, layer)
+                && VSMUnityRigidOverlapsReceiverMask(pageIdx, uint2(px, py), minTexel, maxTexel, layer))
             {
                 nonempty = true;
                 clippedLow = min(clippedLow, uint2(px, py));
@@ -376,7 +484,7 @@ void VSMUnityRigidEmitWindowsCS(uint3 id : SV_DispatchThreadID)
                 uint originPage = mipBase + clippedLow.y * mipPages + clippedLow.x;
                 uint2 extent = clippedHigh - clippedLow + 1u;
                 _VSMUnityRigidPageRequestsRW[batchRange.x + localSlot] = uint4(
-                    instanceIdx,
+                    globalInstIdx,
                     originPage,
                     VividVSMEncodeUnityRigidViewExtent(view.vsmId, mipPages, extent),
                     mipBase);

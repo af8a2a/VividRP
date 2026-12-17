@@ -266,6 +266,7 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
             {
                 var cmd = new CommandBuffer { name = "Test_Phase3_RigidIndirect" };
                 cmd.SetComputeIntParam(cs, "_VSMUnityRigidIsLocal", 1);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidCombinedLayers", 0);
                 cmd.SetComputeIntParam(cs, "_VSMUnityRigidInstanceCount", 3);
                 cmd.SetComputeIntParam(cs, "_VSMUnityRigidBatchCount", 2);
                 cmd.SetComputeIntParam(cs, "_VSMUnityRigidMaxJobs", 32);
@@ -365,6 +366,236 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
             indirectArgsBuf.GetData(argsOut);
             Assert.That(argsOut[1], Is.EqualTo(0u), "Clean cached page must emit 0 indirect windows for Batch 0.");
             Assert.That(argsOut[6], Is.EqualTo(0u), "Clean cached page must emit 0 indirect windows for Batch 1.");
+        }
+
+        [Test]
+        public void GPU_VSMUnityRigidIndirect_CombinedLayers_RespectsIndependentDirtyAndReceiverMask()
+        {
+            if (!SystemInfo.supportsComputeShaders)
+                Assert.Ignore("Compute shaders not supported.");
+
+            ComputeShader cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(ResolveShaderPath);
+            if (cs == null)
+                cs = AssetDatabase.LoadAssetAtPath<ComputeShader>("Packages/VividRP/Shaders/Core/Private/ScreenSpaceShadow.compute");
+            Assert.That(cs, Is.Not.Null);
+
+            var kernels = VirtualShadowMapUnityRigidIndirectRenderer.FindKernels(cs);
+            Assert.That(kernels.IsValid, Is.True);
+
+            const int pagesPerAxis = 8;
+            const int pageSize = 128;
+            const int totalPages = pagesPerAxis * pagesPerAxis;
+            const int totalHierarchyNodes = 128;
+            const uint pageDynamicDirtyBit = 1u << 15;
+
+            Matrix4x4 view = Matrix4x4.LookAt(Vector3.zero, Vector3.forward, Vector3.up).inverse;
+            view.m20 = -view.m20; view.m21 = -view.m21; view.m22 = -view.m22; view.m23 = -view.m23;
+            Matrix4x4 projMat = GL.GetGPUProjectionMatrix(Matrix4x4.Perspective(60f, 1f, 0.2f, 20f), true);
+            Matrix4x4 worldToClip = projMat * view;
+
+            Matrix4x4 clipToShadow = Matrix4x4.identity;
+            clipToShadow.m00 = 0.5f; clipToShadow.m03 = 0.5f;
+            clipToShadow.m11 = SystemInfo.graphicsUVStartsAtTop ? -0.5f : 0.5f;
+            clipToShadow.m13 = 0.5f;
+            Matrix4x4 worldToShadow = clipToShadow * worldToClip;
+
+            var proj = new VirtualShadowMapProjection
+            {
+                WorldToClip = worldToClip,
+                WorldToShadow = worldToShadow,
+                SelectionSphere = new Vector4(0f, 0f, 0f, 20f),
+                Parameters = new Vector4(0.05f, 0.0f, 0.0f, 0.2f),
+                LightDirectionAndSpot = new Vector4(0f, 0f, 1f, Mathf.Cos(30f * Mathf.Deg2Rad)),
+                Addressing = new uint4(0u, 0u, pagesPerAxis, 1u),
+                Meta = new uint4((uint)VividVSMLightType.Spot, 0u, 0u, 0u),
+                Extended = new uint4(0u, 0u, 0u, 0u),
+            };
+
+            uint centerPageIdx = 4u * pagesPerAxis + 4u;
+
+            // Combined layout: Static instances [0..1] (local batch 0 -> global batch 0),
+            //                  Dynamic instances [2..3] (local batch 0 -> global batch 1).
+            var instances = new VSMUnityRigidInstanceData[4];
+            instances[0] = MakeRigidInstance(new Vector3(0.05f, 0.05f, 5.0f), new Vector3(0.2f, 0.2f, 0.2f), batchIndex: 0u);
+            instances[1] = MakeRigidInstance(new Vector3(0.10f, 0.10f, 5.5f), new Vector3(0.2f, 0.2f, 0.2f), batchIndex: 0u);
+            instances[2] = MakeRigidInstance(new Vector3(0.05f, 0.05f, 5.0f), new Vector3(0.2f, 0.2f, 0.2f), batchIndex: 0u);
+            instances[3] = MakeRigidInstance(new Vector3(0.10f, 0.10f, 5.5f), new Vector3(0.2f, 0.2f, 0.2f), batchIndex: 0u);
+
+            var batchInfos = new VSMUnityRigidBatchMeshInfo[]
+            {
+                new() { IndexCountPerInstance = 36u, StartIndexLocation = 0u, BaseVertexLocation = 0 },
+                new() { IndexCountPerInstance = 24u, StartIndexLocation = 0u, BaseVertexLocation = 0 },
+            };
+
+            uint[] pageTableData = new uint[totalPages];
+            uint4[] pageMetaData = new uint4[totalPages];
+            pageTableData[centerPageIdx] = 0xC0000000u;
+            pageMetaData[centerPageIdx] = new uint4(PageAllocatedBit | PageDirtyBit | pageDynamicDirtyBit, 1u, 1u, 0u);
+
+            uint4[] uncachedBounds = new uint4[2];
+            uncachedBounds[0] = new uint4(4u, 4u, 4u, 4u); // Static dirty
+            uncachedBounds[1] = new uint4(4u, 4u, 4u, 4u); // Dynamic dirty
+
+            uint3[] hierarchy = new uint3[totalHierarchyNodes];
+            for (int i = 0; i < totalHierarchyNodes; i++)
+                hierarchy[i] = new uint3(PageAllocatedBit | PageDirtyBit | pageDynamicDirtyBit, 0xFFFFFFFFu, 0xFFFFFFFFu);
+
+            uint2[] receiverMasks = new uint2[totalPages];
+
+            using var projBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, VirtualShadowMapProjection.Stride);
+            using var instBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, VSMUnityRigidInstanceData.Stride);
+            using var batchInfoBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, VSMUnityRigidBatchMeshInfo.Stride);
+            using var pageTableBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalPages, sizeof(uint));
+            using var pageMetaBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalPages, sizeof(uint) * 4);
+            using var receiverMasksBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalPages, sizeof(uint) * 2);
+            using var boundsBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, sizeof(uint) * 4);
+            using var hierarchyBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalHierarchyNodes, sizeof(uint) * 3);
+            using var activeViewsBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 16, VividVSMActiveView.Stride);
+            using var cullArgsBuf = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 4, sizeof(uint));
+            using var emitArgsBuf = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 4, sizeof(uint));
+            using var batchCountsBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, sizeof(uint));
+            using var batchOffsetsBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, sizeof(uint) * 2);
+            using var indirectArgsBuf = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 10, sizeof(uint));
+            using var jobsBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 32, sizeof(uint) * 2);
+            using var pageReqBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 32, sizeof(uint) * 4);
+
+            projBuf.SetData(new[] { proj });
+            instBuf.SetData(instances);
+            batchInfoBuf.SetData(batchInfos);
+            pageTableBuf.SetData(pageTableData);
+            pageMetaBuf.SetData(pageMetaData);
+            boundsBuf.SetData(uncachedBounds);
+            hierarchyBuf.SetData(hierarchy);
+
+            void RunCombined(int layerMask)
+            {
+                var cmd = new CommandBuffer { name = "Test_Phase3_CombinedRigidIndirect" };
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidIsLocal", 1);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidCombinedLayers", 1);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidLayerMask", layerMask);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidStaticInstanceCount", 2);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidStaticBatchCount", 1);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidInstanceCount", 4);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidBatchCount", 2);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidMaxJobs", 32);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidMaxPageRequests", 32);
+                cmd.SetComputeIntParam(cs, "_VSMUnityRigidCameraCullingMask", ~0);
+                cmd.SetComputeIntParam(cs, "_VSMPrototypeCasterLayer", 0);
+                cmd.SetComputeIntParam(cs, "_VSMPrototypePageSize", pageSize);
+                cmd.SetComputeIntParam(cs, "_VSMPrototypePagesPerAxis", pagesPerAxis);
+                cmd.SetComputeIntParam(cs, "_VSMPrototypePageTableEntryCount", totalPages);
+                cmd.SetComputeIntParam(cs, "_VSMRasterWindowPages", 4);
+                cmd.SetComputeIntParam(cs, "_VSMProjectionCount", 1);
+                cmd.SetComputeIntParam(cs, "_VSMCompactStartVSMId", 0);
+                cmd.SetComputeIntParam(cs, "_VSMUnifiedMaxActiveViews", 16);
+                cmd.SetComputeIntParam(cs, "_VSMUnifiedTotalHierarchyNodes", totalHierarchyNodes);
+                cmd.SetComputeIntParam(cs, "_VSMUnifiedTotalBoundRects", 1);
+                cmd.SetComputeIntParam(cs, "_VSMReceiverMaskEnabled", 1);
+                cmd.SetComputeIntParam(cs, "_VSMPageCullHierarchyEnabled", 1);
+
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMProjections", projBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUncachedPageRectBounds", boundsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUnityRigidBatchMeshInfos", batchInfoBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUnityRigidActiveViewsRW", activeViewsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUnityRigidCullDispatchArgsRW", cullArgsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUnityRigidEmitDispatchArgsRW", emitArgsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUnityRigidBatchWindowCountsRW", batchCountsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.Prepare, "_VSMUnityRigidIndirectArgsRW", indirectArgsBuf);
+                cmd.DispatchCompute(cs, kernels.Prepare, 1, 1, 1);
+
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidInstances", instBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidBatchMeshInfos", batchInfoBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMProjections", projBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidActiveViews", activeViewsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUncachedPageRectBounds", boundsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMPageCullHierarchy", hierarchyBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMPrototypePageTable", pageTableBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMPrototypePageMetadata", pageMetaBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMPageReceiverMasks", receiverMasksBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidBatchWindowCountsRW", batchCountsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidJobsRW", jobsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.CullAndCount, "_VSMUnityRigidEmitDispatchArgsRW", emitArgsBuf);
+                cmd.DispatchCompute(cs, kernels.CullAndCount, cullArgsBuf, 0);
+
+                cmd.SetComputeBufferParam(cs, kernels.PrefixSumArgs, "_VSMUnityRigidBatchWindowCounts", batchCountsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.PrefixSumArgs, "_VSMUnityRigidBatchMeshInfos", batchInfoBuf);
+                cmd.SetComputeBufferParam(cs, kernels.PrefixSumArgs, "_VSMUnityRigidEmitDispatchArgsRW", emitArgsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.PrefixSumArgs, "_VSMUnityRigidBatchOffsetsRW", batchOffsetsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.PrefixSumArgs, "_VSMUnityRigidIndirectArgsRW", indirectArgsBuf);
+                cmd.DispatchCompute(cs, kernels.PrefixSumArgs, 1, 1, 1);
+
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidInstances", instBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidBatchMeshInfos", batchInfoBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMProjections", projBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidActiveViews", activeViewsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidJobs", jobsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidBatchOffsets", batchOffsetsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUncachedPageRectBounds", boundsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMPageCullHierarchy", hierarchyBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMPrototypePageTable", pageTableBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMPrototypePageMetadata", pageMetaBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMPageReceiverMasks", receiverMasksBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidEmitDispatchArgsRW", emitArgsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidIndirectArgsRW", indirectArgsBuf);
+                cmd.SetComputeBufferParam(cs, kernels.EmitWindows, "_VSMUnityRigidPageRequestsRW", pageReqBuf);
+                cmd.DispatchCompute(cs, kernels.EmitWindows, emitArgsBuf, 0);
+
+                Graphics.ExecuteCommandBuffer(cmd);
+                cmd.Release();
+            }
+
+            uint[] argsOut = new uint[10];
+            uint[] cullArgsOut = new uint[4];
+            uint2[] offsetsOut = new uint2[4];
+            uint4[] reqOut = new uint4[8];
+
+            // 1. Both layers dirty, ReceiverMask == 0: Static bypasses ReceiverMask (2 windows), Dynamic is culled (0 windows).
+            receiverMasks[centerPageIdx] = uint2.zero;
+            receiverMasksBuf.SetData(receiverMasks);
+            RunCombined(layerMask: 3);
+            indirectArgsBuf.GetData(argsOut);
+            Assert.That(argsOut[0], Is.EqualTo(36u));
+            Assert.That(argsOut[1], Is.EqualTo(2u), "Static layer must bypass empty ReceiverMask.");
+            Assert.That(argsOut[5], Is.EqualTo(24u));
+            Assert.That(argsOut[6], Is.EqualTo(0u), "Dynamic layer must be culled when ReceiverMask is empty.");
+
+            // 2. Both layers dirty, ReceiverMask covers page: Static gets [0..2) with inst 0/1, Dynamic gets [2..4) with inst 2/3.
+            receiverMasks[centerPageIdx] = new uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+            receiverMasksBuf.SetData(receiverMasks);
+            RunCombined(layerMask: 3);
+            indirectArgsBuf.GetData(argsOut);
+            batchOffsetsBuf.GetData(offsetsOut);
+            pageReqBuf.GetData(reqOut);
+            Assert.That(argsOut[1], Is.EqualTo(2u));
+            Assert.That(argsOut[6], Is.EqualTo(2u));
+            Assert.That(offsetsOut[0], Is.EqualTo(new uint2(0u, 2u)));
+            Assert.That(offsetsOut[1], Is.EqualTo(new uint2(2u, 2u)));
+            Assert.That(reqOut[0].x < 2u && reqOut[1].x < 2u, Is.True, "Static requests must index static instances [0..1].");
+            Assert.That(reqOut[2].x >= 2u && reqOut[3].x >= 2u, Is.True, "Dynamic requests must index dynamic instances [2..3].");
+
+            // 3. Static clean (cache hit), Dynamic dirty: only 1 active view compacted (Dynamic), Static emits 0, Dynamic emits 2.
+            uncachedBounds[0] = new uint4(0xFFFFu, 0xFFFFu, 0u, 0u);
+            boundsBuf.SetData(uncachedBounds);
+            pageMetaData[centerPageIdx] = new uint4(PageAllocatedBit | PageCachedBit | pageDynamicDirtyBit, 1u, 1u, 0u);
+            pageMetaBuf.SetData(pageMetaData);
+            RunCombined(layerMask: 3);
+            cullArgsBuf.GetData(cullArgsOut);
+            indirectArgsBuf.GetData(argsOut);
+            Assert.That(cullArgsOut[1], Is.EqualTo(1u), "Static cache hit must compact 0 Static active views.");
+            Assert.That(argsOut[1], Is.EqualTo(0u), "Clean Static layer must emit 0 windows.");
+            Assert.That(argsOut[6], Is.EqualTo(2u), "Dirty Dynamic layer must still emit 2 windows.");
+
+            // 4. Static dirty again, but layerMask = 2 (Dynamic only): Static is gated off cleanly.
+            uncachedBounds[0] = new uint4(4u, 4u, 4u, 4u);
+            boundsBuf.SetData(uncachedBounds);
+            pageMetaData[centerPageIdx] = new uint4(PageAllocatedBit | PageDirtyBit | pageDynamicDirtyBit, 1u, 1u, 0u);
+            pageMetaBuf.SetData(pageMetaData);
+            RunCombined(layerMask: 2);
+            cullArgsBuf.GetData(cullArgsOut);
+            indirectArgsBuf.GetData(argsOut);
+            Assert.That(cullArgsOut[1], Is.EqualTo(1u), "Dynamic-only layerMask must compact only Dynamic active view.");
+            Assert.That(argsOut[1], Is.EqualTo(0u), "Dynamic-only layerMask must emit 0 Static windows.");
+            Assert.That(argsOut[6], Is.EqualTo(2u), "Dynamic-only layerMask must emit 2 Dynamic windows.");
         }
 
         private static VSMUnityRigidInstanceData MakeRigidInstance(Vector3 position, Vector3 halfExtents, uint batchIndex)

@@ -514,32 +514,23 @@ namespace VividRP.Runtime.VirtualShadowMap
                         bool useRigidIndirect = rigidIndirect.IsReady && kernels.UnityRigid.IsValid && rasterDepth != null;
                         if (useRigidIndirect)
                         {
-                            if (drawStaticUnityLayer && unityScene.StaticIndirectLayer.InstanceCount > 0)
+                            if ((drawStaticUnityLayer && unityScene.StaticIndirectLayer.InstanceCount > 0)
+                                || unityScene.DynamicIndirectLayer.InstanceCount > 0)
                             {
-                                LastLocalUnityStaticIndirectDraws = rigidIndirect.RecordLayer(
-                                    cmd, shader, in kernels.UnityRigid, unityScene.StaticIndirectLayer,
-                                    casterLayer: 0, isLocal: true,
+                                rigidIndirect.RecordCombinedLayers(
+                                    cmd, shader, in kernels.UnityRigid,
+                                    unityScene.StaticIndirectLayer, unityScene.DynamicIndirectLayer,
+                                    includeStatic: drawStaticUnityLayer, includeDynamic: true, isLocal: true,
                                     localGrid.UnifiedProjections, projCount, dirCount, totalEntries,
                                     pagesPerAxis: 1, totalHierarchy, totalBoundRects,
                                     m_PageTable, m_PageMetadata, localGrid.LocalPageReceiverMasks,
                                     m_UncachedPageRectBounds, m_PageCullHierarchy,
                                     m_PhysicalPagePool, rasterDepth,
                                     receiverMaskEnabled: true, pageCullHierarchyEnabled: true,
-                                    cameraCullingMask, Vector4.zero);
-                            }
-
-                            if (unityScene.DynamicIndirectLayer.InstanceCount > 0)
-                            {
-                                LastLocalUnityDynamicIndirectDraws = rigidIndirect.RecordLayer(
-                                    cmd, shader, in kernels.UnityRigid, unityScene.DynamicIndirectLayer,
-                                    casterLayer: 1, isLocal: true,
-                                    localGrid.UnifiedProjections, projCount, dirCount, totalEntries,
-                                    pagesPerAxis: 1, totalHierarchy, totalBoundRects,
-                                    m_PageTable, m_PageMetadata, localGrid.LocalPageReceiverMasks,
-                                    m_UncachedPageRectBounds, m_PageCullHierarchy,
-                                    m_PhysicalPagePool, rasterDepth,
-                                    receiverMaskEnabled: true, pageCullHierarchyEnabled: true,
-                                    cameraCullingMask, Vector4.zero);
+                                    cameraCullingMask, Vector4.zero,
+                                    out int localStaticDraws, out int localDynamicDraws);
+                                LastLocalUnityStaticIndirectDraws = localStaticDraws;
+                                LastLocalUnityDynamicIndirectDraws = localDynamicDraws;
                             }
                         }
 

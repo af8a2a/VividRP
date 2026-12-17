@@ -171,6 +171,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private Vector4 m_ReceiverQuality, m_ReceiverParameters, m_ReceiverSMRTParameters, m_MarkingLight;
         private bool m_CullBackfacingPixels;
         private bool m_PagePressureEnabled;
+        private bool m_PreservePagePressureOnReset;
+        private static readonly int VSMPreservePagePressureOnResetId = Shader.PropertyToID("_VSMPreservePagePressureOnReset");
 
         private int m_ReceiverWidth, m_ReceiverHeight;
 
@@ -523,6 +525,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ResetProductionFeedback = clearKernel == m_VSMResetReceiverFeedbackKernel;
             using (new ProfilingScope(cmd, VSMProfiling.ResetFeedback))
             {
+                cmd.SetComputeIntParam(shader, VSMPreservePagePressureOnResetId,
+                    m_PreservePagePressureOnReset ? 1 : 0);
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapReceiverQuality.ParametersId, m_ReceiverQuality);
                 cmd.SetComputeBufferParam(shader, clearKernel, VirtualShadowMapReceiverQuality.PressureRWId,
                     VirtualShadowMapPrototypeRuntime.PagePressure);
@@ -849,6 +853,8 @@ namespace VividRP.Runtime.RenderPass.Core
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapPrototypeRuntime.AllocationSummary, AccessFlags.ReadWrite);
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapPrototypeRuntime.PageWorkList, AccessFlags.ReadWrite);
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs, AccessFlags.ReadWrite);
+            VirtualShadowMapPrototypeRuntime.ResolvePagePressureForCamera(
+                m_PageDebugCameraEntityId, out m_PreservePagePressureOnReset);
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapPrototypeRuntime.PagePressure, AccessFlags.ReadWrite);
             if (ProductionFeedbackEnabled)
                 PassRecorder.ImportBufferForPass(this, VirtualShadowMapPrototypeRuntime.ProductionFeedback, AccessFlags.ReadWrite);

@@ -84,6 +84,9 @@ void VSMCompleteProductionFeedback(uint3 id : SV_DispatchThreadID)
 
 // 1 keeps the qualified per-page path; larger values enable experimental windows.
 int _VSMRasterWindowPages;
+// 0 (default): VSMPrototypeResetReceiverFeedback resets PagePressure to 0 (matches unit tests / cold cameras).
+// 1: preserves this camera's own converged PagePressure across multi-camera switches while still clearing shared Metadata.z.
+int _VSMPreservePagePressureOnReset;
 #include "../Culling/VSMPageCulling.hlsl"
 #include "../Culling/VSMHZB.hlsl"
 #include "../Cache/VSMCacheInvalidation.hlsl"
@@ -766,7 +769,7 @@ void VSMPrototypeClearReceiverRequests(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void VSMPrototypeResetReceiverFeedback(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    if (dispatchThreadID.x == 0u) UpdateVSMPagePressure(true);
+    if (dispatchThreadID.x == 0u) UpdateVSMPagePressure(_VSMPreservePagePressureOnReset == 0);
     uint virtualPageIndex = dispatchThreadID.x;
     if (virtualPageIndex >= (uint)_VSMPrototypePageTableEntryCount)
         return;

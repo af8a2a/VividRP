@@ -98,6 +98,16 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly Unity.Mathematics.uint4[] s_ProductionFeedbackUpload = new Unity.Mathematics.uint4[4];
         private static GraphicsBuffer s_PagePressure;
         private static readonly Unity.Mathematics.uint4[] s_PagePressureUpload = new Unity.Mathematics.uint4[3];
+        private const int MaxCameraPagePressureSlots = 4;
+        private struct CameraPagePressureSlot
+        {
+            public ulong CameraEntityId;
+            public GraphicsBuffer Buffer;
+            public ulong LastUsedStamp;
+        }
+        private static readonly CameraPagePressureSlot[] s_CameraPagePressureSlots = new CameraPagePressureSlot[MaxCameraPagePressureSlots];
+        private static GraphicsBuffer s_ActivePagePressure;
+        private static ulong s_PagePressureUseStamp;
         private static GraphicsBuffer s_MeshletPageRequests;
         private static GraphicsBuffer s_MeshletPageIndirectArgs;
         private static GraphicsBuffer s_MeshletRasterPages;
@@ -169,7 +179,56 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static GraphicsBuffer PageWorkList => s_PageWorkList;
         internal static GraphicsBuffer PageWorkDispatchArgs => s_PageWorkDispatchArgs;
         internal static GraphicsBuffer ProductionFeedback => s_ProductionFeedback;
-        internal static GraphicsBuffer PagePressure => s_PagePressure;
+        internal static GraphicsBuffer PagePressure =>
+            s_ActivePagePressure != null && s_ActivePagePressure.IsValid() ? s_ActivePagePressure : s_PagePressure;
+
+        // Retains per-camera converged PagePressure state (up to 4 cameras, e.g. GameView + SceneView)
+        // so alternating Editor cameras never reset bias to 0 and trigger physical-page overflow flicker.
+        internal static GraphicsBuffer ResolvePagePressureForCamera(ulong cameraEntityId, out bool preservePressure)
+        {
+            if (cameraEntityId == 0ul)
+            {
+                s_ActivePagePressure = s_PagePressure;
+                preservePressure = false;
+                return s_PagePressure;
+            }
+
+            int emptyIndex = -1;
+            int lruIndex = 0;
+            ulong lruStamp = ulong.MaxValue;
+            for (int i = 0; i < MaxCameraPagePressureSlots; i++)
+            {
+                ref CameraPagePressureSlot slot = ref s_CameraPagePressureSlots[i];
+                if (slot.CameraEntityId == cameraEntityId && slot.Buffer != null && slot.Buffer.IsValid())
+                {
+                    slot.LastUsedStamp = ++s_PagePressureUseStamp;
+                    s_ActivePagePressure = slot.Buffer;
+                    preservePressure = true;
+                    return slot.Buffer;
+                }
+                if (slot.CameraEntityId == 0ul && emptyIndex < 0)
+                    emptyIndex = i;
+                if (slot.LastUsedStamp < lruStamp)
+                {
+                    lruStamp = slot.LastUsedStamp;
+                    lruIndex = i;
+                }
+            }
+
+            int targetIndex = emptyIndex >= 0 ? emptyIndex : lruIndex;
+            ref CameraPagePressureSlot target = ref s_CameraPagePressureSlots[targetIndex];
+            if (target.Buffer == null || !target.Buffer.IsValid())
+            {
+                target.Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, s_PagePressureUpload.Length, sizeof(uint) * 4)
+                { name = "VSMCameraPagePressure" };
+            }
+            target.Buffer.SetData(s_PagePressureUpload);
+            target.CameraEntityId = cameraEntityId;
+            target.LastUsedStamp = ++s_PagePressureUseStamp;
+            s_ActivePagePressure = target.Buffer;
+            preservePressure = false;
+            return target.Buffer;
+        }
         internal static GraphicsBuffer MeshletPageRequests =>
             s_MeshletPageRequests;
         internal static GraphicsBuffer MeshletPageIndirectArgs =>
@@ -1111,6 +1170,13 @@ namespace VividRP.Runtime.VirtualShadowMap
             {
                 s_PagePressure?.Dispose();
                 s_PagePressure = null;
+                s_ActivePagePressure = null;
+                for (int i = 0; i < MaxCameraPagePressureSlots; i++)
+                {
+                    s_CameraPagePressureSlots[i].Buffer?.Dispose();
+                    s_CameraPagePressureSlots[i] = default;
+                }
+                s_PagePressureUseStamp = 0ul;
             }
             s_MeshletPageRequests?.Dispose();
             s_MeshletPageRequests = null;

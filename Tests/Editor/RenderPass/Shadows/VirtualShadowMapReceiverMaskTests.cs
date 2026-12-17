@@ -98,6 +98,7 @@ namespace VividRP.Editor.Tests
             "VSMShadowResolveAdaptive",
             "TraceSMRTRays",
             "TraceSMRTClipmaps",
+            "TraceSMRTClipmapsLegacy",
             "FilterSMRTFootprints",
             "FilterSMRTFootprintsCached",
             "SampleTaps",
@@ -115,6 +116,16 @@ namespace VividRP.Editor.Tests
             "MarkPageWritesGrouped",
             "MarkFootprintPairs",
             "ResolveOnlyReceivers",
+            "InspectUEPointSample",
+            "InspectUEMappedTexel",
+            "InspectSMRTClipmapSample",
+            "InspectSMRTTraceHistory",
+            "InspectUETrace0",
+            "InspectUETrace1",
+            "InspectUETrace2",
+            "InspectUETrace3",
+            "InspectUETrace4",
+            "InspectUETrace5",
         };
 
         internal VirtualShadowMapReceiverMaskTestBuffers(ComputeShader shader, int pages = 1, int slots = 1, bool enabled = false)

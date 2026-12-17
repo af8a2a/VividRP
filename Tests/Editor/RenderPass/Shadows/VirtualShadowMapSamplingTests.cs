@@ -363,6 +363,39 @@ namespace VividRP.Editor.Tests
             Assert.That(result[0].y, Is.EqualTo((depth - .5f) / 2.5f + .3f).Within(1e-6));
         }
 
+        [Test]
+        public void UEReceiverMask_UncoveredFinePagePromotesToCoveredCoarserPage_WhileCoveredFineStaysNative()
+        {
+            using var f = new Fixture();
+            f.ProjectionData[0].WorldToShadow.m22 = .1f;
+            f.ProjectionData[0].WorldToShadow.m23 = .3f;
+            f.ProjectionData[1].WorldToShadow.m22 = .25f;
+            f.ProjectionData[1].WorldToShadow.m23 = .5f;
+            // Native L0 page 0 at slot 1 has empty dynamic depth (0.0); native L1 page 4 at slot 5 has occluder (0.75).
+            f.Map(0, 1, 0f);
+            f.Map(4, 5, .75f);
+            f.Shader.SetInt("_VSMReceiverMaskEnabled", 1);
+            var completed = new uint2[16];
+            completed[1] = uint2.zero;                 // L0 page 0: dilation-only / uncovered cell
+            completed[5] = new uint2(uint.MaxValue);   // L1 page 4: marked and rendered for this receiver
+            f.ReceiverMasks.Completed.SetData(completed);
+            f.Upload();
+
+            var sampleInput = new[] { new float4(.25f, .25f, .7f, 0) };
+            var promoted = f.Run("InspectSMRTClipmapSample", sampleInput);
+            Assert.That(promoted[0].x, Is.EqualTo(1f));
+            Assert.That(promoted[0].y, Is.EqualTo((.75f - .5f) / 2.5f + .3f).Within(1e-6),
+                "Uncovered native fine page must promote to the covered coarser native page instead of reading empty dynamic depth.");
+
+            // Once L0 page 0 itself covers the cell, keep native L0 directly.
+            completed[1] = new uint2(uint.MaxValue);
+            f.ReceiverMasks.Completed.SetData(completed);
+            var native = f.Run("InspectSMRTClipmapSample", sampleInput);
+            Assert.That(native[0].x, Is.EqualTo(1f));
+            Assert.That(native[0].y, Is.EqualTo(0f).Within(1e-6),
+                "Covered native fine page must remain on L0 without promoting.");
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void UEPointFilter_UsesMappedDepthSlopeAndIgnoresLegacyPCF(bool coarse)

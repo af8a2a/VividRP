@@ -464,6 +464,12 @@ struct VSMSMRTClipmapRayState
 
 // UE SampleVirtualShadowMapClipmap: one source PT lookup, at most one
 // native destination PT lookup. No per-ray search through resident metadata.
+// When dynamic receiver masks are enabled and a mapped fine page does not cover
+// this texel (e.g. a dilation-only border page or a partially marked fine page
+// whose receiver was coarsened by PagePressure), promote to the finest coarser
+// native page within the pressure search window whose completed receiver mask
+// covers this texel. If none exists, preserve the original resident mapping so
+// static depth and mask-free residency contracts remain intact.
 bool ResolveVSMSMRTMappedTexel(float2 uv, int index, out int mappedIndex,
     out int2 physical, out float2 mappedUV)
 {
@@ -492,8 +498,46 @@ bool ResolveVSMSMRTMappedTexel(float2 uv, int index, out int mappedIndex,
         // Only THIS LOD is valid here; never follow a second alias.
         if (!VividVSMPageTableIsNative(entry)) return false;
     }
+    uint pageSize = (uint)_VSMPrototypePageSize;
     uint2 physicalPage = VividVSMPageTableAddress(entry);
-    physical = (int2)(physicalPage * (uint)_VSMPrototypePageSize) + texel % _VSMPrototypePageSize;
+    uint2 texelInPage = (uint2)(texel % _VSMPrototypePageSize);
+    physical = (int2)(physicalPage * pageSize + texelInPage);
+    if (_VSMReceiverMaskEnabled != 0)
+    {
+        uint slot = VividVSMPageTableSlot(entry, (uint)_VSMPrototypePhysicalPagesPerRow);
+        if (!VividVSMReceiverMaskTexel(_VSMPhysicalReceiverMasks[slot], texelInPage, pageSize))
+        {
+            int maxStep = 1;
+#if defined(VIVID_VSM_PAGE_PRESSURE)
+            if (_VSMReceiverQuality.x > 1.5)
+                maxStep = max(1, (int)ceil(max(asfloat(_VSMPagePressure[0].x), 0.0)) + 1);
+#endif
+            int limit = min(_VSMProjectionCount - 1, mappedIndex + maxStep);
+            [loop]
+            for (int candidate = mappedIndex + 1; candidate <= limit; candidate++)
+            {
+                uint candidateOffset = (uint)(candidate - index);
+                int2 delta = _VSMClipmapPageOffsets[index * _VSMProjectionCount + candidate];
+                int2 page = ((int2)basePage + delta) >> candidateOffset;
+                if (any(page < 0) || any(page >= (int)axis)) continue;
+                uint candidateEntry = _VSMPrototypePageTable[((uint)candidate * axis + (uint)page.y) * axis + (uint)page.x];
+                VSM_COST_ADD(11, 1u);
+                if (!VividVSMPageTableIsNative(candidateEntry)) continue;
+                float scale = rcp(float(1u << candidateOffset));
+                float2 candidateUV = uv * scale + float2(delta) * (scale / axis);
+                int2 low = page * _VSMPrototypePageSize;
+                int2 candidateTexel = clamp((int2)(candidateUV * _VSMPrototypeVirtualResolution), low, low + _VSMPrototypePageSize - 1);
+                uint2 candidateTexelInPage = (uint2)(candidateTexel % _VSMPrototypePageSize);
+                uint candidateSlot = VividVSMPageTableSlot(candidateEntry, (uint)_VSMPrototypePhysicalPagesPerRow);
+                if (!VividVSMReceiverMaskTexel(_VSMPhysicalReceiverMasks[candidateSlot], candidateTexelInPage, pageSize))
+                    continue;
+                mappedIndex = candidate;
+                mappedUV = candidateUV;
+                physical = (int2)(VividVSMPageTableAddress(candidateEntry) * pageSize + candidateTexelInPage);
+                break;
+            }
+        }
+    }
     return true;
 }
 

@@ -120,6 +120,7 @@ namespace VividRP.Editor.Tests
             var shader = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(Production));
             var sampler = Object.Instantiate(AssetDatabase.LoadAssetAtPath<ComputeShader>(Sampling));
             int perLevel = axis * axis, count = levels * perLevel;
+            using var receiverMasks = new VirtualShadowMapReceiverMaskTestBuffers(sampler, count, 16, enabled: false);
             using var table = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, 4);
             using var offsets = new GraphicsBuffer(GraphicsBuffer.Target.Structured, levels * levels, 8);
             using var inputs = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, 16);

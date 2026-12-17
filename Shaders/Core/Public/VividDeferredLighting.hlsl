@@ -558,6 +558,31 @@ float EvaluateDeferredAreaShadowAttenuation(
     return 1.0;
 }
 
+// Opaque deferred shading-normal horizon clamp (Frostbite / HDRP / UE5 GetShiftedNormal):
+// Perturbed normal-map ridges on visible front-facing opaque triangles can dip behind
+// viewDirectionWS at grazing angles. Minimally project N onto the view hemisphere so
+// direct/indirect OpenPBR lighting never drops to (0,0,0) black or flickers across dot(N,V)==0.
+float3 VividClampOpaqueDeferredNormalToView(float3 normalWS, float3 viewDirectionWS)
+{
+    const float kMinNdotV = 1e-2f;
+    float nDotV = dot(normalWS, viewDirectionWS);
+    if (nDotV < kMinNdotV)
+        normalWS = SafeNormalize(normalWS + viewDirectionWS * (kMinNdotV - nDotV));
+    return normalWS;
+}
+
+void VividClampOpaqueDeferredBasisToView(inout OpenPBR_Basis basis, float3 viewDirectionWS)
+{
+    const float kMinNdotV = 1e-2f;
+    float nDotV = dot(basis.n, viewDirectionWS);
+    if (nDotV < kMinNdotV)
+    {
+        float3 shiftedN = SafeNormalize(basis.n + viewDirectionWS * (kMinNdotV - nDotV));
+        float handedness = dot(cross(basis.n, basis.t), basis.b) < 0.0f ? -1.0f : 1.0f;
+        basis = VividMakeOpenPBRBasisFromTangent(shiftedN, basis.t, handedness);
+    }
+}
+
 bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
     uint2 pixelCoord, float3 positionWS, out VividSimpleSlabDeferredLighting result,
     out float3 diffuseBounce)
@@ -596,11 +621,9 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
         return false;
     if (VividValidateOpenPBROpaqueInputs(inputs, 0u) != 0u)
         return false;
-    float3 unitNormalWS = normalize(inputs.normalWS);
-    inputs.normalWS = unitNormalWS;
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
-    if (dot(unitNormalWS, viewDirectionWS) <= 0.0f)
-        return true;
+    float3 unitNormalWS = VividClampOpaqueDeferredNormalToView(normalize(inputs.normalWS), viewDirectionWS);
+    inputs.normalWS = unitNormalWS;
 
     // Split live ranges into 3 non-overlapping phases (Indirect -> Directional/Punctual -> Area)
     // so OpenPBR_ResolvedInputs and OpenPBR_PreparedBsdf never stay live across IBL/Lumen or LTC loops.
@@ -930,11 +953,15 @@ bool TryEvaluateDeferredOpenPBRV2Lighting(VividSurfaceSummaryData summary,
     float surfaceAO = saturate(summary.ambientOcclusion);
 
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
+    VividClampOpaqueDeferredBasisToView(resolved.geometry_basis, viewDirectionWS);
+    if (resolved.coat_weight > 0.0f && v2Inputs.hasIndependentCoatNormal != 0u)
+        VividClampOpaqueDeferredBasisToView(resolved.geometry_coat_basis, viewDirectionWS);
+    else
+        resolved.geometry_coat_basis = resolved.geometry_basis;
     float3 baseNormal = resolved.geometry_basis.n;
     float3 coatNormal = resolved.geometry_coat_basis.n;
-    if (dot(baseNormal, viewDirectionWS) <= 0.0f
-        && (resolved.coat_weight <= 0.0f || dot(coatNormal, viewDirectionWS) <= 0.0f))
-        return true;
+    v2Inputs.core.normalWS = baseNormal;
+    v2Inputs.coatNormalWS = coatNormal;
 
     OpenPBR_PreparedBsdf prepared = VividPrepareOpenPBRV2(resolved, viewDirectionWS);
     VividOpenPBRV2AlbedoComponents comp = VividEvaluateOpenPBRV2AlbedoComponents(
@@ -1085,19 +1112,20 @@ bool TryEvaluateDeferredSubstrateMultiClosureLighting(VividSurfaceSummaryData su
         {
             if (!VividTryResolveOpenPBRV2Inputs(closures[c], resolvedList[c]))
                 return false;
-            float3 n = resolvedList[c].geometry_basis.n;
-            float3 cn = resolvedList[c].geometry_coat_basis.n;
-            if (dot(n, viewDirectionWS) > 0.0f
-                || (resolvedList[c].coat_weight > 0.0f && dot(cn, viewDirectionWS) > 0.0f))
-            {
-                closureFrontFacing[c] = true;
-                preparedList[c] = VividPrepareOpenPBRV2(resolvedList[c], viewDirectionWS);
-                compList[c] = VividEvaluateOpenPBRV2AlbedoComponents(
-                    closures[c], resolvedList[c], preparedList[c], viewDirectionWS);
-                albedoList[c] = openpbr_make_diffuse_specular(
-                    compList[c].diffuse,
-                    compList[c].baseSpecular + compList[c].coatSpecular + compList[c].fuzzSpecular);
-            }
+            VividClampOpaqueDeferredBasisToView(resolvedList[c].geometry_basis, viewDirectionWS);
+            if (resolvedList[c].coat_weight > 0.0f && closures[c].hasIndependentCoatNormal != 0u)
+                VividClampOpaqueDeferredBasisToView(resolvedList[c].geometry_coat_basis, viewDirectionWS);
+            else
+                resolvedList[c].geometry_coat_basis = resolvedList[c].geometry_basis;
+            closures[c].core.normalWS = resolvedList[c].geometry_basis.n;
+            closures[c].coatNormalWS = resolvedList[c].geometry_coat_basis.n;
+            closureFrontFacing[c] = true;
+            preparedList[c] = VividPrepareOpenPBRV2(resolvedList[c], viewDirectionWS);
+            compList[c] = VividEvaluateOpenPBRV2AlbedoComponents(
+                closures[c], resolvedList[c], preparedList[c], viewDirectionWS);
+            albedoList[c] = openpbr_make_diffuse_specular(
+                compList[c].diffuse,
+                compList[c].baseSpecular + compList[c].coatSpecular + compList[c].fuzzSpecular);
         }
     }
 

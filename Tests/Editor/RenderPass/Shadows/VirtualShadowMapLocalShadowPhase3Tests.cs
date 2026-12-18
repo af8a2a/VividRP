@@ -292,6 +292,9 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
                 var cmd = new CommandBuffer();
                 cmd.SetComputeTextureParam(shader, kernel, "_DepthTexture", depthTex);
                 cmd.SetComputeTextureParam(shader, kernel, "_GBuffer1", gbuf1Tex);
+                cmd.SetComputeIntParam(shader, "_SubstrateClosureBufferEnabled", 0);
+                cmd.SetComputeTextureParam(shader, kernel, "_SubstrateClosureBuffer",
+                    VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 cmd.SetComputeTextureParam(shader, kernel, "_VSMPhysicalPagePool", poolRt);
                 cmd.SetComputeTextureParam(shader, kernel, VirtualShadowMapLocalShadowResolver.LocalShadowMaskBitsRWId, maskRt);
                 cmd.SetComputeBufferParam(shader, kernel, "_VSMPrototypePageTable", pageTableBuf);
@@ -483,6 +486,9 @@ namespace VividRP.Tests.Editor.RenderPass.Shadows
                 var cmd = new CommandBuffer();
                 cmd.SetComputeTextureParam(shader, kernel, "_DepthTexture", depthTex);
                 cmd.SetComputeTextureParam(shader, kernel, "_GBuffer1", gbuf1Tex);
+                cmd.SetComputeIntParam(shader, "_SubstrateClosureBufferEnabled", 0);
+                cmd.SetComputeTextureParam(shader, kernel, "_SubstrateClosureBuffer",
+                    VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 cmd.SetComputeTextureParam(shader, kernel, "_VSMPhysicalPagePool", poolRt);
                 cmd.SetComputeTextureParam(shader, kernel, VirtualShadowMapLocalShadowResolver.LocalShadowMaskBitsRWId, maskRt);
                 cmd.SetComputeBufferParam(shader, kernel, "_VSMPrototypePageTable", pageTableBuf);

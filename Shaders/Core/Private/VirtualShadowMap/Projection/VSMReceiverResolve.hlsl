@@ -451,25 +451,47 @@ float SampleUEVSMDirectionalPCF(float3 positionWS, float3 normalWS, int index, f
     return sum / weightSum;
 }
 
-float ResolveVSMReceiverMode(float3 positionWS, float3 normalWS, uint2 pixel, bool smrt, out bool unavailable)
+float ResolveVSMReceiverMode(
+    float3 positionWS,
+    float3 normalWS,
+    uint2 pixel,
+    bool smrt,
+    VSMReceiverShadingFlags shadingFlags,
+    out bool unavailable)
 {
     unavailable = false;
     if (_VSMPrototypeEnabled == 0 || _VSMProjectionCount <= 0) return 1.0;
-    float3 normal = normalWS * rsqrt(max(dot(normalWS, normalWS), 1e-8));
+    float3 light = normalize(_VSMProjections[0].worldToShadow[2].xyz);
+    float3 normal = shadingFlags.isHair
+        ? light
+        : normalWS * rsqrt(max(dot(normalWS, normalWS), 1e-8));
     VSMSMRTReceiverSamples samples = (VSMSMRTReceiverSamples)0;
     // Apply the common receiver offset before GetMappedClipmap, as UE's caller
-    // does. The screen ray only chooses a distance; it never returns a shadow.
+    // does (VirtualShadowMapProjection.usf:240-262). The screen ray only chooses
+    // a distance; it never returns a shadow. Subsurface/thin-walled receivers
+    // bypass normal bias (backlit foliage normals point away from the light) and
+    // subsurface/hair receivers skip screen-space contact ray casts, retaining
+    // rayStartOffset = rayLength to step past thin-surface self-shadowing.
     if (_VSMReceiverOffsetParameters.x > 0)
     {
         float eyeDepth = dot(_VSMReceiverViewForward, float4(positionWS, 1));
         float rayLength = eyeDepth * _VSMReceiverOffsetParameters.y + _VSMReceiverOffsetParameters.z;
-        positionWS += normal * VSMReceiverNormalBiasLength(
-            positionWS - _VSMProjections[0].selectionSphere.xyz, eyeDepth);
+        if (!shadingFlags.isSubsurface)
+        {
+            positionWS += normal * VSMReceiverNormalBiasLength(
+                positionWS - _VSMProjections[0].selectionSphere.xyz, eyeDepth);
+        }
         if (rayLength > 0)
         {
-            PrepareVSMSMRTReceiverSamples(pixel, samples);
-            float3 light = normalize(_VSMProjections[0].worldToShadow[2].xyz);
-            samples.rayStartOffset = VSMReceiverScreenRayCast(positionWS, light, rayLength, samples.stepOffset);
+            if (shadingFlags.isSubsurface || shadingFlags.isHair)
+            {
+                samples.rayStartOffset = rayLength;
+            }
+            else
+            {
+                PrepareVSMSMRTReceiverSamples(pixel, samples);
+                samples.rayStartOffset = VSMReceiverScreenRayCast(positionWS, light, rayLength, samples.stepOffset);
+            }
         }
     }
     int index = SelectVSMClipmapLevel(positionWS, false);
@@ -502,13 +524,25 @@ float ResolveVSMReceiverMode(float3 positionWS, float3 normalWS, uint2 pixel, bo
     return SampleUEVSMDirectional(positionWS, normal, index, samples.rayStartOffset, unavailable);
 }
 
-float ResolveVSMReceiver(float3 positionWS, float3 normalWS, uint2 pixel)
+float ResolveVSMReceiverMode(float3 positionWS, float3 normalWS, uint2 pixel, bool smrt, out bool unavailable)
+{
+    VSMReceiverShadingFlags defaultFlags = (VSMReceiverShadingFlags)0;
+    return ResolveVSMReceiverMode(positionWS, normalWS, pixel, smrt, defaultFlags, unavailable);
+}
+
+float ResolveVSMReceiver(float3 positionWS, float3 normalWS, uint2 pixel, VSMReceiverShadingFlags shadingFlags)
 {
     bool smrt = UseVSMSMRT();
     bool unavailable;
-    float shadow = ResolveVSMReceiverMode(positionWS, normalWS, pixel, smrt, unavailable);
+    float shadow = ResolveVSMReceiverMode(positionWS, normalWS, pixel, smrt, shadingFlags, unavailable);
     VSM_COST_ADD(24, unavailable ? 1u : 0u);
     return shadow;
+}
+
+float ResolveVSMReceiver(float3 positionWS, float3 normalWS, uint2 pixel)
+{
+    VSMReceiverShadingFlags defaultFlags = (VSMReceiverShadingFlags)0;
+    return ResolveVSMReceiver(positionWS, normalWS, pixel, defaultFlags);
 }
 
 float ResolveVSMReceiver(float3 positionWS, float3 normalWS)
@@ -530,8 +564,9 @@ void ResolveVSMScreenPixel(uint3 id)
     {
         float3 position = ReconstructWorldPosition(id.xy, depth);
         float3 normal = DecodeVividNormalOct(_GBuffer1.Load(int3(id.xy, 0)).xy);
+        VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(id.xy);
         // Single UE trace; page misses are handled inside each ray sample.
-        shadow = ResolveVSMReceiver(position, normal, id.xy);
+        shadow = ResolveVSMReceiver(position, normal, id.xy, shadingFlags);
     }
     _DirectionalShadowTexture[id.xy] = shadow;
 }
@@ -560,7 +595,8 @@ void VSMReceiverCost(uint3 id : SV_DispatchThreadID)
         VSM_COST_ADD(0, 1u);
         float3 position = ReconstructWorldPosition(id.xy, depth);
         float3 normal = DecodeVividNormalOct(_GBuffer1.Load(int3(id.xy, 0)).xy);
-        shadow = ResolveVSMReceiver(position, normal, id.xy);
+        VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(id.xy);
+        shadow = ResolveVSMReceiver(position, normal, id.xy, shadingFlags);
     }
     float reference = _VSMSMRTCostReference.Load(int3(id.xy, 0));
     // The production raw visibility target is R16_SFloat. Compare at that

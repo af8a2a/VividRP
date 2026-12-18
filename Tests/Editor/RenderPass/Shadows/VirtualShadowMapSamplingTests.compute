@@ -770,3 +770,16 @@ void ReadbackUInt4Texture(uint3 id : SV_DispatchThreadID)
         return;
     _TestReadbackUInt4Out[id.y * _TestReadbackUInt4Size.x + id.x] = _TestReadbackUInt4Tex.Load(int3(id.xy, 0));
 }
+
+#pragma kernel UploadTestSubstrateHeaders
+StructuredBuffer<uint> _TestSubstrateHeaderData;
+RWTexture2DArray<uint> _TestSubstrateHeaderTex;
+uint2 _TestSubstrateHeaderSize;
+
+[numthreads(8, 8, 1)]
+void UploadTestSubstrateHeaders(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _TestSubstrateHeaderSize.x || id.y >= _TestSubstrateHeaderSize.y)
+        return;
+    _TestSubstrateHeaderTex[uint3(id.xy, 0u)] = _TestSubstrateHeaderData[id.y * _TestSubstrateHeaderSize.x + id.x];
+}

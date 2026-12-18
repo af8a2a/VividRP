@@ -46,6 +46,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int PageRequestFlagsId = Shader.PropertyToID("_VSMPageRequestFlags");
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int GBuffer1Id = Shader.PropertyToID("_GBuffer1");
+        private static readonly int SubstrateClosureBufferId = Shader.PropertyToID("_SubstrateClosureBuffer");
+        private static readonly int SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
         private static readonly int PageTableEntryCountId = Shader.PropertyToID("_VSMPrototypePageTableEntryCount");
         private static readonly int PageSizeId = Shader.PropertyToID("_VSMPrototypePageSize");
         private static readonly int RequestEnabledId = Shader.PropertyToID("_VSMPrototypeRequestEnabled");
@@ -921,7 +923,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             int directionalPageTableEntryCount,
             GraphicsBuffer localPagePressure = null,
             bool localPagePressureEnabled = false,
-            int frameIndex = 0)
+            int frameIndex = 0,
+            TextureHandle substrateClosureBuffer = default,
+            bool hasSubstrateClosureBuffer = false)
         {
             if (!Active || pruneKernel < 0 || markLocalKernel < 0 || m_SourceRegistry == null)
                 return;
@@ -1020,6 +1024,15 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.SetComputeBufferParam(shader, markLocalKernel, VirtualShadowMapReceiverQuality.PressureId, VirtualShadowMapPrototypeRuntime.PagePressure);
                 cmd.SetComputeTextureParam(shader, markLocalKernel, DepthTextureId, depthTexture);
                 cmd.SetComputeTextureParam(shader, markLocalKernel, GBuffer1Id, gbuffer1);
+                bool bindSubstrate = hasSubstrateClosureBuffer && substrateClosureBuffer.IsValid();
+                cmd.SetComputeIntParam(shader, SubstrateClosureBufferEnabledId, bindSubstrate ? 1 : 0);
+                cmd.SetComputeTextureParam(
+                    shader,
+                    markLocalKernel,
+                    SubstrateClosureBufferId,
+                    substrateClosureBuffer.IsValid()
+                        ? (RenderTargetIdentifier)substrateClosureBuffer
+                        : (RenderTargetIdentifier)VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
 
                 const int stride = 2;
                 cmd.DispatchCompute(shader, markLocalKernel,

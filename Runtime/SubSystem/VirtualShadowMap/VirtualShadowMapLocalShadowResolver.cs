@@ -31,6 +31,8 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int GBuffer1Id = Shader.PropertyToID("_GBuffer1");
+        private static readonly int SubstrateClosureBufferId = Shader.PropertyToID("_SubstrateClosureBuffer");
+        private static readonly int SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
         private static readonly int PhysicalPagePoolId = Shader.PropertyToID("_VSMPhysicalPagePool");
         private static readonly int PageTableId = Shader.PropertyToID("_VSMPrototypePageTable");
         private static readonly int PageSizeId = Shader.PropertyToID("_VSMPrototypePageSize");
@@ -210,7 +212,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             int frameIndex,
             Vector4 receiverOffsetParameters,
             Vector4 receiverViewForward,
-            VirtualShadowMapVolume settings)
+            VirtualShadowMapVolume settings,
+            TextureHandle substrateClosureBuffer = default,
+            bool hasSubstrateClosureBuffer = false)
         {
             if (!Active || shader == null || resolveLocalKernel < 0
                 || localGrid == null || !localGrid.Active
@@ -265,6 +269,10 @@ namespace VividRP.Runtime.VirtualShadowMap
 
                 cmd.SetComputeTextureParam(shader, activeKernel, DepthTextureId, depthTexture);
                 cmd.SetComputeTextureParam(shader, activeKernel, GBuffer1Id, gbuffer1);
+                bool bindSubstrate = hasSubstrateClosureBuffer && substrateClosureBuffer.IsValid();
+                cmd.SetComputeIntParam(shader, SubstrateClosureBufferEnabledId, bindSubstrate ? 1 : 0);
+                if (substrateClosureBuffer.IsValid())
+                    cmd.SetComputeTextureParam(shader, activeKernel, SubstrateClosureBufferId, substrateClosureBuffer);
                 cmd.SetComputeTextureParam(shader, activeKernel, PhysicalPagePoolId, m_ResolvePoolHandle);
                 cmd.SetComputeTextureParam(shader, activeKernel, LocalShadowMaskBitsRWId, m_ResolveMaskHandle);
 

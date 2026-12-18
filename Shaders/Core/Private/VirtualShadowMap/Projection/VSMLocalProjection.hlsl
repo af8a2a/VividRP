@@ -1028,6 +1028,8 @@ bool ResolveLocalClusterShadows(
     float viewDepth,
     float3 biasedPosWS,
     float3 normalWS,
+    VSMReceiverShadingFlags shadingFlags,
+    float rayStartOffset,
     float ditherNoise,
     inout uint4 maskBits)
 {
@@ -1075,8 +1077,10 @@ bool ResolveLocalClusterShadows(
                 continue;
         }
 
-        // Backfacing surfaces relative to the local light disc are fully shadowed (0.0).
-        if (VividVSMIsBackfaceToLocalLight(toLight, distSq, invDist, normalWS, light.shapeRadiusSquared))
+        // Backfacing surfaces relative to the local light disc are fully shadowed (0.0),
+        // unless subsurface/thin-walled/hair/dual-normal disables backface culling (UE VirtualShadowMapProjection.usf:187, 224).
+        if (!shadingFlags.disableBackfaceCulling
+            && VividVSMIsBackfaceToLocalLight(toLight, distSq, invDist, normalWS, light.shapeRadiusSquared))
         {
             VividVSMPackShadowMask4Bit(maskBits, 0.0, slot, ditherNoise);
             continue;
@@ -1086,6 +1090,7 @@ bool ResolveLocalClusterShadows(
         float sourceRadius = sqrt(max(light.shapeRadiusSquared, 0.0));
         // Decorrelate per-light dither slightly while preserving blue-noise spectrum.
         float lightNoise = frac(ditherNoise + (float)slot * 0.61803398875);
+        float3 traceNormalWS = shadingFlags.isHair ? (toLight * invDist) : normalWS;
 
         float shadowFactor = TraceLocalLightVSM(
             (uint)vsmInfo.x,
@@ -1096,9 +1101,9 @@ bool ResolveLocalClusterShadows(
             pixelPos,
             viewDepth,
             biasedPosWS,
-            0.0,
+            rayStartOffset,
             lightNoise,
-            normalWS);
+            traceNormalWS);
 
         VividVSMPackShadowMask4Bit(maskBits, shadowFactor, slot, lightNoise);
     }
@@ -1161,13 +1166,15 @@ bool ResolveLocalClusterShadows(
             uint maskSlot = lightCount + a;
             float lightNoise = frac(ditherNoise + (float)maskSlot * 0.61803398875);
 
-            if (VividVSMIsBackfaceToAreaLight(clippedArea, biasedPosWS, normalWS))
+            if (!shadingFlags.disableBackfaceCulling
+                && VividVSMIsBackfaceToAreaLight(clippedArea, biasedPosWS, normalWS))
             {
                 VividVSMPackShadowMask4Bit(maskBits, lerp(1.0, 0.0, shadowStrength), maskSlot, lightNoise);
                 continue;
             }
 
             bool isSinglePage = ((uint)vsmInfo.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u;
+            float3 areaTraceNormalWS = shadingFlags.isHair ? (-fromCenter * rsqrt(distSq)) : normalWS;
             float shadowFactor = TraceAreaLightVSM(
                 (uint)vsmInfo.x,
                 isSinglePage,
@@ -1176,9 +1183,9 @@ bool ResolveLocalClusterShadows(
                 pixelPos,
                 viewDepth,
                 biasedPosWS,
-                0.0,
+                rayStartOffset,
                 lightNoise,
-                normalWS);
+                areaTraceNormalWS);
 
             float atten = lerp(1.0, shadowFactor, shadowStrength);
             VividVSMPackShadowMask4Bit(maskBits, atten, maskSlot, lightNoise);
@@ -1228,12 +1235,23 @@ void ResolveLocalShadowsMain(uint3 id)
     }
 
     // Apply UE receiver normal bias once in world space (consistent with directional resolve).
+    // Subsurface/thin-walled receivers bypass normal bias and use ScreenRayLength as rayStartOffset.
+    VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixelPos);
     float3 biasedPosWS = positionWS;
+    float rayStartOffset = 0.0;
     if (_VSMReceiverOffsetParameters.x > 0.0)
     {
         float eyeDepth = dot(_VSMReceiverViewForward, float4(positionWS, 1.0));
-        float normalBiasLen = VSMReceiverNormalBiasLength(positionWS - _WorldSpaceCameraPos, max(eyeDepth, viewDepth));
-        biasedPosWS += normalWS * normalBiasLen;
+        float effectiveDepth = max(eyeDepth, viewDepth);
+        if (!shadingFlags.isSubsurface)
+        {
+            float normalBiasLen = VSMReceiverNormalBiasLength(positionWS - _WorldSpaceCameraPos, effectiveDepth);
+            biasedPosWS += normalWS * normalBiasLen;
+        }
+        if (shadingFlags.isSubsurface || shadingFlags.isHair)
+        {
+            rayStartOffset = max(effectiveDepth * _VSMReceiverOffsetParameters.y + _VSMReceiverOffsetParameters.z, 0.0);
+        }
     }
 
     float ditherNoise = VSMLocalGetScalarNoise(pixelPos, (uint)_CSMFrameIndex);
@@ -1249,13 +1267,13 @@ void ResolveLocalShadowsMain(uint3 id)
         if (clusterIndex == scalarCluster)
         {
             hasClusterLights = ResolveLocalClusterShadows(
-                scalarCluster, pixelPos, viewDepth, biasedPosWS, normalWS, ditherNoise, maskBits);
+                scalarCluster, pixelPos, viewDepth, biasedPosWS, normalWS, shadingFlags, rayStartOffset, ditherNoise, maskBits);
             break;
         }
     }
 #else
     hasClusterLights = ResolveLocalClusterShadows(
-        clusterIndex, pixelPos, viewDepth, biasedPosWS, normalWS, ditherNoise, maskBits);
+        clusterIndex, pixelPos, viewDepth, biasedPosWS, normalWS, shadingFlags, rayStartOffset, ditherNoise, maskBits);
 #endif
 
 #if defined(VIVID_VSM_LOCAL_SKIP_EMPTY_WRITE)
@@ -1462,12 +1480,22 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixelPos);
     float3 biasedPosWS = positionWS;
+    float rayStartOffset = 0.0;
     if (_VSMReceiverOffsetParameters.x > 0.0)
     {
         float eyeDepth = dot(_VSMReceiverViewForward, float4(positionWS, 1.0));
-        float normalBiasLen = VSMReceiverNormalBiasLength(positionWS - _WorldSpaceCameraPos, max(eyeDepth, viewDepth));
-        biasedPosWS += normalWS * normalBiasLen;
+        float effectiveDepth = max(eyeDepth, viewDepth);
+        if (!shadingFlags.isSubsurface)
+        {
+            float normalBiasLen = VSMReceiverNormalBiasLength(positionWS - _WorldSpaceCameraPos, effectiveDepth);
+            biasedPosWS += normalWS * normalBiasLen;
+        }
+        if (shadingFlags.isSubsurface || shadingFlags.isHair)
+        {
+            rayStartOffset = max(effectiveDepth * _VSMReceiverOffsetParameters.y + _VSMReceiverOffsetParameters.z, 0.0);
+        }
     }
 
     uint packed = _VSMPrunedLightOffsetCount[clusterIndex];
@@ -1614,14 +1642,16 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
             if (distSq > light.range * light.range || distSq <= 1e-8) continue;
             float invDist = rsqrt(distSq);
             if (!isPoint && (dot(-toLight * invDist, light.directionWS) * light.angleScale + light.angleOffset <= 0.0)) continue;
-            if (VividVSMIsBackfaceToLocalLight(toLight, distSq, invDist, normalWS, light.shapeRadiusSquared)) continue;
+            if (!shadingFlags.disableBackfaceCulling
+                && VividVSMIsBackfaceToLocalLight(toLight, distSq, invDist, normalWS, light.shapeRadiusSquared)) continue;
 
             bool isSingle = ((uint)vsmInfo.y & VIVID_VSM_PROJ_FLAG_SINGLE_PAGE) != 0u;
             float sourceRadius = sqrt(max(light.shapeRadiusSquared, 0.0));
             float lightNoise = frac(ditherNoise + (float)slot * 0.61803398875);
+            float3 traceNormalWS = shadingFlags.isHair ? (toLight * invDist) : normalWS;
             shadowAcc = min(shadowAcc, TraceLocalLightVSM(
                 (uint)vsmInfo.x, isPoint, isSingle, light.positionWS, sourceRadius,
-                pixelPos, viewDepth, biasedPosWS, 0.0, lightNoise, normalWS));
+                pixelPos, viewDepth, biasedPosWS, rayStartOffset, lightNoise, traceNormalWS));
         }
 
         float maxRays = max(_VSMLocalSMRTParameters.x, 1.0);

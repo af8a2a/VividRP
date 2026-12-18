@@ -35,10 +35,13 @@ namespace VividRP.Runtime.RenderPass.Core
 
     // Opt-in graph node: absent from the shipping graph means no diagnostic
     // dispatch, texture, readback, or per-pixel instrumentation in normal resolve.
+    [FrameResourceSlot(FrameResourceSlots.SubstrateClosureBufferName, AccessFlags.Read, Optional = true)]
     public sealed class VSMReceiverDebugPass : ComputePass, IBlueNoiseConsumerPass
     {
         private static readonly int DepthId = Shader.PropertyToID("_DepthTexture");
         private static readonly int NormalId = Shader.PropertyToID("_GBuffer1");
+        private static readonly int SubstrateClosureBufferId = Shader.PropertyToID("_SubstrateClosureBuffer");
+        private static readonly int SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
         private static readonly int ShadowId = Shader.PropertyToID("_VSMReceiverDebugShadow");
         private static readonly int OutputId = Shader.PropertyToID("_VSMReceiverDebugOutput");
         private static readonly int DataId = Shader.PropertyToID("_VSMReceiverDebugData");
@@ -110,6 +113,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_PhysicalPool;
         private TextureHandle m_LocalPool;
         private TextureHandle m_LocalMask;
+        private TextureHandle m_SubstrateClosureBufferHandle;
+        private bool m_HasSubstrateClosureBuffer;
         private BufferHandle m_Table, m_Metadata, m_RequestFlags, m_Projections;
         private VividShadowData m_LevelHintShadowData;
 
@@ -152,6 +157,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_PhysicalPool = default;
             m_LocalPool = default;
             m_LocalMask = default;
+            m_SubstrateClosureBufferHandle = default;
+            m_HasSubstrateClosureBuffer = false;
             m_Table = m_Metadata = m_RequestFlags = m_Projections = default;
             var camera = frameData.GetOrCreate<VividCameraData>();
             ConfigureOutputSize(camera.actualWidth, camera.actualHeight);
@@ -178,6 +185,12 @@ namespace VividRP.Runtime.RenderPass.Core
             m_AdaptiveRays = VirtualShadowMapReceiverQuality.BuildSMRTAdaptiveEnabled(settings, m_SMRTParameters);
             m_Parameters = new Vector4(0,
                 shadow.depthBias, shadow.slopeScaleDepthBias, 0);
+            m_HasSubstrateClosureBuffer = VividSubstrateMaterialFrameData.ImportClosureBufferOrDummyForPass(
+                this,
+                frameData,
+                camera.actualWidth,
+                camera.actualHeight,
+                out m_SubstrateClosureBufferHandle);
 
             if (IsLocalMode(m_ResolvedVisualizationMode))
             {
@@ -253,6 +266,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 BlueNoise.Instance?.Bind(lcmd, m_Compute, m_LocalKernel);
                 lcmd.SetComputeTextureParam(m_Compute, m_LocalKernel, DepthId, m_Depth.innerHandle);
                 lcmd.SetComputeTextureParam(m_Compute, m_LocalKernel, NormalId, m_Normal.innerHandle);
+                bool bindLocalSubstrate = m_HasSubstrateClosureBuffer && m_SubstrateClosureBufferHandle.IsValid();
+                lcmd.SetComputeIntParam(m_Compute, SubstrateClosureBufferEnabledId, bindLocalSubstrate ? 1 : 0);
+                if (m_SubstrateClosureBufferHandle.IsValid())
+                    lcmd.SetComputeTextureParam(m_Compute, m_LocalKernel, SubstrateClosureBufferId, m_SubstrateClosureBufferHandle);
                 lcmd.SetComputeTextureParam(m_Compute, m_LocalKernel, PhysicalPoolId, m_LocalPool);
                 lcmd.SetComputeTextureParam(m_Compute, m_LocalKernel, VirtualShadowMapLocalShadowResolver.LocalShadowMaskBitsId, m_LocalMask);
                 lcmd.SetComputeTextureParam(m_Compute, m_LocalKernel, OutputId, m_Output.innerHandle);
@@ -316,6 +333,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 VirtualShadowMapPrototypeRuntime.PagePressure);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, DepthId, m_Depth.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, NormalId, m_Normal.innerHandle);
+            bool bindSubstrate = m_HasSubstrateClosureBuffer && m_SubstrateClosureBufferHandle.IsValid();
+            cmd.SetComputeIntParam(m_Compute, SubstrateClosureBufferEnabledId, bindSubstrate ? 1 : 0);
+            if (m_SubstrateClosureBufferHandle.IsValid())
+                cmd.SetComputeTextureParam(m_Compute, m_Kernel, SubstrateClosureBufferId, m_SubstrateClosureBufferHandle);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, ShadowId, m_Shadow.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, OutputId, m_Output.innerHandle);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, DataId, m_Data.innerHandle);
@@ -355,6 +376,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_PhysicalPool = default;
             m_LocalPool = default;
             m_LocalMask = default;
+            m_SubstrateClosureBufferHandle = default;
+            m_HasSubstrateClosureBuffer = false;
             m_Table = m_Metadata = m_RequestFlags = m_Projections = default;
         }
     }

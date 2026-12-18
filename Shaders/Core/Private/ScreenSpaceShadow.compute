@@ -61,12 +61,15 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Input.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GBuffer.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapAddressing.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapProjection.hlsl"
 
 Texture2D<float>  _DepthTexture;
 Texture2D<float4> _GBuffer1;
+Texture2DArray<uint> _SubstrateClosureBuffer;
+uint _SubstrateClosureBufferEnabled;
 Texture2DArray<float> _CSMShadowAtlas;
 Texture2DArray<uint> _VSMPhysicalPagePool;
 #if defined(VIVID_VSM_LEGACY_DEPTH_TESTS)
@@ -847,6 +850,39 @@ float FilterCSMShadow(uint2 pixelCoord, int2 axis)
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/VirtualShadowMap/Projection/VSMFiltering.hlsl"
 
+struct VSMReceiverShadingFlags
+{
+    bool isHair;
+    bool isSubsurface;
+    bool disableBackfaceCulling;
+};
+
+// Matches UE VirtualShadowMapPageMarking.usf (lines 373-386) and
+// VirtualShadowMapProjection.usf::GetProjectionShadingInfo (lines 61-95)
+// against VividRP frozen Substrate ABI v1 Slice 0 header.
+VSMReceiverShadingFlags LoadVSMReceiverShadingFlags(uint2 pixel)
+{
+    VSMReceiverShadingFlags flags = (VSMReceiverShadingFlags)0;
+    if (_SubstrateClosureBufferEnabled == 0u)
+        return flags;
+
+    uint headerWord = _SubstrateClosureBuffer.Load(int4(pixel, 0, 0));
+    if (headerWord == 0u)
+        return flags;
+
+    VividSubstratePixelHeader header = VividUnpackSubstratePixelHeader(headerWord);
+    if (!VividIsSubstrateHeaderValid(header))
+        return flags;
+
+    flags.isHair = (header.mode == VIVID_SUBSTRATE_MODE_HAIR);
+    bool isThinWalled = (header.flags & VIVID_SUBSTRATE_FLAG_THIN_WALLED) != 0u;
+    flags.isSubsurface = isThinWalled
+        || (header.featureMask & (VIVID_SUBSTRATE_FEATURE_SUBSURFACE | VIVID_SUBSTRATE_FEATURE_TRANSMISSION)) != 0u;
+    bool hasMultipleNormals = (header.featureMask & VIVID_SUBSTRATE_FEATURE_DUAL_NORMAL) != 0u;
+    flags.disableBackfaceCulling = hasMultipleNormals || flags.isSubsurface || flags.isHair;
+    return flags;
+}
+
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/VirtualShadowMap/Projection/VSMReceiverResolve.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/VirtualShadowMap/Projection/VSMLocalProjection.hlsl"
 
@@ -872,7 +908,8 @@ void ScreenSpaceShadow(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (_VSMPrototypeEnabled != 0 || _VSMPrototypeRequestEnabled != 0)
     {
         float3 vsmNormal = DecodeVividNormalOct(_GBuffer1.Load(int3(pixelCoord, 0)).xy);
-        float vsmShadow = ResolveVSMReceiver(positionWS, vsmNormal, pixelCoord);
+        VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixelCoord);
+        float vsmShadow = ResolveVSMReceiver(positionWS, vsmNormal, pixelCoord, shadingFlags);
         if (_VSMPrototypeEnabled != 0)
         {
             _DirectionalShadowTexture[pixelCoord] = vsmShadow;

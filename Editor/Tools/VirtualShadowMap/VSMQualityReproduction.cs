@@ -26,6 +26,8 @@ namespace VividRP.Editor
             "_VSMReceiverParameters", "_CSMOutputWidth", "_CSMOutputHeight", "_VSMPrototypeEnabled",
             "_VSMPrototypeVirtualResolution", "_VSMPrototypePageSize", "_VSMPrototypePagesPerAxis", "_VSMPrototypePhysicalPagesPerRow", "_CSMFrameIndex" };
         private static readonly int s_RequestFlagsId = Shader.PropertyToID("_VSMPageRequestFlags");
+        private static readonly int s_SubstrateClosureBufferId = Shader.PropertyToID("_SubstrateClosureBuffer");
+        private static readonly int s_SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
         private static readonly int[] s_Ids = BuildIds();
         private static int[] BuildIds()
         {
@@ -374,6 +376,9 @@ namespace VividRP.Editor
             BlueNoise.Instance?.Bind(cmd, m_Compute, m_Kernel);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, s_Ids[0], depth);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, s_Ids[1], normal);
+            cmd.SetComputeIntParam(m_Compute, s_SubstrateClosureBufferEnabledId, 0);
+            cmd.SetComputeTextureParam(m_Compute, m_Kernel, s_SubstrateClosureBufferId,
+                VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, s_Ids[2], sourceShadow);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, s_Ids[3], m_Output);
             cmd.SetComputeTextureParam(m_Compute, m_Kernel, s_Ids[4], m_Data);

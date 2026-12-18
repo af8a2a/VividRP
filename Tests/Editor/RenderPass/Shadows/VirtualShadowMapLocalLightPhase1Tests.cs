@@ -459,6 +459,9 @@ namespace VividRP.Editor.Tests
                 shader.SetBuffer(kernel, "_VSMLogBaseBuffer", logBaseBuf);
                 shader.SetTexture(kernel, "_DepthTexture", depthTex);
                 shader.SetTexture(kernel, "_GBuffer1", gbuffer1Tex);
+                shader.SetInt("_SubstrateClosureBufferEnabled", 0);
+                shader.SetTexture(kernel, "_SubstrateClosureBuffer",
+                    VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 shader.Dispatch(kernel, 1, 1, 1);
 
                 var outFlags = new uint[totalEntries];

@@ -832,6 +832,9 @@ namespace VividRP.Editor.Tests
 
                 shader.SetTexture(resolveK, "_DepthTexture", depthTex);
                 shader.SetTexture(resolveK, "_GBuffer1", gb1Tex);
+                shader.SetInt("_SubstrateClosureBufferEnabled", 0);
+                shader.SetTexture(resolveK, "_SubstrateClosureBuffer",
+                    VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 shader.SetTexture(resolveK, "_VSMPhysicalPagePool", pool);
                 shader.SetTexture(resolveK, "_DirectionalShadowTexture", shadowTex);
                 shader.SetBuffer(resolveK, "_VSMProjections", projSet.Buffer);

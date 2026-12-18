@@ -7,6 +7,7 @@ using UnityEngine.Scripting.APIUpdating;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    [FrameResourceSlot(FrameResourceSlots.SubstrateClosureBufferName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.VirtualShadowMapLocalMaskName, AccessFlags.ReadWrite, Optional = true)]
     [MovedFrom(true, sourceNamespace: "VividRP.Runtime.RenderPass.Core", sourceAssembly: "VividRP.Runtime", sourceClassName: "CSMShadowResolvePass")]
     public sealed class ScreenSpaceShadowPass : ComputePass, IBlueNoiseConsumerPass
@@ -23,6 +24,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int GBuffer1Id = Shader.PropertyToID("_GBuffer1");
+        private static readonly int SubstrateClosureBufferId = Shader.PropertyToID("_SubstrateClosureBuffer");
+        private static readonly int SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
         private static readonly int CSMShadowAtlasId = Shader.PropertyToID("_CSMShadowAtlas");
         private static readonly int VSMPhysicalPagePoolId =
             Shader.PropertyToID("_VSMPhysicalPagePool");
@@ -141,6 +144,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private Vector4 m_VSMReceiverQuality;
         private Vector4 m_VSMSMRTParameters, m_VSMSMRTSettings;
         private TextureHandle m_VSMPhysicalPagePool;
+        private TextureHandle m_SubstrateClosureBufferHandle;
+        private bool m_HasSubstrateClosureBuffer;
 
         private BufferHandle m_VirtualShadowMapPrototypePageTable;
         private BufferHandle m_VirtualShadowMapPrototypePageMetadata;
@@ -236,6 +241,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_EnableBilateralDenoise = false;
             m_VirtualShadowMapPrototypeActive = false;
             m_VSMPhysicalPagePool = default;
+            m_SubstrateClosureBufferHandle = default;
+            m_HasSubstrateClosureBuffer = false;
 
             m_VirtualShadowMapPrototypePageTable = default;
             m_VirtualShadowMapPrototypePageMetadata = default;
@@ -268,6 +275,12 @@ namespace VividRP.Runtime.RenderPass.Core
             m_FilterTexture.desc.ClearBuffer = false;
             m_DispatchGroupCountX = CoreUtils.DivRoundUp(width, ThreadGroupSizeX);
             m_DispatchGroupCountY = CoreUtils.DivRoundUp(height, ThreadGroupSizeY);
+            m_HasSubstrateClosureBuffer = VividSubstrateMaterialFrameData.ImportClosureBufferOrDummyForPass(
+                this,
+                frameData,
+                width,
+                height,
+                out m_SubstrateClosureBufferHandle);
 
             var shadowData = frameData.GetOrCreate<VividShadowData>();
             m_LevelHintShadowData = shadowData;
@@ -545,7 +558,9 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_FrameIndex,
                     m_VSMReceiverOffsetParameters,
                     m_VSMReceiverViewForward,
-                    m_CachedCsmSettings);
+                    m_CachedCsmSettings,
+                    m_SubstrateClosureBufferHandle,
+                    m_HasSubstrateClosureBuffer);
             }
 
             if (!m_IsActive || m_Kernel < 0)
@@ -598,6 +613,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_EnableBilateralDenoise = false;
             m_VirtualShadowMapPrototypeActive = false;
             m_VSMPhysicalPagePool = default;
+            m_SubstrateClosureBufferHandle = default;
+            m_HasSubstrateClosureBuffer = false;
 
             m_VirtualShadowMapPrototypePageTable = default;
             m_VirtualShadowMapPrototypePageMetadata = default;
@@ -714,6 +731,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 VirtualShadowMapProjectionSet.BufferId, VirtualShadowMapPrototypeRuntime.Projections.Buffer);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, DepthTextureId, m_DepthTexture.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, GBuffer1Id, m_GBuffer1.innerHandle);
+            bool bindSubstrate = m_HasSubstrateClosureBuffer && m_SubstrateClosureBufferHandle.IsValid();
+            cmd.SetComputeIntParam(m_ResolveCompute, SubstrateClosureBufferEnabledId, bindSubstrate ? 1 : 0);
+            if (m_SubstrateClosureBufferHandle.IsValid())
+                cmd.SetComputeTextureParam(m_ResolveCompute, kernel, SubstrateClosureBufferId, m_SubstrateClosureBufferHandle);
             if (m_CSMShadowAtlas.innerHandle.IsValid())
                 cmd.SetComputeTextureParam(m_ResolveCompute, kernel, CSMShadowAtlasId, m_CSMShadowAtlas.innerHandle);
             cmd.SetComputeTextureParam(

@@ -12,6 +12,7 @@ using VividRP.Runtime.PrimitiveScene;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    [FrameResourceSlot(FrameResourceSlots.SubstrateClosureBufferName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.ClusteredLightGridName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.VirtualShadowMapLocalMaskName, AccessFlags.Write)]
     public sealed class VSMShadowPass : ShadowCasterPass
@@ -113,6 +114,10 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int GBuffer1Id = Shader.PropertyToID("_GBuffer1");
+        private static readonly int SubstrateClosureBufferId = Shader.PropertyToID("_SubstrateClosureBuffer");
+        private static readonly int SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
+        private TextureHandle m_SubstrateClosureBufferHandle;
+        private bool m_HasSubstrateClosureBuffer;
 
 
         private static readonly int CSMInvViewProjMatrixId = Shader.PropertyToID("_CSMInvViewProjMatrix");
@@ -377,6 +382,8 @@ namespace VividRP.Runtime.RenderPass.Core
             VirtualShadowMapPrototypeRuntime.BeginFrame();
             ConfigureRasterState();
             m_PageTable.ClearImportedBuffer();
+            m_SubstrateClosureBufferHandle = default;
+            m_HasSubstrateClosureBuffer = false;
             m_VirtualShadowMapPrototypeActive = false;
             m_LocalOnlyVSMActive = false;
             m_HasLocalUnityShadowCasters = false;
@@ -444,6 +451,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_ReceiverParameters = new Vector4(0,
                     shadowData.depthBias, shadowData.slopeScaleDepthBias,
                     0);
+                m_HasSubstrateClosureBuffer = VividSubstrateMaterialFrameData.ImportClosureBufferOrDummyForPass(
+                    this,
+                    frameData,
+                    m_ReceiverWidth,
+                    m_ReceiverHeight,
+                    out m_SubstrateClosureBufferHandle);
             }
             else
             {
@@ -584,6 +597,15 @@ namespace VividRP.Runtime.RenderPass.Core
                     VirtualShadowMapPrototypeRuntime.PageReceiverMasks);
                 cmd.SetComputeTextureParam(shader, kernel, DepthTextureId, m_DepthTexture.innerHandle);
                 cmd.SetComputeTextureParam(shader, kernel, GBuffer1Id, m_GBuffer1.innerHandle);
+                bool hasSubstrate = m_HasSubstrateClosureBuffer && m_SubstrateClosureBufferHandle.IsValid();
+                cmd.SetComputeIntParam(shader, SubstrateClosureBufferEnabledId, hasSubstrate ? 1 : 0);
+                cmd.SetComputeTextureParam(
+                    shader,
+                    kernel,
+                    SubstrateClosureBufferId,
+                    m_SubstrateClosureBufferHandle.IsValid()
+                        ? (RenderTargetIdentifier)m_SubstrateClosureBufferHandle
+                        : (RenderTargetIdentifier)VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 cmd.SetComputeVectorParam(shader, VirtualShadowMapReceiverQuality.MarkingLightId, m_MarkingLight);
                 cmd.SetComputeIntParam(shader, VirtualShadowMapReceiverQuality.CullBackfacingPixelsId,
                     m_CullBackfacingPixels ? 1 : 0);
@@ -617,7 +639,9 @@ namespace VividRP.Runtime.RenderPass.Core
                     VirtualShadowMapPrototypeRuntime.PageTableEntryCount,
                     VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.PagePressure,
                     m_PagePressureEnabled,
-                    m_FrameIndex);
+                    m_FrameIndex,
+                    m_SubstrateClosureBufferHandle,
+                    m_HasSubstrateClosureBuffer);
             }
             VirtualShadowMapPrototypeRuntime.MarkReceiverFeedbackProduced(m_PageDebugCameraEntityId, m_FrameIndex);
             return true;
@@ -2535,6 +2559,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 cameraData.camera.transform.rotation,
                 cameraData.camera.fieldOfView,
                 forceLocalStaticDirty);
+            m_HasSubstrateClosureBuffer = VividSubstrateMaterialFrameData.ImportClosureBufferOrDummyForPass(
+                this,
+                frameData,
+                m_ReceiverWidth,
+                m_ReceiverHeight,
+                out m_SubstrateClosureBufferHandle);
             m_LocalOnlyVSMActive = true;
         }
 
@@ -2583,7 +2613,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 directionalPageTableEntryCount: 0,
                 VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.PagePressure,
                 m_PagePressureEnabled,
-                m_FrameIndex);
+                m_FrameIndex,
+                m_SubstrateClosureBufferHandle,
+                m_HasSubstrateClosureBuffer);
 
             VirtualShadowMapLocalCasterPipeline.Kernels localKernels = BuildLocalCasterKernels();
             VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.RecordLocalRasterPipeline(
@@ -2656,6 +2688,8 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             base.Dispose();
             m_PageTable.ClearImportedBuffer();
+            m_SubstrateClosureBufferHandle = default;
+            m_HasSubstrateClosureBuffer = false;
             m_VirtualShadowMapPrototypeActive = false;
             VirtualShadowMapPrototypeRuntime.ReleaseResources();
         }

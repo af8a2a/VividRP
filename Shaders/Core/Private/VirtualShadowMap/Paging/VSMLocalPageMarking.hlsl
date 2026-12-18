@@ -727,6 +727,8 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
     float3 normalWS = _VSMCullBackfacingPixels != 0u
         ? DecodeVividNormalOct(_GBuffer1.Load(int3(pixel, 0)).xy)
         : float3(0.0, 1.0, 0.0);
+    bool shadingFlagsLoaded = false;
+    bool disableBackfaceCull = false;
 
     float3 positionVS = mul(_VSMCameraViewMatrix, float4(positionWS, 1.0)).xyz;
     float viewDepth = max(-positionVS.z, max(_VSMClusterDepthParams.x, 0.0001));
@@ -776,7 +778,15 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
 
         if (_VSMCullBackfacingPixels != 0u
             && VividVSMIsBackfaceToLocalLight(toLight, distSq, invDist, normalWS, light.shapeRadiusSquared))
-            continue;
+        {
+            if (!shadingFlagsLoaded)
+            {
+                disableBackfaceCull = LoadVSMReceiverShadingFlags(pixel).disableBackfaceCulling;
+                shadingFlagsLoaded = true;
+            }
+            if (!disableBackfaceCull)
+                continue;
+        }
 
         uint vsmId = (uint)vsmInfo.x;
         if (light.lightType == VIVID_VSM_PUNCTUAL_TYPE_POINT)
@@ -848,7 +858,15 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
 
             if (_VSMCullBackfacingPixels != 0u
                 && VividVSMIsBackfaceToAreaLight(clippedArea, positionWS, normalWS))
-                continue;
+            {
+                if (!shadingFlagsLoaded)
+                {
+                    disableBackfaceCull = LoadVSMReceiverShadingFlags(pixel).disableBackfaceCulling;
+                    shadingFlagsLoaded = true;
+                }
+                if (!disableBackfaceCull)
+                    continue;
+            }
 
             uint vsmId = (uint)vsmInfo.x + VividVSMGetCubeFace(fromCenter);
             if (vsmId >= (uint)_VSMProjectionCount)

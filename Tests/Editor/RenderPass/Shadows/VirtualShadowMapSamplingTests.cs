@@ -9,6 +9,7 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using VividRP.Runtime;
+using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.RenderPass.Core;
 using Object = UnityEngine.Object;
 
@@ -675,7 +676,8 @@ namespace VividRP.Editor.Tests
                 return result;
             }
 
-            internal void MarkScreen(Texture depth, Texture normal, int frame, bool resetAge, bool ue = false)
+            internal void MarkScreen(Texture depth, Texture normal, int frame, bool resetAge, bool ue = false,
+                Texture substrateClosureBuffer = null)
             {
                 int clear = Shader.FindKernel(resetAge ? "VSMPrototypeResetReceiverFeedback" : "VSMPrototypeClearReceiverRequests");
                 if (resetAge) Shader.SetBuffer(clear, "_VSMPrototypePageMetadata", Metadata);
@@ -687,6 +689,9 @@ namespace VividRP.Editor.Tests
                 {
                     Shader.SetInt("_CSMOutputWidth", depth.width);
                     Shader.SetInt("_CSMOutputHeight", depth.height);
+                    Shader.SetInt("_SubstrateClosureBufferEnabled", substrateClosureBuffer != null ? 1 : 0);
+                    Shader.SetTexture(mark, "_SubstrateClosureBuffer",
+                        substrateClosureBuffer ?? VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 }
                 Shader.SetBuffer(mark, "_VSMPagePressure", Pressure);
                 Shader.SetInt("_CSMFrameIndex", frame);
@@ -777,10 +782,60 @@ namespace VividRP.Editor.Tests
                 Shader.SetTexture(kernel, "_VSMPrototypeDynamicPhysicalPage", m_Dynamic);
                 Shader.SetTexture(kernel, "_DepthTexture", depth);
                 Shader.SetTexture(kernel, "_GBuffer1", normal);
+                Shader.SetInt("_SubstrateClosureBufferEnabled", 0);
+                Shader.SetTexture(kernel, "_SubstrateClosureBuffer",
+                    VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
                 Shader.SetTexture(kernel, "_VSMReceiverDebugShadow", shadow);
                 Shader.SetTexture(kernel, "_VSMReceiverDebugOutput", output);
                 Shader.SetTexture(kernel, "_VSMReceiverDebugData", data);
                 Shader.Dispatch(kernel, (depth.width + 7) / 8, (depth.height + 7) / 8, 1);
+            }
+
+            internal float[] ResolveScreen(Texture depth, Texture normal, Texture substrateClosureBuffer, RenderTexture output)
+            {
+                int kernel = Shader.FindKernel("VSMShadowResolve");
+                BindBlueNoise(kernel);
+                Shader.SetInt("_CSMOutputWidth", depth.width);
+                Shader.SetInt("_CSMOutputHeight", depth.height);
+                Shader.SetInt("_SubstrateClosureBufferEnabled", substrateClosureBuffer != null ? 1 : 0);
+                Shader.SetTexture(kernel, "_DepthTexture", depth);
+                Shader.SetTexture(kernel, "_GBuffer1", normal);
+                Shader.SetTexture(kernel, "_SubstrateClosureBuffer",
+                    substrateClosureBuffer ?? VividSubstrateMaterialFrameData.GetOrCreateDummyClosureBuffer());
+                Shader.SetTexture(kernel, "_VSMPhysicalPagePool", m_PhysicalPool);
+                Shader.SetTexture(kernel, "_DirectionalShadowTexture", output);
+                Shader.SetBuffer(kernel, "_VSMProjections", m_Projections);
+                Shader.SetBuffer(kernel, "_VSMPrototypePageMetadata", Metadata);
+                Shader.SetBuffer(kernel, "_VSMPagePressure", Pressure);
+                Shader.SetBuffer(kernel, "_VSMPhysicalReceiverMasks", ReceiverMasks.Completed);
+                Shader.SetBuffer(kernel, "_VSMPossibleMappedLevels", Table);
+                Shader.Dispatch(kernel, (depth.width + 7) / 8, (depth.height + 7) / 8, 1);
+                var req = AsyncGPUReadback.Request(output, 0, TextureFormat.RFloat);
+                req.WaitForCompletion();
+                Assert.That(req.hasError, Is.False);
+                return req.GetData<float>().ToArray();
+            }
+
+            internal RenderTexture CreateSubstrateHeaderTexture(int width, int height, uint[] headers)
+            {
+                var rt = new RenderTexture(new RenderTextureDescriptor(width, height)
+                {
+                    graphicsFormat = GraphicsFormat.R32_UInt,
+                    depthStencilFormat = GraphicsFormat.None,
+                    enableRandomWrite = true,
+                    msaaSamples = 1,
+                    dimension = TextureDimension.Tex2DArray,
+                    volumeDepth = 1,
+                });
+                Assert.That(rt.Create(), Is.True);
+                using var uploadBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, headers.Length, sizeof(uint));
+                uploadBuf.SetData(headers);
+                int k = m_UploadShader.FindKernel("UploadTestSubstrateHeaders");
+                m_UploadShader.SetInts("_TestSubstrateHeaderSize", width, height);
+                m_UploadShader.SetBuffer(k, "_TestSubstrateHeaderData", uploadBuf);
+                m_UploadShader.SetTexture(k, "_TestSubstrateHeaderTex", rt);
+                m_UploadShader.Dispatch(k, (width + 7) / 8, (height + 7) / 8, 1);
+                return rt;
             }
 
             public void Dispose()
@@ -1867,6 +1922,232 @@ namespace VividRP.Editor.Tests
             {
                 normal.Release(); Object.DestroyImmediate(normal);
                 Object.DestroyImmediate(depth); Object.DestroyImmediate(upload);
+            }
+        }
+
+        [TestCase(0, false, TestName = "EmptyHeader_BackfaceCulled")]
+        [TestCase(1, false, TestName = "OpaqueSimpleHeader_BackfaceCulled")]
+        [TestCase(2, true, TestName = "TwoSidedFoliageThinWalledSSS_BypassesBackfaceCull")]
+        [TestCase(3, true, TestName = "BurleySubsurface_BypassesBackfaceCull")]
+        [TestCase(4, true, TestName = "HairMode_BypassesBackfaceCull")]
+        [TestCase(5, true, TestName = "DualNormalCoat_BypassesBackfaceCull")]
+        public void UEReceiverMarking_BackfacingSubsurfaceFoliageAndHairBypassCullingWhileOpaqueStaysCulled(
+            int materialCase, bool expectedMarked)
+        {
+            using var f = new Fixture(allocator: true);
+            const int w = 17, h = 3;
+            var depth = new Texture2D(w, h, TextureFormat.RFloat, false, true);
+            var normal = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
+            RenderTexture substrate = null;
+            try
+            {
+                var depths = new float[w * h];
+                var normals = new Color[w * h];
+                var headers = new uint[w * h];
+                uint headerWord = materialCase switch
+                {
+                    1 => VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                    {
+                        Mode = VividSubstratePixelMode.SingleSimple,
+                        ClosureCount = 1u,
+                        TopologyOp = VividSubstrateTopologyOp.None,
+                        FeatureMask = VividSubstrateFeatureMask.OpenPBROpaque,
+                        PayloadUintCount = VividSubstrateContract.OpenPBRCoreUintCount,
+                        Flags = VividSubstrateHeaderFlags.None,
+                        AbiVersion = VividSubstrateContract.AbiVersion,
+                    }),
+                    2 => VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                    {
+                        Mode = VividSubstratePixelMode.SingleComplex,
+                        ClosureCount = 1u,
+                        TopologyOp = VividSubstrateTopologyOp.None,
+                        FeatureMask = VividSubstrateFeatureMask.OpenPBROpaque | VividSubstrateFeatureMask.Subsurface,
+                        PayloadUintCount = VividSubstrateContract.OpenPBRCoreUintCount + VividSubstrateContract.SubsurfaceExtUintCount,
+                        Flags = VividSubstrateHeaderFlags.ThinWalled,
+                        AbiVersion = VividSubstrateContract.AbiVersion,
+                    }),
+                    3 => VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                    {
+                        Mode = VividSubstratePixelMode.SingleComplex,
+                        ClosureCount = 1u,
+                        TopologyOp = VividSubstrateTopologyOp.None,
+                        FeatureMask = VividSubstrateFeatureMask.OpenPBROpaque | VividSubstrateFeatureMask.Subsurface,
+                        PayloadUintCount = VividSubstrateContract.OpenPBRCoreUintCount + VividSubstrateContract.SubsurfaceExtUintCount,
+                        Flags = VividSubstrateHeaderFlags.None,
+                        AbiVersion = VividSubstrateContract.AbiVersion,
+                    }),
+                    4 => VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                    {
+                        Mode = VividSubstratePixelMode.Hair,
+                        ClosureCount = 1u,
+                        TopologyOp = VividSubstrateTopologyOp.None,
+                        FeatureMask = VividSubstrateFeatureMask.None,
+                        PayloadUintCount = VividSubstrateContract.HairCoreUintCount,
+                        Flags = VividSubstrateHeaderFlags.None,
+                        AbiVersion = VividSubstrateContract.AbiVersion,
+                    }),
+                    5 => VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                    {
+                        Mode = VividSubstratePixelMode.SingleComplex,
+                        ClosureCount = 1u,
+                        TopologyOp = VividSubstrateTopologyOp.None,
+                        FeatureMask = VividSubstrateFeatureMask.OpenPBROpaque | VividSubstrateFeatureMask.Coat | VividSubstrateFeatureMask.DualNormal,
+                        PayloadUintCount = VividSubstrateContract.OpenPBRCoreUintCount + VividSubstrateContract.CoatDualNormalExtUintCount,
+                        Flags = VividSubstrateHeaderFlags.None,
+                        AbiVersion = VividSubstrateContract.AbiVersion,
+                    }),
+                    _ => 0u,
+                };
+                for (int i = 0; i < depths.Length; i++)
+                {
+                    depths[i] = 0.5f;
+                    normals[i] = new Color(0.5f, 0.5f, 0f, 0f); // +Z normal
+                    headers[i] = headerWord;
+                }
+                depth.SetPixelData(depths, 0); depth.Apply();
+                normal.SetPixels(normals); normal.Apply();
+                substrate = f.CreateSubstrateHeaderTexture(w, h, headers);
+
+                // Strictly backfacing: N = +Z, lightDir = -Z => N dot L = -1.
+                f.Shader.SetVector("_VSMMarkingLight", new Vector4(0f, 0f, -1f, 0f));
+                f.Shader.SetInt("_VSMReceiverMaskEnabled", 1);
+                f.Upload();
+
+                f.Shader.SetInt("_VSMCullBackfacingPixels", 0);
+                f.MarkScreen(depth, normal, 0, true, ue: true, substrateClosureBuffer: substrate);
+                var baseline = (uint[])f.RequestData.Clone();
+                var baselineMasks = new uint2[12];
+                f.ReceiverMasks.Requests.GetData(baselineMasks);
+                Assert.That(Array.Exists(baseline, x => x != 0u), Is.True);
+                Assert.That(Array.Exists(baselineMasks, x => math.any(x != 0u)), Is.True);
+
+                f.Shader.SetInt("_VSMCullBackfacingPixels", 1);
+                f.MarkScreen(depth, normal, 1, false, ue: true, substrateClosureBuffer: substrate);
+                var actualMasks = new uint2[12];
+                f.ReceiverMasks.Requests.GetData(actualMasks);
+                Assert.That(f.RequestData, Is.EqualTo(expectedMarked ? baseline : new uint[12]));
+                Assert.That(actualMasks, Is.EqualTo(expectedMarked ? baselineMasks : new uint2[12]));
+            }
+            finally
+            {
+                Object.DestroyImmediate(depth);
+                Object.DestroyImmediate(normal);
+                if (substrate != null) { substrate.Release(); Object.DestroyImmediate(substrate); }
+            }
+        }
+
+        [Test]
+        public void VSMShadowResolve_BacklitTwoSidedFoliageAvoidsSelfShadowingWhileKeepingUpperOccluderShadow()
+        {
+            if (!SystemInfo.usesReversedZBuffer)
+                Assert.Ignore("Requires Reversed-Z directional VSM depth comparison.");
+
+            using var f = new Fixture(allocator: true);
+            const int size = 8;
+            var depth = new Texture2D(size, size, TextureFormat.RFloat, false, true);
+            var normal = new Texture2D(size, size, TextureFormat.RGBAFloat, false, true);
+            RenderTexture substrate = null;
+            var shadowOut = new RenderTexture(size, size, 0, GraphicsFormat.R16_SFloat)
+            {
+                enableRandomWrite = true,
+                filterMode = FilterMode.Point,
+            };
+            try
+            {
+                Assert.That(shadowOut.Create(), Is.True);
+                // World position from identity InvVP at depth=0.5 => (x, y, 0.5).
+                // Projection worldToShadow has row2 = (0, 0, +1, 0.0), so light points +Z and receiver shadow z = 0.5.
+                for (int i = 0; i < 3; i++)
+                {
+                    Matrix4x4 m = Matrix4x4.identity;
+                    m.m00 = m.m11 = 0.1f / (1 << i);
+                    m.m03 = m.m13 = 0.5f;
+                    m.m23 = 0.0f;
+                    f.ProjectionData[i] = new VirtualShadowMapProjection
+                    {
+                        WorldToShadow = m,
+                        SelectionSphere = new Vector4(0f, 0f, 0f, -5f * (1 << i)),
+                        Parameters = new Vector4(1 << i, 0f, 0.1f, 100f),
+                    };
+                }
+
+                uint opaqueHeader = VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                {
+                    Mode = VividSubstratePixelMode.SingleSimple,
+                    ClosureCount = 1u,
+                    TopologyOp = VividSubstrateTopologyOp.None,
+                    FeatureMask = VividSubstrateFeatureMask.OpenPBROpaque,
+                    PayloadUintCount = VividSubstrateContract.OpenPBRCoreUintCount,
+                    Flags = VividSubstrateHeaderFlags.None,
+                    AbiVersion = VividSubstrateContract.AbiVersion,
+                });
+                uint foliageHeader = VividSubstrateContract.PackPixelHeader(new VividSubstratePixelHeader
+                {
+                    Mode = VividSubstratePixelMode.SingleComplex,
+                    ClosureCount = 1u,
+                    TopologyOp = VividSubstrateTopologyOp.None,
+                    FeatureMask = VividSubstrateFeatureMask.OpenPBROpaque | VividSubstrateFeatureMask.Subsurface,
+                    PayloadUintCount = VividSubstrateContract.OpenPBRCoreUintCount + VividSubstrateContract.SubsurfaceExtUintCount,
+                    Flags = VividSubstrateHeaderFlags.ThinWalled,
+                    AbiVersion = VividSubstrateContract.AbiVersion,
+                });
+
+                var depths = new float[size * size];
+                var normals = new Color[size * size];
+                var headers = new uint[size * size];
+                for (int y = 0; y < size; y++)
+                    for (int x = 0; x < size; x++)
+                    {
+                        int i = y * size + x;
+                        depths[i] = 0.5f;
+                        // Backlit normal = -Z (oct encoded as (0, 0)), while light is +Z => dot(N, L) = -1.
+                        normals[i] = new Color(0f, 0f, 0f, 0f);
+                        // Left half = opaque, right half = two-sided foliage.
+                        headers[i] = x < size / 2 ? opaqueHeader : foliageHeader;
+                    }
+                depth.SetPixelData(depths, 0); depth.Apply();
+                normal.SetPixels(normals); normal.Apply();
+                substrate = f.CreateSubstrateHeaderTexture(size, size, headers);
+
+                float[] DispatchResolve(float casterDepth)
+                {
+                    for (int page = 0; page < 12; page++)
+                        f.Map(page, page, staticDepth: casterDepth, dynamicDepth: 0f);
+                    f.Upload();
+
+                    f.Shader.SetInt("_VSMPrototypeEnabled", 1);
+                    f.Shader.SetInt("_VSMReceiverMaskEnabled", 0);
+                    f.Shader.SetInt("_VSMAvailableLevelHintsEnabled", 0);
+                    f.Shader.SetMatrix("_CSMInvViewProjMatrix", Matrix4x4.identity);
+                    f.Shader.SetMatrix("_VSMReceiverViewProjection", Matrix4x4.identity);
+                    f.Shader.SetVector("_VSMReceiverViewForward", new Vector4(0f, 0f, 1f, 0f));
+                    // NormalBias scale = 0.05 (pushes backlit opaque -Z behind z=0.5 by ~0.032),
+                    // ScreenRayLength = 0.08 (advances foliage +Z by 0.08 toward light without normal push-back).
+                    f.Shader.SetVector("_VSMReceiverOffsetParameters", new Vector4(0.05f, 0f, 0.08f, 0f));
+                    f.Shader.SetVector("_VSMReceiverParameters", Vector4.zero);
+                    f.Shader.SetVector("_VSMSMRTParameters", Vector4.zero);
+                    return f.ResolveScreen(depth, normal, substrate, shadowOut);
+                }
+
+                // Case 1: Caster at 0.56 (0.06m toward light from z=0.50).
+                // Backlit opaque pushes -Z by ~0.032 (to ~0.468; +0.08 ray = 0.548 < 0.56) -> self-shadows (0.0).
+                // Backlit two-sided foliage skips normal bias (stays at 0.50; +0.08 ray = 0.58 > 0.56) -> lit (1.0).
+                float[] selfDepth = DispatchResolve(0.56f);
+                Assert.That(selfDepth[4 * size + 2], Is.EqualTo(0f).Within(1e-3f), "Backlit opaque self-shadows when pushed behind its caster.");
+                Assert.That(selfDepth[4 * size + 6], Is.EqualTo(1f).Within(1e-3f), "Backlit two-sided foliage clears thin-leaf self-shadowing.");
+
+                // Case 2: Upper canopy occluder at depth 0.70 (0.20m > rayStartOffset 0.08 toward light).
+                // Both opaque and backlit two-sided foliage must still receive the real upper-canopy shadow (0.0).
+                float[] upperCanopy = DispatchResolve(0.70f);
+                Assert.That(upperCanopy[4 * size + 2], Is.EqualTo(0f).Within(1e-3f));
+                Assert.That(upperCanopy[4 * size + 6], Is.EqualTo(0f).Within(1e-3f), "Backlit two-sided foliage must still receive real upper-canopy shadows.");
+            }
+            finally
+            {
+                shadowOut.Release(); Object.DestroyImmediate(shadowOut);
+                Object.DestroyImmediate(depth);
+                Object.DestroyImmediate(normal);
+                if (substrate != null) { substrate.Release(); Object.DestroyImmediate(substrate); }
             }
         }
 

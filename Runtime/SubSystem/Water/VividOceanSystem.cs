@@ -237,6 +237,10 @@ namespace VividRP.Runtime
         private static float s_OrbitalSimTime;
         private static bool s_HasOrbitalState;
         private static bool s_IsActiveThisFrame;
+        private static float s_LastStepDeltaSeconds;
+        private static Vector4 s_ActiveCascadePatchSizes;
+        private static Vector4 s_ActiveCascadeParams;
+        private static float s_ActiveEffectiveAmplitudeScale = 1.0f;
 
         private static readonly int[] s_GridIntScratch = new int[4];
         private static readonly int[] s_MipParamsScratch = new int[4];
@@ -275,6 +279,10 @@ namespace VividRP.Runtime
         public static int ActiveCascadeCount => s_AllocatedCascadeCount;
         public static float SimTime => s_SimTime;
         public static int H0RebuildCount => s_H0RebuildCount;
+        internal static float LastStepDeltaSeconds => s_LastStepDeltaSeconds;
+        internal static Vector4 ActiveCascadePatchSizes => s_ActiveCascadePatchSizes;
+        internal static Vector4 ActiveCascadeParams => s_ActiveCascadeParams;
+        internal static float ActiveEffectiveAmplitudeScale => s_ActiveEffectiveAmplitudeScale;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -341,6 +349,10 @@ namespace VividRP.Runtime
             s_OrbitalSimTime = 0.0f;
             s_HasOrbitalState = false;
             s_IsActiveThisFrame = false;
+            s_LastStepDeltaSeconds = 0.0f;
+            s_ActiveCascadePatchSizes = new Vector4(250.0f, 67.0f, 17.0f, 4.7f);
+            s_ActiveCascadeParams = Vector4.zero;
+            s_ActiveEffectiveAmplitudeScale = 1.0f;
             s_HasPendingGraphJob = false;
             s_PendingBuoyancySlot = -1;
             s_PendingBuoyancyFrame = -1;
@@ -540,18 +552,23 @@ namespace VividRP.Runtime
             preGraphCmd.SetGlobalTexture(GlobalOrbitalArrayId, s_OrbitalArray);
             preGraphCmd.SetGlobalTexture(GlobalWhitecapMaskMapId, ResolveWhitecapMaskOrFallback());
             preGraphCmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
-            preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
-            preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
+            Vector4 cascadeParams = new Vector4(
                 effectiveChoppiness,
                 cascadeCount,
                 effectiveWindSpeed,
-                settings.foamScale));
+                settings.foamScale);
+            preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
+            preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, cascadeParams);
             preGraphCmd.SetGlobalVector(GlobalStormParamsId, new Vector4(
                 stormIntensity,
                 Mathf.Clamp(settings.stormCrestJadeGlow, 0.0f, 2.0f),
                 effectiveAmplitudeScale,
                 dualBlend));
             preGraphCmd.SetKeyword(s_FftKeyword, true);
+            s_LastStepDeltaSeconds = shouldDispatch ? dt : 0.0f;
+            s_ActiveCascadePatchSizes = patchSizes;
+            s_ActiveCascadeParams = cascadeParams;
+            s_ActiveEffectiveAmplitudeScale = effectiveAmplitudeScale;
             s_IsActiveThisFrame = true;
         }
 
@@ -1049,6 +1066,7 @@ namespace VividRP.Runtime
         private static void PublishInactive(CommandBuffer cmd)
         {
             s_IsActiveThisFrame = false;
+            s_LastStepDeltaSeconds = 0.0f;
             cmd.SetGlobalTexture(GlobalWhitecapMaskMapId, ResolveWhitecapMaskOrFallback());
             cmd.SetGlobalFloat(GlobalSimTimeId, 0.0f);
             cmd.SetGlobalVector(GlobalStormParamsId, Vector4.zero);

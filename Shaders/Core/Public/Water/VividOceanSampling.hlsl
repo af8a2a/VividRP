@@ -1349,7 +1349,18 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
             sqrt(9.81f * kShort) * time - kShort * dist + 1.85f + organicWarp * 0.75f);
         float2 reefSlope;
         float3 bent = VividOceanRollerProfile(phase, steepSkew, -travel * kDeep, -travel * kShort, reefSlope);
-        ripples *= 0.60f;
+        // Inside active 2D Coastal SWE coverage, hand off fake sinusoidal diffraction ripples to genuine
+        // 2D SWE reflected & diffracted wave trains (keeping full fallback outside the 96m SWE window).
+        float analyticRippleWeight = 0.60f;
+        #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
+        if (_VividShallowWaterParams.x > 0.5f && _VividShallowWaterBounds.z > 1e-6f && _VividShallowWaterBounds.w > 1e-6f)
+        {
+            float2 sweUV = (worldXZ - _VividShallowWaterBounds.xy) * _VividShallowWaterBounds.zw;
+            if (all(sweUV > 0.0f) && all(sweUV < 1.0f))
+                analyticRippleWeight *= (1.0f - VividShallowWaterDomainMask(sweUV));
+        }
+        #endif
+        ripples *= analyticRippleWeight;
         bent.x += ripples.x;
         reefSlope += ripples.yz;
         profile = lerp(profile, bent, reef);

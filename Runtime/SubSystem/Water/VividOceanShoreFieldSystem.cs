@@ -174,6 +174,13 @@ namespace VividRP.Runtime
         internal static RTHandle ShoreFieldRTHandle => s_ShoreFieldRTH;
         internal static RenderTexture SmoothDepthTexture => s_SmoothDepthRT;
         internal static RTHandle SmoothDepthRTHandle => s_SmoothDepthRTH;
+        internal static RTHandle HeightRTHandle => s_HeightRTH;
+        internal static Vector4 ActiveShoreFieldParams => new(
+            s_CachedCenterXZ.x - HalfSizeMeters,
+            s_CachedCenterXZ.y - HalfSizeMeters,
+            1.0f / WorldSizeMeters,
+            WorldSizeMeters);
+        internal static float ActiveSeaLevelY => s_CachedSeaLevelY;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -938,6 +945,10 @@ namespace VividRP.Runtime
                 Invalidate();
                 bool heightRandomWrite = SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, GraphicsFormatUsage.LoadStore);
                 s_HeightRT = CreateRT("VividOceanShoreHeight", GraphicsFormat.R32_SFloat, DepthBits.None, heightRandomWrite, FilterMode.Point);
+            }
+            if (s_HeightRTH == null && s_HeightRT != null)
+            {
+                s_HeightRTH = RTHandles.Alloc(s_HeightRT);
             }
             if (s_DepthRT == null || !s_DepthRT.IsCreated())
             {

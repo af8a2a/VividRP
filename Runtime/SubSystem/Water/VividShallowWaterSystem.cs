@@ -40,6 +40,19 @@ namespace VividRP.Runtime
         private static readonly int SdfParamsId = Shader.PropertyToID("_SWSdfParams");
         private static readonly int SdfExtraId = Shader.PropertyToID("_SWSdfExtra");
 
+        // Coastal Ocean Scattered-Wave Coupling IDs (Path B2)
+        private static readonly int ShoreFieldMapId = Shader.PropertyToID("_SWShoreFieldMap");
+        private static readonly int ShoreHeightMapId = Shader.PropertyToID("_SWShoreHeightMap");
+        private static readonly int ShoreSmoothDepthMapId = Shader.PropertyToID("_SWShoreSmoothDepthMap");
+        private static readonly int OceanOrbitalArrayId = Shader.PropertyToID("_SWOceanOrbitalArray");
+        private static readonly int ShoreFieldParamsId = Shader.PropertyToID("_SWShoreFieldParams");
+        private static readonly int CoastalParamsId = Shader.PropertyToID("_SWCoastalParams");
+        private static readonly int CoastalExtraId = Shader.PropertyToID("_SWCoastalExtra");
+        private static readonly int OceanCascadePatchSizesId = Shader.PropertyToID("_SWOceanCascadePatchSizes");
+        private static readonly int OceanCascadeParamsId = Shader.PropertyToID("_SWOceanCascadeParams");
+        private static readonly int ShoreDepthAttenParamsId = Shader.PropertyToID("_SWShoreDepthAttenParams");
+        private static readonly int OceanSwellShelterId = Shader.PropertyToID("_SWOceanSwellShelter");
+
         // GlobalSDF bindings (matching GlobalSdf.hlsl)
         private static readonly int GlobalSdfMipId = Shader.PropertyToID("_GlobalSdfMip");
         private static readonly int GlobalSdfUseMipTraceId = Shader.PropertyToID("_GlobalSdfUseMipTrace");
@@ -83,10 +96,16 @@ namespace VividRP.Runtime
         private static GraphicsBuffer s_FallbackSdfPagesBuffer;
         private static Texture3D s_FallbackSdf3D;
         private static RTHandle s_FallbackSdf3DRTH;
+        private static Texture2D s_Fallback2D;
+        private static RTHandle s_Fallback2DRTH;
+        private static Texture2DArray s_Fallback2DArray;
+        private static RTHandle s_Fallback2DArrayRTH;
         private static GlobalKeyword s_GlobalFieldKeyword;
         private static bool s_KeywordInitialized;
         private static bool s_LastDispatchUsedGlobalSdf;
         private static bool s_IsActiveThisFrame;
+        private static bool s_IsCoastalModeActive;
+        private static bool s_LastWasCoastalMode;
 
         private struct PendingGraphJob
         {
@@ -102,11 +121,19 @@ namespace VividRP.Runtime
             public bool RunSimulation;
             public bool JumpedOutOfDomain;
             public bool WantsGlobalSdf;
+            public bool IsCoastalOceanMode;
             public Vector4 DomainBounds;
             public Vector4 SimParams;
             public Vector4 RainParams;
             public Vector4 SdfParamsBase;
             public Vector4 SdfExtra;
+            public Vector4 ShoreFieldParams;
+            public Vector4 CoastalParams;
+            public Vector4 CoastalExtra;
+            public Vector4 OceanCascadePatchSizes;
+            public Vector4 OceanCascadeParams;
+            public Vector4 ShoreDepthAttenParams;
+            public Vector4 OceanSwellShelter;
         }
 
         private sealed class ShallowWaterPassData
@@ -129,6 +156,10 @@ namespace VividRP.Runtime
             public TextureHandle SdfFar;
             public TextureHandle SdfMip;
             public BufferHandle SdfPages;
+            public TextureHandle ShoreField;
+            public TextureHandle ShoreHeight;
+            public TextureHandle ShoreSmoothDepth;
+            public TextureHandle OceanOrbital;
         }
 
         private static readonly BaseRenderFunc<ShallowWaterPassData, ComputeGraphContext> s_ExecuteShallowWaterPass = ExecuteShallowWaterPass;
@@ -152,6 +183,7 @@ namespace VividRP.Runtime
 
         public static bool IsReady => s_Compute != null && s_ClearKernel >= 0 && s_StepKernel >= 0 && s_BakeKernel >= 0;
         public static bool IsActive => s_IsActiveThisFrame && IsReady && s_OutputField != null;
+        public static bool IsCoastalOceanModeActive => IsActive && s_IsCoastalModeActive;
         public static RenderTexture ActiveFieldTexture => s_OutputField;
         public static RenderTexture ActiveStateTexture => (s_PingPongIndex & 1) == 0 ? s_StateA : s_StateB;
         internal static RTHandle OutputFieldRTHandle => s_OutputFieldRTH;
@@ -211,6 +243,26 @@ namespace VividRP.Runtime
                 CoreUtils.Destroy(s_FallbackSdf3D);
                 s_FallbackSdf3D = null;
             }
+            if (s_Fallback2DRTH != null)
+            {
+                s_Fallback2DRTH.Release();
+                s_Fallback2DRTH = null;
+            }
+            if (s_Fallback2D != null)
+            {
+                CoreUtils.Destroy(s_Fallback2D);
+                s_Fallback2D = null;
+            }
+            if (s_Fallback2DArrayRTH != null)
+            {
+                s_Fallback2DArrayRTH.Release();
+                s_Fallback2DArrayRTH = null;
+            }
+            if (s_Fallback2DArray != null)
+            {
+                CoreUtils.Destroy(s_Fallback2DArray);
+                s_Fallback2DArray = null;
+            }
 
             if (s_KeywordInitialized)
                 Shader.DisableKeyword(s_GlobalFieldKeyword);
@@ -229,6 +281,8 @@ namespace VividRP.Runtime
             s_LastDomainEntityId = EntityId.None;
             s_LastDispatchUsedGlobalSdf = false;
             s_IsActiveThisFrame = false;
+            s_IsCoastalModeActive = false;
+            s_LastWasCoastalMode = false;
             s_HasPendingGraphJob = false;
             s_PendingJob = default;
             s_LastPublishedBounds = Vector4.zero;
@@ -254,22 +308,50 @@ namespace VividRP.Runtime
 
             EnsureKeyword();
 
-            if (!VividShallowWaterSceneRegistry.HasAnyDomain)
-            {
-                DisableGlobalField(preGraphCmd);
-                return;
-            }
-
             Camera camera = frameData != null && frameData.Contains<VividCameraData>()
                 ? frameData.Get<VividCameraData>()?.camera
                 : null;
             if (camera != null && camera.cameraType == CameraType.Preview)
                 return;
 
-            VividShallowWaterDomain domain = VividShallowWaterSceneRegistry.ResolveDomain(camera);
+            VividShallowWaterDomain domain = VividShallowWaterSceneRegistry.HasAnyDomain
+                ? VividShallowWaterSceneRegistry.ResolveDomain(camera)
+                : null;
+
+            VividOceanSpectrumSettings coastalOcean = null;
+            bool isCoastalMode = false;
             if (domain == null)
             {
+                VividOceanSpectrumSettings primaryOcean = VividOceanSceneRegistry.SelectPrimary();
+                if (primaryOcean != null
+                    && primaryOcean.isActiveAndEnabled
+                    && primaryOcean.enableCoastalSwe
+                    && VividOceanSystem.IsActive
+                    && VividOceanShoreFieldSystem.IsActive
+                    && VividOceanSystem.OrbitalRTHandle != null
+                    && VividOceanShoreFieldSystem.ShoreFieldRTHandle != null
+                    && VividOceanShoreFieldSystem.HeightRTHandle != null
+                    && VividOceanShoreFieldSystem.SmoothDepthRTHandle != null)
+                {
+                    coastalOcean = primaryOcean;
+                    isCoastalMode = true;
+                }
+            }
+
+            if (domain == null && !isCoastalMode)
+            {
+                s_IsCoastalModeActive = false;
                 DisableGlobalField(preGraphCmd);
+                return;
+            }
+
+            // Reflection probes reuse the already-simulated field without scrolling or stepping
+            if (camera != null && camera.cameraType == CameraType.Reflection)
+            {
+                if (s_HasValidHistory && s_OutputField != null)
+                    BindGlobalField(preGraphCmd);
+                else
+                    DisableGlobalField(preGraphCmd);
                 return;
             }
 
@@ -278,27 +360,49 @@ namespace VividRP.Runtime
                 Initialize();
                 if (!IsReady)
                 {
+                    s_IsCoastalModeActive = false;
                     DisableGlobalField(preGraphCmd);
                     return;
                 }
             }
 
-            int res = domain.GridResolution;
+            int res = isCoastalMode
+                ? Mathf.Clamp((int)coastalOcean.coastalSweResolution, 128, 1024)
+                : domain.GridResolution;
             bool reallocated = EnsureTextures(res);
             EnsureDisturberBuffer();
 
-            EntityId domainId = domain.GetEntityId();
-            float domainSize = Mathf.Max(domain.domainSizeMeters, 2.0f);
+            EntityId domainId = isCoastalMode ? coastalOcean.GetEntityId() : domain.GetEntityId();
+            float domainSize = isCoastalMode
+                ? Mathf.Clamp(coastalOcean.coastalSweDomainSizeMeters, 32.0f, 160.0f)
+                : Mathf.Max(domain.domainSizeMeters, 2.0f);
             float cellSize = domainSize / res;
 
             bool resetNeeded = reallocated
                 || !s_HasValidHistory
+                || s_LastWasCoastalMode != isCoastalMode
                 || s_LastDomainEntityId != domainId
                 || Mathf.Abs(s_LastCellSize - cellSize) > 1e-4f;
 
             // Compute integer-texel snapped domain origin (keeps spatial resolution 100% invariant regardless of water mesh size)
             Vector3 anchor;
-            if (domain.followMode == VividShallowWaterFollowMode.FollowTarget && domain.followTarget != null)
+            if (isCoastalMode)
+            {
+                if (camera != null)
+                {
+                    Vector3 camPos = camera.transform.position;
+                    Vector3 camFwd = camera.transform.forward;
+                    camFwd.y = 0.0f;
+                    float fwdLenSq = camFwd.sqrMagnitude;
+                    Vector3 horizFwd = fwdLenSq > 1e-4f ? (camFwd / Mathf.Sqrt(fwdLenSq)) : Vector3.zero;
+                    anchor = camPos + horizFwd * (domainSize * 0.28f);
+                }
+                else
+                {
+                    anchor = coastalOcean.transform.position;
+                }
+            }
+            else if (domain.followMode == VividShallowWaterFollowMode.FollowTarget && domain.followTarget != null)
             {
                 anchor = domain.followTarget.position;
             }
@@ -327,18 +431,26 @@ namespace VividRP.Runtime
             float invSize = 1.0f / domainSize;
             float invRes = 1.0f / res;
 
+            s_IsCoastalModeActive = isCoastalMode;
             s_LastPublishedBounds = new Vector4(originWS.x, originWS.y, invSize, invSize);
-            s_LastPublishedParams = new Vector4(
-                1.0f,
-                Mathf.Max(domain.outputHeightScale, 0.0f),
-                Mathf.Max(domain.outputNormalScale, 0.0f),
-                Mathf.Max(domain.outputFoamScale, 0.0f));
+            s_LastPublishedParams = isCoastalMode
+                ? new Vector4(
+                    1.0f,
+                    Mathf.Max(coastalOcean.coastalSweHeightScale, 0.0f),
+                    Mathf.Max(coastalOcean.coastalSweNormalScale, 0.0f),
+                    Mathf.Max(coastalOcean.coastalSweFoamScale, 0.0f))
+                : new Vector4(
+                    1.0f,
+                    Mathf.Max(domain.outputHeightScale, 0.0f),
+                    Mathf.Max(domain.outputNormalScale, 0.0f),
+                    Mathf.Max(domain.outputFoamScale, 0.0f));
             s_LastPublishedTexel = new Vector4(invRes, invRes, cellSize, cellSize);
 
             if (resetNeeded)
             {
                 s_PingPongIndex = 0;
                 s_HasValidHistory = true;
+                s_LastWasCoastalMode = isCoastalMode;
                 s_DomainOriginTexel = newOriginTexel;
                 s_LastCellSize = cellSize;
                 s_LastDomainEntityId = domainId;
@@ -352,6 +464,20 @@ namespace VividRP.Runtime
             if (overrideDeltaTime.HasValue)
             {
                 dt = Mathf.Clamp(overrideDeltaTime.Value, 1e-4f, MaxFrameDeltaSeconds);
+            }
+            else if (isCoastalMode)
+            {
+                // Phase-lock Coastal SWE cleanly to VividOceanSystem's monotonic step clock (Play Mode & Edit Mode)
+                if (VividOceanSystem.IsFrameDebuggerFrozen)
+                {
+                    shouldStep = false;
+                    dt = 0.0f;
+                }
+                else
+                {
+                    dt = Mathf.Clamp(VividOceanSystem.LastStepDeltaSeconds, 0.0f, MaxFrameDeltaSeconds);
+                    shouldStep = dt > 1e-6f;
+                }
             }
             else if (Application.isPlaying)
             {
@@ -412,7 +538,8 @@ namespace VividRP.Runtime
                         Groups = groups,
                         ClearGroups = groups,
                         ResetNeeded = true,
-                        RunSimulation = false
+                        RunSimulation = false,
+                        IsCoastalOceanMode = isCoastalMode
                     };
                     s_HasPendingGraphJob = true;
                 }
@@ -425,7 +552,7 @@ namespace VividRP.Runtime
 
             // Collect & upload active disturbers and static obstacles (0 B GC)
             int count = Mathf.Min(VividShallowWaterSceneRegistry.CollectDisturbers(camera, s_DisturberScratch), MaxDisturbers);
-            float waterY = domain.WaterSurfaceY;
+            float waterY = isCoastalMode ? VividOceanShoreFieldSystem.ActiveSeaLevelY : domain.WaterSurfaceY;
             for (int i = 0; i < count; i++)
                 s_DisturberGpuScratch[i] = s_DisturberScratch[i].PackGpuDataAndConsumeFrame(waterY, consumeTransient: true);
             if (count > 0)
@@ -437,7 +564,10 @@ namespace VividRP.Runtime
             if (jumpedOutOfDomain)
                 scrollShift = Vector2Int.zero;
 
-            int substeps = Mathf.Clamp(domain.substeps, 1, 4);
+            // Coastal mode targets ~120 Hz substepping (2..4 substeps) so shallow waves stay CFL-exact even at 30 fps
+            int substeps = isCoastalMode
+                ? Mathf.Clamp(Mathf.CeilToInt(dt * 120.0f), 2, 4)
+                : Mathf.Clamp(domain.substeps, 1, 4);
             float dtSub = dt / substeps;
             int startPingPong = s_PingPongIndex;
             s_PingPongIndex ^= (substeps & 1);
@@ -455,35 +585,72 @@ namespace VividRP.Runtime
                 ResetNeeded = resetNeeded,
                 RunSimulation = true,
                 JumpedOutOfDomain = jumpedOutOfDomain,
-                WantsGlobalSdf = domain.enableGlobalSdfObstacles,
+                WantsGlobalSdf = !isCoastalMode && domain.enableGlobalSdfObstacles,
+                IsCoastalOceanMode = isCoastalMode,
                 DomainBounds = new Vector4(originWS.x, originWS.y, cellSize, cellSize),
-                SimParams = new Vector4(dtSub, domain.waveSpeed, domain.waveDamping, domain.foamDecayRate),
-                RainParams = new Vector4(domain.rainRippleRate, s_SimTime, domain.maxWaveHeight, domain.absorbingBorderFraction),
-                SdfParamsBase = new Vector4(
-                    0.0f,
-                    waterY + domain.sdfProbeHeightOffset,
-                    domain.sdfObstacleThreshold,
-                    domain.sdfShoreTransitionWidth),
-                SdfExtra = new Vector4(
-                    domain.sdfShoreDamping,
-                    domain.sdfShoreLapFoam,
-                    0.0f,
-                    0.0f)
+                SimParams = isCoastalMode
+                    ? new Vector4(dtSub, coastalOcean.coastalSweMaxWaveSpeed, coastalOcean.coastalSweDamping, 1.35f)
+                    : new Vector4(dtSub, domain.waveSpeed, domain.waveDamping, domain.foamDecayRate),
+                RainParams = isCoastalMode
+                    ? new Vector4(0.0f, s_SimTime, 0.32f, 0.11f)
+                    : new Vector4(domain.rainRippleRate, s_SimTime, domain.maxWaveHeight, domain.absorbingBorderFraction),
+                SdfParamsBase = isCoastalMode
+                    ? Vector4.zero
+                    : new Vector4(
+                        0.0f,
+                        waterY + domain.sdfProbeHeightOffset,
+                        domain.sdfObstacleThreshold,
+                        domain.sdfShoreTransitionWidth),
+                SdfExtra = isCoastalMode
+                    ? Vector4.zero
+                    : new Vector4(
+                        domain.sdfShoreDamping,
+                        domain.sdfShoreLapFoam,
+                        0.0f,
+                        0.0f),
+                ShoreFieldParams = isCoastalMode ? VividOceanShoreFieldSystem.ActiveShoreFieldParams : Vector4.zero,
+                CoastalParams = isCoastalMode
+                    ? new Vector4(
+                        1.0f,
+                        waterY,
+                        Mathf.Max(coastalOcean.coastalSweReflectionStrength, 0.0f),
+                        Mathf.Max(VividOceanSystem.ActiveEffectiveAmplitudeScale, 0.0f))
+                    : Vector4.zero,
+                CoastalExtra = isCoastalMode
+                    ? new Vector4(
+                        0.05f,
+                        2.8f,
+                        Mathf.Clamp(coastalOcean.coastalSweMaxWaveSpeed, 1.5f, 8.0f),
+                        Mathf.Max(coastalOcean.coastalSweFoamScale, 0.0f))
+                    : Vector4.zero,
+                OceanCascadePatchSizes = isCoastalMode ? VividOceanSystem.ActiveCascadePatchSizes : Vector4.zero,
+                OceanCascadeParams = isCoastalMode ? VividOceanSystem.ActiveCascadeParams : Vector4.zero,
+                ShoreDepthAttenParams = isCoastalMode ? coastalOcean.CoastalDepthAttenParams : Vector4.zero,
+                OceanSwellShelter = isCoastalMode ? coastalOcean.SwellShelterParams : Vector4.zero
             };
             s_HasPendingGraphJob = true;
 
             BindGlobalField(preGraphCmd);
         }
 
+        internal static void RecordRenderGraphPass(
+            RenderGraph renderGraph,
+            TextureHandle outputFieldHandle,
+            ContextContainer frameData,
+            bool enableAsyncCompute)
+        {
+            RecordRenderGraphPass(renderGraph, outputFieldHandle, default, frameData, enableAsyncCompute);
+        }
+
         /// <summary>
         /// Records <c>ShallowWater.Simulate2D</c> as a RenderGraph Async Compute pass.
-        /// Scheduled at frame start when GlobalSDF is inactive, or immediately after <c>GlobalSdfClipmapPass</c>
-        /// so it reads current-frame GlobalSDF safely with an automatic Graphics->AsyncCompute fence while
-        /// overlapping with early/mid Graphics passes before <c>ForwardRefractionPass</c>.
+        /// Scheduled back-to-back after <c>Ocean.StockhamFFT</c> in coastal ocean mode (intra-queue Async barrier),
+        /// or immediately after <c>GlobalSdfClipmapPass</c> when GlobalSDF obstacles are requested.
         /// </summary>
         internal static void RecordRenderGraphPass(
             RenderGraph renderGraph,
             TextureHandle outputFieldHandle,
+            TextureHandle oceanOrbitalHandle,
             ContextContainer frameData,
             bool enableAsyncCompute)
         {
@@ -509,6 +676,10 @@ namespace VividRP.Runtime
             TextureHandle sdfFar = default;
             TextureHandle sdfMip = default;
             BufferHandle sdfPages = default;
+            TextureHandle shoreField = default;
+            TextureHandle shoreHeight = default;
+            TextureHandle shoreSmoothDepth = default;
+            TextureHandle oceanOrbital = default;
             Vector4[] sdfLevels = s_FallbackSdfLevels;
             Vector4[] sdfScroll = s_FallbackSdfScroll;
             bool hasGlobalSdf = false;
@@ -521,6 +692,33 @@ namespace VividRP.Runtime
 
                 TextureHandle fallbackSdfHandle = renderGraph.ImportTexture(s_FallbackSdf3DRTH);
                 BufferHandle fallbackPagesHandle = renderGraph.ImportBuffer(s_FallbackSdfPagesBuffer);
+                TextureHandle fallback2DHandle = renderGraph.ImportTexture(s_Fallback2DRTH);
+                TextureHandle fallback2DArrayHandle = renderGraph.ImportTexture(s_Fallback2DArrayRTH);
+
+                if (job.IsCoastalOceanMode)
+                {
+                    shoreField = VividOceanShoreFieldSystem.ShoreFieldRTHandle != null
+                        ? renderGraph.ImportTexture(VividOceanShoreFieldSystem.ShoreFieldRTHandle)
+                        : fallback2DHandle;
+                    shoreHeight = VividOceanShoreFieldSystem.HeightRTHandle != null
+                        ? renderGraph.ImportTexture(VividOceanShoreFieldSystem.HeightRTHandle)
+                        : fallback2DHandle;
+                    shoreSmoothDepth = VividOceanShoreFieldSystem.SmoothDepthRTHandle != null
+                        ? renderGraph.ImportTexture(VividOceanShoreFieldSystem.SmoothDepthRTHandle)
+                        : fallback2DHandle;
+                    oceanOrbital = oceanOrbitalHandle.IsValid()
+                        ? oceanOrbitalHandle
+                        : (VividOceanSystem.OrbitalRTHandle != null
+                            ? renderGraph.ImportTexture(VividOceanSystem.OrbitalRTHandle)
+                            : fallback2DArrayHandle);
+                }
+                else
+                {
+                    shoreField = fallback2DHandle;
+                    shoreHeight = fallback2DHandle;
+                    shoreSmoothDepth = fallback2DHandle;
+                    oceanOrbital = fallback2DArrayHandle;
+                }
 
                 if (job.WantsGlobalSdf)
                 {
@@ -593,6 +791,10 @@ namespace VividRP.Runtime
             passData.SdfFar = sdfFar;
             passData.SdfMip = sdfMip;
             passData.SdfPages = sdfPages;
+            passData.ShoreField = shoreField;
+            passData.ShoreHeight = shoreHeight;
+            passData.ShoreSmoothDepth = shoreSmoothDepth;
+            passData.OceanOrbital = oceanOrbital;
 
             builder.UseTexture(stateAHandle, AccessFlags.ReadWrite);
             builder.UseTexture(stateBHandle, AccessFlags.ReadWrite);
@@ -609,6 +811,13 @@ namespace VividRP.Runtime
                     builder.UseTexture(sdfMip, AccessFlags.Read);
                 }
                 builder.UseBuffer(sdfPages, AccessFlags.Read);
+                builder.UseTexture(shoreField, AccessFlags.Read);
+                if (job.IsCoastalOceanMode)
+                {
+                    builder.UseTexture(shoreHeight, AccessFlags.Read);
+                    builder.UseTexture(shoreSmoothDepth, AccessFlags.Read);
+                }
+                builder.UseTexture(oceanOrbital, AccessFlags.Read);
             }
 
             builder.AllowPassCulling(false);
@@ -661,6 +870,13 @@ namespace VividRP.Runtime
             cmd.SetComputeVectorParam(cs, RainParamsId, job.RainParams);
             cmd.SetComputeVectorParam(cs, SdfParamsId, sdfParams);
             cmd.SetComputeVectorParam(cs, SdfExtraId, job.SdfExtra);
+            cmd.SetComputeVectorParam(cs, ShoreFieldParamsId, job.ShoreFieldParams);
+            cmd.SetComputeVectorParam(cs, CoastalParamsId, job.CoastalParams);
+            cmd.SetComputeVectorParam(cs, CoastalExtraId, job.CoastalExtra);
+            cmd.SetComputeVectorParam(cs, OceanCascadePatchSizesId, job.OceanCascadePatchSizes);
+            cmd.SetComputeVectorParam(cs, OceanCascadeParamsId, job.OceanCascadeParams);
+            cmd.SetComputeVectorParam(cs, ShoreDepthAttenParamsId, job.ShoreDepthAttenParams);
+            cmd.SetComputeVectorParam(cs, OceanSwellShelterId, job.OceanSwellShelter);
             cmd.SetComputeBufferParam(cs, data.StepKernel, DisturbersId, data.Disturbers);
 
             cmd.SetComputeTextureParam(cs, data.StepKernel, GlobalSdfNearId, data.SdfNear);
@@ -671,6 +887,11 @@ namespace VividRP.Runtime
             cmd.SetComputeVectorArrayParam(cs, GlobalSdfLevelsId, data.SdfLevels);
             cmd.SetComputeVectorArrayParam(cs, GlobalSdfScrollId, data.SdfScroll);
             cmd.SetComputeIntParam(cs, GlobalSdfUseMipTraceId, data.UseMipTrace);
+
+            cmd.SetComputeTextureParam(cs, data.StepKernel, ShoreFieldMapId, data.ShoreField);
+            cmd.SetComputeTextureParam(cs, data.StepKernel, ShoreHeightMapId, data.ShoreHeight);
+            cmd.SetComputeTextureParam(cs, data.StepKernel, ShoreSmoothDepthMapId, data.ShoreSmoothDepth);
+            cmd.SetComputeTextureParam(cs, data.StepKernel, OceanOrbitalArrayId, data.OceanOrbital);
 
             int pingPong = job.StartPingPongIndex;
             for (int step = 0; step < job.Substeps; step++)
@@ -953,7 +1174,18 @@ namespace VividRP.Runtime
                     domain.sdfShoreLapFoam,
                     0.0f,
                     0.0f));
+                cmd.SetComputeVectorParam(s_Compute, ShoreFieldParamsId, Vector4.zero);
+                cmd.SetComputeVectorParam(s_Compute, CoastalParamsId, Vector4.zero);
+                cmd.SetComputeVectorParam(s_Compute, CoastalExtraId, Vector4.zero);
+                cmd.SetComputeVectorParam(s_Compute, OceanCascadePatchSizesId, Vector4.zero);
+                cmd.SetComputeVectorParam(s_Compute, OceanCascadeParamsId, Vector4.zero);
+                cmd.SetComputeVectorParam(s_Compute, ShoreDepthAttenParamsId, Vector4.zero);
+                cmd.SetComputeVectorParam(s_Compute, OceanSwellShelterId, Vector4.zero);
                 cmd.SetComputeBufferParam(s_Compute, s_StepKernel, DisturbersId, s_DisturberBuffer);
+                cmd.SetComputeTextureParam(s_Compute, s_StepKernel, ShoreFieldMapId, s_Fallback2D);
+                cmd.SetComputeTextureParam(s_Compute, s_StepKernel, ShoreHeightMapId, s_Fallback2D);
+                cmd.SetComputeTextureParam(s_Compute, s_StepKernel, ShoreSmoothDepthMapId, s_Fallback2D);
+                cmd.SetComputeTextureParam(s_Compute, s_StepKernel, OceanOrbitalArrayId, s_Fallback2DArray);
                 BindGlobalSdf(cmd, s_Compute, s_StepKernel, hasGlobalSdf, committedSdf, frameSdf);
 
                 for (int step = 0; step < substeps; step++)
@@ -1053,6 +1285,38 @@ namespace VividRP.Runtime
 
             if (s_FallbackSdf3DRTH == null)
                 s_FallbackSdf3DRTH = RTHandles.Alloc(s_FallbackSdf3D);
+
+            if (s_Fallback2D == null)
+            {
+                s_Fallback2D = new Texture2D(1, 1, GraphicsFormat.R16G16B16A16_SFloat, TextureCreationFlags.None)
+                {
+                    name = "VividShallowWater_Fallback2D",
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_Fallback2D.SetPixel(0, 0, Color.clear);
+                s_Fallback2D.Apply(false, true);
+            }
+
+            if (s_Fallback2DRTH == null)
+                s_Fallback2DRTH = RTHandles.Alloc(s_Fallback2D);
+
+            if (s_Fallback2DArray == null)
+            {
+                s_Fallback2DArray = new Texture2DArray(1, 1, 1, GraphicsFormat.R16G16B16A16_SFloat, TextureCreationFlags.None)
+                {
+                    name = "VividShallowWater_Fallback2DArray",
+                    wrapMode = TextureWrapMode.Repeat,
+                    filterMode = FilterMode.Bilinear,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                s_Fallback2DArray.SetPixels(new[] { Color.clear }, 0);
+                s_Fallback2DArray.Apply(false, true);
+            }
+
+            if (s_Fallback2DArrayRTH == null)
+                s_Fallback2DArrayRTH = RTHandles.Alloc(s_Fallback2DArray);
         }
 
         private static bool IsCommittedSdfValid(VividGlobalSdfCameraState sdfState)

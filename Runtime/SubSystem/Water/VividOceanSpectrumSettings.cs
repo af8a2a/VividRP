@@ -134,6 +134,41 @@ namespace VividRP.Runtime
             Mathf.Clamp(coastalChopAttenExponent, 1.0f, 2.5f),
             Mathf.Clamp(coastalCascadeWavelengthRatio, 0.2f, 1.0f));
 
+        [Header("Coastal 2D SWE Reflection & Diffraction (Path B2)")]
+        [Tooltip("Automatically drive VividShallowWaterSystem in camera-following scattered-wave coastal mode (when no explicit VividShallowWaterDomain overrides the scene) so incoming FFT swells physically reflect off steep reefs and diffract through boulder gaps.")]
+        public bool enableCoastalSwe = true;
+
+        [Tooltip("2D coastal SWE simulation grid resolution (512 gives 0.1875m/texel across a 96m window).")]
+        public VividShallowWaterResolution coastalSweResolution = VividShallowWaterResolution.Res512;
+
+        [Range(32.0f, 160.0f)]
+        [Tooltip("World-space XZ window size (meters) for the camera-following coastal 2D SWE domain.")]
+        public float coastalSweDomainSizeMeters = 96.0f;
+
+        [Range(1.5f, 8.0f)]
+        [Tooltip("Maximum shallow-water gravity wave speed c_max (m/s). Local c(x)=min(sqrt(g*d), c_max, c_cfl) automatically slows & refracts waves over shallow shoals.")]
+        public float coastalSweMaxWaveSpeed = 6.2f;
+
+        [Range(0.05f, 3.0f)]
+        [Tooltip("Base open-water scattered-wave damping rate (1/s). Lower values let reef reflections & diffracted arcs travel farther into coves.")]
+        public float coastalSweDamping = 0.32f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Incident FFT orbital normal-flux reflection forcing strength along steep coastal reefs & headlands.")]
+        public float coastalSweReflectionStrength = 1.15f;
+
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Multiplier for coastal SWE vertical wave height offset published to Ocean.shader.")]
+        public float coastalSweHeightScale = 1.0f;
+
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Multiplier for coastal SWE surface normal slope perturbation published to Ocean.shader.")]
+        public float coastalSweNormalScale = 1.65f;
+
+        [Range(0.0f, 2.5f)]
+        [Tooltip("Multiplier for coastal SWE disturbance & steep-wall impact slap foam.")]
+        public float coastalSweFoamScale = 0.65f;
+
         [Header("Storm Giant Waves & Gale Foam (Sea of Thieves Style)")]
         [Range(0.0f, 1.5f)]
         [Tooltip("Manual storm giant-wave foam intensity (0 = calm/moderate sea, 1 = Beaufort 9-10 gale braided windrows, persistent draped trough foam & translucent storm-jade crests).")]

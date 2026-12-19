@@ -14,6 +14,7 @@
 #pragma use_dxc
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/GlobalSdf.hlsl"
 
 #define SW_GROUP_SIZE 8
@@ -30,9 +31,15 @@ struct VividShallowWaterDisturberData
 };
 
 StructuredBuffer<VividShallowWaterDisturberData> _SWDisturbers;
-Texture2D<float4> _SWPrevState;        // (h, vy, foam, obstacleMask)
-RWTexture2D<float4> _SWNextState;      // (h, vy, foam, obstacleMask)
+Texture2D<float4> _SWPrevState;        // Standard: (h, vy, foam, obstacleMask) | Coastal: (h, vy, foam, obstacle>0.85 ? 1.0 : -cSq)
+RWTexture2D<float4> _SWNextState;      // (h, vy, foam, obstacleMask / -cSq)
 RWTexture2D<float4> _SWOutputField;    // (h, dh/dx, dh/dz, foam)
+
+// Coastal Ocean Scattered-Wave Coupling (Path B2; bound to 1x1 fallbacks in pool mode)
+Texture2D<float4>      _SWShoreFieldMap;       // (shoreDistMeters, trueDepthMeters, outwardNormalX, outwardNormalZ)
+Texture2D<float>       _SWShoreHeightMap;      // Pier-cleaned top-down world-Y seabed/rock height
+Texture2D<float>       _SWShoreSmoothDepthMap; // Cliff-protected smooth depth (meters)
+Texture2DArray<float4> _SWOceanOrbitalArray;   // (Dx, Dz, dDx/dt, dDz/dt) per unit amplitude
 
 uint4 _SWGridParams;       // (resX, resY, disturberCount, substepIndex)
 int4  _SWScrollShift;      // (shiftTexelX, shiftTexelZ, hasValidHistory, applyDisturbers)
@@ -41,6 +48,76 @@ float4 _SWSimParams;       // (dtSub, waveSpeed, damping, foamDecay)
 float4 _SWRainParams;      // (rainRate, simTime, maxHeightClamp, borderWidthFrac)
 float4 _SWSdfParams;       // (hasGlobalSdf, probeWorldY, obstacleThreshold, shoreTransitionWidth)
 float4 _SWSdfExtra;        // (shoreDamping, lapFoamStrength, reserved, reserved)
+
+float4 _SWShoreFieldParams;      // (originMinX, originMinZ, invWorldSize, worldSize)
+float4 _SWCoastalParams;         // (isCoastalMode, seaLevelY, reflectionStrength, oceanAmpScale)
+float4 _SWCoastalExtra;          // (obstacleDepthThreshold, beachDamping, maxCoastalWaveSpeed, wallFoamScale)
+float4 _SWOceanCascadePatchSizes;// (L0, L1, L2, L3)
+float4 _SWOceanCascadeParams;    // (choppiness, cascadeCount, windSpeed, foamScale)
+float4 _SWShoreDepthAttenParams; // (strength, minVertRetention, chopExp, wlRatio)
+float4 _SWOceanSwellShelter;     // (centerX, centerZ, invRadiusSq, strength)
+
+// Evaluate incident FFT horizontal orbital velocity u_FFT (m/s) across all active cascades (0..3)
+// with Phase B1 per-cascade depth attenuation, bay swell shelter, and Mie/Kirchhoff boulder-scattering
+// spectral weights (medium/short waves L1..L3 scatter far more crisply off 3-8m reefs than 240m swells).
+float2 EvalCoastalIncidentOrbitalVel(float2 worldXZ, float smoothDepth)
+{
+    float2 velXZ = 0.0.xx;
+    float patchSizes[4] = {
+        max(_SWOceanCascadePatchSizes.x, 0.5),
+        max(_SWOceanCascadePatchSizes.y, 0.5),
+        max(_SWOceanCascadePatchSizes.z, 0.5),
+        max(_SWOceanCascadePatchSizes.w, 0.5)
+    };
+    float scatterWeights[4] = { 0.45, 1.00, 1.65, 2.10 };
+    int cascadeCount = clamp((int)round(_SWOceanCascadeParams.y), 1, 4);
+    float attenStr = _SWShoreDepthAttenParams.x;
+    float attenBlend = saturate(attenStr);
+    float depthScale = rcp(max(attenStr, 1.0));
+    float minVert = saturate(_SWShoreDepthAttenParams.y);
+    float wlRatio = max(_SWShoreDepthAttenParams.w, 0.15);
+
+    [unroll]
+    for (int c = 0; c < 4; c++)
+    {
+        if (c >= cascadeCount)
+            break;
+        float L = patchSizes[c];
+        float depthAttenY = 1.0;
+        if (smoothDepth >= 0.0 && attenStr > 1e-4)
+        {
+            float lambdaC = max(L * wlRatio, 0.5);
+            float kd = (6.2831853 / lambdaC) * max(smoothDepth * depthScale, 0.02);
+            float physAtten = saturate(sqrt(tanh(kd)) * (1.0 / 0.96));
+            depthAttenY = lerp(1.0, lerp(minVert, 1.0, physAtten), attenBlend);
+        }
+        float4 orb = _SWOceanOrbitalArray.SampleLevel(
+            sampler_LinearRepeat,
+            float3(worldXZ * rcp(L), (float)c),
+            0.0);
+        velXZ += orb.zw * (depthAttenY * scatterWeights[c]);
+    }
+
+    float swellScale = 1.0;
+    if (_SWOceanSwellShelter.z > 0.0 && _SWOceanSwellShelter.w > 0.0)
+    {
+        float2 rel = worldXZ - _SWOceanSwellShelter.xy;
+        float r2 = dot(rel, rel) * _SWOceanSwellShelter.z;
+        swellScale = 1.0 - _SWOceanSwellShelter.w * (1.0 - smoothstep(0.25, 1.0, r2));
+    }
+    return velXZ * (max(_SWCoastalParams.w, 0.0) * swellScale);
+}
+
+float CoastalEdgeFlux(float hC, float cSqC, float4 sNbr)
+{
+    // Solid neighbor (sNbr.a > 0.85) enforces exact zero-flux Neumann boundary reflection
+    if (sNbr.a > 0.85)
+        return 0.0;
+    // Fluid neighbors encode -cSq in .a (0 on first frame after clear falls back to cSqC)
+    float cSqNbr = (sNbr.a < -1e-4) ? (-sNbr.a) : cSqC;
+    float cSqEdge = 0.5 * (cSqC + cSqNbr);
+    return cSqEdge * (sNbr.r - hC);
+}
 
 // Closest point parameter t in [0, 1] on 2D segment a -> b and squared distance
 float DistanceToSegment2D(float2 p, float2 a, float2 b, out float t, out float2 closest)
@@ -134,6 +211,33 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
             float sdfSolid = 1.0 - smoothstep(threshold - 0.02, threshold + 0.03, sdfDist);
             obstacleMask = max(obstacleMask, sdfSolid);
             sdfNearShoreBand = saturate(1.0 - max(sdfDist - threshold, 0.0) / transWidth) * (1.0 - sdfSolid);
+        }
+    }
+
+    // Coastal Ocean Scattered-Wave Mode (Path B2): direct 2D ShoreField bathymetry & pier-cleaned reef obstacles
+    bool isCoastalMode = (_SWCoastalParams.x > 0.5);
+    float coastalShoreDist = 100.0;
+    float coastalTrueDepth = 40.0;
+    float coastalSmoothDepth = -1.0;
+    float2 coastalShoreNormal = float2(0.0, 1.0);
+    bool inShoreField = false;
+
+    if (isCoastalMode && _SWShoreFieldParams.z > 1e-6)
+    {
+        float2 sfUV = (worldXZ - _SWShoreFieldParams.xy) * _SWShoreFieldParams.z;
+        if (sfUV.x > 0.01 && sfUV.x < 0.99 && sfUV.y > 0.01 && sfUV.y < 0.99)
+        {
+            inShoreField = true;
+            float4 sf = _SWShoreFieldMap.SampleLevel(sampler_LinearClamp, sfUV, 0.0);
+            coastalShoreDist = max(sf.x, 0.0);
+            coastalTrueDepth = max(sf.y, 0.0);
+            float nLen = length(sf.zw);
+            coastalShoreNormal = (nLen > 1e-3) ? (sf.zw / nLen) : float2(0.0, 1.0);
+            coastalSmoothDepth = max(_SWShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, sfUV, 0.0), 0.0);
+
+            float obsDepth = max(_SWCoastalExtra.x, 0.02);
+            float coastalSolid = 1.0 - smoothstep(obsDepth - 0.02, obsDepth + 0.06, coastalTrueDepth);
+            obstacleMask = max(obstacleMask, coastalSolid);
         }
     }
 
@@ -237,19 +341,103 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
     float4 sLU = ReadPrevStateClamped(coord + int2(-1,  1), res, scrollShift, hasHistory);
     float4 sRU = ReadPrevStateClamped(coord + int2( 1,  1), res, scrollShift, hasHistory);
 
-    float hL  = sL.a  > 0.85 ? hC : sL.r;
-    float hR  = sR.a  > 0.85 ? hC : sR.r;
-    float hD  = sD.a  > 0.85 ? hC : sD.r;
-    float hU  = sU.a  > 0.85 ? hC : sU.r;
-    float hLD = sLD.a > 0.85 ? hC : sLD.r;
-    float hRD = sRD.a > 0.85 ? hC : sRD.r;
-    float hLU = sLU.a > 0.85 ? hC : sLU.r;
-    float hRU = sRU.a > 0.85 ? hC : sRU.r;
+    // Smooth radial PML / sponge absorbing boundary (circular profile avoids visible rectangular box seams!).
+    float radialDist = length(uv * 2.0 - 1.0);
+    float innerRadius = saturate(1.0 - borderFrac * 2.2);
+    float radialSponge = smoothstep(innerRadius, 1.0, radialDist);
+    float boxEdgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float boxSafetySponge = 1.0 - smoothstep(0.0, 0.03, boxEdgeDist);
+    float sponge = max(radialSponge, boxSafetySponge);
 
     float dx = 0.5 * (cellSize.x + cellSize.y);
-    // Strict CFL stability clamp: c * dt / dx <= 0.45 guarantees unconditional stability at any cell size
-    float cflSpeed = min(waveSpeed, 0.45 * dx / dt);
-    float laplacian = (4.0 * (hL + hR + hD + hU) + (hLD + hRD + hLU + hRU) - 20.0 * hC) / (6.0 * dx * dx);
+    float waveAccel = 0.0;
+    float cLocalSq = 0.0;
+    float coastalBeachDamp = 0.0;
+
+    if (isCoastalMode)
+    {
+        // Conservative variable-speed shallow-water divergence div(c^2(x) grad h):
+        //   c(x) = min(sqrt(g * d), maxCoastalSpeed, 0.44 * dx / dt)
+        // Symmetrically averages edge conductance c^2_e = 0.5*(c^2_C + c^2_N) with zero-flux Neumann
+        // reflection at solid rock faces -> exact discrete energy conservation, Snell shoal refraction,
+        // steep reef reflection, and natural diffraction through narrow boulder gaps!
+        float cMaxCfl = min(max(_SWCoastalExtra.z, 0.5), 0.44 * dx / dt);
+        float cLocal = min(sqrt(9.81 * max(coastalTrueDepth, 0.06)), cMaxCfl);
+        cLocalSq = cLocal * cLocal;
+
+        float fL  = CoastalEdgeFlux(hC, cLocalSq, sL);
+        float fR  = CoastalEdgeFlux(hC, cLocalSq, sR);
+        float fD  = CoastalEdgeFlux(hC, cLocalSq, sD);
+        float fU  = CoastalEdgeFlux(hC, cLocalSq, sU);
+        float fLD = CoastalEdgeFlux(hC, cLocalSq, sLD);
+        float fRD = CoastalEdgeFlux(hC, cLocalSq, sRD);
+        float fLU = CoastalEdgeFlux(hC, cLocalSq, sLU);
+        float fRU = CoastalEdgeFlux(hC, cLocalSq, sRU);
+        waveAccel = (4.0 * (fL + fR + fD + fU) + (fLD + fRD + fLU + fRU)) / (6.0 * dx * dx);
+
+        // Distinguish steep volcanic reefs / headland cliffs (reflect incoming swells)
+        // from gentle sandy beaches (absorb shallow-water wave energy smoothly).
+        if (inShoreField && coastalShoreDist < 2.2)
+        {
+            float seaLevelY = _SWCoastalParams.y;
+            float2 wallProbeXZ = worldXZ - coastalShoreNormal * (coastalShoreDist + 0.65);
+            float2 wallUV = (wallProbeXZ - _SWShoreFieldParams.xy) * _SWShoreFieldParams.z;
+            float hWall = _SWShoreHeightMap.SampleLevel(sampler_LinearClamp, saturate(wallUV), 0.0);
+            float riseAboveBed = (hWall > -85.0)
+                ? max(hWall - (seaLevelY - coastalTrueDepth), 0.0)
+                : 0.0;
+            float wallSlope = riseAboveBed / max(coastalShoreDist + 0.65, 0.45);
+            float steepReflectivity = smoothstep(0.26, 0.68, wallSlope);
+
+            // Gentle sandy beach absorbs waves instead of bouncing mirror ripples back seaward
+            float shallowBeachBand = (1.0 - smoothstep(0.10, 1.50, coastalTrueDepth)) * (1.0 - steepReflectivity);
+            coastalBeachDamp = shallowBeachBand * max(_SWCoastalExtra.y, 0.0);
+
+            // Incident FFT orbital normal-flux reflection forcing on steep rock walls (only ~4-6% of grid threads!)
+            float reflStr = max(_SWCoastalParams.z, 0.0);
+            [branch]
+            if (coastalShoreDist < 0.85 && steepReflectivity > 0.02 && reflStr > 1e-4)
+            {
+                // Reject closed dry-inland terrain hollows (require genuine open water 2.5m seaward along normal)
+                float2 seaCheckXZ = worldXZ + coastalShoreNormal * 2.5;
+                float2 seaCheckUV = (seaCheckXZ - _SWShoreFieldParams.xy) * _SWShoreFieldParams.z;
+                float seaCheckDepth = _SWShoreFieldMap.SampleLevel(sampler_LinearClamp, saturate(seaCheckUV), 0.0).y;
+                float openSeaGate = smoothstep(0.08, 0.35, seaCheckDepth);
+
+                if (openSeaGate > 1e-3)
+                {
+                    float2 uFft = EvalCoastalIncidentOrbitalVel(worldXZ, coastalSmoothDepth);
+                    // Positive uN when incoming crest pushes water into the solid reef face (-nShore)
+                    float uN = -dot(uFft, coastalShoreNormal);
+                    float wallBand = (1.0 - smoothstep(0.04, 0.72, coastalShoreDist)) * steepReflectivity * openSeaGate * (1.0 - sponge);
+                    // Dimensionally exact acceleration source (m/s^2) driving crisp reflected & diffracted wave trains
+                    float wallAccel = (uN * cLocal * 3.8) * reflStr * wallBand;
+                    velImpulse += wallAccel * dt;
+
+                    // Subtle physical wave-slap foam pulse only when an energetic crest strikes a steep wall
+                    float slapFoam = max(uN - 0.25, 0.0) * wallBand * max(_SWCoastalExtra.w, 0.0);
+                    foamImpulse += slapFoam * dt * 0.90;
+                }
+            }
+        }
+    }
+    else
+    {
+        // Standard constant-speed pool mode: 9-point isotropic Mehrstellen Laplacian (unchanged)
+        float hL  = sL.a  > 0.85 ? hC : sL.r;
+        float hR  = sR.a  > 0.85 ? hC : sR.r;
+        float hD  = sD.a  > 0.85 ? hC : sD.r;
+        float hU  = sU.a  > 0.85 ? hC : sU.r;
+        float hLD = sLD.a > 0.85 ? hC : sLD.r;
+        float hRD = sRD.a > 0.85 ? hC : sRD.r;
+        float hLU = sLU.a > 0.85 ? hC : sLU.r;
+        float hRU = sRU.a > 0.85 ? hC : sRU.r;
+
+        // Strict CFL stability clamp: c * dt / dx <= 0.45 guarantees unconditional stability at any cell size
+        float cflSpeed = min(waveSpeed, 0.45 * dx / dt);
+        float laplacian = (4.0 * (hL + hR + hD + hU) + (hLD + hRD + hLU + hRU) - 20.0 * hC) / (6.0 * dx * dx);
+        waveAccel = cflSpeed * cflSpeed * laplacian;
+    }
 
     // Optional procedural ambient raindrops
     if (applyDisturbers && _SWRainParams.x > 1e-4)
@@ -265,15 +453,8 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // Smooth radial PML / sponge absorbing boundary (circular profile avoids visible rectangular box seams!).
     // Near GlobalSDF shorelines/walls, apply gentle shoaling damping & subtle wave-lapping foam.
-    float radialDist = length(uv * 2.0 - 1.0);
-    float innerRadius = saturate(1.0 - borderFrac * 2.2);
-    float radialSponge = smoothstep(innerRadius, 1.0, radialDist);
-    float boxEdgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float boxSafetySponge = 1.0 - smoothstep(0.0, 0.03, boxEdgeDist);
-    float sponge = max(radialSponge, boxSafetySponge);
-    float shoreDamp = sdfNearShoreBand * max(_SWSdfExtra.x, 0.0);
+    float shoreDamp = sdfNearShoreBand * max(_SWSdfExtra.x, 0.0) + coastalBeachDamp;
     float totalDamping = baseDamping + sponge * sponge * 16.0 + shoreDamp;
 
     if (sdfNearShoreBand > 1e-3)
@@ -282,7 +463,7 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
     }
 
     // Symplectic Euler integration
-    float vNext = (vC + (cflSpeed * cflSpeed * laplacian) * dt + velImpulse) * exp(-totalDamping * dt);
+    float vNext = (vC + waveAccel * dt + velImpulse) * exp(-totalDamping * dt);
     float hNext = (hC + vNext * dt + heightImpulse) * exp(-sponge * sponge * 4.0 * dt);
 
     // Clamp extreme energies cleanly and kill sub-millimeter tail noise
@@ -300,9 +481,11 @@ void StepShallowWaterCS(uint3 id : SV_DispatchThreadID)
     if (foamNext < 1e-4)
         foamNext = 0.0;
 
-    // Softly attenuate partially overlapping obstacle borders
+    // Softly attenuate partially overlapping obstacle borders; in coastal mode pack -cLocalSq into .a for
+    // zero-extra-tap symmetric variable-speed neighbor conductance on the next substep.
     float openWeight = 1.0 - obstacleMask;
-    _SWNextState[coord] = float4(hNext * openWeight, vNext * openWeight, foamNext * openWeight, obstacleMask);
+    float packedAlpha = isCoastalMode ? -max(cLocalSq, 1e-3) : obstacleMask;
+    _SWNextState[coord] = float4(hNext * openWeight, vNext * openWeight, foamNext * openWeight, packedAlpha);
 }
 
 [numthreads(SW_GROUP_SIZE, SW_GROUP_SIZE, 1)]
@@ -319,12 +502,27 @@ void BakeShallowWaterFieldCS(uint3 id : SV_DispatchThreadID)
     int2 cU = int2(coord.x, min(coord.y + 1, res.y - 1));
 
     float4 center = _SWPrevState[coord];
-    float hC = center.r;
     float4 sL = _SWPrevState[cL];
     float4 sR = _SWPrevState[cR];
     float4 sD = _SWPrevState[cD];
     float4 sU = _SWPrevState[cU];
 
+    // On solid obstacle border cells, extrapolate adjacent fluid height continuously (zero slope/foam)
+    // so bilinear vertex sampling right on a steep rock silhouette never dips toward 0m!
+    if (center.a > 0.85)
+    {
+        float hSum = 0.0;
+        float wSum = 0.0;
+        if (sL.a <= 0.85) { hSum += sL.r; wSum += 1.0; }
+        if (sR.a <= 0.85) { hSum += sR.r; wSum += 1.0; }
+        if (sD.a <= 0.85) { hSum += sD.r; wSum += 1.0; }
+        if (sU.a <= 0.85) { hSum += sU.r; wSum += 1.0; }
+        float hBorder = (wSum > 0.5) ? (hSum / wSum) : 0.0;
+        _SWOutputField[coord] = float4(hBorder, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float hC = center.r;
     float hL = sL.a > 0.85 ? hC : sL.r;
     float hR = sR.a > 0.85 ? hC : sR.r;
     float hD = sD.a > 0.85 ? hC : sD.r;
@@ -334,6 +532,6 @@ void BakeShallowWaterFieldCS(uint3 id : SV_DispatchThreadID)
     float dhdx = (hR - hL) / (2.0 * cellSize.x);
     float dhdz = (hU - hD) / (2.0 * cellSize.y);
 
-    // Pack (height_m, dh/dx, dh/dz, foam) for single-tap bilinear sampling in ShallowWater.shader
+    // Pack (height_m, dh/dx, dh/dz, foam) for single-tap bilinear sampling in ShallowWater.shader / Ocean.shader
     _SWOutputField[coord] = float4(hC, dhdx, dhdz, center.b);
 }

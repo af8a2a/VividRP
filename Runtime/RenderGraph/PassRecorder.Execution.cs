@@ -2029,6 +2029,7 @@ namespace VividRP.Runtime
                     VividShallowWaterSystem.RecordRenderGraphPass(
                         renderGraph,
                         shallowOutHandle,
+                        oceanOrbitalHandle,
                         s_FrameData,
                         enableAsyncCompute);
                     hasPendingShallowWater = false;
@@ -2238,6 +2239,7 @@ namespace VividRP.Runtime
                             VividShallowWaterSystem.RecordRenderGraphPass(
                                 renderGraph,
                                 shallowOutHandle,
+                                oceanOrbitalHandle,
                                 s_FrameData,
                                 enableAsyncCompute);
                             hasPendingShallowWater = false;
@@ -2346,6 +2348,7 @@ namespace VividRP.Runtime
                     VividShallowWaterSystem.RecordRenderGraphPass(
                         renderGraph,
                         shallowOutHandle,
+                        oceanOrbitalHandle,
                         s_FrameData,
                         enableAsyncCompute);
                     hasPendingShallowWater = false;

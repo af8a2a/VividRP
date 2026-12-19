@@ -367,11 +367,11 @@ namespace VividRP.Runtime
                     var frameData = PassRecorder.GetFrameData();
                     VividWindSystem.PrepareFrame(frameData);
                     VividWindSystem.DispatchSimulation(cmdBuffer, frameData, frameData.Get<VividWindFrameData>());
-                    VividShallowWaterSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanKelvinWakeSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanHullCutoutSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanShoreFieldSystem.PrepareForRenderGraph(context, cmdBuffer, frameData);
+                    VividShallowWaterSystem.PrepareForRenderGraph(cmdBuffer, frameData);
                     VividOceanSpraySystem.PrepareForRenderGraph(frameData);
                     HairGroomSystem.RecordDotsProxyWindUpdates(cmdBuffer, frameIndex);
                 }

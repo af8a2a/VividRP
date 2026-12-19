@@ -1177,8 +1177,10 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
         float3 detour = VividOceanReefDetour(worldXZ, deepDir, shoreDist, L0,
             ripplePhase, kRipple, transmission, ripples);
         o.reefTransport = float3(detour.yz, 1.0f - transmission) * reef;
-        // Keep the primary swell in the shadow, with a smaller loss than the roller.
-        o.openSeaAttenY -= 0.55f * o.reefTransport.z * smoothstep(0.82f, 1.25f, trueDepth);
+        // Keep the primary swell smooth across the reef silhouette (avoid a sharp trueDepth cliff
+        // that pins inside-rock vertices higher than surrounding wave troughs and creates a steep
+        // vertical water skirt draped across the rock face).
+        o.openSeaAttenY -= 0.42f * o.reefTransport.z;
         float2 travel = deepDir + detour.yz;
         float dist = dot(worldXZ, deepDir) + detour.x;
         float kShort = kDeep * 2.12f;
@@ -1235,7 +1237,9 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float incoming = smoothstep(0.0f, 0.32f, localSwell.y + 0.80f * rising)
                    * smoothstep(-0.13f, 0.08f, rising);
     float bank = max(face, smoothstep(0.72f, 1.15f, trueDepth - 0.11f * shoreDist));
-    float compression = min(1.36f * breakerAmp * waveScaleClamp, 0.32f) * incoming * bank
+    // Bound vertical pile-up slope right against steep reefs so single ocean mesh triangles
+    // straddling shoreDist=0 never spike into steep vertical water skirts stretching 2D foam.
+    float compression = min(0.82f * breakerAmp * waveScaleClamp, 0.18f) * incoming * bank
                       * smoothstep(0.08f, 0.88f, cosAttack) * saturate(refractionStrength)
                       * (1.0f - o.reefTransport.z);
     runUpY += compression * (1.0f - approach) * (1.0f - approach) * (1.0f + 2.0f * approach);
@@ -1254,12 +1258,11 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
         float strike = VividOceanReefStrike(incident, deepDir);
         o.reefContact.y = strike * incidentWeight * VividOceanReefContactWeight(shoreDist, cosAttack);
 
-        // The steep, narrow uprush sheds foam while the broader returning
-        // shoulder can still disturb the water after generation has stopped.
-        float pile = min(0.72f * breakerAmp * waveScaleClamp, 0.19f) * strike * exposed * exp(-1.38f * shoreDist);
-        float rebound = clamp(incident.y, -0.12f, 0.42f) * 0.38f * exposed * runUpBand;
+        // Gentle, broader uprush pile so ocean surface rises naturally against rocks without steep needle-stretching walls
+        float pile = min(0.46f * breakerAmp * waveScaleClamp, 0.11f) * strike * exposed * exp(-0.82f * shoreDist);
+        float rebound = clamp(incident.y, -0.10f, 0.28f) * 0.26f * exposed * runUpBand;
         runUpY += pile + rebound;
-        impactSlope -= nShore * (1.38f * pile + 0.72f * rebound);
+        impactSlope -= nShore * (0.82f * pile + 0.72f * rebound);
     }
 
     float totalCoastalY = eta * amp + runUpY;

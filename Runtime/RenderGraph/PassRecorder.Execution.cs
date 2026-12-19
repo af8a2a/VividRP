@@ -1571,10 +1571,10 @@ namespace VividRP.Runtime
             }
         }
 
-        // Legacy .vrdg graphs that predate MaterialClassificationPass's GBuffer1 ABI validation port
-        // only wire m_GBuffer0; without m_GBuffer1, MaterialClassification reads an empty texture and
-        // classifies 100% of tiles into Variant3 (Catch-All). Auto-bind m_GBuffer1 from the same
-        // GBuffer producer (or DeferredLightingPass) at graph compile time with zero runtime overhead.
+        // Legacy .vrdg graphs that predate MaterialClassificationPass or ForwardRefractionPass's
+        // GBuffer1 read port do not explicitly wire m_GBuffer1. Auto-bind m_GBuffer1 from the same
+        // GBuffer producer (or DeferredLightingPass / GBufferPass / VisibilityBufferGBufferResolvePass)
+        // at graph compile time with zero per-frame runtime overhead.
         private static void EnsureMaterialClassificationGBuffer1Bindings(
             IReadOnlyList<RenderGraphPassDefinition> passDefinitions,
             IReadOnlyList<IRenderPass> indexedPasses,
@@ -1584,7 +1584,9 @@ namespace VividRP.Runtime
             {
                 var pass = indexedPasses[passIndex];
                 var passType = indexedPassTypes[passIndex];
-                if (pass == null || passType != typeof(VividRP.Runtime.RenderPass.Core.MaterialClassificationPass))
+                if (pass == null
+                    || (passType != typeof(VividRP.Runtime.RenderPass.Core.MaterialClassificationPass)
+                        && passType != typeof(VividRP.Runtime.RenderPass.Core.ForwardRefractionPass)))
                     continue;
 
                 var passDef = passDefinitions[passIndex];
@@ -1627,20 +1629,26 @@ namespace VividRP.Runtime
 
                 if (resolvedGBuffer1 == null)
                 {
-                    for (var otherIndex = 0; otherIndex < indexedPasses.Count; otherIndex++)
-                    {
-                        var otherType = indexedPassTypes[otherIndex];
-                        if (otherType != typeof(VividRP.Runtime.RenderPass.Core.DeferredLightingPass))
-                            continue;
+                    resolvedGBuffer1 = TryFindPassGBuffer1(
+                        indexedPasses,
+                        indexedPassTypes,
+                        typeof(VividRP.Runtime.RenderPass.Core.DeferredLightingPass));
+                }
 
-                        var otherMetadata = PassTypeMetadataCache.GetOrCreate(otherType);
-                        if (TryResolvePassField(otherMetadata, otherType, "m_GBuffer1", out var otherField, out var otherFieldMeta))
-                        {
-                            resolvedGBuffer1 = GetPassFieldValue(indexedPasses[otherIndex], otherField, otherFieldMeta);
-                            if (resolvedGBuffer1 != null)
-                                break;
-                        }
-                    }
+                if (resolvedGBuffer1 == null)
+                {
+                    resolvedGBuffer1 = TryFindPassGBuffer1(
+                        indexedPasses,
+                        indexedPassTypes,
+                        typeof(VividRP.Runtime.RenderPass.Core.VisibilityBufferGBufferResolvePass));
+                }
+
+                if (resolvedGBuffer1 == null)
+                {
+                    resolvedGBuffer1 = TryFindPassGBuffer1(
+                        indexedPasses,
+                        indexedPassTypes,
+                        typeof(VividRP.Runtime.RenderPass.Core.GBufferPass));
                 }
 
                 if (resolvedGBuffer1 != null && targetField.FieldType.IsInstanceOfType(resolvedGBuffer1))
@@ -1648,6 +1656,29 @@ namespace VividRP.Runtime
                     SetPassFieldValue(pass, targetField, targetFieldMeta, resolvedGBuffer1);
                 }
             }
+        }
+
+        private static object TryFindPassGBuffer1(
+            IReadOnlyList<IRenderPass> indexedPasses,
+            IReadOnlyList<Type> indexedPassTypes,
+            Type expectedPassType)
+        {
+            for (var otherIndex = 0; otherIndex < indexedPasses.Count; otherIndex++)
+            {
+                var otherType = indexedPassTypes[otherIndex];
+                if (otherType != expectedPassType || indexedPasses[otherIndex] == null)
+                    continue;
+
+                var otherMetadata = PassTypeMetadataCache.GetOrCreate(otherType);
+                if (TryResolvePassField(otherMetadata, otherType, "m_GBuffer1", out var otherField, out var otherFieldMeta))
+                {
+                    var value = GetPassFieldValue(indexedPasses[otherIndex], otherField, otherFieldMeta);
+                    if (value != null)
+                        return value;
+                }
+            }
+
+            return null;
         }
 
         private static Dictionary<string, AccessFlags> BuildResourceAccessOverrides(Type passType, RenderGraphPassDefinition passDef)

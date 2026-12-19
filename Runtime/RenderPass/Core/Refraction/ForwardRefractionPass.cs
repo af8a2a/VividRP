@@ -22,9 +22,11 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private static readonly int OpaqueColorPyramidId = Shader.PropertyToID("_OpaqueColorPyramid");
         private static readonly int OpaqueDepthTextureId = Shader.PropertyToID("_OpaqueDepthTexture");
+        private static readonly int RefractionGBuffer1Id = Shader.PropertyToID("_RefractionGBuffer1");
         private static readonly int BackfaceDataId = Shader.PropertyToID("_RefractionBackfaceData");
         private static readonly int RefractionScreenSizeId = Shader.PropertyToID("_RefractionScreenSize");
         private static readonly int OpaqueColorPyramidMaxMipId = Shader.PropertyToID("_OpaqueColorPyramidMaxMip");
+        private static readonly int HasGBuffer1Id = Shader.PropertyToID("_RefractionHasGBuffer1");
         private static readonly int HasBackfaceDataId = Shader.PropertyToID("_RefractionHasBackfaceData");
         private static readonly int EnableRefractionId = Shader.PropertyToID("_RefractionEnable");
         private static readonly int EnableDispersionId = Shader.PropertyToID("_RefractionEnableDispersion");
@@ -105,6 +107,9 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Name = "OpaqueDepth", Access = AccessFlags.Read)]
         private RenderGraphTexture m_OpaqueDepth;
 
+        [RenderGraphResource(Name = "GBuffer1", Access = AccessFlags.Read)]
+        private RenderGraphTexture m_GBuffer1;
+
         [RenderGraphResource(Name = "BackfaceData", Access = AccessFlags.Read)]
         private RenderGraphTexture m_BackfaceData;
 
@@ -137,6 +142,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private readonly RenderGraphTexture m_LocalOpaqueColorPyramid;
         private readonly RenderGraphTexture m_LocalOpaqueDepth;
+        private readonly RenderGraphTexture m_LocalGBuffer1;
         private readonly RenderGraphTexture m_LocalBackfaceData;
         private readonly RenderGraphTexture m_LocalDirectionalShadow;
         private readonly RenderGraphBuffer m_LocalDirectionalLightBuffer;
@@ -197,6 +203,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private Camera m_ActiveCamera;
         private bool m_SandMoisturePrepared;
         private bool m_ShoreFoamPrepared;
+        private bool m_RockRunoffPrepared;
 
         public ForwardRefractionPass()
         {
@@ -211,10 +218,12 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_LocalOpaqueColorPyramid = RenderGraphTexture.CreateInput("OpaqueColorPyramid", GraphicsFormat.R16G16B16A16_SFloat);
             m_LocalOpaqueDepth = RenderGraphTexture.CreateInput("OpaqueDepth", GraphicsFormat.R32_SFloat);
+            m_LocalGBuffer1 = RenderGraphTexture.CreateInput("GBuffer1", GraphicsFormat.A2B10G10R10_UNormPack32);
             m_LocalBackfaceData = RenderGraphTexture.CreateInput("BackfaceData", GraphicsFormat.R16G16B16A16_SFloat);
             m_LocalDirectionalShadow = RenderGraphTexture.CreateInput("DirectionalShadowTexture", GraphicsFormat.R16_SFloat);
             m_OpaqueColorPyramid = m_LocalOpaqueColorPyramid;
             m_OpaqueDepth = m_LocalOpaqueDepth;
+            m_GBuffer1 = m_LocalGBuffer1;
             m_BackfaceData = m_LocalBackfaceData;
             m_DirectionalShadowTexture = m_LocalDirectionalShadow;
 
@@ -305,7 +314,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.SlopeMomentsRTHandle, AccessFlags.Read);
             }
 
-            VividOceanShoreFieldSystem.PrepareShoreHistory(this, out m_SandMoisturePrepared, out m_ShoreFoamPrepared);
+            VividOceanShoreFieldSystem.PrepareShoreHistory(this, out m_SandMoisturePrepared, out m_ShoreFoamPrepared, out m_RockRunoffPrepared);
 
             // Declare RenderGraph read dependency on world-space directional VSM shadow pool & page table
             // so ocean surfaces sample accurate hull/cliff/bridge shadows at 3D water positionWS (0 seabed-depth acne!)
@@ -354,6 +363,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 bool hasOpaqueDepth = !ReferenceEquals(m_OpaqueDepth, m_LocalOpaqueDepth)
                     && m_OpaqueDepth != null
                     && m_OpaqueDepth.innerHandle.IsValid();
+                bool hasGBuffer1 = !ReferenceEquals(m_GBuffer1, m_LocalGBuffer1)
+                    && m_GBuffer1 != null
+                    && m_GBuffer1.innerHandle.IsValid();
                 bool hasBackface = EnableBackfaceRefraction
                     && !ReferenceEquals(m_BackfaceData, m_LocalBackfaceData)
                     && m_BackfaceData != null
@@ -364,6 +376,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
                 nativeCmd.SetGlobalTexture(OpaqueColorPyramidId, hasOpaquePyramid ? (RenderTargetIdentifier)m_OpaqueColorPyramid.innerHandle : defaultRes.blackTexture);
                 nativeCmd.SetGlobalTexture(OpaqueDepthTextureId, hasOpaqueDepth ? (RenderTargetIdentifier)m_OpaqueDepth.innerHandle : defaultRes.blackTexture);
+                nativeCmd.SetGlobalTexture(RefractionGBuffer1Id, hasGBuffer1 ? (RenderTargetIdentifier)m_GBuffer1.innerHandle : defaultRes.blackTexture);
                 nativeCmd.SetGlobalTexture(BackfaceDataId, hasBackface ? (RenderTargetIdentifier)m_BackfaceData.innerHandle : defaultRes.blackTexture);
                 nativeCmd.SetGlobalTexture(DirectionalShadowTextureId, hasShadow ? (RenderTargetIdentifier)m_DirectionalShadowTexture.innerHandle : defaultRes.whiteTexture);
 
@@ -371,6 +384,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     RefractionScreenSizeId,
                     new Vector4(m_Width, m_Height, 1.0f / Mathf.Max(1, m_Width), 1.0f / Mathf.Max(1, m_Height)));
                 nativeCmd.SetGlobalFloat(OpaqueColorPyramidMaxMipId, m_OpaquePyramidMaxMip);
+                nativeCmd.SetGlobalInt(HasGBuffer1Id, hasGBuffer1 ? 1 : 0);
                 nativeCmd.SetGlobalInt(HasBackfaceDataId, hasBackface ? 1 : 0);
                 nativeCmd.SetGlobalInt(EnableRefractionId, EnableRefraction ? 1 : 0);
                 nativeCmd.SetGlobalInt(EnableDispersionId, EnableDispersion ? 1 : 0);
@@ -452,7 +466,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 }
                 nativeCmd.SetKeyword(in s_OceanGlobalSdfShoreKeyword, hasGlobalSdf);
 
-                VividOceanShoreFieldSystem.UpdateShoreHistory(nativeCmd, m_SandMoisturePrepared, m_ShoreFoamPrepared);
+                VividOceanShoreFieldSystem.UpdateShoreHistory(nativeCmd, m_SandMoisturePrepared, m_ShoreFoamPrepared, m_RockRunoffPrepared);
 
                 // Draw onto existing SceneColor + Depth (preserve opaque background and depth!)
                 CoreUtils.SetRenderTarget(

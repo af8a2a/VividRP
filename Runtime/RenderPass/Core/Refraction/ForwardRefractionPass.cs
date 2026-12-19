@@ -312,6 +312,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.DerivativesRTHandle, AccessFlags.Read);
                 if (VividOceanSystem.SlopeMomentsRTHandle != null)
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.SlopeMomentsRTHandle, AccessFlags.Read);
+                if (VividOceanSystem.OrbitalRTHandle != null)
+                    PassRecorder.ImportTextureForPass(this, VividOceanSystem.OrbitalRTHandle, AccessFlags.Read);
             }
 
             VividOceanShoreFieldSystem.PrepareShoreHistory(this, out m_SandMoisturePrepared, out m_ShoreFoamPrepared, out m_RockRunoffPrepared);

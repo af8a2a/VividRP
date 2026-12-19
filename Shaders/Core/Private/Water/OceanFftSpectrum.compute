@@ -10,7 +10,9 @@
 //   3. StockhamFftHorizontalCS : Full N-point (128 or 256) in-LDS Stockham radix-2 horizontal IFFT (1 dispatch).
 //   4. StockhamFftVerticalCS   : Full N-point (128 or 256) in-LDS Stockham radix-2 vertical IFFT, (-1)^(x+z)
 //                                center-shift, exact 2x2 Jacobian folding determinant + temporal foam persistence,
-//                                writing final _OceanDisplacementArray & _OceanDerivativesArray.
+//                                writing final _OceanDisplacementArray & _OceanDerivativesArray, plus the
+//                                surface orbital velocity (time-differenced horizontal displacement) in
+//                                _OceanOrbitalArray.
 
 #pragma kernel BuildInitialSpectrumCS
 #pragma kernel TimeEvolveSpectrumCS
@@ -35,6 +37,7 @@ RWTexture2DArray<float4> _OceanTempB;             // Post-horizontal-FFT complex
 RWTexture2DArray<float4> _OceanDisplacementArray; // Final output: (Dx, Dy, Dz, TemporalFoam)
 RWTexture2DArray<float4> _OceanDerivativesArray;  // Final output: (dDy/dx, dDy/dz, dDx/dx, dDz/dz)
 RWTexture2DArray<float4> _OceanSlopeMomentsArray; // LEADR moments: (Sx, Sz, Sx^2, Sz^2) for exact mipmapped anisotropic roughness
+RWTexture2DArray<float4> _OceanOrbitalArray;      // (Dx, Dz, dDx/dt, dDz/dt): float32 excursion state + surface orbital velocity, mip 0 only
 
 // WaveWorks P1 On-Demand Compute Buoyancy Probe Buffers (256 probes x 16 B = 4 KB readback!)
 //   Request : float4(worldX, worldZ, effectiveWaveHeightScale, waveChopScale)
@@ -61,7 +64,7 @@ float4 _OceanWindParams;          // (windDirX, windDirZ, windSpeed, fetchMeters
 float4 _OceanSpectrumParams;      // (waterDepth, swell, spreadBlend, amplitudeScale)
 float4 _OceanTimeParams;          // (simTime, deltaTime, choppiness, foamBias)
 float4 _OceanFoamParams;          // (foamDecayRate, foamAddScale, resetHistoryFlag, stormIntensity)
-float4 _OceanBlendParams;         // (dualSpectrumBlend01, energyPreservingCrossSeaFlag, 0, 0)
+float4 _OceanBlendParams;         // (dualSpectrumBlend01, energyPreservingCrossSeaFlag, 1 / simulated orbital step (0 resets), 0)
 
 // ============================================================================
 // Helpers: Complex Math & Deterministic Box-Muller Gaussian PRNG
@@ -520,6 +523,15 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
 
     _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);
     _OceanDerivativesArray[coord]  = float4(dDyDx, dDyDz, dDxDx, dDzDz);
+
+    // Surface orbital velocity: time derivative of the Lagrangian horizontal displacement at a
+    // fixed rest position. Differencing the float32 state (not the half output) keeps the step
+    // free of quantization noise; a zero inverse step (first step, spectrum rebuild, paused
+    // clock) resets the velocity instead of differencing unrelated fields.
+    float invOrbitalStep = _OceanBlendParams.z;
+    float2 previousXZ = _OceanOrbitalArray[coord].xy;
+    float2 orbitalVelocity = invOrbitalStep > 0.0f ? (float2(Dx, Dz) - previousXZ) * invOrbitalStep : 0.0f.xx;
+    _OceanOrbitalArray[coord] = float4(Dx, Dz, orbitalVelocity);
 
     // LEADR (Dupuy 2013) physical choppy slope moments for exact hardware-mipmapped anisotropic Specular AA:
     //   Sx = dDy/dx / (1 + lambda * dDx/dx), Sz = dDy/dz / (1 + lambda * dDz/dz)

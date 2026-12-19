@@ -58,6 +58,7 @@ namespace VividRP.Runtime
         private static readonly int DisplacementOutId = Shader.PropertyToID("_OceanDisplacementArray");
         private static readonly int DerivativesOutId = Shader.PropertyToID("_OceanDerivativesArray");
         private static readonly int SlopeMomentsOutId = Shader.PropertyToID("_OceanSlopeMomentsArray");
+        private static readonly int OrbitalOutId = Shader.PropertyToID("_OceanOrbitalArray");
         private static readonly int BuoyancyProbeRequestsId = Shader.PropertyToID("_OceanBuoyancyProbeRequests");
         private static readonly int BuoyancyProbeResultsId = Shader.PropertyToID("_OceanBuoyancyProbeResults");
         private static readonly int BuoyancyProbeParamsId = Shader.PropertyToID("_OceanBuoyancyProbeParams");
@@ -84,6 +85,7 @@ namespace VividRP.Runtime
         private static readonly int GlobalDisplacementArrayId = Shader.PropertyToID("_VividOceanDisplacementArray");
         private static readonly int GlobalDerivativesArrayId = Shader.PropertyToID("_VividOceanDerivativesArray");
         private static readonly int GlobalSlopeMomentsArrayId = Shader.PropertyToID("_VividOceanSlopeMomentsArray");
+        private static readonly int GlobalOrbitalArrayId = Shader.PropertyToID("_VividOceanOrbitalArray");
         private static readonly int GlobalCascadePatchSizesId = Shader.PropertyToID("_VividOceanCascadePatchSizes");
         private static readonly int GlobalCascadeParamsId = Shader.PropertyToID("_VividOceanCascadeParams");
         private static readonly int GlobalSwellShelterId = Shader.PropertyToID("_VividOceanSwellShelter");
@@ -107,6 +109,7 @@ namespace VividRP.Runtime
         private static RenderTexture s_DisplacementArray;
         private static RenderTexture s_DerivativesArray;
         private static RenderTexture s_SlopeMomentsArray;
+        private static RenderTexture s_OrbitalArray;
 
         // Cached RTHandle wrappers for zero-GC RenderGraph import & Async Compute execution
         private static RTHandle s_H0SpectrumRTH;
@@ -118,6 +121,7 @@ namespace VividRP.Runtime
         private static RTHandle s_DisplacementRTH;
         private static RTHandle s_DerivativesRTH;
         private static RTHandle s_SlopeMomentsRTH;
+        private static RTHandle s_OrbitalRTH;
 
         private struct PendingGraphJob
         {
@@ -163,6 +167,7 @@ namespace VividRP.Runtime
             public TextureHandle DisplacementArray;
             public TextureHandle DerivativesArray;
             public TextureHandle SlopeMomentsArray;
+            public TextureHandle OrbitalArray;
             public BufferHandle BuoyancyRequestBuffer;
             public BufferHandle BuoyancyResultBuffer;
         }
@@ -224,6 +229,9 @@ namespace VividRP.Runtime
         private static int s_LastSimulatedFrame = -1;
         private static double s_LastEditorClock = -1.0;
         private static float s_SimTime;
+        // Simulated time of the FFT evaluation held in s_OrbitalArray, for its velocity difference.
+        private static float s_OrbitalSimTime;
+        private static bool s_HasOrbitalState;
         private static bool s_IsActiveThisFrame;
 
         private static readonly int[] s_GridIntScratch = new int[4];
@@ -255,6 +263,7 @@ namespace VividRP.Runtime
         internal static RTHandle DisplacementRTHandle => s_DisplacementRTH;
         internal static RTHandle DerivativesRTHandle => s_DerivativesRTH;
         internal static RTHandle SlopeMomentsRTHandle => s_SlopeMomentsRTH;
+        internal static RTHandle OrbitalRTHandle => s_OrbitalRTH;
         internal static bool HasPendingRenderGraphDispatch => s_HasPendingGraphJob;
         internal static bool HasPendingBuoyancyReadback => s_PendingBuoyancySlot >= 0;
         internal static GraphicsBuffer PendingBuoyancyGpuBuffer => s_PendingBuoyancySlot >= 0 ? s_BuoyancyResultGpuBuffer : null;
@@ -300,6 +309,7 @@ namespace VividRP.Runtime
             DestroyRT(ref s_DisplacementArray, ref s_DisplacementRTH);
             DestroyRT(ref s_DerivativesArray, ref s_DerivativesRTH);
             DestroyRT(ref s_SlopeMomentsArray, ref s_SlopeMomentsRTH);
+            DestroyRT(ref s_OrbitalArray, ref s_OrbitalRTH);
 
             if (s_KeywordInitialized)
                 Shader.DisableKeyword(s_FftKeyword);
@@ -320,6 +330,8 @@ namespace VividRP.Runtime
             s_LastSimulatedFrame = -1;
             s_LastEditorClock = -1.0;
             s_SimTime = 0.0f;
+            s_OrbitalSimTime = 0.0f;
+            s_HasOrbitalState = false;
             s_IsActiveThisFrame = false;
             s_HasPendingGraphJob = false;
             s_PendingBuoyancySlot = -1;
@@ -451,6 +463,7 @@ namespace VividRP.Runtime
             if (shouldDispatch || needRebuildH0 || needRebuildH0B)
             {
                 ComputeCascadeCutoffs(patchSizes, cascadeCount, resolution, out Vector4 kLow, out Vector4 kHigh);
+                float invOrbitalStep = ConsumeOrbitalStep(needRebuildH0 || needRebuildH0B);
 
                 bool runBuoyancy = false;
                 int activeProbeCount = 0;
@@ -493,7 +506,7 @@ namespace VividRP.Runtime
                     SpectrumParamsB = new Vector4(settings.waterDepthMeters, settings.secondarySwell, settings.secondarySpreadBlend, settings.secondaryAmplitudeScale),
                     TimeParams = new Vector4(s_SimTime, dt, effectiveChoppiness, effectiveFoamBias),
                     FoamParams = new Vector4(effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity),
-                    BlendParams = new Vector4(dualBlend, settings.crossSeaEnergyPreserving ? 1.0f : 0.0f, 0.0f, 0.0f)
+                    BlendParams = new Vector4(dualBlend, settings.crossSeaEnergyPreserving ? 1.0f : 0.0f, invOrbitalStep, 0.0f)
                 };
                 s_HasPendingGraphJob = true;
 
@@ -516,6 +529,7 @@ namespace VividRP.Runtime
             preGraphCmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
             preGraphCmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
             preGraphCmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
+            preGraphCmd.SetGlobalTexture(GlobalOrbitalArrayId, s_OrbitalArray);
             preGraphCmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
             preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
@@ -542,6 +556,7 @@ namespace VividRP.Runtime
             TextureHandle displacementHandle,
             TextureHandle derivativesHandle,
             TextureHandle slopeMomentsHandle,
+            TextureHandle orbitalHandle,
             BufferHandle buoyancyHandle,
             bool enableAsyncCompute)
         {
@@ -551,6 +566,7 @@ namespace VividRP.Runtime
             s_HasPendingGraphJob = false;
 
             if (renderGraph == null || !IsReady || !displacementHandle.IsValid() || !derivativesHandle.IsValid() || !slopeMomentsHandle.IsValid()
+                || !orbitalHandle.IsValid()
                 || s_H0SpectrumRTH == null || s_SpectrumARTH == null || s_SpectrumBRTH == null
                 || s_TempARTH == null || s_TempBRTH == null)
             {
@@ -604,6 +620,7 @@ namespace VividRP.Runtime
             passData.DisplacementArray = displacementHandle;
             passData.DerivativesArray = derivativesHandle;
             passData.SlopeMomentsArray = slopeMomentsHandle;
+            passData.OrbitalArray = orbitalHandle;
             passData.BuoyancyRequestBuffer = buoyancyReqHandle;
             passData.BuoyancyResultBuffer = buoyancyHandle;
 
@@ -617,6 +634,7 @@ namespace VividRP.Runtime
             builder.UseTexture(displacementHandle, AccessFlags.ReadWrite);
             builder.UseTexture(derivativesHandle, AccessFlags.ReadWrite);
             builder.UseTexture(slopeMomentsHandle, AccessFlags.ReadWrite);
+            builder.UseTexture(orbitalHandle, AccessFlags.ReadWrite);
             if (job.RunBuoyancyProbes)
             {
                 builder.UseBuffer(buoyancyReqHandle, AccessFlags.Read);
@@ -717,6 +735,7 @@ namespace VividRP.Runtime
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, DisplacementOutId, data.DisplacementArray, 0);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, DerivativesOutId, data.DerivativesArray, 0);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, SlopeMomentsOutId, data.SlopeMomentsArray, 0);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, OrbitalOutId, data.OrbitalArray);
             cmd.DispatchCompute(cs, data.FftVertKernel, job.Resolution, 1, job.CascadeCount);
 
             // 3b. Generate complete Mip Chain for Displacement, Derivatives, and LEADR Slope Moments (Async Compute)
@@ -892,7 +911,8 @@ namespace VividRP.Runtime
                         s_SimTime, dt, settings.choppiness, settings.foamBias));
                     cmd.SetComputeVectorParam(s_Compute, FoamParamsId, new Vector4(
                         effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity));
-                    cmd.SetComputeVectorParam(s_Compute, BlendParamsId, Vector4.zero);
+                    cmd.SetComputeVectorParam(s_Compute, BlendParamsId, new Vector4(
+                        0.0f, 0.0f, ConsumeOrbitalStep(needRebuildH0), 0.0f));
 
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumId, s_H0Spectrum);
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumBId, s_H0Spectrum);
@@ -913,6 +933,7 @@ namespace VividRP.Runtime
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DisplacementOutId, s_DisplacementArray, 0);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DerivativesOutId, s_DerivativesArray, 0);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, SlopeMomentsOutId, s_SlopeMomentsArray, 0);
+                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, OrbitalOutId, s_OrbitalArray);
                     cmd.DispatchCompute(s_Compute, s_FftVertKernel, resolution, 1, cascadeCount);
 
                     // 3b. Generate complete Mip Chain for Displacement, Derivatives, and LEADR Slope Moments
@@ -960,6 +981,7 @@ namespace VividRP.Runtime
             cmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
             cmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
             cmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
+            cmd.SetGlobalTexture(GlobalOrbitalArrayId, s_OrbitalArray);
             cmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
             cmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             cmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
@@ -1072,6 +1094,21 @@ namespace VividRP.Runtime
                 kMax3);
         }
 
+        // Inverse simulated step between the FFT evaluation held in s_OrbitalArray and the one about
+        // to be dispatched. Zero restarts the orbital velocity: there is no comparable previous field
+        // after allocation or a spectrum rebuild, and a paused or very long step cannot resolve waves.
+        private static float ConsumeOrbitalStep(bool spectrumRebuilt)
+        {
+            const float MaxOrbitalStepSeconds = 0.25f;
+            float step = s_SimTime - s_OrbitalSimTime;
+            float inverse = s_HasOrbitalState && !spectrumRebuilt && step > 1e-5f && step <= MaxOrbitalStepSeconds
+                ? 1.0f / step
+                : 0.0f;
+            s_OrbitalSimTime = s_SimTime;
+            s_HasOrbitalState = true;
+            return inverse;
+        }
+
         private static float AdvanceClockOncePerFrame(float timeScale, out bool shouldDispatch)
         {
             int frame = Time.frameCount;
@@ -1179,7 +1216,8 @@ namespace VividRP.Runtime
                 && s_TempB != null && s_TempBRTH != null
                 && s_DisplacementArray != null && s_DisplacementRTH != null
                 && s_DerivativesArray != null && s_DerivativesRTH != null
-                && s_SlopeMomentsArray != null && s_SlopeMomentsRTH != null)
+                && s_SlopeMomentsArray != null && s_SlopeMomentsRTH != null
+                && s_OrbitalArray != null && s_OrbitalRTH != null)
             {
                 return;
             }
@@ -1193,6 +1231,7 @@ namespace VividRP.Runtime
             DestroyRT(ref s_DisplacementArray, ref s_DisplacementRTH);
             DestroyRT(ref s_DerivativesArray, ref s_DerivativesRTH);
             DestroyRT(ref s_SlopeMomentsArray, ref s_SlopeMomentsRTH);
+            DestroyRT(ref s_OrbitalArray, ref s_OrbitalRTH);
 
             // Float32 for spectral/FFT working buffers ensures zero half-precision butterfly drift
             s_H0Spectrum = CreateArrayRT("VividOcean_H0Spectrum", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Point, useMipMap: false, anisoLevel: 0);
@@ -1205,6 +1244,8 @@ namespace VividRP.Runtime
             s_DisplacementArray = CreateArrayRT("VividOcean_DisplacementArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear, useMipMap: true, anisoLevel: 8);
             s_DerivativesArray = CreateArrayRT("VividOcean_DerivativesArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear, useMipMap: true, anisoLevel: 8);
             s_SlopeMomentsArray = CreateArrayRT("VividOcean_SlopeMomentsArray", resolution, cascadeCount, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear, useMipMap: true, anisoLevel: 8);
+            // Float32 excursion state keeps the per-frame velocity difference above half-precision noise.
+            s_OrbitalArray = CreateArrayRT("VividOcean_OrbitalArray", resolution, cascadeCount, GraphicsFormat.R32G32B32A32_SFloat, FilterMode.Bilinear, useMipMap: false, anisoLevel: 0);
 
             s_H0SpectrumRTH = RTHandles.Alloc(s_H0Spectrum);
             s_SpectrumARTH = RTHandles.Alloc(s_SpectrumA);
@@ -1214,12 +1255,14 @@ namespace VividRP.Runtime
             s_DisplacementRTH = RTHandles.Alloc(s_DisplacementArray);
             s_DerivativesRTH = RTHandles.Alloc(s_DerivativesArray);
             s_SlopeMomentsRTH = RTHandles.Alloc(s_SlopeMomentsArray);
+            s_OrbitalRTH = RTHandles.Alloc(s_OrbitalArray);
 
             s_AllocatedResolution = resolution;
             s_AllocatedCascadeCount = cascadeCount;
             s_HasValidH0 = false;
             s_HasValidH0B = false;
             s_HasValidFoamHistory = false;
+            s_HasOrbitalState = false;
         }
 
         private static void EnsureSecondaryH0Texture(int resolution, int cascadeCount)

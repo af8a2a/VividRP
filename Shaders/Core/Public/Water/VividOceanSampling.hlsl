@@ -40,6 +40,7 @@ Texture2DArray<float4> _VividOceanDerivativesArray;  // (dDy/dx, dDy/dz, dDx/dx,
 SamplerState sampler_VividOceanDerivativesArray;
 Texture2DArray<float4> _VividOceanSlopeMomentsArray; // LEADR (Sx, Sz, Sx^2, Sz^2) — Trilinear + Aniso 8x + full Mip Chain
 SamplerState sampler_VividOceanSlopeMomentsArray;
+Texture2DArray<float4> _VividOceanOrbitalArray;      // (Dx, Dz, dDx/dt, dDz/dt) per unit amplitude, choppiness excluded — mip 0 only
 float4 _VividOceanCascadePatchSizes;                 // (L0, L1, L2, L3) meters
 float4 _VividOceanCascadeParams;                     // (choppiness, cascadeCount, windSpeed, foamScale)
 #endif
@@ -425,6 +426,34 @@ VividOceanWaveSample VividSampleOceanWaves(
             waveSpeedScale,
             whitecapThreshold,
             fragmentDetail);
+    #endif
+}
+
+// Linear-theory horizontal motion of free-surface particles from the FFT cascades (choppiness
+// lambda = 1, the physical excursion). offsetXZ is the excursion about the mean position in
+// metres and velocityXZ its time derivative, the surface orbital velocity in m/s. Both are
+// deep-water values; the caller applies any finite-depth growth. The finest cascade is skipped
+// like the vertex displacement, so the motion matches the rendered swell.
+void VividSampleOceanOrbitalMotion(float2 worldXZ, float amplitudeScale, out float2 offsetXZ, out float2 velocityXZ)
+{
+    offsetXZ = 0.0f.xx;
+    velocityXZ = 0.0f.xx;
+    #if defined(VIVID_OCEAN_FFT_CASCADES)
+    float4 patchSizes = max(_VividOceanCascadePatchSizes, 0.5f.xxxx);
+    int cascadeCount = min(clamp((int)round(_VividOceanCascadeParams.y), 1, 4), 3);
+    [unroll]
+    for (int c = 0; c < 3; c++)
+    {
+        if (c >= cascadeCount)
+            break;
+        float4 orbital = _VividOceanOrbitalArray.SampleLevel(sampler_LinearRepeat,
+            float3(worldXZ * rcp(patchSizes[c]), (float)c), 0.0f);
+        offsetXZ += orbital.xy;
+        velocityXZ += orbital.zw;
+    }
+    float amplitude = max(amplitudeScale, 0.0f) * VividOceanSwellScale(worldXZ);
+    offsetXZ *= amplitude;
+    velocityXZ *= amplitude;
     #endif
 }
 

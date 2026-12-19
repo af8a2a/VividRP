@@ -1,21 +1,28 @@
 // VividRP World-Space Coastal Shore Field & 2D Jump Flooding Algorithm (JFA)
-//   - Kernel 0 (SeedShoreJfaCS):     Extracts land mask (height >= seaLevelY - margin) from the
+//   - Kernel 0 (CleanSuspendedOverhangsCS): Strips suspended overhead slabs (wooden pier decks,
+//                                    bridges, canopies) that have a downward underside above sea
+//                                    level over open air/water, restoring the real seabed/beach beneath.
+//   - Kernel 1 (SeedShoreJfaCS):     Extracts land mask (height >= seaLevelY - margin) from the
 //                                    top-down orthographic height capture, masks out moving vessels,
 //                                    and seeds nearest-land coordinates for 2D JFA.
-//   - Kernel 1 (StepShoreJfaCS):     Standard 9-tap Jump Flooding pass (step = N/2 .. 1) propagating
+//   - Kernel 2 (StepShoreJfaCS):     Standard 9-tap Jump Flooding pass (step = N/2 .. 1) propagating
 //                                    exact nearest shoreline texel coordinates across the 256m window.
-//   - Kernel 2 (FinalizeShoreJfaCS): Outputs bilinear-filterable RGBA16F world-space shore field:
+//   - Kernel 3 (FinalizeShoreJfaCS): Outputs bilinear-filterable RGBA16F world-space shore field:
 //                                      R = horizontal shore distance (meters, 0 on land, >0 in sea)
 //                                      G = true vertical water depth straight down to seabed (meters)
 //                                      B = outward seaward horizontal shore normal X (-1..1)
 //                                      A = outward seaward horizontal shore normal Z (-1..1)
 
+#pragma kernel CleanSuspendedOverhangsCS
 #pragma kernel SeedShoreJfaCS
 #pragma kernel StepShoreJfaCS
 #pragma kernel FinalizeShoreJfaCS
 #pragma use_dxc
 
 Texture2D<float>    _ShoreHeightTex;
+RWTexture2D<float>  _ShoreHeightTexRW;
+Texture2D<float2>   _ShoreUndersideTex;
+Texture2D<float2>   _ShoreWaterlineTex;
 Texture2D<float2>   _ShoreJfaRead;
 RWTexture2D<float2> _ShoreJfaWrite;
 RWTexture2D<float4> _ShoreFieldOut;
@@ -57,6 +64,63 @@ float SampleCleanHeight(int2 coord, int res, float2 originMin, float texelSize, 
     if (exclCount > 0 && IsInsideVesselExclusion(worldXZ, exclCount))
         return -100.0f;
     return _ShoreHeightTex.Load(int3(c, 0));
+}
+
+[numthreads(8, 8, 1)]
+void CleanSuspendedOverhangsCS(uint3 id : SV_DispatchThreadID)
+{
+    int res = (int)round(_ShoreFieldGrid.x);
+    if ((int)id.x >= res || (int)id.y >= res)
+        return;
+
+    float seaLevelY = _ShoreFieldGrid.y;
+    float hTop = _ShoreHeightTexRW[id.xy];
+    if (hTop <= seaLevelY + 0.65f)
+        return;
+
+    int2 c = int2(id.xy);
+    int2 maxC = int2(res - 1, res - 1);
+    float hBack = _ShoreUndersideTex.Load(int3(c, 0)).x;
+    // Include 1-texel (0.5m) orthogonal neighbors (min valid underside; cleared to 10000m when absent)
+    // so narrow plank edges and perimeter framing beams along suspended piers are stripped cleanly.
+    float hBackMin = min(hBack, min(
+        min(_ShoreUndersideTex.Load(int3(clamp(c + int2( 1, 0), int2(0, 0), maxC), 0)).x,
+            _ShoreUndersideTex.Load(int3(clamp(c + int2(-1, 0), int2(0, 0), maxC), 0)).x),
+        min(_ShoreUndersideTex.Load(int3(clamp(c + int2(0,  1), int2(0, 0), maxC), 0)).x,
+            _ShoreUndersideTex.Load(int3(clamp(c + int2(0, -1), int2(0, 0), maxC), 0)).x)));
+
+    if (hBackMin >= 5000.0f)
+        return;
+
+    float hLow = _ShoreWaterlineTex.Load(int3(c, 0)).x;
+    bool hasElevatedUnderside = (hBackMin > seaLevelY + 0.55f) && (hTop >= hBackMin - 0.15f);
+    if (!hasElevatedUnderside)
+        return;
+
+    // If Pass 2 captured real seabed/beach directly below hBackMin (hLow > -85m), verify a genuine air gap.
+    // If Pass 2 saw nothing (hLow <= -85m), distinguish an unmodeled deep-ocean void under a pier from
+    // a boulder/cobble whose bottom is buried BELOW single-sided inland terrain (where neighboring ground
+    // sits at or above hBackMin, which must never punch an ocean sinkhole into dry land!).
+    bool hasOpenSpaceBelow = false;
+    if (hLow > -85.0f)
+    {
+        hasOpenSpaceBelow = (hLow < hBackMin - 0.28f);
+    }
+    else
+    {
+        float nR = _ShoreWaterlineTex.Load(int3(clamp(c + int2( 2, 0), int2(0, 0), maxC), 0)).x;
+        float nL = _ShoreWaterlineTex.Load(int3(clamp(c + int2(-2, 0), int2(0, 0), maxC), 0)).x;
+        float nU = _ShoreWaterlineTex.Load(int3(clamp(c + int2(0,  2), int2(0, 0), maxC), 0)).x;
+        float nD = _ShoreWaterlineTex.Load(int3(clamp(c + int2(0, -2), int2(0, 0), maxC), 0)).x;
+        float maxNbr = max(max(nR, nL), max(nU, nD));
+        float minNbr = min(min(nR, nL), min(nU, nD));
+        hasOpenSpaceBelow = (minNbr < seaLevelY - 0.10f) && (maxNbr < hBackMin - 0.25f);
+    }
+
+    if (hasOpenSpaceBelow)
+    {
+        _ShoreHeightTexRW[id.xy] = hLow;
+    }
 }
 
 [numthreads(8, 8, 1)]

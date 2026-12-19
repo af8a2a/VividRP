@@ -45,6 +45,9 @@ namespace VividRP.Runtime
         private static readonly int ShoreCaptureDepthRangeId = Shader.PropertyToID("_ShoreCaptureDepthRange");
 
         private static readonly int ShoreHeightTexId = Shader.PropertyToID("_ShoreHeightTex");
+        private static readonly int ShoreHeightTexRWId = Shader.PropertyToID("_ShoreHeightTexRW");
+        private static readonly int ShoreUndersideTexId = Shader.PropertyToID("_ShoreUndersideTex");
+        private static readonly int ShoreWaterlineTexId = Shader.PropertyToID("_ShoreWaterlineTex");
         private static readonly int ShoreJfaReadId = Shader.PropertyToID("_ShoreJfaRead");
         private static readonly int ShoreJfaWriteId = Shader.PropertyToID("_ShoreJfaWrite");
         private static readonly int ShoreFieldOutId = Shader.PropertyToID("_ShoreFieldOut");
@@ -91,6 +94,7 @@ namespace VividRP.Runtime
         private static Shader s_HeightCaptureShader;
         private static Material s_HeightCaptureMaterial;
         private static ComputeShader s_JfaCompute;
+        private static int s_CleanOverhangsKernel = -1;
         private static int s_SeedKernel = -1;
         private static int s_StepKernel = -1;
         private static int s_FinalizeKernel = -1;
@@ -211,6 +215,7 @@ namespace VividRP.Runtime
                 s_JfaCompute = VividOceanResources.ResolveOceanShoreFieldJfaCompute();
                 if (s_JfaCompute != null)
                 {
+                    s_CleanOverhangsKernel = s_JfaCompute.HasKernel("CleanSuspendedOverhangsCS") ? s_JfaCompute.FindKernel("CleanSuspendedOverhangsCS") : -1;
                     s_SeedKernel = s_JfaCompute.HasKernel("SeedShoreJfaCS") ? s_JfaCompute.FindKernel("SeedShoreJfaCS") : -1;
                     s_StepKernel = s_JfaCompute.HasKernel("StepShoreJfaCS") ? s_JfaCompute.FindKernel("StepShoreJfaCS") : -1;
                     s_FinalizeKernel = s_JfaCompute.HasKernel("FinalizeShoreJfaCS") ? s_JfaCompute.FindKernel("FinalizeShoreJfaCS") : -1;
@@ -261,6 +266,7 @@ namespace VividRP.Runtime
 
             s_HeightCaptureShader = null;
             s_JfaCompute = null;
+            s_CleanOverhangsKernel = -1;
             s_SeedKernel = -1;
             s_StepKernel = -1;
             s_FinalizeKernel = -1;
@@ -653,11 +659,15 @@ namespace VividRP.Runtime
 #if UNITY_EDITOR
             // An async placeholder writes zero height. Caching that draw would turn
             // the whole bay into shoreline until the capture window moves.
-            if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, 0))
+            int capturePassCount = Mathf.Min(s_HeightCaptureMaterial.passCount, 3);
+            for (int pass = 0; pass < capturePassCount; pass++)
             {
-                UnityEditor.ShaderUtil.CompilePass(s_HeightCaptureMaterial, 0, forceSync: true);
-                if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, 0))
-                    return false;
+                if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, pass))
+                {
+                    UnityEditor.ShaderUtil.CompilePass(s_HeightCaptureMaterial, pass, forceSync: true);
+                    if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, pass))
+                        return false;
+                }
             }
 #endif
 
@@ -701,6 +711,24 @@ namespace VividRP.Runtime
             var rlParams = new RendererListParams(cullResults, drawingSettings, filteringSettings);
             RendererList rendererList = context.CreateRendererList(ref rlParams);
 
+            bool cleanOverhangs = s_CleanOverhangsKernel >= 0
+                && s_HeightRT != null && s_HeightRT.enableRandomWrite
+                && s_HeightCaptureMaterial.passCount >= 3;
+            RendererList undersideList = default;
+            RendererList waterlineList = default;
+            if (cleanOverhangs)
+            {
+                var undersideSettings = drawingSettings;
+                undersideSettings.overrideMaterialPassIndex = 1;
+                var undersideParams = new RendererListParams(cullResults, undersideSettings, filteringSettings);
+                undersideList = context.CreateRendererList(ref undersideParams);
+
+                var waterlineSettings = drawingSettings;
+                waterlineSettings.overrideMaterialPassIndex = 2;
+                var waterlineParams = new RendererListParams(cullResults, waterlineSettings, filteringSettings);
+                waterlineList = context.CreateRendererList(ref waterlineParams);
+            }
+
             // Collect active moving vessel exclusion OBBs so cruising ships never leave frozen ghost islands in the cached shore map
             int exclusionCount = CollectVesselExclusions();
 
@@ -712,13 +740,33 @@ namespace VividRP.Runtime
             {
                 // 1. Render top-down orthographic world-Y heightmap via explicit world->clip bounds (never alters unity_MatrixVP)
                 cmd.SetGlobalVector(ShoreCaptureBoundsId, new Vector4(centerX, centerZ, 1.0f / HalfSizeMeters, topY));
-                cmd.SetGlobalVector(ShoreCaptureDepthRangeId, new Vector4(topY, 1.0f / spanY, 0.0f, 0.0f));
+                cmd.SetGlobalVector(ShoreCaptureDepthRangeId, new Vector4(topY, 1.0f / spanY, seaLevelY, seaLevelY + 0.85f));
                 cmd.SetRenderTarget(s_HeightRT, s_DepthRT);
                 cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                 cmd.DrawRendererList(rendererList);
 
-                // 2. Seed 2D Jump Flooding Algorithm (JFA) land mask & exclude dynamic vessels
+                // 1b. Strip suspended overhead slabs (wooden pier decks, bridges, canopies) so waves & foam
+                //     flow naturally underneath them and elevated planks never register as coastal rock cliffs.
+                //     Reuses already-allocated s_JfaPingRT / s_JfaPongRT before JFA starts (0 extra VRAM).
                 cmd.SetComputeVectorParam(s_JfaCompute, ShoreFieldGridId, new Vector4(Resolution, seaLevelY, WorldSizeMeters, TexelSizeMeters));
+                if (cleanOverhangs)
+                {
+                    cmd.SetRenderTarget(s_JfaPingRT, s_DepthRT);
+                    cmd.ClearRenderTarget(true, true, new Color(10000.0f, 10000.0f, 0.0f, 1.0f));
+                    cmd.DrawRendererList(undersideList);
+
+                    cmd.SetGlobalTexture(ShoreUndersideTexId, s_JfaPingRT);
+                    cmd.SetRenderTarget(s_JfaPongRT, s_DepthRT);
+                    cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
+                    cmd.DrawRendererList(waterlineList);
+
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreHeightTexRWId, s_HeightRT);
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreUndersideTexId, s_JfaPingRT);
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreWaterlineTexId, s_JfaPongRT);
+                    cmd.DispatchCompute(s_JfaCompute, s_CleanOverhangsKernel, groups, groups, 1);
+                }
+
+                // 2. Seed 2D Jump Flooding Algorithm (JFA) land mask & exclude dynamic vessels
                 cmd.SetComputeVectorParam(s_JfaCompute, ShoreFieldOriginAndStepId, new Vector4(originMinX, originMinZ, 1.0f, exclusionCount));
                 if (exclusionCount > 0)
                 {
@@ -835,7 +883,8 @@ namespace VividRP.Runtime
                 s_HeightRTH?.Release();
                 s_HeightRTH = null;
                 Invalidate();
-                s_HeightRT = CreateRT("VividOceanShoreHeight", GraphicsFormat.R32_SFloat, DepthBits.None, false, FilterMode.Point);
+                bool heightRandomWrite = SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, GraphicsFormatUsage.LoadStore);
+                s_HeightRT = CreateRT("VividOceanShoreHeight", GraphicsFormat.R32_SFloat, DepthBits.None, heightRandomWrite, FilterMode.Point);
             }
             if (s_DepthRT == null || !s_DepthRT.IsCreated())
             {

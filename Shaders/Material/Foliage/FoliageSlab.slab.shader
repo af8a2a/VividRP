@@ -68,6 +68,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [Sub(FoliageWind)] _WindPrimaryAmplitude("Primary Sway Amplitude (m)", Range(0.0, 0.25)) = 0.020
         [Sub(FoliageWind)] _WindPrimaryFrequency("Primary Sway Frequency", Range(0.1, 6.0)) = 1.15
         [Sub(FoliageWind)] _WindPrimaryWaveScale("Primary Gust Scale (1/m)", Range(0.05, 4.0)) = 0.45
+        [Sub(FoliageWind)] _GustVariation("Crosswind Gust Variation", Range(0.0, 1.0)) = 0
         [Sub(FoliageWind)] _WindFlutterAmplitude("Leaf Flutter Amplitude (m)", Range(0.0, 0.08)) = 0.007
         [Sub(FoliageWind)] _WindFlutterFrequency("Leaf Flutter Frequency", Range(0.5, 16.0)) = 4.8
         [Sub(FoliageWind)] _WindFlutterSpatialScale("Leaf Flutter Scale (1/m)", Range(0.5, 16.0)) = 5.5
@@ -123,6 +124,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float _WindPrimaryAmplitude;
     float _WindPrimaryFrequency;
     float _WindPrimaryWaveScale;
+    float _GustVariation;
     float _WindFlutterAmplitude;
     float _WindFlutterFrequency;
     float _WindFlutterSpatialScale;
@@ -177,6 +179,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
             ? float3(windXZ.x, 0.0f, windXZ.y) * rsqrt(windLenSq)
             : float3(1.0f, 0.0f, 0.0f);
 
+        float2 prevailingWind = windDir.xz;
         if (hasWorldWind)
         {
             float2 wwXZ = worldWindVel.xz;
@@ -215,6 +218,20 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         float primaryFreq = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryFrequency), 0.05f);
         float primaryWaveScale = max(VIVID_SLAB_PARAM(ctx, _WindPrimaryWaveScale), 0.01f);
         float gustPhase = timeSeconds * primaryFreq - dot(ctx.positionWS.xz, windDir.xz) * primaryWaveScale;
+        float variation = saturate(VIVID_SLAB_PARAM(ctx, _GustVariation));
+        if (variation > 0.0f)
+        {
+            // Transport the gust on the stable prevailing axis. Local deflection still
+            // steers the bend without making the phase jump when the wind field changes.
+            float along = dot(ctx.positionWS.xz, prevailingWind);
+            float across = dot(ctx.positionWS.xz, float2(-prevailingWind.y, prevailingWind.x));
+            float front = sin(across * 0.39f - along * 0.12f + timeSeconds * 0.43f);
+            float pulse = sin(timeSeconds * 0.72f - along * 0.19f + front);
+            float travel = timeSeconds * primaryFreq - along * primaryWaveScale;
+            gustPhase = lerp(gustPhase, travel + front * 1.28f + ctx.positionWS.y * 0.17f, variation);
+            effectiveStrength *= lerp(1.0f, 0.75f + 0.25f * pulse + 0.19f * worldSpeedFactor, variation);
+            wpoFade *= lerp(1.0f, smoothstep(0.0f, 0.44f, heightRatio), variation);
+        }
         float gustMain = sin(gustPhase) * 0.65f + sin(gustPhase * 1.73f + 1.1f) * 0.35f;
         float gustCross = sin(gustPhase * 0.87f + 2.3f) * 0.25f;
         float3 primaryOffset = (windDir * gustMain + windRight * gustCross + float3(0.0f, -abs(gustMain) * 0.15f, 0.0f))

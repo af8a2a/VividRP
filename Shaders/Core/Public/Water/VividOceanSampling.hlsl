@@ -910,8 +910,8 @@ void VividResolveOceanShoreField(
 // ============================================================================
 // WaveWorks P1: World-Space Coastal Snell Wave Refraction & Shoaling Breakers
 //   - Driven by 2D JFA Shore Field (shoreDist, trueDepth, shoreNormalXZ)
-//   - Bends incoming wave crests smoothly parallel to islands, cliffs & bays
-//     via finite-depth dispersion c(d) = sqrt(g/k * tanh(k*d)) + Eikonal phase
+//   - Refracts the incoming swell onto beaches and bends travelling crests
+//     around obstructions using two finite paths through the shore field
 //   - Compresses wavelength, lifts & pitches crests forward (Stokes/Cnoidal
 //     shoaling) and collapses into breaking surf at Miche limit H/d > 0.78
 // ============================================================================
@@ -924,7 +924,127 @@ struct VividCoastalShoalingSample
     float openSeaAttenXZ;   // Horizontal Trochoidal chop damping near cliffs (prevents triangle fold-over)
     float breakingEnergy;   // Miche H/d > 0.78 breaking roller foam injection (0..1)
     float swashRunup;       // Dynamic wave-set runup intensity (0..1) driving wet shoreline splash
+    float breakerAge;       // Fraction of a period since the refracted primary crest passed
+    float breakerIndex;     // Integral cycle of that same crest, including the local refraction delay
 };
+
+// Horizontal reach of shore-driven breakers, independent of the depth of a shallow shelf.
+float VividOceanShoreBreakerWeight(float shoreDist)
+{
+    return 1.0f - smoothstep(1.25f, 4.5f, shoreDist);
+}
+
+// Excess depth over a sloping beach distinguishes a steep bank from a sand shelf.
+float VividOceanShoreWallWeight(float shoreDist, float trueDepth)
+{
+    return smoothstep(0.38f, 0.82f, trueDepth - 0.32f * shoreDist);
+}
+
+float VividOceanShoalZoneDistance(float shoalingDepth)
+{
+    return max(shoalingDepth * 5.5f, 22.0f);
+}
+
+// Along a consistent seaward normal the distance to land grows by the probe length.
+// Where two shores compete, fade out the directional roller before its normal flips.
+float VividOceanShoreDirectionWeight(float2 worldXZ, float shoreDist, float2 shoreNormalXZ, float shoalingDepth)
+{
+#if defined(VIVID_OCEAN_SHORE_FIELD)
+    float contact = VividOceanShoreBreakerWeight(shoreDist);
+    if (contact < 1.0f && shoreDist < VividOceanShoalZoneDistance(shoalingDepth))
+    {
+        float span = min(0.5f * shoreDist, 3.0f);
+        float nextDist, unusedDepth;
+        float2 unusedNormal;
+        if (VividOceanTrySampleShoreField(worldXZ + shoreNormalXZ * span, nextDist, unusedDepth, unusedNormal))
+        {
+            float alignment = smoothstep(0.0f, 0.85f, (nextDist - shoreDist) / span);
+            return lerp(alignment, 1.0f, contact);
+        }
+    }
+#endif
+    return 1.0f;
+}
+
+// Blockage and its XZ gradient, in units of the local sampling footprint.
+// Widen the footprint over several shore texels so individual JFA seeds
+// cannot switch the preferred route at the centre of a wake.
+float3 VividOceanReefBlockage(float2 positionXZ, float invScale)
+{
+#if defined(VIVID_OCEAN_SHORE_FIELD)
+    float dist, depth;
+    float2 normal;
+    if (VividOceanTrySampleShoreField(positionXZ, dist, depth, normal))
+    {
+        float u = saturate(dist * (0.25f * invScale));
+        return float3((1.0f - u) * (1.0f - u) * (1.0f + 2.0f * u), -1.5f * u * (1.0f - u) * normal);
+    }
+#endif
+    return 0.0f.xxx;
+}
+
+// A short footprint upstream on either side of the incident ray. The two
+// paths may encounter different parts of a reef or pass through a gap.
+float3 VividOceanReefPath(float2 p, float2 forward, float2 side, float invScale)
+{
+    return 0.45f * VividOceanReefBlockage(p - 2.5f * forward + 1.5f * side, invScale)
+         + 0.35f * VividOceanReefBlockage(p - 5.5f * forward + 2.3f * side, invScale)
+         + 0.20f * VividOceanReefBlockage(p - 9.0f * forward + 3.0f * side, invScale);
+}
+
+// The scalar is a path correction in metres. Its gradient steers both
+// the horizontal displacement and the surface normal along the same crest.
+float3 VividOceanReefDetour(float2 p, float2 incident, float shoreDist, float wavelength,
+    float phase, float waveNumber, out float transmission, out float3 ripples)
+{
+    transmission = 1.0f;
+    ripples = 0.0f.xxx;
+    float scale = clamp(wavelength * 0.08f, 0.65f, 1.5f);
+    // Farthest tap is sqrt(9^2 + 3^2) footprints away, with a radius of 4.
+    [branch]
+    if (shoreDist > 14.0f * scale)
+        return 0.0f.xxx;
+
+    float2 forward = incident * scale;
+    float2 side = float2(-forward.y, forward.x);
+    float invScale = rcp(scale);
+    float3 ahead = VividOceanReefBlockage(p + 3.5f * forward, invScale);
+    float3 left = VividOceanReefPath(p, forward, -side, invScale);
+    float3 right = VividOceanReefPath(p, forward, side, invScale);
+
+    // Smooth minimum including its derivative. Prefer the open flank, then
+    // recover the incident wave as both paths clear the obstacle.
+    float3 diff = left - right;
+    float len = sqrt(diff.x * diff.x + 0.12f * 0.12f);
+    float3 lee = 0.5f * (left + right) - 0.42f * float3(len - 0.12f, (diff.x / len) * diff.yz);
+    transmission = 1.0f - 0.52f * lee.x;
+
+    // Resolve the two shorter wavelets separately where an obstruction
+    // shadows the opposite route. They superpose as they enter the lee.
+    float2 blockage = float2(left.x, right.x);
+    float2 weights = blockage.yx * (1.0f - 0.72f * blockage);
+    float2 s, c;
+    sincos(phase - (waveNumber * 2.4f * scale) * blockage, s, c);
+    float2 slope = weights.x * c.x * (incident + 2.4f * left.yz)
+                 + weights.y * c.y * (incident + 2.4f * right.yz);
+    ripples = float3(dot(s, weights), -waveNumber * slope);
+
+    // The opposite signs turn the incident rays outwards ahead of the
+    // obstruction, then bend them back towards the slower lee centre.
+    return (3.45f * lee - 1.8f * ahead) * float3(scale, 1.0f, 1.0f);
+}
+
+// Height, horizontal pitch and crest pulse of the same asymmetric wave.
+// Differentiate each train before blending: phases can differ by many cycles.
+float3 VividOceanRollerProfile(float2 phase, float steepness, float2 grad1, float2 grad2, out float2 slope)
+{
+    float3 s, c;
+    sincos(float3(phase.x, 2.0f * phase.x - 0.44f, phase.y), s, c);
+    slope = grad1 * (c.x + 2.0f * steepness * c.y) + grad2 * (0.30f * c.z);
+    float height = s.x + steepness * s.y + 0.30f * s.z;
+    float pitch = 0.65f * c.x + 0.55f * steepness * c.y + 0.20f * c.z;
+    return float3(height, pitch, s.x);
+}
 
 VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float2 worldXZ,
@@ -947,8 +1067,10 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     o.openSeaAttenXZ = 1.0f;
     o.breakingEnergy = 0.0f;
     o.swashRunup = 0.0f;
+    o.breakerAge = 0.0f;
+    o.breakerIndex = 0.0f;
 
-    float shoalZoneDist = max(shoalingDepth * 5.5f, 22.0f);
+    float shoalZoneDist = VividOceanShoalZoneDistance(shoalingDepth);
     if (shoreDist > shoalZoneDist && trueDepth > max(shoalingDepth * 2.2f, 9.0f))
         return o;
 
@@ -969,6 +1091,17 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float2 inwardDir = -nShore; // Points from open sea straight into the coastline
     float2 deepDir = (dot(windDirXZ, windDirXZ) > 1e-4f) ? normalize(windDirXZ) : float2(0.86f, 0.51f);
 
+    // Only the cross-shore beach roller needs a consistent nearest shore.
+    // The travelling wave must cross the medial axis between two rocks.
+    float reef = smoothstep(0.50f, 1.05f, trueDepth);
+    if (reef < 1.0f)
+    {
+        float alignment = VividOceanShoreDirectionWeight(worldXZ, shoreDist, nShore, shoalingDepth);
+        refractionStrength *= lerp(alignment, 1.0f, reef);
+        if (refractionStrength <= 1e-3f)
+            return o;
+    }
+
     // Windward faces receive full energetic rollers; sheltered leeward coves get gentle diffracted ripples
     float cosAttack = dot(inwardDir, deepDir);
     float exposure = lerp(0.32f, 1.0f, smoothstep(-0.42f, 0.62f, cosAttack));
@@ -981,7 +1114,7 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float kCompress = lerp(1.0f, 1.48f, saturate((1.0f - cRatio) * 1.35f));
     float snellBend = saturate((1.0f - cRatio) * 1.55f * refractionStrength);
 
-    // Eikonal refracted phase: wave crests wrap smoothly around curved reefs/islands and march INWARD (d(shoreDist)/dt < 0)
+    // Keep the compressed beach phase as the clock for the sand and foam histories.
     float kEff = kDeep * kCompress;
     float obliqueWeight = lerp(0.52f, 0.12f, snellBend);
     float organicWarp = (VividOceanGradNoise2D(worldXZ * 0.048f).x - 0.5f) * 1.45f;
@@ -989,59 +1122,90 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float omega1 = sqrt(9.81f * kDeep);
     float phaseCoord = shoreDist * kEff - dot(worldXZ, deepDir) * (kDeep * obliqueWeight);
     float phi1 = phaseCoord + omega1 * time + organicWarp;
+    float breakerCycles = phi1 * (1.0f / TWO_PI) - 0.25f;
+    o.breakerAge = frac(breakerCycles);
+    o.breakerIndex = floor(breakerCycles);
 
-    // Secondary shorter harmonic wave train creates natural irregular breaking wave sets
-    float k2 = kDeep * 1.46f;
-    float omega2 = sqrt(9.81f * k2);
-    float phi2 = (shoreDist * (k2 * kCompress) - dot(worldXZ, deepDir) * (k2 * obliqueWeight * 1.12f))
-               + omega2 * time + 1.85f + organicWarp * 0.75f;
+    float steepSkew = lerp(0.18f, 0.34f, saturate(1.0f - cRatio));
+    float3 profile = 0.0f.xxx;
+    float2 slope = 0.0f.xx;
+    float2 pitchDir = inwardDir;
+    float energy = 0.0f;
+    if (reef < 1.0f)
+    {
+        float k2 = kDeep * 1.46f;
+        float phi2 = (shoreDist * (k2 * kCompress) - dot(worldXZ, deepDir) * (k2 * obliqueWeight * 1.12f))
+                   + sqrt(9.81f * k2) * time + 1.85f + organicWarp * 0.75f;
+        profile = VividOceanRollerProfile(float2(phi1, phi2), steepSkew,
+            nShore * kEff - deepDir * (kDeep * obliqueWeight),
+            nShore * (k2 * kCompress) - deepDir * (k2 * obliqueWeight * 1.12f), slope);
+        float alongWind = kCompress * cosAttack + obliqueWeight;
+        energy = exposure * smoothstep(-0.12f, 0.25f, alongWind);
+    }
 
-    float s1, c1, s1_2, c1_2, s2, c2;
-    sincos(phi1, s1, c1);
-    sincos(2.0f * phi1 - 0.44f, s1_2, c1_2);
-    sincos(phi2, s2, c2);
+    // Outside the swash, propagate along the incident swell. Using the
+    // nearest-shore distance here would close the crests into rings.
+    [branch]
+    if (reef > 0.0f)
+    {
+        float transmission;
+        float kRipple = min(kDeep * 3.45f, 2.85f);
+        float ripplePhase = sqrt(9.81f * kRipple) * time - kRipple * dot(worldXZ, deepDir) + organicWarp * 1.35f;
+        float3 ripples;
+        float3 detour = VividOceanReefDetour(worldXZ, deepDir, shoreDist, L0,
+            ripplePhase, kRipple, transmission, ripples);
+        float2 travel = deepDir + detour.yz;
+        float dist = dot(worldXZ, deepDir) + detour.x;
+        float kShort = kDeep * 2.12f;
+        float2 phase = float2(omega1 * time - kDeep * dist + organicWarp,
+            sqrt(9.81f * kShort) * time - kShort * dist + 1.85f + organicWarp * 0.75f);
+        float2 reefSlope;
+        float3 bent = VividOceanRollerProfile(phase, steepSkew, -travel * kDeep, -travel * kShort, reefSlope);
+        ripples *= 0.60f;
+        bent.x += ripples.x;
+        reefSlope += ripples.yz;
+        profile = lerp(profile, bent, reef);
+        slope = lerp(slope, reefSlope, reef);
+        pitchDir = lerp(inwardDir, travel * rsqrt(max(dot(travel, travel), 1e-4f)), reef);
+        energy = lerp(energy, transmission, reef);
+    }
+    float s1 = profile.z;
 
     // 3. Green's Law shoaling rise -> forward-pitched Cnoidal/Stokes crest -> Miche breaking collapse (H/d > 0.78)
     //    Bounded in both height and horizontal pitch so ocean triangles NEVER fold or spike up steep rock walls!
     float enterShoal = smoothstep(shoalZoneDist, 5.8f, shoreDist);
     float shallowShoalWeight = lerp(0.35f, 1.0f, smoothstep(max(shoalingDepth * 2.2f, 8.5f), max(shoalingDepth * 0.55f, 1.5f), trueDepth));
     float greenShoalBoost = lerp(1.0f, 1.28f, smoothstep(max(shoalingDepth * 1.35f, 4.0f), 1.4f, trueDepth));
-    float collapseAtten = smoothstep(0.45f, 3.25f, shoreDist) * smoothstep(0.18f, 1.15f, trueDepth);
+    float collapseAtten = smoothstep(0.45f, lerp(3.25f, 1.95f, reef), shoreDist) * smoothstep(0.18f, 1.15f, trueDepth);
 
     // Wave-set envelope modulates breaker height organically over time
     float setMod = 0.78f + 0.22f * sin(time * 0.42f + organicWarp * 0.8f);
     float waveScaleClamp = clamp(baseWaveScale, 0.45f, 1.25f);
-    float amp = breakerAmp * waveScaleClamp * exposure * enterShoal * shallowShoalWeight * greenShoalBoost * collapseAtten * setMod * saturate(refractionStrength);
+    float amp = breakerAmp * waveScaleClamp * energy * enterShoal * shallowShoalWeight * greenShoalBoost * collapseAtten * setMod * saturate(refractionStrength);
 
-    // Normalized asymmetric Stokes/Cnoidal vertical profile + cliff-safe horizontal Trochoidal pitch
-    float steepSkew = lerp(0.18f, 0.34f, saturate(1.0f - cRatio));
     float normProfile = rcp(1.0f + steepSkew + 0.30f);
-    float eta = (s1 + steepSkew * s1_2 + 0.30f * s2) * normProfile;
-    float rawHorizPitch = (c1 * 0.65f + steepSkew * 0.55f * c1_2 + 0.20f * c2) * normProfile * amp * lerp(0.40f, 0.80f, saturate(1.0f - cRatio));
+    float eta = profile.x * normProfile;
+    float rawHorizPitch = profile.y * normProfile * amp * lerp(0.40f, 0.80f, saturate(1.0f - cRatio));
     // Hard geometric safety bound: vertex can never pitch horizontally closer than 0.6m to a vertical cliff
     float maxSafeHoriz = max(shoreDist - 0.60f, 0.0f) * 0.30f;
     float horizPitch = clamp(rawHorizPitch, -maxSafeHoriz, maxSafeHoriz);
 
     // 3b. Distance-Field Rock-Impact Dynamics:
     //     (a) Outgoing Reflected Clapotis Wave (shoreDist*k - omega*t) rebounding off steep windward rocks
-    //         and interfering with incoming swells over 0.5..9m seaward;
+    //         and interfering with incoming swells at the rock foot;
     //     (b) Safe vertical Wave Run-Up surge piling water against the windward rock base on crest impact
     //         (strictly vertical & bounded so triangles never fold up cliff walls!).
     float windwardHit = smoothstep(-0.18f, 0.78f, cosAttack);
+    // Keep the reflected height, slopes and foam pulse inside the same impact
+    // zone. A gentle beach dissipates the wave in the swash.
+    float breakerWeight = VividOceanShoreBreakerWeight(shoreDist);
+    float impact = VividOceanShoreWallWeight(shoreDist, trueDepth) * windwardHit * (1.0f - smoothstep(0.55f, 2.25f, shoreDist));
     float kRefl = kDeep * 1.72f;
     float phiRefl = shoreDist * kRefl - omega1 * (time * 1.16f) - organicWarp * 0.85f;
     float sRefl, cRefl;
     sincos(phiRefl, sRefl, cRefl);
-    float reflDecay = exp(-shoreDist * 0.26f) * smoothstep(0.18f, 0.95f, shoreDist) * (1.0f - smoothstep(7.5f, 12.0f, shoreDist));
-    float reflAmp = breakerAmp * waveScaleClamp * 0.36f * windwardHit * reflDecay * setMod * saturate(refractionStrength);
-
-    // High-frequency impact chop ripples radiating outward right around the rock waterline (0.2..5.5m)
-    float kImpactRipple = kDeep * 3.45f;
-    float phiRipple = shoreDist * kImpactRipple - omega1 * (time * 1.75f) + organicWarp * 1.35f;
-    float sRip, cRip;
-    sincos(phiRipple, sRip, cRip);
-    float rippleDecay = exp(-shoreDist * 0.52f) * smoothstep(0.10f, 0.55f, shoreDist);
-    float rippleAmp = breakerAmp * waveScaleClamp * 0.14f * (0.35f + 0.65f * windwardHit) * rippleDecay * saturate(refractionStrength);
+    float reflDecay = exp(-shoreDist * 0.26f) * smoothstep(0.18f, 0.95f, shoreDist);
+    float reflAmp = breakerAmp * waveScaleClamp * 0.36f * impact * reflDecay * setMod * saturate(refractionStrength);
 
     // Safe vertical wave-impact run-up right at the rock foot when crest slams into the windward face
     // (smooth across shoreDist=0 so vertices inside the rock share the same elevation -> zero seam/dip!)
@@ -1049,30 +1213,23 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float runUpBand = exp(-shoreDist * 0.72f);
     float runUpY = min(breakerAmp * waveScaleClamp * 0.55f, 0.22f) * windwardHit * runUpBand * crestPulse * setMod * saturate(refractionStrength);
 
-    float totalCoastalY = eta * amp + sRefl * reflAmp + sRip * rippleAmp + runUpY;
-    o.displacementWS = float3(inwardDir.x * horizPitch, totalCoastalY, inwardDir.y * horizPitch);
+    float totalCoastalY = eta * amp + sRefl * reflAmp + runUpY;
+    o.displacementWS = float3(pitchDir.x * horizPitch, totalCoastalY, pitchDir.y * horizPitch);
 
     // 4. Analytical surface gradient for crisp glossy roller wave faces + reflected interference chop
-    if (evalFragmentDetail && (amp > 1e-4f || reflAmp > 1e-4f || rippleAmp > 1e-4f))
+    if (evalFragmentDetail && (amp > 1e-4f || reflAmp > 1e-4f))
     {
-        float2 gradPhase1 = nShore * kEff - deepDir * (kDeep * obliqueWeight);
-        float2 gradPhase2 = nShore * (k2 * kCompress) - deepDir * (k2 * obliqueWeight * 1.12f);
-
-        float dEta1 = (c1 + 2.0f * steepSkew * c1_2) * (amp * normProfile);
-        float dEta2 = (0.30f * c2) * (amp * normProfile);
-        // Mild Trochoidal crest sharpening on the steep shoreward face
         float crestSharpen = rcp(max(1.0f - s1 * 0.32f * saturate(1.0f - cRatio), 0.58f));
-        float2 rollerSlope = (gradPhase1 * dEta1 + gradPhase2 * dEta2) * crestSharpen;
-        // Outward-radiating reflected clapotis & impact ripple slopes
-        float2 impactSlope = nShore * (cRefl * reflAmp * kRefl + cRip * rippleAmp * kImpactRipple);
+        float2 rollerSlope = slope * (amp * normProfile * crestSharpen);
+        float2 impactSlope = nShore * (cRefl * reflAmp * kRefl);
         o.slopeXZ = rollerSlope + impactSlope;
     }
 
     // 5. Miche H/d > 0.78 breaking roller foam energy + windward rock-slam boiling surf boost
     float crestPeak = pow(saturate(s1 * 0.52f + 0.52f), 2.1f);
-    float breakBand = smoothstep(4.5f, 1.25f, shoreDist) * smoothstep(0.10f, 0.75f, shoreDist);
+    float breakBand = breakerWeight * smoothstep(0.10f, 0.75f, shoreDist);
     float micheExcess = saturate((amp * 2.6f) / max(trueDepth, 0.25f) - 0.38f);
-    float rockSlamBurst = saturate(runUpBand * (0.45f + 0.85f * crestPulse) * windwardHit * (0.75f + 0.35f * saturate(sRefl * 0.5f + 0.5f)));
+    float rockSlamBurst = saturate(runUpBand * (0.45f + 0.85f * crestPulse) * windwardHit * (0.925f + 0.175f * impact * sRefl));
     o.breakingEnergy = saturate(max(crestPeak * max(breakBand * 0.85f, micheExcess * enterShoal) * exposure * 1.20f, rockSlamBurst * 1.15f));
     o.swashRunup = saturate((0.46f + 0.54f * crestPulse) * setMod * (0.35f + 0.65f * windwardHit));
     return o;
@@ -1668,7 +1825,7 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
     // Smooth capsule envelope for turbulent centerline propeller wash
     float washCoreMax = 0.0f;
     float washTwinMax = 0.0f;
-    float2 washFlowDir = float2(0.0f, 1.0f);
+    float2 washFlowDir = 0.0f.xx;
     float washFlowWeight = 0.0f;
 
     [loop]
@@ -1811,10 +1968,13 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
                     {
                         float invW = rcp(max(washHalfW, 0.35f));
                         float uSq = dSq * invW * invW;
-                        float uDist = sqrt(uSq);
-
                         float core = exp(-uSq * 1.65f) * wAmp;
-                        float twin = exp(-pow(uDist - 0.72f, 2.0f) * 8.5f) * smoothstep(38.0f, 3.5f, sSeg) * wAmp;
+                        // Twin jets are offset from the track, not radial rings around
+                        // each clamped segment endpoint. Fade the end caps along the tangent.
+                        float axial = dot(dVec, ab) * (invW / segLen);
+                        float lateral = sqrt(max(uSq - axial * axial, 0.0f)) - 0.72f;
+                        float twin = exp(-lateral * lateral * 8.5f - axial * axial * 3.0f)
+                            * smoothstep(38.0f, 3.5f, sSeg) * wAmp;
 
                         washCoreMax = max(washCoreMax, core);
                         washTwinMax = max(washTwinMax, twin);
@@ -1848,7 +2008,8 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
         float2 flowDir = (washFlowWeight > 1e-4f && length(washFlowDir) > 1e-4f)
             ? normalize(washFlowDir)
             : float2(0.0f, 1.0f);
-        float2 advect = flowDir * (simTime * 0.32f);
+        // A bounded local shear avoids stretching the noise indefinitely along a curved wake.
+        float2 advect = float2(0.24f, 0.18f) * simTime + flowDir * 0.65f;
 
         float n0 = VividOceanGradNoise2D(worldXZ * 0.34f - advect).x;
         float n1 = VividOceanGradNoise2D(worldXZ * 0.92f + advect * 0.65f + float2(4.7f, 2.3f)).x;
@@ -1861,7 +2022,7 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
 
         // Boiling aerated centerline propeller wash with lacy outer dissipation
         float washEnv = saturate(washCoreMax * 0.88f + washTwinMax * 0.48f);
-        float washLacy = smoothstep(0.22f, 0.82f, fbm * 0.82f + washEnv * 0.52f);
+        float washLacy = smoothstep(0.29f, 0.80f, fbm * 0.82f + washEnv * 0.42f + (n2 - 0.5f) * 0.78f);
         float washFoam = saturate(washEnv * washLacy * 1.08f);
 
         o.foamMask = saturate(max(cuspLacy * 0.82f, washFoam * 0.92f));

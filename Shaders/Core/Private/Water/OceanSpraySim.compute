@@ -525,13 +525,19 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
         if (sfSnap.x > 1.65f)
             return;
 
+        // A gently sloping beach drains as surface foam, without a rock-impact fan.
+        // Undo the JFA field's 8 cm seed margin and half-texel distance bias
+        // to estimate the drop per metre from the existing shoreline sample.
+        float shoreSpan = sfSnap.x + 0.25f;
+        float reefWeight = smoothstep(0.30f * shoreSpan, 0.65f * shoreSpan, sfSnap.y - 0.08f);
+
         float2 nOut = sfSnap.zw;
         float nOutLen = length(nOut);
         nOut = (nOutLen > 1e-3f) ? (nOut / nOutLen) : n0;
 
         // Strict windward exposure gate: eliminates stray gray smoke dots on calm leeward cliff backs!
         float windwardDot = dot(-nOut, windDir);
-        float windwardImpact = smoothstep(-0.15f, 0.85f, windwardDot);
+        float windwardImpact = reefWeight * smoothstep(-0.15f, 0.85f, windwardDot);
         if (windwardImpact <= 0.04f)
             return;
 

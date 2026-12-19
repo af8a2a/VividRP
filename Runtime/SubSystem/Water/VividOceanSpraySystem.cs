@@ -205,6 +205,17 @@ namespace VividRP.Runtime
             && s_EmitKernel >= 0 && s_SimCompactKernel >= 0 && s_Material != null;
 
         public static bool IsActive => s_HasActiveSpray && IsReady;
+        internal static bool IsFrameDebuggerFrozen
+        {
+            get
+            {
+#if UNITY_EDITOR || UNITY_INCLUDE_INSTRUMENTATION
+                return UnityEngine.FrameDebugger.enabled;
+#else
+                return false;
+#endif
+            }
+        }
         public static bool LastUsedGlobalSdf => s_LastUsedGlobalSdf;
         public static int LastEmitterCount => s_PendingJob.EmitterCount;
         internal static bool HasPendingSimulateJob => s_HasPendingSimJob;
@@ -345,15 +356,17 @@ namespace VividRP.Runtime
 
             EnsureBuffers();
 
+            bool freezeForFrameDebugger = !overrideDeltaTime.HasValue && IsFrameDebuggerFrozen;
+
             // Advance monotonic clock once per frame (supports both Play Mode & Edit Mode lookdev)
-            float dt;
-            bool shouldStep;
+            float dt = 0.0f;
+            bool shouldStep = false;
             if (overrideDeltaTime.HasValue)
             {
                 dt = Mathf.Clamp(overrideDeltaTime.Value, 0.0f, MaxFrameDeltaSeconds);
                 shouldStep = dt > 1e-6f;
             }
-            else
+            else if (!freezeForFrameDebugger)
             {
                 dt = AdvanceClockOncePerFrame(out shouldStep);
             }
@@ -364,14 +377,18 @@ namespace VividRP.Runtime
                 s_SimTickCounter++;
             }
 
-            bool needInit = !s_BuffersInitialized;
+            bool needInit = !freezeForFrameDebugger && !s_BuffersInitialized;
             if (needInit)
                 s_BuffersInitialized = true;
 
             // Collect bow & coastal reef spray emitters into preallocated scratch (0 B GC)
-            int emitterCount = CollectEmitters(settings.seaLevelY);
-            if (emitterCount > 0)
-                s_EmitterBuffer.SetData(s_EmitterScratch, 0, 0, emitterCount);
+            int emitterCount = 0;
+            if (!freezeForFrameDebugger)
+            {
+                emitterCount = CollectEmitters(settings.seaLevelY);
+                if (emitterCount > 0)
+                    s_EmitterBuffer.SetData(s_EmitterScratch, 0, 0, emitterCount);
+            }
 
             // Resolve coupled global wind direction & speed (0 B GC)
             ResolveWindState(settings, camera, out Vector2 windDir, out float windSpeed);
@@ -442,8 +459,8 @@ namespace VividRP.Runtime
                 ClimateParams = climateParams
             };
 
-            s_HasActiveSpray = true;
-            s_HasPendingSimJob = needInit || shouldStep;
+            s_HasActiveSpray = !freezeForFrameDebugger || s_BuffersInitialized;
+            s_HasPendingSimJob = !freezeForFrameDebugger && (needInit || shouldStep);
         }
 
         internal static void RecordSimulatePass(
@@ -726,7 +743,8 @@ namespace VividRP.Runtime
             var nativeCmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
 
             // One-time GPU bake of the 512x512 (2x2) 4-variant RGBA splash atlas + hardware mip chain on Graphics queue
-            if (s_SplashAtlasRT != null && (!s_AtlasBaked || !s_SplashAtlasRT.IsCreated())
+            if (!IsFrameDebuggerFrozen
+                && s_SplashAtlasRT != null && (!s_AtlasBaked || !s_SplashAtlasRT.IsCreated())
                 && data.Compute != null && data.BakeAtlasKernel >= 0)
             {
                 if (!s_SplashAtlasRT.IsCreated())

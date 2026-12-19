@@ -1,6 +1,8 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime
 {
@@ -14,8 +16,8 @@ namespace VividRP.Runtime
     ///   <item><c>G</c>: exact view-independent vertical water depth straight down to seabed (meters)</item>
     ///   <item><c>B, A</c>: smooth 360-degree outward seaward shoreline normal XZ</item>
     /// </list>
-    /// Steady-state frames (camera rotating/orbiting or moving within 24 m of window center) incur
-    /// 0 draw calls, 0 compute dispatches, and 0 B GC.
+    /// The height capture and JFA stay cached within 24 m of the window center.
+    /// Tracked swash updates world-space sand moisture and a finer foam history during refraction.
     /// </summary>
     public static class VividOceanShoreFieldSystem
     {
@@ -25,6 +27,10 @@ namespace VividRP.Runtime
         private const float TexelSizeMeters = WorldSizeMeters / Resolution;
         private const float SnapStepMeters = 8.0f;
         private const float RecenterThresholdMeters = 24.0f;
+        private const float HistoryIntervalSeconds = 1f / 20f;
+        // Eight texels per metre. Recentring the shore capture moves by whole foam texels.
+        private const int FoamResolution = 768;
+        private const float FoamWorldSize = 96f;
         private const float TopOffsetMeters = 64.0f;
         private const float BottomOffsetMeters = 48.0f;
         private const int MaxVesselExclusions = 8;
@@ -46,6 +52,19 @@ namespace VividRP.Runtime
         private static readonly int ShoreExclusionExtentsId = Shader.PropertyToID("_ShoreExclusionExtents");
 
         private static readonly ProfilingSampler s_CaptureSampler = new("Ocean.ShoreFieldCaptureAndJFA");
+        private static readonly ProfilingSampler s_MoistureSampler = new("Ocean.SandMoisture");
+        private static readonly ProfilingSampler s_FoamSampler = new("Ocean.ShoreFoamHistory");
+        private static readonly int FoamHistoryId = Shader.PropertyToID("_VividOceanShoreFoamHistory");
+        private static readonly int FoamGridId = Shader.PropertyToID("_VividOceanShoreFoamGrid");
+        private static readonly int FoamPreviousId = Shader.PropertyToID("_OceanShoreFoamPrevious");
+        private static readonly int FoamUpdateId = Shader.PropertyToID("_OceanShoreFoamUpdate");
+        private static readonly int FoamHalfLifeId = Shader.PropertyToID("_ShoreFoamHalfLife");
+        private static readonly int SandMoistureId = Shader.PropertyToID("_VividOceanSandMoisture");
+        private static readonly int SandHeightId = Shader.PropertyToID("_OceanSandHeight");
+        private static readonly int SandUpdateId = Shader.PropertyToID("_OceanSandUpdate");
+        private static readonly int SandHalfLifeId = Shader.PropertyToID("_SandDryHalfLife");
+        private static readonly int ShoreFoamModeId = Shader.PropertyToID("_ShoreFoamMode");
+        private static readonly int ShoreFoamLifecycleId = Shader.PropertyToID("_ShoreFoamLifecycle");
 
         private static readonly ShaderTagId[] s_CaptureShaderTags =
         {
@@ -58,6 +77,7 @@ namespace VividRP.Runtime
 
         private static readonly Vector4[] s_ExclusionCenterFwd = new Vector4[MaxVesselExclusions];
         private static readonly Vector4[] s_ExclusionExtents = new Vector4[MaxVesselExclusions];
+        private static readonly List<Renderer> s_PassiveFloats = new(MaxVesselExclusions);
 
         private static Shader s_HeightCaptureShader;
         private static Material s_HeightCaptureMaterial;
@@ -75,6 +95,22 @@ namespace VividRP.Runtime
         private static RenderTexture s_JfaPongRT;
         private static RenderTexture s_ShoreFieldRT;
         private static RTHandle s_ShoreFieldRTH;
+        private static RTHandle s_HeightRTH;
+        private static RTHandle s_SandMoisture;
+        private static MaterialPropertyBlock s_HistoryProperties;
+        private static Renderer s_HistoryRenderer;
+        private static Shader s_HistoryShader;
+        private static int s_HistoryPassCount;
+        private static int s_SandPass;
+        private static bool s_HasMoisture;
+        private static Vector2 s_MoistureOrigin;
+        private static float s_MoistureTime;
+        private static RTHandle s_ShoreFoamHistory;
+        private static RTHandle s_ShoreFoamNext;
+        private static int s_FoamPass;
+        private static bool s_HasShoreFoam;
+        private static Vector2 s_ShoreFoamOrigin;
+        private static float s_ShoreFoamTime;
 
         private static GlobalKeyword s_ShoreFieldKeyword;
         private static bool s_KeywordInitialized;
@@ -94,6 +130,17 @@ namespace VividRP.Runtime
             && s_FinalizeKernel >= 0;
 
         public static bool IsActive => s_IsActiveThisFrame && s_HasValidCapture && s_ShoreFieldRT != null;
+        internal static bool IsFrameDebuggerFrozen
+        {
+            get
+            {
+#if UNITY_EDITOR || UNITY_INCLUDE_INSTRUMENTATION
+                return UnityEngine.FrameDebugger.enabled;
+#else
+                return false;
+#endif
+            }
+        }
         public static Vector2 CachedOriginMinXZ => new(s_CachedCenterXZ.x - HalfSizeMeters, s_CachedCenterXZ.y - HalfSizeMeters);
         public static int TotalCaptureCount => s_CaptureCount;
         internal static RenderTexture ShoreFieldTexture => s_ShoreFieldRT;
@@ -112,6 +159,22 @@ namespace VividRP.Runtime
         public static void Invalidate()
         {
             s_HasValidCapture = false;
+            s_HasMoisture = s_HasShoreFoam = false;
+        }
+
+        /// <summary>Exclude a small floating object without registering a wake or hull. Pair with UnregisterPassiveFloat.</summary>
+        public static void RegisterPassiveFloat(Renderer renderer)
+        {
+            if (!renderer || s_PassiveFloats.Contains(renderer))
+                return;
+            s_PassiveFloats.Add(renderer);
+            Invalidate();
+        }
+
+        public static void UnregisterPassiveFloat(Renderer renderer)
+        {
+            if (s_PassiveFloats.Remove(renderer))
+                Invalidate();
         }
 
         public static void Initialize()
@@ -142,6 +205,18 @@ namespace VividRP.Runtime
 
         public static void Deinitialize()
         {
+            s_ShoreFoamHistory?.Release();
+            s_ShoreFoamHistory = null;
+            s_ShoreFoamNext?.Release();
+            s_ShoreFoamNext = null;
+            s_SandMoisture?.Release();
+            s_SandMoisture = null;
+            s_HeightRTH?.Release();
+            s_HeightRTH = null;
+            s_HistoryProperties = null;
+            s_HistoryRenderer = null;
+            s_HistoryShader = null;
+            s_HasMoisture = s_HasShoreFoam = false;
             if (s_ShoreFieldRTH != null)
             {
                 s_ShoreFieldRTH.Release();
@@ -190,6 +265,7 @@ namespace VividRP.Runtime
             VividOceanSpectrumSettings settings = VividOceanSceneRegistry.SelectPrimary();
             if (settings == null || !settings.isActiveAndEnabled || !IsReady || !SystemInfo.supportsComputeShaders)
             {
+                s_HasMoisture = s_HasShoreFoam = false;
                 cmd.SetKeyword(in s_ShoreFieldKeyword, false);
                 return;
             }
@@ -202,6 +278,22 @@ namespace VividRP.Runtime
                     BindGlobals(cmd);
                 else
                     cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                return;
+            }
+
+            if (IsFrameDebuggerFrozen)
+            {
+                if (s_HasValidCapture && s_ShoreFieldRT != null && s_ShoreFieldRT.IsCreated()
+                    && s_HeightRT != null && s_HeightRT.IsCreated())
+                {
+                    s_ShoreFieldRTH ??= RTHandles.Alloc(s_ShoreFieldRT);
+                    s_IsActiveThisFrame = true;
+                    BindGlobals(cmd);
+                }
+                else
+                {
+                    cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                }
                 return;
             }
 
@@ -229,6 +321,8 @@ namespace VividRP.Runtime
 
                 if (CaptureAndComputeShoreField(context, cmd, camera, snappedX, snappedZ, seaLevelY))
                 {
+                    if (sceneHandle != s_CachedSceneHandle || Mathf.Abs(seaLevelY - s_CachedSeaLevelY) > 0.05f)
+                        s_HasMoisture = s_HasShoreFoam = false;
                     s_CachedCenterXZ = new Vector2(snappedX, snappedZ);
                     s_CachedSeaLevelY = seaLevelY;
                     s_CachedSceneHandle = sceneHandle;
@@ -248,6 +342,192 @@ namespace VividRP.Runtime
             }
         }
 
+        internal static void PrepareShoreHistory(IRenderPass pass, out bool sand, out bool foam)
+        {
+            sand = foam = false;
+            if (!IsActive || !VividOceanSystem.IsActive)
+                return;
+
+            var settings = VividOceanSceneRegistry.SelectPrimary();
+            if (settings == null || !settings.TryGetComponent(out Renderer surface) || !surface.enabled)
+            {
+                s_HasMoisture = s_HasShoreFoam = false;
+                return;
+            }
+
+            Material material = surface.sharedMaterial;
+            if (material == null || !material.HasProperty(ShoreFoamLifecycleId) || !material.HasProperty(ShoreFoamModeId)
+                || material.GetFloat(ShoreFoamModeId) <= 0.5f || material.GetFloat(ShoreFoamLifecycleId) <= 0f)
+            {
+                s_HasMoisture = s_HasShoreFoam = false;
+                return;
+            }
+
+            // A shader reimport can add or remove a history pass without replacing the Shader object.
+            if (s_HistoryShader != material.shader || s_HistoryPassCount != material.passCount)
+            {
+                s_HistoryShader = material.shader;
+                s_HistoryPassCount = material.passCount;
+                s_SandPass = material.FindPass("VividOceanSandMoisture");
+                s_FoamPass = material.FindPass("VividOceanShoreFoamHistory");
+            }
+            if (s_HistoryRenderer != surface)
+                s_HasMoisture = s_HasShoreFoam = false;
+            s_HistoryRenderer = surface;
+            sand = s_SandPass >= 0 && material.HasProperty(SandHalfLifeId) && material.GetFloat(SandHalfLifeId) > 0f;
+            foam = s_FoamPass >= 0 && material.HasProperty(FoamHalfLifeId) && material.GetFloat(FoamHalfLifeId) > 0f;
+            s_HasMoisture &= sand;
+            s_HasShoreFoam &= foam;
+
+            bool freezeForFrameDebugger = IsFrameDebuggerFrozen;
+
+            // The swash draws read the bed even when both histories are disabled.
+            s_HeightRTH ??= RTHandles.Alloc(s_HeightRT);
+            PassRecorder.ImportTextureForPass(pass, s_HeightRTH);
+            PassRecorder.ImportTextureForPass(pass, s_ShoreFieldRTH);
+            if (freezeForFrameDebugger)
+            {
+                sand = sand && s_HasMoisture && s_SandMoisture != null && s_SandMoisture.rt != null && s_SandMoisture.rt.IsCreated();
+                foam = foam && s_HasShoreFoam && s_ShoreFoamHistory != null && s_ShoreFoamHistory.rt != null && s_ShoreFoamHistory.rt.IsCreated();
+                if (sand)
+                    PassRecorder.ImportTextureForPass(pass, s_SandMoisture, AccessFlags.Read);
+                if (foam)
+                    PassRecorder.ImportTextureForPass(pass, s_ShoreFoamHistory, AccessFlags.Read);
+                return;
+            }
+
+            if (sand)
+            {
+                if (s_SandMoisture == null || !s_SandMoisture.rt.IsCreated())
+                {
+                    s_SandMoisture?.Release();
+                    s_SandMoisture = RTHandles.Alloc(Resolution, Resolution, GraphicsFormat.R16_SFloat,
+                        filterMode: FilterMode.Bilinear, wrapMode: TextureWrapMode.Repeat, name: "Ocean.SandMoisture");
+                    s_HasMoisture = false;
+                }
+                PassRecorder.ImportTextureForPass(pass, s_SandMoisture, AccessFlags.ReadWrite);
+            }
+            if (foam)
+            {
+                EnsureFoamTexture(ref s_ShoreFoamHistory, "Ocean.ShoreFoamA");
+                EnsureFoamTexture(ref s_ShoreFoamNext, "Ocean.ShoreFoamB");
+                PassRecorder.ImportTextureForPass(pass, s_ShoreFoamHistory, AccessFlags.Read);
+                PassRecorder.ImportTextureForPass(pass, s_ShoreFoamNext, AccessFlags.ReadWrite);
+            }
+        }
+
+        private static void EnsureFoamTexture(ref RTHandle texture, string name)
+        {
+            if (texture != null && texture.rt.IsCreated())
+                return;
+
+            texture?.Release();
+            texture = RTHandles.Alloc(FoamResolution, FoamResolution, GraphicsFormat.R16G16B16A16_SFloat,
+                filterMode: FilterMode.Bilinear, wrapMode: TextureWrapMode.Clamp, name: name);
+            s_HasShoreFoam = false;
+        }
+
+        // Run after the FFT fence, before either waterline draw. Both histories share the
+        // wave inputs but can be enabled independently. Preview cameras only get fallbacks.
+        internal static void UpdateShoreHistory(CommandBuffer cmd, bool sand, bool foam)
+        {
+            bool freezeForFrameDebugger = IsFrameDebuggerFrozen;
+            if (!freezeForFrameDebugger && (sand || foam))
+            {
+                s_HistoryProperties ??= new MaterialPropertyBlock();
+                s_HistoryRenderer.GetPropertyBlock(s_HistoryProperties);
+            }
+            if (sand)
+                UpdateSandMoisture(cmd, freezeForFrameDebugger);
+            else
+                cmd.SetGlobalTexture(SandMoistureId, Texture2D.blackTexture);
+
+            if (foam)
+                UpdateShoreFoam(cmd, freezeForFrameDebugger);
+            else
+            {
+                cmd.SetGlobalVector(FoamGridId, Vector4.zero);
+                cmd.SetGlobalTexture(FoamHistoryId, Texture2D.blackTexture);
+            }
+        }
+
+        private static void UpdateSandMoisture(CommandBuffer cmd, bool freezeForFrameDebugger)
+        {
+            if (freezeForFrameDebugger)
+            {
+                if (s_HasMoisture && s_SandMoisture != null)
+                    cmd.SetGlobalTexture(SandMoistureId, s_SandMoisture.nameID);
+                else
+                    cmd.SetGlobalTexture(SandMoistureId, Texture2D.blackTexture);
+                return;
+            }
+
+            float now = VividOceanSystem.SimTime;
+            Vector2 origin = CachedOriginMinXZ;
+            bool reset = !s_HasMoisture || now < s_MoistureTime;
+            float elapsed = reset ? 0f : now - s_MoistureTime;
+            // Throttle by simulation time so multiple cameras cannot soak the same step twice.
+            if (reset || elapsed + 1e-4f >= HistoryIntervalSeconds || origin != s_MoistureOrigin)
+            {
+                using (new ProfilingScope(cmd, s_MoistureSampler))
+                {
+                    s_HistoryProperties.SetVector(SandUpdateId,
+                        new Vector4(s_MoistureOrigin.x, s_MoistureOrigin.y, s_CachedSeaLevelY, elapsed));
+                    cmd.SetRenderTarget(s_SandMoisture.nameID,
+                        reset ? RenderBufferLoadAction.DontCare : RenderBufferLoadAction.Load, RenderBufferStoreAction.Store);
+                    if (reset)
+                        cmd.ClearRenderTarget(false, true, Color.clear);
+                    cmd.DrawProcedural(Matrix4x4.identity, s_HistoryRenderer.sharedMaterial, s_SandPass,
+                        MeshTopology.Triangles, 3, 1, s_HistoryProperties);
+                }
+                s_MoistureTime = now;
+                s_MoistureOrigin = origin;
+                s_HasMoisture = true;
+            }
+            cmd.SetGlobalTexture(SandMoistureId, s_SandMoisture.nameID);
+        }
+
+        private static void UpdateShoreFoam(CommandBuffer cmd, bool freezeForFrameDebugger)
+        {
+            if (freezeForFrameDebugger)
+            {
+                if (s_HasShoreFoam && s_ShoreFoamHistory != null)
+                {
+                    cmd.SetGlobalVector(FoamGridId, new Vector4(s_ShoreFoamOrigin.x, s_ShoreFoamOrigin.y, 1f / FoamWorldSize, FoamWorldSize));
+                    cmd.SetGlobalTexture(FoamHistoryId, s_ShoreFoamHistory.nameID);
+                }
+                else
+                {
+                    cmd.SetGlobalVector(FoamGridId, Vector4.zero);
+                    cmd.SetGlobalTexture(FoamHistoryId, Texture2D.blackTexture);
+                }
+                return;
+            }
+
+            float now = VividOceanSystem.SimTime;
+            Vector2 origin = s_CachedCenterXZ - Vector2.one * (FoamWorldSize * 0.5f);
+            bool reset = !s_HasShoreFoam || now < s_ShoreFoamTime;
+            float elapsed = reset ? 0f : now - s_ShoreFoamTime;
+            cmd.SetGlobalVector(FoamGridId, new Vector4(origin.x, origin.y, 1f / FoamWorldSize, FoamWorldSize));
+            if (reset || elapsed + 1e-4f >= HistoryIntervalSeconds || origin != s_ShoreFoamOrigin)
+            {
+                using (new ProfilingScope(cmd, s_FoamSampler))
+                {
+                    s_HistoryProperties.SetTexture(FoamPreviousId, reset ? (Texture)Texture2D.blackTexture : s_ShoreFoamHistory.rt);
+                    s_HistoryProperties.SetVector(FoamUpdateId,
+                        new Vector4(s_ShoreFoamOrigin.x, s_ShoreFoamOrigin.y, s_CachedSeaLevelY, reset ? -1f : elapsed));
+                    cmd.SetRenderTarget(s_ShoreFoamNext.nameID, RenderBufferLoadAction.DontCare, RenderBufferStoreAction.Store);
+                    cmd.DrawProcedural(Matrix4x4.identity, s_HistoryRenderer.sharedMaterial, s_FoamPass,
+                        MeshTopology.Triangles, 3, 1, s_HistoryProperties);
+                }
+                (s_ShoreFoamHistory, s_ShoreFoamNext) = (s_ShoreFoamNext, s_ShoreFoamHistory);
+                s_ShoreFoamTime = now;
+                s_ShoreFoamOrigin = origin;
+                s_HasShoreFoam = true;
+            }
+            cmd.SetGlobalTexture(FoamHistoryId, s_ShoreFoamHistory.nameID);
+        }
+
         private static bool CaptureAndComputeShoreField(
             ScriptableRenderContext context,
             CommandBuffer cmd,
@@ -256,6 +536,17 @@ namespace VividRP.Runtime
             float centerZ,
             float seaLevelY)
         {
+#if UNITY_EDITOR
+            // An async placeholder writes zero height. Caching that draw would turn
+            // the whole bay into shoreline until the capture window moves.
+            if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, 0))
+            {
+                UnityEditor.ShaderUtil.CompilePass(s_HeightCaptureMaterial, 0, forceSync: true);
+                if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, 0))
+                    return false;
+            }
+#endif
+
             float topY = seaLevelY + TopOffsetMeters;
             float spanY = TopOffsetMeters + BottomOffsetMeters;
 
@@ -384,6 +675,18 @@ namespace VividRP.Runtime
                 s_ExclusionExtents[count] = new Vector4(halfW, halfL, 0.0f, 0.0f);
                 count++;
             }
+            // Keep ships first. The shore map is cached, so only sample bounds on capture.
+            for (int i = 0; i < s_PassiveFloats.Count && count < MaxVesselExclusions; i++)
+            {
+                Renderer floating = s_PassiveFloats[i];
+                if (!floating || !floating.enabled || !floating.gameObject.activeInHierarchy)
+                    continue;
+                Bounds bounds = floating.bounds;
+                s_ExclusionCenterFwd[count] = new Vector4(bounds.center.x, bounds.center.z, 0f, 1f);
+                s_ExclusionExtents[count] = new Vector4(bounds.extents.x + TexelSizeMeters * 0.71f,
+                    bounds.extents.z + TexelSizeMeters * 0.71f, 0f, 0f);
+                count++;
+            }
             return count;
         }
 
@@ -392,6 +695,7 @@ namespace VividRP.Runtime
             float originMinX = s_CachedCenterXZ.x - HalfSizeMeters;
             float originMinZ = s_CachedCenterXZ.y - HalfSizeMeters;
             cmd.SetGlobalTexture(ShoreFieldMapId, s_ShoreFieldRT);
+            cmd.SetGlobalTexture(SandHeightId, s_HeightRT);
             cmd.SetGlobalVector(ShoreFieldParamsId, new Vector4(originMinX, originMinZ, 1.0f / WorldSizeMeters, WorldSizeMeters));
             cmd.SetKeyword(in s_ShoreFieldKeyword, true);
         }
@@ -414,6 +718,9 @@ namespace VividRP.Runtime
 
             if (s_HeightRT == null || !s_HeightRT.IsCreated())
             {
+                s_HeightRTH?.Release();
+                s_HeightRTH = null;
+                Invalidate();
                 s_HeightRT = CreateRT("VividOceanShoreHeight", GraphicsFormat.R32_SFloat, DepthBits.None, false, FilterMode.Point);
             }
             if (s_DepthRT == null || !s_DepthRT.IsCreated())

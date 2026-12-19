@@ -241,7 +241,7 @@ void BuildInitialSpectrumCS(uint3 id : SV_DispatchThreadID)
     float bandFadeLow  = (id.z == 0u) ? 1.0f : smoothstep(kLow, kLow * 1.15f, kMag);
     float bandFadeHigh = smoothstep(kHigh, kHigh * 0.88f, kMag);
 
-    // Exact Parseval energy normalization for h(k,t) = h0(k)e^{iwt} + conj(h0(-k))e^{-iwt}: alpha = 0.5 * sqrt(S * dk^2)
+    // Exact Parseval energy normalization for h(k,t) = h0(k)e^{-iwt} + conj(h0(-k))e^{iwt}: alpha = 0.5 * sqrt(S * dk^2)
     float variance = max(S * shortFade * bandFadeLow * bandFadeHigh, 0.0f) * (deltaK * deltaK);
     float2 gauss = OceanGaussianRandom(id, _OceanFftGrid.w);
     float2 h0 = gauss * (0.5f * sqrt(variance) * ampScale);
@@ -314,8 +314,9 @@ void TimeEvolveSpectrumCS(uint3 id : SV_DispatchThreadID)
     float s, c;
     sincos(phase, s, c);
 
-    // h(k, t) = h0(k) * exp(i*w*t) + conj(h0(-k)) * exp(-i*w*t)  [Hermitian symmetric -> real spatial height]
-    float2 h = ComplexMul(h0, float2(c, s)) + ComplexMul(h0NegConj, float2(c, -s));
+    // The IFFT uses exp(+i*k.x). Advance the wind-weighted mode as k.x - omega*t
+    // so its crests travel along k, with the opposite phase on the conjugate.
+    float2 h = ComplexMul(h0, float2(c, -s)) + ComplexMul(h0NegConj, float2(c, s));
 
     float L = max(GetCascadeFloat(_OceanPatchSizes, id.z), 0.5f);
     int halfN = (int)(N >> 1u);

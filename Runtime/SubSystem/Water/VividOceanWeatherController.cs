@@ -47,6 +47,13 @@ namespace VividRP.Runtime
         public VividOceanSeaStateData calmFallback = VividOceanSeaStateData.CreateCalmTradeWindDefault();
         public VividOceanSeaStateData stormFallback = VividOceanSeaStateData.CreateGaleStormDefault();
 
+        [Header("Optional sunset at the midpoint of the cycle")]
+        public bool useSunsetKey;
+        public VividOceanSeaStateData sunset = VividOceanSeaStateData.CreateCalmTradeWindDefault();
+        [Range(0f, 360f)] public float daylightYaw = 222f;
+        [Range(0f, 360f)] public float sunsetYaw = 132f;
+        [Range(0f, 1f)] public float sunsetSpectrumBlend = 0.08f;
+
         [Header("Scene References")]
         public VividOceanSpectrumSettings spectrumSettings;
         public Renderer oceanSurfaceRenderer;
@@ -58,35 +65,118 @@ namespace VividRP.Runtime
 
         private MaterialPropertyBlock m_OceanMpb;
         private float m_LastAppliedT = -1.0f;
-        private float m_BaseLightYawDeg = 152.0f;
-        private bool m_HasCapturedBaseLightYaw;
         private float m_CycleClock;
+
+        // The controller temporarily owns these scene values while enabled, including in Edit Mode.
+        private VividOceanSeaStateData m_Original, m_OriginalSecondary;
+        private MaterialPropertyBlock m_OriginalProperties;
+        private Quaternion m_LightRotation, m_WindRotation;
+        private ParticleSystem.MinMaxCurve m_OriginalRainRate;
+        private bool m_OriginalDual, m_OriginalCoupled, m_OriginalCrossSea, m_OriginalRainEnabled;
+        private float m_OriginalBlend, m_BaseLightYawDeg;
 
         private void OnEnable()
         {
-            if (m_OceanMpb == null)
-                m_OceanMpb = new MaterialPropertyBlock();
             AutoBindMissingReferences();
-            CaptureBaseLightYaw();
-            m_LastAppliedT = -1.0f;
+            if (oceanSurfaceRenderer != null)
+            {
+                m_OriginalProperties ??= new MaterialPropertyBlock();
+                oceanSurfaceRenderer.GetPropertyBlock(m_OriginalProperties);
+            }
+            if (spectrumSettings != null)
+            {
+                m_OriginalDual = spectrumSettings.enableDualSpectrumBlend;
+                m_OriginalCoupled = spectrumSettings.coupleWithGlobalWind;
+                m_OriginalCrossSea = spectrumSettings.crossSeaEnergyPreserving;
+                m_OriginalBlend = spectrumSettings.secondaryBlend;
+                m_Original.windSpeed = spectrumSettings.windSpeed;
+                m_Original.windDirectionDegrees = spectrumSettings.windDirectionDegrees;
+                m_Original.fetchKilometers = spectrumSettings.fetchKilometers;
+                m_Original.swell = spectrumSettings.swell;
+                m_Original.spreadBlend = spectrumSettings.spreadBlend;
+                m_Original.amplitudeScale = spectrumSettings.amplitudeScale;
+                m_Original.choppiness = spectrumSettings.choppiness;
+                m_Original.foamBias = spectrumSettings.foamBias;
+                m_Original.stormIntensity = spectrumSettings.stormIntensity;
+                m_OriginalSecondary.windSpeed = spectrumSettings.secondaryWindSpeed;
+                m_OriginalSecondary.windDirectionDegrees = spectrumSettings.secondaryWindDirectionDegrees;
+                m_OriginalSecondary.fetchKilometers = spectrumSettings.secondaryFetchKilometers;
+                m_OriginalSecondary.swell = spectrumSettings.secondarySwell;
+                m_OriginalSecondary.spreadBlend = spectrumSettings.secondarySpreadBlend;
+                m_OriginalSecondary.amplitudeScale = spectrumSettings.secondaryAmplitudeScale;
+                m_OriginalSecondary.choppiness = spectrumSettings.secondaryChoppiness;
+                m_OriginalSecondary.foamBias = spectrumSettings.secondaryFoamBias;
+                m_OriginalSecondary.stormIntensity = spectrumSettings.secondaryStormIntensity;
+                m_Original.stormCrestJadeGlow = spectrumSettings.stormCrestJadeGlow;
+                m_Original.sprayGlobalIntensity = spectrumSettings.sprayGlobalIntensity;
+                m_Original.sprayCrestRate = spectrumSettings.sprayCrestRate;
+                m_Original.sprayOpacity = spectrumSettings.sprayOpacity;
+                m_Original.underwaterScatterColor = spectrumSettings.underwaterScatterColor;
+                m_Original.underwaterDeepColor = spectrumSettings.underwaterDeepColor;
+                m_Original.underwaterAbsorptionScale = spectrumSettings.underwaterAbsorptionScale;
+                m_Original.underwaterCausticsStrength = spectrumSettings.underwaterCausticsStrength;
+                m_Original.underwaterGodRayIntensity = spectrumSettings.underwaterGodRayIntensity;
+            }
+            if (mainDirectionalLight != null)
+            {
+                m_LightRotation = mainDirectionalLight.transform.rotation;
+                m_BaseLightYawDeg = m_LightRotation.eulerAngles.y;
+                m_Original.lightColor = mainDirectionalLight.color;
+                m_Original.lightIntensity = mainDirectionalLight.intensity;
+            }
+            if (skyAtmosphere != null)
+            {
+                m_Original.skyLuminanceFactor = skyAtmosphere.skyLuminanceFactor;
+                m_Original.skyAndAerialLuminanceFactor = skyAtmosphere.skyAndAerialPerspectiveLuminanceFactor;
+            }
+            if (heightFog != null)
+            {
+                m_Original.fogDensity = heightFog.fogDensity;
+                m_Original.fogInscatteringColor = heightFog.fogInscatteringLuminance;
+            }
+            if (globalWind != null)
+            {
+                m_WindRotation = globalWind.transform.rotation;
+                m_Original.globalWindSpeed = globalWind.windSpeed;
+                m_Original.globalWindGustStrength = globalWind.gustStrength;
+            }
+            if (rainParticleSystem != null)
+            {
+                m_OriginalRainEnabled = rainParticleSystem.emission.enabled;
+                m_OriginalRainRate = rainParticleSystem.emission.rateOverTime;
+            }
+
+            m_CycleClock = Mathf.Acos(1.0f - 2.0f * Mathf.Clamp01(seaStateT)) * cyclePeriodSeconds / (2.0f * Mathf.PI);
             ApplySeaState(seaStateT, force: true);
         }
 
         private void OnDisable()
         {
-            if (oceanSurfaceRenderer != null && m_OceanMpb != null)
+            if (oceanSurfaceRenderer != null && m_OriginalProperties != null)
+                oceanSurfaceRenderer.SetPropertyBlock(m_OriginalProperties.isEmpty ? null : m_OriginalProperties);
+            if (spectrumSettings != null)
             {
-                m_OceanMpb.Clear();
-                oceanSurfaceRenderer.SetPropertyBlock(m_OceanMpb);
+                spectrumSettings.enableDualSpectrumBlend = m_OriginalDual;
+                spectrumSettings.coupleWithGlobalWind = m_OriginalCoupled;
+                spectrumSettings.crossSeaEnergyPreserving = m_OriginalCrossSea;
+                spectrumSettings.secondaryBlend = m_OriginalBlend;
+                SetSpectra(in m_Original, in m_OriginalSecondary, in m_Original);
             }
+            SetEnvironment(in m_Original, m_LightRotation, m_WindRotation);
+            if (rainParticleSystem != null)
+            {
+                var emission = rainParticleSystem.emission;
+                emission.rateOverTime = m_OriginalRainRate;
+                emission.enabled = m_OriginalRainEnabled;
+            }
+            m_LastAppliedT = -1.0f;
         }
 
         private void OnValidate()
         {
+            // Apply on the main thread after OnEnable has captured the original values.
             seaStateT = Mathf.Clamp01(seaStateT);
             m_LastAppliedT = -1.0f;
-            if (isActiveAndEnabled)
-                ApplySeaState(seaStateT, force: true);
         }
 
         private void Update()
@@ -109,6 +199,9 @@ namespace VividRP.Runtime
         /// </summary>
         public void ApplySeaState(float t, bool force = false)
         {
+            if (!isActiveAndEnabled)
+                return;
+
             t = Mathf.Clamp01(t);
             if (!force && Mathf.Abs(t - m_LastAppliedT) <= 1e-4f)
                 return;
@@ -118,7 +211,23 @@ namespace VividRP.Runtime
 
             ref readonly VividOceanSeaStateData stateA = ref (calmProfileAsset != null ? ref calmProfileAsset.state : ref calmFallback);
             ref readonly VividOceanSeaStateData stateB = ref (stormProfileAsset != null ? ref stormProfileAsset.state : ref stormFallback);
-            VividOceanSeaStateData.Lerp(in stateA, in stateB, t, out VividOceanSeaStateData cur);
+            VividOceanSeaStateData cur;
+            float spectrumBlend = t;
+            float lightYaw = m_BaseLightYawDeg;
+            if (useSunsetKey)
+            {
+                // Only optics, wind and light need a third key. Keep both FFT seeds fixed.
+                float u = t <= 0.5f ? t * 2f : t * 2f - 1f;
+                if (t <= 0.5f)
+                    VividOceanSeaStateData.Lerp(in stateA, in sunset, u, out cur);
+                else
+                    VividOceanSeaStateData.Lerp(in sunset, in stateB, u, out cur);
+                float s = Mathf.SmoothStep(0f, 1f, u);
+                spectrumBlend = t <= 0.5f ? s * sunsetSpectrumBlend : Mathf.Lerp(sunsetSpectrumBlend, 1f, s);
+                lightYaw = Mathf.LerpAngle(daylightYaw, sunsetYaw, t <= 0.5f ? s : 1f - s);
+            }
+            else
+                VividOceanSeaStateData.Lerp(in stateA, in stateB, t, out cur);
 
             // 1. Configure Dual-H0 GPU Spectral Cross-Fade (pinned A & B -> 0 H0 rebuilds during entire transition!)
             if (spectrumSettings != null)
@@ -126,40 +235,9 @@ namespace VividRP.Runtime
                 spectrumSettings.enableDualSpectrumBlend = true;
                 spectrumSettings.coupleWithGlobalWind = false;
                 spectrumSettings.crossSeaEnergyPreserving = crossSeaEnergyPreserving;
-                spectrumSettings.secondaryBlend = t;
+                spectrumSettings.secondaryBlend = spectrumBlend;
 
-                // Primary State A (stays constant while transitioning -> zero H0_A rebuilds)
-                spectrumSettings.windSpeed = stateA.windSpeed;
-                spectrumSettings.windDirectionDegrees = stateA.windDirectionDegrees;
-                spectrumSettings.fetchKilometers = stateA.fetchKilometers;
-                spectrumSettings.swell = stateA.swell;
-                spectrumSettings.spreadBlend = stateA.spreadBlend;
-                spectrumSettings.amplitudeScale = stateA.amplitudeScale;
-                spectrumSettings.choppiness = stateA.choppiness;
-                spectrumSettings.foamBias = stateA.foamBias;
-                spectrumSettings.stormIntensity = stateA.stormIntensity;
-
-                // Secondary State B (stays constant while transitioning -> zero H0_B rebuilds)
-                spectrumSettings.secondaryWindSpeed = stateB.windSpeed;
-                spectrumSettings.secondaryWindDirectionDegrees = stateB.windDirectionDegrees;
-                spectrumSettings.secondaryFetchKilometers = stateB.fetchKilometers;
-                spectrumSettings.secondarySwell = stateB.swell;
-                spectrumSettings.secondarySpreadBlend = stateB.spreadBlend;
-                spectrumSettings.secondaryAmplitudeScale = stateB.amplitudeScale;
-                spectrumSettings.secondaryChoppiness = stateB.choppiness;
-                spectrumSettings.secondaryFoamBias = stateB.foamBias;
-                spectrumSettings.secondaryStormIntensity = stateB.stormIntensity;
-
-                // Interpolated non-H0 runtime subsystems (GPU Spray + Underwater Optics + Crest Jade Glow)
-                spectrumSettings.stormCrestJadeGlow = cur.stormCrestJadeGlow;
-                spectrumSettings.sprayGlobalIntensity = cur.sprayGlobalIntensity;
-                spectrumSettings.sprayCrestRate = cur.sprayCrestRate;
-                spectrumSettings.sprayOpacity = cur.sprayOpacity;
-                spectrumSettings.underwaterScatterColor = cur.underwaterScatterColor;
-                spectrumSettings.underwaterDeepColor = cur.underwaterDeepColor;
-                spectrumSettings.underwaterAbsorptionScale = cur.underwaterAbsorptionScale;
-                spectrumSettings.underwaterCausticsStrength = cur.underwaterCausticsStrength;
-                spectrumSettings.underwaterGodRayIntensity = cur.underwaterGodRayIntensity;
+                SetSpectra(in stateA, in stateB, in cur);
             }
 
             // 2. Ocean.shader optics via cached MaterialPropertyBlock (0 B GC, never dirties .mat assets)
@@ -184,35 +262,9 @@ namespace VividRP.Runtime
                 oceanSurfaceRenderer.SetPropertyBlock(m_OceanMpb);
             }
 
-            // 3. Main directional light
-            if (mainDirectionalLight != null)
-            {
-                CaptureBaseLightYaw();
-                mainDirectionalLight.color = cur.lightColor;
-                mainDirectionalLight.intensity = cur.lightIntensity;
-                mainDirectionalLight.transform.rotation = Quaternion.Euler(cur.lightElevationDegrees, m_BaseLightYawDeg, 0.0f);
-            }
-
-            // 4. SkyAtmosphere & ExponentialHeightFog
-            if (skyAtmosphere != null)
-            {
-                skyAtmosphere.skyLuminanceFactor = cur.skyLuminanceFactor;
-                skyAtmosphere.skyAndAerialPerspectiveLuminanceFactor = cur.skyAndAerialLuminanceFactor;
-            }
-
-            if (heightFog != null)
-            {
-                heightFog.fogDensity = cur.fogDensity;
-                heightFog.fogInscatteringLuminance = cur.fogInscatteringColor;
-            }
-
-            // 5. Global Wind (drives GPU Spray particles, Rain slant & Foliage/Smoke)
-            if (globalWind != null)
-            {
-                globalWind.windSpeed = cur.globalWindSpeed;
-                globalWind.gustStrength = cur.globalWindGustStrength;
-                globalWind.transform.rotation = Quaternion.Euler(0.0f, cur.windDirectionDegrees, 0.0f);
-            }
+            // FFT azimuth is measured from +X toward +Z, Unity yaw from +Z toward +X.
+            SetEnvironment(in cur, Quaternion.Euler(cur.lightElevationDegrees, lightYaw, 0f),
+                Quaternion.Euler(0f, 90f - cur.windDirectionDegrees, 0f));
 
             // 6. Optional storm rain particle system
             if (rainParticleSystem != null)
@@ -254,12 +306,73 @@ namespace VividRP.Runtime
             }
         }
 
-        private void CaptureBaseLightYaw()
+        private void SetSpectra(in VividOceanSeaStateData stateA, in VividOceanSeaStateData stateB,
+            in VividOceanSeaStateData cur)
         {
-            if (m_HasCapturedBaseLightYaw || mainDirectionalLight == null)
-                return;
-            m_BaseLightYawDeg = mainDirectionalLight.transform.eulerAngles.y;
-            m_HasCapturedBaseLightYaw = true;
+            // Primary State A (stays constant while transitioning -> zero H0_A rebuilds)
+            spectrumSettings.windSpeed = stateA.windSpeed;
+            spectrumSettings.windDirectionDegrees = stateA.windDirectionDegrees;
+            spectrumSettings.fetchKilometers = stateA.fetchKilometers;
+            spectrumSettings.swell = stateA.swell;
+            spectrumSettings.spreadBlend = stateA.spreadBlend;
+            spectrumSettings.amplitudeScale = stateA.amplitudeScale;
+            spectrumSettings.choppiness = stateA.choppiness;
+            spectrumSettings.foamBias = stateA.foamBias;
+            spectrumSettings.stormIntensity = stateA.stormIntensity;
+
+            // Secondary State B (stays constant while transitioning -> zero H0_B rebuilds)
+            spectrumSettings.secondaryWindSpeed = stateB.windSpeed;
+            spectrumSettings.secondaryWindDirectionDegrees = stateB.windDirectionDegrees;
+            spectrumSettings.secondaryFetchKilometers = stateB.fetchKilometers;
+            spectrumSettings.secondarySwell = stateB.swell;
+            spectrumSettings.secondarySpreadBlend = stateB.spreadBlend;
+            spectrumSettings.secondaryAmplitudeScale = stateB.amplitudeScale;
+            spectrumSettings.secondaryChoppiness = stateB.choppiness;
+            spectrumSettings.secondaryFoamBias = stateB.foamBias;
+            spectrumSettings.secondaryStormIntensity = stateB.stormIntensity;
+
+            // Interpolated non-H0 runtime subsystems (GPU Spray + Underwater Optics + Crest Jade Glow)
+            spectrumSettings.stormCrestJadeGlow = cur.stormCrestJadeGlow;
+            spectrumSettings.sprayGlobalIntensity = cur.sprayGlobalIntensity;
+            spectrumSettings.sprayCrestRate = cur.sprayCrestRate;
+            spectrumSettings.sprayOpacity = cur.sprayOpacity;
+            spectrumSettings.underwaterScatterColor = cur.underwaterScatterColor;
+            spectrumSettings.underwaterDeepColor = cur.underwaterDeepColor;
+            spectrumSettings.underwaterAbsorptionScale = cur.underwaterAbsorptionScale;
+            spectrumSettings.underwaterCausticsStrength = cur.underwaterCausticsStrength;
+            spectrumSettings.underwaterGodRayIntensity = cur.underwaterGodRayIntensity;
+        }
+
+        private void SetEnvironment(in VividOceanSeaStateData cur, Quaternion lightRotation, Quaternion windRotation)
+        {
+            // 3. Main directional light
+            if (mainDirectionalLight != null)
+            {
+                mainDirectionalLight.color = cur.lightColor;
+                mainDirectionalLight.intensity = cur.lightIntensity;
+                mainDirectionalLight.transform.rotation = lightRotation;
+            }
+
+            // 4. SkyAtmosphere & ExponentialHeightFog
+            if (skyAtmosphere != null)
+            {
+                skyAtmosphere.skyLuminanceFactor = cur.skyLuminanceFactor;
+                skyAtmosphere.skyAndAerialPerspectiveLuminanceFactor = cur.skyAndAerialLuminanceFactor;
+            }
+
+            if (heightFog != null)
+            {
+                heightFog.fogDensity = cur.fogDensity;
+                heightFog.fogInscatteringLuminance = cur.fogInscatteringColor;
+            }
+
+            // 5. Global Wind (drives GPU Spray particles, Rain slant & Foliage/Smoke)
+            if (globalWind != null)
+            {
+                globalWind.windSpeed = cur.globalWindSpeed;
+                globalWind.gustStrength = cur.globalWindGustStrength;
+                globalWind.transform.rotation = windRotation;
+            }
         }
     }
 }

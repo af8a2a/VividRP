@@ -88,6 +88,7 @@ namespace VividRP.Runtime
         private static readonly int GlobalCascadeParamsId = Shader.PropertyToID("_VividOceanCascadeParams");
         private static readonly int GlobalSwellShelterId = Shader.PropertyToID("_VividOceanSwellShelter");
         private static readonly int GlobalStormParamsId = Shader.PropertyToID("_VividOceanStormParams");
+        private static readonly int GlobalSimTimeId = Shader.PropertyToID("_VividOceanSimTime");
 
         private static ComputeShader s_Compute;
         private static int s_InitKernel = -1;
@@ -233,6 +234,17 @@ namespace VividRP.Runtime
             s_Compute != null && s_InitKernel >= 0 && s_EvolveKernel >= 0 && s_FftHorizKernel >= 0 && s_FftVertKernel >= 0;
 
         public static bool IsActive => s_IsActiveThisFrame && IsReady && s_DisplacementArray != null && s_DerivativesArray != null && s_SlopeMomentsArray != null;
+        internal static bool IsFrameDebuggerFrozen
+        {
+            get
+            {
+#if UNITY_EDITOR || UNITY_INCLUDE_INSTRUMENTATION
+                return UnityEngine.FrameDebugger.enabled;
+#else
+                return false;
+#endif
+            }
+        }
         public static bool HasCpuBuoyancyData => s_HasCpuBuoyancyData && s_BuoyancyRingAllocated && s_ReadableBuoyancySlot >= 0;
         public static int CompletedBuoyancyReadbacks => s_CompletedBuoyancyReadbacks;
         public static int ActiveBuoyancyProbeCount => s_AllocatedProbeCount;
@@ -371,44 +383,53 @@ namespace VividRP.Runtime
             patchSizes.z = Mathf.Max(patchSizes.z, 4.0f);
             patchSizes.w = Mathf.Max(patchSizes.w, 1.2f);
 
+            bool freezeForFrameDebugger = !overrideDeltaTime.HasValue && IsFrameDebuggerFrozen;
+
             // Advance monotonic simulation clock once per rendered frame (works in Play Mode & Edit Mode)
-            float dt;
-            bool shouldDispatch;
+            float dt = 0.0f;
+            bool shouldDispatch = false;
             if (overrideDeltaTime.HasValue)
             {
                 dt = Mathf.Clamp(overrideDeltaTime.Value, 0.0f, MaxFrameDeltaSeconds);
                 s_SimTime += dt * Mathf.Max(settings.timeScale, 0.0f);
                 shouldDispatch = true;
             }
-            else
+            else if (!freezeForFrameDebugger)
             {
                 dt = AdvanceClockOncePerFrame(settings.timeScale, out shouldDispatch);
             }
-
-            int specHash = ComputeSpectrumHash(
-                resolution, cascadeCount, settings.spectrumSeed,
-                patchSizes, windDir, windSpeed,
-                settings.fetchKilometers, settings.waterDepthMeters,
-                settings.swell, settings.spreadBlend, settings.amplitudeScale);
-
-            bool needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
 
             bool dualEnabled = settings.enableDualSpectrumBlend;
             float dualBlend = dualEnabled ? Mathf.Clamp01(settings.secondaryBlend) : 0.0f;
             int seedB = settings.crossSeaEnergyPreserving ? (settings.spectrumSeed + 7919) : settings.spectrumSeed;
             Vector2 windDirB = AzimuthDegreesToDirXZ(settings.secondaryWindDirectionDegrees);
             float windSpeedB = Mathf.Max(settings.secondaryWindSpeed, 1.0f);
-            bool needRebuildH0B = false;
+
+            int specHash = s_LastSpectrumHash;
+            bool needRebuildH0 = false;
             int specHashB = s_LastSpectrumHashB;
-            if (dualEnabled)
+            bool needRebuildH0B = false;
+
+            if (!freezeForFrameDebugger)
             {
-                EnsureSecondaryH0Texture(resolution, cascadeCount);
-                specHashB = ComputeSpectrumHash(
-                    resolution, cascadeCount, seedB,
-                    patchSizes, windDirB, windSpeedB,
-                    settings.secondaryFetchKilometers, settings.waterDepthMeters,
-                    settings.secondarySwell, settings.secondarySpreadBlend, settings.secondaryAmplitudeScale);
-                needRebuildH0B = !s_HasValidH0B || specHashB != s_LastSpectrumHashB;
+                specHash = ComputeSpectrumHash(
+                    resolution, cascadeCount, settings.spectrumSeed,
+                    patchSizes, windDir, windSpeed,
+                    settings.fetchKilometers, settings.waterDepthMeters,
+                    settings.swell, settings.spreadBlend, settings.amplitudeScale);
+
+                needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
+
+                if (dualEnabled)
+                {
+                    EnsureSecondaryH0Texture(resolution, cascadeCount);
+                    specHashB = ComputeSpectrumHash(
+                        resolution, cascadeCount, seedB,
+                        patchSizes, windDirB, windSpeedB,
+                        settings.secondaryFetchKilometers, settings.waterDepthMeters,
+                        settings.secondarySwell, settings.secondarySpreadBlend, settings.secondaryAmplitudeScale);
+                    needRebuildH0B = !s_HasValidH0B || specHashB != s_LastSpectrumHashB;
+                }
             }
 
             float effectiveWindSpeed = Mathf.Lerp(windSpeed, windSpeedB, dualBlend);
@@ -495,6 +516,7 @@ namespace VividRP.Runtime
             preGraphCmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
             preGraphCmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
             preGraphCmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
+            preGraphCmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
             preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
                 effectiveChoppiness,
@@ -803,27 +825,34 @@ namespace VividRP.Runtime
             patchSizes.z = Mathf.Max(patchSizes.z, 4.0f);
             patchSizes.w = Mathf.Max(patchSizes.w, 1.2f);
 
+            bool freezeForFrameDebugger = !overrideDeltaTime.HasValue && IsFrameDebuggerFrozen;
+
             // Advance monotonic simulation clock once per rendered frame (works in Play Mode & Edit Mode)
-            float dt;
-            bool shouldDispatch;
+            float dt = 0.0f;
+            bool shouldDispatch = false;
             if (overrideDeltaTime.HasValue)
             {
                 dt = Mathf.Clamp(overrideDeltaTime.Value, 0.0f, MaxFrameDeltaSeconds);
                 s_SimTime += dt * Mathf.Max(settings.timeScale, 0.0f);
                 shouldDispatch = true;
             }
-            else
+            else if (!freezeForFrameDebugger)
             {
                 dt = AdvanceClockOncePerFrame(settings.timeScale, out shouldDispatch);
             }
 
-            int specHash = ComputeSpectrumHash(
-                resolution, cascadeCount, settings.spectrumSeed,
-                patchSizes, windDir, windSpeed,
-                settings.fetchKilometers, settings.waterDepthMeters,
-                settings.swell, settings.spreadBlend, settings.amplitudeScale);
+            int specHash = s_LastSpectrumHash;
+            bool needRebuildH0 = false;
+            if (!freezeForFrameDebugger)
+            {
+                specHash = ComputeSpectrumHash(
+                    resolution, cascadeCount, settings.spectrumSeed,
+                    patchSizes, windDir, windSpeed,
+                    settings.fetchKilometers, settings.waterDepthMeters,
+                    settings.swell, settings.spreadBlend, settings.amplitudeScale);
 
-            bool needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
+                needRebuildH0 = !s_HasValidH0 || specHash != s_LastSpectrumHash;
+            }
 
             ComputeEffectiveStormState(settings, windSpeed, out float stormIntensity, out float effectiveDecayRate);
 
@@ -931,6 +960,7 @@ namespace VividRP.Runtime
             cmd.SetGlobalTexture(GlobalDisplacementArrayId, s_DisplacementArray);
             cmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
             cmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
+            cmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
             cmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             cmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
                 settings.choppiness,
@@ -966,6 +996,7 @@ namespace VividRP.Runtime
         private static void PublishInactive(CommandBuffer cmd)
         {
             s_IsActiveThisFrame = false;
+            cmd.SetGlobalFloat(GlobalSimTimeId, 0.0f);
             cmd.SetGlobalVector(GlobalStormParamsId, Vector4.zero);
             cmd.SetGlobalVector(GlobalSwellShelterId, Vector4.zero);
             if (s_KeywordInitialized)

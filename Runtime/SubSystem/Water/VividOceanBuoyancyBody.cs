@@ -460,34 +460,37 @@ namespace VividRP.Runtime
             }
 
             ref WakeTrailNode head = ref m_WakeRing[m_WakeHeadIndex];
-            float dx = hullXZ.x - head.WorldX;
-            float dz = hullXZ.z - head.WorldZ;
-            float dist = Mathf.Sqrt(dx * dx + dz * dz);
             float spacing = Mathf.Max(wakeNodeSpacingMeters, 0.8f);
-
-            if (dist >= spacing)
+            if (m_WakeCount >= 2)
             {
-                m_TotalArcTraveled += dist;
-                PushWakeNode(hullXZ.x, hullXZ.z, fwdXZ.x, fwdXZ.z, speedMps, 0.0f, m_TotalArcTraveled);
-            }
-            else if (m_WakeCount >= 2)
-            {
-                // Keep the head breadcrumb smoothly anchored to live hull position with exact monotonic arc length
+                // The head follows the hull every frame. Only the preceding fixed node
+                // can measure accumulated travel when a frame covers less than spacing.
                 int prevIdx = (m_WakeHeadIndex - 1 + MaxTrailCapacity) % MaxTrailCapacity;
-                float prevArc = m_WakeRing[prevIdx].CumulativeArcMeters;
-                float pdx = hullXZ.x - m_WakeRing[prevIdx].WorldX;
-                float pdz = hullXZ.z - m_WakeRing[prevIdx].WorldZ;
-                float segDist = Mathf.Sqrt(pdx * pdx + pdz * pdz);
-
-                head.WorldX = hullXZ.x;
-                head.WorldZ = hullXZ.z;
-                head.FwdX = fwdXZ.x;
-                head.FwdZ = fwdXZ.z;
-                head.SpeedMps = speedMps;
-                head.AgeSeconds = 0.0f;
-                head.CumulativeArcMeters = prevArc + segDist;
-                m_TotalArcTraveled = head.CumulativeArcMeters;
+                ref WakeTrailNode anchor = ref m_WakeRing[prevIdx];
+                float dx = hullXZ.x - anchor.WorldX;
+                float dz = hullXZ.z - anchor.WorldZ;
+                float segmentSq = dx * dx + dz * dz;
+                if (segmentSq < spacing * spacing)
+                {
+                    head.WorldX = hullXZ.x;
+                    head.WorldZ = hullXZ.z;
+                    head.FwdX = fwdXZ.x;
+                    head.FwdZ = fwdXZ.z;
+                    head.SpeedMps = speedMps;
+                    head.AgeSeconds = 0.0f;
+                    head.CumulativeArcMeters = anchor.CumulativeArcMeters + Mathf.Sqrt(segmentSq);
+                    m_TotalArcTraveled = head.CumulativeArcMeters;
+                    return;
+                }
             }
+
+            float stepX = hullXZ.x - head.WorldX;
+            float stepZ = hullXZ.z - head.WorldZ;
+            float stepSq = stepX * stepX + stepZ * stepZ;
+            if (stepSq <= 1e-8f)
+                return;
+            m_TotalArcTraveled += Mathf.Sqrt(stepSq);
+            PushWakeNode(hullXZ.x, hullXZ.z, fwdXZ.x, fwdXZ.z, speedMps, 0.0f, m_TotalArcTraveled);
         }
 
         internal int CopyWakeNodesToScratch(

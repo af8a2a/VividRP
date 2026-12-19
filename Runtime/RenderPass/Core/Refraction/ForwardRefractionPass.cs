@@ -195,6 +195,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_VsmWorldShadowPrepared;
         private TextureHandle m_VsmWorldPoolHandle;
         private Camera m_ActiveCamera;
+        private bool m_SandMoisturePrepared;
+        private bool m_ShoreFoamPrepared;
 
         public ForwardRefractionPass()
         {
@@ -302,6 +304,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (VividOceanSystem.SlopeMomentsRTHandle != null)
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.SlopeMomentsRTHandle, AccessFlags.Read);
             }
+
+            VividOceanShoreFieldSystem.PrepareShoreHistory(this, out m_SandMoisturePrepared, out m_ShoreFoamPrepared);
 
             // Declare RenderGraph read dependency on world-space directional VSM shadow pool & page table
             // so ocean surfaces sample accurate hull/cliff/bridge shadows at 3D water positionWS (0 seabed-depth acne!)
@@ -447,6 +451,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     nativeCmd.SetGlobalVectorArray(GlobalSdfScrollId, m_GlobalSdfFrameData.Scroll);
                 }
                 nativeCmd.SetKeyword(in s_OceanGlobalSdfShoreKeyword, hasGlobalSdf);
+
+                VividOceanShoreFieldSystem.UpdateShoreHistory(nativeCmd, m_SandMoisturePrepared, m_ShoreFoamPrepared);
 
                 // Draw onto existing SceneColor + Depth (preserve opaque background and depth!)
                 CoreUtils.SetRenderTarget(

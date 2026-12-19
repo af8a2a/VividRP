@@ -96,6 +96,22 @@ Shader "VividRP/Material/Water/Ocean"
         _StormFoamIntensity ("Storm Giant-Wave Foam Boost", Range(0.0, 1.5)) = 0.0
         _StormCrestJadeGlow ("Storm Thin-Crest Jade Glow", Range(0.0, 2.0)) = 1.0
 
+        [Header(Reef Foam Dynamics and Rock Runoff Tuning)]
+        _ReefFoamBaseDecay ("Reef Foam Base Decay (1/s)", Range(0.05, 1.5)) = 0.25
+        _ReefFoamBoilCollapse ("Reef Foam Thick Boil Collapse (1/s)", Range(0.0, 3.0)) = 0.92
+        _ReefFoamDistanceFade ("Reef Foam Wake Distance Decay (1/s)", Range(0.0, 1.5)) = 0.38
+        _ReefFoamFootDecay ("Reef Foam Windward Foot Extra Decay (1/s)", Range(0.0, 1.5)) = 0.11
+        _ReefFoamImpactRate ("Reef Foam Crest Impact Birth Rate", Range(1.0, 40.0)) = 20.0
+        _ReefFoamRippleSuppress ("Reef Foam Small-Wave Suppression", Range(0.0, 1.0)) = 0.65
+        _ReefFoamDriftScale ("Reef Foam Mean Drift Speed Scale", Range(0.0, 3.0)) = 1.0
+        _ReefFoamOrbitalScale ("Reef Foam FFT Orbital Slosh Scale", Range(0.0, 2.0)) = 1.0
+        _ReefFoamDensityGamma ("Reef Foam Peak/Trough Density Gamma", Range(0.35, 1.5)) = 0.62
+        _ReefFoamTroughMinOpacity ("Reef Foam Thin-Lace Min Opacity", Range(0.05, 0.85)) = 0.38
+        _ReefFoamSplashReach ("Rock Runoff Splashback Reach (m)", Range(0.15, 1.5)) = 0.68
+        _ReefFoamSplashStrength ("Rock Runoff Splashback Strength", Range(0.0, 2.0)) = 1.0
+        _RockRunoffFoamDecayScale ("Rock Surface Foam Decay Speed", Range(0.25, 3.0)) = 1.0
+        _RockRunoffFoamCoverage ("Rock Surface Foam Coverage Scale", Range(0.0, 2.0)) = 1.0
+
         [Header(Debug)]
         [Enum(Final, 0, WaterDepth, 1, WorldNormal, 2, WaveCrestSSS, 3, FoamAndJacobian, 4, SpecularAA, 5, ReflectionOnly, 6, WaveHeight, 7, WorldShadowAndLEADR, 8)]
         _DebugMode ("Debug View Mode", Float) = 0.0
@@ -200,6 +216,20 @@ Shader "VividRP/Material/Water/Ocean"
                 float _LocalWakeScale;
                 float _StormFoamIntensity;
                 float _StormCrestJadeGlow;
+                float _ReefFoamBaseDecay;
+                float _ReefFoamBoilCollapse;
+                float _ReefFoamDistanceFade;
+                float _ReefFoamFootDecay;
+                float _ReefFoamImpactRate;
+                float _ReefFoamRippleSuppress;
+                float _ReefFoamDriftScale;
+                float _ReefFoamOrbitalScale;
+                float _ReefFoamDensityGamma;
+                float _ReefFoamTroughMinOpacity;
+                float _ReefFoamSplashReach;
+                float _ReefFoamSplashStrength;
+                float _RockRunoffFoamDecayScale;
+                float _RockRunoffFoamCoverage;
                 float _DebugMode;
                 float _ShoreFoamHeight;
             CBUFFER_END
@@ -703,7 +733,7 @@ Shader "VividRP/Material/Water/Ocean"
                 float simDensity = smoothstep(0.07f, 0.58f, simFoam) * simVeinMask * (0.62f + 0.38f * pockMask.a);
 
                 float energyEnvelope = saturate(max(activeStrength * foamDrive, strength * simPresence));
-                float density = saturate(max(streamDensity, simDensity * 0.92f) * energyEnvelope);
+                float density = saturate(max(streamDensity, simDensity * 0.92f) * energyEnvelope * max(_RockRunoffFoamCoverage, 0.0f));
 
                 // Crisp threshold erosion (identical principle to OceanReefLace / EvaluateOceanShoreSurfMultiRamp!):
                 // High density -> dense frothy cellular clusters; low density -> crisp delicate lacy strands & flecks
@@ -807,8 +837,9 @@ Shader "VividRP/Material/Water/Ocean"
                 float2 offset, velocity;
                 VividSampleOceanOrbitalMotion(xz, amplitude, offset, velocity);
                 float gain = OceanOrbitalShallowGain(depth);
-                offset *= gain;
-                velocity *= gain;
+                float orbitalScale = max(_ReefFoamOrbitalScale, 0.0f);
+                offset *= gain * orbitalScale;
+                velocity *= gain * orbitalScale;
                 flow.orbitalOffset = offset - normal * (wall * dot(offset, normal));
                 flow.orbitalVelocity = velocity - normal * (wall * dot(velocity, normal));
 
@@ -818,7 +849,7 @@ Shader "VividRP/Material/Water/Ocean"
                 #else
                     float seaWind = windSpeed;
                 #endif
-                float driftSpeed = clamp(0.03f * seaWind, 0.05f, 0.20f);
+                float driftSpeed = clamp(0.03f * seaWind, 0.05f, 0.20f) * max(_ReefFoamDriftScale, 0.0f);
 
                 // Keep gentle windward path deflection ahead of the rock, but suppress leeward
                 // pull-in so separated shoulder streams do not collapse into a closed ring.
@@ -2644,10 +2675,14 @@ Shader "VividRP/Material/Water/Ocean"
                 float2 laceXZ = xz - flow.orbitalOffset;
                 // The distance moment distinguishes fresh spray from the
                 // same density spread into thin fragments in sheltered water.
-                float spent = smoothstep(1.2f, 7.2f, mass.y / mass.x);
+                // Keep outer amplification restrained so diluted perimeter traces
+                // fade out smoothly instead of popping back into view far from the rock.
+                float spent = smoothstep(1.0f, 5.5f, mass.y / mass.x);
                 float shelter = smoothstep(0.02f, 0.26f, paths.z);
-                float visibility = mass.x * (1.0f + spent * (0.90f + 1.85f * shelter));
-                float density = saturate(sqrt(visibility) * 1.16f);
+                float visibility = mass.x * (1.0f + spent * (0.28f + 0.45f * shelter));
+                // Proportional density curve preserves peak-vs-trough contrast so energetic crests
+                // stay bold white while calm-trough residual foam renders as sparse translucent lace.
+                float density = saturate(pow(max(saturate(visibility), 1e-5f), max(_ReefFoamDensityGamma, 0.1f)) * 1.24f);
                 const float traceRate = 0.72f;
                 float clock = time * traceRate;
                 float2 phase = frac(clock + float2(0.0f, 0.5f));
@@ -2660,9 +2695,10 @@ Shader "VividRP/Material/Water/Ocean"
                 float blend = smoothstep(0.12f, 0.88f, abs(phase.x * 2.0f - 1.0f));
                 float2 mask = lerp(a, b, blend);
                 float pattern = 0.56f + (mask.x - 0.56f) * rsqrt(1.0f - 2.0f * blend * (1.0f - blend));
-                float cut = lerp(0.716f, 0.47f, density) + 0.067f * spent;
+                float cut = lerp(0.722f, 0.47f, density) + 0.080f * spent;
                 float flakes = smoothstep(cut, cut + 0.16f, pattern);
-                float foam = flakes * smoothstep(0.015f, 0.13f, visibility) * lerp(0.61f, 0.95f, density);
+                float foam = flakes * smoothstep(0.025f, 0.14f, visibility)
+                    * lerp(saturate(_ReefFoamTroughMinOpacity), 0.98f, smoothstep(0.08f, 0.78f, density));
                 foam *= weight * (1.0f - 0.30f * spent) * (1.0f - smoothstep(95.0f, 200.0f, camDist));
                 surf.surfaceFoam = max(surf.surfaceFoam, foam);
                 surf.foamThickness = max(surf.foamThickness, foam * (0.20f + 0.48f * density * (1.0f - 0.52f * spent)));
@@ -4274,7 +4310,7 @@ Shader "VividRP/Material/Water/Ocean"
                     foam = max(foam, saturate(foam + cascade * stepDt * 0.72f));
 
                     float waterDecay = lerp(0.68f, 0.28f, smoothstep(0.07f, 0.62f, water));
-                    float foamDecay = lerp(0.95f, 0.45f, smoothstep(0.09f, 0.62f, foam));
+                    float foamDecay = lerp(0.95f, 0.45f, smoothstep(0.09f, 0.62f, foam)) * max(_RockRunoffFoamDecayScale, 0.1f);
                     water *= exp2(-stepDt * waterDecay);
                     foam *= exp2(-stepDt * foamDecay);
                 }
@@ -4365,11 +4401,10 @@ Shader "VividRP/Material/Water/Ocean"
                 OceanReefFoamFlow flow = OceanEvaluateReefFoamFlow(xz, wind, windSpeed, n, field.x, field.y, paths, time);
                 float stepTime = min(dt, 0.15f);
                 float2 travel = (flow.drift + flow.orbitalVelocity) * stepTime;
-                // Keep semi-Lagrangian backtrace outside the dry rock interior so gentle
-                // windward backwash never pulls zero-filled rock texels into a blank moat.
-                float maxBackToWall = max(field.x - 0.12f, 0.0f);
-                float inwardBack = max(0.0f, dot(travel, n) - maxBackToWall);
-                float2 prev = OceanPreviousFoam(xz - (travel - n * inwardBack)).ga;
+                // Wall non-penetration in OceanEvaluateReefFoamFlow already zeroes normal velocity
+                // at the solid face; do not clamp backtrace onto a fixed boundary ring (which
+                // self-clones and extrudes phantom foam sheets seaward during wave troughs).
+                float2 prev = OceanPreviousFoam(xz - travel).ga;
 
                 // The same contact pulse lifts the water and feeds the mobile
                 // history. Noise breaks the crest up, but never creates a crest.
@@ -4382,12 +4417,21 @@ Shader "VividRP/Material/Water/Ocean"
                 }
 
                 float distanceM = prev.y / max(prev.x, 1e-4f);
-                float loss = 0.18f + 0.34f * smoothstep(3.2f, 8.2f, distanceM);
+                // Two-stage bubble degassing: dense entrained whitewater (high prev.x) collapses
+                // rapidly via buoyant bursting right after crest passage, while thin surface lace
+                // clears cleanly within the calm trough before the next swell arrives.
+                float loss = max(_ReefFoamBaseDecay, 0.01f)
+                    + max(_ReefFoamBoilCollapse, 0.0f) * prev.x * prev.x
+                    + max(_ReefFoamDistanceFade, 0.0f) * smoothstep(1.9f, 5.2f, distanceM);
                 // Mild windward refresh between wave sets without hollowing out a rock-foot moat.
                 float foot = smoothstep(0.15f, 0.85f, dot(-n, wind)) * (1.0f - smoothstep(0.25f, 1.05f, field.x));
-                loss += 0.08f * foot;
+                loss += max(_ReefFoamFootDecay, 0.0f) * foot;
                 float remaining = prev.x * exp2(-dt * loss);
-                float born = (1.0f - remaining) * (1.0f - exp2(-stepTime * 11.0f * source));
+                // Non-linear impact response: energetic crests boil immediately while small trough
+                // ripples do not refill a heavy foam blanket.
+                float rippleSuppress = saturate(_ReefFoamRippleSuppress);
+                float impactCurve = lerp(1.0f - rippleSuppress, 1.0f + 0.7692308f * rippleSuppress, saturate(source));
+                float born = (1.0f - remaining) * (1.0f - exp2(-stepTime * max(_ReefFoamImpactRate, 0.0f) * source * impactCurve));
                 // Only the drift carries foam away from its source. The orbital excursion
                 // returns with every wave and must not age the foam.
                 return float2(remaining + born, remaining * (distanceM + length(flow.drift) * stepTime));
@@ -4444,19 +4488,21 @@ Shader "VividRP/Material/Water/Ocean"
                     float drain = max(previous.x - rock.x, 0.0f) / max(dt, 1e-4f);
 
                     float2 nShore = field.zw * rsqrt(max(dot(field.zw, field.zw), 1e-5f));
-                    float rrW0, rrW1, rrW2;
+                    float splashReach = max(_ReefFoamSplashReach, 0.15f);
+                    float probeDist = 0.45f * clamp(splashReach / 0.68f, 0.5f, 1.5f);
+                    float rrW0, rrW1;
                     float4 rr0 = OceanSampleRockRunoffField(xz, rrW0);
-                    float4 rr1 = OceanSampleRockRunoffField(xz - nShore * 0.65f, rrW1);
-                    float4 rr2 = OceanSampleRockRunoffField(xz - nShore * 1.30f, rrW2);
-                    float rrWater = max(rr0.r * rrW0, max(rr1.r * rrW1 * 0.88f, rr2.r * rrW2 * 0.68f));
-                    float rrFoam = max(rr0.g * rrW0, max(rr1.g * rrW1 * 0.88f, rr2.g * rrW2 * 0.68f));
+                    float4 rr1 = OceanSampleRockRunoffField(xz - nShore * probeDist, rrW1);
+                    float rrWater = max(rr0.r * rrW0, rr1.r * rrW1 * 0.80f);
+                    float rrFoam = max(rr0.g * rrW0, rr1.g * rrW1 * 0.80f);
                     float2 rrVel = (rr0.r >= rr1.r) ? rr0.ba : rr1.ba;
-                    float rrOutward = saturate(dot(rrVel, nShore) * 0.34f + length(rrVel) * 0.16f);
-                    float splashProx = 1.0f - smoothstep(0.45f, 2.25f, field.x);
-                    // Balanced closed-loop splashback: natural lacy foam bloom around leeward & flank runoff chutes
-                    // without overwhelming clear turquoise caustics around the reef perimeter.
-                    float rockSplashSupply = saturate(rrWater * (0.42f + 0.58f * rrOutward) * 0.46f + rrFoam * 0.48f)
-                        * splashProx * saturate(_RockCrashWashIntensity);
+                    // Only inject splashback right at the waterline (<= _ReefFoamSplashReach) where runoff is
+                    // actively pouring outward off the rock into the sea — never teleport foam
+                    // 2m out into open water on wave impact!
+                    float rrOutward = smoothstep(0.18f, 1.45f, dot(rrVel, nShore));
+                    float splashProx = 1.0f - smoothstep(0.08f, splashReach, field.x);
+                    float rockSplashSupply = saturate(rrWater * 0.38f + rrFoam * 0.44f)
+                        * rrOutward * splashProx * saturate(_RockCrashWashIntensity) * max(_ReefFoamSplashStrength, 0.0f);
 
                     float supply = roller.reefContact.y
                         + 0.16f * drain * smoothstep(0.055f, 0.22f, previous.x) * saturate(_RockCrashWashIntensity)

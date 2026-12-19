@@ -91,11 +91,14 @@ namespace VividRP.Runtime
         private static readonly int GlobalSwellShelterId = Shader.PropertyToID("_VividOceanSwellShelter");
         private static readonly int GlobalStormParamsId = Shader.PropertyToID("_VividOceanStormParams");
         private static readonly int GlobalSimTimeId = Shader.PropertyToID("_VividOceanSimTime");
+        private static readonly int GlobalWhitecapMaskMapId = Shader.PropertyToID("_VividOceanWhitecapMaskMap");
 
         private static ComputeShader s_Compute;
+        private static Texture2D s_WhitecapMaskTexture;
         private static int s_InitKernel = -1;
         private static int s_EvolveKernel = -1;
         private static int s_FftHorizKernel = -1;
+        private static int s_DiffuseFoamKernel = -1;
         private static int s_FftVertKernel = -1;
         private static int s_BuoyancyKernel = -1;
         private static int s_DownsampleMipsKernel = -1;
@@ -154,6 +157,7 @@ namespace VividRP.Runtime
             public int InitKernel;
             public int EvolveKernel;
             public int FftHorizKernel;
+            public int DiffuseFoamKernel;
             public int FftVertKernel;
             public int BuoyancyKernel;
             public int DownsampleMipsKernel;
@@ -239,7 +243,7 @@ namespace VividRP.Runtime
         private static readonly int[] s_ProbeParamsScratch = new int[4];
 
         public static bool IsReady =>
-            s_Compute != null && s_InitKernel >= 0 && s_EvolveKernel >= 0 && s_FftHorizKernel >= 0 && s_FftVertKernel >= 0;
+            s_Compute != null && s_InitKernel >= 0 && s_EvolveKernel >= 0 && s_FftHorizKernel >= 0 && s_DiffuseFoamKernel >= 0 && s_FftVertKernel >= 0;
 
         public static bool IsActive => s_IsActiveThisFrame && IsReady && s_DisplacementArray != null && s_DerivativesArray != null && s_SlopeMomentsArray != null;
         internal static bool IsFrameDebuggerFrozen
@@ -284,11 +288,13 @@ namespace VividRP.Runtime
                 return;
 
             s_Compute = VividOceanResources.ResolveOceanFftSpectrumCompute();
+            s_WhitecapMaskTexture = VividOceanResources.ResolveOceanWhitecapMaskTexture();
             if (s_Compute != null)
             {
                 s_InitKernel = s_Compute.HasKernel("BuildInitialSpectrumCS") ? s_Compute.FindKernel("BuildInitialSpectrumCS") : -1;
                 s_EvolveKernel = s_Compute.HasKernel("TimeEvolveSpectrumCS") ? s_Compute.FindKernel("TimeEvolveSpectrumCS") : -1;
                 s_FftHorizKernel = s_Compute.HasKernel("StockhamFftHorizontalCS") ? s_Compute.FindKernel("StockhamFftHorizontalCS") : -1;
+                s_DiffuseFoamKernel = s_Compute.HasKernel("DiffuseOceanFoamCS") ? s_Compute.FindKernel("DiffuseOceanFoamCS") : -1;
                 s_FftVertKernel = s_Compute.HasKernel("StockhamFftVerticalCS") ? s_Compute.FindKernel("StockhamFftVerticalCS") : -1;
                 s_BuoyancyKernel = s_Compute.HasKernel("SampleBuoyancyProbesCS") ? s_Compute.FindKernel("SampleBuoyancyProbesCS") : -1;
                 s_DownsampleMipsKernel = s_Compute.HasKernel("DownsampleOceanMipsCS") ? s_Compute.FindKernel("DownsampleOceanMipsCS") : -1;
@@ -315,9 +321,11 @@ namespace VividRP.Runtime
                 Shader.DisableKeyword(s_FftKeyword);
 
             s_Compute = null;
+            s_WhitecapMaskTexture = null;
             s_InitKernel = -1;
             s_EvolveKernel = -1;
             s_FftHorizKernel = -1;
+            s_DiffuseFoamKernel = -1;
             s_FftVertKernel = -1;
             s_BuoyancyKernel = -1;
             s_DownsampleMipsKernel = -1;
@@ -506,7 +514,7 @@ namespace VividRP.Runtime
                     SpectrumParamsB = new Vector4(settings.waterDepthMeters, settings.secondarySwell, settings.secondarySpreadBlend, settings.secondaryAmplitudeScale),
                     TimeParams = new Vector4(s_SimTime, dt, effectiveChoppiness, effectiveFoamBias),
                     FoamParams = new Vector4(effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity),
-                    BlendParams = new Vector4(dualBlend, settings.crossSeaEnergyPreserving ? 1.0f : 0.0f, invOrbitalStep, 0.0f)
+                    BlendParams = new Vector4(dualBlend, settings.crossSeaEnergyPreserving ? 1.0f : 0.0f, invOrbitalStep, Mathf.Max(settings.foamDissipationSpeed, 0.0f) * 18.0f)
                 };
                 s_HasPendingGraphJob = true;
 
@@ -530,6 +538,7 @@ namespace VividRP.Runtime
             preGraphCmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
             preGraphCmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
             preGraphCmd.SetGlobalTexture(GlobalOrbitalArrayId, s_OrbitalArray);
+            preGraphCmd.SetGlobalTexture(GlobalWhitecapMaskMapId, ResolveWhitecapMaskOrFallback());
             preGraphCmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
             preGraphCmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             preGraphCmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
@@ -607,6 +616,7 @@ namespace VividRP.Runtime
             passData.InitKernel = s_InitKernel;
             passData.EvolveKernel = s_EvolveKernel;
             passData.FftHorizKernel = s_FftHorizKernel;
+            passData.DiffuseFoamKernel = s_DiffuseFoamKernel;
             passData.FftVertKernel = s_FftVertKernel;
             passData.BuoyancyKernel = s_BuoyancyKernel;
             passData.DownsampleMipsKernel = s_DownsampleMipsKernel;
@@ -729,9 +739,16 @@ namespace VividRP.Runtime
             cmd.SetComputeTextureParam(cs, data.FftHorizKernel, TempBId, data.TempB);
             cmd.DispatchCompute(cs, data.FftHorizKernel, 1, job.Resolution, job.CascadeCount);
 
-            // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam + LEADR moments (mip 0)
+            // 2b. Zero-VRAM periodic 9-tap downwind-biased spatial foam diffusion (reuses dead SpectrumA)
+            cmd.SetComputeVectorParam(cs, WindParamsId, Vector4.Lerp(job.WindParams, job.WindParamsB, job.BlendParams.x));
+            cmd.SetComputeTextureParam(cs, data.DiffuseFoamKernel, DisplacementOutId, data.DisplacementArray, 0);
+            cmd.SetComputeTextureParam(cs, data.DiffuseFoamKernel, SpectrumAId, data.SpectrumA);
+            cmd.DispatchCompute(cs, data.DiffuseFoamKernel, job.Groups8, job.Groups8, job.CascadeCount);
+
+            // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + diffused temporal foam + LEADR moments (mip 0)
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, TempAId, data.TempA);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, TempBId, data.TempB);
+            cmd.SetComputeTextureParam(cs, data.FftVertKernel, SpectrumAId, data.SpectrumA);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, DisplacementOutId, data.DisplacementArray, 0);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, DerivativesOutId, data.DerivativesArray, 0);
             cmd.SetComputeTextureParam(cs, data.FftVertKernel, SlopeMomentsOutId, data.SlopeMomentsArray, 0);
@@ -912,7 +929,7 @@ namespace VividRP.Runtime
                     cmd.SetComputeVectorParam(s_Compute, FoamParamsId, new Vector4(
                         effectiveDecayRate, 1.0f, s_HasValidFoamHistory ? 0.0f : 1.0f, stormIntensity));
                     cmd.SetComputeVectorParam(s_Compute, BlendParamsId, new Vector4(
-                        0.0f, 0.0f, ConsumeOrbitalStep(needRebuildH0), 0.0f));
+                        0.0f, 0.0f, ConsumeOrbitalStep(needRebuildH0), Mathf.Max(settings.foamDissipationSpeed, 0.0f) * 18.0f));
 
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumId, s_H0Spectrum);
                     cmd.SetComputeTextureParam(s_Compute, s_EvolveKernel, H0SpectrumBId, s_H0Spectrum);
@@ -927,9 +944,15 @@ namespace VividRP.Runtime
                     cmd.SetComputeTextureParam(s_Compute, s_FftHorizKernel, TempBId, s_TempB);
                     cmd.DispatchCompute(s_Compute, s_FftHorizKernel, 1, resolution, cascadeCount);
 
-                    // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + temporal foam + LEADR moments
+                    // 2b. Zero-VRAM periodic 9-tap downwind-biased spatial foam diffusion (reuses dead SpectrumA)
+                    cmd.SetComputeTextureParam(s_Compute, s_DiffuseFoamKernel, DisplacementOutId, s_DisplacementArray, 0);
+                    cmd.SetComputeTextureParam(s_Compute, s_DiffuseFoamKernel, SpectrumAId, s_SpectrumA);
+                    cmd.DispatchCompute(s_Compute, s_DiffuseFoamKernel, groups8, groups8, cascadeCount);
+
+                    // 3. Full in-LDS Stockham radix-2 Vertical IFFT + sign shift + Jacobian + diffused temporal foam + LEADR moments
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, TempAId, s_TempA);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, TempBId, s_TempB);
+                    cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, SpectrumAId, s_SpectrumA);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DisplacementOutId, s_DisplacementArray, 0);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, DerivativesOutId, s_DerivativesArray, 0);
                     cmd.SetComputeTextureParam(s_Compute, s_FftVertKernel, SlopeMomentsOutId, s_SlopeMomentsArray, 0);
@@ -982,6 +1005,7 @@ namespace VividRP.Runtime
             cmd.SetGlobalTexture(GlobalDerivativesArrayId, s_DerivativesArray);
             cmd.SetGlobalTexture(GlobalSlopeMomentsArrayId, s_SlopeMomentsArray);
             cmd.SetGlobalTexture(GlobalOrbitalArrayId, s_OrbitalArray);
+            cmd.SetGlobalTexture(GlobalWhitecapMaskMapId, ResolveWhitecapMaskOrFallback());
             cmd.SetGlobalFloat(GlobalSimTimeId, s_SimTime);
             cmd.SetGlobalVector(GlobalCascadePatchSizesId, patchSizes);
             cmd.SetGlobalVector(GlobalCascadeParamsId, new Vector4(
@@ -1015,9 +1039,17 @@ namespace VividRP.Runtime
                 stormBlend);
         }
 
+        private static Texture2D ResolveWhitecapMaskOrFallback()
+        {
+            if (s_WhitecapMaskTexture == null)
+                s_WhitecapMaskTexture = VividOceanResources.ResolveOceanWhitecapMaskTexture();
+            return s_WhitecapMaskTexture != null ? s_WhitecapMaskTexture : Texture2D.whiteTexture;
+        }
+
         private static void PublishInactive(CommandBuffer cmd)
         {
             s_IsActiveThisFrame = false;
+            cmd.SetGlobalTexture(GlobalWhitecapMaskMapId, ResolveWhitecapMaskOrFallback());
             cmd.SetGlobalFloat(GlobalSimTimeId, 0.0f);
             cmd.SetGlobalVector(GlobalStormParamsId, Vector4.zero);
             cmd.SetGlobalVector(GlobalSwellShelterId, Vector4.zero);

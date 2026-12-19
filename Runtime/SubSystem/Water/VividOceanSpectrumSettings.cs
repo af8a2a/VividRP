@@ -88,6 +88,10 @@ namespace VividRP.Runtime
         [Tooltip("Exponential temporal decay rate (1/s) for persistent breaking whitecap foam trails.")]
         public float foamDecayRate = 0.85f;
 
+        [Range(0.0f, 3.0f)]
+        [Tooltip("Spatial diffusion speed spreading persistent FFT breaking foam into downwind trailing plumes inside DiffuseOceanFoamCS (0 disables spatial blur).")]
+        public float foamDissipationSpeed = 0.65f;
+
         [Range(0.0f, 2.5f)]
         [Tooltip("Multiplier applied to FFT temporal foam output in Ocean.shader.")]
         public float foamScale = 1.0f;
@@ -164,7 +168,7 @@ namespace VividRP.Runtime
 
         [Range(-0.5f, 1.0f)]
         [Tooltip("Secondary sea state Jacobian whitecap threshold.")]
-        public float secondaryFoamBias = 0.08f;
+        public float secondaryFoamBias = 0.58f;
 
         [Range(0.0f, 1.5f)]
         [Tooltip("Secondary sea state storm giant-wave braided foam intensity.")]
@@ -339,10 +343,11 @@ namespace VividRP.Runtime
             swell = 0.62f;
             spreadBlend = 0.68f;
             amplitudeScale = 1.42f;
-            choppiness = 1.36f;
+            choppiness = 1.52f;
             timeScale = 1.08f;
-            foamBias = 0.12f;
-            foamDecayRate = 0.36f;
+            foamBias = 0.62f;
+            foamDecayRate = 0.32f;
+            foamDissipationSpeed = 0.85f;
             foamScale = 1.05f;
             stormIntensity = 1.0f;
             stormFoamDecayRate = 0.28f;

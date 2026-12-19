@@ -23,6 +23,9 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/Water/OceanShoreFieldJfa.compute")]
         public ComputeShader OceanShoreFieldJfaCompute;
 
+        [VividResourcePath("Texture/Water/OceanWhitecapMask_1024.png")]
+        public Texture2D OceanWhitecapMaskTexture;
+
         internal static ComputeShader ResolveOceanFftSpectrumCompute()
         {
             return PipelineResourceManager.Get<VividOceanResources>()?.OceanFftSpectrumCompute;
@@ -54,6 +57,11 @@ namespace VividRP.Runtime
         internal static ComputeShader ResolveOceanShoreFieldJfaCompute()
         {
             return PipelineResourceManager.Get<VividOceanResources>()?.OceanShoreFieldJfaCompute;
+        }
+
+        internal static Texture2D ResolveOceanWhitecapMaskTexture()
+        {
+            return PipelineResourceManager.Get<VividOceanResources>()?.OceanWhitecapMaskTexture;
         }
     }
 }

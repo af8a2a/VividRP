@@ -8,15 +8,17 @@
 //                                  SpectrumA = (H0: Dy + i*dDy/dx,   H1: Dx + i*Dz)
 //                                  SpectrumB = (H2: dDy/dz + i*dDx/dx, H3: dDz/dz + i*dDx/dz)
 //   3. StockhamFftHorizontalCS : Full N-point (128 or 256) in-LDS Stockham radix-2 horizontal IFFT (1 dispatch).
-//   4. StockhamFftVerticalCS   : Full N-point (128 or 256) in-LDS Stockham radix-2 vertical IFFT, (-1)^(x+z)
-//                                center-shift, exact 2x2 Jacobian folding determinant + temporal foam persistence,
-//                                writing final _OceanDisplacementArray & _OceanDerivativesArray, plus the
-//                                surface orbital velocity (time-differenced horizontal displacement) in
-//                                _OceanOrbitalArray.
+//   4. DiffuseOceanFoamCS      : Zero-VRAM periodic 9-tap downwind-biased spatial diffusion of previous-frame
+//                                temporal foam (_OceanDisplacementArray.w) into dead _OceanSpectrumA.x.
+//   5. StockhamFftVerticalCS   : Full N-point (128 or 256) in-LDS Stockham radix-2 vertical IFFT, (-1)^(x+z)
+//                                center-shift, exact 2x2 Jacobian folding determinant + additive diffused foam
+//                                persistence, writing final _OceanDisplacementArray & _OceanDerivativesArray,
+//                                plus surface orbital velocity in _OceanOrbitalArray.
 
 #pragma kernel BuildInitialSpectrumCS
 #pragma kernel TimeEvolveSpectrumCS
 #pragma kernel StockhamFftHorizontalCS
+#pragma kernel DiffuseOceanFoamCS
 #pragma kernel StockhamFftVerticalCS
 #pragma kernel SampleBuoyancyProbesCS
 #pragma kernel DownsampleOceanMipsCS
@@ -64,7 +66,7 @@ float4 _OceanWindParams;          // (windDirX, windDirZ, windSpeed, fetchMeters
 float4 _OceanSpectrumParams;      // (waterDepth, swell, spreadBlend, amplitudeScale)
 float4 _OceanTimeParams;          // (simTime, deltaTime, choppiness, foamBias)
 float4 _OceanFoamParams;          // (foamDecayRate, foamAddScale, resetHistoryFlag, stormIntensity)
-float4 _OceanBlendParams;         // (dualSpectrumBlend01, energyPreservingCrossSeaFlag, 1 / simulated orbital step (0 resets), 0)
+float4 _OceanBlendParams;         // (dualSpectrumBlend01, energyPreservingCrossSeaFlag, 1 / simulated orbital step (0 resets), foamSpatialDiffusionRate)
 
 // ============================================================================
 // Helpers: Complex Math & Deterministic Box-Muller Gaussian PRNG
@@ -474,8 +476,79 @@ void StockhamFftHorizontalCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : S
 }
 
 // ============================================================================
+// Kernel 3b: DiffuseOceanFoamCS (Dispatch: ceil(N/8) x ceil(N/8) x cascadeCount)
+//   Runs after StockhamFftHorizontalCS (when _OceanSpectrumA is dead) and before
+//   StockhamFftVerticalCS overwrites _OceanDisplacementArray[mip0].w.
+//   Applies an unconditionally stable, frame-rate-independent periodic 9-tap
+//   downwind-biased spatial blur (0 B extra VRAM, 0 new RenderTextures).
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void DiffuseOceanFoamCS(uint3 id : SV_DispatchThreadID)
+{
+    uint N = _OceanFftGrid.x;
+    uint cascadeCount = _OceanFftGrid.z;
+    if (id.x >= N || id.y >= N || id.z >= cascadeCount)
+        return;
+
+    if (_OceanFoamParams.z > 0.5f)
+    {
+        _OceanSpectrumA[id] = 0.0f.xxxx;
+        return;
+    }
+
+    float center = _OceanDisplacementArray[id].w;
+    float diffusionRate = max(_OceanBlendParams.w, 0.0f);
+    float dt = clamp(_OceanTimeParams.y, 0.0f, 0.1f);
+    float blend = 1.0f - exp(-diffusionRate * dt);
+    if (blend <= 1e-5f)
+    {
+        _OceanSpectrumA[id] = float4(center, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    uint mask = N - 1u;
+    uint xm = (id.x + mask) & mask;
+    uint xp = (id.x + 1u) & mask;
+    uint ym = (id.y + mask) & mask;
+    uint yp = (id.y + 1u) & mask;
+    uint slice = id.z;
+
+    float windLen = length(_OceanWindParams.xy);
+    float2 upwind = (windLen > 1e-4f) ? (-_OceanWindParams.xy / windLen) : float2(-0.86f, -0.51f);
+    const float advBias = 0.42f;
+    const float invSqrt2 = 0.70710678f;
+
+    float wC  = 0.25f;
+    float wXp = 0.125f  * (1.0f + advBias * upwind.x);
+    float wXm = 0.125f  * (1.0f - advBias * upwind.x);
+    float wYp = 0.125f  * (1.0f + advBias * upwind.y);
+    float wYm = 0.125f  * (1.0f - advBias * upwind.y);
+    float wPP = 0.0625f * (1.0f + advBias * invSqrt2 * ( upwind.x + upwind.y));
+    float wMP = 0.0625f * (1.0f + advBias * invSqrt2 * (-upwind.x + upwind.y));
+    float wPM = 0.0625f * (1.0f + advBias * invSqrt2 * ( upwind.x - upwind.y));
+    float wMM = 0.0625f * (1.0f + advBias * invSqrt2 * (-upwind.x - upwind.y));
+
+    float sum =
+        center * wC +
+        _OceanDisplacementArray[uint3(xp, id.y, slice)].w * wXp +
+        _OceanDisplacementArray[uint3(xm, id.y, slice)].w * wXm +
+        _OceanDisplacementArray[uint3(id.x, yp, slice)].w * wYp +
+        _OceanDisplacementArray[uint3(id.x, ym, slice)].w * wYm +
+        _OceanDisplacementArray[uint3(xp, yp, slice)].w   * wPP +
+        _OceanDisplacementArray[uint3(xm, yp, slice)].w   * wMP +
+        _OceanDisplacementArray[uint3(xp, ym, slice)].w   * wPM +
+        _OceanDisplacementArray[uint3(xm, ym, slice)].w   * wMM;
+
+    float wSum = wC + wXp + wXm + wYp + wYm + wPP + wMP + wPM + wMM;
+    float blurred = sum * rcp(max(wSum, 1e-5f));
+    float diffused = lerp(center, blurred, blend);
+    _OceanSpectrumA[id] = float4(diffused, 0.0f, 0.0f, 0.0f);
+}
+
+// ============================================================================
 // Kernel 4: StockhamFftVerticalCS (Dispatch: N x 1 x cascadeCount)
-//   Completes 2D IFFT + (-1)^(x+z) sign shift + Jacobian + temporal foam
+//   Completes 2D IFFT + (-1)^(x+z) sign shift + Jacobian + diffused temporal foam
 // ============================================================================
 
 void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
@@ -511,7 +584,7 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
     float decay = exp(-decayRate * dt);
     float addScale = max(_OceanFoamParams.y, 0.0f);
 
-    float prevFoam = (_OceanFoamParams.z > 0.5f) ? 0.0f : _OceanDisplacementArray[coord].w;
+    float prevFoam = (_OceanFoamParams.z > 0.5f) ? 0.0f : _OceanSpectrumA[coord].x;
     float rawFold = max(foamBias - jacobian, 0.0f);
     float crestAmp = 0.60f + 0.80f * saturate((Dy - 0.25f) * 1.35f);
     float foldFoam = saturate(rawFold * (1.75f + 0.40f * stormIntensity) * crestAmp * addScale);
@@ -519,7 +592,11 @@ void StoreOceanTexel(uint3 coord, float4 valA, float4 valB)
     // Storm steep-crest injection (strictly restricted to high steep breaking peaks so troughs stay clean & dramatic!)
     float slopeMag = length(float2(dDyDx, dDyDz));
     float stormSteepBreak = stormIntensity * saturate((slopeMag - 0.78f) * 1.15f) * saturate((Dy - 0.65f) * 0.65f) * 0.45f;
-    float nextFoam = saturate(max(prevFoam * decay, max(foldFoam, stormSteepBreak)));
+    // Frame-rate-independent additive plume build-up on active breaking crests combined with spatially diffused wake persistence
+    float injectEnergy = max(foldFoam, stormSteepBreak);
+    float injectStep = 1.0f - exp(-6.5f * dt);
+    float accumulatedFoam = prevFoam * decay + injectEnergy * (injectStep * 1.55f);
+    float nextFoam = saturate(max(accumulatedFoam, injectEnergy * 0.65f));
 
     _OceanDisplacementArray[coord] = float4(Dx, Dy, Dz, nextFoam);
     _OceanDerivativesArray[coord]  = float4(dDyDx, dDyDz, dDxDx, dDzDz);

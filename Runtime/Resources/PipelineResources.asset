@@ -381,3 +381,5 @@ MonoBehaviour:
     ResourceObject: {fileID: 2800000, guid: 284a1ac236869fa4eacf377d73c7dff8, type: 3}
   - ResourceName: Texture/FilmGrain/Thin02.png
     ResourceObject: {fileID: 2800000, guid: bd74961b009b93145a998ae93a5fc186, type: 3}
+  - ResourceName: Texture/Water/OceanWhitecapMask_1024.png
+    ResourceObject: {fileID: 2800000, guid: cac67a89e201f824bba12c29d5ba1eed, type: 3}

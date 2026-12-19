@@ -74,8 +74,12 @@ Shader "VividRP/Material/Water/Ocean"
         [Header(Three Layer Ocean Foam)]
         _FoamColor ("Foam Albedo", Color) = (0.91, 0.95, 0.97, 1.0)
         _FoamScale ("Foam Cellular Scale", Range(0.2, 8.0)) = 1.65
+        [NoScaleOffset] _OceanWhitecapMaskMap ("Open-Sea Whitecap Mask (RGBA Override)", 2D) = "black" {}
         _WhitecapThreshold ("Whitecap Jacobian Threshold", Range(-0.5, 1.0)) = 0.38
         _WhitecapIntensity ("Deep-Sea Whitecaps Intensity", Range(0.0, 2.5)) = 0.88
+        _WhitecapHatsThreshold ("Whitecap Wave-Hat Threshold", Range(0.0, 1.5)) = 0.44
+        _WhitecapFoldModulation ("Whitecap Jacobian Fold Modulation", Range(0.0, 2.0)) = 1.0
+        _FoamLeadrRoughnessBoost ("Whitecap LEADR Roughness Boost", Range(0.0, 0.5)) = 0.22
         _WindStreakIntensity ("Langmuir Wind Streaks Intensity", Range(0.0, 1.5)) = 0.32
         _ShoreSurfDepth ("Shoreline Surf Band Depth (m)", Range(0.0, 3.0)) = 0.85
         _ShoreSurfSpeed ("Shoreline Surf Swash Speed", Range(0.0, 5.0)) = 1.85
@@ -201,6 +205,9 @@ Shader "VividRP/Material/Water/Ocean"
                 float _FoamScale;
                 float _WhitecapThreshold;
                 float _WhitecapIntensity;
+                float _WhitecapHatsThreshold;
+                float _WhitecapFoldModulation;
+                float _FoamLeadrRoughnessBoost;
                 float _WindStreakIntensity;
                 float _ShoreSurfDepth;
                 float _ShoreSurfSpeed;
@@ -264,6 +271,8 @@ Shader "VividRP/Material/Water/Ocean"
             SAMPLER(sampler_ShoreFoamMaskMap);
             TEXTURE2D(_ShoreFoamRampMap);
             SAMPLER(sampler_ShoreFoamRampMap);
+            TEXTURE2D(_OceanWhitecapMaskMap);
+            SAMPLER(sampler_OceanWhitecapMaskMap);
 
             // Global resources bound by ForwardRefractionPass
             Texture2D<float4> _OpaqueColorPyramid;
@@ -3308,7 +3317,127 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 T = SafeNormalize(float3(1.0f, 0.0f, 0.0f) - N * N.x);
                 float3 B = cross(N, T);
 
+                // Pre-evaluate open-sea WaveWorks-inspired 4-tap whitecaps & storm braided foam BEFORE LEADR roughness
+                // so dense whitecap/storm cores broaden GGX sun glint & sky IBL via pow(foam, 4) while thin wisps keep sparkle.
+                float stormIntensity = clamp(max(_StormFoamIntensity, _VividOceanStormParams.x), 0.0f, 1.5f);
+                float storm01 = saturate(stormIntensity);
+                float distFoamFade = 1.0f - smoothstep(180.0f, 950.0f, camDist);
+                // Smoothly retain WaveWorks breaking Wave Hats & diffused trails into storm regimes (zero mid-transition dip!)
+                float stormWhitecapAtten = lerp(1.0f, 0.58f, storm01);
+                float whitecapTrigger = max(wave.foamEnergy, wave.whitecapMask)
+                                      + max(0.0f, wave.foamWaveHats - _WhitecapHatsThreshold);
+                bool needWhitecaps = (whitecapTrigger * _WhitecapIntensity * distFoamFade) > 1e-3f;
+
+                uint customMaskW = 0u, customMaskH = 0u;
+                bool useCustomWhitecapMask = false;
+                if (needWhitecaps || stormIntensity > 1e-3f)
+                {
+                    _OceanWhitecapMaskMap.GetDimensions(customMaskW, customMaskH);
+                    useCustomWhitecapMask = (customMaskW > 4u);
+                }
+
+                VividOceanCrestWhitecapSample crestFoamSample;
+                crestFoamSample.surfaceFoam = 0.0f;
+                crestFoamSample.foamThickness = 0.0f;
+                crestFoamSample.subsurfaceCloud = 0.0f;
+                if (needWhitecaps)
+                {
+                    if (useCustomWhitecapMask)
+                    {
+                        crestFoamSample = VividEvaluateOceanCrestWhitecaps(
+                            input.undisplacedWS.xz,
+                            dUndisplacedXZ_dx,
+                            dUndisplacedXZ_dy,
+                            windDir,
+                            time,
+                            camDist,
+                            _FoamScale,
+                            wave.surfaceFolding,
+                            wave.foamWaveHats,
+                            wave.foamEnergy,
+                            _WhitecapHatsThreshold,
+                            _WhitecapFoldModulation,
+                            _OceanWhitecapMaskMap,
+                            sampler_OceanWhitecapMaskMap);
+                    }
+                    else
+                    {
+                        crestFoamSample = VividEvaluateOceanCrestWhitecaps(
+                            input.undisplacedWS.xz,
+                            dUndisplacedXZ_dx,
+                            dUndisplacedXZ_dy,
+                            windDir,
+                            time,
+                            camDist,
+                            _FoamScale,
+                            wave.surfaceFolding,
+                            wave.foamWaveHats,
+                            wave.foamEnergy,
+                            _WhitecapHatsThreshold,
+                            _WhitecapFoldModulation,
+                            _VividOceanWhitecapMaskMap,
+                            sampler_VividOceanWhitecapMaskMap);
+                    }
+                }
+                float crestWhitecapsMask = needWhitecaps
+                    ? saturate(crestFoamSample.surfaceFoam * _WhitecapIntensity * distFoamFade * stormWhitecapAtten)
+                    : 0.0f;
+
+                // Storm Giant-Wave Braided Foam Network (pre-evaluated before LEADR; zero GPU cost when stormIntensity == 0!)
+                VividOceanStormFoamSample stormFoamSample;
+                stormFoamSample.surfaceFoam = 0.0f;
+                stormFoamSample.foamThickness = 0.0f;
+                stormFoamSample.foamRelief = 0.0f;
+                stormFoamSample.subsurfaceVeil = 0.0f;
+                if (stormIntensity > 1e-3f)
+                {
+                    float stormWaveAmp = _WaveHeightScale * windAmpBoost * max(_VividOceanStormParams.z, 1.0f);
+                    if (useCustomWhitecapMask)
+                    {
+                        stormFoamSample = VividEvaluateOceanStormFoam(
+                            input.undisplacedWS.xz,
+                            dUndisplacedXZ_dx,
+                            dUndisplacedXZ_dy,
+                            input.positionWS.xz,
+                            wave.displacementWS,
+                            wave.slopeXZ,
+                            wave.jacobian,
+                            wave.trailingFoam,
+                            windDir,
+                            time,
+                            camDist,
+                            _FoamScale,
+                            stormWaveAmp,
+                            stormIntensity,
+                            _WhitecapThreshold,
+                            _OceanWhitecapMaskMap,
+                            sampler_OceanWhitecapMaskMap);
+                    }
+                    else
+                    {
+                        stormFoamSample = VividEvaluateOceanStormFoam(
+                            input.undisplacedWS.xz,
+                            dUndisplacedXZ_dx,
+                            dUndisplacedXZ_dy,
+                            input.positionWS.xz,
+                            wave.displacementWS,
+                            wave.slopeXZ,
+                            wave.jacobian,
+                            wave.trailingFoam,
+                            windDir,
+                            time,
+                            camDist,
+                            _FoamScale,
+                            stormWaveAmp,
+                            stormIntensity,
+                            _WhitecapThreshold,
+                            _VividOceanWhitecapMaskMap,
+                            sampler_VividOceanWhitecapMaskMap);
+                    }
+                }
+
                 // WaveWorks-grade LEADR directional slope variance + screen-space curvature Specular Anti-Aliasing
+                // + pow(foam, 4) whitecap/storm roughness coupling (suppresses mirror glint through opaque breaking crests)
                 float3 dNdx = ddx(N);
                 float3 dNdy = ddy(N);
                 float screenCurvatureVar = clamp(max(dot(dNdx, dNdx), dot(dNdy, dNdy)) * _SpecularAAStrength, 0.0f, 0.24f);
@@ -3318,7 +3447,10 @@ Shader "VividRP/Material/Water/Ocean"
                                      + capVariance
                                      + screenCurvatureVar
                                      + horizonDistT * (_HorizonRoughness * _HorizonRoughness * 0.65f);
-                float2 leadrAlphaSqXZ = isoBaseAlphaSq.xx + wave.leadrSlopeVarXZ * 0.72f;
+                float openSeaFoamMask = saturate(max(crestWhitecapsMask, stormFoamSample.surfaceFoam));
+                float openSeaMask2 = openSeaFoamMask * openSeaFoamMask;
+                float foamLeadrBoost = min(max(_FoamLeadrRoughnessBoost, 0.0f), 2.5f * (openSeaMask2 * openSeaMask2));
+                float2 leadrAlphaSqXZ = isoBaseAlphaSq.xx + wave.leadrSlopeVarXZ * 0.72f + foamLeadrBoost.xx;
                 float2 effectiveRoughXZ = clamp(sqrt(leadrAlphaSqXZ), baseRoughness.xx, 0.72f.xx);
                 float effectiveRoughness = 0.5f * (effectiveRoughXZ.x + effectiveRoughXZ.y);
                 float2 alphaPrimaryXZ = max(effectiveRoughXZ * effectiveRoughXZ, 0.0012f.xx);
@@ -3340,8 +3472,6 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 // 3. Direct Lighting, Dual-Lobe Aniso LEADR Sun Glint & World Shadow
                 // -----------------------------------------------------------------
-                float stormIntensity = clamp(max(_StormFoamIntensity, _VividOceanStormParams.x), 0.0f, 1.5f);
-                float storm01 = saturate(stormIntensity);
 
                 // Under heavy overcast storm clouds, the solar disc is diffused rather than a razor-sharp
                 // mirror glint highway: broaden the direct specular lobe and dampen glitter cleanly
@@ -3636,15 +3766,14 @@ Shader "VividRP/Material/Water/Ocean"
                 }
 
                 // -----------------------------------------------------------------
-                // 6. Coastal Shore Surf & High-Crest Boiling Whitecap Evaluation
+                // 6. Coastal Shore Surf & Storm Foam Evaluation
+                //    (Open-sea 4-tap crest whitecaps were pre-evaluated before LEADR)
                 // -----------------------------------------------------------------
-                float distFoamFade = 1.0f - smoothstep(180.0f, 950.0f, camDist);
                 float shoreMaxZone = OceanShoreFoamMaxZone();
                 bool needShoreSurf = _ShoreSurfDepth > 1e-3f
                     && _ShoreSurfIntensity > 1e-3f
                     && (hasWorldShoreField || hasOpaqueGround)
                     && (shoreHorizDist < shoreMaxZone);
-                bool needWhitecaps = (wave.whitecapMask * _WhitecapIntensity * distFoamFade) > 1e-3f;
                 bool needWakeFoam = localWakeFoam > 1e-3f;
                 bool needStreaks = (_WindStreakIntensity * distFoamFade) > 1e-3f;
 
@@ -3658,7 +3787,7 @@ Shader "VividRP/Material/Water/Ocean"
                 bool needProceduralShoreCell = needShoreSurf && (!useMultiRampShore || addShoalFoam);
                 float foamCell = 0.0f;
                 float windStreaks = 0.0f;
-                if (needProceduralShoreCell || needWhitecaps || needWakeFoam || needStreaks)
+                if (needProceduralShoreCell || needWakeFoam || needStreaks)
                 {
                     foamCell = VividEvaluateOceanWhitecapPatternConditional(
                         input.positionWS.xz,
@@ -3752,51 +3881,7 @@ Shader "VividRP/Material/Water/Ocean"
                     }
                 }
 
-                // High-crest boiling ocean whitecaps (4-layer curl-swirled filigree, billowing cap & jade bubble cloud)
-                VividOceanCrestWhitecapSample crestFoamSample;
-                crestFoamSample.surfaceFoam = 0.0f;
-                crestFoamSample.foamThickness = 0.0f;
-                crestFoamSample.subsurfaceCloud = 0.0f;
-                if (needWhitecaps)
-                {
-                    crestFoamSample = VividEvaluateOceanCrestWhitecaps(
-                        input.undisplacedWS.xz,
-                        windDir,
-                        time,
-                        camDist,
-                        _FoamScale,
-                        wave.displacementWS.y,
-                        _WaveHeightScale * windAmpBoost,
-                        wave.whitecapMask,
-                        foamCell);
-                }
-
-                // Storm Giant-Wave Braided Foam Network (Sea of Thieves style; zero GPU cost when stormIntensity == 0!)
-                VividOceanStormFoamSample stormFoamSample;
-                stormFoamSample.surfaceFoam = 0.0f;
-                stormFoamSample.foamThickness = 0.0f;
-                stormFoamSample.foamRelief = 0.0f;
-                stormFoamSample.subsurfaceVeil = 0.0f;
-                if (stormIntensity > 1e-3f)
-                {
-                    stormFoamSample = VividEvaluateOceanStormFoam(
-                        input.undisplacedWS.xz,
-                        input.positionWS.xz,
-                        wave.displacementWS,
-                        wave.slopeXZ,
-                        wave.jacobian,
-                        wave.trailingFoam,
-                        windDir,
-                        time,
-                        camDist,
-                        _FoamScale,
-                        _WaveHeightScale * windAmpBoost * max(_VividOceanStormParams.z, 1.0f),
-                        stormIntensity,
-                        _WhitecapThreshold);
-                }
-
                 // Aerated luminous aquamarine-turquoise / storm-jade micro-bubble cloud churned underneath surf, crests & storm foam
-                float stormWhitecapAtten = 1.0f - saturate(stormIntensity) * 0.82f;
                 float combinedSubsurfaceBubble = saturate(
                     shoreSurfSample.subsurfaceVeil * 0.24f
                     + crestFoamSample.subsurfaceCloud * _WhitecapIntensity * distFoamFade * 0.68f * stormWhitecapAtten
@@ -3841,10 +3926,8 @@ Shader "VividRP/Material/Water/Ocean"
                 // -----------------------------------------------------------------
                 // 8. Three-Layer Physical Foam with Distinct Normal, Roughness & Internal Luminance
                 // -----------------------------------------------------------------
-                // Layer 1: High-crest boiling whitecaps (handed off smoothly to braided storm foam when stormIntensity > 0) + Langmuir streaks
-                float whitecaps = needWhitecaps
-                    ? saturate(crestFoamSample.surfaceFoam * _WhitecapIntensity * distFoamFade * stormWhitecapAtten)
-                    : 0.0f;
+                // Layer 1: High-crest boiling whitecaps (pre-evaluated before LEADR; handed off smoothly to braided storm foam when stormIntensity > 0) + Langmuir streaks
+                float whitecaps = crestWhitecapsMask;
                 float streaks = needStreaks
                     ? windStreaks * _WindStreakIntensity * saturate(0.35f + windSpeed * 0.08f) * distFoamFade * stormWhitecapAtten
                     : 0.0f;
@@ -3878,14 +3961,15 @@ Shader "VividRP/Material/Water/Ocean"
                 float stormFoam = stormFoamSample.surfaceFoam;
 
                 float totalFoam = saturate(max(max(shoreSurf, stormFoam), whitecaps + streaks + wakeFoam));
+                float crestThicknessScaled = crestFoamSample.foamThickness * _WhitecapIntensity * distFoamFade * stormWhitecapAtten;
                 float foamThickness = saturate(max(
                     max(shoreSurfSample.foamThickness, stormFoamSample.foamThickness),
-                    crestFoamSample.foamThickness * _WhitecapIntensity * distFoamFade * 1.15f
+                    crestThicknessScaled * 1.15f
                     + wakeFoam * 0.68f
                     + streaks * 0.22f));
                 float foamRelief = saturate(max(
                     max(shoreSurfSample.foamRelief, stormFoamSample.foamRelief),
-                    crestFoamSample.foamThickness * _WhitecapIntensity * distFoamFade
+                    crestThicknessScaled
                     + wakeFoam * 0.55f));
 
                 // Uniform screen-space derivatives of 3D foam pile relief (clamped to prevent 1-pixel rim spikes!)

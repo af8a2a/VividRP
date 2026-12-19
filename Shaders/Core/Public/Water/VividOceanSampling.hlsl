@@ -29,9 +29,14 @@ struct VividOceanWaveSample
     float trailingFoam;      // Persistent temporal FFT breaking foam trail (0..1)
     float subpixelSlopeVar;  // Total filtered sub-pixel slope variance for isotropic Specular AA
     float2 leadrSlopeVarXZ;  // Exact LEADR directional 2D slope variance (Var[Sx], Var[Sz]) for anisotropic GGX
+    float surfaceFolding;    // Real-time signed horizontal compression (1 - J; >0 pinched crest, <0 stretched trough)
+    float foamWaveHats;      // Large-wave-prioritized active breaking crest energy (1.0 / 0.5 / 0.25 / 0.125 weights)
+    float foamEnergy;        // Cascade-coordinated diffused whitecap cloud energy (0..1)
 };
 
 float4 _VividOceanStormParams; // (stormIntensity, stormCrestJadeGlow, spectrumAmpScale, 0)
+Texture2D<float4> _VividOceanWhitecapMaskMap; // Clean-room 1024x1024 BC7 RGBA composite open-sea whitecap mask
+SamplerState sampler_VividOceanWhitecapMaskMap;
 
 #if defined(VIVID_OCEAN_FFT_CASCADES)
 Texture2DArray<float4> _VividOceanDisplacementArray; // (Dx, Dy, Dz, TemporalFoam) — Trilinear + Aniso 8x + full Mip Chain
@@ -73,6 +78,9 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
     o.trailingFoam = 0.0f;
     o.subpixelSlopeVar = 0.0f;
     o.leadrSlopeVarXZ = 0.0f.xx;
+    o.surfaceFolding = 0.0f;
+    o.foamWaveHats = 0.0f;
+    o.foamEnergy = 0.0f;
 
     float patchSizes[4] = {
         max(_VividOceanCascadePatchSizes.x, 0.5f),
@@ -91,6 +99,8 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
     float dDzDz = 0.0f;
     float foamAccum = 0.0f;
     float2 leadrVar = 0.0f.xx;
+    float cascadeFold[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float cascadeFoam[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     // Vertex skips finest micro-chop cascade (c == 3) which sits below Clipmap vertex spacing
     int maxCascade = fragmentDetail ? cascadeCount : min(cascadeCount, 3);
@@ -126,10 +136,15 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
                 float4 deriv = useAnisoGrad
                     ? _VividOceanDerivativesArray.SampleGrad(sampler_VividOceanDerivativesArray, float3(uv, (float)c), uvDx, uvDy)
                     : _VividOceanDerivativesArray.SampleLevel(sampler_VividOceanDerivativesArray, float3(uv, (float)c), 0.0f);
+                float cDxDx = deriv.z * (lambda * amplitudeScale * normFade);
+                float cDzDz = deriv.w * (lambda * amplitudeScale * normFade);
                 rawSlope += deriv.xy * (amplitudeScale * normFade);
-                dDxDx += deriv.z * (lambda * amplitudeScale * normFade);
-                dDzDz += deriv.w * (lambda * amplitudeScale * normFade);
-                foamAccum = max(foamAccum, disp.a * normFade);
+                dDxDx += cDxDx;
+                dDzDz += cDzDz;
+                float cFoam = disp.a * normFade;
+                foamAccum = max(foamAccum, cFoam);
+                cascadeFold[c] = 1.0f - (1.0f + cDxDx) * (1.0f + cDzDz);
+                cascadeFoam[c] = cFoam;
 
                 // Exact LEADR directional slope variance from hardware-filtered (E[Sx], E[Sz], E[Sx^2], E[Sz^2])
                 float4 mom = useAnisoGrad
@@ -171,9 +186,42 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
 
         float calmElevGate = saturate(o.displacementWS.y * 0.78f + 0.32f);
         float stormElevGate = 0.46f + 0.54f * saturate(o.displacementWS.y * 0.26f + 0.56f);
-        float trailingFoam = saturate(foamAccum * swellScale * _VividOceanCascadeParams.w * lerp(calmElevGate, stormElevGate, stormT));
+        float elevGate = lerp(calmElevGate, stormElevGate, stormT);
+        float trailingFoam = saturate(foamAccum * swellScale * _VividOceanCascadeParams.w * elevGate);
         o.trailingFoam = trailingFoam;
         o.whitecapMask = saturate(max(instantBreak, trailingFoam));
+
+        // Dual-track WaveWorks-inspired cascade foam outputs (0 extra VRAM):
+        //   1) surfaceFolding : real-time signed compression (>0 pinched crests, <0 stretched troughs)
+        //   2) foamWaveHats   : large-wave-prioritized active breaking crowns gated by true surface folding
+        //   3) foamEnergy     : cascade-coordinated diffused foam cloud energy with true 0.7/sqrt(L_prev/L_cur) attenuation
+        o.surfaceFolding = clamp(1.0f - o.jacobian, -1.5f, 2.5f);
+
+        float hatFoldSum = max(cascadeFold[0], 0.0f) * 0.55f
+                         + ((maxCascade > 1) ? max(cascadeFold[1], 0.0f) * 0.62f : 0.0f)
+                         + ((maxCascade > 2) ? max(cascadeFold[2], 0.0f) * 0.36f : 0.0f)
+                         + ((maxCascade > 3) ? max(cascadeFold[3], 0.0f) * 0.18f : 0.0f);
+        float hatBreakGate = smoothstep(whitecapThreshold + 0.14f, whitecapThreshold - 0.24f, o.jacobian);
+        float hatBase = max(hatFoldSum * 1.25f, max(o.surfaceFolding, 0.0f) * 0.80f) * (0.28f + 0.72f * hatBreakGate);
+        o.foamWaveHats = max(hatBase * (0.45f + 0.78f * crestHeightNorm) * swellScale, 0.0f);
+
+        float coarseFoam = cascadeFoam[0];
+        float midFoam = (maxCascade > 1) ? cascadeFoam[1] : 0.0f;
+        float fineFoam = (maxCascade > 2) ? cascadeFoam[2] : 0.0f;
+        float microFoam = (maxCascade > 3) ? cascadeFoam[3] : 0.0f;
+
+        // True WaveWorks scale-ratio step attenuation (0.7 / sqrt(L_prev / L_cur)) + multiplicative
+        // fine-on-coarse coordination so 250m swells never bloat into solid white horizon slabs.
+        float ratio01 = sqrt(max(patchSizes[0] / max(patchSizes[1], 0.5f), 1.0f));
+        float ratio12 = sqrt(max(patchSizes[1] / max(patchSizes[2], 0.5f), 1.0f));
+        float atten0 = clamp(0.70f / ratio01, 0.28f, 0.58f);
+        float atten1 = clamp(0.70f / ratio12 + 0.30f, 0.52f, 0.80f);
+        float fineMix = max(fineFoam, microFoam * 0.85f);
+        float coarseCoordinated = coarseFoam * lerp(0.32f, 0.95f, saturate(midFoam * 1.65f + fineMix * 0.85f)) * atten0;
+        float midCoordinated = midFoam * (0.74f + 0.34f * fineMix) * atten1;
+        float coordinatedFoam = max(coarseCoordinated, max(midCoordinated, fineMix * 0.90f));
+        float diffusedCloud = saturate(coordinatedFoam * swellScale * _VividOceanCascadeParams.w * elevGate);
+        o.foamEnergy = saturate(max(instantBreak * 0.90f, diffusedCloud));
     }
     return o;
 }
@@ -278,6 +326,9 @@ VividOceanWaveSample VividEvaluateAnalyticOceanWaves(
     o.trailingFoam = 0.0f;
     o.subpixelSlopeVar = 0.0f;
     o.leadrSlopeVarXZ = 0.0f.xx;
+    o.surfaceFolding = 0.0f;
+    o.foamWaveHats = 0.0f;
+    o.foamEnergy = 0.0f;
 
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
     float2 right = float2(-fwd.y, fwd.x);
@@ -360,6 +411,9 @@ VividOceanWaveSample VividEvaluateAnalyticOceanWaves(
     float crestHeightNorm = saturate((o.displacementWS.y / max(0.85f * hScale, 0.20f) - 0.26f) * 1.50f);
     o.whitecapMask = saturate(foldEnergy * (0.45f + 1.05f * crestHeightNorm));
     o.leadrSlopeVarXZ = o.subpixelSlopeVar.xx;
+    o.surfaceFolding = clamp(1.0f - o.jacobian, -1.5f, 2.5f);
+    o.foamWaveHats = saturate(o.whitecapMask * 0.95f);
+    o.foamEnergy = o.whitecapMask;
     return o;
 }
 
@@ -1557,118 +1611,123 @@ float VividEvaluateOceanShoreSurf(
 }
 
 // ============================================================================
-// High-Crest Boiling Ocean Whitecaps (Turbulent Curl-Warped Multi-Layer Foam):
-//   - Layer 1: Luminous jade-turquoise subsurface aerated bubble cloud beneath crest
-//   - Layer 2: Divergence-free curl-swirled lacy filigree & rounded bubble holes
-//   - Layer 3: Thick 3D billowing ridged-FBM boiling foam cap on highest wave peaks
-//   - Layer 4: Distance-filtered micro-droplet spray speckle along breaking edges
+// High-Crest Boiling Ocean Whitecaps (WaveWorks-Inspired 4-Tap Aniso Erosion):
+//   - Evaluates 4 hardware-aniso SampleGrad taps on undisplaced Lagrangian XZ
+//     using the 1024x1024 BC7 composite whitecap mask (R=Filigree+Halo,
+//     G=Micro-Bubble Pores, B=Breaking Wave Hats, A=Macro Breakup):
+//       1) sLow  (22.0m): Macro filigree/cloud carving (unclamped -> open pockets) + A breakup
+//       2) sHigh ( 6.2m): Fine Voronoi-ridged filigree lace webs
+//       3) sBub  ( 4.0m): 3-scale micro-bubble pinholes (clean Kaiser mip convergence)
+//       4) sVHi  ( 2.9m): Fluffy turbulent breaking wave-hat crown billows
+//   - Couples real-time signed Jacobian folding (compression thickening / trough
+//     stretch tearing) with spatially diffused FFT foam trails & aerated SSS clouds.
 // ============================================================================
 
 struct VividOceanCrestWhitecapSample
 {
-    float surfaceFoam;      // Combined billowing cap + swirling filigree + spray speckle (0..1)
+    float surfaceFoam;      // Combined breaking wave hats + lacy filigree + micro-bubble cutouts (0..1)
     float foamThickness;    // 3D billowing pile height for micro-bump normal & crevice AO (0..1)
     float subsurfaceCloud;  // Luminous jade-aquamarine aerated underwater bubble cloud (0..1)
 };
 
 VividOceanCrestWhitecapSample VividEvaluateOceanCrestWhitecaps(
-    float2 worldXZ,
+    float2 undisplacedXZ,
+    float2 dUndisplacedXZ_dx,
+    float2 dUndisplacedXZ_dy,
     float2 windDirXZ,
     float time,
     float camDist,
     float foamScale,
-    float waveHeight,
-    float waveHeightScale,
-    float whitecapEnergy,
-    float baseFoamCell)
+    float surfaceFolding,
+    float foamWaveHats,
+    float foamEnergy,
+    float hatsThreshold,
+    float foldModulation,
+    Texture2D<float4> whitecapMaskTex,
+    SamplerState whitecapMaskSamp)
 {
     VividOceanCrestWhitecapSample o;
     o.surfaceFoam = 0.0f;
     o.foamThickness = 0.0f;
     o.subsurfaceCloud = 0.0f;
 
-    if (whitecapEnergy <= 0.04f)
+    float hatExcessRaw = max(0.0f, foamWaveHats - hatsThreshold);
+    if (foamEnergy <= 0.02f && hatExcessRaw <= 0.01f)
         return o;
 
+    // Align UVs with wind frame using an exact orthonormal basis so screen derivatives rotate cleanly
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
     float2 right = float2(-fwd.y, fwd.x);
-    float2 windUV = float2(dot(worldXZ, fwd), dot(worldXZ, right));
-    float scale = max(foamScale, 0.25f);
+    float2 windUV = float2(dot(undisplacedXZ, fwd), dot(undisplacedXZ, right));
+    float2 dWind_dx = float2(dot(dUndisplacedXZ_dx, fwd), dot(dUndisplacedXZ_dx, right));
+    float2 dWind_dy = float2(dot(dUndisplacedXZ_dy, fwd), dot(dUndisplacedXZ_dy, right));
 
-    // Distance filters keep near-field feathery and crisp while eliminating far-field shimmer
-    float nearDetail = 1.0f - smoothstep(18.0f, 95.0f, camDist);
-    float midDetail  = 1.0f - smoothstep(55.0f, 250.0f, camDist);
+    // Scale relative to default _FoamScale = 1.65 so existing materials preserve physical world tiling
+    float scaleNorm = clamp(foamScale * (1.0f / 1.65f), 0.35f, 2.5f);
 
-    // 1. Macro breaking patch modulation: concentrates whitecaps into distinct natural breaking bursts
-    //    along wave ridges while leaving broad expanses of clean marine-blue ocean between crests
-    float macroPatch = VividOceanGradNoise2D(windUV * float2(0.10f, 0.14f) * scale - float2(time * 0.08f, 0.0f)).x;
-    float localEnergy = saturate(whitecapEnergy * (0.62f + 0.68f * smoothstep(0.18f, 0.82f, macroPatch)));
-    if (localEnergy <= 0.04f)
-        return o;
+    // Non-commensurate orthonormal rotations eliminate any grid lock across the 4 scales
+    const float2x2 rotHigh = float2x2( 0.7986f,  0.6018f, -0.6018f,  0.7986f); // +37 deg
+    const float2x2 rotBub  = float2x2( 0.6018f, -0.7986f,  0.7986f,  0.6018f); // -53 deg
+    const float2x2 rotVHi  = float2x2(-0.4695f,  0.8829f, -0.8829f, -0.4695f); // +118 deg
 
-    // 2. Subtle organic flow warp (gentle 0.38 amplitude - natural fluid motion with ZERO coffee-latte marble swirls!)
-    float3 flow0 = VividOceanGradNoise2D(windUV * (scale * 0.26f) - float2(time * 0.14f, 0.0f));
-    float2 warp = float2(flow0.z, -flow0.y) * 0.38f;
+    // Gentle downwind surface drift (~0.14 m/s Lagrangian wind-slip)
+    float2 drift = float2(-time * 0.14f, 0.0f);
 
-    // 3. Directional 5-octave fluffy billowing seafoam FBM (gently elongated along wind/wave propagation direction
-    //    so breaking crests visibly surge forward & trail frothy plumes downwind!)
-    float2 foamCoord = float2(windUV.x * 0.78f, windUV.y * 1.18f) + warp;
-    const float2x2 rot1 = float2x2( 0.8090f,  0.5878f, -0.5878f,  0.8090f);
-    const float2x2 rot2 = float2x2(-0.3090f,  0.9511f, -0.9511f, -0.3090f);
+    float invLow  = scaleNorm * (1.0f / 22.0f);
+    float invHigh = scaleNorm * (1.0f / 6.2f);
+    float invBub  = scaleNorm * (1.0f / 4.0f);
+    float invVHi  = scaleNorm * (1.0f / 2.9f);
 
-    float f0 = VividOceanGradNoise2D(foamCoord * (scale * 0.42f) - float2(time * 0.18f, 0.0f)).x;
-    float f1 = VividOceanGradNoise2D(mul(rot1, foamCoord * (scale * 1.08f)) - float2(time * 0.24f, 3.1f)).x;
-    float f2 = VividOceanGradNoise2D(mul(rot2, foamCoord * (scale * 2.45f)) - float2(time * 0.32f, -7.4f)).x;
-    float f3 = (midDetail > 1e-3f)
-        ? VividOceanGradNoise2D(foamCoord * (scale * 5.20f) - float2(time * 0.42f, 11.7f)).x
-        : 0.5f;
-    float f4 = (nearDetail > 1e-3f)
-        ? VividOceanGradNoise2D(mul(rot1, foamCoord * (scale * 10.5f)) - float2(time * 0.52f, -19.3f)).x
-        : 0.5f;
+    float2 uvLow  = (windUV + drift) * invLow;
+    float2 uvHigh = mul(rotHigh, windUV + drift * 1.15f) * invHigh + float2(0.17f, 0.31f);
+    float2 uvBub  = mul(rotBub,  windUV + drift * 0.85f) * invBub  + float2(0.43f, 0.19f);
+    float2 uvVHi  = mul(rotVHi,  windUV + drift * 1.35f) * invVHi  + float2(0.29f, 0.61f);
 
-    // Crisp multi-scale frothy seafoam body (balanced macro clouds + tactile high-frequency micro-grain)
-    float fluffyFbm = saturate(
-        f0 * 0.28f
-        + f1 * 0.24f
-        + f2 * 0.24f
-        + f3 * (0.15f * midDetail)
-        + f4 * (0.09f * nearDetail)
-        + (1.0f - midDetail) * 0.075f
-        + (1.0f - nearDetail) * 0.045f);
+    float4 sLow  = whitecapMaskTex.SampleGrad(whitecapMaskSamp, uvLow,  dWind_dx * invLow,  dWind_dy * invLow);
+    float4 sHigh = whitecapMaskTex.SampleGrad(whitecapMaskSamp, uvHigh, mul(rotHigh, dWind_dx) * invHigh, mul(rotHigh, dWind_dy) * invHigh);
+    float4 sBub  = whitecapMaskTex.SampleGrad(whitecapMaskSamp, uvBub,  mul(rotBub,  dWind_dx) * invBub,  mul(rotBub,  dWind_dy) * invBub);
+    float4 sVHi  = whitecapMaskTex.SampleGrad(whitecapMaskSamp, uvVHi,  mul(rotVHi,  dWind_dx) * invVHi,  mul(rotVHi,  dWind_dy) * invVHi);
 
-    // Tactile feathery micro-grain for crisp close-up/top-down seafoam edges (zero airbrushed blur, zero dark-water dots!)
-    float fineGrain = saturate(f2 * 0.38f + f3 * 0.38f + f4 * 0.24f);
+    // 1. Macro anti-tiling modulation (Channel A) + real-time Jacobian folding coupling
+    //    Compressed crests (surfaceFolding > 0) thicken foam; stretched troughs (< 0) tear trails apart.
+    //    Gentle far-field energy moderation compensates for mip-averaging of Channel R (~0.586) so distant
+    //    swells stay deep ocean blue dotted with crisp silver-white ridges instead of milky horizon bands.
+    float farHorizonAtten = lerp(1.0f, 0.60f, smoothstep(55.0f, 220.0f, camDist));
+    float macroBreakup = lerp(0.68f, 1.28f, sLow.a);
+    float baseEnergy = saturate(foamEnergy * macroBreakup * farHorizonAtten);
+    float foldDelta = clamp(surfaceFolding, -0.85f, 1.40f) * (0.28f * max(foldModulation, 0.0f));
+    float energyPresence = saturate(baseEnergy * 3.0f);
+    float effectiveEnergy = saturate(baseEnergy + foldDelta * energyPresence);
 
-    // Organic bubbly perforation strictly inside the frothy apron (rounded open-water foam pores)
-    float bubblePorosity = fluffyFbm;
-    if (nearDetail > 1e-3f)
-    {
-        float2 vCell = VividOceanVoronoi2D(foamCoord * (scale * 2.65f) - float2(time * 0.24f, 0.0f));
-        float roundedHoles = smoothstep(0.28f, 0.62f, vCell.x + (f3 - 0.5f) * 0.26f + (f4 - 0.5f) * 0.14f);
-        bubblePorosity = lerp(fluffyFbm, saturate(fluffyFbm * 0.56f + roundedHoles * 0.52f), nearDetail * 0.78f);
-    }
+    // 2. WaveWorks Additive Threshold Erosion:
+    //    - highErode isolates crisp filigree ridges at low energy and thick frothy webs at high energy
+    //    - lowErode stays UNCLAMPED so negative dark pockets carve authentic open-water voids out of trails
+    float highErode = max(0.0f, sHigh.r - 1.0f + effectiveEnergy * 1.06f);
+    float lowErode  = sLow.r - 1.0f + effectiveEnergy * 0.96f;
+    float laceBase  = saturate(highErode * 1.42f + lowErode * 0.72f);
 
-    // 4. Three cohesive physical layers (ZERO isolated starfield speckles in open dark water!)
-    float crestPeak = saturate((waveHeight / max(0.88f * waveHeightScale, 0.24f) - 0.22f) * 1.60f);
+    // 3. Large-wave-prioritized fluffy breaking Wave Hats (Channel B) strictly on active breaking peaks
+    float hatDistFade = 1.0f - smoothstep(85.0f, 260.0f, camDist);
+    float waveHats = saturate(sVHi.b * 2.10f * hatExcessRaw * hatDistFade * (0.58f + 0.72f * sHigh.r) * lerp(0.75f, 1.22f, sLow.a));
 
-    // Layer A: Clean luminous turquoise-aquamarine subsurface bubble cloud glowing beneath & around the crest
-    float cloudMask = localEnergy * 1.38f - (1.0f - saturate(f0 * 0.52f + f1 * 0.34f + f2 * 0.14f)) * 0.58f;
-    o.subsurfaceCloud = saturate(smoothstep(0.10f, 0.64f, cloudMask) * (0.72f + 0.28f * crestPeak));
+    // 4. Clean skirt trim + non-linear contrast lift (pow 0.72) + 3-scale micro-bubble perforation (Channel G)
+    //    Skirt trim prevents dusty low-alpha haze inside dark open-water pockets while keeping lacy filaments razor-crisp.
+    //    Retain subtle 28% micro-pore aeration even on thick Wave Hats so 1.5m close-ups stay frothy rather than flat cream.
+    float rawSurface = saturate(laceBase + waveHats);
+    float trimmedSurface = rawSurface * smoothstep(0.04f, 0.18f, rawSurface);
+    float shapedFoam = pow(max(trimmedSurface, 0.0f), 0.72f);
+    float bubbleCut  = saturate(4.5f * (sBub.g - 0.76f));
+    float foamMask   = saturate(shapedFoam * lerp(bubbleCut, 1.0f, saturate(waveHats * 0.90f) * 0.72f));
 
-    // Layer B: Crisp frothy trailing foam apron with organic rounded bubble pores & feathery micro-grain edges
-    float apronSignal = localEnergy * 1.28f - (1.0f - bubblePorosity) * 0.76f + (fineGrain - 0.5f) * 0.22f * nearDetail;
-    float lacyApron = smoothstep(0.20f, 0.44f, apronSignal) * 0.90f;
+    // 5. Luminous aerated underwater bubble cloud glowing tightly beneath breaking crests & trails
+    float cloudPattern = saturate(sLow.r * 0.62f + sHigh.r * 0.38f);
+    float cloudSignal  = effectiveEnergy * 1.12f - (1.0f - cloudPattern) * 0.66f + hatExcessRaw * hatDistFade * 0.28f;
+    o.subsurfaceCloud  = saturate(smoothstep(0.14f, 0.64f, cloudSignal) * (0.58f + 0.42f * saturate(waveHats * 1.5f + effectiveEnergy)) * 0.80f);
 
-    // Layer C: Thick, fluffy, tactile snow-white boiling foam crown crowning the highest steep wave peak
-    float crownShape = saturate(fluffyFbm * 0.70f + fineGrain * 0.36f);
-    float capSignal = localEnergy * (1.00f + 0.42f * crestPeak) - (1.0f - crownShape) * 0.72f;
-    float boilingCap = smoothstep(0.22f, 0.44f, capSignal);
-
-    o.surfaceFoam = saturate(max(boilingCap, lacyApron));
-    // Soft puffy 3D foam pile elevation (thickest on fluffy sunlit peak pillows, feathery thin on trailing apron)
+    o.surfaceFoam = foamMask;
     o.foamThickness = saturate(
-        boilingCap * (0.62f + 0.38f * crownShape)
-        + lacyApron * 0.38f * bubblePorosity);
+        waveHats * (0.58f + 0.42f * sVHi.b)
+        + foamMask * (0.28f + 0.48f * saturate(sHigh.r * 0.62f + sLow.r * 0.38f)) * (0.52f + 0.48f * effectiveEnergy));
     return o;
 }
 
@@ -1693,6 +1752,8 @@ struct VividOceanStormFoamSample
 
 VividOceanStormFoamSample VividEvaluateOceanStormFoam(
     float2 undisplacedXZ,
+    float2 dUndisplacedXZ_dx,
+    float2 dUndisplacedXZ_dy,
     float2 worldXZ,
     float3 waveDispWS,
     float2 waveSlopeXZ,
@@ -1704,7 +1765,9 @@ VividOceanStormFoamSample VividEvaluateOceanStormFoam(
     float foamScale,
     float waveHeightScale,
     float stormIntensity,
-    float whitecapThreshold)
+    float whitecapThreshold,
+    Texture2D<float4> whitecapMaskTex,
+    SamplerState whitecapMaskSamp)
 {
     VividOceanStormFoamSample o;
     o.surfaceFoam = 0.0f;
@@ -1787,49 +1850,65 @@ VividOceanStormFoamSample VividEvaluateOceanStormFoam(
     float v3 = pow(saturate(1.0f - abs(s3 * 2.0f - 1.0f)), 1.20f);
     float fibrousVeins = saturate(v0 * 0.36f + v1 * 0.34f + lerp(0.38f, v2, midDetail) * 0.20f + lerp(0.35f, v3, nearDetail) * 0.10f);
 
-    // Fine organic frothy seafoam grain (prevents smooth plastic gradients up close)
-    const float2x2 rotF = float2x2(0.8090f, 0.5878f, -0.5878f, 0.8090f);
-    float fMicro0 = VividOceanGradNoise2D(lagWindUV * (scale * 0.90f) - float2(time * 0.22f, 0.0f) + veinWarp * 0.26f).x;
-    float fMicro1 = (nearDetail > 1e-3f)
-        ? VividOceanGradNoise2D(mul(rotF, lagWindUV * (scale * 2.50f)) - float2(time * 0.30f, 14.3f)).x
-        : 0.5f;
-    float microFroth = saturate(fMicro0 * 0.56f + lerp(0.5f, fMicro1, nearDetail) * 0.44f);
+    // Fine organic frothy seafoam detail via 2 hardware-aniso BC7 SampleGrad taps on undisplacedXZ
+    // (shares OceanWhitecapMask_1024 R=filigree lace, G=3-scale micro-bubble pores, B=crown tufts)
+    // so 1.5-2m close-ups in storm mode retain crisp perforated lace instead of blurry procedural gradients!
+    float scaleNorm = clamp(scale * (1.0f / 1.65f), 0.35f, 2.5f);
+    float2 dWind_dx = float2(dot(dUndisplacedXZ_dx, fwd), dot(dUndisplacedXZ_dx, right));
+    float2 dWind_dy = float2(dot(dUndisplacedXZ_dy, fwd), dot(dUndisplacedXZ_dy, right));
+    float2 stormWindUV = float2(dot(undisplacedXZ, fwd), dot(undisplacedXZ, right)) + float2(-time * 0.16f, 0.0f);
+    const float2x2 rotStormLace = float2x2( 0.8290f,  0.5592f, -0.5592f,  0.8290f); // +34 deg
+    const float2x2 rotStormBub  = float2x2( 0.5299f, -0.8480f,  0.8480f,  0.5299f); // -58 deg
+    float invStormLace = scaleNorm * (1.0f / 6.8f);
+    float invStormBub  = scaleNorm * (1.0f / 4.2f);
+    float2 uvStormLace = mul(rotStormLace, stormWindUV) * invStormLace + float2(0.23f, 0.41f);
+    float2 uvStormBub  = mul(rotStormBub,  stormWindUV) * invStormBub  + float2(0.57f, 0.13f);
+    float4 sStormLace = whitecapMaskTex.SampleGrad(whitecapMaskSamp, uvStormLace, mul(rotStormLace, dWind_dx) * invStormLace, mul(rotStormLace, dWind_dy) * invStormLace);
+    float4 sStormBub  = whitecapMaskTex.SampleGrad(whitecapMaskSamp, uvStormBub,  mul(rotStormBub,  dWind_dx) * invStormBub,  mul(rotStormBub,  dWind_dy) * invStormBub);
+
+    float stormFiligree = sStormLace.r;
+    float stormTufts    = sStormLace.b;
+    float stormBubCut   = saturate(4.5f * (sStormBub.g - 0.76f));
+    float microFroth    = saturate(stormFiligree * 0.62f + stormTufts * 0.38f);
 
     // 4. Feathered Multi-Strand Sea-of-Thieves Storm Foam Assembly:
     //    Soft wispy seafoam veil aura -> sweeping curved braided white ribbons -> dense sculpted breaking crest ridges!
-    float trailBoost = saturate(trailingFoam * 0.88f) * (0.45f + 0.55f * windrowCorridor);
+    float trailBoost = saturate(trailingFoam * 0.92f) * (0.48f + 0.52f * windrowCorridor);
     float drapeEnv   = saturate(
         windrowCorridor * pocketMod * (0.44f + 0.42f * backSlope + 0.30f * upperWave)
-        + trailBoost * (0.48f + 0.52f * backSlope)
-        + steepFace * upperWave * 0.22f) * storm;
+        + trailBoost * (0.50f + 0.50f * backSlope)
+        + steepFace * upperWave * 0.24f) * storm;
 
-    // Layer A: Silky feathered translucent foam veil draping continuously down wave slopes & into troughs
-    float veilDensity = drapeEnv * (0.48f + 0.78f * silkySheet + 0.42f * fibrousVeins);
-    float drapedVeilCov = smoothstep(0.24f, 0.78f, veilDensity) * lerp(0.18f, 0.54f, saturate(silkySheet * 0.55f + fibrousVeins * 0.45f));
+    // Layer A: Crisp lacy storm foam veil draping continuously down wave slopes & into troughs
+    float veilDensity = drapeEnv * (0.44f + 0.72f * silkySheet + 0.38f * fibrousVeins + 0.24f * stormFiligree);
+    float drapedVeilCov = smoothstep(0.26f, 0.76f, veilDensity)
+                        * lerp(0.18f, 0.58f, saturate(silkySheet * 0.40f + fibrousVeins * 0.32f + stormFiligree * 0.28f));
 
-    // Layer B: Sweeping curved braided white foam ribbons & wind-whipped fibrous strands
-    float spineDensity = drapeEnv * (0.28f + 1.15f * fibrousVeins + 0.32f * silkySheet) * (0.68f + 0.45f * microFroth);
-    float braidedSpineCov = smoothstep(0.32f, 0.76f, spineDensity) * lerp(0.42f, 0.86f, saturate(fibrousVeins * 0.65f + microFroth * 0.35f));
+    // Layer B: Sweeping curved braided white foam ribbons & wind-whipped filigree strands
+    float spineDensity = drapeEnv * (0.24f + 1.05f * fibrousVeins + 0.28f * silkySheet) * (0.58f + 0.62f * stormFiligree);
+    float braidedSpineCov = smoothstep(0.32f, 0.74f, spineDensity)
+                          * lerp(0.42f, 0.90f, saturate(fibrousVeins * 0.52f + stormFiligree * 0.48f));
 
-    // Layer C: Sculpted wind-sheared breaking crest ridges & spindrift plumes (feathered fibrous edges, ZERO cow-spots!)
+    // Layer C: Sculpted wind-sheared breaking crest ridges & spindrift plumes with crisp Wave-Hat tuft texture
     float crestEnergy = saturate(
-        (pinchEnergy * (0.58f + 0.85f * peakRidge)
-         + peakRidge * steepFace * 0.82f
-         + trailBoost * upperWave * 0.58f) * storm);
-    float crestFroth = saturate(fibrousVeins * 0.50f + silkySheet * 0.32f + microFroth * 0.32f);
-    float crestCrownCov = smoothstep(0.26f, 0.72f, crestEnergy * (0.58f + 0.88f * crestFroth))
-                        * lerp(0.68f, 0.98f, crestFroth);
+        (pinchEnergy * (0.60f + 0.88f * peakRidge)
+         + peakRidge * steepFace * 0.84f
+         + trailBoost * upperWave * 0.64f) * storm);
+    float crestFroth = saturate(fibrousVeins * 0.38f + stormFiligree * 0.34f + stormTufts * 0.36f);
+    float crestCrownCov = smoothstep(0.24f, 0.70f, crestEnergy * (0.54f + 0.92f * crestFroth))
+                        * lerp(0.70f, 0.98f, crestFroth);
 
-    // Combine smoothly graded multi-strand storm foam coverage
-    float totalCov = saturate(max(crestCrownCov, max(braidedSpineCov, drapedVeilCov))) * distFade;
+    // Combine smoothly graded multi-strand storm foam + 3-scale micro-bubble perforation (preserving dense boiling crowns)
+    float rawStormCov = saturate(max(crestCrownCov, max(braidedSpineCov, drapedVeilCov)));
+    float totalCov = saturate(rawStormCov * lerp(stormBubCut, 1.0f, saturate(crestCrownCov * 0.85f) * 0.68f)) * distFade;
     o.surfaceFoam = totalCov;
 
     // Sculpted non-uniform thickness & 3D relief for volumetric storm wave billows
-    float tCrown = crestCrownCov * lerp(0.68f, 1.00f, saturate(microFroth * 0.55f + fibrousVeins * 0.45f));
-    float tSpine = braidedSpineCov * lerp(0.32f, 0.76f, saturate(fibrousVeins * 0.62f + microFroth * 0.38f));
-    float tVeil  = drapedVeilCov * lerp(0.10f, 0.34f, silkySheet);
+    float tCrown = crestCrownCov * lerp(0.64f, 1.00f, saturate(stormTufts * 0.55f + fibrousVeins * 0.45f));
+    float tSpine = braidedSpineCov * lerp(0.32f, 0.76f, saturate(fibrousVeins * 0.55f + stormFiligree * 0.45f));
+    float tVeil  = drapedVeilCov * lerp(0.10f, 0.34f, saturate(silkySheet * 0.60f + stormFiligree * 0.40f));
     o.foamThickness = saturate(max(tCrown, max(tSpine, tVeil))) * distFade;
-    o.foamRelief    = saturate(o.foamThickness * 0.72f + (fibrousVeins * 0.20f + microFroth * 0.08f) * totalCov) * distFade;
+    o.foamRelief    = saturate(o.foamThickness * 0.68f + (fibrousVeins * 0.16f + microFroth * 0.16f) * totalCov) * distFade;
 
     // Subtle aerated sea-glass storm veil tightly under breaking crests & braided ribbons (fades smoothly past 180m)
     float jadeDistFade = 1.0f - smoothstep(80.0f, 240.0f, camDist);

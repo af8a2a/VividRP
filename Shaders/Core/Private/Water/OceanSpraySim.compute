@@ -473,8 +473,8 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
             float localFoam;
             SampleOceanCrestState(probeXZ, localDisp, localJ, localFoam);
 
-            float surge = saturate((localDisp.y + 0.16f) * 1.75f + localFoam * 0.72f);
-            if (SprayRand01(rng) > windwardImpact * (0.22f + 0.88f * surge))
+            float surge = VividOceanReefStrike(localDisp, windDir);
+            if (surge <= 0.05f || SprayRand01(rng) > windwardImpact * surge)
                 return;
 
             float3 originPos = float3(probeXZ.x, seaLevelY + max(localDisp.y, -0.08f) + 0.16f, probeXZ.y);
@@ -522,9 +522,6 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
             return;
 
         float4 sfSnap = _SprayShoreFieldMap.SampleLevel(sampler_LinearClamp, uvSnap, 0.0f);
-        if (sfSnap.x > 1.65f)
-            return;
-
         // A gently sloping beach drains as surface foam, without a rock-impact fan.
         // Undo the JFA field's 8 cm seed margin and half-texel distance bias
         // to estimate the drop per metre from the existing shoreline sample.
@@ -537,17 +534,16 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
 
         // Strict windward exposure gate: eliminates stray gray smoke dots on calm leeward cliff backs!
         float windwardDot = dot(-nOut, windDir);
-        float windwardImpact = reefWeight * smoothstep(-0.15f, 0.85f, windwardDot);
+        float windwardImpact = reefWeight * VividOceanReefContactWeight(sfSnap.x, windwardDot);
         if (windwardImpact <= 0.04f)
             return;
 
-        float3 rockDisp;
-        float rockJ;
-        float rockFoam;
-        SampleOceanCrestState(shoreXZ, rockDisp, rockJ, rockFoam);
-
-        // Swell-surge gate: fire explosive bursts when real swell crests & surf foam surge against the rock
-        float crestSurge = saturate((rockDisp.y + 0.14f) * 1.85f + rockFoam * 0.75f);
+        // Match the mirrored, unamplified swell that produces surface foam.
+        // A trailing FFT whitecap alone must never fire a fresh splash.
+        if (_SprayCounts.w == 0u)
+            return;
+        float3 rockDisp = SampleOceanDispFast(shoreXZ - 2.0f * sfSnap.x * nOut);
+        float crestSurge = VividOceanReefStrike(rockDisp, windDir);
         if (crestSurge <= 0.12f)
             return;
 
@@ -560,7 +556,7 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
 
         float3 originPos = float3(
             shoreXZ.x + nOut.x * (0.10f * SprayRand01(rng)),
-            seaLevelY + max(rockDisp.y, -0.08f) + 0.18f,
+            seaLevelY + rockDisp.y + 0.12f + 0.23f * crestSurge * windwardImpact,
             shoreXZ.y + nOut.y * (0.10f * SprayRand01(rng)));
 
         EmitReefCoherentFanBurst(originPos, nOut, windDir, windSpeed, windwardImpact, crestSurge, baseSize, lifeMin, lifeMax, rng);
@@ -600,12 +596,12 @@ void EmitOceanSprayCS(uint3 id : SV_DispatchThreadID)
                 float2 outXZ = normalize(float2(dX - sdfDist, dZ - sdfDist) + float2(1e-4f, 0.0f));
 
                 float windwardImpact = smoothstep(-0.15f, 0.85f, dot(-outXZ, windDir));
-                float swellSurge = saturate((dispWS.y + 0.16f) * 1.65f + foam * 0.65f);
+                float swellSurge = VividOceanReefStrike(dispWS, windDir);
                 float crashProb = saturate(_SprayRates.z * globalIntensity * dt * 0.68f
                     * saturate(1.0f - sdfDist / 1.45f)
                     * windwardImpact
-                    * (0.20f + 0.85f * swellSurge));
-                if (windwardImpact > 0.05f && SprayRand01(rng) <= crashProb)
+                    * swellSurge);
+                if (windwardImpact > 0.05f && swellSurge > 0.05f && SprayRand01(rng) <= crashProb)
                 {
                     EmitReefCoherentFanBurst(surfPosWS + float3(0.0f, 0.16f, 0.0f), outXZ, windDir, windSpeed, windwardImpact, swellSurge, baseSize, lifeMin, lifeMax, rng);
                     return;

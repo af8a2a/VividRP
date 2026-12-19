@@ -924,6 +924,8 @@ struct VividCoastalShoalingSample
     float openSeaAttenXZ;   // Horizontal Trochoidal chop damping near cliffs (prevents triangle fold-over)
     float breakingEnergy;   // Miche H/d > 0.78 breaking roller foam injection (0..1)
     float swashRunup;       // Dynamic wave-set runup intensity (0..1) driving wet shoreline splash
+    float2 reefContact;     // Steep-face weight and instant wave-driven foam source
+    float3 reefTransport;   // XZ path gradient correction and upstream shelter for mobile foam
     float breakerAge;       // Fraction of a period since the refracted primary crest passed
     float breakerIndex;     // Integral cycle of that same crest, including the local refraction delay
 };
@@ -1058,7 +1060,8 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float breakerAmp,
     float baseWavelength,
     float shoalingDepth,
-    bool evalFragmentDetail)
+    bool evalFragmentDetail,
+    float3 localSwell = float3(0.0f, 0.0f, 0.0f))
 {
     VividCoastalShoalingSample o;
     o.displacementWS = 0.0f.xxx;
@@ -1067,6 +1070,8 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     o.openSeaAttenXZ = 1.0f;
     o.breakingEnergy = 0.0f;
     o.swashRunup = 0.0f;
+    o.reefContact = 0.0f.xx;
+    o.reefTransport = 0.0f.xxx;
     o.breakerAge = 0.0f;
     o.breakerIndex = 0.0f;
 
@@ -1091,9 +1096,26 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float2 inwardDir = -nShore; // Points from open sea straight into the coastline
     float2 deepDir = (dot(windDirXZ, windDirXZ) > 1e-4f) ? normalize(windDirXZ) : float2(0.86f, 0.51f);
 
+    // A shelf between rocks can be shallow on both sides of the gap.
+    // Check for a steep drop at the lip and along the incoming wave.
+    float face = VividOceanShoreWallWeight(shoreDist, trueDepth);
+#if defined(VIVID_OCEAN_SHORE_FIELD)
+    [branch]
+    if (face < 1.0f && shoreDist < 2.75f)
+    {
+        float d, depth;
+        float2 normal;
+        if (shoreDist < 1.25f && VividOceanTrySampleShoreField(worldXZ + nShore * (1.25f - shoreDist), d, depth, normal))
+            face = max(face, smoothstep(0.70f, 1.16f, depth) * (1.0f - smoothstep(0.5f, 1.25f, shoreDist)));
+        if (VividOceanTrySampleShoreField(worldXZ - deepDir * 4.5f, d, depth, normal))
+            face = max(face, smoothstep(0.86f, 1.20f, depth - 0.45f * trueDepth) * (1.0f - smoothstep(1.45f, 2.75f, shoreDist)));
+    }
+#endif
+    o.reefContact.x = face;
+
     // Only the cross-shore beach roller needs a consistent nearest shore.
     // The travelling wave must cross the medial axis between two rocks.
-    float reef = smoothstep(0.50f, 1.05f, trueDepth);
+    float reef = max(face, smoothstep(0.50f, 1.05f, trueDepth));
     if (reef < 1.0f)
     {
         float alignment = VividOceanShoreDirectionWeight(worldXZ, shoreDist, nShore, shoalingDepth);
@@ -1154,6 +1176,9 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
         float3 ripples;
         float3 detour = VividOceanReefDetour(worldXZ, deepDir, shoreDist, L0,
             ripplePhase, kRipple, transmission, ripples);
+        o.reefTransport = float3(detour.yz, 1.0f - transmission) * reef;
+        // Keep the primary swell in the shadow, with a smaller loss than the roller.
+        o.openSeaAttenY -= 0.55f * o.reefTransport.z * smoothstep(0.82f, 1.25f, trueDepth);
         float2 travel = deepDir + detour.yz;
         float dist = dot(worldXZ, deepDir) + detour.x;
         float kShort = kDeep * 2.12f;
@@ -1178,9 +1203,13 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float greenShoalBoost = lerp(1.0f, 1.28f, smoothstep(max(shoalingDepth * 1.35f, 4.0f), 1.4f, trueDepth));
     float collapseAtten = smoothstep(0.45f, lerp(3.25f, 1.95f, reef), shoreDist) * smoothstep(0.18f, 1.15f, trueDepth);
 
+    // Retain the approaching roller all the way to a steep face. Only the
+    // beach roller collapses on the last stretch of shoaling sand.
+    collapseAtten = lerp(collapseAtten, 1.0f, face);
+
     // Wave-set envelope modulates breaker height organically over time
     float setMod = 0.78f + 0.22f * sin(time * 0.42f + organicWarp * 0.8f);
-    float waveScaleClamp = clamp(baseWaveScale, 0.45f, 1.25f);
+    float waveScaleClamp = clamp(baseWaveScale, 0.45f * (1.0f - face), 1.25f);
     float amp = breakerAmp * waveScaleClamp * energy * enterShoal * shallowShoalWeight * greenShoalBoost * collapseAtten * setMod * saturate(refractionStrength);
 
     float normProfile = rcp(1.0f + steepSkew + 0.30f);
@@ -1190,38 +1219,57 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float maxSafeHoriz = max(shoreDist - 0.60f, 0.0f) * 0.30f;
     float horizPitch = clamp(rawHorizPitch, -maxSafeHoriz, maxSafeHoriz);
 
-    // 3b. Distance-Field Rock-Impact Dynamics:
-    //     (a) Outgoing Reflected Clapotis Wave (shoreDist*k - omega*t) rebounding off steep windward rocks
-    //         and interfering with incoming swells at the rock foot;
-    //     (b) Safe vertical Wave Run-Up surge piling water against the windward rock base on crest impact
-    //         (strictly vertical & bounded so triangles never fold up cliff walls!).
-    float windwardHit = smoothstep(-0.18f, 0.78f, cosAttack);
-    // Keep the reflected height, slopes and foam pulse inside the same impact
-    // zone. A gentle beach dissipates the wave in the swash.
     float breakerWeight = VividOceanShoreBreakerWeight(shoreDist);
-    float impact = VividOceanShoreWallWeight(shoreDist, trueDepth) * windwardHit * (1.0f - smoothstep(0.55f, 2.25f, shoreDist));
-    float kRefl = kDeep * 1.72f;
-    float phiRefl = shoreDist * kRefl - omega1 * (time * 1.16f) - organicWarp * 0.85f;
-    float sRefl, cRefl;
-    sincos(phiRefl, sRefl, cRefl);
-    float reflDecay = exp(-shoreDist * 0.26f) * smoothstep(0.18f, 0.95f, shoreDist);
-    float reflAmp = breakerAmp * waveScaleClamp * 0.36f * impact * reflDecay * setMod * saturate(refractionStrength);
-
-    // Safe vertical wave-impact run-up right at the rock foot when crest slams into the windward face
-    // (smooth across shoreDist=0 so vertices inside the rock share the same elevation -> zero seam/dip!)
+    float windwardHit = smoothstep(-0.18f, 0.78f, cosAttack);
     float crestPulse = pow(saturate(s1 * 0.50f + 0.50f), 1.65f);
     float runUpBand = exp(-shoreDist * 0.72f);
     float runUpY = min(breakerAmp * waveScaleClamp * 0.55f, 0.22f) * windwardHit * runUpBand * crestPulse * setMod * saturate(refractionStrength);
+    runUpY *= 1.0f - face;
 
-    float totalCoastalY = eta * amp + sRefl * reflAmp + runUpY;
+    // Compress the rising flank over a fraction of the incident wavelength.
+    // The local wave reaches the offshore edge first. The mirrored wave
+    // below only drives the last push at the wall and the returning shoulder.
+    float approachLength = clamp(0.40f * L0, 2.4f, 6.5f);
+    float approach = saturate(shoreDist / approachLength);
+    float rising = -dot(localSwell.xz, deepDir);
+    float incoming = smoothstep(0.0f, 0.32f, localSwell.y + 0.80f * rising)
+                   * smoothstep(-0.13f, 0.08f, rising);
+    float bank = max(face, smoothstep(0.72f, 1.15f, trueDepth - 0.11f * shoreDist));
+    float compression = min(1.36f * breakerAmp * waveScaleClamp, 0.32f) * incoming * bank
+                      * smoothstep(0.08f, 0.88f, cosAttack) * saturate(refractionStrength)
+                      * (1.0f - o.reefTransport.z);
+    runUpY += compression * (1.0f - approach) * (1.0f - approach) * (1.0f + 2.0f * approach);
+    float2 impactSlope = -nShore * (compression * 6.0f * approach * (1.0f - approach) / approachLength);
+
+    // Mirror the incident field for a phase-continuous rebound at the rock.
+    // Never feed the amplified result back into the breaker.
+    float incidentWeight = face * saturate(refractionStrength) * saturate(1.0f - o.reefTransport.z);
+    float exposed = incidentWeight * smoothstep(0.03f, 0.80f, cosAttack) * (1.0f - smoothstep(1.15f, 2.75f, shoreDist));
+    [branch]
+    if (exposed > 1e-3f)
+    {
+        float2 mirror = worldXZ - 2.0f * shoreDist * nShore;
+        float3 incident = VividSampleOceanWaves(float3(mirror.x, 0.0f, mirror.y),
+            time, 0.0f, deepDir, baseWaveScale, 1.0f, 1.0f, 0.0f, false).displacementWS;
+        float strike = VividOceanReefStrike(incident, deepDir);
+        o.reefContact.y = strike * incidentWeight * VividOceanReefContactWeight(shoreDist, cosAttack);
+
+        // The steep, narrow uprush sheds foam while the broader returning
+        // shoulder can still disturb the water after generation has stopped.
+        float pile = min(0.72f * breakerAmp * waveScaleClamp, 0.19f) * strike * exposed * exp(-1.38f * shoreDist);
+        float rebound = clamp(incident.y, -0.12f, 0.42f) * 0.38f * exposed * runUpBand;
+        runUpY += pile + rebound;
+        impactSlope -= nShore * (1.38f * pile + 0.72f * rebound);
+    }
+
+    float totalCoastalY = eta * amp + runUpY;
     o.displacementWS = float3(pitchDir.x * horizPitch, totalCoastalY, pitchDir.y * horizPitch);
 
     // 4. Analytical surface gradient for crisp glossy roller wave faces + reflected interference chop
-    if (evalFragmentDetail && (amp > 1e-4f || reflAmp > 1e-4f))
+    if (evalFragmentDetail)
     {
         float crestSharpen = rcp(max(1.0f - s1 * 0.32f * saturate(1.0f - cRatio), 0.58f));
         float2 rollerSlope = slope * (amp * normProfile * crestSharpen);
-        float2 impactSlope = nShore * (cRefl * reflAmp * kRefl);
         o.slopeXZ = rollerSlope + impactSlope;
     }
 
@@ -1229,8 +1277,9 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float crestPeak = pow(saturate(s1 * 0.52f + 0.52f), 2.1f);
     float breakBand = breakerWeight * smoothstep(0.10f, 0.75f, shoreDist);
     float micheExcess = saturate((amp * 2.6f) / max(trueDepth, 0.25f) - 0.38f);
-    float rockSlamBurst = saturate(runUpBand * (0.45f + 0.85f * crestPulse) * windwardHit * (0.925f + 0.175f * impact * sRefl));
-    o.breakingEnergy = saturate(max(crestPeak * max(breakBand * 0.85f, micheExcess * enterShoal) * exposure * 1.20f, rockSlamBurst * 1.15f));
+    float beachRunup = saturate(runUpBand * (0.45f + 0.85f * crestPulse) * windwardHit * 0.925f);
+    o.breakingEnergy = saturate(max(crestPeak * max(breakBand * 0.85f, micheExcess * enterShoal) * exposure * 1.20f, beachRunup * 1.15f));
+    o.breakingEnergy = lerp(o.breakingEnergy, o.reefContact.y, face);
     o.swashRunup = saturate((0.46f + 0.54f * crestPulse) * setMod * (0.35f + 0.65f * windwardHit));
     return o;
 }

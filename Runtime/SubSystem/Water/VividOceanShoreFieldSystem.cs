@@ -40,7 +40,9 @@ namespace VividRP.Runtime
         private const string ShoreFieldKeywordName = "VIVID_OCEAN_SHORE_FIELD";
 
         private static readonly int ShoreFieldMapId = Shader.PropertyToID("_VividOceanShoreFieldMap");
+        private static readonly int ShoreSmoothDepthMapId = Shader.PropertyToID("_VividOceanShoreSmoothDepthMap");
         private static readonly int ShoreFieldParamsId = Shader.PropertyToID("_VividOceanShoreFieldParams");
+        private static readonly int ShoreDepthAttenParamsId = Shader.PropertyToID("_VividOceanShoreDepthAttenParams");
         private static readonly int ShoreCaptureBoundsId = Shader.PropertyToID("_ShoreCaptureBounds");
         private static readonly int ShoreCaptureDepthRangeId = Shader.PropertyToID("_ShoreCaptureDepthRange");
 
@@ -51,6 +53,8 @@ namespace VividRP.Runtime
         private static readonly int ShoreJfaReadId = Shader.PropertyToID("_ShoreJfaRead");
         private static readonly int ShoreJfaWriteId = Shader.PropertyToID("_ShoreJfaWrite");
         private static readonly int ShoreFieldOutId = Shader.PropertyToID("_ShoreFieldOut");
+        private static readonly int ShoreSmoothDepthSeedOutId = Shader.PropertyToID("_ShoreSmoothDepthSeedOut");
+        private static readonly int ShoreSmoothDepthOutId = Shader.PropertyToID("_ShoreSmoothDepthOut");
         private static readonly int ShoreFieldGridId = Shader.PropertyToID("_ShoreFieldGrid");
         private static readonly int ShoreFieldOriginAndStepId = Shader.PropertyToID("_ShoreFieldOriginAndStep");
         private static readonly int ShoreExclusionCenterFwdId = Shader.PropertyToID("_ShoreExclusionCenterFwd");
@@ -98,6 +102,8 @@ namespace VividRP.Runtime
         private static int s_SeedKernel = -1;
         private static int s_StepKernel = -1;
         private static int s_FinalizeKernel = -1;
+        private static int s_SmoothDepthHorizKernel = -1;
+        private static int s_SmoothDepthVertKernel = -1;
 
         private static GameObject s_OrthoCameraGo;
         private static Camera s_OrthoCamera;
@@ -107,7 +113,9 @@ namespace VividRP.Runtime
         private static RenderTexture s_JfaPingRT;
         private static RenderTexture s_JfaPongRT;
         private static RenderTexture s_ShoreFieldRT;
+        private static RenderTexture s_SmoothDepthRT;
         private static RTHandle s_ShoreFieldRTH;
+        private static RTHandle s_SmoothDepthRTH;
         private static RTHandle s_HeightRTH;
         private static RTHandle s_SandMoisture;
         private static MaterialPropertyBlock s_HistoryProperties;
@@ -164,6 +172,8 @@ namespace VividRP.Runtime
         public static int TotalCaptureCount => s_CaptureCount;
         internal static RenderTexture ShoreFieldTexture => s_ShoreFieldRT;
         internal static RTHandle ShoreFieldRTHandle => s_ShoreFieldRTH;
+        internal static RenderTexture SmoothDepthTexture => s_SmoothDepthRT;
+        internal static RTHandle SmoothDepthRTHandle => s_SmoothDepthRTH;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -219,6 +229,8 @@ namespace VividRP.Runtime
                     s_SeedKernel = s_JfaCompute.HasKernel("SeedShoreJfaCS") ? s_JfaCompute.FindKernel("SeedShoreJfaCS") : -1;
                     s_StepKernel = s_JfaCompute.HasKernel("StepShoreJfaCS") ? s_JfaCompute.FindKernel("StepShoreJfaCS") : -1;
                     s_FinalizeKernel = s_JfaCompute.HasKernel("FinalizeShoreJfaCS") ? s_JfaCompute.FindKernel("FinalizeShoreJfaCS") : -1;
+                    s_SmoothDepthHorizKernel = s_JfaCompute.HasKernel("SmoothDepthHorizCS") ? s_JfaCompute.FindKernel("SmoothDepthHorizCS") : -1;
+                    s_SmoothDepthVertKernel = s_JfaCompute.HasKernel("SmoothDepthVertCS") ? s_JfaCompute.FindKernel("SmoothDepthVertCS") : -1;
                 }
             }
         }
@@ -246,11 +258,17 @@ namespace VividRP.Runtime
                 s_ShoreFieldRTH.Release();
                 s_ShoreFieldRTH = null;
             }
+            if (s_SmoothDepthRTH != null)
+            {
+                s_SmoothDepthRTH.Release();
+                s_SmoothDepthRTH = null;
+            }
             ReleaseRT(ref s_HeightRT);
             ReleaseRT(ref s_DepthRT);
             ReleaseRT(ref s_JfaPingRT);
             ReleaseRT(ref s_JfaPongRT);
             ReleaseRT(ref s_ShoreFieldRT);
+            ReleaseRT(ref s_SmoothDepthRT);
 
             if (s_HeightCaptureMaterial != null)
             {
@@ -270,6 +288,8 @@ namespace VividRP.Runtime
             s_SeedKernel = -1;
             s_StepKernel = -1;
             s_FinalizeKernel = -1;
+            s_SmoothDepthHorizKernel = -1;
+            s_SmoothDepthVertKernel = -1;
             s_HasValidCapture = false;
             s_IsActiveThisFrame = false;
             s_CachedSceneHandle = 0UL;
@@ -292,6 +312,7 @@ namespace VividRP.Runtime
             {
                 s_HasMoisture = s_HasShoreFoam = s_HasRockRunoff = false;
                 cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                cmd.SetGlobalVector(ShoreDepthAttenParamsId, Vector4.zero);
                 return;
             }
 
@@ -299,33 +320,40 @@ namespace VividRP.Runtime
             Camera camera = cameraData?.camera;
             if (camera == null || camera.cameraType == CameraType.Preview || camera.cameraType == CameraType.Reflection)
             {
-                if (s_HasValidCapture && s_ShoreFieldRT != null)
-                    BindGlobals(cmd);
+                if (s_HasValidCapture && s_ShoreFieldRT != null && s_SmoothDepthRT != null)
+                    BindGlobals(cmd, settings);
                 else
+                {
                     cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                    cmd.SetGlobalVector(ShoreDepthAttenParamsId, Vector4.zero);
+                }
                 return;
             }
 
             if (IsFrameDebuggerFrozen)
             {
                 if (s_HasValidCapture && s_ShoreFieldRT != null && s_ShoreFieldRT.IsCreated()
+                    && s_SmoothDepthRT != null && s_SmoothDepthRT.IsCreated()
                     && s_HeightRT != null && s_HeightRT.IsCreated())
                 {
                     s_ShoreFieldRTH ??= RTHandles.Alloc(s_ShoreFieldRT);
+                    s_SmoothDepthRTH ??= RTHandles.Alloc(s_SmoothDepthRT);
                     s_IsActiveThisFrame = true;
-                    BindGlobals(cmd);
+                    BindGlobals(cmd, settings);
                 }
                 else
                 {
                     cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                    cmd.SetGlobalVector(ShoreDepthAttenParamsId, Vector4.zero);
                 }
                 return;
             }
 
             EnsureResources();
-            if (s_ShoreFieldRT == null || s_OrthoCamera == null)
+            if (s_ShoreFieldRT == null || s_SmoothDepthRT == null || s_OrthoCamera == null)
             {
                 cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                cmd.SetGlobalVector(ShoreDepthAttenParamsId, Vector4.zero);
                 return;
             }
 
@@ -359,11 +387,12 @@ namespace VividRP.Runtime
             if (s_HasValidCapture)
             {
                 s_IsActiveThisFrame = true;
-                BindGlobals(cmd);
+                BindGlobals(cmd, settings);
             }
             else
             {
                 cmd.SetKeyword(in s_ShoreFieldKeyword, false);
+                cmd.SetGlobalVector(ShoreDepthAttenParamsId, Vector4.zero);
             }
         }
 
@@ -372,6 +401,18 @@ namespace VividRP.Runtime
             sand = foam = rockRunoff = false;
             if (!IsActive || !VividOceanSystem.IsActive)
                 return;
+
+            // Always import the cached shore field + cliff-protected smooth depth for ForwardRefractionPass
+            // even when shoreline foam history passes are disabled (per-cascade FFT depth attenuation reads it!).
+            if (s_HeightRT != null && s_HeightRT.IsCreated())
+            {
+                s_HeightRTH ??= RTHandles.Alloc(s_HeightRT);
+                PassRecorder.ImportTextureForPass(pass, s_HeightRTH);
+            }
+            if (s_ShoreFieldRTH != null)
+                PassRecorder.ImportTextureForPass(pass, s_ShoreFieldRTH);
+            if (s_SmoothDepthRTH != null)
+                PassRecorder.ImportTextureForPass(pass, s_SmoothDepthRTH);
 
             var settings = VividOceanSceneRegistry.SelectPrimary();
             if (settings == null || !settings.TryGetComponent(out Renderer surface) || !surface.enabled)
@@ -411,10 +452,6 @@ namespace VividRP.Runtime
 
             bool freezeForFrameDebugger = IsFrameDebuggerFrozen;
 
-            // The swash draws read the bed even when histories are disabled.
-            s_HeightRTH ??= RTHandles.Alloc(s_HeightRT);
-            PassRecorder.ImportTextureForPass(pass, s_HeightRTH);
-            PassRecorder.ImportTextureForPass(pass, s_ShoreFieldRTH);
             if (freezeForFrameDebugger)
             {
                 sand = sand && s_HasMoisture && s_SandMoisture != null && s_SandMoisture.rt != null && s_SandMoisture.rt.IsCreated();
@@ -794,11 +831,25 @@ namespace VividRP.Runtime
                 }
 
                 // 4. Finalize bilinear RGBA16F (shoreDistMeters, trueDepthMeters, shoreNormalX, shoreNormalZ)
+                //    and seed cliff-protected (depth * weight, weight) into the spare JFA RT (writeRT).
                 cmd.SetComputeVectorParam(s_JfaCompute, ShoreFieldOriginAndStepId, new Vector4(originMinX, originMinZ, 1.0f, exclusionCount));
                 cmd.SetComputeTextureParam(s_JfaCompute, s_FinalizeKernel, ShoreHeightTexId, s_HeightRT);
                 cmd.SetComputeTextureParam(s_JfaCompute, s_FinalizeKernel, ShoreJfaReadId, readRT);
                 cmd.SetComputeTextureParam(s_JfaCompute, s_FinalizeKernel, ShoreFieldOutId, s_ShoreFieldRT);
+                cmd.SetComputeTextureParam(s_JfaCompute, s_FinalizeKernel, ShoreSmoothDepthSeedOutId, writeRT);
                 cmd.DispatchCompute(s_JfaCompute, s_FinalizeKernel, groups, groups, 1);
+
+                // 5. Separable 17-tap cliff-protected smooth depth (reusing writeRT -> readRT -> s_SmoothDepthRT)
+                if (s_SmoothDepthHorizKernel >= 0 && s_SmoothDepthVertKernel >= 0 && s_SmoothDepthRT != null)
+                {
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthHorizKernel, ShoreJfaReadId, writeRT);
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthHorizKernel, ShoreJfaWriteId, readRT);
+                    cmd.DispatchCompute(s_JfaCompute, s_SmoothDepthHorizKernel, groups, groups, 1);
+
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthVertKernel, ShoreJfaReadId, readRT);
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthVertKernel, ShoreSmoothDepthOutId, s_SmoothDepthRT);
+                    cmd.DispatchCompute(s_JfaCompute, s_SmoothDepthVertKernel, groups, groups, 1);
+                }
             }
 
             return true;
@@ -852,13 +903,15 @@ namespace VividRP.Runtime
             return count;
         }
 
-        private static void BindGlobals(CommandBuffer cmd)
+        private static void BindGlobals(CommandBuffer cmd, VividOceanSpectrumSettings settings)
         {
             float originMinX = s_CachedCenterXZ.x - HalfSizeMeters;
             float originMinZ = s_CachedCenterXZ.y - HalfSizeMeters;
             cmd.SetGlobalTexture(ShoreFieldMapId, s_ShoreFieldRT);
+            cmd.SetGlobalTexture(ShoreSmoothDepthMapId, s_SmoothDepthRT != null ? (Texture)s_SmoothDepthRT : Texture2D.whiteTexture);
             cmd.SetGlobalTexture(SandHeightId, s_HeightRT);
             cmd.SetGlobalVector(ShoreFieldParamsId, new Vector4(originMinX, originMinZ, 1.0f / WorldSizeMeters, WorldSizeMeters));
+            cmd.SetGlobalVector(ShoreDepthAttenParamsId, settings != null ? settings.CoastalDepthAttenParams : Vector4.zero);
             cmd.SetKeyword(in s_ShoreFieldKeyword, true);
         }
 
@@ -917,6 +970,20 @@ namespace VividRP.Runtime
             if (s_ShoreFieldRTH == null && s_ShoreFieldRT != null)
             {
                 s_ShoreFieldRTH = RTHandles.Alloc(s_ShoreFieldRT);
+            }
+            if (s_SmoothDepthRT == null || !s_SmoothDepthRT.IsCreated())
+            {
+                if (s_SmoothDepthRTH != null)
+                {
+                    s_SmoothDepthRTH.Release();
+                    s_SmoothDepthRTH = null;
+                }
+                Invalidate();
+                s_SmoothDepthRT = CreateRT("VividOceanShoreSmoothDepth", GraphicsFormat.R16_SFloat, DepthBits.None, true, FilterMode.Bilinear);
+            }
+            if (s_SmoothDepthRTH == null && s_SmoothDepthRT != null)
+            {
+                s_SmoothDepthRTH = RTHandles.Alloc(s_SmoothDepthRT);
             }
         }
 

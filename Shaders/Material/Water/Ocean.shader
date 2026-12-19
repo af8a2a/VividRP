@@ -3378,7 +3378,15 @@ Shader "VividRP/Material/Water/Ocean"
 
                 float shoalDepthValue = hasWorldShoreField ? min(trueWaterDepth, shoreHorizDist * 1.15f) : verticalDepth;
                 float shoalingT = (hasWorldShoreField || hasOpaqueGround) ? saturate(shoalDepthValue / max(_ShoalingDepth, 0.5f)) : 1.0f;
-                float shoalingSlopeDamp = lerp(1.0f - saturate(_ShoalingNormalDamp), 1.0f, smoothstep(0.0f, 1.0f, shoalingT));
+                // When physical per-cascade FFT depth attenuation is active, long swells are already damped
+                // by seabed depth while fine ripples remain naturally crisp — lighten the legacy uniform slope damp
+                // so shallow lagoons keep Crest/CryENGINE fine wind ripples instead of being double-flattened.
+                float depthAttenBlend = 0.0f;
+                #if defined(VIVID_OCEAN_SHORE_FIELD)
+                    depthAttenBlend = saturate(_VividOceanShoreDepthAttenParams.x);
+                #endif
+                float effShoalNormalDamp = _ShoalingNormalDamp * lerp(1.0f, 0.42f, depthAttenBlend);
+                float shoalingSlopeDamp = lerp(1.0f - saturate(effShoalNormalDamp), 1.0f, smoothstep(0.0f, 1.0f, shoalingT));
                 float coastalDamp = lerp(0.28f, 1.0f, shoreFade) * shoalingSlopeDamp;
                 // Breaking against a cliff should not inherit the flat beach normal.
                 coastalDamp = lerp(coastalDamp, 1.0f, coastalShoal.reefContact.x);

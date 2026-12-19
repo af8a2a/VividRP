@@ -12,11 +12,19 @@
 //                                      G = true vertical water depth straight down to seabed (meters)
 //                                      B = outward seaward horizontal shore normal X (-1..1)
 //                                      A = outward seaward horizontal shore normal Z (-1..1)
+//                                    Also seeds cliff-protected (depth, weight) into the spare JFA RT.
+//   - Kernel 4 (SmoothDepthHorizCS): 17-tap horizontal separable Gaussian over cliff-protected depth.
+//   - Kernel 5 (SmoothDepthVertCS):  17-tap vertical separable Gaussian outputting bilinear R16F
+//                                    cliff-protected smooth seabed depth (meters) for per-cascade FFT
+//                                    water-depth attenuation (gentle beaches damp to 0m; steep cliffs
+//                                    keep surrounding water depth continuous into the rock face).
 
 #pragma kernel CleanSuspendedOverhangsCS
 #pragma kernel SeedShoreJfaCS
 #pragma kernel StepShoreJfaCS
 #pragma kernel FinalizeShoreJfaCS
+#pragma kernel SmoothDepthHorizCS
+#pragma kernel SmoothDepthVertCS
 #pragma use_dxc
 
 Texture2D<float>    _ShoreHeightTex;
@@ -26,6 +34,8 @@ Texture2D<float2>   _ShoreWaterlineTex;
 Texture2D<float2>   _ShoreJfaRead;
 RWTexture2D<float2> _ShoreJfaWrite;
 RWTexture2D<float4> _ShoreFieldOut;
+RWTexture2D<float2> _ShoreSmoothDepthSeedOut;
+RWTexture2D<float>  _ShoreSmoothDepthOut;
 
 // (resolution, seaLevelY, worldSizeMeters, texelSizeMeters)
 float4 _ShoreFieldGrid;
@@ -237,4 +247,128 @@ void FinalizeShoreJfaCS(uint3 id : SV_DispatchThreadID)
         shoreDistMeters = 0.0f;
 
     _ShoreFieldOut[id.xy] = float4(shoreDistMeters, trueDepth, normalXZ.x, normalXZ.y);
+
+    // Seed cliff-protected normalized-convolution depth into the spare JFA RT (0 extra scratch VRAM):
+    //   - Dynamic vessel / passive-float exclusions: weight 0.0 so surrounding real seabed depth
+    //     interpolates cleanly under hulls/buoys (never inject a false 40m depth spike under a boat!)
+    //   - Open ocean & fluid cells: full weight (1.0) with true vertical seabed depth (isolated single-texel
+    //     unmodeled voids surrounded by dry inland terrain are rejected with weight 0.0)
+    //   - Gentle sandy beach (gentle slope): full weight with depth 0.0m so long swells smoothly subside
+    //   - Steep volcanic boulders / cliffs right on the waterline: weight 0.0 so surrounding deep water
+    //     extrapolates flat across the rock silhouette (prevents vertex sinkhole craters & water skirts!)
+    //   - Deep inland dry terrain (>1m from water): gentle 0.0m anchor so distant voids cannot bleed inland
+    float2 worldXZ = originMin + (float2(id.xy) + 0.5f) * texelSize;
+    bool isExcluded = (exclCount > 0 && IsInsideVesselExclusion(worldXZ, exclCount));
+    float seedDepth = trueDepth;
+    float seedWeight = 1.0f;
+
+    [branch]
+    if (isExcluded)
+    {
+        seedDepth = 0.0f;
+        seedWeight = 0.0f;
+    }
+    else if (h <= -85.0f)
+    {
+        // Only treat unmodeled void as 40m open ocean if at least 2 orthogonal neighbors are also fluid/void
+        int2 c = int2(id.xy);
+        int fluidNbrs = 0;
+        fluidNbrs += (SampleCleanHeight(c + int2(-1,  0), res, originMin, texelSize, exclCount) < seaLevelY - 0.05f) ? 1 : 0;
+        fluidNbrs += (SampleCleanHeight(c + int2( 1,  0), res, originMin, texelSize, exclCount) < seaLevelY - 0.05f) ? 1 : 0;
+        fluidNbrs += (SampleCleanHeight(c + int2( 0, -1), res, originMin, texelSize, exclCount) < seaLevelY - 0.05f) ? 1 : 0;
+        fluidNbrs += (SampleCleanHeight(c + int2( 0,  1), res, originMin, texelSize, exclCount) < seaLevelY - 0.05f) ? 1 : 0;
+        if (fluidNbrs < 2)
+        {
+            seedDepth = 0.0f;
+            seedWeight = 0.0f;
+        }
+    }
+    else if (trueDepth <= 0.02f)
+    {
+        int2 c = int2(id.xy);
+        float hL = SampleCleanHeight(c + int2(-1,  0), res, originMin, texelSize, exclCount);
+        float hR = SampleCleanHeight(c + int2( 1,  0), res, originMin, texelSize, exclCount);
+        float hD = SampleCleanHeight(c + int2( 0, -1), res, originMin, texelSize, exclCount);
+        float hU = SampleCleanHeight(c + int2( 0,  1), res, originMin, texelSize, exclCount);
+        float voidProxy = seaLevelY - 6.0f;
+        hL = (hL > -85.0f) ? hL : voidProxy;
+        hR = (hR > -85.0f) ? hR : voidProxy;
+        hD = (hD > -85.0f) ? hD : voidProxy;
+        hU = (hU > -85.0f) ? hU : voidProxy;
+        float2 gradH = float2(hR - hL, hU - hD) / (2.0f * max(texelSize, 0.01f));
+        float slope = length(gradH);
+        float elevAboveSea = max(h - seaLevelY, 0.0f);
+
+        // Check 2-texel (1m) ring to distinguish deep-inland dry terrain from waterline boulders/cliffs
+        float minRing2 = min(
+            min(SampleCleanHeight(c + int2(-2,  0), res, originMin, texelSize, exclCount),
+                SampleCleanHeight(c + int2( 2,  0), res, originMin, texelSize, exclCount)),
+            min(SampleCleanHeight(c + int2( 0, -2), res, originMin, texelSize, exclCount),
+                SampleCleanHeight(c + int2( 0,  2), res, originMin, texelSize, exclCount)));
+        bool deepInland = (minRing2 > seaLevelY + 0.15f) && (elevAboveSea > 0.65f);
+
+        float gentleBySlope = 1.0f - smoothstep(0.18f, 0.34f, slope);
+        float gentleByElev  = 1.0f - smoothstep(0.35f, 0.85f, elevAboveSea);
+        seedDepth = 0.0f;
+        seedWeight = deepInland ? 0.45f : (gentleBySlope * gentleByElev);
+    }
+    _ShoreSmoothDepthSeedOut[id.xy] = float2(seedDepth * seedWeight, seedWeight);
+}
+
+static const int kSmoothDepthRadius = 8;
+// sigma = 3.2 texels (= 1.6m at 0.5m/texel), radius = 8 texels (+/-4.0m cliff protection reach)
+static const float kSmoothDepthInvTwoSigmaSq = 0.048828125f;
+
+[numthreads(8, 8, 1)]
+void SmoothDepthHorizCS(uint3 id : SV_DispatchThreadID)
+{
+    int res = (int)round(_ShoreFieldGrid.x);
+    if ((int)id.x >= res || (int)id.y >= res)
+        return;
+
+    int2 c = int2(id.xy);
+    int maxC = res - 1;
+    float sumWeightedDepth = 0.0f;
+    float sumWeight = 0.0f;
+
+    [unroll]
+    for (int dx = -kSmoothDepthRadius; dx <= kSmoothDepthRadius; dx++)
+    {
+        float w = exp(-(float)(dx * dx) * kSmoothDepthInvTwoSigmaSq);
+        int sx = clamp(c.x + dx, 0, maxC);
+        float2 sampleDW = _ShoreJfaRead.Load(int3(sx, c.y, 0));
+        sumWeightedDepth += sampleDW.x * w;
+        sumWeight += sampleDW.y * w;
+    }
+
+    _ShoreJfaWrite[id.xy] = float2(sumWeightedDepth, sumWeight);
+}
+
+[numthreads(8, 8, 1)]
+void SmoothDepthVertCS(uint3 id : SV_DispatchThreadID)
+{
+    int res = (int)round(_ShoreFieldGrid.x);
+    if ((int)id.x >= res || (int)id.y >= res)
+        return;
+
+    int2 c = int2(id.xy);
+    int maxC = res - 1;
+    float totalWeightedDepth = 0.0f;
+    float totalWeight = 0.0f;
+
+    [unroll]
+    for (int dy = -kSmoothDepthRadius; dy <= kSmoothDepthRadius; dy++)
+    {
+        float w = exp(-(float)(dy * dy) * kSmoothDepthInvTwoSigmaSq);
+        int sy = clamp(c.y + dy, 0, maxC);
+        float2 sampleDW = _ShoreJfaRead.Load(int3(c.x, sy, 0));
+        totalWeightedDepth += sampleDW.x * w;
+        totalWeight += sampleDW.y * w;
+    }
+
+    float normDepth = (totalWeight > 1e-4f) ? (totalWeightedDepth / totalWeight) : 0.0f;
+    // Fade smoothly to 0m deep inside large landmasses (>4m from water) while keeping cliff interiors
+    // within 4m of deep water completely continuous with the surrounding seabed depth.
+    float smoothDepth = normDepth * smoothstep(0.0f, 0.008f, totalWeight);
+    _ShoreSmoothDepthOut[id.xy] = smoothDepth;
 }

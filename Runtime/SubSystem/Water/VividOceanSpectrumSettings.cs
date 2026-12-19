@@ -111,6 +111,29 @@ namespace VividRP.Runtime
                 1.0f / (swellShelterRadius * swellShelterRadius), Mathf.Clamp01(swellShelterStrength))
             : Vector4.zero;
 
+        [Header("Coastal Per-Cascade Depth Attenuation (Path B1)")]
+        [Range(0.0f, 1.5f)]
+        [Tooltip("Physical per-cascade FFT wave attenuation by cliff-protected seabed depth sqrt(tanh(k_c * d)). Dampens long deep-sea swells smoothly on shallow beaches while preserving crisp fine ripples and cliff-edge wave continuity (0 disables).")]
+        public float coastalDepthAttenuation = 1.0f;
+
+        [Range(0.0f, 0.35f)]
+        [Tooltip("Minimum vertical wave amplitude fraction retained at zero beach depth so the waterline settles smoothly without abrupt clipping.")]
+        public float coastalMinVerticalRetention = 0.06f;
+
+        [Range(1.0f, 2.5f)]
+        [Tooltip("Exponent applied to horizontal Trochoidal chop attenuation in shallow water (values > 1 calm horizontal folding earlier than vertical heave).")]
+        public float coastalChopAttenExponent = 1.35f;
+
+        [Range(0.2f, 1.0f)]
+        [Tooltip("Characteristic dominant wavelength ratio lambda_c / L_c per FFT cascade for finite-depth dispersion k_c = 2*pi / (ratio * L_c).")]
+        public float coastalCascadeWavelengthRatio = 0.48f;
+
+        internal Vector4 CoastalDepthAttenParams => new Vector4(
+            Mathf.Clamp(coastalDepthAttenuation, 0.0f, 1.5f),
+            Mathf.Clamp(coastalMinVerticalRetention, 0.0f, 0.35f),
+            Mathf.Clamp(coastalChopAttenExponent, 1.0f, 2.5f),
+            Mathf.Clamp(coastalCascadeWavelengthRatio, 0.2f, 1.0f));
+
         [Header("Storm Giant Waves & Gale Foam (Sea of Thieves Style)")]
         [Range(0.0f, 1.5f)]
         [Tooltip("Manual storm giant-wave foam intensity (0 = calm/moderate sea, 1 = Beaufort 9-10 gale braided windrows, persistent draped trough foam & translucent storm-jade crests).")]

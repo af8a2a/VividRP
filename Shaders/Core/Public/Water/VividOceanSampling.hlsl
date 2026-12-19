@@ -50,6 +50,78 @@ float4 _VividOceanCascadePatchSizes;                 // (L0, L1, L2, L3) meters
 float4 _VividOceanCascadeParams;                     // (choppiness, cascadeCount, windSpeed, foamScale)
 #endif
 
+#if defined(VIVID_OCEAN_SHORE_FIELD)
+Texture2D<float4> _VividOceanShoreFieldMap;       // (shoreDistMeters, trueVerticalDepthMeters, shoreNormalX, shoreNormalZ)
+Texture2D<float>  _VividOceanShoreSmoothDepthMap; // Cliff-protected separable smooth seabed depth (meters)
+float4 _VividOceanShoreFieldParams;               // (originMinX, originMinZ, invWorldSize, worldSize)
+float4 _VividOceanShoreDepthAttenParams;          // (strength, minVerticalRetention, chopExponent, wavelengthRatio)
+
+bool VividOceanTrySampleShoreField(
+    float2 worldXZ,
+    out float shoreDistMeters,
+    out float trueVerticalDepth,
+    out float2 shoreNormalXZ)
+{
+    float2 uv = (worldXZ - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
+    if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f)
+    {
+        float4 sf = _VividOceanShoreFieldMap.SampleLevel(sampler_LinearClamp, uv, 0.0f);
+        shoreDistMeters = max(sf.x, 0.0f);
+        trueVerticalDepth = max(sf.y, 0.0f);
+        float2 n = sf.zw;
+        float nLen = length(n);
+        shoreNormalXZ = (nLen > 1e-3f) ? (n / nLen) : float2(0.0f, 1.0f);
+        return true;
+    }
+
+    shoreDistMeters = 100.0f;
+    trueVerticalDepth = 40.0f;
+    shoreNormalXZ = float2(0.0f, 1.0f);
+    return false;
+}
+
+bool VividOceanTrySampleSmoothDepth(float2 worldXZ, out float smoothDepthMeters)
+{
+    float2 uv = (worldXZ - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
+    if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f)
+    {
+        smoothDepthMeters = max(_VividOceanShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, uv, 0.0f), 0.0f);
+        return true;
+    }
+
+    smoothDepthMeters = -1.0f;
+    return false;
+}
+
+// Per-cascade physical finite-depth attenuation driven by linear Airy dispersion sqrt(tanh(k_c * d)):
+//   - Long deep-water swells (L0, L1) feel the rising seabed early and smoothly subside on shallow beaches
+//   - Short wind ripples (L2, L3) remain crisp and active right into the shallow turquoise bay
+//   - Deep open sea (kd >= 2.0) saturates identically to 1.0 for bit-exact open-sea zero regression
+void VividOceanCascadeDepthAttenuation(float smoothDepth, float patchSize, out float attenY, out float attenXZ)
+{
+    attenY = 1.0f;
+    attenXZ = 1.0f;
+    float strength = _VividOceanShoreDepthAttenParams.x;
+    if (smoothDepth < 0.0f || strength <= 1e-4f)
+        return;
+
+    float blend = saturate(strength);
+    float depthScale = rcp(max(strength, 1.0f));
+    float minVert = saturate(_VividOceanShoreDepthAttenParams.y);
+    float chopExp = max(_VividOceanShoreDepthAttenParams.z, 1.0f);
+    float wlRatio = max(_VividOceanShoreDepthAttenParams.w, 0.15f);
+
+    float lambdaC = max(patchSize * wlRatio, 0.5f);
+    float kC = 6.2831853f / lambdaC;
+    float kd = kC * max(smoothDepth * depthScale, 0.02f);
+    float physAtten = saturate(sqrt(tanh(kd)) * (1.0f / 0.96f));
+    float targetY = lerp(minVert, 1.0f, physAtten);
+    attenY = lerp(1.0f, targetY, blend);
+    float targetXZ = pow(max(targetY, 1e-4f), chopExp);
+    attenXZ = lerp(1.0f, targetXZ, blend);
+}
+#endif
+
 // Smooth per-wavelength distance attenuation so distant waves never alias on coarse Clipmap rings.
 float VividOceanWavelengthFade(float camDist, float wavelength, float fadeFactor)
 {
@@ -105,6 +177,16 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
     // Vertex skips finest micro-chop cascade (c == 3) which sits below Clipmap vertex spacing
     int maxCascade = fragmentDetail ? cascadeCount : min(cascadeCount, 3);
 
+    float smoothBedDepth = -1.0f;
+    #if defined(VIVID_OCEAN_SHORE_FIELD)
+    if (_VividOceanShoreDepthAttenParams.x > 1e-4f)
+    {
+        float sampledDepth;
+        if (VividOceanTrySampleSmoothDepth(worldPos.xz, sampledDepth))
+            smoothBedDepth = sampledDepth;
+    }
+    #endif
+
     [unroll]
     for (int c = 0; c < 4; c++)
     {
@@ -114,6 +196,13 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
         float L = patchSizes[c];
         float invL = rcp(L);
         float2 uv = worldPos.xz * invL;
+
+        float depthAttenY = 1.0f;
+        float depthAttenXZ = 1.0f;
+        #if defined(VIVID_OCEAN_SHORE_FIELD)
+        VividOceanCascadeDepthAttenuation(smoothBedDepth, L, depthAttenY, depthAttenXZ);
+        #endif
+        float depthVarScale = depthAttenY * depthAttenY;
 
         // With full hardware Mipmaps + Aniso 8x + LEADR, cascades stay alias-free much further than mip-0 sampling;
         // smooth far-horizon fade prevents popping while exact 1x1 top-mip moments preserve total roughness energy.
@@ -129,38 +218,40 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
                 ? _VividOceanDisplacementArray.SampleGrad(sampler_VividOceanDisplacementArray, float3(uv, (float)c), uvDx, uvDy)
                 : _VividOceanDisplacementArray.SampleLevel(sampler_VividOceanDisplacementArray, float3(uv, (float)c), 0.0f);
             if (dispFade > 1e-3f)
-                o.displacementWS += float3(disp.x * lambda, disp.y, disp.z * lambda) * (amplitudeScale * dispFade);
+                o.displacementWS += float3(disp.x * (lambda * depthAttenXZ), disp.y * depthAttenY, disp.z * (lambda * depthAttenXZ)) * (amplitudeScale * dispFade);
 
             if (normFade > 1e-3f)
             {
                 float4 deriv = useAnisoGrad
                     ? _VividOceanDerivativesArray.SampleGrad(sampler_VividOceanDerivativesArray, float3(uv, (float)c), uvDx, uvDy)
                     : _VividOceanDerivativesArray.SampleLevel(sampler_VividOceanDerivativesArray, float3(uv, (float)c), 0.0f);
-                float cDxDx = deriv.z * (lambda * amplitudeScale * normFade);
-                float cDzDz = deriv.w * (lambda * amplitudeScale * normFade);
-                rawSlope += deriv.xy * (amplitudeScale * normFade);
+                float cDxDx = deriv.z * (lambda * depthAttenXZ * amplitudeScale * normFade);
+                float cDzDz = deriv.w * (lambda * depthAttenXZ * amplitudeScale * normFade);
+                rawSlope += deriv.xy * (amplitudeScale * depthAttenY * normFade);
                 dDxDx += cDxDx;
                 dDzDz += cDzDz;
-                float cFoam = disp.a * normFade;
+                float cFoam = disp.a * normFade * smoothstep(0.18f, 0.85f, depthAttenY);
                 foamAccum = max(foamAccum, cFoam);
                 cascadeFold[c] = 1.0f - (1.0f + cDxDx) * (1.0f + cDzDz);
                 cascadeFoam[c] = cFoam;
 
-                // Exact LEADR directional slope variance from hardware-filtered (E[Sx], E[Sz], E[Sx^2], E[Sz^2])
+                // Exact LEADR directional slope variance from hardware-filtered (E[Sx], E[Sz], E[Sx^2], E[Sz^2]).
+                // Scaling BOTH resolved slope by depthAttenY and LEADR variance by depthAttenY^2 preserves exact
+                // total slope energy across all mip levels & distances (zero specular shimmer or sparkle pop).
                 float4 mom = useAnisoGrad
                     ? _VividOceanSlopeMomentsArray.SampleGrad(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), uvDx, uvDy)
                     : _VividOceanSlopeMomentsArray.SampleLevel(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), 0.0f);
                 float2 mipVar = max(mom.zw - mom.xy * mom.xy, 0.0f.xx);
                 // Any residual resolved slope energy attenuated by normFade transfers smoothly into LEADR variance
                 float2 fadedSlopeEnergy = (mom.xy * mom.xy) * saturate(1.0f - normFade);
-                leadrVar += (mipVar + fadedSlopeEnergy) * ampSq;
+                leadrVar += (mipVar + fadedSlopeEnergy) * (ampSq * depthVarScale);
             }
         }
         else if (fragmentDetail)
         {
             // Far horizon: fetch single cached 1x1 top-mip LEADR second moments so directional roughness stays 100% energy-conserving
             float4 topMom = _VividOceanSlopeMomentsArray.SampleLevel(sampler_VividOceanSlopeMomentsArray, float3(0.5f, 0.5f, (float)c), 8.0f);
-            leadrVar += max(topMom.zw - topMom.xy * topMom.xy, 0.0f.xx) * ampSq;
+            leadrVar += max(topMom.zw - topMom.xy * topMom.xy, 0.0f.xx) * (ampSq * depthVarScale);
         }
     }
 
@@ -495,15 +586,29 @@ void VividSampleOceanOrbitalMotion(float2 worldXZ, float amplitudeScale, out flo
     #if defined(VIVID_OCEAN_FFT_CASCADES)
     float4 patchSizes = max(_VividOceanCascadePatchSizes, 0.5f.xxxx);
     int cascadeCount = min(clamp((int)round(_VividOceanCascadeParams.y), 1, 4), 3);
+    float smoothBedDepth = -1.0f;
+    #if defined(VIVID_OCEAN_SHORE_FIELD)
+    if (_VividOceanShoreDepthAttenParams.x > 1e-4f)
+    {
+        float sampledDepth;
+        if (VividOceanTrySampleSmoothDepth(worldXZ, sampledDepth))
+            smoothBedDepth = sampledDepth;
+    }
+    #endif
     [unroll]
     for (int c = 0; c < 3; c++)
     {
         if (c >= cascadeCount)
             break;
+        float depthAttenY = 1.0f;
+        float depthAttenXZ = 1.0f;
+        #if defined(VIVID_OCEAN_SHORE_FIELD)
+        VividOceanCascadeDepthAttenuation(smoothBedDepth, patchSizes[c], depthAttenY, depthAttenXZ);
+        #endif
         float4 orbital = _VividOceanOrbitalArray.SampleLevel(sampler_LinearRepeat,
             float3(worldXZ * rcp(patchSizes[c]), (float)c), 0.0f);
-        offsetXZ += orbital.xy;
-        velocityXZ += orbital.zw;
+        offsetXZ += orbital.xy * depthAttenY;
+        velocityXZ += orbital.zw * depthAttenY;
     }
     float amplitude = max(amplitudeScale, 0.0f) * VividOceanSwellScale(worldXZ);
     offsetXZ *= amplitude;
@@ -677,39 +782,12 @@ float VividEvaluateOceanWhitecapPattern(
 // Coastal Shoreline Surf V2:
 //   - Priority 1: World-space 2D JFA Coastal Shore Field (VIVID_OCEAN_SHORE_FIELD)
 //                 100% view-independent horizontal shore distance, true seabed depth & 360-deg outward normal
+// ============================================================================
+//   - Priority 1: World-Space 2D JFA Coastal Shore Field (declared near top of file)
 //   - Priority 2: Optional 3D GlobalSDF horizontal shore distance & normal (VIVID_OCEAN_GLOBAL_SDF_SHORE)
 //   - Priority 3: Smooth compressive vertical-depth fallback outside shore field coverage
 //   - Dual-octave organic bubble-hole lace web + Three-layer asymmetric Swash/Backwash + Subsurface Bubble Veil
 // ============================================================================
-
-#if defined(VIVID_OCEAN_SHORE_FIELD)
-Texture2D<float4> _VividOceanShoreFieldMap; // (shoreDistMeters, trueVerticalDepthMeters, shoreNormalX, shoreNormalZ)
-float4 _VividOceanShoreFieldParams;          // (originMinX, originMinZ, invWorldSize, worldSize)
-
-bool VividOceanTrySampleShoreField(
-    float2 worldXZ,
-    out float shoreDistMeters,
-    out float trueVerticalDepth,
-    out float2 shoreNormalXZ)
-{
-    float2 uv = (worldXZ - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
-    if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f)
-    {
-        float4 sf = _VividOceanShoreFieldMap.SampleLevel(sampler_LinearClamp, uv, 0.0f);
-        shoreDistMeters = max(sf.x, 0.0f);
-        trueVerticalDepth = max(sf.y, 0.0f);
-        float2 n = sf.zw;
-        float nLen = length(n);
-        shoreNormalXZ = (nLen > 1e-3f) ? (n / nLen) : float2(0.0f, 1.0f);
-        return true;
-    }
-
-    shoreDistMeters = 100.0f;
-    trueVerticalDepth = 40.0f;
-    shoreNormalXZ = float2(0.0f, 1.0f);
-    return false;
-}
-#endif
 
 #if defined(VIVID_OCEAN_GLOBAL_SDF_SHORE) && !defined(VIVID_GLOBAL_SDF_INCLUDED)
 Texture3D<float> _GlobalSdfNear;

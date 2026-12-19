@@ -607,68 +607,74 @@ Shader "VividRP/Material/Water/Ocean"
                     float2(4.6f, 2.8f), float2(4.2f, 4.2f));
                 float3 ripple = ripple0 * w0 + ripple1 * w1;
 
-                // Braided glossy rivulets form in crevices & grooves as water recedes from the crest or drains down leeward chutes
-                float rivuletRaw = smoothstep(0.40f, 0.74f, grooveAffinity + 0.28f * (surge.x - 0.46f) + 0.14f * headEnv);
-                float rivuletMask = rivuletRaw * smoothstep(0.0f, 0.38f, headEnv) * saturate(activeStrength);
-                // Simulated leeward/crown streams thin into fine crevice-guided branching rivulets as simWater drops!
-                float simRivulet = smoothstep(0.025f, 0.28f, simWater)
-                    * smoothstep(0.32f, 0.68f, grooveAffinity + 0.26f * (surge.x - 0.44f) + 0.35f * saturate(simWater));
+                // Softly braided clear liquid sheet & crevice rivulets (gradual organic edges, never sharp puddle cutouts!)
+                float rivuletRaw = smoothstep(0.24f, 0.82f, grooveAffinity + 0.24f * (surge.x - 0.48f) + 0.14f * headEnv);
+                float rivuletMask = rivuletRaw * smoothstep(0.0f, 0.42f, headEnv) * saturate(activeStrength);
+                // Simulated leeward/crown streams thin softly into crevice-guided rivulets as simWater drops
+                float simRivulet = smoothstep(0.025f, 0.34f, simWater)
+                    * smoothstep(0.20f, 0.76f, grooveAffinity + 0.22f * (surge.x - 0.46f) + 0.30f * saturate(simWater));
                 sheet.rivulet = saturate(max(rivuletMask, simRivulet * saturate(strength)));
 
-                // Active transparent flowing liquid sheet: continuous on surging overtop bores & waterline,
-                // splits into glossy braided rivulets across leeward chutes & upper slopes.
-                float broadSheet = nearWaterFill * (0.64f + 0.36f * surge.x) * saturate(activeStrength);
-                float drainingStreams = sheet.rivulet * (0.70f + 0.30f * surge.x);
-                float simOvertopSheet = saturate(simWater * 1.18f)
-                    * lerp(simRivulet, 0.78f + 0.22f * surge.x, smoothstep(0.24f, 0.72f, simWater))
+                // Active transparent flowing liquid sheet: smooth, continuous water glazing rock faces & crevices
+                float broadSheet = nearWaterFill * (0.68f + 0.32f * surge.x) * saturate(activeStrength);
+                float drainingStreams = sheet.rivulet * (0.72f + 0.28f * surge.x);
+                float simOvertopSheet = saturate(simWater * 1.10f)
+                    * lerp(simRivulet, 0.76f + 0.24f * surge.x, smoothstep(0.22f, 0.72f, simWater))
                     * saturate(strength);
                 sheet.sheetThickness = saturate(max(max(broadSheet, drainingStreams) * headEnv, simOvertopSheet));
 
-                // Tangent-space liquid normal: convex rivulet meniscus rims + moving capillary ripples
-                float2 meniscusSlope = float2(channelBase.y * 0.22f + channelFine.y * 0.08f,
-                    channelBase.z * 0.045f) * (0.45f + 0.55f * sheet.rivulet);
-                float2 rippleSlope = float2(ripple.y * 0.055f + surge.y * 0.11f,
-                    ripple.z * 0.065f + surge.z * 0.14f) * (0.46f + 0.54f * runoff01 + 0.34f * uprush01);
-                sheet.flowNormalTS = (meniscusSlope + rippleSlope) * smoothstep(0.04f, 0.42f, sheet.sheetThickness);
+                // Tangent-space liquid normal: subtle smooth rivulet ripples (never harsh beveled edges)
+                float2 meniscusSlope = float2(channelBase.y * 0.14f + channelFine.y * 0.05f,
+                    channelBase.z * 0.035f) * (0.40f + 0.60f * sheet.rivulet);
+                float2 rippleSlope = float2(ripple.y * 0.045f + surge.y * 0.09f,
+                    ripple.z * 0.055f + surge.z * 0.11f) * (0.45f + 0.55f * runoff01 + 0.32f * uprush01);
+                sheet.flowNormalTS = (meniscusSlope + rippleSlope) * smoothstep(0.05f, 0.48f, sheet.sheetThickness);
 
-                // 5. Silky gravity-stretched lacy runoff foam + true 3D bubble-edge height gradient.
-                //    Scale matches _ShoreFoamMaskMap's natural multi-cell web wavelength (bold braided ribbons
-                //    matching adjacent ocean surf, zero microscopic 1px frosting dots!), with analytic distance
-                //    mipmapping and zero-swim 3D directional stretch along downDirWS!
-                float baseMip = clamp(log2(max(camDist * 0.09f, 1.0f)), 0.0f, 3.0f);
-                float fineMip = min(baseMip + lerp(0.50f, 1.45f, recede01), 3.8f);
-                float2 wallScale = float2(0.74f, 0.28f);
-                float2 topScale = float2(0.56f, 0.56f);
-                float4 mask0 = OceanSampleRockMaskTriplanar(advPos0, macroN, wallScale, topScale, 0.0f.xx, baseMip);
-                float4 mask1 = OceanSampleRockMaskTriplanar(advPos1, macroN, wallScale, topScale, float2(0.41f, 0.27f), baseMip);
+                // 5. Crisp two-scale cellular runoff foam matched directly to OceanReefLace seafoam:
+                //    - Coarse `pockets` carves organic macro patches & clean open dark-rock gaps (no full-rock blanket)
+                //    - Fine warped & axis-swapped `webs` (3.2x finer) provides realistic 2-5cm micro-bubble lacy
+                //      networks (zero 15cm cartoon donut rings AND zero blurry smoky grey fog!)
+                //    - Single crisp threshold-erosion curve (smoothstep(cut, cut + 0.16, pattern)) where `cut` rises
+                //      as foam thins, so receding strands shrink cleanly into crisp white filaments over dark wet rock!
+                float baseMip = clamp(log2(max(camDist * 0.055f, 1.0f)), 0.0f, 2.5f);
+                float fineMip = clamp(log2(max(camDist * 0.11f, 1.0f)) + 0.35f * recede01, 0.0f, 3.0f);
+                float2 pocketWall = float2(0.58f, 0.24f);
+                float2 pocketTop  = float2(0.46f, 0.46f);
+                float2 webWall    = float2(1.92f, 0.82f);
+                float2 webTop     = float2(1.52f, 1.52f);
 
-                // Zero-swim 2-tap directional filament stretch along 3D downDirWS: stays frothy during uprush,
-                // elongates smoothly into continuous silky downhill ribbons as gravity drains the second half!
-                // Attenuate stretch cleanly at the waterline skirt & flat ledges to prevent diagonal comb stripes.
-                float stretchSlopeGate = smoothstep(0.12f, 0.45f, slopeSin) * smoothstep(-0.02f, 0.24f, hAboveWater);
-                float stretchStep = lerp(0.06f, 0.24f, recede01) * (0.28f + 0.72f * stretchSlopeGate);
-                float3 domAdv = (w0 >= w1) ? advPos0 : advPos1;
-                float2 domOffBase = (w0 >= w1) ? 0.0f.xx : float2(0.41f, 0.27f);
-                float4 stretchDown = OceanSampleRockMaskTriplanar(domAdv + downDirWS * stretchStep, macroN,
-                    wallScale, topScale, domOffBase, baseMip + 0.30f);
-                float4 stretchUp = OceanSampleRockMaskTriplanar(domAdv - downDirWS * (stretchStep * 0.55f), macroN,
-                    wallScale, topScale, domOffBase, baseMip + 0.30f);
-                float4 stretchRibbon = (stretchDown * 0.62f + stretchUp * 0.38f);
+                // Phase A & B coarse foam pockets (macro organic islands & gaps)
+                float4 pock0 = OceanSampleRockMaskTriplanar(advPos0, macroN, pocketWall, pocketTop, 0.0f.xx, baseMip);
+                float4 pock1 = OceanSampleRockMaskTriplanar(advPos1, macroN, pocketWall, pocketTop, float2(0.41f, 0.27f), baseMip);
 
-                // Contrast-preserving dual-phase blend prevents washed-out grey midpoint mud
-                float4 texLinear = mask0 * w0 + mask1 * w1;
-                float4 texMask = saturate(0.32f.xxxx + (texLinear - 0.32f.xxxx) * phaseContrastGain);
-                float stretchBlend = lerp(0.24f, 0.58f, recede01) * (0.35f + 0.65f * stretchSlopeGate);
-                texMask = lerp(texMask, max(texMask, stretchRibbon) * 0.52f + stretchRibbon * 0.48f, stretchBlend);
+                // Warp fine cellular webs by coarse pocket channels & swap offset axes (matches OceanReefLace!)
+                float3 warp0 = acrossDirWS * ((pock0.g - 0.5f) * 0.14f) + downDirWS * ((pock0.a - 0.5f) * 0.14f);
+                float3 warp1 = acrossDirWS * ((pock1.g - 0.5f) * 0.14f) + downDirWS * ((pock1.a - 0.5f) * 0.14f);
+                float4 web0 = OceanSampleRockMaskTriplanar(advPos0.zyx + warp0, macroN.zyx, webWall, webTop, float2(0.19f, 0.63f), fineMip);
+                float4 web1 = OceanSampleRockMaskTriplanar(advPos1.zyx + warp1, macroN.zyx, webWall, webTop, float2(0.73f, 0.11f), fineMip);
 
-                float4 fine0 = OceanSampleRockMaskTriplanar(advPos0, macroN, float2(1.40f, 0.64f), float2(1.05f, 1.05f), float2(0.19f, 0.63f), fineMip);
-                float4 fine1 = OceanSampleRockMaskTriplanar(advPos1, macroN, float2(1.40f, 0.64f), float2(1.05f, 1.05f), float2(0.73f, 0.11f), fineMip);
-                float4 fineMask = fine0 * w0 + fine1 * w1;
+                // Contrast-preserving dual-phase blend (same variance preservation as EvaluateOceanShoreSurfMultiRamp / OceanReefLace!)
+                float pat0 = dot(web0.gba, float3(0.36f, 0.22f, 0.26f)) + dot(pock0.gba, float3(0.24f, 0.14f, 0.20f));
+                float pat1 = dot(web1.gba, float3(0.36f, 0.22f, 0.26f)) + dot(pock1.gba, float3(0.24f, 0.14f, 0.20f));
+                float rawPat = pat0 * w0 + pat1 * w1;
+                float pattern = 0.54f + (rawPat - 0.54f) * phaseContrastGain;
 
-                // Fade meso-detail pores out smoothly during late recession so thinning foam
-                // dissolves as silky coherent liquid filaments instead of grainy speckled frosting!
-                float fineWeight = lerp(0.24f, 0.04f, recede01);
-                float lace = saturate(texMask.g * 0.66f + texMask.b * 0.28f + fineMask.b * fineWeight + fineMask.r * (fineWeight * 0.40f));
+                // Subtle zero-swim downhill elongation of fine lace during recession (keeps crisp strands without blurring!)
+                float stretchSlopeGate = smoothstep(0.14f, 0.45f, slopeSin) * smoothstep(0.0f, 0.24f, hAboveWater);
+                float stretchStep = lerp(0.04f, 0.13f, recede01) * stretchSlopeGate;
+                if (stretchStep > 0.01f)
+                {
+                    float3 domPos = (w0 >= w1) ? (advPos0.zyx + warp0) : (advPos1.zyx + warp1);
+                    float2 domOff = (w0 >= w1) ? float2(0.19f, 0.63f) : float2(0.73f, 0.11f);
+                    float4 webTrail = OceanSampleRockMaskTriplanar(domPos + downDirWS.zyx * stretchStep, macroN.zyx,
+                        webWall, webTop, domOff, fineMip + 0.15f);
+                    float pockDom = (w0 >= w1) ? dot(pock0.gba, float3(0.24f, 0.14f, 0.20f)) : dot(pock1.gba, float3(0.24f, 0.14f, 0.20f));
+                    float trailPat = dot(webTrail.gba, float3(0.36f, 0.22f, 0.26f)) + pockDom;
+                    pattern = lerp(pattern, max(pattern, trailPat) * 0.72f + trailPat * 0.28f, lerp(0.18f, 0.42f, recede01));
+                }
+
+                float4 pockMask = pock0 * w0 + pock1 * w1;
+                float4 webMask = web0 * w0 + web1 * w1;
 
                 // Separate active foam supply from static wet floor: foam drains away cleanly in quiet troughs!
                 float liveFoamHead = max(history.x, max(waterY, 0.0f) + 0.34f * _ShoreWetHeight * pulse * windwardFactor);
@@ -679,69 +685,62 @@ Shader "VividRP/Material/Water/Ocean"
                 float foamHeadLocal = liveFoamHead * (0.76f + 0.40f * contour + 0.18f * detailContour + creviceRetention);
                 float belowFoamHead = foamHeadLocal - height;
 
-                // Top-down gravity recession: white foam recedes lower & faster than the clear glossy water film.
-                // Keep uprushLip organically broken & strictly above waterline so it never forms a straight comb rim.
-                float foamHeightFade = smoothstep(-0.08f, 0.24f, belowFoamHead)
-                    * (1.0f - smoothstep(foamHeadLocal * lerp(0.54f, 0.32f, recede01), max(foamHeadLocal * lerp(0.90f, 0.72f, recede01), 0.12f), height));
-                float uprushLip = smoothstep(-0.06f, 0.16f, belowFoamHead) * (1.0f - smoothstep(0.10f, 0.36f, belowFoamHead))
-                    * smoothstep(0.0f, 0.14f, hAboveWater) * uprush01
-                    * (0.45f + 0.55f * texMask.a) * smoothstep(0.36f, 0.66f, lace + 0.12f * fineMask.b);
-                float activeWaterlineFoam = nearWaterFill * foamDrive * (0.35f + 0.65f * feed);
-                float drainingRivuletFoam = sheet.rivulet * foamDrive * lerp(0.75f, 0.44f, recede01) * (0.58f + 0.42f * texMask.a);
-                float streamCarrier = max(activeWaterlineFoam, drainingRivuletFoam);
-                float streamCutLo = lerp(0.38f, 0.48f, recede01);
-                float streamLace = smoothstep(streamCutLo, streamCutLo + 0.26f,
-                    lace + 0.30f * (grooveAffinity - 0.50f) + 0.14f * (surge.x - 0.48f) + 0.14f * uprush01)
-                    * streamCarrier;
+                // Top-down gravity recession & organic ridge shedding (convex knobs expose dark glossy stone!)
+                float foamHeightFade = smoothstep(-0.06f, 0.22f, belowFoamHead)
+                    * (1.0f - smoothstep(foamHeadLocal * lerp(0.56f, 0.28f, recede01), max(foamHeadLocal * lerp(0.90f, 0.70f, recede01), 0.12f), height));
+                float ridgeShed = 1.0f - 0.42f * ridge01;
+                float creviceGather = lerp(0.58f, 1.15f, grooveAffinity) * ridgeShed;
 
-                // World-space P1 overtopping & leeward cascade foam carried directly by the shallow-film simulation!
-                // As simFoam drops in the second half, raise erosion threshold smoothly & tighten onto crevice rivulets
-                // so streams thin into delicate translucent ribbons before vanishing into pure dark glossy water.
-                float simThinning = 1.0f - smoothstep(0.10f, 0.48f, simFoam);
-                float simCutLo = lerp(0.43f, 0.54f, simThinning);
-                float laceWeb = smoothstep(simCutLo, simCutLo + 0.25f, lace + 0.28f * (grooveAffinity - 0.50f) + 0.14f * (surge.x - 0.48f));
-                float veinBraiding = lerp(0.18f + 0.82f * sheet.rivulet, 0.84f, smoothstep(0.45f, 1.05f, simWater));
-                float simFoamLace = laceWeb * veinBraiding * smoothstep(0.08f, 0.46f, simFoam) * (0.55f + 0.45f * texMask.a);
+                float uprushLip = smoothstep(-0.04f, 0.16f, belowFoamHead) * (1.0f - smoothstep(0.10f, 0.34f, belowFoamHead))
+                    * smoothstep(0.0f, 0.14f, hAboveWater) * uprush01 * (0.55f + 0.45f * pockMask.a);
+                float activeWaterlineDensity = nearWaterFill * foamDrive * (0.35f + 0.65f * feed) * (0.65f + 0.35f * surge.x);
+                float drainingRivuletDensity = sheet.rivulet * foamDrive * lerp(0.78f, 0.42f, recede01) * creviceGather;
+                float streamDensity = max(uprushLip, max(activeWaterlineDensity, drainingRivuletDensity) * foamHeightFade);
 
-                float foamRaw = max(max(uprushLip, streamLace * foamHeightFade), simFoamLace * 0.86f);
-                // Smooth cellular breakup + progressive late-phase translucency (no sharp confetti cutoff!)
-                float poreCut = lerp(0.34f, 0.44f, recede01);
-                float openPores = smoothstep(poreCut, poreCut + 0.30f, lace + 0.08f * uprush01 + 0.06f * saturate(simFoam));
-                float lateOpacity = lerp(1.0f, lerp(0.42f, 0.86f, smoothstep(0.10f, 0.55f, max(foamDrive, simFoam))), recede01);
-                float foamCoverage = saturate(0.82f * saturate(max(activeStrength * foamDrive, strength * simPresence))
-                    * smoothstep(0.12f, 0.52f, foamRaw)
-                    * openPores * lateOpacity);
+                // P1 shallow-film overtopping density: braided cleanly into rock crevices so dark wet stone
+                // stays clearly visible between crisp cellular whitewater streams (no solid snow blanket!)
+                float simVeinMask = lerp(0.18f + 0.82f * sheet.rivulet, 0.78f, smoothstep(0.55f, 1.25f, simWater)) * creviceGather;
+                float simDensity = smoothstep(0.07f, 0.58f, simFoam) * simVeinMask * (0.62f + 0.38f * pockMask.a);
+
+                float energyEnvelope = saturate(max(activeStrength * foamDrive, strength * simPresence));
+                float density = saturate(max(streamDensity, simDensity * 0.92f) * energyEnvelope);
+
+                // Crisp threshold erosion (identical principle to OceanReefLace / EvaluateOceanShoreSurfMultiRamp!):
+                // High density -> dense frothy cellular clusters; low density -> crisp delicate lacy strands & flecks
+                // that break apart over clean dark wet rock instead of fading into blurry grey smoke!
+                float erosionPattern = pattern + 0.14f * (grooveAffinity - 0.50f) + 0.08f * (surge.x - 0.50f);
+                float cut = lerp(0.76f, 0.45f, density) + 0.06f * recede01;
+                float softness = lerp(0.13f, 0.22f, saturate(camDist / 60.0f));
+                float flakes = smoothstep(cut, cut + softness, erosionPattern);
+                float strandOpacity = smoothstep(0.04f, 0.26f, density) * lerp(0.64f, 0.96f, smoothstep(0.18f, 0.78f, density));
+                float foamCoverage = saturate(flakes * strandOpacity);
                 sheet.foam = foamCoverage;
 
-                // True 3D bubble mound relief & tangent height gradient from the advected foam mask itself!
-                float bubbleCells = saturate(texMask.b * 0.62f + fineMask.b * lerp(0.38f, 0.14f, recede01));
-                float foamH = saturate(foamCoverage * (0.46f + 0.54f * bubbleCells));
-                sheet.foamRelief = saturate(foamH * 0.74f + 0.26f * smoothstep(0.16f, 0.78f, foamCoverage)) * lerp(1.0f, 0.68f, recede01);
+                // Crisp subtle micro-bubble relief (matches seafoam brightness & porosity without dark cartoon outlines)
+                float bubbleCells = saturate(webMask.b * 0.55f + webMask.a * 0.45f);
+                sheet.foamRelief = saturate(foamCoverage * (0.55f + 0.45f * bubbleCells));
 
                 float2 foamGrad = 0.0f.xx;
                 [branch]
-                if (foamCoverage > 0.04f)
+                if (foamCoverage > 0.06f)
                 {
-                    // Evaluate dominant-phase finite difference of the lacy bubble mask along (acrossDirWS, downDirWS)
-                    float3 domPos = (w0 >= w1) ? advPos0 : advPos1;
-                    float2 domOff = (w0 >= w1) ? 0.0f.xx : float2(0.41f, 0.27f);
-                    float eps = 0.11f;
-                    float4 mC = (w0 >= w1) ? mask0 : mask1;
-                    float4 mA = OceanSampleRockMaskTriplanar(domPos + acrossDirWS * eps, macroN, wallScale, topScale, domOff, baseMip + 0.25f);
-                    float4 mD = OceanSampleRockMaskTriplanar(domPos + downDirWS * eps, macroN, wallScale, topScale, domOff, baseMip + 0.25f);
-                    float hC = mC.g * 0.62f + mC.b * 0.38f;
-                    float hA = mA.g * 0.62f + mA.b * 0.38f;
-                    float hD = mD.g * 0.62f + mD.b * 0.38f;
-                    foamGrad = float2(hA - hC, hD - hC) * lerp(3.8f, 2.2f, recede01);
-                    foamGrad += float2(channelFine.y * 0.05f + ripple.y * 0.035f, channelFine.z * 0.035f + ripple.z * 0.05f);
+                    float3 domPos = (w0 >= w1) ? (advPos0.zyx + warp0) : (advPos1.zyx + warp1);
+                    float2 domOff = (w0 >= w1) ? float2(0.19f, 0.63f) : float2(0.73f, 0.11f);
+                    float eps = 0.045f;
+                    float4 mC = (w0 >= w1) ? web0 : web1;
+                    float4 mA = OceanSampleRockMaskTriplanar(domPos + acrossDirWS.zyx * eps, macroN.zyx, webWall, webTop, domOff, fineMip + 0.15f);
+                    float4 mD = OceanSampleRockMaskTriplanar(domPos + downDirWS.zyx * eps, macroN.zyx, webWall, webTop, domOff, fineMip + 0.15f);
+                    float hC = mC.g * 0.55f + mC.b * 0.45f;
+                    float hA = mA.g * 0.55f + mA.b * 0.45f;
+                    float hD = mD.g * 0.55f + mD.b * 0.45f;
+                    foamGrad = float2(hA - hC, hD - hC) * 1.45f;
                 }
-                sheet.foamGradTS = clamp(foamGrad, -1.25f.xx, 1.25f.xx) * smoothstep(0.06f, 0.38f, foamCoverage);
+                sheet.foamGradTS = clamp(foamGrad, -0.55f.xx, 0.55f.xx) * smoothstep(0.12f, 0.50f, foamCoverage);
 
-                // Micro-bubble pits + inter-strand hollow darkening give crisp 3D foam depth
-                float finePores = saturate((1.0f - texMask.a) * 0.62f + (1.0f - bubbleCells) * 0.38f);
-                sheet.foamCavity = saturate(finePores * 0.56f + (1.0f - sheet.foamRelief) * 0.24f);
-                sheet.foamContact = saturate(smoothstep(0.18f, 0.64f, foamCoverage) * (0.55f + 0.45f * sheet.foamRelief));
-                sheet.mottle = lerp(0.86f, 1.06f, saturate(lace * 0.62f + bubbleCells * 0.38f));
+                // Light pore depth so crisp white bubble clusters stay clean & luminous like adjacent sea foam
+                sheet.foamCavity = saturate((1.0f - webMask.a) * 0.24f + (1.0f - sheet.foamRelief) * 0.12f);
+                sheet.foamContact = saturate(smoothstep(0.32f, 0.80f, foamCoverage) * (0.40f + 0.60f * sheet.foamRelief));
+                sheet.mottle = lerp(0.92f, 1.08f, saturate(bubbleCells * 0.60f + pockMask.a * 0.40f));
                 return sheet;
             }
 
@@ -762,38 +761,88 @@ Shader "VividRP/Material/Water/Ocean"
             // beach model on gently sloping sand and at the edge of the history.
             float OceanReefFoamWeight(float depth, float dist)
             {
-                float bank = smoothstep(0.30f, 0.70f, depth - 0.27f * dist);
-                return smoothstep(0.53f, 0.89f, depth) * max(bank, smoothstep(0.81f, 1.12f, depth))
+                float bank = smoothstep(0.24f, 0.60f, depth - 0.22f * dist);
+                return smoothstep(0.46f, 0.84f, depth) * max(bank, smoothstep(0.81f, 1.12f, depth))
                     * (1.0f - smoothstep(6.0f, 8.7f, dist));
             }
 
-            // Follow the same obstacle paths as the shoaled waves. At a solid
-            // face remove inward motion while keeping the tangential component.
-            float2 OceanReefFoamVelocity(float2 xz, float2 wind, float2 normal, float dist, float3 paths, float time)
+            // Surface flow carrying mobile reef foam, split by time scale:
+            //  - Orbital: linear-wave motion of surface particles from the FFT (excursion and
+            //    its time derivative), grown by 1/tanh(kh) in shallow water. Foam sloshes back
+            //    and forth with every wave but returns to where it started.
+            //  - Drift: the net transport, Stokes plus wind drift (about 3% of the wind speed,
+            //    0.05-0.2 m/s), steered around the obstacle, slowed in its lee and stirred by
+            //    separated eddies whose strength follows the local flow speed.
+            // At a solid face both components lose their wall-normal part (no penetration).
+            struct OceanReefFoamFlow
             {
-                float shelter = smoothstep(0.015f, 0.31f, paths.z);
-                float contact = 1.0f - smoothstep(0.55f, 2.55f, dist);
-                float rear = smoothstep(-0.24f, 0.66f, dot(normal, wind));
-                float lee = max(shelter, rear * (1.0f - smoothstep(1.7f, 4.8f, dist)));
-                float2 side = float2(-wind.y, wind.x);
-                float2 ray = wind + 0.68f * paths.xy;
-                ray -= side * (1.20f * lee * dot(normal, side));
-                float2 velocity = ray * rsqrt(max(dot(ray, ray), 0.16f)) * lerp(1.63f, 1.02f, lee);
-                float2 tangent = float2(-normal.y, normal.x);
-                float slip = clamp(4.0f * dot(tangent, wind + 0.30f * paths.xy), -1.0f, 1.0f);
-                velocity = lerp(velocity, tangent * slip * 2.25f, 0.92f * contact);
+                float2 drift;           // m/s, net transport including eddies
+                float2 orbitalVelocity; // m/s, oscillates with the waves
+                float2 orbitalOffset;   // m, excursion about the mean position
+            };
 
-                // Curl of two drifting potentials. Smaller eddies move and
-                // decay independently instead of orbiting the nearest rock.
-                float2 p = xz - wind * (0.56f * time);
-                float3 broad = VividOceanGradNoise2D(p * 0.56f);
-                float3 fine = VividOceanGradNoise2D((xz - wind * (0.92f * time)) * 1.28f + 4.6f);
-                float2 curl = broad.yz * (0.42f + 2.92f * lee) + fine.yz * (0.22f + 0.73f * lee);
-                velocity += float2(curl.y, -curl.x);
-                // Let the rebound release fresh foam from the foot of the wall.
-                float release = 0.06f + 0.35f * saturate(-dot(normal, wind));
-                velocity += contact * normal * (release - min(0.0f, dot(velocity, normal)));
-                return velocity * clamp(_ShoreFoamFlowSpeed / 0.36f, 0.0f, 1.65f);
+            // Linear-theory surface excursion over its deep-water value, 1/tanh(kh), for the
+            // dominant coastal wave. Eckart's explicit dispersion fit is within about 5% of the
+            // exact wavenumber. The cap stands in for depth-limited breaking.
+            float OceanOrbitalShallowGain(float depth)
+            {
+                float k0h = (6.2831853f / max(_CoastalBreakerWavelength, 4.0f)) * max(depth, 0.25f);
+                float kh = k0h * rsqrt(max(tanh(k0h), 1e-4f));
+                return min(rcp(max(tanh(kh), 1e-4f)), 2.5f);
+            }
+
+            OceanReefFoamFlow OceanEvaluateReefFoamFlow(float2 xz, float2 wind, float windSpeed,
+                float2 normal, float dist, float depth, float3 paths, float time)
+            {
+                OceanReefFoamFlow flow;
+                float windwardCos = dot(-normal, wind);
+                float shelter = smoothstep(0.015f, 0.31f, paths.z);
+                float rear = smoothstep(0.05f, 0.65f, -windwardCos);
+                float lee = max(shelter, rear * (1.0f - smoothstep(1.2f, 4.2f, dist)));
+                float2 tangent = float2(-normal.y, normal.x);
+                float wall = 1.0f - smoothstep(0.05f, 0.85f, dist);
+
+                // 1. Orbital motion at the amplitude of the rendered swell.
+                float amplitude = _WaveHeightScale * (1.0f + saturate((windSpeed - 2.0f) * 0.06f) * _WindCoupling);
+                float2 offset, velocity;
+                VividSampleOceanOrbitalMotion(xz, amplitude, offset, velocity);
+                float gain = OceanOrbitalShallowGain(depth);
+                offset *= gain;
+                velocity *= gain;
+                flow.orbitalOffset = offset - normal * (wall * dot(offset, normal));
+                flow.orbitalVelocity = velocity - normal * (wall * dot(velocity, normal));
+
+                // 2. Mean drift from the wind that generated the spectrum.
+                #if defined(VIVID_OCEAN_FFT_CASCADES)
+                    float seaWind = _VividOceanCascadeParams.z;
+                #else
+                    float seaWind = windSpeed;
+                #endif
+                float driftSpeed = clamp(0.03f * seaWind, 0.05f, 0.20f);
+
+                // Keep gentle windward path deflection ahead of the rock, but suppress leeward
+                // pull-in so separated shoulder streams do not collapse into a closed ring.
+                float shoulderBand = (1.0f - abs(windwardCos)) * smoothstep(-0.25f, 0.15f, windwardCos);
+                float2 ray = wind + paths.xy * (0.36f * (1.0f - 0.85f * lee))
+                           + normal * (0.14f * shoulderBand * (1.0f - smoothstep(0.8f, 2.8f, dist)));
+                float2 drift = ray * rsqrt(max(dot(ray, ray), 0.16f)) * (driftSpeed * lerp(1.0f, 0.35f, lee));
+
+                // Follow the contour only on the windward face and front shoulders; past the
+                // shoulders the drift separates into downwind wake plumes.
+                float shoulderAttach = smoothstep(-0.22f, 0.25f, windwardCos);
+                float contactAttach = (1.0f - smoothstep(0.15f, 1.55f, dist)) * shoulderAttach;
+                float slip = clamp(1.55f * dot(tangent, wind + 0.20f * paths.xy), -1.0f, 1.0f);
+                drift = lerp(drift, tangent * (slip * driftSpeed), 0.78f * contactAttach);
+
+                // 3. Separated eddies spin up as each wave sweeps past the obstacle, so their
+                //    speed follows the drift plus the instantaneous orbital speed.
+                float stir = driftSpeed + 0.5f * length(flow.orbitalVelocity);
+                float3 broad = VividOceanGradNoise2D((xz - wind * (0.12f * time)) * 0.52f);
+                float3 fine = VividOceanGradNoise2D((xz - wind * (0.20f * time)) * 1.18f + 4.6f);
+                float2 curl = broad.yz * (0.35f + 0.95f * lee) + fine.yz * (0.18f + 0.40f * lee);
+                drift += float2(curl.y, -curl.x) * stir;
+                flow.drift = drift - normal * (wall * min(0.0f, dot(drift, normal)));
+                return flow;
             }
 
             float OceanDrainage(float2 worldXZ, float2 seed)
@@ -2041,30 +2090,37 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 wetResult = wetBase + (dampSky * (dampF * 0.11f) + dampSpec * 0.20f) * dampSheenWeight;
 
                 // 2b. Independent flowing clear water film & crevice rivulets:
-                //     Specular-AA-stabilized clear liquid (roughness 0.068..0.115 + derivative variance) keeps dark wet
-                //     rock silky and clean without sub-pixel white sparkle noise on rough volcanic micro-cracks!
+                //     Physically restrained dielectric Fresnel + desaturated sky-bounce reflection keeps
+                //     shaded wet boulders rich dark brown with silvery liquid glints — NEVER solid steel-blue paint!
                 if (liquidMask > 1e-3f && glossControl > 1e-3f)
                 {
                     if (dot(filmN, V) < 0.03f)
                         filmN = SafeNormalize(lerp(filmN, V, 0.25f));
 
                     float filmNdotV = max(dot(filmN, V), 0.04f);
-                    float baseFilmRough = lerp(0.115f, 0.068f, saturate(sheet.rivulet * 0.70f + sheet.sheetThickness * 0.35f));
-                    float filmRough = sqrt(baseFilmRough * baseFilmRough + filmNormalVar * 0.42f);
-                    float filmAlpha = max(filmRough * filmRough, 0.0046f);
-                    float filmF = min(VividWaterFresnelDielectric(filmNdotV, ior), 0.56f);
+                    float baseFilmRough = lerp(0.145f, 0.085f, saturate(sheet.rivulet * 0.65f + sheet.sheetThickness * 0.35f));
+                    float filmRough = sqrt(baseFilmRough * baseFilmRough + filmNormalVar * 0.45f);
+                    float filmAlpha = max(filmRough * filmRough, 0.0072f);
+                    float filmF = min(VividWaterFresnelDielectric(filmNdotV, ior), 0.38f);
 
                     float3 filmR = reflect(-V, filmN);
-                    filmR.y = max(filmR.y, 0.02f);
-                    float3 filmSky = VividApplyPreExposure(EvaluateOceanSkyEnvironment(
-                        normalize(filmR), filmRough, mainLightDirWS, mainLightRadiance));
-                    float3 filmSun = OceanWetSun(filmN, V, mainLightDirWS, mainLightRadiance, rockShadow, filmAlpha);
-                    filmSun *= rcp(1.0f + 0.62f * max(filmSun.r, max(filmSun.g, filmSun.b)));
+                    filmR.y = max(filmR.y, 0.04f);
+                    float3 rawFilmSky = EvaluateOceanSkyEnvironment(
+                        normalize(filmR), filmRough, mainLightDirWS, mainLightRadiance);
+                    // Compress HDR sky chroma & account for local rock ambient occlusion so clear water
+                    // reflects a realistic subtle silvery sky sheen instead of bright baby-blue stickers.
+                    float skyLuma = dot(rawFilmSky, float3(0.2126f, 0.7152f, 0.0722f));
+                    float3 filmSky = lerp(skyLuma.xxx, rawFilmSky, 0.38f);
+                    filmSky *= rcp(1.0f + 0.55f * max(filmSky.r, max(filmSky.g, filmSky.b)));
+                    filmSky *= lerp(0.48f, 1.0f, 0.45f + 0.55f * rockShadow);
+                    filmSky = VividApplyPreExposure(filmSky);
 
-                    // Crisp mirror-clear reflection along ripples & grazing rims without milky diffuse washout
-                    float filmGloss = saturate(0.45f + 0.85f * glossControl);
-                    float skyReflBlend = saturate(filmF * (0.38f + 0.22f * sheet.rivulet) * filmGloss);
-                    float3 liquidCoated = lerp(wetResult, filmSky, skyReflBlend) + filmSun * (0.82f * filmGloss);
+                    float3 filmSun = OceanWetSun(filmN, V, mainLightDirWS, mainLightRadiance, rockShadow, filmAlpha);
+                    filmSun *= rcp(1.0f + 0.72f * max(filmSun.r, max(filmSun.g, filmSun.b)));
+
+                    float filmGloss = saturate(0.40f + 0.75f * glossControl);
+                    float skyReflBlend = saturate(filmF * (0.28f + 0.14f * sheet.rivulet) * filmGloss);
+                    float3 liquidCoated = lerp(wetResult, filmSky, skyReflBlend) + filmSun * (0.72f * filmGloss);
                     wetResult = lerp(wetResult, liquidCoated, liquidMask * fogTrans);
                 }
 
@@ -2085,26 +2141,30 @@ Shader "VividRP/Material/Water/Ocean"
 
                 if (sheet.foam > washAlpha)
                 {
-                    // 3. 3D Volumetric Bubble-Lit Runoff Foam (no flat 2D grey overlay!)
+                    // 3. Soft Frothy 3D Bubble-Lit Runoff Foam
                     float3 foamN = SafeNormalize(detailN
-                        - acrossDirWS * (sheet.foamGradTS.x * 1.25f)
-                        - downDirWS * (sheet.foamGradTS.y * 1.25f));
+                        - acrossDirWS * (sheet.foamGradTS.x * 0.75f)
+                        - downDirWS * (sheet.foamGradTS.y * 0.75f));
                     bubbles.normal = foamN;
                     bubbles.relief = sheet.foamRelief;
                     bubbles.cavity = sheet.foamCavity;
                     bubbles.contact = sheet.foamContact;
-                    bubbles.weight = 1.0f;
+                    bubbles.weight = 0.65f;
                     washAlpha = sheet.foam;
                     washMottle = sheet.mottle;
                     useRockBubbleFoam = true;
 
-                    // Ground thick runoff foam onto the wet rock with subtle contact shadow darkening
-                    wetResult *= 1.0f - 0.28f * sheet.foamContact * shoreProximity * (0.45f + 0.55f * rockShadow) * fogTrans;
+                    // Subtle grounding shadow strictly beneath dense foam cores (never harsh sticker borders)
+                    wetResult *= 1.0f - 0.14f * sheet.foamContact * shoreProximity * (0.45f + 0.55f * rockShadow) * fogTrans;
                 }
 
                 if (washAlpha > 1e-3f)
                 {
-                    float3 skyAmb = EvaluateOceanSkyEnvironment(float3(0.0f, 1.0f, 0.0f), 0.92f, mainLightDirWS, mainLightRadiance);
+                    float3 rawSkyAmb = EvaluateOceanSkyEnvironment(float3(0.0f, 1.0f, 0.0f), 0.92f, mainLightDirWS, mainLightRadiance);
+                    float skyAmbLuma = dot(rawSkyAmb, float3(0.2126f, 0.7152f, 0.0722f));
+                    // Multiple scattering inside aerated whitewater desaturates ambient sky light so shaded
+                    // seafoam reads as soft cool-white / pale silver froth rather than saturated baby-blue paint.
+                    float3 skyAmb = useRockBubbleFoam ? lerp(skyAmbLuma.xxx, rawSkyAmb, 0.28f) : rawSkyAmb;
                     float storm01 = saturate(max(_StormFoamIntensity, _VividOceanStormParams.x));
                     float3 washLit = OceanWashLighting(mainLightRadiance, skyAmb,
                         dot(detailN, mainLightDirWS), rockShadow, storm01);
@@ -2114,11 +2174,10 @@ Shader "VividRP/Material/Water/Ocean"
                     float3 washPreExposed = VividApplyPreExposure(washLit * washMottle);
                     if (useRockBubbleFoam)
                     {
-                        // Thin late-phase receding foam is watery & translucent, blending smoothly into dark wet stone
-                        // instead of reading as dry powdery white chalk dust!
-                        float thick01 = smoothstep(0.18f, 0.72f, washAlpha);
-                        washPreExposed *= lerp(float3(0.68f, 0.80f, 0.84f), 1.0f.xxx, thick01);
-                        float3 bubbleSpec = OceanWetSun(bubbles.normal, V, mainLightDirWS, mainLightRadiance, rockShadow, 0.14f);
+                        // Keep crisp eroded rock foam clean & luminous like adjacent sea foam (never muddy beige/grey!)
+                        float thick01 = smoothstep(0.16f, 0.72f, washAlpha);
+                        washPreExposed *= lerp(float3(0.95f, 0.98f, 1.00f), 1.06f.xxx, thick01);
+                        float3 bubbleSpec = OceanWetSun(bubbles.normal, V, mainLightDirWS, mainLightRadiance, rockShadow, 0.16f);
                         bubbleSpec *= rcp(1.0f + 1.8f * max(bubbleSpec.r, max(bubbleSpec.g, bubbleSpec.b)));
                         washPreExposed += bubbleSpec * (0.14f * bubbles.relief * thick01);
                     }
@@ -2563,10 +2622,12 @@ Shader "VividRP/Material/Water/Ocean"
                 return float2(pattern, webs.a);
             }
 
-            // Move sub-texel lace with the velocity used to transport the
-            // history. Stagger the two short traces to bound stretching.
+            // The history already sloshes with the orbital velocity. Shift the sub-texel
+            // lace by the same excursion so it rides each wave, and move it with the drift
+            // over two staggered short traces to bound stretching.
             void OceanRenderReefFoam(inout VividOceanShoreSurfSample surf, float2 xz, float2 dx, float2 dy,
-                float dist, float2 normal, float2 wind, float3 paths, float tracking, float camDist)
+                float dist, float2 normal, float2 wind, float windSpeed, float depth, float3 paths,
+                float tracking, float camDist)
             {
                 float4 grid = _VividOceanShoreFoamGrid;
                 float2 uv = (xz - grid.xy) * grid.z;
@@ -2579,22 +2640,23 @@ Shader "VividRP/Material/Water/Ocean"
                 if (mass.x < 0.003f)
                     return;
                 float time = OceanShoreTime();
-                float2 velocity = OceanReefFoamVelocity(xz, wind, normal, dist, paths, time);
+                OceanReefFoamFlow flow = OceanEvaluateReefFoamFlow(xz, wind, windSpeed, normal, dist, depth, paths, time);
+                float2 laceXZ = xz - flow.orbitalOffset;
                 // The distance moment distinguishes fresh spray from the
                 // same density spread into thin fragments in sheltered water.
-                float spent = smoothstep(1.5f, 10.5f, mass.y / mass.x);
+                float spent = smoothstep(1.2f, 7.2f, mass.y / mass.x);
                 float shelter = smoothstep(0.02f, 0.26f, paths.z);
-                float visibility = mass.x * (1.0f + spent * (1.20f + 3.4f * shelter));
-                float density = saturate(sqrt(visibility) * 1.12f);
-                const float traceRate = 1.18f;
+                float visibility = mass.x * (1.0f + spent * (0.90f + 1.85f * shelter));
+                float density = saturate(sqrt(visibility) * 1.16f);
+                const float traceRate = 0.72f;
                 float clock = time * traceRate;
                 float2 phase = frac(clock + float2(0.0f, 0.5f));
                 float2 trace = (phase - 0.5f) / traceRate;
                 // Each seed changes only while the opposite trace has full weight.
                 float2 seedA = VividWaterHash22(float2(floor(clock), 4.01f));
                 float2 seedB = VividWaterHash22(float2(floor(clock + 0.5f), 12.35f));
-                float2 a = OceanReefLace(xz - velocity * trace.x + seedA * 5.0f, dx, dy);
-                float2 b = OceanReefLace(xz - velocity * trace.y + seedB * 5.0f, dx, dy);
+                float2 a = OceanReefLace(laceXZ - flow.drift * trace.x + seedA * 5.0f, dx, dy);
+                float2 b = OceanReefLace(laceXZ - flow.drift * trace.y + seedB * 5.0f, dx, dy);
                 float blend = smoothstep(0.12f, 0.88f, abs(phase.x * 2.0f - 1.0f));
                 float2 mask = lerp(a, b, blend);
                 float pattern = 0.56f + (mask.x - 0.56f) * rsqrt(1.0f - 2.0f * blend * (1.0f - blend));
@@ -3574,6 +3636,12 @@ Shader "VividRP/Material/Water/Ocean"
                 // Precompute screen-space worldXZ derivatives uniformly outside dynamic branches for crisp anisotropic mip filtering
                 float2 dWorldXZ_dx = ddx(input.positionWS.xz);
                 float2 dWorldXZ_dy = ddy(input.positionWS.xz);
+                // Detect steeply tilted ocean triangles straddling a steep boulder silhouette so 2D XZ sea foam
+                // never stretches vertically into razor-sharp needles up the rock wall.
+                float3 waterGeomN = SafeNormalize(cross(ddy(input.positionWS), ddx(input.positionWS)));
+                float flatWaterFoamGate = (hasWorldShoreField && shoreHorizDist < 0.75f)
+                    ? smoothstep(0.45f, 0.84f, abs(waterGeomN.y))
+                    : 1.0f;
 
                 VividOceanShoreSurfSample shoreSurfSample;
                 shoreSurfSample.surfaceFoam = 0.0f;
@@ -3605,12 +3673,15 @@ Shader "VividRP/Material/Water/Ocean"
                             // Both paths read the same mobile mass. Retire the beach return
                             // as the current takes over instead of drawing two moving layers.
                             float reef = OceanShoreWetnessEnabled() ? OceanReefFoamWeight(trueWaterDepth, shoreHorizDist) : 0.0f;
-                            if (trueWaterDepth < 1.25f && reef < 1.0f)
+                            float beachBubbleWeight = (1.0f - smoothstep(0.0f, 0.18f, reef))
+                                * (1.0f - smoothstep(0.15f, 0.55f, coastalShoal.reefContact.x))
+                                * (1.0f - smoothstep(0.03f, 0.16f, coastalShoal.reefTransport.z));
+                            if (trueWaterDepth < 1.25f && beachBubbleWeight > 0.001f)
                             {
                                 float2 outflow = OceanFoamOutflow(-windDir, shoreHorizDist, shoreNormalXZ);
                                 OceanFoamPatch unusedPatch;
                                 float lifted = OceanHistoryBubbles(input.positionWS.xz, dWorldXZ_dx, dWorldXZ_dy, outflow, false, 0.0f, unusedPatch)
-                                    * shoreTracking * (1.0f - reef);
+                                    * shoreTracking * beachBubbleWeight;
                                 shoreSurfSample.surfaceFoam = max(shoreSurfSample.surfaceFoam, lifted);
                                 shoreSurfSample.foamThickness = max(shoreSurfSample.foamThickness, lifted * 0.38f);
                                 shoreSurfSample.foamRelief = max(shoreSurfSample.foamRelief, lifted * 0.21f);
@@ -3618,9 +3689,12 @@ Shader "VividRP/Material/Water/Ocean"
                             if (reef > 0.0f)
                             {
                                 OceanRenderReefFoam(shoreSurfSample, input.positionWS.xz, dWorldXZ_dx, dWorldXZ_dy,
-                                    shoreHorizDist, shoreNormalXZ, windDir, coastalShoal.reefTransport,
-                                    reef * shoreTracking, camDist);
+                                    shoreHorizDist, shoreNormalXZ, windDir, windSpeed, trueWaterDepth,
+                                    coastalShoal.reefTransport, reef * shoreTracking, camDist);
                             }
+                            shoreSurfSample.surfaceFoam *= flatWaterFoamGate;
+                            shoreSurfSample.foamThickness *= flatWaterFoamGate;
+                            shoreSurfSample.foamRelief *= flatWaterFoamGate;
                         }
                     }
                     else
@@ -4284,14 +4358,18 @@ Shader "VividRP/Material/Water/Ocean"
 
             // Advect G (mobile foam) and A (mass-weighted travel in metres)
             // together. New foam starts with zero travel, diluting old streaks.
-            float2 OceanCarryReefFoam(float2 xz, float4 field, float2 wind, float3 paths, float impact, float dt)
+            float2 OceanCarryReefFoam(float2 xz, float4 field, float2 wind, float windSpeed, float3 paths, float impact, float dt)
             {
                 float time = OceanShoreTime();
                 float2 n = field.zw * rsqrt(max(dot(field.zw, field.zw), 1e-5f));
-                float2 velocity = OceanReefFoamVelocity(xz, wind, n, field.x, paths, time);
+                OceanReefFoamFlow flow = OceanEvaluateReefFoamFlow(xz, wind, windSpeed, n, field.x, field.y, paths, time);
                 float stepTime = min(dt, 0.15f);
-                float2 travel = velocity * stepTime;
-                float2 prev = OceanPreviousFoam(xz - travel).ga;
+                float2 travel = (flow.drift + flow.orbitalVelocity) * stepTime;
+                // Keep semi-Lagrangian backtrace outside the dry rock interior so gentle
+                // windward backwash never pulls zero-filled rock texels into a blank moat.
+                float maxBackToWall = max(field.x - 0.12f, 0.0f);
+                float inwardBack = max(0.0f, dot(travel, n) - maxBackToWall);
+                float2 prev = OceanPreviousFoam(xz - (travel - n * inwardBack)).ga;
 
                 // The same contact pulse lifts the water and feeds the mobile
                 // history. Noise breaks the crest up, but never creates a crest.
@@ -4299,19 +4377,20 @@ Shader "VividRP/Material/Water/Ocean"
                 [branch]
                 if (impact > 0.001f)
                 {
-                    float patches = VividOceanGradNoise2D((xz - wind * time * 1.32f) * 0.91f).x;
-                    source = impact * lerp(0.40f, 1.0f, smoothstep(0.34f, 0.69f, patches)) * _ShoreSurfIntensity;
+                    float patches = VividOceanGradNoise2D((xz - wind * time * 0.68f) * 0.88f).x;
+                    source = impact * lerp(0.42f, 1.0f, smoothstep(0.32f, 0.68f, patches)) * _ShoreSurfIntensity;
                 }
 
                 float distanceM = prev.y / max(prev.x, 1e-4f);
-                float loss = 0.22f + 0.38f * smoothstep(6.0f, 13.0f, distanceM);
-                // Clear stagnating foam at the windward foot between hits.
-                // Fragments that have rounded the shoulder retain their lifetime.
-                float foot = smoothstep(0.05f, 0.79f, dot(-n, wind)) * (1.0f - smoothstep(0.55f, 1.45f, field.x));
-                loss += 1.62f * foot;
+                float loss = 0.18f + 0.34f * smoothstep(3.2f, 8.2f, distanceM);
+                // Mild windward refresh between wave sets without hollowing out a rock-foot moat.
+                float foot = smoothstep(0.15f, 0.85f, dot(-n, wind)) * (1.0f - smoothstep(0.25f, 1.05f, field.x));
+                loss += 0.08f * foot;
                 float remaining = prev.x * exp2(-dt * loss);
                 float born = (1.0f - remaining) * (1.0f - exp2(-stepTime * 11.0f * source));
-                return float2(remaining + born, remaining * (distanceM + length(travel)));
+                // Only the drift carries foam away from its source. The orbital excursion
+                // returns with every wave and must not age the foam.
+                return float2(remaining + born, remaining * (distanceM + length(flow.drift) * stepTime));
             }
             #endif
 
@@ -4382,7 +4461,7 @@ Shader "VividRP/Material/Water/Ocean"
                     float supply = roller.reefContact.y
                         + 0.16f * drain * smoothstep(0.055f, 0.22f, previous.x) * saturate(_RockCrashWashIntensity)
                         + rockSplashSupply;
-                    float2 carried = OceanCarryReefFoam(xz, field, wind, roller.reefTransport, supply, dt);
+                    float2 carried = OceanCarryReefFoam(xz, field, wind, windSpeed, roller.reefTransport, supply, dt);
                     return float4(-rock.x, carried.x, -rock.y, carried.y);
                 }
 
@@ -4455,8 +4534,8 @@ Shader "VividRP/Material/Water/Ocean"
                 float2 lifted = float2(saturate(mobile), travel / max(1.0f, mobile));
                 if (reef > 0.0f)
                 {
-                    float2 carried = OceanCarryReefFoam(xz, field, wind, roller.reefTransport, roller.reefContact.y, dt);
-                    lifted = lerp(lifted, carried, reef);
+                    float2 carried = OceanCarryReefFoam(xz, field, wind, windSpeed, roller.reefTransport, roller.reefContact.y, dt);
+                    lifted = lerp(lifted, carried, smoothstep(0.05f, 0.40f, reef));
                 }
                 return float4(stranded, lifted.x, film, lifted.y);
                 #else

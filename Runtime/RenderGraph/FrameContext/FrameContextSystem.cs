@@ -56,6 +56,10 @@ namespace VividRP.Runtime
 
             using (RenderPassProfilingUtility.PrepareFrameContextSubsystemPreRenderMarker.Auto())
             {
+                // AutoExposure publishes the current camera's PreExposure buffer consumed by downstream
+                // pre-render subsystems (e.g. SkyManager -> SkyAtmosphere / VolumetricFog), so it must
+                // always execute deterministically before SubsystemPreRender subscribers.
+                VividAutoExposureSystem.UpdateFrame(frameData, cmd);
                 SubsystemPreRender?.Invoke(frameData, cmd);
             }
 

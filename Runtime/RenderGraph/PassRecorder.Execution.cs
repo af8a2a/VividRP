@@ -122,6 +122,8 @@ namespace VividRP.Runtime
                     s_FrameData.Get<VividSkyAtmosphereFrameData>().Reset();
                 if (s_FrameData.Contains<VividFogFrameData>())
                     s_FrameData.Get<VividFogFrameData>().Reset();
+                if (s_FrameData.Contains<VividExposureData>())
+                    s_FrameData.Get<VividExposureData>().Reset();
             }
 
             VividRenderingData renderingData;
@@ -543,6 +545,8 @@ namespace VividRP.Runtime
             VividAntialiasingRuntimeUtility.Clear();
             if (s_FrameData.Contains<VividLightData>())
                 s_FrameData.Get<VividLightData>().ReleaseLightGridNativeResources();
+            if (s_FrameData.Contains<VividExposureData>())
+                s_FrameData.Get<VividExposureData>().Reset();
             FrameContextSystem.Clear();
             VividRayTracingAccelerationStructureStatsRegistry.Clear();
             s_EditModeFrameIndex = 0;

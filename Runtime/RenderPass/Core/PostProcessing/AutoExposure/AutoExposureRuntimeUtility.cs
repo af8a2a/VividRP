@@ -155,7 +155,7 @@ namespace VividRP.Runtime
         }
     }
 
-    internal sealed class VividAutoExposureSystem : VividSubsystem<VividAutoExposureSystem>
+    internal static class VividAutoExposureSystem
     {
         private const int AutoExposureVectorStride = sizeof(float) * 4;
         private const string BuildHistogramKernelName = "BuildHistogram";
@@ -170,6 +170,9 @@ namespace VividRP.Runtime
             s_AutoExposureBufferAllocator = AllocateAutoExposureBuffer;
 
         private static GraphicsBuffer s_DefaultExposureBuffer;
+        private static bool s_Initialized;
+
+        public static bool IsInitialized => s_Initialized;
 
 #if UNITY_EDITOR
         [UnityEditor.InitializeOnLoadMethod]
@@ -189,13 +192,21 @@ namespace VividRP.Runtime
                 && computeShader.HasKernel(ResolveBasicExposureKernelName);
         }
 
-        protected override void OnInitialize()
+        public static void Initialize()
         {
+            if (s_Initialized)
+                return;
+
             FrameContextSystem.SubsystemDispose -= OnSubsystemDispose;
             FrameContextSystem.SubsystemDispose += OnSubsystemDispose;
+#if UNITY_EDITOR
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
+#endif
+            s_Initialized = true;
         }
 
-        protected override void OnUpdate(ContextContainer frameData, CommandBuffer cmd)
+        internal static void UpdateFrame(ContextContainer frameData, CommandBuffer cmd)
         {
             using (RenderPassProfilingUtility.PrepareFrameSubsystemAutoExposureMarker.Auto())
             {
@@ -207,23 +218,33 @@ namespace VividRP.Runtime
             }
         }
 
-        public new static void Deinitialize()
+        public static void Deinitialize()
         {
-            VividSubsystem<VividAutoExposureSystem>.Deinitialize();
+            if (!s_Initialized && s_DefaultExposureBuffer == null)
+                return;
 
-#if UNITY_EDITOR
-            // Keep the FrameContext callback wired in editor so the next preview render lazily
-            // rebuilds exposure resources after Clear() releases the previous frame state.
-            EnsurePreRenderSubscribed();
             FrameContextSystem.SubsystemDispose -= OnSubsystemDispose;
-            FrameContextSystem.SubsystemDispose += OnSubsystemDispose;
+#if UNITY_EDITOR
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
 #endif
+            s_HistorySystem.Dispose();
+            s_DefaultExposureBuffer?.Dispose();
+            s_DefaultExposureBuffer = null;
+            AutoExposureCompensationCurveUtility.Dispose();
+            s_Initialized = false;
         }
 
         private static void OnSubsystemDispose()
         {
             Deinitialize();
         }
+
+#if UNITY_EDITOR
+        private static void OnBeforeAssemblyReload()
+        {
+            Deinitialize();
+        }
+#endif
 
         internal static void PrepareFrame(ContextContainer frameData)
         {
@@ -291,11 +312,12 @@ namespace VividRP.Runtime
                     settings.forceTarget = 1f;
                 }
 
+                var manualCurrentBuffer = state.exposureBufferHistory?.GetCurrent();
                 if (settings.mode == AutoExposureMode.Manual
-                    && state.exposureBufferHistory?.GetCurrent() != null)
+                    && IsValidBuffer(manualCurrentBuffer))
                 {
                     WriteExposureBuffer(
-                        state.exposureBufferHistory.GetCurrent(),
+                        manualCurrentBuffer,
                         settings.fixedExposureScale,
                         settings.manualAverageSceneLuminance,
                         settings.exposureCompensationAll);
@@ -315,7 +337,10 @@ namespace VividRP.Runtime
             var defaultExposureBuffer = s_DefaultExposureBuffer;
             var bufferHistory = exposureEnabled ? state?.exposureBufferHistory : null;
             var textureHistory = exposureEnabled ? state?.exposureTextureHistory : null;
-            var hasAllocatedPreviousBuffer = bufferHistory?.GetPrevious() != null;
+            var historyPreviousBuffer = bufferHistory?.GetPrevious();
+            var historyCurrentBuffer = bufferHistory?.GetCurrent();
+            var hasAllocatedPreviousBuffer = IsValidBuffer(historyPreviousBuffer);
+            var hasAllocatedCurrentBuffer = IsValidBuffer(historyCurrentBuffer);
             var hasValidBufferHistory = AutoExposureHistoryUtility.HasUsableExposureState(
                 state?.hasValidHistory == true,
                 hasAllocatedPreviousBuffer);
@@ -324,11 +349,11 @@ namespace VividRP.Runtime
                 && state != null
                 && state.hasValidHistory
                 && hasValidBufferHistory;
-            var previousExposureBuffer = exposureEnabled && bufferHistory?.GetPrevious() != null
-                ? bufferHistory.GetPrevious()
+            var previousExposureBuffer = exposureEnabled && hasAllocatedPreviousBuffer
+                ? historyPreviousBuffer
                 : defaultExposureBuffer;
-            var currentExposureBuffer = exposureEnabled && bufferHistory?.GetCurrent() != null
-                ? bufferHistory.GetCurrent()
+            var currentExposureBuffer = exposureEnabled && hasAllocatedCurrentBuffer
+                ? historyCurrentBuffer
                 : defaultExposureBuffer;
             var frameExposureBuffer = exposureEnabled
                 ? settings.mode == AutoExposureMode.Manual
@@ -341,10 +366,10 @@ namespace VividRP.Runtime
                 ? defaultExposureBuffer
                 : exposureEnabled
                 && settings.mode == AutoExposureMode.Manual
-                && bufferHistory?.GetCurrent() != null
-                    ? bufferHistory.GetCurrent()
-                    : hasValidHistory && bufferHistory?.GetPrevious() != null
-                        ? bufferHistory.GetPrevious()
+                && hasAllocatedCurrentBuffer
+                    ? historyCurrentBuffer
+                    : hasValidHistory && hasAllocatedPreviousBuffer
+                        ? historyPreviousBuffer
                         : defaultExposureBuffer;
             var previousExposureTexture = exposureEnabled && textureHistory?.GetPrevious()?.rt != null
                 ? textureHistory.GetPrevious().rt
@@ -388,15 +413,6 @@ namespace VividRP.Runtime
             state.wasEnabledLastFrame = true;
         }
 
-        protected override void OnDeinitialize()
-        {
-            FrameContextSystem.SubsystemDispose -= OnSubsystemDispose;
-            s_HistorySystem.Dispose();
-            s_DefaultExposureBuffer?.Dispose();
-            s_DefaultExposureBuffer = null;
-            AutoExposureCompensationCurveUtility.Dispose();
-        }
-
         internal static GraphicsBuffer GetOrCreateDefaultExposureBuffer()
         {
             EnsureDefaultExposureBuffer();
@@ -405,9 +421,20 @@ namespace VividRP.Runtime
 
         internal static GraphicsBuffer ResolvePreExposureBuffer(VividExposureData exposureData)
         {
-            return exposureData?.preExposureBuffer
-                ?? exposureData?.defaultExposureBuffer
-                ?? GetOrCreateDefaultExposureBuffer();
+            if (exposureData != null)
+            {
+                if (IsValidBuffer(exposureData.preExposureBuffer))
+                    return exposureData.preExposureBuffer;
+                if (IsValidBuffer(exposureData.defaultExposureBuffer))
+                    return exposureData.defaultExposureBuffer;
+            }
+
+            return GetOrCreateDefaultExposureBuffer();
+        }
+
+        private static bool IsValidBuffer(GraphicsBuffer buffer)
+        {
+            return buffer != null && buffer.IsValid();
         }
 
         private static void BindFrameGlobals(CommandBuffer cmd, VividExposureData exposureData)
@@ -416,13 +443,16 @@ namespace VividRP.Runtime
                 return;
 
             var preExposureBuffer = ResolvePreExposureBuffer(exposureData);
-            if (preExposureBuffer != null)
+            if (IsValidBuffer(preExposureBuffer))
                 cmd.SetGlobalBuffer(PreExposureBufferId, preExposureBuffer);
         }
 
         private static void EnsureDefaultExposureBuffer()
         {
-            if (s_DefaultExposureBuffer != null
+            if (!s_Initialized)
+                Initialize();
+
+            if (IsValidBuffer(s_DefaultExposureBuffer)
                 && s_DefaultExposureBuffer.count == 1
                 && s_DefaultExposureBuffer.stride == AutoExposureVectorStride)
             {
@@ -490,7 +520,7 @@ namespace VividRP.Runtime
 
         private static void WriteExposureBuffer(GraphicsBuffer buffer, float exposureScale, float averageSceneLuminance, float middleGreyCompensation)
         {
-            if (buffer == null)
+            if (!IsValidBuffer(buffer))
                 return;
 
             s_ExposureBufferData[0] = new Vector4(exposureScale, exposureScale, averageSceneLuminance, middleGreyCompensation);

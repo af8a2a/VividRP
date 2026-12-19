@@ -281,6 +281,8 @@ namespace VividRP.Runtime
             m_CameraHistories.PurgeDestroyedCameras();
             var fogData = frameData.GetOrCreate<VividFogFrameData>();
             fogData.Reset();
+            m_ActivePreExposureBuffer = null;
+            m_ActivePrevPreExposureBuffer = null;
 
             if (!IsReady)
                 return false;
@@ -530,17 +532,20 @@ namespace VividRP.Runtime
                 cmd.DispatchCompute(m_VolFogCompute, m_MaterialSetupKernel, groupsX4, groupsY4, groupsZ4);
             }
 
-            var preExp = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var preExp = ResolveActivePreExposureBuffer(frameData);
             var prevPreExp = historyState != null && historyState.PrevPreExposureSnapshot != null && historyState.PrevPreExposureSnapshot.IsValid()
                 ? historyState.PrevPreExposureSnapshot
                 : m_FallbackPrevPreExposureBuffer;
+            var distantSkyBuf = m_ActiveDistantSkyLightBuffer != null && m_ActiveDistantSkyLightBuffer.IsValid()
+                ? m_ActiveDistantSkyLightBuffer
+                : m_FallbackDistantSkyLightBuffer;
 
             // Stage 2: LightScatteringCS (Directional + VSM + SkyLight SH + GlobalSDF Sky Occlusion + Punctual + Temporal)
             using (new ProfilingScope(cmd, s_VolFogLightingSampler))
             {
                 cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, VividAutoExposureSystem.PreExposureBufferId, preExp);
                 cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, VolFogPrevPreExposureBufferId, prevPreExp);
-                cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, DistantSkyLightLutBufferId, m_ActiveDistantSkyLightBuffer);
+                cmd.SetComputeBufferParam(m_VolFogCompute, m_LightScatteringKernel, DistantSkyLightLutBufferId, distantSkyBuf);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, VBufferAId, m_VBufferA);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, VBufferBId, m_VBufferB);
                 cmd.SetComputeTextureParam(m_VolFogCompute, m_LightScatteringKernel, LightScatteringHistoryId, prevScat);
@@ -648,7 +653,9 @@ namespace VividRP.Runtime
 
             var distantBuf = atmosData != null && atmosData.isActive && atmosData.distantSkyLightLutBuffer != null && atmosData.distantSkyLightLutBuffer.IsValid()
                 ? atmosData.distantSkyLightLutBuffer
-                : (m_ActiveDistantSkyLightBuffer ?? m_FallbackDistantSkyLightBuffer);
+                : (m_ActiveDistantSkyLightBuffer != null && m_ActiveDistantSkyLightBuffer.IsValid()
+                    ? m_ActiveDistantSkyLightBuffer
+                    : m_FallbackDistantSkyLightBuffer);
             cmd.SetGlobalBuffer(VividEnvDistantSkyLightId, distantBuf);
         }
 
@@ -752,6 +759,16 @@ namespace VividRP.Runtime
             m_ActiveShadowData = null;
         }
 
+        private GraphicsBuffer ResolveActivePreExposureBuffer(ContextContainer frameData = null)
+        {
+            if (frameData != null && frameData.Contains<VividExposureData>())
+                return VividAutoExposureSystem.ResolvePreExposureBuffer(frameData.Get<VividExposureData>());
+
+            return m_ActivePreExposureBuffer != null && m_ActivePreExposureBuffer.IsValid()
+                ? m_ActivePreExposureBuffer
+                : VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+        }
+
         private void PopulateCompositeMpb(
             MaterialPropertyBlock mpb,
             VividFogFrameData fogData,
@@ -759,7 +776,7 @@ namespace VividRP.Runtime
             Texture inputColor)
         {
             mpb.Clear();
-            var preExp = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var preExp = ResolveActivePreExposureBuffer();
             if (preExp != null)
                 mpb.SetBuffer(VividAutoExposureSystem.PreExposureBufferId, preExp);
 
@@ -777,7 +794,10 @@ namespace VividRP.Runtime
             mpb.SetTexture(FogInscatteringCubemapId, fogData.inscatteringColorCubemap != null ? (Texture)fogData.inscatteringColorCubemap : m_FallbackCubemap);
             mpb.SetBuffer(LfvInstancesId, m_LfvInstancesBuffer);
             mpb.SetTexture(LfvTileDataId, m_LfvTileDataTex);
-            mpb.SetBuffer(DistantSkyLightLutBufferId, m_ActiveDistantSkyLightBuffer ?? m_FallbackDistantSkyLightBuffer);
+            var distantSkyBuf = m_ActiveDistantSkyLightBuffer != null && m_ActiveDistantSkyLightBuffer.IsValid()
+                ? m_ActiveDistantSkyLightBuffer
+                : m_FallbackDistantSkyLightBuffer;
+            mpb.SetBuffer(DistantSkyLightLutBufferId, distantSkyBuf);
             VirtualShadowMapWorldSampleBinding.Bind(mpb, m_ActiveShadowData);
         }
 

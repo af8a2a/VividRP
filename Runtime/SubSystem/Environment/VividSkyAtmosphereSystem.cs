@@ -158,6 +158,7 @@ namespace VividRP.Runtime
 
             var atmosData = frameData.GetOrCreate<VividSkyAtmosphereFrameData>();
             atmosData.Reset();
+            m_ActivePreExposureBuffer = null;
 
             if (atmosphere == null || !IsReady || cmd == null)
                 return false;
@@ -245,7 +246,7 @@ namespace VividRP.Runtime
             if (!recreated && !forceRebuild && m_BakedCubemapHash == skyContentHash)
                 return true;
 
-            var preExposureBuffer = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var preExposureBuffer = ResolveActivePreExposureBuffer();
             using (new ProfilingScope(cmd, s_CubemapBakeSampler))
             {
                 ConstantBuffer.PushGlobal(cmd, atmosData.constantBuffer, VividSkyAtmosphereCBId);
@@ -282,7 +283,7 @@ namespace VividRP.Runtime
 
             ConstantBuffer.PushGlobal(cmd, atmosData.constantBuffer, VividSkyAtmosphereCBId);
 
-            var preExposureBuffer = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var preExposureBuffer = ResolveActivePreExposureBuffer();
             m_CompositeMpb.Clear();
             if (preExposureBuffer != null)
                 m_CompositeMpb.SetBuffer(VividAutoExposureSystem.PreExposureBufferId, preExposureBuffer);
@@ -313,7 +314,7 @@ namespace VividRP.Runtime
                 return;
 
             // VividSkyAtmosphereCB is already pushed globally in UpdateFrame -> DispatchLuts outside any RenderPass.
-            var preExposureBuffer = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var preExposureBuffer = ResolveActivePreExposureBuffer();
             var mpb = tempMpb ?? m_CompositeMpb;
             mpb.Clear();
             if (preExposureBuffer != null)
@@ -442,7 +443,7 @@ namespace VividRP.Runtime
                 cmd.DispatchCompute(m_LutCompute, m_DistantSkyLightKernel, 1, 1, 1);
             }
 
-            var preExposureBuffer = m_ActivePreExposureBuffer ?? VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
+            var preExposureBuffer = ResolveActivePreExposureBuffer();
 
             using (new ProfilingScope(cmd, s_SkyViewSampler))
             {
@@ -794,6 +795,13 @@ namespace VividRP.Runtime
             }
 
             mpb.SetTexture(CameraDepthTextureId, texture);
+        }
+
+        private GraphicsBuffer ResolveActivePreExposureBuffer()
+        {
+            return m_ActivePreExposureBuffer != null && m_ActivePreExposureBuffer.IsValid()
+                ? m_ActivePreExposureBuffer
+                : VividAutoExposureSystem.GetOrCreateDefaultExposureBuffer();
         }
 
         private static int FindKernel(ComputeShader shader, string name)

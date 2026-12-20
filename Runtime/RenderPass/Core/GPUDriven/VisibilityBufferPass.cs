@@ -378,10 +378,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VisibilityViewProjectionMatrix = m_CurrentViewProjectionMatrix;
             m_ProjectionFlipSign = cameraData.mainViewConstants.projectionFlipSign;
             m_VirtualTextureFrameData = frameData.GetOrCreate<VividVirtualTextureFrameData>();
-            if (VividGPUDrivenSystem.HasInstance && VividGPUDrivenSystem.instance.UsesVirtualTexture)
-            {
-                VirtualTextureSystem.RegisterPageTableReadDependencies(this, m_VirtualTextureFrameData);
-            }
             m_FrameIndex = cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount;
             int width = cameraData.actualWidth > 0 ? cameraData.actualWidth : cameraData.pixelWidth;
             int height = cameraData.actualHeight > 0 ? cameraData.actualHeight : cameraData.pixelHeight;
@@ -426,36 +422,39 @@ namespace VividRP.Runtime.RenderPass.Core
                 visibleMeshletIndirectDrawArgsBuffer ??= fallbackVisibleMeshletIndirectDrawArgsBuffer;
             }
 
-            m_VisibleMeshletRenderRequests = visibleMeshletRenderRequestsBuffer;
-            m_VisibleMeshletIndirectArgs = visibleMeshletIndirectDrawArgsBuffer;
-            // if (PassRecorder.IsPassTextureImportActive)
-            // {
-            //     if (m_VisibleMeshletRenderRequests != null)
-            //     {
-            //         PassRecorder.ImportBufferForPass(
-            //             this,
-            //             m_VisibleMeshletRenderRequests,
-            //             AccessFlags.Read);
-            //     }
-            //
-            //     if (m_VisibleMeshletIndirectArgs != null)
-            //     {
-            //         PassRecorder.ImportBufferForPass(
-            //             this,
-            //             m_VisibleMeshletIndirectArgs,
-            //             AccessFlags.Read);
-            //     }
-            // }
+            VividGPUDrivenSystem system = VividGPUDrivenSystem.HasInstance
+                ? VividGPUDrivenSystem.instance
+                : null;
+            bool hasGPUDrivenWork = HasGPUDrivenWork(
+                system,
+                visibleMeshletRenderRequestsBuffer,
+                visibleMeshletIndirectDrawArgsBuffer);
 
-            if (m_RasterizationPath == VisibilityBufferRasterizationPath.ExperimentalMeshShader
-                && VividGPUDrivenSystem.HasInstance)
+            if (hasGPUDrivenWork)
             {
-                ImportMeshShaderSceneBuffers(VividGPUDrivenSystem.instance);
-            }
+                if (system != null && system.UsesVirtualTexture)
+                {
+                    VirtualTextureSystem.RegisterPageTableReadDependencies(this, m_VirtualTextureFrameData);
+                }
 
-            PrepareOcclusionResources(gpuDrivenFrameData, width, height);
-            PrepareSoftwareRasterResources(gpuDrivenFrameData, width, height);
-            PrepareNaniteTessellationResources(cameraData, gpuDrivenFrameData, width, height);
+                m_VisibleMeshletRenderRequests = visibleMeshletRenderRequestsBuffer;
+                m_VisibleMeshletIndirectArgs = visibleMeshletIndirectDrawArgsBuffer;
+
+                if (m_RasterizationPath == VisibilityBufferRasterizationPath.ExperimentalMeshShader
+                    && system != null)
+                {
+                    ImportMeshShaderSceneBuffers(system);
+                }
+
+                PrepareOcclusionResources(gpuDrivenFrameData, width, height);
+                PrepareSoftwareRasterResources(gpuDrivenFrameData, width, height);
+                PrepareNaniteTessellationResources(cameraData, gpuDrivenFrameData, width, height);
+            }
+            else
+            {
+                m_VisibleMeshletRenderRequests = null;
+                m_VisibleMeshletIndirectArgs = null;
+            }
 
             m_VisibilityWidth = width;
             m_VisibilityHeight = height;
@@ -482,20 +481,24 @@ namespace VividRP.Runtime.RenderPass.Core
                 || m_Depth?.IsValid() != true)
                 return;
 
-            var nativeCmd = context.GetNativeCommandBuffer();
-            BindVisibilityTargets(nativeCmd, false);
-
             GraphicsBuffer visibleMeshletRenderRequestsBuffer = m_VisibleMeshletRenderRequests;
             GraphicsBuffer visibleMeshletIndirectArgsBuffer = m_VisibleMeshletIndirectArgs;
             bool hasGPUDrivenDraws = visibleMeshletRenderRequestsBuffer != null
                                      && visibleMeshletIndirectArgsBuffer != null;
+            bool hasDebugView = m_GPUDrivenDebugView.Mode != GPUDrivenDebugViewMode.None;
+            if (!hasGPUDrivenDraws && !hasDebugView)
+                return;
+
+            var nativeCmd = context.GetNativeCommandBuffer();
+            if (hasGPUDrivenDraws)
+                BindVisibilityTargets(nativeCmd, false);
 
             VividGPUDrivenSystem system = VividGPUDrivenSystem.HasInstance
                 ? VividGPUDrivenSystem.instance
                 : null;
             bool virtualTextureReady = true;
             VirtualTextureSpaceBinding virtualTextureBinding = default;
-            if (system != null)
+            if (hasGPUDrivenDraws && system != null)
             {
                 for (int materialIndex = 0; materialIndex < m_Materials.Length; materialIndex++)
                     system.ConfigureTextureBackendKeyword(m_Materials[materialIndex]);
@@ -521,7 +524,7 @@ namespace VividRP.Runtime.RenderPass.Core
                         in virtualTextureBinding);
                 }
 
-                if (m_GPUDrivenDebugView.Mode != GPUDrivenDebugViewMode.None)
+                if (hasDebugView)
                 {
                     bool meshShaderActive =
                         m_RasterizationPath == VisibilityBufferRasterizationPath.ExperimentalMeshShader
@@ -548,6 +551,45 @@ namespace VividRP.Runtime.RenderPass.Core
                         system);
                 }
             }
+        }
+
+        private static bool HasGPUDrivenSceneInstances(VividGPUDrivenSystem system)
+        {
+            if (system == null)
+                return false;
+
+            if (system.UsePrimitiveSceneDirect
+                && system.PrimitiveScene != null
+                && system.PrimitiveScene.DrawSectionTable.Count > 0)
+            {
+                return true;
+            }
+
+            return system.SceneData != null && system.SceneData.InstanceCount > 0;
+        }
+
+        private static bool HasGPUDrivenWork(
+            VividGPUDrivenSystem system,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer visibleMeshletIndirectDrawArgsBuffer)
+        {
+            if (visibleMeshletRenderRequestsBuffer == null
+                || visibleMeshletIndirectDrawArgsBuffer == null)
+            {
+                return false;
+            }
+
+            // Early-out on scenes with zero registered GPUDriven instances (skipping SW raster
+            // buffer allocation/clear/merge, occluder depth pyramid generation, and occlusion retest),
+            // while preserving externally injected buffers used by unit tests.
+            if (system != null
+                && ReferenceEquals(visibleMeshletRenderRequestsBuffer, system.VisibleMeshletRenderRequestsBuffer)
+                && ReferenceEquals(visibleMeshletIndirectDrawArgsBuffer, system.VisibleMeshletIndirectDrawArgsBuffer))
+            {
+                return HasGPUDrivenSceneInstances(system);
+            }
+
+            return true;
         }
 
         private void ExecuteVisibilityAndOcclusion(

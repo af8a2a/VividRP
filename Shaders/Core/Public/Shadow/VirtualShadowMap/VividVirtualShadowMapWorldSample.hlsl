@@ -16,14 +16,16 @@ int _VSMWorldPageSize;
 int _VSMWorldPagesPerAxis;
 int _VSMWorldVirtualResolution;
 
-float VividSampleDirectionalVSMWorldSpaceChecked(
+float VividSampleDirectionalVSMWorldSpaceEx(
     float3 positionWS,
     float3 normalWS,
     float normalBiasScale,
     float depthBias,
-    out bool outHitFineVsm)
+    out bool outHitFineVsm,
+    out bool outAnyMappedPage)
 {
     outHitFineVsm = false;
+    outAnyMappedPage = false;
     if (_VSMWorldSampleEnabled == 0 || _VSMWorldProjectionCount <= 0 || _VSMWorldVirtualResolution <= 0)
         return 1.0;
 
@@ -32,8 +34,28 @@ float VividSampleDirectionalVSMWorldSpaceChecked(
     uint pagesPerLevel = pagesPerAxis * pagesPerAxis;
     uint resolution = (uint)max(_VSMWorldVirtualResolution, 1);
 
+    // Conservative analytical starting clipmap level: directional clipmaps are orthographic boxes
+    // centered on selectionSphere.xyz along lightDir with half-width r_k = r0 * 2^k. Any point whose
+    // perpendicular distance from the clipmap light axis exceeds sqrt(2) * r_k is guaranteed outside level k.
+    int startLevel = 0;
+    {
+        VividVSMProjection baseProj = _VSMProjections[0];
+        float r0 = -baseProj.selectionSphere.w;
+        if (r0 > 1e-4)
+        {
+            float3 rel = positionWS - baseProj.selectionSphere.xyz;
+            float3 lDir = baseProj.lightDirectionAndSpot.xyz;
+            float lLenSq = dot(lDir, lDir);
+            float3 perp = (lLenSq > 1e-6) ? (rel - lDir * (dot(rel, lDir) * rcp(lLenSq))) : rel;
+            float perpDist = length(perp);
+            float ratio = perpDist * rcp(r0 * 1.42);
+            if (ratio > 1.0)
+                startLevel = clamp((int)floor(log2(ratio)), 0, _VSMWorldProjectionCount - 1);
+        }
+    }
+
     [loop]
-    for (int level = 0; level < _VSMWorldProjectionCount; level++)
+    for (int level = startLevel; level < _VSMWorldProjectionCount; level++)
     {
         VividVSMProjection proj = _VSMProjections[level];
         float worldTexelSize = max(proj.parameters.x, 1e-4);
@@ -48,9 +70,20 @@ float VividSampleDirectionalVSMWorldSpaceChecked(
         uint2 vPage = vTexel / pageSize;
         uint pageIdx = (uint)level * pagesPerLevel + vPage.y * pagesPerAxis + vPage.x;
         uint entry = _VSMWorldPageTable[pageIdx];
-        if (!VividVSMPageTableIsNative(entry))
-            continue;
 
+        // VSMPropagateMappedClipmaps writes 0 when NO coarser clipmap level has a native mapped page
+        // covering this cell, or encodes the exact lodOffset to the nearest mapped coarser clipmap.
+        if ((entry & VIVID_VSM_PAGE_TABLE_VALID) == 0u)
+            return 1.0;
+
+        if (!VividVSMPageTableIsNative(entry))
+        {
+            uint lodOffset = VividVSMPageTableLOD(entry);
+            level += max((int)lodOffset, 1) - 1;
+            continue;
+        }
+
+        outAnyMappedPage = true;
         uint2 physicalTexel = VividVSMPageTableAddress(entry) * pageSize + (vTexel % pageSize);
         uint storedDepthBits = _VSMWorldPhysicalPagePool.Load(int4(physicalTexel, VIVID_VSM_FINAL_DEPTH_SLICE, 0));
         // Receiver-masked pages skip unrequested 16x16 cells (leaving depth cleared to 0).
@@ -64,6 +97,23 @@ float VividSampleDirectionalVSMWorldSpaceChecked(
     }
 
     return 1.0;
+}
+
+float VividSampleDirectionalVSMWorldSpaceChecked(
+    float3 positionWS,
+    float3 normalWS,
+    float normalBiasScale,
+    float depthBias,
+    out bool outHitFineVsm)
+{
+    bool unusedAnyMappedPage;
+    return VividSampleDirectionalVSMWorldSpaceEx(
+        positionWS,
+        normalWS,
+        normalBiasScale,
+        depthBias,
+        outHitFineVsm,
+        unusedAnyMappedPage);
 }
 
 float VividSampleDirectionalVSMWorldSpace(

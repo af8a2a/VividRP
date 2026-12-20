@@ -32,6 +32,66 @@ RWTexture2D<float4> _SdfRoughSpecularOutput;
 float4 _SdfProbeCameraPosition;
 uint _SdfWriteRoughSpecular;
 float _SdfRoughSpecMinRoughness;
+
+// Cooperative 4x4 base-probe LDS cache (~2.1 KB) shared across all 64 pixels in an 8x8 tile.
+// Replaces 64 x 4 x 7 = 1,792 strided RGBA16F SH3 texture fetches per tile with 112 coalesced loads.
+groupshared uint gs_IntegrateTileHasReceiver;
+groupshared float4 gs_ProbeGeom[16];
+groupshared float gs_ProbeMoving[16];
+groupshared float4 gs_ProbeSh[16][7];
+
+float4 LoadCachedProbeGeometry(uint2 tile, int2 cacheBase, uint2 grid)
+{
+    int2 rel = int2(tile) - cacheBase;
+    if (tile.y < grid.y && all(rel >= 0) && all(rel < 4))
+        return gs_ProbeGeom[uint(rel.y * 4 + rel.x)];
+    return _SdfDiffuseGeometry[tile];
+}
+
+float LoadCachedProbeMoving(uint2 tile, int2 cacheBase, uint2 grid)
+{
+    int2 rel = int2(tile) - cacheBase;
+    if (tile.y < grid.y && all(rel >= 0) && all(rel < 4))
+        return gs_ProbeMoving[uint(rel.y * 4 + rel.x)];
+    return _SdfProbeMoving.Load(int3(tile, 0));
+}
+
+void PreloadScreenProbeTileCache(uint lane, int2 cacheBase, uint2 grid)
+{
+    uint2 stride = uint2(grid.x, 0u);
+    if (lane < 16u)
+    {
+        int2 probeCoord = cacheBase + int2(int(lane & 3u), int(lane >> 2u));
+        if (all(probeCoord >= 0) && all(probeCoord < int2(grid)))
+        {
+            uint2 uCoord = uint2(probeCoord);
+            gs_ProbeGeom[lane] = _SdfDiffuseGeometry[uCoord];
+            gs_ProbeMoving[lane] = _SdfProbeMoving.Load(int3(uCoord, 0));
+        }
+        else
+        {
+            gs_ProbeGeom[lane] = float4(0.0f, 0.0f, 0.0f, -1.0f);
+            gs_ProbeMoving[lane] = 0.0f;
+        }
+    }
+
+    // Load all 16 x 7 = 112 SH3 float4s across 64 lanes in 2 memory-parallel waves.
+    [unroll]
+    for (uint passIdx = 0u; passIdx < 2u; ++passIdx)
+    {
+        uint idx = lane + passIdx * 64u;
+        if (idx < 112u)
+        {
+            uint probeIdx = idx / 7u;
+            uint shSlice = idx - probeIdx * 7u;
+            int2 probeCoord = cacheBase + int2(int(probeIdx & 3u), int(probeIdx >> 2u));
+            if (all(probeCoord >= 0) && all(probeCoord < int2(grid)))
+                gs_ProbeSh[probeIdx][shSlice] = _SdfDiffuseProbeInput.Load(int3(uint2(probeCoord) + shSlice * stride, 0));
+            else
+                gs_ProbeSh[probeIdx][shSlice] = 0.0f;
+        }
+    }
+}
 #endif
 
 Texture2DArray<uint> _SdfSubstrateClosureBuffer;
@@ -810,18 +870,38 @@ float2 GetScreenProbeFullTileNoiseOffset(uint2 pixel, uint2 size, float3 positio
     return DepthWeight > .01f ? JitterNoiseOffset : 0.0f;
 }
 
-float ScreenProbeBilateralWeight(uint2 tile, float3 position, float3 normal, float eyeDepth, bool isFoliage = false)
+float ScreenProbeBilateralWeight(uint2 tile, int2 cacheBase, uint2 grid, float3 position, float3 normal, float eyeDepth, bool isFoliage = false)
 {
-    float4 geometry = _SdfDiffuseGeometry[tile];
+    float4 geometry = LoadCachedProbeGeometry(tile, cacheBase, grid);
     if (geometry.w < 0.0)
         return 0.0;
 
     return ScreenProbeSurfaceWeight(geometry.xyz - position, normal, UnpackProbeNormal(geometry.w), eyeDepth, isFoliage);
 }
 
-void AccumulateScreenProbeIrradiance(uint2 tile, uint2 stride, float weight,
+void AccumulateScreenProbeIrradiance(uint2 tile, int2 cacheBase, uint2 grid, uint2 stride, float weight,
     inout SdfProbeIrradiance sh, inout float coveredWeight)
 {
+    int2 rel = int2(tile) - cacheBase;
+    if (tile.y < grid.y && all(rel >= 0) && all(rel < 4))
+    {
+        uint idx = uint(rel.y * 4 + rel.x);
+        float4 tail = gs_ProbeSh[idx][6];
+        float covered = weight * tail.a;
+        if (covered <= 0.0)
+            return;
+
+        sh.r0 += covered * gs_ProbeSh[idx][0];
+        sh.g0 += covered * gs_ProbeSh[idx][1];
+        sh.b0 += covered * gs_ProbeSh[idx][2];
+        sh.r1 += covered * gs_ProbeSh[idx][3];
+        sh.g1 += covered * gs_ProbeSh[idx][4];
+        sh.b1 += covered * gs_ProbeSh[idx][5];
+        sh.c += covered * tail.rgb;
+        coveredWeight += covered;
+        return;
+    }
+
     float4 tail = _SdfDiffuseProbeInput.Load(int3(tile + 6u * stride, 0));
     float covered = weight * tail.a;
     if (covered <= 0.0)
@@ -844,7 +924,7 @@ struct ScreenProbeInterpolation
     float4 weights;
 };
 
-ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 size, uint2 grid,
+ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 size, uint2 grid, int2 cacheBase,
     float2 interpolationPixel, float3 position, float3 normal, float eyeDepth, bool stochasticInterpolation,
     bool isFoliage = false)
 {
@@ -889,7 +969,7 @@ ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 si
             if (first.y == last.y)
                 spatial.y = 1.0;
             float spatialWeight = stochasticInterpolation && all(first != last) ? bilinearWeights[i] : spatial.x * spatial.y;
-            float weight = spatialWeight * ScreenProbeBilateralWeight(tile, position, normal, eyeDepth, isFoliage);
+            float weight = spatialWeight * ScreenProbeBilateralWeight(tile, cacheBase, grid, position, normal, eyeDepth, isFoliage);
             if (_SdfDiffuseAdaptiveProbes != 0u && weight < MinProbeInterpolationWeight)
             {
                 uint2 owner = tile;
@@ -900,7 +980,7 @@ ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 si
                     uint2 samplePixel;
                     if (!LoadProbeReceiverPixel(adaptive, size, samplePixel)) continue;
                     float candidate = AdaptiveScreenProbeFootprint(samplePixel, pixel)
-                        * ScreenProbeBilateralWeight(adaptive, position, normal, eyeDepth, isFoliage);
+                        * ScreenProbeBilateralWeight(adaptive, cacheBase, grid, position, normal, eyeDepth, isFoliage);
                     if (candidate > weight)
                     {
                         tile = adaptive;
@@ -1010,7 +1090,7 @@ float4 SampleScreenProbeOctahedralRadianceAndSky(uint2 tile, uint2 cells[4], flo
     return float4(radianceSum / weightSum, saturate(skyVisSum / weightSum));
 }
 
-float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, float3 normal, float roughness,
+float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, uint2 grid, int2 cacheBase, float3 position, float3 normal, float roughness,
     out float moving, out float4 roughSpecular)
 {
     moving = 0.0;
@@ -1028,19 +1108,18 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         foliageBackfaceRatio = min(backfaceSubsurface / max(diffuseAlbedo, 0.04f.xxx), 2.0f.xxx);
     }
 
-    uint2 grid = ProbeGridSize(size);
     float eyeDepth = max(0.1, dot(float4(position, 1.0), _SdfProbeCameraForward));
     bool stochasticInterpolation = _SdfScreenProbeStochasticInterpolation != 0u;
     float2 interpolationPixel = stochasticInterpolation
         ? float2(pixel)
         : GetScreenProbeInterpolationPixel(pixel, size, position, normal, eyeDepth, 1.0f);
-    ScreenProbeInterpolation samples = CalculateScreenProbeInterpolation(pixel, size, grid,
+    ScreenProbeInterpolation samples = CalculateScreenProbeInterpolation(pixel, size, grid, cacheBase,
         interpolationPixel, position, normal, eyeDepth, stochasticInterpolation, isFoliage);
     float totalWeight = dot(samples.weights, 1.0);
     if (totalWeight < MinProbeInterpolationWeight
         && (stochasticInterpolation || any(interpolationPixel != float2(pixel))))
     {
-        ScreenProbeInterpolation unjittered = CalculateScreenProbeInterpolation(pixel, size, grid,
+        ScreenProbeInterpolation unjittered = CalculateScreenProbeInterpolation(pixel, size, grid, cacheBase,
             float2(pixel), position, normal, eyeDepth, false, isFoliage);
         float unjitteredWeight = dot(unjittered.weights, 1.0);
         if (unjitteredWeight > totalWeight)
@@ -1065,7 +1144,7 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         for (uint i = 0u; i < 4u; ++i)
         {
             uint2 probeTile = uint2(samples.tileX[i], samples.tileY[i]);
-            float4 geometry = _SdfDiffuseGeometry[probeTile];
+            float4 geometry = LoadCachedProbeGeometry(probeTile, cacheBase, grid);
             if (geometry.w < 0.0f)
                 continue;
             float3 probeNormal = UnpackProbeNormal(geometry.w);
@@ -1104,8 +1183,8 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
             if (samples.weights[i] > minCornerWeight)
             {
                 uint2 probeTile = uint2(samples.tileX[i], samples.tileY[i]);
-                moving += samples.weights[i] * _SdfProbeMoving.Load(int3(probeTile, 0));
-                AccumulateScreenProbeIrradiance(probeTile, stride,
+                moving += samples.weights[i] * LoadCachedProbeMoving(probeTile, cacheBase, grid);
+                AccumulateScreenProbeIrradiance(probeTile, cacheBase, grid, stride,
                     samples.weights[i], sh, coveredWeight);
             }
         }
@@ -1179,7 +1258,7 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
         {
             SdfProbeIrradiance repair = (SdfProbeIrradiance)0;
             float repairCoverage = 0.0;
-            AccumulateScreenProbeIrradiance(tile, stride, 1.0, repair, repairCoverage);
+            AccumulateScreenProbeIrradiance(tile, cacheBase, grid, stride, 1.0, repair, repairCoverage);
             float3 irradiance = ResolveScreenProbeIrradiance(repair, normal, contact, bentNormalAO);
             if (isFoliage)
                 irradiance += ResolveScreenProbeBackfaceIrradiance(repair, normal) * foliageBackfaceRatio;
@@ -1256,18 +1335,42 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, float3 position, 
 
 [numthreads(8, 8, 1)]
 #if defined(VIVID_SDF_INTEGRATE_FAST)
-void ScreenProbeIntegrateFastCS(uint3 id : SV_DispatchThreadID)
+void ScreenProbeIntegrateFastCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 #else
-void ScreenProbeIntegrateCS(uint3 id : SV_DispatchThreadID)
+void ScreenProbeIntegrateCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 #endif
 {
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
-    if (any(id.xy >= size))
+    bool inBounds = all(id.xy < size);
+
+    if (lane == 0u)
+        gs_IntegrateTileHasReceiver = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 position = 0.0f;
+    float3 normal = 0.0f;
+    float roughness = 1.0f;
+    bool hasReceiver = inBounds && LoadReceiverWithRoughness(id.xy, position, normal, roughness);
+    if (hasReceiver)
+        gs_IntegrateTileHasReceiver = 1u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 grid = ProbeGridSize(size);
+    int2 cacheBase = 0;
+    if (gs_IntegrateTileHasReceiver != 0u)
+    {
+        int2 groupOrigin = int2(group.xy * 8u);
+        int2 tileJitter = int2(ProbeTileJitter(_SdfDiffuseFrame));
+        int2 centerProbe = int2(floor(float2(groupOrigin + 4 - tileJitter) * (1.0f / float(ProbeSpacing))));
+        cacheBase = centerProbe - 1;
+        PreloadScreenProbeTileCache(lane, cacheBase, grid);
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (!inBounds)
         return;
 
-    float3 position, normal;
-    float roughness;
-    if (!LoadReceiverWithRoughness(id.xy, position, normal, roughness))
+    if (!hasReceiver)
     {
         _SdfResolvedMovingOutput[id.xy] = 0.0f;
         _SdfDiffuseOutput[id.xy] = 0.0f;
@@ -1278,7 +1381,7 @@ void ScreenProbeIntegrateCS(uint3 id : SV_DispatchThreadID)
 
     float4 roughSpecular = 0.0f;
     float moving = 0.0f;
-    float4 lighting = IntegrateScreenProbeIrradiance(id.xy, size, position, normal, roughness, moving, roughSpecular);
+    float4 lighting = IntegrateScreenProbeIrradiance(id.xy, size, grid, cacheBase, position, normal, roughness, moving, roughSpecular);
     _SdfResolvedMovingOutput[id.xy] = moving;
     _SdfDiffuseOutput[id.xy] = lighting;
     if (_SdfWriteRoughSpecular != 0u)

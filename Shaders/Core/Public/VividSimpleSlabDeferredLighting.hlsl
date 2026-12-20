@@ -67,7 +67,7 @@ float3 VividSampleSimpleSlabEnvironment(VividLightingLoopContext lightLoop,
     float4 realtimeRoughSpecular = 0.0f, float realtimeGiCoverage = 0.0f, bool useRealtimeRoughSpecular = false,
     float3 lumenSpecular = 0.0f, bool useLumenSpecular = false)
 {
-    float3 radiance = VividSampleSkyIBL(directionWS, perceptualRoughness);
+    float3 radiance;
     float lumenFadeAlpha = 0.0f;
     // Only fall back to unoccluded Sky IBL when GI coverage actually approaches zero;
     // linearly lerping Sky IBL on small coverage dips (e.g. 0.95..0.99) leaks bright noon sky into shadowed indoor metals.
@@ -76,23 +76,47 @@ float3 VividSampleSimpleSlabEnvironment(VividLightingLoopContext lightLoop,
     {
         float effectiveRoughness = ApplyLumenReflectionSmoothBias(perceptualRoughness);
         lumenFadeAlpha = LumenCombineReflectionsAlpha(effectiveRoughness, false);
-        float3 baseEnv = (useRealtimeRoughSpecular && realtimeGiCoverage > 0.0f)
-            ? lerp(radiance, realtimeRoughSpecular.rgb, roughSpecCoverage)
-            : radiance;
-        if (lumenFadeAlpha > 0.0f)
+        if (lumenFadeAlpha >= 1.0f)
         {
-            radiance = baseEnv * (1.0f - lumenFadeAlpha) + lumenSpecular * lumenFadeAlpha;
+            radiance = lumenSpecular;
         }
         else
         {
-            radiance = baseEnv;
+            float3 baseEnv;
+            if (useRealtimeRoughSpecular && realtimeGiCoverage > 0.0f)
+            {
+                baseEnv = (roughSpecCoverage >= 1.0f)
+                    ? realtimeRoughSpecular.rgb
+                    : lerp(VividSampleSkyIBL(directionWS, perceptualRoughness), realtimeRoughSpecular.rgb, roughSpecCoverage);
+            }
+            else
+            {
+                baseEnv = VividSampleSkyIBL(directionWS, perceptualRoughness);
+            }
+            radiance = (lumenFadeAlpha > 0.0f)
+                ? (baseEnv * (1.0f - lumenFadeAlpha) + lumenSpecular * lumenFadeAlpha)
+                : baseEnv;
         }
     }
     else if (useRealtimeRoughSpecular && realtimeGiCoverage > 0.0f)
     {
         float sharpSkyWeight = (1.0f - smoothstep(0.10f, 0.40f, perceptualRoughness)) * saturate(realtimeRoughSpecular.a);
-        float3 occludedEnvironment = lerp(realtimeRoughSpecular.rgb, radiance, sharpSkyWeight);
-        radiance = lerp(radiance, occludedEnvironment, roughSpecCoverage);
+        if (roughSpecCoverage >= 1.0f && sharpSkyWeight <= 0.0f)
+        {
+            // Bit-equivalent fast path for rough/diffuse/fuzz lobes (roughness >= 0.40) under Lumen GI:
+            // skips the unused trilinear Sky IBL cubemap fetch completely.
+            radiance = realtimeRoughSpecular.rgb;
+        }
+        else
+        {
+            float3 skyRadiance = VividSampleSkyIBL(directionWS, perceptualRoughness);
+            float3 occludedEnvironment = lerp(realtimeRoughSpecular.rgb, skyRadiance, sharpSkyWeight);
+            radiance = lerp(skyRadiance, occludedEnvironment, roughSpecCoverage);
+        }
+    }
+    else
+    {
+        radiance = VividSampleSkyIBL(directionWS, perceptualRoughness);
     }
     float probeRemain = 1.0f - lumenFadeAlpha;
     float3 weightedProbeRadiance;

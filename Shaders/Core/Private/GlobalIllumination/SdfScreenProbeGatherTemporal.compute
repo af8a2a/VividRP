@@ -41,7 +41,7 @@ uint PackSharedShortRangeAO(half4 BentNormalAndAO)
     return PackScreenBentNormal(BentNormal);
 }
 
-groupshared uint SharedBentPackedAO[64];
+groupshared half4 SharedBentUnpackedAO[64];
 groupshared float4 SharedBentPosAndDepth[36];
 groupshared float3 SharedBentNormal[36];
 
@@ -55,7 +55,8 @@ void PreloadShortRangeAOTile(uint3 group, uint lane, int2 screenSize, out int2 r
     aoBase = reconBase - 1;
 
     int2 aoCell = clamp(aoBase + int2(int(lane & 7u), int(lane >> 3u)), 0, lastHalf);
-    SharedBentPackedAO[lane] = _SdfLumenBentNormal.Load(int3(aoCell, 0));
+    // Unpack once per LDS cell (64/tile) instead of 13x per pixel (832/tile) across reconstruction + 3x3 clamp.
+    SharedBentUnpackedAO[lane] = UnpackSharedShortRangeAO(_SdfLumenBentNormal.Load(int3(aoCell, 0)));
 
     if (lane < 36u)
     {
@@ -125,7 +126,7 @@ int2 ReconstructShortRangeAO(uint2 Pixel, float3 Position, float3 Normal, int2 r
             {
                 int2 aoRel = DownsampledCoord00 + int2(Corner & 1u, Corner >> 1u) - aoBase;
                 uint aoIdx = uint(aoRel.y * 8 + aoRel.x);
-                FilteredSum += half(UpsampleWeights[Corner]) * UnpackSharedShortRangeAO(SharedBentPackedAO[aoIdx]);
+                FilteredSum += half(UpsampleWeights[Corner]) * SharedBentUnpackedAO[aoIdx];
             }
         }
         OutFilteredAO = FilteredSum / half(WeightSum);
@@ -151,7 +152,7 @@ int2 ReconstructShortRangeAO(uint2 Pixel, float3 Position, float3 Normal, int2 r
         : RandomScalar <= PreSum.y ? int2(1, 0) : RandomScalar <= PreSum.z ? int2(0, 1) : int2(1, 1);
     int2 sampleCoord = clamp((ScreenCoord - 1) / 2 + StochasticBilinearOffset, 0, Last);
     int2 sampleRel = clamp(sampleCoord - aoBase, 0, 7);
-    OutStochasticAO = UnpackSharedShortRangeAO(SharedBentPackedAO[uint(sampleRel.y * 8 + sampleRel.x)]);
+    OutStochasticAO = SharedBentUnpackedAO[uint(sampleRel.y * 8 + sampleRel.x)];
     return sampleCoord;
 }
 
@@ -173,7 +174,7 @@ half4 ClampShortRangeAOHistory(uint2 Pixel, int2 SampleCoord, int2 aoBase, half4
             if ((X != 0 || Y != 0) && all(NeighborSharedCoord >= 0) && all(NeighborSharedCoord < 6))
             {
                 int2 rel = clamp(TileMin + NeighborSharedCoord - aoBase, 0, 7);
-                half4 NeighborAO = UnpackSharedShortRangeAO(SharedBentPackedAO[uint(rel.y * 8 + rel.x)]);
+                half4 NeighborAO = SharedBentUnpackedAO[uint(rel.y * 8 + rel.x)];
                 AOSum += NeighborAO;
                 AOSqSum += NeighborAO * NeighborAO;
                 WeightSum += 1.0;
@@ -1173,18 +1174,21 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
 
             float4 hws = wsBase + float(offset.x) * wsDx + float(offset.y) * wsDy + depth * wsDz;
             float3 samplePosition = hws.xyz * rcp(hws.w);
-            float historySampleSceneDepth = max(dot(float4(samplePosition, 1.0f), prevForward), 1e-4f);
-            float linearDepthDelta = abs(historySampleSceneDepth - reprojectedSceneDepth);
             bool depthRejected;
             if (usePlaneDisocclusion)
             {
                 float planeDistance = abs(dot(float4(samplePosition, -1.0f), prevScenePlane));
-                bool depthDisoccluded = !staticSubpixelOnly && linearDepthDelta >= linearDepthDisocclusionThreshold * 3.0f;
-                depthRejected = planeDistance >= lumenDisocclusionThreshold || depthDisoccluded;
+                depthRejected = planeDistance >= lumenDisocclusionThreshold;
+                if (!depthRejected && !staticSubpixelOnly)
+                {
+                    float historySampleSceneDepth = max(dot(float4(samplePosition, 1.0f), prevForward), 1e-4f);
+                    depthRejected = abs(historySampleSceneDepth - reprojectedSceneDepth) >= linearDepthDisocclusionThreshold * 3.0f;
+                }
             }
             else
             {
-                depthRejected = linearDepthDelta >= lumenDisocclusionThreshold;
+                float historySampleSceneDepth = max(dot(float4(samplePosition, 1.0f), prevForward), 1e-4f);
+                depthRejected = abs(historySampleSceneDepth - reprojectedSceneDepth) >= lumenDisocclusionThreshold;
             }
             if (depthRejected)
                 continue;
@@ -1459,6 +1463,8 @@ float ScreenProbeCurrentSampleWeight(bool bLightingIsValid, float NewNumFramesAc
     return Alpha;
 }
 
+groupshared uint gs_TemporalTileHasReceiver;
+
 [numthreads(8, 8, 1)]
 #if defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
 void ScreenProbeTemporalReprojectionStaticAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
@@ -1474,28 +1480,53 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
 {
     int2 screenSize = int2(_SdfDiffuseScreenSize.xy);
     int2 maxScreenCoord = screenSize - 1;
+    bool inBounds = all(id.xy < uint2(screenSize));
     float currentPreExposure = _SdfPreExposureHistoryEnabled != 0u ? VividGetPreExposure() : 1.0f;
 
-#if defined(VIVID_SDF_SCREEN_PROBE_AO)
-    int2 reconBase, aoBase;
-    PreloadShortRangeAOTile(group, lane, screenSize, reconBase, aoBase);
-#endif
-#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
-    // Only preload the 10x10 rough-specular neighborhood when view translation can produce
-    // non-zero parallax clamping; static cameras skip 200 RGBA16F loads + 100 tonemaps per tile.
-    float3 camDelta = _SdfProbeCameraPosition.xyz - _SdfProbePreviousCameraPosition.xyz;
-    bool needRoughSpecClamp = _SdfRoughSpecularEnabled != 0u
-        && _SdfDiffuseHasHistory != 0u
-        && _SdfPreviousRoughSpecularValid != 0u
-        && _SdfProbeCameraPosition.w > 0.5f
-        && _SdfProbePreviousCameraPosition.w > 0.5f
-        && dot(camDelta, camDelta) > 1e-10f;
-    if (needRoughSpecClamp)
-        PreloadRoughSpecularTile(group, lane, maxScreenCoord, currentPreExposure);
-#endif
+    if (lane == 0u)
+        gs_TemporalTileHasReceiver = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    if (any(id.xy >= uint2(screenSize)))
+    float depth = UNITY_RAW_FAR_CLIP_VALUE;
+    float roughness = 1.0f;
+    float3 position = 0.0f;
+    float3 normal = 0.0f;
+    bool receiver = inBounds && LoadReceiverWithDepthAndRoughness(id.xy, depth, position, normal, roughness);
+    if (receiver)
+        gs_TemporalTileHasReceiver = 1u;
+    GroupMemoryBarrierWithGroupSync();
+
+    bool tileHasReceiver = gs_TemporalTileHasReceiver != 0u;
+#if defined(VIVID_SDF_SCREEN_PROBE_AO)
+    int2 reconBase = 0;
+    int2 aoBase = 0;
+#endif
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
+    bool needRoughSpecClamp = false;
+#endif
+    // Skip ShortRangeAO + RoughSpec LDS tile preloads completely on pure-sky tiles (~30% of outdoor scenes).
+    if (tileHasReceiver)
+    {
+#if defined(VIVID_SDF_SCREEN_PROBE_AO)
+        PreloadShortRangeAOTile(group, lane, screenSize, reconBase, aoBase);
+#endif
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
+        // Only preload the 10x10 rough-specular neighborhood when view translation can produce
+        // non-zero parallax clamping; static cameras skip 200 RGBA16F loads + 100 tonemaps per tile.
+        float3 camDelta = _SdfProbeCameraPosition.xyz - _SdfProbePreviousCameraPosition.xyz;
+        needRoughSpecClamp = _SdfRoughSpecularEnabled != 0u
+            && _SdfDiffuseHasHistory != 0u
+            && _SdfPreviousRoughSpecularValid != 0u
+            && _SdfProbeCameraPosition.w > 0.5f
+            && _SdfProbePreviousCameraPosition.w > 0.5f
+            && dot(camDelta, camDelta) > 1e-10f;
+        if (needRoughSpecClamp)
+            PreloadRoughSpecularTile(group, lane, maxScreenCoord, currentPreExposure);
+#endif
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (!inBounds)
         return;
 
     float prevPreExposure = (_SdfPreExposureHistoryEnabled != 0u && _SdfPreviousPreExposureValid != 0u)
@@ -1506,25 +1537,16 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     if (_SdfPreExposureHistoryEnabled != 0u && all(id.xy == 0u))
         _SdfCurrentPreExposureOutput[uint2(0u, 0u)] = currentPreExposure;
 
-    float depth, roughness;
-    float3 position, normal;
-    bool receiver = LoadReceiverWithDepthAndRoughness(id.xy, depth, position, normal, roughness);
     if (!receiver)
     {
-        // Fast sky/background exit: skip ShortRangeAO reconstruction, history reprojection, and lighting math.
+        // Fast sky/background exit: depth == UNITY_RAW_FAR_CLIP_VALUE (0.0) rejects history taps in
+        // ReadScreenProbeTemporalHistory before lighting/fastUpdate/roughSpec/moments are ever read,
+        // and DeferredLit skips sky pixels — omit unused history UAV writes to cut sky write bandwidth.
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
         _SdfBentOutput[id.xy] = PackSharedShortRangeAO(half4(0.0, 1.0, 0.0, 1.0));
 #endif
         _SdfDiffusePixelGeometryOutput[id.xy] = f32tof16(depth);
         _SdfDiffusePixelDepthOutput[id.xy] = depth;
-        _SdfFastUpdateOutput[id.xy] = 0.0f;
-#if defined(VIVID_SDF_SCREEN_PROBE_MOMENTS)
-        _SdfScreenProbeMomentsOutput[id.xy] = 0.0f;
-#endif
-        if (_SdfRoughSpecularEnabled != 0u)
-            _SdfRoughSpecularHistoryOutput[id.xy] = 0.0f;
-        float skyAlpha = PackScreenProbePixelHistory(0.0f, 0.0f, ScreenProbeNoHistory);
-        _SdfDiffusePixelLightingOutput[id.xy] = float4(0.0f, 0.0f, 0.0f, skyAlpha);
         _SdfDiffuseOutput[id.xy] = 0.0f;
         return;
     }

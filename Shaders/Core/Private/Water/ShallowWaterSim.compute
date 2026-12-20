@@ -6,11 +6,18 @@
 //                                         static obstacle reflection, and swept-capsule moving disturber V-wakes.
 //   - Kernel 2 (BakeShallowWaterFieldCS): Computes prefiltered central-difference surface gradients (dh/dx, dh/dz)
 //                                         and packs (h, dh/dx, dh/dz, foam) into _VividShallowWaterField for
-//                                         single-tap sampling in ShallowWater.shader.
+//                                         single-tap sampling in ShallowWater.shader / Ocean.shader.
+//   - Kernel 3 (ClearCoastalFoamCS):      Zeroes unified Async Compute coastal foam ping-pong buffer on init/reset.
+//   - Kernel 4 (StepCoastalFoamCS):       Full-framerate (60Hz) unified coastal foam advection & lifecycle solver
+//                                         unifying SWE wave breaking, steep-reef FFT impact, vessel wakes,
+//                                         1-frame-lagged RockRunoff waterline splashback, and gentle-beach swash
+//                                         residue/film (retiring the 768x768 20Hz Graphics FragShoreFoam pass).
 
 #pragma kernel ClearShallowWaterCS
 #pragma kernel StepShallowWaterCS
 #pragma kernel BakeShallowWaterFieldCS
+#pragma kernel ClearCoastalFoamCS
+#pragma kernel StepCoastalFoamCS
 #pragma use_dxc
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
@@ -40,6 +47,11 @@ Texture2D<float4>      _SWShoreFieldMap;       // (shoreDistMeters, trueDepthMet
 Texture2D<float>       _SWShoreHeightMap;      // Pier-cleaned top-down world-Y seabed/rock height
 Texture2D<float>       _SWShoreSmoothDepthMap; // Cliff-protected smooth depth (meters)
 Texture2DArray<float4> _SWOceanOrbitalArray;   // (Dx, Dz, dDx/dt, dDz/dt) per unit amplitude
+Texture2DArray<float4> _SWOceanDisplacementArray; // (Dx, Dy, Dz, TemporalFoam)
+Texture2D<float4>      _SWRockRunoffMap;       // 1-frame-lagged RockRunoff: (waterDepth, foamMass, velX, velZ)
+Texture2D<float4>      _SWBakedFieldRead;      // Baked (h, dh/dx, dh/dz, wakeFoam) read by StepCoastalFoamCS
+Texture2D<float4>      _SWCoastalFoamPrev;     // Previous frame unified coastal foam state
+RWTexture2D<float4>    _SWCoastalFoamNext;     // Next frame unified coastal foam state
 
 uint4 _SWGridParams;       // (resX, resY, disturberCount, substepIndex)
 int4  _SWScrollShift;      // (shiftTexelX, shiftTexelZ, hasValidHistory, applyDisturbers)
@@ -56,6 +68,17 @@ float4 _SWOceanCascadePatchSizes;// (L0, L1, L2, L3)
 float4 _SWOceanCascadeParams;    // (choppiness, cascadeCount, windSpeed, foamScale)
 float4 _SWShoreDepthAttenParams; // (strength, minVertRetention, chopExp, wlRatio)
 float4 _SWOceanSwellShelter;     // (centerX, centerZ, invRadiusSq, strength)
+
+// Unified Async Compute Coastal Foam Parameters (Path B3)
+float4 _SWCoastalFoamPrevBounds; // (prevOriginX, prevOriginZ, invDomainSize, domainSize)
+float4 _SWRockRunoffGrid;        // (originX, originZ, invExtent, extent)
+float4 _SWCoastalFoamParams0;    // (dtFrame, windDirX, windDirZ, windSpeed)
+float4 _SWCoastalFoamParams1;    // (shoreSurfIntensity, shoreFoamHalfLife, shoreFoamFlowSpeed, rockCrashWashIntensity)
+float4 _SWCoastalFoamParams2;    // (reefBaseDecay, reefBoilCollapse, reefDistFade, reefFootDecay)
+float4 _SWCoastalFoamParams3;    // (reefImpactRate, reefRippleSuppress, reefDriftScale, reefOrbitalScale)
+float4 _SWCoastalFoamParams4;    // (splashReach, splashStrength, shoreWetHeight, breakerWavelength)
+float4 _SWCoastalFoamParams5;    // (shoalingDepth, breakerAmp, coastalRefractionStr, waveHeightScale)
+float4 _SWCoastalFoamParams6;    // (oceanSimTime, hasRockRunoff, foamEnabled, lifecycleWeight)
 
 // Evaluate incident FFT horizontal orbital velocity u_FFT (m/s) across all active cascades (0..3)
 // with Phase B1 per-cascade depth attenuation, bay swell shelter, and Mie/Kirchhoff boulder-scattering
@@ -534,4 +557,472 @@ void BakeShallowWaterFieldCS(uint3 id : SV_DispatchThreadID)
 
     // Pack (height_m, dh/dx, dh/dz, foam) for single-tap bilinear sampling in ShallowWater.shader / Ocean.shader
     _SWOutputField[coord] = float4(hC, dhdx, dhdz, center.b);
+}
+
+// ============================================================================
+// Path B3: Unified Async Compute Coastal Foam Field (60Hz Semi-Lagrangian Advection)
+//   Replaces the 768x768 20Hz Graphics FragShoreFoam pass (-9 MiB VRAM, 0 Graphics stall)
+//   while publishing the exact same 4-channel contract to _VividOceanShoreFoamHistory:
+//     Gentle sandy beach (sand == true):
+//       R >= 0 : stranded sand foam residue
+//       G      : lifted / mobile swash & shallow breaking foam
+//       B >= 0 : receding wet-sand water film
+//       A      : mass-weighted travel distance (meters)
+//     Steep reefs & open coastal water (sand == false):
+//       R <= 0 : -rockWashHead (meters above sea level)
+//       G      : unified mobile foam (reef impact + SWE breaking + vessel wakes + RockRunoff splashback)
+//       B <= 0 : -rockWashFeed (0..1)
+//       A      : mass-weighted travel distance (meters)
+// ============================================================================
+
+float2 SWGradHash22(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    float2 h = frac((p3.xx + p3.yz) * p3.zy) * 6.2831853;
+    float s, c;
+    sincos(h.x, s, c);
+    return float2(c, s);
+}
+
+float3 SWGradNoise2D(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u  = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    float2 ga = SWGradHash22(i + float2(0.0, 0.0));
+    float2 gb = SWGradHash22(i + float2(1.0, 0.0));
+    float2 gc = SWGradHash22(i + float2(0.0, 1.0));
+    float2 gd = SWGradHash22(i + float2(1.0, 1.0));
+
+    float va = dot(ga, f - float2(0.0, 0.0));
+    float vb = dot(gb, f - float2(1.0, 0.0));
+    float vc = dot(gc, f - float2(0.0, 1.0));
+    float vd = dot(gd, f - float2(1.0, 1.0));
+
+    float k0 = va;
+    float k1 = vb - va;
+    float k2 = vc - va;
+    float k3 = va - vb - vc + vd;
+
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    float2 grad = ga + (gb - ga) * u.x + (gc - ga) * u.y + (ga - gb - gc + gd) * (u.x * u.y)
+                + du * float2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return float3(val * 0.5 + 0.5, grad * 0.5);
+}
+
+float SWDrainage(float2 worldXZ)
+{
+    return smoothstep(0.29, 0.71, SWGradNoise2D(worldXZ * 0.93).x);
+}
+
+float SWReefFoamWeight(float depth, float dist)
+{
+    float bank = smoothstep(0.24, 0.60, depth - 0.22 * dist);
+    return smoothstep(0.46, 0.84, depth) * max(bank, smoothstep(0.81, 1.12, depth))
+        * (1.0 - smoothstep(2.4, 4.4, dist));
+}
+
+float SWOrbitalShallowGain(float depth, float breakerWavelength)
+{
+    float k0h = (6.2831853 / max(breakerWavelength, 4.0)) * max(depth, 0.25);
+    float kh = k0h * rsqrt(max(tanh(k0h), 1e-4));
+    return min(rcp(max(tanh(kh), 1e-4)), 2.5);
+}
+
+float SWCascadeDepthAttenY(float smoothDepth, float L)
+{
+    float attenStr = _SWShoreDepthAttenParams.x;
+    if (smoothDepth < 0.0 || attenStr <= 1e-4)
+        return 1.0;
+    float attenBlend = saturate(attenStr);
+    float depthScale = rcp(max(attenStr, 1.0));
+    float minVert = saturate(_SWShoreDepthAttenParams.y);
+    float wlRatio = max(_SWShoreDepthAttenParams.w, 0.15);
+    float lambdaC = max(L * wlRatio, 0.5);
+    float kd = (6.2831853 / lambdaC) * max(smoothDepth * depthScale, 0.02);
+    float physAtten = saturate(sqrt(tanh(kd)) * (1.0 / 0.96));
+    return lerp(1.0, lerp(minVert, 1.0, physAtten), attenBlend);
+}
+
+float SWSwellShelterScale(float2 worldXZ)
+{
+    if (_SWOceanSwellShelter.z > 0.0 && _SWOceanSwellShelter.w > 0.0)
+    {
+        float2 rel = worldXZ - _SWOceanSwellShelter.xy;
+        float r2 = dot(rel, rel) * _SWOceanSwellShelter.z;
+        return 1.0 - _SWOceanSwellShelter.w * (1.0 - smoothstep(0.25, 1.0, r2));
+    }
+    return 1.0;
+}
+
+void EvalCoastalFftHeightAndOrbital(
+    float2 worldXZ,
+    float smoothDepth,
+    float ampScale,
+    out float dispY,
+    out float2 orbVelXZ)
+{
+    dispY = 0.0;
+    orbVelXZ = 0.0.xx;
+    float patchSizes[3] = {
+        max(_SWOceanCascadePatchSizes.x, 0.5),
+        max(_SWOceanCascadePatchSizes.y, 0.5),
+        max(_SWOceanCascadePatchSizes.z, 0.5)
+    };
+    int cascadeCount = min(clamp((int)round(_SWOceanCascadeParams.y), 1, 4), 3);
+
+    [unroll]
+    for (int c = 0; c < 3; c++)
+    {
+        if (c >= cascadeCount)
+            break;
+        float L = patchSizes[c];
+        float attenY = SWCascadeDepthAttenY(smoothDepth, L);
+        float3 uvc = float3(worldXZ * rcp(L), (float)c);
+        float dY = _SWOceanDisplacementArray.SampleLevel(sampler_LinearRepeat, uvc, 0.0).y;
+        float2 oV = _SWOceanOrbitalArray.SampleLevel(sampler_LinearRepeat, uvc, 0.0).zw;
+        dispY += dY * attenY;
+        orbVelXZ += oV * attenY;
+    }
+
+    float effAmp = max(ampScale, 0.0) * SWSwellShelterScale(worldXZ);
+    dispY *= effAmp;
+    orbVelXZ *= effAmp;
+}
+
+float4 SamplePrevCoastalFoam(float2 worldXZ, bool hasHistory)
+{
+    if (!hasHistory || _SWCoastalFoamPrevBounds.z <= 1e-6)
+        return 0.0.xxxx;
+    float2 uv = (worldXZ - _SWCoastalFoamPrevBounds.xy) * _SWCoastalFoamPrevBounds.z;
+    if (any(uv <= 0.0) || any(uv >= 1.0))
+        return 0.0.xxxx;
+    return _SWCoastalFoamPrev.SampleLevel(sampler_LinearClamp, uv, 0.0);
+}
+
+float4 SampleRockRunoffHistory(float2 worldXZ, out float weight)
+{
+    weight = 0.0;
+    if (_SWCoastalFoamParams6.y < 0.5 || _SWRockRunoffGrid.z <= 1e-6)
+        return 0.0.xxxx;
+    float2 uv = (worldXZ - _SWRockRunoffGrid.xy) * _SWRockRunoffGrid.z;
+    float2 edge = min(uv, 1.0 - uv);
+    weight = smoothstep(0.015, 0.05, min(edge.x, edge.y));
+    if (weight <= 1e-4)
+        return 0.0.xxxx;
+    return _SWRockRunoffMap.SampleLevel(sampler_LinearClamp, uv, 0.0);
+}
+
+float2 SWUpdateRockWash(float2 xz, float2 state, float strike, float dt, float rockCrashWash, float shoreWetHeight)
+{
+    if (rockCrashWash <= 1e-3 || max(max(state.x, state.y), strike) < 1e-4)
+        return 0.0.xx;
+
+    float feed = lerp(state.y, smoothstep(0.025, 0.78, strike), 1.0 - exp2(-4.50 * dt));
+    float target = min(1.26 * shoreWetHeight, 1.80) * feed;
+    float rise = (target - state.x) * (1.0 - exp2(-7.0 * dt));
+    float roughness = saturate(SWGradNoise2D(xz * 1.65).x);
+    float fallSpeed = 0.55 + 0.66 * roughness;
+    float riseSpeed = 1.02 + 0.56 * roughness;
+    float support = smoothstep(0.0, 0.10, feed);
+    rise = lerp(-fallSpeed * dt, rise, support);
+    float head = max(0.0, state.x + clamp(rise, -fallSpeed * dt, riseSpeed * dt));
+    if (head == 0.0 && strike < 0.025)
+        return 0.0.xx;
+    return float2(head, feed);
+}
+
+[numthreads(SW_GROUP_SIZE, SW_GROUP_SIZE, 1)]
+void ClearCoastalFoamCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _SWGridParams.x || id.y >= _SWGridParams.y)
+        return;
+
+    _SWCoastalFoamNext[id.xy] = 0.0.xxxx;
+}
+
+[numthreads(SW_GROUP_SIZE, SW_GROUP_SIZE, 1)]
+void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
+{
+    int2 res = int2(_SWGridParams.xy);
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y)
+        return;
+
+    int2 coord = int2(id.xy);
+    float dt = _SWCoastalFoamParams0.x;
+    bool hasHistory = (_SWScrollShift.z != 0);
+    float surfIntensity = _SWCoastalFoamParams1.x;
+    float foamEnabled = _SWCoastalFoamParams6.z;
+
+    if (foamEnabled < 0.5 || surfIntensity <= 1e-3 || _SWShoreFieldParams.z <= 1e-6)
+    {
+        _SWCoastalFoamNext[coord] = 0.0.xxxx;
+        return;
+    }
+
+    float2 cellSize = max(_SWDomainBounds.zw, 1e-4.xx);
+    float2 worldXZ = _SWDomainBounds.xy + (float2(coord) + 0.5) * cellSize;
+    float2 sfUV = (worldXZ - _SWShoreFieldParams.xy) * _SWShoreFieldParams.z;
+    if (any(sfUV <= 0.01) || any(sfUV >= 0.99))
+    {
+        _SWCoastalFoamNext[coord] = 0.0.xxxx;
+        return;
+    }
+
+    float seaLevel = _SWCoastalParams.y;
+    float bedY = _SWShoreHeightMap.SampleLevel(sampler_LinearClamp, sfUV, 0.0);
+    float hBed = bedY - seaLevel;
+
+    // Central-difference seabed gradient over +/-0.5m (1 shore texel) replaces screen-space ddx/ddy
+    float sfTexelUV = 1.0 / 512.0;
+    float sfTexelMeters = max(_SWShoreFieldParams.w * sfTexelUV, 0.1);
+    float yL = _SWShoreHeightMap.SampleLevel(sampler_LinearClamp, saturate(sfUV + float2(-sfTexelUV, 0.0)), 0.0);
+    float yR = _SWShoreHeightMap.SampleLevel(sampler_LinearClamp, saturate(sfUV + float2( sfTexelUV, 0.0)), 0.0);
+    float yD = _SWShoreHeightMap.SampleLevel(sampler_LinearClamp, saturate(sfUV + float2(0.0, -sfTexelUV)), 0.0);
+    float yU = _SWShoreHeightMap.SampleLevel(sampler_LinearClamp, saturate(sfUV + float2(0.0,  sfTexelUV)), 0.0);
+    float2 bedGrad = float2(yR - yL, yU - yD) / (2.0 * sfTexelMeters);
+
+    float4 sf = _SWShoreFieldMap.SampleLevel(sampler_LinearClamp, sfUV, 0.0);
+    float shoreDist = max(sf.x, 0.0);
+    float trueDepth = max(sf.y, 0.0);
+    float nLen = length(sf.zw);
+    float2 nShore = (nLen > 1e-3) ? (sf.zw / nLen) : float2(0.0, 1.0);
+    float smoothDepth = max(_SWShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, sfUV, 0.0), 0.0);
+
+    float shoalDepth = _SWCoastalFoamParams5.x;
+    float breakerAmp = _SWCoastalFoamParams5.y;
+    float coastalRefr = _SWCoastalFoamParams5.z;
+    float waveScale = _SWCoastalFoamParams5.w;
+    float simTime = _SWCoastalFoamParams6.x;
+
+    bool sand = (bedY > -85.0) && (hBed >= -1.25) && (hBed <= 0.65) && (dot(bedGrad, bedGrad) <= 0.25);
+    float reef = 0.0;
+    if (hBed < -0.38 && coastalRefr > 1e-3 && breakerAmp > 1e-4 && shoalDepth > 0.1)
+        reef = SWReefFoamWeight(trueDepth, shoreDist);
+
+    // Read just-simulated SWE state & baked gradient for unified breaking + wake foam coupling
+    float4 sweState = _SWPrevState[coord];
+    float4 sweBaked = _SWBakedFieldRead[coord];
+    float sweH = sweBaked.r;
+    float2 sweGrad = sweBaked.gb;
+    float sweVy = sweState.g;
+    float sweWakeFoam = saturate(sweState.b);
+
+    float4 old = SamplePrevCoastalFoam(worldXZ, hasHistory);
+    bool hasLocalSweEnergy = (sweWakeFoam > 0.004) || (old.g > 0.003);
+    if (!sand && reef <= 0.0 && !hasLocalSweEnergy)
+    {
+        _SWCoastalFoamNext[coord] = 0.0.xxxx;
+        return;
+    }
+
+    if (dt <= 1e-6)
+    {
+        _SWCoastalFoamNext[coord] = old;
+        return;
+    }
+
+    float stepTime = min(dt, 0.08);
+    float2 windDir = _SWCoastalFoamParams0.yz;
+    float wLen = length(windDir);
+    windDir = (wLen > 1e-4) ? (windDir / wLen) : float2(0.86, 0.51);
+    float seaWind = max(_SWOceanCascadeParams.z, _SWCoastalFoamParams0.w);
+
+    float dispY;
+    float2 fftOrbVel;
+    EvalCoastalFftHeightAndOrbital(worldXZ, smoothDepth, waveScale, dispY, fftOrbVel);
+
+    float breakerWavelength = max(_SWCoastalFoamParams4.w, 4.0);
+    float rockCrashWash = _SWCoastalFoamParams1.w;
+    float shoreWetHeight = _SWCoastalFoamParams4.z;
+
+    // Helper: unified velocity-field advection + two-stage degassing for mobile reef/wake/breaking foam
+    float windwardCos = dot(-nShore, windDir);
+    float rear = smoothstep(0.05, 0.65, -windwardCos);
+    float lee = rear * (1.0 - smoothstep(1.2, 4.2, shoreDist));
+    float2 tangent = float2(-nShore.y, nShore.x);
+    float wallMask = 1.0 - smoothstep(0.05, 0.85, shoreDist);
+
+    float orbGain = SWOrbitalShallowGain(trueDepth, breakerWavelength);
+    float2 orbVel = fftOrbVel * (orbGain * max(_SWCoastalFoamParams3.w, 0.0));
+    orbVel -= nShore * (wallMask * dot(orbVel, nShore));
+
+    float driftSpeed = clamp(0.03 * seaWind, 0.05, 0.20) * max(_SWCoastalFoamParams3.z, 0.0);
+    float shoulderBand = (1.0 - abs(windwardCos)) * smoothstep(-0.25, 0.15, windwardCos);
+    float2 ray = windDir + nShore * (0.14 * shoulderBand * (1.0 - smoothstep(0.8, 2.8, shoreDist)));
+    float2 drift = ray * rsqrt(max(dot(ray, ray), 0.16)) * (driftSpeed * lerp(1.0, 0.35, lee));
+
+    float shoulderAttach = smoothstep(-0.22, 0.25, windwardCos);
+    float contactAttach = (1.0 - smoothstep(0.15, 1.55, shoreDist)) * shoulderAttach;
+    float slip = clamp(1.55 * dot(tangent, windDir), -1.0, 1.0);
+    drift = lerp(drift, tangent * (slip * driftSpeed), 0.78 * contactAttach);
+
+    // Separated eddies + real 2D SWE wave slope flux (-beta * grad(h_swe)) push foam naturally around boulders!
+    float stir = driftSpeed + 0.5 * length(orbVel);
+    float3 broadN = SWGradNoise2D((worldXZ - windDir * (0.12 * simTime)) * 0.52);
+    float3 fineN  = SWGradNoise2D((worldXZ - windDir * (0.20 * simTime)) * 1.18 + 4.6);
+    float2 curl = broadN.yz * (0.35 + 0.95 * lee) + fineN.yz * (0.18 + 0.40 * lee);
+    drift += float2(curl.y, -curl.x) * stir - sweGrad * 0.55;
+    drift -= nShore * (wallMask * min(0.0, dot(drift, nShore)));
+
+    // Physical steep-reef contact strike + shallow SWE wave breaking
+    float exposure = lerp(0.32, 1.0, smoothstep(-0.42, 0.62, windwardCos));
+    float uN = -dot(fftOrbVel, nShore);
+    float steepWall = (1.0 - smoothstep(0.15, 1.45, shoreDist)) * smoothstep(0.38, 1.05, trueDepth);
+    float crestPulse = saturate((dispY + sweH) / max(0.36 * max(waveScale, 0.25), 0.10) * 0.52 + 0.46);
+    float surgeHit = saturate(max(uN, 0.0) * 1.65 + max(sweVy, 0.0) * 0.90);
+    float reefStrike = saturate(steepWall * exposure * crestPulse * surgeHit * 1.55 * saturate(coastalRefr));
+
+    float sweSlopeMag = length(sweGrad);
+    float sweBreaking = saturate((max(abs(sweVy) - 0.32, 0.0) * 0.65 + max(sweSlopeMag - 0.20, 0.0) * 1.05)
+        * (1.0 - smoothstep(0.25, 1.50, trueDepth)));
+
+    // -----------------------------------------------------------------
+    // Branch A: Reef / Steep Rock / Open Coastal Water (!sand)
+    // -----------------------------------------------------------------
+    [branch]
+    if (!sand)
+    {
+        float2 prevRock = max(-old.rb, 0.0.xx);
+        float2 rock = SWUpdateRockWash(worldXZ, prevRock, reefStrike, stepTime, rockCrashWash, shoreWetHeight);
+        float drain = max(prevRock.x - rock.x, 0.0) / max(stepTime, 1e-4);
+
+        // 1-frame-lagged RockRunoff waterline splashback (closed-loop leeward/windward waterfall foam!)
+        float splashReach = max(_SWCoastalFoamParams4.x, 0.15);
+        float splashStrength = max(_SWCoastalFoamParams4.y, 0.0);
+        float probeDist = 0.45 * clamp(splashReach / 0.68, 0.5, 1.5);
+        float rrW0, rrW1;
+        float4 rr0 = SampleRockRunoffHistory(worldXZ, rrW0);
+        float4 rr1 = SampleRockRunoffHistory(worldXZ - nShore * probeDist, rrW1);
+        float rrWater = max(rr0.r * rrW0, rr1.r * rrW1 * 0.80);
+        float rrFoam  = max(rr0.g * rrW0, rr1.g * rrW1 * 0.80);
+        float2 rrVel  = (rr0.r >= rr1.r) ? rr0.ba : rr1.ba;
+        float rrOutward = smoothstep(0.18, 1.45, dot(rrVel, nShore));
+        float splashProx = 1.0 - smoothstep(0.08, splashReach, shoreDist);
+        float rockSplashSupply = saturate(rrWater * 0.38 + rrFoam * 0.44)
+            * rrOutward * splashProx * saturate(rockCrashWash) * splashStrength;
+
+        float supply = reefStrike
+            + sweBreaking * 0.55
+            + 0.16 * drain * smoothstep(0.055, 0.22, prevRock.x) * saturate(rockCrashWash)
+            + rockSplashSupply
+            + sweWakeFoam * 0.75;
+
+        // Semi-Lagrangian backtrace + subtle 4-tap diffusion for smooth 60Hz trails
+        float2 travel = (drift + orbVel) * stepTime;
+        float2 backPos = worldXZ - travel;
+        float2 prevGA = SamplePrevCoastalFoam(backPos, hasHistory).ga;
+        float2 avgNbr = 0.25 * (
+            SamplePrevCoastalFoam(backPos + float2( cellSize.x, 0.0), hasHistory).ga +
+            SamplePrevCoastalFoam(backPos + float2(-cellSize.x, 0.0), hasHistory).ga +
+            SamplePrevCoastalFoam(backPos + float2(0.0,  cellSize.y), hasHistory).ga +
+            SamplePrevCoastalFoam(backPos + float2(0.0, -cellSize.y), hasHistory).ga);
+        prevGA = lerp(prevGA, avgNbr, saturate(stepTime * 3.0));
+
+        float source = 0.0;
+        [branch]
+        if (supply > 0.001)
+        {
+            float coarsePatch = SWGradNoise2D((worldXZ - windDir * simTime * 0.24) * 0.28 + float2(3.1, 7.4)).x;
+            float finePatch = SWGradNoise2D((worldXZ - windDir * simTime * 0.62) * 0.88).x;
+            float pocketGate = lerp(0.24, 1.0, smoothstep(0.32, 0.72, coarsePatch * 0.58 + finePatch * 0.42));
+            source = supply * pocketGate * surfIntensity;
+        }
+
+        float distM = prevGA.y / max(prevGA.x, 1e-4);
+        float loss = max(_SWCoastalFoamParams2.x, 0.01) * 1.12
+            + max(_SWCoastalFoamParams2.y, 0.0) * prevGA.x * prevGA.x
+            + max(_SWCoastalFoamParams2.z, 0.0) * 1.25 * smoothstep(0.95, 2.85, distM);
+        float foot = smoothstep(0.15, 0.85, windwardCos) * (1.0 - smoothstep(0.25, 1.05, shoreDist));
+        loss += max(_SWCoastalFoamParams2.w, 0.0) * foot;
+
+        float remaining = prevGA.x * exp2(-stepTime * loss);
+        float rippleSuppress = saturate(_SWCoastalFoamParams3.y);
+        float impactCurve = lerp(1.0 - rippleSuppress, 1.0 + 0.7692308 * rippleSuppress, saturate(source));
+        float born = (1.0 - remaining) * (1.0 - exp2(-stepTime * max(_SWCoastalFoamParams3.x, 0.0) * source * impactCurve));
+        float nextMass = saturate(remaining + born);
+        float nextMoment = remaining * (distM + length(drift) * stepTime);
+
+        // Domain outer radial fade keeps 96m edge completely seamless
+        float2 domUV = (float2(coord) + 0.5) / float2(res);
+        float radialFade = smoothstep(1.0, 0.84, length(domUV * 2.0 - 1.0));
+        _SWCoastalFoamNext[coord] = float4(-rock.x * radialFade, nextMass * radialFade, -rock.y * radialFade, nextMoment * radialFade);
+        return;
+    }
+
+    // -----------------------------------------------------------------
+    // Branch B: Gentle Sandy Beach Swash & Stranded Residue (sand == true)
+    // -----------------------------------------------------------------
+    old.rb = max(old.rb, 0.0.xx);
+    float2 outward = dot(bedGrad, bedGrad) > 0.015 ? -normalize(bedGrad) : -windDir;
+    float2 faceNormal = (reef > 0.0) ? nShore : outward;
+
+    // Lightweight finite-depth coastal beach roller phase (matches Ocean.shader beach clock)
+    float kDeep = 6.2831853 / breakerWavelength;
+    float kd = clamp(kDeep * max(trueDepth, 0.18), 0.14, 6.0);
+    float cRatio = sqrt(tanh(kd));
+    float kCompress = lerp(1.0, 1.48, saturate((1.0 - cRatio) * 1.35));
+    float snellBend = saturate((1.0 - cRatio) * 1.55 * coastalRefr);
+    float obliqueWeight = lerp(0.52, 0.12, snellBend);
+    float organicWarp = (SWGradNoise2D(worldXZ * 0.048).x - 0.5) * 1.45;
+    float omega1 = sqrt(9.81 * kDeep);
+    float phi1 = shoreDist * (kDeep * kCompress) - dot(worldXZ, windDir) * (kDeep * obliqueWeight) + omega1 * simTime + organicWarp;
+    float breakerCycles = phi1 * (1.0 / 6.2831853) - 0.25;
+    float age = frac(breakerCycles);
+
+    float cosAttack = dot(-faceNormal, windDir);
+    float beachExposure = lerp(0.32, 1.0, smoothstep(-0.42, 0.62, cosAttack));
+    float rollerEnv = breakerAmp * clamp(waveScale, 0.45, 1.25) * beachExposure * saturate(coastalRefr);
+    float beachWaveY = (sin(phi1) + 0.24 * sin(2.0 * phi1 - 0.44)) * 0.78 * rollerEnv * smoothstep(0.0, 0.85, shoreDist + 0.45);
+    float swashSurge = pow(saturate(sin(phi1) * 0.5 + 0.5), 1.55) * exp(-shoreDist * 0.65) * rollerEnv * 1.15;
+
+    float waterY = dispY + sweH + beachWaveY + swashSurge;
+    float wet = smoothstep(-0.015, 0.065, waterY - hBed);
+    float hold = 1.0 - SWDrainage(worldXZ * 0.85);
+
+    // Receding thin-water film (B) fills on wave run-up and drains smoothly downhill in hollows
+    float film = max(wet, old.b * exp2(-stepTime / lerp(0.45, 0.92, hold)));
+    float drained = max(0.0, old.b - film);
+
+    // Advect stranded sand foam residue downhill gently during drainage
+    float2 sandDrift = -bedGrad * lerp(0.45, 1.10, hold);
+    float residue = old.r;
+    if (drained > 1e-5)
+        residue = SamplePrevCoastalFoam(worldXZ - sandDrift * drained, hasHistory).r;
+
+    float halfLife = max(_SWCoastalFoamParams1.y * lerp(0.60, 1.35, hold), 0.01);
+    float stranded = max(0.0, residue - 0.035 * drained) * exp2(-stepTime / halfLife);
+
+    // Returning wave lifts stranded foam into mobile backwash (G/A); settling crest deposits new lacy line (R)
+    float incoming = smoothstep(0.58, 0.89, age) + (1.0 - smoothstep(0.065, 0.115, age));
+    float lift = incoming * (4.5 * max(0.0, wet - old.b) + 5.0 * wet * stepTime);
+    float pickup = stranded * (1.0 - exp2(-lift));
+    stranded -= pickup;
+
+    float settle = smoothstep(0.10, 0.16, age) * (1.0 - smoothstep(0.27, 0.42, age));
+    float swashFoamSrc = saturate(wet * (0.55 + 0.45 * saturate(swashSurge * 3.5)) * surfIntensity)
+        * settle * smoothstep(-0.14, 0.075, hBed);
+    float deposit = 1.0 - exp2(-stepTime * swashFoamSrc * lerp(2.2, 6.2, hold));
+    stranded += (1.0 - stranded) * deposit;
+
+    // Lifted backwash foam flows seaward along outflow vector (G/A)
+    float ebb = smoothstep(0.08, 0.28, age) * (1.0 - smoothstep(0.65, 0.85, age));
+    float2 outflow = lerp(outward, nShore, smoothstep(0.0, 0.85, shoreDist));
+    outflow *= rsqrt(max(dot(outflow, outflow), 1e-4));
+    float seaSpeed = max(_SWCoastalFoamParams1.z, 0.0) * (0.25 + 3.25 * ebb) * (1.24 - 0.48 * hold);
+    float2 travelXZ = stepTime * (outflow * seaSpeed - sweGrad * 0.35);
+    float distStep = length(travelXZ);
+    float2 upstream = SamplePrevCoastalFoam(worldXZ - travelXZ, hasHistory).ga;
+    float survive = exp2(-stepTime * lerp(1.12, 0.72, wet));
+    float returning = upstream.x * survive;
+    float mobile = returning + pickup + sweBreaking * 0.25 * stepTime + sweWakeFoam * 0.35 * stepTime;
+    float travelMom = (upstream.y + upstream.x * distStep) * survive;
+    float2 lifted = float2(saturate(mobile), travelMom / max(1.0, mobile));
+
+    float2 domUV = (float2(coord) + 0.5) / float2(res);
+    float radialFade = smoothstep(1.0, 0.84, length(domUV * 2.0 - 1.0));
+    _SWCoastalFoamNext[coord] = float4(stranded * radialFade, lifted.x * radialFade, film * radialFade, lifted.y * radialFade);
 }

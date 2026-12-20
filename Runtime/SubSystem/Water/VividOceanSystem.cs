@@ -241,6 +241,8 @@ namespace VividRP.Runtime
         private static Vector4 s_ActiveCascadePatchSizes;
         private static Vector4 s_ActiveCascadeParams;
         private static float s_ActiveEffectiveAmplitudeScale = 1.0f;
+        private static Vector2 s_ActiveWindDir = new(0.86f, 0.51f);
+        private static float s_ActiveWindSpeed = 8.0f;
 
         private static readonly int[] s_GridIntScratch = new int[4];
         private static readonly int[] s_MipParamsScratch = new int[4];
@@ -283,6 +285,8 @@ namespace VividRP.Runtime
         internal static Vector4 ActiveCascadePatchSizes => s_ActiveCascadePatchSizes;
         internal static Vector4 ActiveCascadeParams => s_ActiveCascadeParams;
         internal static float ActiveEffectiveAmplitudeScale => s_ActiveEffectiveAmplitudeScale;
+        internal static Vector2 ActiveWindDir => s_ActiveWindDir;
+        internal static float ActiveWindSpeed => s_ActiveWindSpeed;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -569,6 +573,8 @@ namespace VividRP.Runtime
             s_ActiveCascadePatchSizes = patchSizes;
             s_ActiveCascadeParams = cascadeParams;
             s_ActiveEffectiveAmplitudeScale = effectiveAmplitudeScale;
+            s_ActiveWindDir = windDir;
+            s_ActiveWindSpeed = effectiveWindSpeed;
             s_IsActiveThisFrame = true;
         }
 

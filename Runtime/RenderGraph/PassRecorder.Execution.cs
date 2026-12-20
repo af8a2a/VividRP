@@ -2019,6 +2019,15 @@ namespace VividRP.Runtime
             TextureHandle shallowOutHandle = VividShallowWaterSystem.IsActive && VividShallowWaterSystem.OutputFieldRTHandle != null
                 ? ImportTextureHandle(VividShallowWaterSystem.OutputFieldRTHandle)
                 : default;
+            TextureHandle coastalFoamAHandle = VividShallowWaterSystem.IsCoastalOceanModeActive && VividShallowWaterSystem.CoastalFoamARTHandle != null
+                ? ImportTextureHandle(VividShallowWaterSystem.CoastalFoamARTHandle)
+                : default;
+            TextureHandle coastalFoamBHandle = VividShallowWaterSystem.IsCoastalOceanModeActive && VividShallowWaterSystem.CoastalFoamBRTHandle != null
+                ? ImportTextureHandle(VividShallowWaterSystem.CoastalFoamBRTHandle)
+                : default;
+            TextureHandle rockRunoffPrevHandle = VividOceanShoreFieldSystem.IsActive && VividOceanShoreFieldSystem.RockRunoffRTHandle != null
+                ? ImportTextureHandle(VividOceanShoreFieldSystem.RockRunoffRTHandle)
+                : default;
             bool hasPendingShallowWater = VividShallowWaterSystem.HasPendingRenderGraphDispatch;
             if (hasPendingShallowWater)
             {
@@ -2029,7 +2038,11 @@ namespace VividRP.Runtime
                     VividShallowWaterSystem.RecordRenderGraphPass(
                         renderGraph,
                         shallowOutHandle,
+                        oceanDispHandle,
                         oceanOrbitalHandle,
+                        coastalFoamAHandle,
+                        coastalFoamBHandle,
+                        rockRunoffPrevHandle,
                         s_FrameData,
                         enableAsyncCompute);
                     hasPendingShallowWater = false;
@@ -2239,7 +2252,11 @@ namespace VividRP.Runtime
                             VividShallowWaterSystem.RecordRenderGraphPass(
                                 renderGraph,
                                 shallowOutHandle,
+                                oceanDispHandle,
                                 oceanOrbitalHandle,
+                                coastalFoamAHandle,
+                                coastalFoamBHandle,
+                                rockRunoffPrevHandle,
                                 s_FrameData,
                                 enableAsyncCompute);
                             hasPendingShallowWater = false;
@@ -2348,7 +2365,11 @@ namespace VividRP.Runtime
                     VividShallowWaterSystem.RecordRenderGraphPass(
                         renderGraph,
                         shallowOutHandle,
+                        oceanDispHandle,
                         oceanOrbitalHandle,
+                        coastalFoamAHandle,
+                        coastalFoamBHandle,
+                        rockRunoffPrevHandle,
                         s_FrameData,
                         enableAsyncCompute);
                     hasPendingShallowWater = false;

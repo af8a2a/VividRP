@@ -202,7 +202,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_VsmWorldPoolHandle;
         private Camera m_ActiveCamera;
         private bool m_SandMoisturePrepared;
-        private bool m_ShoreFoamPrepared;
         private bool m_RockRunoffPrepared;
 
         public ForwardRefractionPass()
@@ -316,7 +315,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     PassRecorder.ImportTextureForPass(this, VividOceanSystem.OrbitalRTHandle, AccessFlags.Read);
             }
 
-            VividOceanShoreFieldSystem.PrepareShoreHistory(this, out m_SandMoisturePrepared, out m_ShoreFoamPrepared, out m_RockRunoffPrepared);
+            VividOceanShoreFieldSystem.PrepareShoreHistory(this, out m_SandMoisturePrepared, out m_RockRunoffPrepared);
 
             // Declare RenderGraph read dependency on world-space directional VSM shadow pool & page table
             // so ocean surfaces sample accurate hull/cliff/bridge shadows at 3D water positionWS (0 seabed-depth acne!)
@@ -326,6 +325,10 @@ namespace VividRP.Runtime.RenderPass.Core
             if (VividShallowWaterSystem.IsActive && VividShallowWaterSystem.OutputFieldRTHandle != null)
             {
                 PassRecorder.ImportTextureForPass(this, VividShallowWaterSystem.OutputFieldRTHandle, AccessFlags.Read);
+            }
+            if (VividShallowWaterSystem.IsCoastalOceanModeActive && VividShallowWaterSystem.CoastalFoamRTHandle != null)
+            {
+                PassRecorder.ImportTextureForPass(this, VividShallowWaterSystem.CoastalFoamRTHandle, AccessFlags.Read);
             }
 
             // Optional 3D GlobalSDF clipmap read dependency for slope-independent horizontal coastal shore distance & normal
@@ -468,7 +471,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 }
                 nativeCmd.SetKeyword(in s_OceanGlobalSdfShoreKeyword, hasGlobalSdf);
 
-                VividOceanShoreFieldSystem.UpdateShoreHistory(nativeCmd, m_SandMoisturePrepared, m_ShoreFoamPrepared, m_RockRunoffPrepared);
+                VividOceanShoreFieldSystem.UpdateShoreHistory(nativeCmd, m_SandMoisturePrepared, m_RockRunoffPrepared);
 
                 // Draw onto existing SceneColor + Depth (preserve opaque background and depth!)
                 CoreUtils.SetRenderTarget(

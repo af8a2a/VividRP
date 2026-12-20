@@ -78,7 +78,12 @@ namespace LWGUI
 		public override void OnGUI(Rect position, MaterialProperty prop, GUIContent label, MaterialEditor editor)
 		{
 			metaDatas = Helper.GetLWGUIMetadatas(editor);
-			var propStaticData = metaDatas.GetPropStaticData(prop);
+			var propStaticData = metaDatas?.GetPropStaticData(prop);
+			if (propStaticData == null)
+			{
+				editor?.DefaultShaderProperty(position, prop, label.text);
+				return;
+			}
 
 			var showMixedValue = EditorGUI.showMixedValue;
 			EditorGUI.showMixedValue = prop.hasMixedValue;

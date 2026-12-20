@@ -50,6 +50,11 @@ namespace LWGUI
 		public override void OnGUI(Rect position, MaterialProperty prop, GUIContent label, MaterialEditor editor)
 		{
 			metaDatas = Helper.GetLWGUIMetadatas(editor);
+			if (metaDatas == null)
+			{
+				editor?.DefaultShaderProperty(position, prop, label.text);
+				return;
+			}
 
 			if (IsMatchPropType(prop.GetPropertyType()))
 			{

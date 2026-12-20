@@ -81,10 +81,9 @@ namespace LWGUI
 
 		public static LWGUI GetLWGUI(MaterialEditor editor)
 		{
-			var customShaderGUI = editor.customShaderGUI;
-			if (customShaderGUI != null && customShaderGUI is LWGUI)
+			var customShaderGUI = editor != null ? editor.customShaderGUI : null;
+			if (customShaderGUI is LWGUI gui)
 			{
-				LWGUI gui = customShaderGUI as LWGUI;
 				return gui;
 			}
 			else
@@ -94,7 +93,7 @@ namespace LWGUI
 			}
 		}
 
-		public static LWGUIMetaDatas GetLWGUIMetadatas(MaterialEditor editor) => GetLWGUI(editor).metaDatas;
+		public static LWGUIMetaDatas GetLWGUIMetadatas(MaterialEditor editor) => GetLWGUI(editor)?.metaDatas;
 
 		public static void BeginProperty(Rect rect, MaterialProperty property, LWGUIMetaDatas metaDatas)
 		{

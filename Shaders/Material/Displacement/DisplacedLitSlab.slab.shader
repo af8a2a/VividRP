@@ -347,4 +347,6 @@ Shader "VividRP/Material/Displacement/DisplacedLitSlab"
     // @vivid-surface-end
         ENDHLSL
     }
+
+    CustomEditor "LWGUI.LWGUI"
 }

@@ -171,4 +171,6 @@ Shader "VividRP/Material/Samples/MicroDisplacementSlab"
     // @vivid-surface-end
         ENDHLSL
     }
+
+    CustomEditor "LWGUI.LWGUI"
 }

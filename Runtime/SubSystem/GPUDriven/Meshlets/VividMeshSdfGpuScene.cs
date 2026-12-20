@@ -206,79 +206,32 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         private int m_RadiosityCardLimit;
         private List<DiffuseSurface> m_DiffuseSurfaces;
         private List<DiffuseSurface> m_NextDiffuseSurfaces;
-        private sealed class Texture3DChangeTracker : ObjectTracker<Texture3D>
+        private sealed class ExternalAssetRevisionListener : IAssetRevisionListener
         {
-            public Texture3DChangeTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.All)
+            public void OnAssetChanges(
+                VividTrackedAssetKind kind,
+                NativeArray<EntityId> changedIds,
+                NativeArray<EntityId> destroyedIds)
             {
-            }
-
-            public override void ProcessData(
-                List<UnityEngine.Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (changedId.Length == 0 && destroyedId.Length == 0)
-                    return;
-
-                MarkMatchingScenesDirty(changedId, destroyedId, SceneTrackedSetKind.Texture3D);
-            }
-        }
-
-        private sealed class MeshDestructionTracker : ObjectTracker<Mesh>
-        {
-            public MeshDestructionTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.All)
-            {
-            }
-
-            public override void ProcessData(
-                List<UnityEngine.Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (destroyedId.Length == 0)
-                    return;
-
-                MarkMatchingScenesDirty(default, destroyedId, SceneTrackedSetKind.Mesh);
-            }
-        }
-
-        private sealed class MaterialChangeTracker : ObjectTracker<Material>
-        {
-            public MaterialChangeTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.All)
-            {
-            }
-
-            public override void ProcessData(
-                List<UnityEngine.Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (changedId.Length == 0 && destroyedId.Length == 0)
-                    return;
-
-                MarkMatchingScenesDirty(changedId, destroyedId, SceneTrackedSetKind.Material);
-            }
-        }
-
-        private sealed class Texture2DChangeTracker : ObjectTracker<Texture2D>
-        {
-            public Texture2DChangeTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.All)
-            {
-            }
-
-            public override void ProcessData(
-                List<UnityEngine.Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (changedId.Length == 0 && destroyedId.Length == 0)
-                    return;
-
-                MarkMatchingScenesDirty(changedId, destroyedId, SceneTrackedSetKind.Texture2D);
+                switch (kind)
+                {
+                    case VividTrackedAssetKind.Texture3D:
+                        if (changedIds.Length > 0 || destroyedIds.Length > 0)
+                            MarkMatchingScenesDirty(changedIds, destroyedIds, SceneTrackedSetKind.Texture3D);
+                        break;
+                    case VividTrackedAssetKind.Mesh:
+                        if (destroyedIds.Length > 0)
+                            MarkMatchingScenesDirty(default, destroyedIds, SceneTrackedSetKind.Mesh);
+                        break;
+                    case VividTrackedAssetKind.Material:
+                        if (changedIds.Length > 0 || destroyedIds.Length > 0)
+                            MarkMatchingScenesDirty(changedIds, destroyedIds, SceneTrackedSetKind.Material);
+                        break;
+                    case VividTrackedAssetKind.Texture2D:
+                        if (changedIds.Length > 0 || destroyedIds.Length > 0)
+                            MarkMatchingScenesDirty(changedIds, destroyedIds, SceneTrackedSetKind.Texture2D);
+                        break;
+                }
             }
         }
 
@@ -291,10 +244,7 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         }
 
         private static readonly List<VividMeshSdfGpuScene> s_ActiveScenes = new();
-        private static Texture3DChangeTracker s_Texture3DChangeTracker;
-        private static MeshDestructionTracker s_MeshDestructionTracker;
-        private static MaterialChangeTracker s_MaterialChangeTracker;
-        private static Texture2DChangeTracker s_Texture2DChangeTracker;
+        private static readonly ExternalAssetRevisionListener s_AssetRevisionListener = new();
         private static bool s_BaseTrackersRegistered;
         private static bool s_SurfaceTrackersRegistered;
 
@@ -654,10 +604,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
         {
             if (!s_BaseTrackersRegistered)
             {
-                s_Texture3DChangeTracker ??= new Texture3DChangeTracker();
-                s_MeshDestructionTracker ??= new MeshDestructionTracker();
-                ObjectDispatcherService.RegisterObjectTracker(s_Texture3DChangeTracker);
-                ObjectDispatcherService.RegisterObjectTracker(s_MeshDestructionTracker);
+                AssetRevisionBus.Subscribe(VividTrackedAssetKind.Texture3D, s_AssetRevisionListener);
+                AssetRevisionBus.Subscribe(VividTrackedAssetKind.Mesh, s_AssetRevisionListener);
                 s_BaseTrackersRegistered = true;
 #if UNITY_EDITOR
                 AssemblyReloadEvents.beforeAssemblyReload -= UnregisterExternalChangeTrackers;
@@ -665,17 +613,15 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 #endif
             }
 
-            ObjectDispatcherService.ProcessTypeUpdates(typeof(Texture3D));
-            ObjectDispatcherService.ProcessTypeUpdates(typeof(Mesh));
+            AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Texture3D);
+            AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Mesh);
 
             if (trackSurfaces)
             {
                 if (!s_SurfaceTrackersRegistered)
                 {
-                    s_MaterialChangeTracker ??= new MaterialChangeTracker();
-                    s_Texture2DChangeTracker ??= new Texture2DChangeTracker();
-                    ObjectDispatcherService.RegisterObjectTracker(s_MaterialChangeTracker);
-                    ObjectDispatcherService.RegisterObjectTracker(s_Texture2DChangeTracker);
+                    AssetRevisionBus.Subscribe(VividTrackedAssetKind.Material, s_AssetRevisionListener);
+                    AssetRevisionBus.Subscribe(VividTrackedAssetKind.Texture2D, s_AssetRevisionListener);
                     s_SurfaceTrackersRegistered = true;
 #if UNITY_EDITOR
                     AssemblyReloadEvents.beforeAssemblyReload -= UnregisterExternalChangeTrackers;
@@ -683,8 +629,8 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 #endif
                 }
 
-                ObjectDispatcherService.ProcessTypeUpdates(typeof(Material));
-                ObjectDispatcherService.ProcessTypeUpdates(typeof(Texture2D));
+                AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Material);
+                AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Texture2D);
             }
         }
 
@@ -695,19 +641,15 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
 #endif
             if (s_BaseTrackersRegistered)
             {
-                if (s_Texture3DChangeTracker != null)
-                    ObjectDispatcherService.UnregisterObjectTracker(s_Texture3DChangeTracker);
-                if (s_MeshDestructionTracker != null)
-                    ObjectDispatcherService.UnregisterObjectTracker(s_MeshDestructionTracker);
+                AssetRevisionBus.Unsubscribe(VividTrackedAssetKind.Texture3D, s_AssetRevisionListener);
+                AssetRevisionBus.Unsubscribe(VividTrackedAssetKind.Mesh, s_AssetRevisionListener);
                 s_BaseTrackersRegistered = false;
             }
 
             if (s_SurfaceTrackersRegistered)
             {
-                if (s_MaterialChangeTracker != null)
-                    ObjectDispatcherService.UnregisterObjectTracker(s_MaterialChangeTracker);
-                if (s_Texture2DChangeTracker != null)
-                    ObjectDispatcherService.UnregisterObjectTracker(s_Texture2DChangeTracker);
+                AssetRevisionBus.Unsubscribe(VividTrackedAssetKind.Material, s_AssetRevisionListener);
+                AssetRevisionBus.Unsubscribe(VividTrackedAssetKind.Texture2D, s_AssetRevisionListener);
                 s_SurfaceTrackersRegistered = false;
             }
         }

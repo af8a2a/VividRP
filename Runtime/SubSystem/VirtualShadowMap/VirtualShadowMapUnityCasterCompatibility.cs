@@ -5,7 +5,6 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.ObjectDispatching;
-using Object = UnityEngine.Object;
 
 namespace VividRP.Runtime.VirtualShadowMap
 {
@@ -105,8 +104,50 @@ namespace VividRP.Runtime.VirtualShadowMap
             new(PageCasterCapabilityTagValue);
         private static readonly ShaderTagId s_ConservativeBoundsTag = new(ConservativeBoundsTagName);
         private static readonly ShaderTagId s_ConservativeBoundsValue = new("1");
-        private static readonly List<Material> s_SharedMaterials = new();
-        private static readonly HashSet<Material> s_TrackedCasterMaterials = new();
+        private static readonly List<Material> s_SharedMaterials = new(8);
+        private static readonly Dictionary<ulong, ShaderVsmMetadata> s_ShaderMetadataById = new(32);
+        private static readonly Dictionary<ulong, CachedMaterialRenderType> s_MaterialRenderTypeById = new(64);
+        private static readonly List<ShadowCasterPassInfo> s_ScratchShadowCasterPasses = new(4);
+        private static readonly List<PageCasterPassInfo> s_ScratchPageCasterPasses = new(4);
+        private static uint s_ShaderMetadataVersion = 1u;
+
+        private struct ShadowCasterPassInfo
+        {
+            public int PassIndex;
+            public string PassName;
+            public bool HasCapabilityTag;
+            public bool HasConservativeBoundsTag;
+        }
+
+        private struct PageCasterPassInfo
+        {
+            public int PassIndex;
+            public string PassName;
+            public bool HasPageCasterCapabilityTag;
+        }
+
+        private sealed class ShaderVsmMetadata
+        {
+            public Shader Shader;
+            public int PassCount;
+            public int ShaderMaximumLOD;
+            public int GlobalMaximumLOD;
+            public uint AssetRevision;
+            public bool HasCasterKeyword;
+            public bool SupportsInstancing;
+            public bool AllShadowCasterPassesHaveConservativeBounds;
+            public ShadowCasterPassInfo[] ShadowCasterPasses;
+            public PageCasterPassInfo[] PageCasterPasses;
+        }
+
+        private struct CachedMaterialRenderType
+        {
+            public Material Material;
+            public ulong ShaderKey;
+            public uint AssetRevision;
+            public uint ShaderMetadataVersion;
+            public bool IsOpaque;
+        }
 
         internal struct UnityLocalCasterEntry
         {
@@ -122,50 +163,27 @@ namespace VividRP.Runtime.VirtualShadowMap
             internal bool MaterialDoubleSided;
         }
 
-        private static RendererTracker s_RendererTracker;
-        private static TerrainTracker s_TerrainTracker;
-        private static MaterialTracker s_MaterialTracker;
-        private static ShaderTracker s_ShaderTracker;
-        private static bool s_TrackingInitialized;
-        private static bool s_IsDirty = true;
-        private static bool s_IsCompatible = true;
-        private static bool s_HasUnboundedCasters = true;
-        private static bool s_HasActiveTerrainCasters;
-        private static bool s_HasUnboundedTerrainCasters;
-        private static bool s_CollectCasterMaterials;
-        private static bool s_HasReportedFailure;
-        private static uint s_ValidationRevision;
-        private static VirtualShadowMapUnityCasterFailure s_LastFailure;
-        private static VirtualShadowMapUnityCasterFailure s_ReportedFailure;
-        private static UnityLocalCasterEntry[] s_ActiveCompatibleLocalCasters = new UnityLocalCasterEntry[32];
-        private static int s_ActiveCompatibleLocalCasterCount;
-        private static Terrain[] s_ActiveCompatibleTerrains = new Terrain[4];
-        private static int s_ActiveCompatibleTerrainCount;
-
         internal static void EnsureUpdated()
         {
-            EnsureTracking();
-            ObjectDispatcherService.ProcessUpdates();
-            if (s_IsDirty)
-                ValidateTrackedCasters();
+            VividUnityCasterEcsModule.EnsureCompatibilityUpdated();
         }
 
         internal static bool IsReady()
         {
-            EnsureUpdated();
-            return s_IsCompatible;
+            VividUnityCasterEcsModule.EnsureCompatibilityUpdated();
+            return IsCompatible;
         }
 
-        internal static bool IsCompatible => s_IsCompatible;
-        internal static bool HasUnboundedCasters => s_HasUnboundedCasters;
-        internal static bool HasActiveTerrainCasters => s_HasActiveTerrainCasters;
-        internal static bool HasUnboundedTerrainCasters => s_HasUnboundedTerrainCasters;
-        internal static uint ValidationRevision => s_ValidationRevision;
-        internal static VirtualShadowMapUnityCasterFailure LastFailure => s_LastFailure;
-        internal static int ActiveCompatibleLocalCasterCount => s_ActiveCompatibleLocalCasterCount;
-        internal static UnityLocalCasterEntry[] ActiveCompatibleLocalCasters => s_ActiveCompatibleLocalCasters;
-        internal static int ActiveCompatibleTerrainCount => s_ActiveCompatibleTerrainCount;
-        internal static Terrain[] ActiveCompatibleTerrains => s_ActiveCompatibleTerrains;
+        internal static bool IsCompatible => VividUnityCasterEcsModule.ActiveIsCompatible;
+        internal static bool HasUnboundedCasters => VividUnityCasterEcsModule.ActiveHasUnboundedCasters;
+        internal static bool HasActiveTerrainCasters => VividUnityCasterEcsModule.ActiveHasActiveTerrainCasters;
+        internal static bool HasUnboundedTerrainCasters => VividUnityCasterEcsModule.ActiveHasUnboundedTerrainCasters;
+        internal static uint ValidationRevision => VividUnityCasterEcsModule.ActiveValidationRevision;
+        internal static VirtualShadowMapUnityCasterFailure LastFailure => VividUnityCasterEcsModule.ActiveLastFailure;
+        internal static int ActiveCompatibleLocalCasterCount => VividUnityCasterEcsModule.ActiveCompatibleLocalCasterCount;
+        internal static UnityLocalCasterEntry[] ActiveCompatibleLocalCasters => VividUnityCasterEcsModule.ActiveCompatibleLocalCasters;
+        internal static int ActiveCompatibleTerrainCount => VividUnityCasterEcsModule.ActiveCompatibleTerrainCount;
+        internal static Terrain[] ActiveCompatibleTerrains => VividUnityCasterEcsModule.ActiveCompatibleTerrains;
 
         internal static bool TryValidateRenderer(
             Renderer renderer,
@@ -192,8 +210,6 @@ namespace VividRP.Runtime.VirtualShadowMap
                  materialIndex++)
             {
                 Material material = s_SharedMaterials[materialIndex];
-                if (s_CollectCasterMaterials && material != null)
-                    s_TrackedCasterMaterials.Add(material);
                 if (TryValidateMaterial(
                         material,
                         out Shader shader,
@@ -247,9 +263,6 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return false;
             }
 
-            if (s_CollectCasterMaterials)
-                s_TrackedCasterMaterials.Add(material);
-
             if (TryValidateMaterial(material, out Shader shader, out string passName))
                 return true;
 
@@ -276,19 +289,50 @@ namespace VividRP.Runtime.VirtualShadowMap
             {
                 Material material = s_SharedMaterials[i];
                 Shader shader = material != null ? material.shader : null;
-                if (shader == null) continue;
-                for (int pass = 0; pass < material.passCount; pass++)
-                {
-                    if (shader.FindPassTagValue(pass, s_LightModeTag).Equals(s_ShadowCasterLightMode)
-                        && !shader.FindPassTagValue(pass, s_ConservativeBoundsTag).Equals(s_ConservativeBoundsValue))
-                    {
-                        bounded = false;
-                        break;
-                    }
-                }
+                ShaderVsmMetadata meta = GetOrBuildShaderMetadata(shader, material);
+                if (meta != null && !meta.AllShadowCasterPassesHaveConservativeBounds)
+                    bounded = false;
             }
             s_SharedMaterials.Clear();
             return bounded;
+        }
+
+        internal static bool IsMaterialRenderTypeOpaque(Material material)
+        {
+            if (material == null)
+                return false;
+
+            if (!VividUnityCasterEcsModule.IsRegistered)
+                return string.Equals(material.GetTag("RenderType", false), "Opaque", StringComparison.Ordinal);
+
+            EntityId matEntityId = material.GetEntityId();
+            ulong matKey = EntityId.ToULong(matEntityId);
+            if (matKey == 0ul)
+                return string.Equals(material.GetTag("RenderType", false), "Opaque", StringComparison.Ordinal);
+
+            Shader shader = material.shader;
+            ulong shaderKey = shader != null ? EntityId.ToULong(shader.GetEntityId()) : 0ul;
+            AssetRevisionBus.TryGetAssetRevision(matEntityId, out uint assetRevision);
+
+            if (s_MaterialRenderTypeById.TryGetValue(matKey, out CachedMaterialRenderType cached)
+                && ReferenceEquals(cached.Material, material)
+                && cached.ShaderKey == shaderKey
+                && cached.AssetRevision == assetRevision
+                && cached.ShaderMetadataVersion == s_ShaderMetadataVersion)
+            {
+                return cached.IsOpaque;
+            }
+
+            bool isOpaque = string.Equals(material.GetTag("RenderType", false), "Opaque", StringComparison.Ordinal);
+            s_MaterialRenderTypeById[matKey] = new CachedMaterialRenderType
+            {
+                Material = material,
+                ShaderKey = shaderKey,
+                AssetRevision = assetRevision,
+                ShaderMetadataVersion = s_ShaderMetadataVersion,
+                IsOpaque = isOpaque,
+            };
+            return isOpaque;
         }
 
         internal static bool TryValidateMaterial(
@@ -299,164 +343,163 @@ namespace VividRP.Runtime.VirtualShadowMap
             unsupportedShader = null;
             unsupportedPassName = string.Empty;
             Shader shader = material != null ? material.shader : null;
-            if (shader == null)
+            ShaderVsmMetadata meta = GetOrBuildShaderMetadata(shader, material);
+            if (meta == null)
                 return true;
 
-            int passCount = material.passCount;
-            for (int passIndex = 0; passIndex < passCount; passIndex++)
-            {
-                if (!shader.FindPassTagValue(passIndex, s_LightModeTag)
-                        .Equals(s_ShadowCasterLightMode))
-                {
-                    continue;
-                }
-
-                string passName = material.GetPassName(passIndex);
-                if (!string.IsNullOrEmpty(passName)
-                    && !material.GetShaderPassEnabled(passName))
-                {
-                    continue;
-                }
-
-                if (shader.FindPassTagValue(passIndex, s_CapabilityTag)
-                        .Equals(s_CapabilityValue)
-                    && shader.keywordSpace.FindKeyword(CasterKeywordName).isValid)
-                {
-                    continue;
-                }
-
-                unsupportedShader = shader;
-                unsupportedPassName = passName;
-                return false;
-            }
-
-            return true;
+            return TryValidateMaterialWithMeta(material, shader, meta, out unsupportedShader, out unsupportedPassName);
         }
 
         internal static int FindCompatibleShadowCasterPassIndex(Material material)
         {
             Shader shader = material != null ? material.shader : null;
-            if (shader == null)
-                return -1;
-
-            int passCount = material.passCount;
-            for (int passIndex = 0; passIndex < passCount; passIndex++)
-            {
-                if (!shader.FindPassTagValue(passIndex, s_LightModeTag).Equals(s_ShadowCasterLightMode))
-                    continue;
-                string passName = material.GetPassName(passIndex);
-                if (!string.IsNullOrEmpty(passName) && !material.GetShaderPassEnabled(passName))
-                    continue;
-                if (shader.FindPassTagValue(passIndex, s_CapabilityTag).Equals(s_CapabilityValue)
-                    && shader.keywordSpace.FindKeyword(CasterKeywordName).isValid)
-                {
-                    return passIndex;
-                }
-            }
-            return -1;
+            ShaderVsmMetadata meta = GetOrBuildShaderMetadata(shader, material);
+            return meta != null ? FindCompatibleShadowCasterPassIndexWithMeta(material, meta) : -1;
         }
 
         internal static int FindCompatiblePageCasterPassIndex(Material material)
         {
             Shader shader = material != null ? material.shader : null;
-            if (shader == null)
-                return -1;
-
-            int passCount = material.passCount;
-            for (int passIndex = 0; passIndex < passCount; passIndex++)
-            {
-                if (!shader.FindPassTagValue(passIndex, s_LightModeTag).Equals(s_PageCasterLightMode))
-                    continue;
-                string passName = material.GetPassName(passIndex);
-                if (!string.IsNullOrEmpty(passName) && !material.GetShaderPassEnabled(passName))
-                    continue;
-                if (shader.FindPassTagValue(passIndex, s_PageCasterCapabilityTag).Equals(s_PageCasterCapabilityValue))
-                    return passIndex;
-            }
-            return -1;
+            ShaderVsmMetadata meta = GetOrBuildShaderMetadata(shader, material);
+            return meta != null ? FindCompatiblePageCasterPassIndexWithMeta(material, meta) : -1;
         }
 
-        private static bool HasTerrainTreesOrDetails(TerrainData td)
+        /// <summary>
+        /// Zero-GC consolidated material evaluation shared by VividUnityCasterEcsModule during
+        /// incremental validation so shader metadata is fetched once per material slot.
+        /// </summary>
+        internal static bool EvaluateMaterialForCaster(
+            Material material,
+            bool checkCompatibility,
+            out bool allShadowCasterPassesConservative,
+            out bool isCompatible,
+            out Shader unsupportedShader,
+            out string unsupportedPassName,
+            out int shadowCasterPassIndex,
+            out int pageCasterPassIndex,
+            out bool supportsInstancing,
+            out bool materialDoubleSided,
+            out float wpoPadding)
+        {
+            allShadowCasterPassesConservative = true;
+            isCompatible = true;
+            unsupportedShader = null;
+            unsupportedPassName = string.Empty;
+            shadowCasterPassIndex = -1;
+            pageCasterPassIndex = -1;
+            supportsInstancing = false;
+            materialDoubleSided = false;
+            wpoPadding = 0.0f;
+
+            Shader shader = material != null ? material.shader : null;
+            ShaderVsmMetadata meta = GetOrBuildShaderMetadata(shader, material);
+            if (meta == null)
+                return false;
+
+            allShadowCasterPassesConservative = meta.AllShadowCasterPassesHaveConservativeBounds;
+            if (checkCompatibility)
+            {
+                isCompatible = TryValidateMaterialWithMeta(
+                    material,
+                    shader,
+                    meta,
+                    out unsupportedShader,
+                    out unsupportedPassName);
+            }
+
+            shadowCasterPassIndex = FindCompatibleShadowCasterPassIndexWithMeta(material, meta);
+            if (shadowCasterPassIndex < 0)
+                return true;
+
+            pageCasterPassIndex = FindCompatiblePageCasterPassIndexWithMeta(material, meta);
+            supportsInstancing = meta.SupportsInstancing;
+            materialDoubleSided =
+                (material.HasProperty(DoubleSidedEnablePropertyId)
+                    && material.GetFloat(DoubleSidedEnablePropertyId) > 0.5f)
+                || (material.HasProperty(CullPropertyId)
+                    && Mathf.RoundToInt(material.GetFloat(CullPropertyId)) == 0);
+            wpoPadding = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(material);
+            return true;
+        }
+
+        internal static bool IsActiveSceneRendererCaster(Renderer renderer)
+        {
+            if (renderer == null || renderer.shadowCastingMode == ShadowCastingMode.Off)
+                return false;
+            if (!renderer.enabled || renderer.forceRenderingOff)
+                return false;
+            GameObject gameObject = renderer.gameObject;
+            return gameObject != null
+                && gameObject.activeInHierarchy
+                && gameObject.scene.IsValid()
+                && gameObject.scene.isLoaded
+                && (renderer.hideFlags & HideFlags.DontSave) == 0
+                && (gameObject.hideFlags & HideFlags.DontSave) == 0;
+        }
+
+        internal static bool IsActiveSceneTerrainCaster(Terrain terrain)
+        {
+            if (terrain == null || terrain.shadowCastingMode == ShadowCastingMode.Off)
+                return false;
+            if (!terrain.enabled)
+                return false;
+            GameObject gameObject = terrain.gameObject;
+            return gameObject != null
+                && gameObject.activeInHierarchy
+                && gameObject.scene.IsValid()
+                && gameObject.scene.isLoaded
+                && (terrain.hideFlags & HideFlags.DontSave) == 0
+                && (gameObject.hideFlags & HideFlags.DontSave) == 0;
+        }
+
+        internal static bool HasTerrainTreesOrDetails(TerrainData td)
         {
             if (td == null)
                 return false;
             if (td.treeInstanceCount > 0)
                 return true;
-            var details = td.detailPrototypes;
-            return details != null && details.Length > 0 && td.detailResolution > 0;
+            if (td.detailResolution <= 0)
+                return false;
+            DetailPrototype[] details = td.detailPrototypes;
+            return details != null && details.Length > 0;
         }
 
-        private static void OnTerrainHeightmapChanged(Terrain terrain, RectInt heightRegion, bool synched)
+        internal static void InvalidateShaderCaches(
+            NativeArray<EntityId> changedIds,
+            NativeArray<EntityId> destroyedIds)
         {
-            if (terrain != null && IsSceneCaster(terrain))
-                s_IsDirty = true;
-        }
-
-        private static void AppendCompatibleLocalCasterEntries(Renderer renderer)
-        {
-            if (renderer == null
-                || !IsSceneCaster(renderer)
-                || renderer.shadowCastingMode == ShadowCastingMode.Off
-                || !renderer.enabled
-                || renderer.forceRenderingOff
-                || renderer.gameObject == null
-                || !renderer.gameObject.activeInHierarchy)
+            bool anyRemoved = false;
+            for (int i = 0; i < changedIds.Length; i++)
             {
-                return;
+                if (s_ShaderMetadataById.Remove(EntityId.ToULong(changedIds[i])))
+                    anyRemoved = true;
             }
 
-            s_SharedMaterials.Clear();
-            renderer.GetSharedMaterials(s_SharedMaterials);
-            Mesh sharedMesh = null;
-            if (renderer is MeshRenderer meshRenderer && meshRenderer.TryGetComponent(out MeshFilter meshFilter))
-                sharedMesh = meshFilter.sharedMesh;
-            int layer = renderer.gameObject.layer;
-            for (int submeshIndex = 0; submeshIndex < s_SharedMaterials.Count; submeshIndex++)
+            for (int i = 0; i < destroyedIds.Length; i++)
             {
-                Material material = s_SharedMaterials[submeshIndex];
-                int passIndex = FindCompatibleShadowCasterPassIndex(material);
-                if (passIndex < 0)
-                    continue;
+                if (s_ShaderMetadataById.Remove(EntityId.ToULong(destroyedIds[i])))
+                    anyRemoved = true;
+            }
 
-                int pageCasterPassIndex = FindCompatiblePageCasterPassIndex(material);
-                Shader shader = material != null ? material.shader : null;
-                bool supportsInstancing = shader != null
-                    && shader.keywordSpace.FindKeyword(InstancingKeywordName).isValid;
-                bool materialDoubleSided = material != null
-                    && ((material.HasProperty(DoubleSidedEnablePropertyId)
-                            && material.GetFloat(DoubleSidedEnablePropertyId) > 0.5f)
-                        || (material.HasProperty(CullPropertyId)
-                            && Mathf.RoundToInt(material.GetFloat(CullPropertyId)) == 0));
-                float wpoPadding = VividSlabProgramDescriptor.ResolveMaterialWorldPositionOffsetPadding(material);
-
-                if (s_ActiveCompatibleLocalCasterCount >= s_ActiveCompatibleLocalCasters.Length)
-                    Array.Resize(ref s_ActiveCompatibleLocalCasters, Mathf.NextPowerOfTwo(s_ActiveCompatibleLocalCasterCount + 1));
-
-                s_ActiveCompatibleLocalCasters[s_ActiveCompatibleLocalCasterCount++] = new UnityLocalCasterEntry
+            if (anyRemoved || changedIds.Length > 0 || destroyedIds.Length > 0)
+            {
+                unchecked
                 {
-                    Renderer = renderer,
-                    Material = material,
-                    SharedMesh = sharedMesh,
-                    SubmeshIndex = submeshIndex,
-                    ShadowCasterPassIndex = passIndex,
-                    PageCasterPassIndex = pageCasterPassIndex,
-                    Layer = layer,
-                    WpoPadding = wpoPadding,
-                    SupportsInstancing = supportsInstancing,
-                    MaterialDoubleSided = materialDoubleSided,
-                };
+                    s_ShaderMetadataVersion++;
+                    if (s_ShaderMetadataVersion == 0u)
+                        s_ShaderMetadataVersion = 1u;
+                }
             }
-            s_SharedMaterials.Clear();
         }
 
-        private static bool IsSceneCaster(Component caster)
+        internal static void InvalidateMaterialCaches(
+            NativeArray<EntityId> changedIds,
+            NativeArray<EntityId> destroyedIds)
         {
-            GameObject gameObject = caster != null ? caster.gameObject : null;
-            return gameObject != null
-                && gameObject.scene.IsValid()
-                && gameObject.scene.isLoaded
-                && (caster.hideFlags & HideFlags.DontSave) == 0
-                && (gameObject.hideFlags & HideFlags.DontSave) == 0;
+            for (int i = 0; i < changedIds.Length; i++)
+                s_MaterialRenderTypeById.Remove(EntityId.ToULong(changedIds[i]));
+            for (int i = 0; i < destroyedIds.Length; i++)
+                s_MaterialRenderTypeById.Remove(EntityId.ToULong(destroyedIds[i]));
         }
 
         internal static string FormatFailure(
@@ -489,262 +532,186 @@ namespace VividRP.Runtime.VirtualShadowMap
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetTracking()
         {
-            TerrainCallbacks.heightmapChanged -= OnTerrainHeightmapChanged;
-            ObjectDispatcherService.UnregisterObjectTracker(s_RendererTracker);
-            ObjectDispatcherService.UnregisterObjectTracker(s_TerrainTracker);
-            ObjectDispatcherService.UnregisterObjectTracker(s_MaterialTracker);
-            ObjectDispatcherService.UnregisterObjectTracker(s_ShaderTracker);
-            s_RendererTracker = null;
-            s_TerrainTracker = null;
-            s_MaterialTracker = null;
-            s_ShaderTracker = null;
-            s_TrackedCasterMaterials.Clear();
+            VividUnityCasterEcsModule.ResetForDomainReload();
+            s_ShaderMetadataById.Clear();
+            s_MaterialRenderTypeById.Clear();
+            s_ScratchShadowCasterPasses.Clear();
+            s_ScratchPageCasterPasses.Clear();
             s_SharedMaterials.Clear();
-            Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
-            s_ActiveCompatibleLocalCasterCount = 0;
-            Array.Clear(s_ActiveCompatibleTerrains, 0, s_ActiveCompatibleTerrainCount);
-            s_ActiveCompatibleTerrainCount = 0;
-            s_TrackingInitialized = false;
-            s_IsDirty = true;
-            s_IsCompatible = true;
-            s_HasUnboundedCasters = true;
-            s_HasActiveTerrainCasters = false;
-            s_HasUnboundedTerrainCasters = false;
-            s_CollectCasterMaterials = false;
-            s_HasReportedFailure = false;
-            s_ValidationRevision = 0u;
-            s_LastFailure = default;
-            s_ReportedFailure = default;
+            s_ShaderMetadataVersion = 1u;
         }
 
-        private static void EnsureTracking()
+        private static bool IsSceneCaster(Component caster)
         {
-            if (s_TrackingInitialized)
-                return;
-
-            s_TrackingInitialized = true;
-            s_RendererTracker = new RendererTracker();
-            s_TerrainTracker = new TerrainTracker();
-            s_MaterialTracker = new MaterialTracker();
-            s_ShaderTracker = new ShaderTracker();
-            ObjectDispatcherService.RegisterObjectTracker(s_RendererTracker);
-            ObjectDispatcherService.RegisterObjectTracker(s_TerrainTracker);
-            ObjectDispatcherService.RegisterObjectTracker(s_MaterialTracker);
-            ObjectDispatcherService.RegisterObjectTracker(s_ShaderTracker);
-            TerrainCallbacks.heightmapChanged += OnTerrainHeightmapChanged;
-            s_IsDirty = true;
+            GameObject gameObject = caster != null ? caster.gameObject : null;
+            return gameObject != null
+                && gameObject.scene.IsValid()
+                && gameObject.scene.isLoaded
+                && (caster.hideFlags & HideFlags.DontSave) == 0
+                && (gameObject.hideFlags & HideFlags.DontSave) == 0;
         }
 
-        private static void ValidateTrackedCasters()
+        private static ShaderVsmMetadata GetOrBuildShaderMetadata(Shader shader, Material material)
         {
-            VirtualShadowMapUnityCasterFailure failure = default;
-            bool compatible = true;
-            s_HasUnboundedCasters = false;
-            s_HasActiveTerrainCasters = false;
-            s_HasUnboundedTerrainCasters = false;
-            s_TrackedCasterMaterials.Clear();
-            Array.Clear(s_ActiveCompatibleLocalCasters, 0, s_ActiveCompatibleLocalCasterCount);
-            s_ActiveCompatibleLocalCasterCount = 0;
-            Array.Clear(s_ActiveCompatibleTerrains, 0, s_ActiveCompatibleTerrainCount);
-            s_ActiveCompatibleTerrainCount = 0;
-            s_CollectCasterMaterials = true;
-            try
+            if (shader == null || material == null)
+                return null;
+
+            EntityId shaderEntityId = shader.GetEntityId();
+            ulong shaderKey = EntityId.ToULong(shaderEntityId);
+            int passCount = material.passCount;
+            int shaderMaxLod = shader.maximumLOD;
+            int globalMaxLod = Shader.globalMaximumLOD;
+            AssetRevisionBus.TryGetAssetRevision(shaderEntityId, out uint assetRevision);
+
+            if (shaderKey != 0ul
+                && s_ShaderMetadataById.TryGetValue(shaderKey, out ShaderVsmMetadata cached)
+                && ReferenceEquals(cached.Shader, shader)
+                && cached.PassCount == passCount
+                && cached.ShaderMaximumLOD == shaderMaxLod
+                && cached.GlobalMaximumLOD == globalMaxLod
+                && cached.AssetRevision == assetRevision)
             {
-                Renderer[] renderers = Object.FindObjectsByType<Renderer>(
-                    FindObjectsInactive.Include);
-                for (int rendererIndex = 0;
-                     rendererIndex < renderers.Length;
-                     rendererIndex++)
+                return cached;
+            }
+
+            s_ScratchShadowCasterPasses.Clear();
+            s_ScratchPageCasterPasses.Clear();
+            bool allConservative = true;
+            for (int passIndex = 0; passIndex < passCount; passIndex++)
+            {
+                ShaderTagId lightMode = shader.FindPassTagValue(passIndex, s_LightModeTag);
+                if (lightMode.Equals(s_ShadowCasterLightMode))
                 {
-                    Renderer renderer = renderers[rendererIndex];
-                    if (IsSceneCaster(renderer) && renderer.enabled && !renderer.forceRenderingOff
-                        && renderer.gameObject.activeInHierarchy && renderer.shadowCastingMode != ShadowCastingMode.Off
-                        && !HasConservativeBounds(renderer))
-                        s_HasUnboundedCasters = true;
+                    bool hasConservative = shader.FindPassTagValue(passIndex, s_ConservativeBoundsTag)
+                        .Equals(s_ConservativeBoundsValue);
+                    if (!hasConservative)
+                        allConservative = false;
 
-                    AppendCompatibleLocalCasterEntries(renderer);
-
-                    if (compatible && !TryValidateRenderer(
-                            renderer,
-                            activeOnly: true,
-                            out failure))
+                    s_ScratchShadowCasterPasses.Add(new ShadowCasterPassInfo
                     {
-                        compatible = false;
-                    }
+                        PassIndex = passIndex,
+                        PassName = material.GetPassName(passIndex) ?? string.Empty,
+                        HasCapabilityTag = shader.FindPassTagValue(passIndex, s_CapabilityTag)
+                            .Equals(s_CapabilityValue),
+                        HasConservativeBoundsTag = hasConservative,
+                    });
                 }
-
-                if (compatible)
+                else if (lightMode.Equals(s_PageCasterLightMode))
                 {
-                    Terrain[] terrains = Object.FindObjectsByType<Terrain>(
-                        FindObjectsInactive.Include);
-                    for (int terrainIndex = 0;
-                         terrainIndex < terrains.Length;
-                         terrainIndex++)
+                    s_ScratchPageCasterPasses.Add(new PageCasterPassInfo
                     {
-                        Terrain terrain = terrains[terrainIndex];
-                        // Pure heightmap terrains run through GPU Heightmap Chunk DrawMeshInstancedIndirect.
-                        // Only terrains with Unity Terrain Trees/Details (or missing heightmapTexture) stay unbounded.
-                        if (IsSceneCaster(terrain) && terrain.enabled && terrain.gameObject.activeInHierarchy
-                            && terrain.shadowCastingMode != ShadowCastingMode.Off)
-                        {
-                            s_HasActiveTerrainCasters = true;
-                            TerrainData td = terrain.terrainData;
-                            bool canChunkIndirect = td != null
-                                && td.heightmapTexture != null
-                                && td.heightmapResolution >= 2
-                                && !(terrain.drawTreesAndFoliage && HasTerrainTreesOrDetails(td));
-                            if (canChunkIndirect)
-                            {
-                                if (s_ActiveCompatibleTerrainCount >= s_ActiveCompatibleTerrains.Length)
-                                    Array.Resize(ref s_ActiveCompatibleTerrains, Mathf.NextPowerOfTwo(s_ActiveCompatibleTerrainCount + 1));
-                                s_ActiveCompatibleTerrains[s_ActiveCompatibleTerrainCount++] = terrain;
-                            }
-                            else
-                            {
-                                s_HasUnboundedTerrainCasters = true;
-                                s_HasUnboundedCasters = true;
-                            }
-                        }
-                        if (TryValidateTerrain(
-                                terrain,
-                                activeOnly: true,
-                                out failure))
-                        {
-                            continue;
-                        }
-
-                        compatible = false;
-                        break;
-                    }
+                        PassIndex = passIndex,
+                        PassName = material.GetPassName(passIndex) ?? string.Empty,
+                        HasPageCasterCapabilityTag = shader.FindPassTagValue(passIndex, s_PageCasterCapabilityTag)
+                            .Equals(s_PageCasterCapabilityValue),
+                    });
                 }
             }
-            finally
+
+            var built = new ShaderVsmMetadata
             {
-                s_CollectCasterMaterials = false;
-            }
+                Shader = shader,
+                PassCount = passCount,
+                ShaderMaximumLOD = shaderMaxLod,
+                GlobalMaximumLOD = globalMaxLod,
+                AssetRevision = assetRevision,
+                HasCasterKeyword = shader.keywordSpace.FindKeyword(CasterKeywordName).isValid,
+                SupportsInstancing = shader.keywordSpace.FindKeyword(InstancingKeywordName).isValid,
+                AllShadowCasterPassesHaveConservativeBounds = allConservative,
+                ShadowCasterPasses = s_ScratchShadowCasterPasses.Count > 0
+                    ? s_ScratchShadowCasterPasses.ToArray()
+                    : Array.Empty<ShadowCasterPassInfo>(),
+                PageCasterPasses = s_ScratchPageCasterPasses.Count > 0
+                    ? s_ScratchPageCasterPasses.ToArray()
+                    : Array.Empty<PageCasterPassInfo>(),
+            };
+            s_ScratchShadowCasterPasses.Clear();
+            s_ScratchPageCasterPasses.Clear();
 
-            s_IsDirty = false;
-            s_IsCompatible = compatible;
-            s_LastFailure = compatible ? default : failure;
-            s_ValidationRevision++;
-            if (compatible)
-            {
-                s_HasReportedFailure = false;
-                s_ReportedFailure = default;
-                return;
-            }
+            if (shaderKey != 0ul)
+                s_ShaderMetadataById[shaderKey] = built;
 
-            if (s_HasReportedFailure && s_ReportedFailure.Equals(failure))
-                return;
-
-            s_HasReportedFailure = true;
-            s_ReportedFailure = failure;
-            Debug.LogError(
-                $"[VividRP] Virtual Shadow Map disabled for this frame. {FormatFailure(failure)} Conventional CSM remains active.",
-                failure.Caster);
+            return built;
         }
 
-        private sealed class RendererTracker : ObjectTracker<Renderer>
+        private static bool TryValidateMaterialWithMeta(
+            Material material,
+            Shader shader,
+            ShaderVsmMetadata meta,
+            out Shader unsupportedShader,
+            out string unsupportedPassName)
         {
-            internal RendererTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.SceneObjects)
+            unsupportedShader = null;
+            unsupportedPassName = string.Empty;
+
+            ShadowCasterPassInfo[] passes = meta.ShadowCasterPasses;
+            for (int i = 0; i < passes.Length; i++)
             {
+                ref readonly ShadowCasterPassInfo pass = ref passes[i];
+                if (!string.IsNullOrEmpty(pass.PassName)
+                    && !material.GetShaderPassEnabled(pass.PassName))
+                {
+                    continue;
+                }
+
+                if (pass.HasCapabilityTag && meta.HasCasterKeyword)
+                    continue;
+
+                unsupportedShader = shader;
+                unsupportedPassName = pass.PassName;
+                return false;
             }
 
-            public override void ProcessData(
-                List<Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (changed.Count > 0 || destroyedId.Length > 0)
-                    s_IsDirty = true;
-            }
+            return true;
         }
 
-        private sealed class TerrainTracker : ObjectTracker<Terrain>
+        private static int FindCompatibleShadowCasterPassIndexWithMeta(
+            Material material,
+            ShaderVsmMetadata meta)
         {
-            internal TerrainTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.SceneObjects)
+            if (!meta.HasCasterKeyword)
+                return -1;
+
+            ShadowCasterPassInfo[] passes = meta.ShadowCasterPasses;
+            for (int i = 0; i < passes.Length; i++)
             {
+                ref readonly ShadowCasterPassInfo pass = ref passes[i];
+                if (!pass.HasCapabilityTag)
+                    continue;
+
+                if (!string.IsNullOrEmpty(pass.PassName)
+                    && !material.GetShaderPassEnabled(pass.PassName))
+                {
+                    continue;
+                }
+
+                return pass.PassIndex;
             }
 
-            public override void ProcessData(
-                List<Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (changed.Count > 0 || destroyedId.Length > 0)
-                    s_IsDirty = true;
-            }
+            return -1;
         }
 
-        private sealed class MaterialTracker : ObjectTracker<Material>
+        private static int FindCompatiblePageCasterPassIndexWithMeta(
+            Material material,
+            ShaderVsmMetadata meta)
         {
-            internal MaterialTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.Default)
+            PageCasterPassInfo[] passes = meta.PageCasterPasses;
+            for (int i = 0; i < passes.Length; i++)
             {
-            }
+                ref readonly PageCasterPassInfo pass = ref passes[i];
+                if (!pass.HasPageCasterCapabilityTag)
+                    continue;
 
-            public override void ProcessData(
-                List<Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (destroyedId.Length > 0)
+                if (!string.IsNullOrEmpty(pass.PassName)
+                    && !material.GetShaderPassEnabled(pass.PassName))
                 {
-                    s_IsDirty = true;
-                    return;
+                    continue;
                 }
 
-                for (int changedIndex = 0;
-                     changedIndex < changed.Count;
-                     changedIndex++)
-                {
-                    if (changed[changedIndex] is Material material
-                        && s_TrackedCasterMaterials.Contains(material))
-                    {
-                        s_IsDirty = true;
-                        return;
-                    }
-                }
-            }
-        }
-
-        private sealed class ShaderTracker : ObjectTracker<Shader>
-        {
-            internal ShaderTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.Assets)
-            {
+                return pass.PassIndex;
             }
 
-            public override void ProcessData(
-                List<Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (destroyedId.Length > 0)
-                {
-                    s_IsDirty = true;
-                    return;
-                }
-
-                for (int changedIndex = 0;
-                     changedIndex < changed.Count;
-                     changedIndex++)
-                {
-                    if (changed[changedIndex] is not Shader shader)
-                        continue;
-
-                    foreach (Material material in s_TrackedCasterMaterials)
-                    {
-                        if (material != null && material.shader == shader)
-                        {
-                            s_IsDirty = true;
-                            return;
-                        }
-                    }
-                }
-            }
+            return -1;
         }
     }
 }

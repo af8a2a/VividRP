@@ -6,6 +6,7 @@ using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.RendererUtils;
 using VividRP.Runtime.GPUDriven;
+using VividRP.Runtime.GPUDriven.ObjectDispatching;
 using VividRP.Runtime.SubSystem.Decal;
 
 namespace VividRP.Runtime
@@ -140,6 +141,7 @@ namespace VividRP.Runtime
                 Application.isPlaying,
                 Time.frameCount,
                 ref m_EditModePipelineFrameIndex);
+            ObjectDispatcherService.BeginPipelineFrame(frameIndex);
             VirtualTextureSystem.BeginFrame(frameIndex, cameras);
             try
             {
@@ -151,6 +153,7 @@ namespace VividRP.Runtime
             finally
             {
                 VirtualTextureSystem.AbortFrameIfActive();
+                ObjectDispatcherService.EndPipelineFrame();
             }
 
             using (s_EndFrameMarker.Auto())
@@ -253,6 +256,9 @@ namespace VividRP.Runtime
             using (s_BeginCameraRenderingMarker.Auto())
             {
                 DispatchBeginCameraRendering(context, camera);
+                if (camera.cameraType != CameraType.Preview)
+                    ObjectDispatcherService.SyncPipelineFrame(frameIndex);
+
                 // Schedule after beginCameraRendering callbacks so their final camera
                 // and authoring changes are captured, while Unity culling can overlap
                 // the PrimitiveScene Burst jobs below.
@@ -384,6 +390,10 @@ namespace VividRP.Runtime
                 }
 
                 cmdBuffer.Clear();
+
+                // RenderGraph owns the profiling scope across graphics submissions. An implicit
+                // named-buffer scope would close around it whenever an async pass flushes the buffer.
+                cmdBuffer.name = string.Empty;
 
                 RenderGraphParameters renderGraphParams;
                 using (s_RenderGraphParametersMarker.Auto())

@@ -5,6 +5,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.ObjectDispatching;
+using VividRP.Runtime.VirtualShadowMap;
 using Object = UnityEngine.Object;
 
 namespace VividRP.Runtime.RenderPass.Core
@@ -850,35 +851,30 @@ namespace VividRP.Runtime.RenderPass.Core
             }
         }
 
-        private sealed class RendererObjectTracker : ObjectTracker<Renderer>
+        private sealed class PathTracingRendererObserver : IUnityRendererChangeObserver
         {
-            internal RendererObjectTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.SceneObjects)
+            public void OnRendererEntityChanges(
+                NativeArray<EntityId> changedIds,
+                NativeArray<EntityId> destroyedIds)
             {
-            }
-
-            public override void ProcessData(
-                List<Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                ProcessRendererChanges(changed, destroyedId);
+                ProcessRendererChanges(changedIds, destroyedIds);
             }
         }
 
         private static readonly List<Material> s_SharedMaterials = new();
         private static readonly List<Renderer> s_Renderers = new();
+        private static readonly List<EntityId> s_RendererIds = new();
         private static readonly Dictionary<EntityId, int>
             s_RendererIndices = new();
         private static readonly RendererComparer s_RendererComparer = new();
-        private static RendererObjectTracker s_RendererObjectTracker;
+        private static readonly PathTracingRendererObserver s_RendererObserver = new();
         private static bool s_RendererTrackingInitialized;
         private static bool s_RenderersNeedSort;
 
         internal static ulong Resolve()
         {
             EnsureRendererTracking();
-            ObjectDispatcherService.ProcessUpdates();
+            VividUnityCasterEcsModule.EnsureCompatibilityUpdated();
             PrepareTrackedRenderers();
             var database = VividMeshletRendererDatabase.instance;
             var hash = ReferencedPathTracingStableHash.OffsetBasis;
@@ -987,14 +983,9 @@ namespace VividRP.Runtime.RenderPass.Core
             RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetRendererTracking()
         {
-            if (s_RendererObjectTracker != null)
-            {
-                ObjectDispatcherService.UnregisterObjectTracker(
-                    s_RendererObjectTracker);
-            }
-
-            s_RendererObjectTracker = null;
+            VividUnityCasterEcsModule.UnregisterRendererChangeObserver(s_RendererObserver);
             s_Renderers.Clear();
+            s_RendererIds.Clear();
             s_RendererIndices.Clear();
             s_RendererTrackingInitialized = false;
             s_RenderersNeedSort = false;
@@ -1006,27 +997,39 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             s_RendererTrackingInitialized = true;
-            // Seed objects that existed before change tracking was enabled.
-            var renderers = Object.FindObjectsByType<Renderer>(
-                FindObjectsInactive.Include);
-            for (var index = 0; index < renderers.Length; index++)
-                AddOrUpdateRenderer(renderers[index]);
+            // Share VividUnityCasterEcsModule's MeshRenderer/SkinnedMeshRenderer channels
+            // instead of registering duplicate ObjectDispatcher subscribers, and bootstrap via
+            // native EntityId snapshots (zero Object.FindObjectsByType<Renderer>).
+            VividUnityCasterEcsModule.EnsureRegistered();
+            VividUnityCasterEcsModule.RegisterRendererChangeObserver(s_RendererObserver);
 
-            s_RendererObjectTracker = new RendererObjectTracker();
-            ObjectDispatcherService.RegisterObjectTracker(
-                s_RendererObjectTracker);
+            var seedIds = new NativeList<EntityId>(256, Allocator.Temp);
+            try
+            {
+                ObjectDispatcherService.CollectExistingSceneEntityIds(typeof(MeshRenderer), seedIds);
+                ObjectDispatcherService.CollectExistingSceneEntityIds(typeof(SkinnedMeshRenderer), seedIds);
+                for (var index = 0; index < seedIds.Length; index++)
+                {
+                    if (Resources.EntityIdToObject(seedIds[index]) is Renderer renderer)
+                        AddOrUpdateRenderer(renderer);
+                }
+            }
+            finally
+            {
+                seedIds.Dispose();
+            }
         }
 
         private static void ProcessRendererChanges(
-            List<Object> changed,
+            NativeArray<EntityId> changedIds,
             NativeArray<EntityId> destroyedIds)
         {
             for (var index = 0; index < destroyedIds.Length; index++)
                 RemoveRenderer(destroyedIds[index]);
 
-            for (var index = 0; index < changed.Count; index++)
+            for (var index = 0; index < changedIds.Length; index++)
             {
-                if (changed[index] is Renderer renderer)
+                if (Resources.EntityIdToObject(changedIds[index]) is Renderer renderer)
                     AddOrUpdateRenderer(renderer);
             }
         }
@@ -1047,11 +1050,13 @@ namespace VividRP.Runtime.RenderPass.Core
                 && existingIndex < s_Renderers.Count)
             {
                 s_Renderers[existingIndex] = renderer;
+                s_RendererIds[existingIndex] = entityId;
                 return;
             }
 
             s_RendererIndices[entityId] = s_Renderers.Count;
             s_Renderers.Add(renderer);
+            s_RendererIds.Add(entityId);
             s_RenderersNeedSort = true;
         }
 
@@ -1065,15 +1070,20 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
             }
 
+            s_RendererIndices.Remove(entityId);
+            if ((uint)rendererIndex >= (uint)s_Renderers.Count)
+                return;
+
             var lastIndex = s_Renderers.Count - 1;
             var lastRenderer = s_Renderers[lastIndex];
+            var lastId = s_RendererIds[lastIndex];
             s_Renderers[rendererIndex] = lastRenderer;
+            s_RendererIds[rendererIndex] = lastId;
             s_Renderers.RemoveAt(lastIndex);
-            s_RendererIndices.Remove(entityId);
-            if (rendererIndex != lastIndex && lastRenderer != null)
+            s_RendererIds.RemoveAt(lastIndex);
+            if (rendererIndex != lastIndex && !lastId.Equals(EntityId.None))
             {
-                s_RendererIndices[lastRenderer.GetEntityId()] =
-                    rendererIndex;
+                s_RendererIndices[lastId] = rendererIndex;
             }
 
             s_RenderersNeedSort = true;
@@ -1086,7 +1096,21 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (s_Renderers[index] != null)
                     continue;
 
-                s_Renderers.RemoveAt(index);
+                var removedId = s_RendererIds[index];
+                if (!removedId.Equals(EntityId.None))
+                    s_RendererIndices.Remove(removedId);
+
+                var lastIndex = s_Renderers.Count - 1;
+                if (index != lastIndex)
+                {
+                    s_Renderers[index] = s_Renderers[lastIndex];
+                    s_RendererIds[index] = s_RendererIds[lastIndex];
+                    if (!s_RendererIds[index].Equals(EntityId.None))
+                        s_RendererIndices[s_RendererIds[index]] = index;
+                }
+
+                s_Renderers.RemoveAt(lastIndex);
+                s_RendererIds.RemoveAt(lastIndex);
                 s_RenderersNeedSort = true;
             }
 
@@ -1094,13 +1118,16 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             s_Renderers.Sort(s_RendererComparer);
+            s_RendererIds.Clear();
             s_RendererIndices.Clear();
             for (var index = 0; index < s_Renderers.Count; index++)
             {
                 var renderer = s_Renderers[index];
-                if (renderer != null)
+                var id = renderer != null ? renderer.GetEntityId() : EntityId.None;
+                s_RendererIds.Add(id);
+                if (!id.Equals(EntityId.None))
                 {
-                    s_RendererIndices[renderer.GetEntityId()] = index;
+                    s_RendererIndices[id] = index;
                 }
             }
 

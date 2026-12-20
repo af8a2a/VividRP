@@ -6,6 +6,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.Bindless;
+using VividRP.Runtime.SceneECS;
 
 namespace VividRP.Runtime.SubSystem.Decal
 {
@@ -25,10 +26,12 @@ namespace VividRP.Runtime.SubSystem.Decal
 
         private struct StaticSlotRecord
         {
+            public EntityId UnityEntityId;
             public DecalProjector Projector;
             public uint Generation;
             public uint StableSequence;
             public bool Occupied;
+            public bool SeenInReconcile;
             public ulong LastTransformHash;
             public uint LastMaterialVersion;
             public ulong LastPropertyHash;
@@ -50,6 +53,11 @@ namespace VividRP.Runtime.SubSystem.Decal
         private readonly Stack<int> m_FreeStaticSlots;
         private readonly List<int> m_ActiveStaticSlotIndices;
         private readonly Dictionary<DecalProjector, int> m_ProjectorToSlot;
+        private readonly Dictionary<EntityId, int> m_EntityIdToSlot;
+        private VividDecalEcsModule m_EcsModule;
+        private int m_SyncedEcsWorldId;
+        private uint m_LastConsumedDecalEpoch;
+        private uint m_LastConsumedDecalRevision;
 
         private readonly List<MaterialSlotRecord> m_MaterialSlots;
         private readonly Dictionary<VividDecalMaterial, uint> m_AssetToMaterialSlot;
@@ -99,6 +107,7 @@ namespace VividRP.Runtime.SubSystem.Decal
 
             m_ActiveStaticSlotIndices = new List<int>(64);
             m_ProjectorToSlot = new Dictionary<DecalProjector, int>(64);
+            m_EntityIdToSlot = new Dictionary<EntityId, int>(64);
 
             m_MaterialSlots = new List<MaterialSlotRecord>(matCap);
             m_AssetToMaterialSlot = new Dictionary<VividDecalMaterial, uint>(64);
@@ -188,6 +197,19 @@ namespace VividRP.Runtime.SubSystem.Decal
         }
 
         public bool IsUsingBindless => m_LastUseBindless;
+
+        internal bool IsBoundToSceneEcs => m_EcsModule != null;
+
+        internal void BindSceneEcs(VividDecalEcsModule module)
+        {
+            if (m_IsDisposed || ReferenceEquals(m_EcsModule, module))
+                return;
+
+            m_EcsModule = module;
+            m_SyncedEcsWorldId = 0;
+            m_LastConsumedDecalEpoch = 0u;
+            m_LastConsumedDecalRevision = 0u;
+        }
 
         public VividDecalHandle RegisterProjector(DecalProjector projector)
         {
@@ -340,68 +362,76 @@ namespace VividRP.Runtime.SubSystem.Decal
             if (!effectiveBindless)
                 m_TextureArrayPool ??= new VividDecalTextureArrayPool();
 
-            // 1. Scan active static projectors for transform/property/material changes.
-            for (int i = m_ActiveStaticSlotIndices.Count - 1; i >= 0; --i)
+            // 1. Sync static DecalProjectors via SceneECS journal (0 managed polling in steady state)
+            //    or legacy direct scan when VividDecalScene is used standalone without SceneECS.
+            if (m_EcsModule != null)
             {
-                int slot = m_ActiveStaticSlotIndices[i];
-                ref StaticSlotRecord rec = ref m_StaticSlots[slot];
-                DecalProjector projector = rec.Projector;
-                if (projector == null)
+                SyncStaticProjectorsFromSceneEcs();
+            }
+            else
+            {
+                for (int i = m_ActiveStaticSlotIndices.Count - 1; i >= 0; --i)
                 {
-                    UnregisterProjectorBySlotIndex(slot, i);
-                    continue;
-                }
-
-                if (!projector.isActiveAndEnabled || !projector.TryCreateBoundProxyWorldData(out BoundProxyWorldData wd))
-                {
-                    if ((m_InstanceMirror[slot].flagsAndLayerMask & VividDecalInstanceGpuData.InstanceFlagActive) != 0u)
+                    int slot = m_ActiveStaticSlotIndices[i];
+                    ref StaticSlotRecord rec = ref m_StaticSlots[slot];
+                    DecalProjector projector = rec.Projector;
+                    if (projector == null)
                     {
-                        m_InstanceMirror[slot] = default;
+                        UnregisterProjectorBySlotIndex(slot, i);
+                        continue;
+                    }
+
+                    if (!projector.isActiveAndEnabled || !projector.TryCreateBoundProxyWorldData(out BoundProxyWorldData wd))
+                    {
+                        if ((m_InstanceMirror[slot].flagsAndLayerMask & VividDecalInstanceGpuData.InstanceFlagActive) != 0u)
+                        {
+                            m_InstanceMirror[slot] = default;
+                            MarkInstanceDirty(slot);
+                        }
+                        continue;
+                    }
+
+                    uint materialSlot;
+                    uint materialVersion;
+                    VividDecalMaterial asset = projector.Material;
+                    if (asset != null)
+                    {
+                        materialSlot = GetOrAllocateMaterialSlot(asset);
+                        materialVersion = asset.ContentVersion;
+                    }
+                    else
+                    {
+                        materialSlot = 0u;
+                        materialVersion = 0u;
+                    }
+
+                    ulong transformHash = ComputeTransformHash(in wd);
+                    ulong propertyHash = ComputeProjectorPropertyHash(projector, materialSlot);
+
+                    if (transformHash != rec.LastTransformHash
+                        || propertyHash != rec.LastPropertyHash
+                        || materialVersion != rec.LastMaterialVersion
+                        || m_ForceFullInstanceUpload)
+                    {
+                        rec.LastTransformHash = transformHash;
+                        rec.LastPropertyHash = propertyHash;
+                        rec.LastMaterialVersion = materialVersion;
+
+                        m_InstanceMirror[slot] = VividDecalInstanceGpuData.Build(
+                            wd.worldCenter,
+                            wd.worldRotation,
+                            wd.boxSize,
+                            materialSlot,
+                            projector.DrawOrder,
+                            rec.StableSequence,
+                            projector.TintColor,
+                            projector.Opacity,
+                            projector.DecalLayerMask,
+                            projector.OverrideLayerMask,
+                            isRuntimeRing: false);
+                        m_LifetimeMirror[slot] = VividDecalLifetimeGpuData.Infinite;
                         MarkInstanceDirty(slot);
                     }
-                    continue;
-                }
-
-                uint materialSlot;
-                uint materialVersion;
-                VividDecalMaterial asset = projector.Material;
-                if (asset != null)
-                {
-                    materialSlot = GetOrAllocateMaterialSlot(asset);
-                    materialVersion = asset.ContentVersion;
-                }
-                else
-                {
-                    materialSlot = 0u;
-                    materialVersion = 0u;
-                }
-
-                ulong transformHash = ComputeTransformHash(in wd);
-                ulong propertyHash = ComputeProjectorPropertyHash(projector, materialSlot);
-
-                if (transformHash != rec.LastTransformHash
-                    || propertyHash != rec.LastPropertyHash
-                    || materialVersion != rec.LastMaterialVersion
-                    || m_ForceFullInstanceUpload)
-                {
-                    rec.LastTransformHash = transformHash;
-                    rec.LastPropertyHash = propertyHash;
-                    rec.LastMaterialVersion = materialVersion;
-
-                    m_InstanceMirror[slot] = VividDecalInstanceGpuData.Build(
-                        wd.worldCenter,
-                        wd.worldRotation,
-                        wd.boxSize,
-                        materialSlot,
-                        projector.DrawOrder,
-                        rec.StableSequence,
-                        projector.TintColor,
-                        projector.Opacity,
-                        projector.DecalLayerMask,
-                        projector.OverrideLayerMask,
-                        isRuntimeRing: false);
-                    m_LifetimeMirror[slot] = VividDecalLifetimeGpuData.Infinite;
-                    MarkInstanceDirty(slot);
                 }
             }
 
@@ -483,6 +513,8 @@ namespace VividRP.Runtime.SubSystem.Decal
 
             m_ActiveStaticSlotIndices.Clear();
             m_ProjectorToSlot.Clear();
+            m_EntityIdToSlot.Clear();
+            m_EcsModule = null;
             m_MaterialSlots.Clear();
             m_AssetToMaterialSlot.Clear();
             m_FreeMaterialSlots.Clear();
@@ -669,6 +701,194 @@ namespace VividRP.Runtime.SubSystem.Decal
 
             m_MaterialDirtyFlags[slot] = true;
             m_DirtyMaterialSlots.Add(slot);
+        }
+
+        private void SyncStaticProjectorsFromSceneEcs()
+        {
+            m_EcsModule.EnsureSyncedForFrame();
+            SceneWorld world = m_EcsModule.BoundWorld;
+            if (world == null)
+                return;
+
+            SceneFrameChangeJournal journal = world.ChangeJournal;
+            bool worldChanged = world.WorldId != m_SyncedEcsWorldId;
+            SceneDomainSyncDecision decision = worldChanged
+                ? SceneDomainSyncDecision.FullReconcile
+                : journal.EvaluateDomainSync(
+                    SceneDomainMask.Decal,
+                    m_LastConsumedDecalEpoch,
+                    m_LastConsumedDecalRevision);
+
+            if (decision == SceneDomainSyncDecision.UpToDate)
+                return;
+
+            if (decision == SceneDomainSyncDecision.FullReconcile)
+            {
+                for (int i = 0; i < m_ActiveStaticSlotIndices.Count; ++i)
+                    m_StaticSlots[m_ActiveStaticSlotIndices[i]].SeenInReconcile = false;
+
+                SceneArchetype arch = m_EcsModule.ActiveArchetype;
+                if (arch.IsValid && arch.WorldId == world.WorldId)
+                {
+                    SceneArchetypeStorage storage = world.GetStorage(arch);
+                    int metaTypeIndex = SceneComponentType.Of<SceneObjectMeta>().TypeIndex;
+                    int wtTypeIndex = SceneComponentType.Of<SceneWorldTransform>().TypeIndex;
+                    int decalTypeIndex = SceneComponentType.Of<SceneDecalData>().TypeIndex;
+
+                    for (int c = 0; c < storage.Chunks.Count; ++c)
+                    {
+                        SceneChunkStorage chunk = storage.Chunks[c];
+                        for (int row = 0; row < chunk.Count; ++row)
+                        {
+                            SceneObjectMeta meta = chunk.Get<SceneObjectMeta>(row, metaTypeIndex);
+                            SceneWorldTransform wt = chunk.Get<SceneWorldTransform>(row, wtTypeIndex);
+                            SceneDecalData data = chunk.Get<SceneDecalData>(row, decalTypeIndex);
+                            UpsertStaticSlotFromEcs(meta.UnityEntityId, in wt, in data, markSeen: true);
+                        }
+                    }
+                }
+
+                for (int i = m_ActiveStaticSlotIndices.Count - 1; i >= 0; --i)
+                {
+                    int slot = m_ActiveStaticSlotIndices[i];
+                    if (!m_StaticSlots[slot].SeenInReconcile)
+                        RemoveStaticSlotByEntityId(m_StaticSlots[slot].UnityEntityId, slot, i);
+                }
+            }
+            else
+            {
+                NativeArray<SceneEntityChange> changes = journal.Changes;
+                if (changes.IsCreated)
+                {
+                    for (int i = 0; i < changes.Length; ++i)
+                    {
+                        SceneEntityChange change = changes[i];
+                        if ((change.DomainMask & SceneDomainMask.Decal) == 0)
+                            continue;
+
+                        EntityId entityId = change.UnityEntityId;
+                        if (entityId.Equals(EntityId.None))
+                            continue;
+
+                        SceneEntity liveEntity = SceneEntity.Invalid;
+                        bool alive = world.TryGetEntityByUnityId(entityId, out liveEntity) && world.Exists(liveEntity);
+                        if ((change.Flags & SceneEntityChangeFlags.Destroyed) != 0 || !alive)
+                        {
+                            if (m_EntityIdToSlot.TryGetValue(entityId, out int removedSlot))
+                                RemoveStaticSlotByEntityId(entityId, removedSlot, activeListIndex: -1);
+                            continue;
+                        }
+
+                        if (world.TryGetComponent(liveEntity, out SceneWorldTransform wt)
+                            && world.TryGetComponent(liveEntity, out SceneDecalData data))
+                        {
+                            UpsertStaticSlotFromEcs(entityId, in wt, in data, markSeen: false);
+                        }
+                    }
+                }
+            }
+
+            m_SyncedEcsWorldId = world.WorldId;
+            m_LastConsumedDecalEpoch = journal.GetDomainEpoch(SceneDomainMask.Decal);
+            m_LastConsumedDecalRevision = journal.GetDomainRevision(SceneDomainMask.Decal);
+        }
+
+        private void UpsertStaticSlotFromEcs(
+            EntityId entityId,
+            in SceneWorldTransform wt,
+            in SceneDecalData data,
+            bool markSeen)
+        {
+            if (entityId.Equals(EntityId.None))
+                return;
+
+            if (!m_EntityIdToSlot.TryGetValue(entityId, out int slot))
+            {
+                if (m_FreeStaticSlots.Count == 0)
+                    return;
+
+                slot = m_FreeStaticSlots.Pop();
+                uint generation = m_StaticSlots[slot].Generation + 1u;
+                if (generation == 0u)
+                    generation = 1u;
+
+                m_EcsModule.TryGetManagedProjector(entityId, out DecalProjector projector);
+                uint seq = AllocateStableSequence();
+                m_StaticSlots[slot] = new StaticSlotRecord
+                {
+                    UnityEntityId = entityId,
+                    Projector = projector,
+                    Generation = generation,
+                    StableSequence = seq,
+                    Occupied = true,
+                    SeenInReconcile = markSeen,
+                };
+                m_EntityIdToSlot[entityId] = slot;
+                if (projector != null)
+                    m_ProjectorToSlot[projector] = slot;
+                m_ActiveStaticSlotIndices.Add(slot);
+                if (slot > m_HighestActiveStaticSlot)
+                    m_HighestActiveStaticSlot = slot;
+            }
+            else if (markSeen)
+            {
+                m_StaticSlots[slot].SeenInReconcile = true;
+            }
+
+            ref StaticSlotRecord rec = ref m_StaticSlots[slot];
+            uint materialSlot = 0u;
+            if (!data.MaterialAssetId.Equals(EntityId.None)
+                && m_EcsModule.TryGetMaterialAsset(data.MaterialAssetId, out VividDecalMaterial asset)
+                && asset != null)
+            {
+                materialSlot = GetOrAllocateMaterialSlot(asset);
+            }
+
+            SceneDecalData.ExtractWorldPositionAndRotation(
+                in wt.LocalToWorld,
+                out float3 worldCenter,
+                out quaternion worldRotation);
+
+            m_InstanceMirror[slot] = VividDecalInstanceGpuData.Build(
+                worldCenter,
+                worldRotation,
+                data.BoxSize,
+                materialSlot,
+                data.DrawOrder,
+                rec.StableSequence,
+                new Color(data.TintColor.x, data.TintColor.y, data.TintColor.z, data.TintColor.w),
+                data.Opacity,
+                data.DecalLayerMask,
+                data.OverrideLayerMask != 0,
+                isRuntimeRing: false);
+            m_LifetimeMirror[slot] = VividDecalLifetimeGpuData.Infinite;
+            MarkInstanceDirty(slot);
+        }
+
+        private void RemoveStaticSlotByEntityId(EntityId entityId, int slot, int activeListIndex)
+        {
+            if (!entityId.Equals(EntityId.None))
+                m_EntityIdToSlot.Remove(entityId);
+
+            ref StaticSlotRecord rec = ref m_StaticSlots[slot];
+            if (rec.Projector != null)
+                m_ProjectorToSlot.Remove(rec.Projector);
+
+            if (activeListIndex >= 0 && activeListIndex < m_ActiveStaticSlotIndices.Count)
+                m_ActiveStaticSlotIndices.RemoveAt(activeListIndex);
+            else
+                RemoveActiveStaticSlotIndex(slot);
+
+            rec.UnityEntityId = EntityId.None;
+            rec.Projector = null;
+            rec.Occupied = false;
+            rec.SeenInReconcile = false;
+            m_FreeStaticSlots.Push(slot);
+            m_InstanceMirror[slot] = default;
+            m_LifetimeMirror[slot] = default;
+            MarkInstanceDirty(slot);
+            if (slot == m_HighestActiveStaticSlot)
+                RecomputeHighestActiveStaticSlot();
         }
 
         private void UnregisterProjectorBySlotIndex(int slot, int activeListIndex)

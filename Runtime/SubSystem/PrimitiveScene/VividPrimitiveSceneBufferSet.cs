@@ -324,7 +324,7 @@ namespace VividRP.Runtime.PrimitiveScene
             ref int batchCount,
             ref long totalScatterBytes,
             ref long totalScatterIndices)
-            where T : struct
+            where T : unmanaged
         {
             int stride = UnsafeUtility.SizeOf<T>();
             int requiredCount = Mathf.Max(1, table.Count);
@@ -537,7 +537,7 @@ namespace VividRP.Runtime.PrimitiveScene
             VividPrimitiveGpuTable<T> table,
             ref int uploadRangeCount,
             ref long uploadByteCount)
-            where T : struct
+            where T : unmanaged
         {
             int stride = UnsafeUtility.SizeOf<T>();
             table.CollectDirtyRanges(m_DirtyRanges);
@@ -751,7 +751,7 @@ namespace VividRP.Runtime.PrimitiveScene
         }
 
         private static bool NeedsTableUpload<T>(GraphicsBuffer buffer, VividPrimitiveGpuTable<T> table)
-            where T : struct
+            where T : unmanaged
         {
             int stride = UnsafeUtility.SizeOf<T>();
             int requiredCount = Mathf.Max(1, table.Count);

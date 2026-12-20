@@ -19,7 +19,7 @@ namespace VividRP.Runtime.PrimitiveScene
     }
 
     internal sealed class VividPrimitiveGpuTable<T>
-        where T : struct
+        where T : unmanaged
     {
         private const int TargetDirtyPageBytes = 4 * 1024;
 
@@ -63,13 +63,15 @@ namespace VividRP.Runtime.PrimitiveScene
             MarkDirty(index, 1);
         }
 
-        internal bool SetIfChanged(int index, in T value)
+        internal unsafe bool SetIfChanged(int index, in T value)
         {
             EnsureCount(index + 1);
-            if (EqualityComparer<T>.Default.Equals(m_Data[index], value))
+            T existing = m_Data[index];
+            T next = value;
+            if (UnsafeUtility.MemCmp(&existing, &next, UnsafeUtility.SizeOf<T>()) == 0)
                 return false;
 
-            m_Data[index] = value;
+            m_Data[index] = next;
             MarkDirty(index, 1);
             return true;
         }

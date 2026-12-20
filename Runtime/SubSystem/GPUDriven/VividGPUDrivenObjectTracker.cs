@@ -1,54 +1,49 @@
 using System;
-using System.Collections.Generic;
 using Unity.Collections;
 using UnityEngine;
 using VividRP.Runtime.GPUDriven.Bindless;
 using VividRP.Runtime.GPUDriven.ObjectDispatching;
-using Object = UnityEngine.Object;
 
 namespace VividRP.Runtime.GPUDriven
 {
-    internal sealed class VividGPUDrivenObjectTracker : IDisposable
+    internal sealed class VividGPUDrivenObjectTracker : IDisposable, IAssetRevisionListener
     {
-        private readonly TextureTracker m_TextureTracker;
+        private readonly BindlessTextureContainer m_BindlessTextureContainer;
+        private bool m_IsDisposed;
 
         public VividGPUDrivenObjectTracker(BindlessTextureContainer bindlessTextureContainer)
         {
-            if (bindlessTextureContainer == null)
-            {
-                throw new ArgumentNullException(nameof(bindlessTextureContainer));
-            }
+            m_BindlessTextureContainer = bindlessTextureContainer
+                ?? throw new ArgumentNullException(nameof(bindlessTextureContainer));
 
-            m_TextureTracker = new TextureTracker(
-                bindlessTextureContainer,
-                ObjectDispatcherService.TypeTrackingFlags.Assets
-            );
-
-            ObjectDispatcherService.RegisterObjectTracker(m_TextureTracker);
+            // Unity 7 ObjectDispatcher type tracking matches exact concrete types (no subclass
+            // inheritance), so subscribe to concrete Texture subtypes via shared AssetRevisionBus.
+            AssetRevisionBus.Subscribe(VividTrackedAssetKind.Texture2D, this);
+            AssetRevisionBus.Subscribe(VividTrackedAssetKind.Texture3D, this);
         }
 
         public void Dispose()
         {
-            ObjectDispatcherService.UnregisterObjectTracker(m_TextureTracker);
+            if (m_IsDisposed)
+                return;
+
+            m_IsDisposed = true;
+            AssetRevisionBus.Unsubscribe(VividTrackedAssetKind.Texture2D, this);
+            AssetRevisionBus.Unsubscribe(VividTrackedAssetKind.Texture3D, this);
         }
 
-        private sealed class TextureTracker : ObjectTracker<Texture>
+        public void OnAssetChanges(
+            VividTrackedAssetKind kind,
+            NativeArray<EntityId> changedIds,
+            NativeArray<EntityId> destroyedIds)
         {
-            private readonly BindlessTextureContainer m_BindlessTextureContainer;
+            if (m_IsDisposed)
+                return;
 
-            public TextureTracker(
-                BindlessTextureContainer bindlessTextureContainer,
-                ObjectDispatcherService.TypeTrackingFlags trackingFlags)
-                : base(trackingFlags)
-            {
-                m_BindlessTextureContainer = bindlessTextureContainer ?? throw new ArgumentNullException(nameof(bindlessTextureContainer));
-            }
-
-            public override void ProcessData(List<Object> changed, NativeArray<EntityId> changedId, NativeArray<EntityId> destroyedId)
-            {
-                m_BindlessTextureContainer.AddPotentialDirtyTextureRange(changedId, changed);
-                m_BindlessTextureContainer.AddPotentialDestroyedDirtyTextureRange(destroyedId);
-            }
+            if (changedIds.Length > 0)
+                m_BindlessTextureContainer.AddPotentialDirtyTextureIdRange(changedIds);
+            if (destroyedIds.Length > 0)
+                m_BindlessTextureContainer.AddPotentialDestroyedDirtyTextureRange(destroyedIds);
         }
     }
 }

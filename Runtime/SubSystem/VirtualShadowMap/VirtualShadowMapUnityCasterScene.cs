@@ -3,11 +3,12 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Unity.Collections;
 using Unity.Mathematics;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven;
-using VividRP.Runtime.GPUDriven.ObjectDispatching;
 using VividRP.Runtime.PrimitiveScene;
+using VividRP.Runtime.SceneECS;
 
 namespace VividRP.Runtime.VirtualShadowMap
 {
@@ -86,6 +87,7 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         private NativeList<VSMUnityRigidInstanceData> m_Instances;
         private NativeList<VSMUnityRigidBatchMeshInfo> m_BatchMeshInfos;
+        private NativeList<EntityId> m_InstanceUnityIds;
         private VSMUnityRigidBatchDesc[] m_Batches = new VSMUnityRigidBatchDesc[16];
         private int m_BatchCount;
         private Renderer[] m_InstanceRenderers = new Renderer[64];
@@ -108,6 +110,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_Instances = new NativeList<VSMUnityRigidInstanceData>(64, Allocator.Persistent);
             if (!m_BatchMeshInfos.IsCreated)
                 m_BatchMeshInfos = new NativeList<VSMUnityRigidBatchMeshInfo>(16, Allocator.Persistent);
+            if (!m_InstanceUnityIds.IsCreated)
+                m_InstanceUnityIds = new NativeList<EntityId>(64, Allocator.Persistent);
         }
 
         internal void Clear()
@@ -115,6 +119,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             EnsureCreated();
             m_Instances.Clear();
             m_BatchMeshInfos.Clear();
+            m_InstanceUnityIds.Clear();
             if (m_BatchCount > 0)
                 Array.Clear(m_Batches, 0, m_BatchCount);
             m_BatchCount = 0;
@@ -133,50 +138,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         {
             EnsureCreated();
             float clampedWpo = Mathf.Max(wpoPadding, 0.0f);
-            ulong meshId = EntityId.ToULong(mesh.GetEntityId());
-            ulong materialId = customMaterial != null ? EntityId.ToULong(customMaterial.GetEntityId()) : 0ul;
-            int resolvedPass = customMaterial != null ? customPassIndex : 0;
-            var key = new BatchKey(meshId, subMeshIndex, cullMode, materialId, resolvedPass, 0ul);
-            if (!m_BatchLookup.TryGetValue(key, out int batchIndex))
-            {
-                batchIndex = m_BatchCount++;
-                if (m_Batches.Length < m_BatchCount)
-                    Array.Resize(ref m_Batches, Mathf.NextPowerOfTwo(m_BatchCount));
-                uint indexCount = mesh.GetIndexCount(subMeshIndex);
-                uint startIndex = mesh.GetIndexStart(subMeshIndex);
-                int baseVertex = (int)mesh.GetBaseVertex(subMeshIndex);
-                m_Batches[batchIndex] = new VSMUnityRigidBatchDesc
-                {
-                    Mesh = mesh,
-                    SubMeshIndex = subMeshIndex,
-                    CullMode = cullMode,
-                    CustomMaterial = customMaterial,
-                    CustomPassIndex = resolvedPass,
-                    TerrainRef = null,
-                    IndexCount = indexCount,
-                    StartIndex = startIndex,
-                    BaseVertex = baseVertex,
-                    WpoPadding = clampedWpo,
-                };
-                m_BatchMeshInfos.Add(new VSMUnityRigidBatchMeshInfo
-                {
-                    IndexCountPerInstance = indexCount,
-                    StartIndexLocation = startIndex,
-                    BaseVertexLocation = baseVertex,
-                    Reserved = math.asuint(clampedWpo),
-                });
-                m_BatchLookup.Add(key, batchIndex);
-            }
+            int batchIndex = GetOrCreateBatch(mesh, subMeshIndex, cullMode, customMaterial, customPassIndex, clampedWpo);
 
             int instIdx = m_Instances.Length;
-            if (m_InstanceRenderers.Length <= instIdx)
-            {
-                int newLen = Mathf.NextPowerOfTwo(instIdx + 1);
-                Array.Resize(ref m_InstanceRenderers, newLen);
-                Array.Resize(ref m_InstanceWpoPadding, newLen);
-            }
+            EnsureInstanceBackingCapacity(instIdx + 1);
             m_InstanceRenderers[instIdx] = renderer;
             m_InstanceWpoPadding[instIdx] = clampedWpo;
+            m_InstanceUnityIds.Add(renderer != null ? renderer.GetEntityId() : EntityId.None);
 
             Bounds localBounds = mesh.bounds;
             Bounds worldBounds = renderer.bounds;
@@ -199,6 +167,57 @@ namespace VividRP.Runtime.VirtualShadowMap
                     worldBounds.center.y,
                     worldBounds.center.z,
                     worldBounds.extents.magnitude + clampedWpo),
+            });
+        }
+
+        /// <summary>
+        /// Zero-managed-read ECS overload consuming SceneWorld value-type transform and bounds directly.
+        /// </summary>
+        internal void AddInstanceFromEcs(
+            EntityId unityId,
+            Renderer renderer,
+            in SceneWorldTransform worldTransform,
+            in SceneLocalBounds localBounds,
+            in SceneWorldBounds worldBounds,
+            Mesh mesh,
+            int subMeshIndex,
+            int cullMode,
+            int layer,
+            Material customMaterial = null,
+            int customPassIndex = 0,
+            float wpoPadding = 0.0f)
+        {
+            EnsureCreated();
+            float clampedWpo = Mathf.Max(wpoPadding, 0.0f);
+            int batchIndex = GetOrCreateBatch(mesh, subMeshIndex, cullMode, customMaterial, customPassIndex, clampedWpo);
+
+            int instIdx = m_Instances.Length;
+            EnsureInstanceBackingCapacity(instIdx + 1);
+            m_InstanceRenderers[instIdx] = renderer;
+            m_InstanceWpoPadding[instIdx] = clampedWpo;
+            m_InstanceUnityIds.Add(unityId);
+
+            float3 wbCenter = (worldBounds.Min + worldBounds.Max) * 0.5f;
+            float3 wbExtents = math.max((worldBounds.Max - worldBounds.Min) * 0.5f, float3.zero);
+            uint layerMaskBit = (uint)layer < 32u ? (1u << layer) : 0u;
+            m_Instances.Add(new VSMUnityRigidInstanceData
+            {
+                ObjectToWorld = ToMatrix4x4(in worldTransform.LocalToWorld),
+                LocalBoundsCenterAndLayer = new Vector4(
+                    localBounds.Center.x,
+                    localBounds.Center.y,
+                    localBounds.Center.z,
+                    math.asfloat(layerMaskBit)),
+                LocalBoundsExtentAndBatch = new Vector4(
+                    localBounds.Extents.x,
+                    localBounds.Extents.y,
+                    localBounds.Extents.z,
+                    math.asfloat((uint)batchIndex)),
+                WorldSphere = new Vector4(
+                    wbCenter.x,
+                    wbCenter.y,
+                    wbCenter.z,
+                    math.length(wbExtents)),
             });
         }
 
@@ -299,14 +318,10 @@ namespace VividRP.Runtime.VirtualShadowMap
                     float sizeY = Mathf.Max(maxY - minY, 0.1f);
 
                     int instIdx = m_Instances.Length;
-                    if (m_InstanceRenderers.Length <= instIdx)
-                    {
-                        int newLen = Mathf.NextPowerOfTwo(instIdx + 1);
-                        Array.Resize(ref m_InstanceRenderers, newLen);
-                        Array.Resize(ref m_InstanceWpoPadding, newLen);
-                    }
+                    EnsureInstanceBackingCapacity(instIdx + 1);
                     m_InstanceRenderers[instIdx] = null;
                     m_InstanceWpoPadding[instIdx] = 0.0f;
+                    m_InstanceUnityIds.Add(EntityId.None);
 
                     Vector3 originWS = new Vector3(worldX0, minY, worldZ0);
                     Vector3 chunkSizeWS = new Vector3(sizeX, sizeY, sizeZ);
@@ -330,35 +345,145 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_Revision++;
         }
 
-        // Zero-GC in-place transform refresh for moving dynamic rigid/WPO instances.
-        internal void RefreshTransformsInPlace()
+        // O(1) per-entity in-place transform refresh reading unmanaged SceneWorld components directly
+        // without scanning untouched stationary WPO foliage instances in the same dynamic indirect layer.
+        internal void UpdateInstanceRangeFromEcs(
+            int startIndex,
+            int count,
+            in SceneWorldTransform wt,
+            in SceneWorldBounds wb)
+        {
+            if (!m_Instances.IsCreated || startIndex < 0 || count <= 0)
+                return;
+
+            int end = math.min(startIndex + count, m_Instances.Length);
+            Matrix4x4 o2w = ToMatrix4x4(in wt.LocalToWorld);
+            float3 center = (wb.Min + wb.Max) * 0.5f;
+            float3 extents = math.max((wb.Max - wb.Min) * 0.5f, float3.zero);
+            var worldSphere = new Vector4(center.x, center.y, center.z, math.length(extents));
+            for (int i = startIndex; i < end; i++)
+            {
+                VSMUnityRigidInstanceData data = m_Instances[i];
+                data.ObjectToWorld = o2w;
+                data.WorldSphere = worldSphere;
+                m_Instances[i] = data;
+            }
+        }
+
+        // Zero-GC in-place transform refresh reading unmanaged SceneWorld components directly
+        // (zero managed Renderer.localToWorldMatrix / Renderer.bounds calls).
+        internal void RefreshTransformsInPlace(SceneWorld world = null)
         {
             if (!m_Instances.IsCreated || m_Instances.Length == 0)
                 return;
 
             for (int i = 0; i < m_Instances.Length; i++)
             {
+                if (world != null && m_InstanceUnityIds.IsCreated)
+                {
+                    EntityId unityId = m_InstanceUnityIds[i];
+                    if (!unityId.Equals(EntityId.None)
+                        && world.TryGetEntityByUnityId(unityId, out SceneEntity entity)
+                        && world.TryGetComponent(entity, out SceneWorldTransform wt)
+                        && world.TryGetComponent(entity, out SceneWorldBounds wb))
+                    {
+                        VSMUnityRigidInstanceData data = m_Instances[i];
+                        data.ObjectToWorld = ToMatrix4x4(in wt.LocalToWorld);
+                        float3 center = (wb.Min + wb.Max) * 0.5f;
+                        float3 extents = math.max((wb.Max - wb.Min) * 0.5f, float3.zero);
+                        data.WorldSphere = new Vector4(center.x, center.y, center.z, math.length(extents));
+                        m_Instances[i] = data;
+                        continue;
+                    }
+                }
+
                 Renderer r = m_InstanceRenderers[i];
                 if (r == null)
                     continue;
-                VSMUnityRigidInstanceData data = m_Instances[i];
-                data.ObjectToWorld = r.localToWorldMatrix;
+                VSMUnityRigidInstanceData legacyData = m_Instances[i];
+                legacyData.ObjectToWorld = r.localToWorldMatrix;
                 Bounds worldBounds = r.bounds;
                 float wpoPad = i < m_InstanceWpoPadding.Length ? m_InstanceWpoPadding[i] : 0.0f;
-                data.WorldSphere = new Vector4(
+                legacyData.WorldSphere = new Vector4(
                     worldBounds.center.x,
                     worldBounds.center.y,
                     worldBounds.center.z,
                     worldBounds.extents.magnitude + wpoPad);
-                m_Instances[i] = data;
+                m_Instances[i] = legacyData;
             }
             m_Revision++;
+        }
+
+        private int GetOrCreateBatch(
+            Mesh mesh,
+            int subMeshIndex,
+            int cullMode,
+            Material customMaterial,
+            int customPassIndex,
+            float clampedWpo)
+        {
+            ulong meshId = EntityId.ToULong(mesh.GetEntityId());
+            ulong materialId = customMaterial != null ? EntityId.ToULong(customMaterial.GetEntityId()) : 0ul;
+            int resolvedPass = customMaterial != null ? customPassIndex : 0;
+            var key = new BatchKey(meshId, subMeshIndex, cullMode, materialId, resolvedPass, 0ul);
+            if (m_BatchLookup.TryGetValue(key, out int batchIndex))
+                return batchIndex;
+
+            batchIndex = m_BatchCount++;
+            if (m_Batches.Length < m_BatchCount)
+                Array.Resize(ref m_Batches, Mathf.NextPowerOfTwo(m_BatchCount));
+            uint indexCount = mesh.GetIndexCount(subMeshIndex);
+            uint startIndex = mesh.GetIndexStart(subMeshIndex);
+            int baseVertex = (int)mesh.GetBaseVertex(subMeshIndex);
+            m_Batches[batchIndex] = new VSMUnityRigidBatchDesc
+            {
+                Mesh = mesh,
+                SubMeshIndex = subMeshIndex,
+                CullMode = cullMode,
+                CustomMaterial = customMaterial,
+                CustomPassIndex = resolvedPass,
+                TerrainRef = null,
+                IndexCount = indexCount,
+                StartIndex = startIndex,
+                BaseVertex = baseVertex,
+                WpoPadding = clampedWpo,
+            };
+            m_BatchMeshInfos.Add(new VSMUnityRigidBatchMeshInfo
+            {
+                IndexCountPerInstance = indexCount,
+                StartIndexLocation = startIndex,
+                BaseVertexLocation = baseVertex,
+                Reserved = math.asuint(clampedWpo),
+            });
+            m_BatchLookup.Add(key, batchIndex);
+            return batchIndex;
+        }
+
+        private void EnsureInstanceBackingCapacity(int required)
+        {
+            if (m_InstanceRenderers.Length < required)
+            {
+                int newLen = Mathf.NextPowerOfTwo(required);
+                Array.Resize(ref m_InstanceRenderers, newLen);
+                Array.Resize(ref m_InstanceWpoPadding, newLen);
+            }
+        }
+
+        private static Matrix4x4 ToMatrix4x4(in float4x4 m)
+        {
+            Matrix4x4 result = default;
+            result.m00 = m.c0.x; result.m01 = m.c1.x; result.m02 = m.c2.x; result.m03 = m.c3.x;
+            result.m10 = m.c0.y; result.m11 = m.c1.y; result.m12 = m.c2.y; result.m13 = m.c3.y;
+            result.m20 = m.c0.z; result.m21 = m.c1.z; result.m22 = m.c2.z; result.m23 = m.c3.z;
+            result.m30 = m.c0.w; result.m31 = m.c1.w; result.m32 = m.c2.w; result.m33 = m.c3.w;
+            return result;
         }
 
         public void Dispose()
         {
             if (m_Instances.IsCreated) m_Instances.Dispose();
             if (m_BatchMeshInfos.IsCreated) m_BatchMeshInfos.Dispose();
+            if (m_InstanceUnityIds.IsCreated) m_InstanceUnityIds.Dispose();
             if (m_BatchCount > 0)
                 Array.Clear(m_Batches, 0, m_BatchCount);
             Array.Clear(m_InstanceRenderers, 0, m_InstanceRenderers.Length);
@@ -367,12 +492,11 @@ namespace VividRP.Runtime.VirtualShadowMap
         }
     }
 
-    // Phase 2 & 3: Zero-GC incremental scene manager for traditional Unity shadow casters
-    // (MeshRenderer / SkinnedMeshRenderer). Separates stationary rigid MeshRenderers
-    // into Static layer (Slice 1, 0 draw calls in steady state) and moving / deformable
-    // renderers into Dynamic layer (Slice 0), emitting exact per-object invalidation bounds
-    // for both Directional Clipmaps and Local VSM pools, and packing opaque rigid MeshRenderers
-    // into GPU indirect 4x4 page-window batches (Phase 3).
+    // Phase 2C: Zero-GC SceneECS consumer for traditional Unity shadow casters
+    // (MeshRenderer / SkinnedMeshRenderer / Terrain). Consumes SceneFrameChangeJournal and
+    // SceneWorld unmanaged components (driven by VividUnityCasterEcsModule + Burst Transform Fast Path),
+    // eliminating per-frame static caster managed polling while maintaining Static/Dynamic layers,
+    // exact per-object invalidation bounds, and GPU indirect 4x4 page-window batches.
     internal sealed class VirtualShadowMapUnityCasterScene : IDisposable
     {
         internal const uint LocalInvalidationStaticBit = 1u << 0;
@@ -380,9 +504,19 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal const int StationarySettleFrames = 2;
         internal const int ColdStaticWarmupFrames = 2;
 
+        private static readonly ProfilerMarker s_BeginFrameMarker =
+            new("VividRP.VSM.UnityCasterScene.BeginFrameUpdate");
+        private static readonly ProfilerMarker s_IncrementalSyncMarker =
+            new("VividRP.VSM.UnityCasterScene.IncrementalJournalSync");
+        private static readonly ProfilerMarker s_FullReconcileMarker =
+            new("VividRP.VSM.UnityCasterScene.FullReconcile");
+        private static readonly ProfilerMarker s_RebuildEntriesMarker =
+            new("VividRP.VSM.UnityCasterScene.RebuildLayerEntries");
+
         private struct TrackedCaster
         {
-            public ulong EntityId;
+            public EntityId UnityEntityId;
+            public ulong EntityIdKey;
             public Renderer Renderer;
             public Bounds PreviousBounds;
             public Bounds CurrentBounds;
@@ -391,17 +525,20 @@ namespace VividRP.Runtime.VirtualShadowMap
             public bool IsRigidConservative;
             public bool IsDeformable;
             public bool IsStaticLayer;
-            public bool MovedThisFrame;
+            public bool HasPropertyBlock;
             public bool SeenInSync;
             public bool InvalidatedThisFrame;
-            public int FramesSinceMove;
             public int EntryStart;
             public int EntryCount;
+            public int DynamicIndirectStart;
+            public int DynamicIndirectCount;
+            public int PersistentDeformableSlot;
         }
 
         private struct TrackedTerrain
         {
-            public ulong EntityId;
+            public EntityId UnityEntityId;
+            public ulong EntityIdKey;
             public Terrain Terrain;
             public Bounds PreviousBounds;
             public Bounds CurrentBounds;
@@ -421,26 +558,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             public bool Initialized;
         }
 
-        private sealed class MeshRendererTransformTracker : TransformTracker<MeshRenderer>
-        {
-            private readonly VirtualShadowMapUnityCasterScene m_Owner;
-            public MeshRendererTransformTracker(VirtualShadowMapUnityCasterScene owner) => m_Owner = owner;
-            public override void ProcessTransformData(NativeArray<EntityId> transformedIds)
-                => m_Owner.OnTransformsChanged(transformedIds);
-        }
-
-        private sealed class SkinnedMeshTransformTracker : TransformTracker<SkinnedMeshRenderer>
-        {
-            private readonly VirtualShadowMapUnityCasterScene m_Owner;
-            public SkinnedMeshTransformTracker(VirtualShadowMapUnityCasterScene owner) => m_Owner = owner;
-            public override void ProcessTransformData(NativeArray<EntityId> transformedIds)
-                => m_Owner.OnTransformsChanged(transformedIds);
-        }
-
         private TrackedCaster[] m_Casters = new TrackedCaster[64];
         private int m_CasterCount;
         private readonly Dictionary<ulong, int> m_EntityToSlot = new(64);
-        private readonly List<ulong> m_PendingMovedIds = new(32);
 
         private TrackedTerrain[] m_Terrains = new TrackedTerrain[4];
         private int m_TerrainCount;
@@ -452,6 +572,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         private readonly List<ulong> m_PendingRemovedExternalIds = new(16);
         private VividPrimitiveScene m_LastSyncedPrimitiveScene;
         private uint m_LastSyncedPrimitiveSceneToken;
+        private bool m_HasDirtyExternalSources;
 
         private static readonly int CullPropertyId = Shader.PropertyToID("_Cull");
         private static readonly int DoubleSidedEnablePropertyId = Shader.PropertyToID("_DoubleSidedEnable");
@@ -471,19 +592,27 @@ namespace VividRP.Runtime.VirtualShadowMap
         private readonly VSMUnityRigidIndirectLayerData m_DynamicIndirectLayer = new();
 
         private NativeList<VividStaticShadowInvalidationBounds> m_StaticInvalidationBounds;
-        private NativeList<VividStaticShadowInvalidationBounds> m_DynamicInvalidationBounds;
-        private NativeList<VividStaticShadowInvalidationBounds> m_LocalInvalidationBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_DeltaDynamicInvalidationBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_DeltaLocalInvalidationBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_PersistentDeformableDynamicBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_PersistentDeformableLocalBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_CombinedDynamicInvalidationBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_CombinedLocalInvalidationBounds;
 
         private CameraSteadyState[] m_CameraStates = new CameraSteadyState[4];
         private int m_CameraStateCount;
 
-        private MeshRendererTransformTracker m_MeshTransformTracker;
-        private SkinnedMeshTransformTracker m_SkinnedTransformTracker;
-        private bool m_TrackingRegistered;
+        private int m_SyncedWorldId;
+        private uint m_LastConsumedDomainEpoch;
+        private uint m_LastConsumedDomainRevision;
         private uint m_LastSyncedValidationRevision = uint.MaxValue;
         private uint m_StaticSceneRevision = 1u;
+        private uint m_PersistentDeformableBoundsRevision = 1u;
         private bool m_EntryListsDirty = true;
         private bool m_DynamicTransformsDirty;
+        private bool m_PersistentDeformableBoundsDirty = true;
+        private bool m_CombinedDynamicInvalidationDirty;
+        private bool m_CombinedLocalInvalidationDirty;
         private bool m_HasTrulyUnboundedCasters;
         private bool m_HasTerrainCasters;
 
@@ -504,195 +633,182 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal bool HasTerrainCasters => m_HasTerrainCasters;
         internal NativeArray<VividStaticShadowInvalidationBounds> StaticInvalidationBounds =>
             m_StaticInvalidationBounds.IsCreated ? m_StaticInvalidationBounds.AsArray() : default;
-        internal NativeArray<VividStaticShadowInvalidationBounds> DynamicInvalidationBounds =>
-            m_DynamicInvalidationBounds.IsCreated ? m_DynamicInvalidationBounds.AsArray() : default;
-        internal NativeArray<VividStaticShadowInvalidationBounds> LocalInvalidationBounds =>
-            m_LocalInvalidationBounds.IsCreated ? m_LocalInvalidationBounds.AsArray() : default;
+        internal NativeArray<VividStaticShadowInvalidationBounds> DynamicInvalidationBounds
+        {
+            get
+            {
+                int deltaLen = m_DeltaDynamicInvalidationBounds.IsCreated ? m_DeltaDynamicInvalidationBounds.Length : 0;
+                int persistLen = m_PersistentDeformableDynamicBounds.IsCreated ? m_PersistentDeformableDynamicBounds.Length : 0;
+                if (deltaLen == 0)
+                    return persistLen > 0 ? m_PersistentDeformableDynamicBounds.AsArray() : default;
+                if (persistLen == 0)
+                    return m_DeltaDynamicInvalidationBounds.AsArray();
+
+                if (m_CombinedDynamicInvalidationDirty)
+                {
+                    if (!m_CombinedDynamicInvalidationBounds.IsCreated)
+                        m_CombinedDynamicInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(deltaLen + persistLen, Allocator.Persistent);
+                    m_CombinedDynamicInvalidationBounds.Clear();
+                    m_CombinedDynamicInvalidationBounds.AddRange(m_PersistentDeformableDynamicBounds.AsArray());
+                    m_CombinedDynamicInvalidationBounds.AddRange(m_DeltaDynamicInvalidationBounds.AsArray());
+                    m_CombinedDynamicInvalidationDirty = false;
+                }
+
+                return m_CombinedDynamicInvalidationBounds.AsArray();
+            }
+        }
+        internal NativeArray<VividStaticShadowInvalidationBounds> LocalInvalidationBounds
+        {
+            get
+            {
+                int deltaLen = m_DeltaLocalInvalidationBounds.IsCreated ? m_DeltaLocalInvalidationBounds.Length : 0;
+                int persistLen = m_PersistentDeformableLocalBounds.IsCreated ? m_PersistentDeformableLocalBounds.Length : 0;
+                if (deltaLen == 0)
+                    return persistLen > 0 ? m_PersistentDeformableLocalBounds.AsArray() : default;
+                if (persistLen == 0)
+                    return m_DeltaLocalInvalidationBounds.AsArray();
+
+                if (m_CombinedLocalInvalidationDirty)
+                {
+                    if (!m_CombinedLocalInvalidationBounds.IsCreated)
+                        m_CombinedLocalInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(deltaLen + persistLen, Allocator.Persistent);
+                    m_CombinedLocalInvalidationBounds.Clear();
+                    m_CombinedLocalInvalidationBounds.AddRange(m_PersistentDeformableLocalBounds.AsArray());
+                    m_CombinedLocalInvalidationBounds.AddRange(m_DeltaLocalInvalidationBounds.AsArray());
+                    m_CombinedLocalInvalidationDirty = false;
+                }
+
+                return m_CombinedLocalInvalidationBounds.AsArray();
+            }
+        }
         internal int StaticInvalidationCount => m_StaticInvalidationBounds.IsCreated ? m_StaticInvalidationBounds.Length : 0;
-        internal int DynamicInvalidationCount => m_DynamicInvalidationBounds.IsCreated ? m_DynamicInvalidationBounds.Length : 0;
-        internal int LocalInvalidationCount => m_LocalInvalidationBounds.IsCreated ? m_LocalInvalidationBounds.Length : 0;
+        internal int DynamicInvalidationCount =>
+            (m_DeltaDynamicInvalidationBounds.IsCreated ? m_DeltaDynamicInvalidationBounds.Length : 0)
+            + (m_PersistentDeformableDynamicBounds.IsCreated ? m_PersistentDeformableDynamicBounds.Length : 0);
+        internal int LocalInvalidationCount =>
+            (m_DeltaLocalInvalidationBounds.IsCreated ? m_DeltaLocalInvalidationBounds.Length : 0)
+            + (m_PersistentDeformableLocalBounds.IsCreated ? m_PersistentDeformableLocalBounds.Length : 0);
+        internal int DeltaLocalInvalidationCount =>
+            m_DeltaLocalInvalidationBounds.IsCreated ? m_DeltaLocalInvalidationBounds.Length : 0;
+        internal NativeArray<VividStaticShadowInvalidationBounds> DeltaLocalInvalidationBounds =>
+            m_DeltaLocalInvalidationBounds.IsCreated ? m_DeltaLocalInvalidationBounds.AsArray() : default;
+        internal bool DeltaLocalHasStaticInvalidations =>
+            m_StaticInvalidationBounds.IsCreated && m_StaticInvalidationBounds.Length > 0;
+        internal int PersistentDeformableLocalCount =>
+            m_PersistentDeformableLocalBounds.IsCreated ? m_PersistentDeformableLocalBounds.Length : 0;
+        internal NativeArray<VividStaticShadowInvalidationBounds> PersistentDeformableLocalBounds =>
+            m_PersistentDeformableLocalBounds.IsCreated ? m_PersistentDeformableLocalBounds.AsArray() : default;
+        internal uint PersistentDeformableBoundsRevision => m_PersistentDeformableBoundsRevision;
 
         internal void EnsureTracking()
         {
-            if (m_TrackingRegistered)
-                return;
-            m_TrackingRegistered = true;
-            m_MeshTransformTracker = new MeshRendererTransformTracker(this);
-            m_SkinnedTransformTracker = new SkinnedMeshTransformTracker(this);
-            ObjectDispatcherService.RegisterTransformTracker(m_MeshTransformTracker);
-            ObjectDispatcherService.RegisterTransformTracker(m_SkinnedTransformTracker);
+            VividUnityCasterEcsModule.EnsureRegistered();
         }
 
         private void EnsureInvalidationLists()
         {
             if (!m_StaticInvalidationBounds.IsCreated)
                 m_StaticInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(16, Allocator.Persistent);
-            if (!m_DynamicInvalidationBounds.IsCreated)
-                m_DynamicInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
-            if (!m_LocalInvalidationBounds.IsCreated)
-                m_LocalInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
-        }
-
-        private void OnTransformsChanged(NativeArray<EntityId> transformedIds)
-        {
-            for (int i = 0; i < transformedIds.Length; i++)
-            {
-                ulong id = EntityId.ToULong(transformedIds[i]);
-                if (m_EntityToSlot.ContainsKey(id))
-                    m_PendingMovedIds.Add(id);
-            }
+            if (!m_DeltaDynamicInvalidationBounds.IsCreated)
+                m_DeltaDynamicInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
+            if (!m_DeltaLocalInvalidationBounds.IsCreated)
+                m_DeltaLocalInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
+            if (!m_PersistentDeformableDynamicBounds.IsCreated)
+                m_PersistentDeformableDynamicBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
+            if (!m_PersistentDeformableLocalBounds.IsCreated)
+                m_PersistentDeformableLocalBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
+            if (!m_CombinedDynamicInvalidationBounds.IsCreated)
+                m_CombinedDynamicInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
+            if (!m_CombinedLocalInvalidationBounds.IsCreated)
+                m_CombinedLocalInvalidationBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
         }
 
         internal void NotifyTransformMovedForTests(ulong rendererEntityId)
         {
-            if (m_EntityToSlot.ContainsKey(rendererEntityId))
-                m_PendingMovedIds.Add(rendererEntityId);
+            if (rendererEntityId == 0ul)
+                return;
+
+            VividUnityCasterEcsModule module = VividUnityCasterEcsModule.EnsureRegistered();
+            module.NotifyTransformMovedForTests(EntityId.FromULong(rendererEntityId));
         }
 
-        // Advances scene state by one render step (zero GC in steady state).
+        // Advances scene state by one render step consuming SceneWorld + SceneFrameChangeJournal
+        // (O(1) early-out in steady state, 0 managed static caster polling, 0 B GC).
         internal void BeginFrameUpdate()
         {
-            EnsureTracking();
-            EnsureInvalidationLists();
-            m_StaticInvalidationBounds.Clear();
-            m_DynamicInvalidationBounds.Clear();
-            m_LocalInvalidationBounds.Clear();
-
-            // Drains both type trackers (VirtualShadowMapUnityCasterCompatibility) and transform trackers.
-            VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
-
-            uint compatRevision = VirtualShadowMapUnityCasterCompatibility.ValidationRevision;
-            if (compatRevision != m_LastSyncedValidationRevision)
+            using (s_BeginFrameMarker.Auto())
             {
-                SyncFromCompatibilityCache();
+                EnsureInvalidationLists();
+                m_StaticInvalidationBounds.Clear();
+                m_DeltaDynamicInvalidationBounds.Clear();
+                m_DeltaLocalInvalidationBounds.Clear();
+                m_CombinedDynamicInvalidationDirty = true;
+                m_CombinedLocalInvalidationDirty = true;
+
+                VividUnityCasterEcsModule module = VividUnityCasterEcsModule.EnsureFrameStepSynced();
+                SceneWorld world = module.BoundWorld;
+                if (world == null)
+                    return;
+
+                SceneFrameChangeJournal journal = world.ChangeJournal;
+                uint compatRevision = module.ValidationRevision;
+                bool worldChanged = world.WorldId != m_SyncedWorldId;
+                bool compatChanged = compatRevision != m_LastSyncedValidationRevision;
+
+                SceneDomainSyncDecision decision = worldChanged
+                    ? SceneDomainSyncDecision.FullReconcile
+                    : journal.EvaluateDomainSync(
+                        SceneDomainMask.UnityCaster,
+                        m_LastConsumedDomainEpoch,
+                        m_LastConsumedDomainRevision);
+
+                // Steady-state O(1) fast path: zero UnityCaster changes in SceneWorld and zero
+                // compatibility / deformable-cache changes -> 0 loops, 0 managed reads, 0 B GC!
+                // Persistent deformable WPO/Skinned bounds remain directly readable with zero copies.
+                if (decision == SceneDomainSyncDecision.UpToDate
+                    && !compatChanged
+                    && !m_EntryListsDirty
+                    && !m_DynamicTransformsDirty
+                    && !m_PersistentDeformableBoundsDirty)
+                {
+                    return;
+                }
+
+                if (decision == SceneDomainSyncDecision.FullReconcile)
+                {
+                    FullReconcileFromSceneEcs(world, module);
+                }
+                else
+                {
+                    IncrementalSyncFromSceneEcs(world, module, journal, compatChanged);
+                }
+
+                m_SyncedWorldId = world.WorldId;
+                m_LastConsumedDomainEpoch = journal.GetDomainEpoch(SceneDomainMask.UnityCaster);
+                m_LastConsumedDomainRevision = journal.GetDomainRevision(SceneDomainMask.UnityCaster);
                 m_LastSyncedValidationRevision = compatRevision;
-            }
 
-            // Apply incremental transform changes detected since last render.
-            for (int i = 0; i < m_PendingMovedIds.Count; i++)
-            {
-                if (m_EntityToSlot.TryGetValue(m_PendingMovedIds[i], out int slot) && slot < m_CasterCount)
-                    m_Casters[slot].MovedThisFrame = true;
-            }
-            m_PendingMovedIds.Clear();
-
-            // Update bounds, static/dynamic state machine, and emit exact per-object invalidations.
-            for (int i = 0; i < m_CasterCount; i++)
-            {
-                ref TrackedCaster caster = ref m_Casters[i];
-                Renderer renderer = caster.Renderer;
-                if (renderer == null || !renderer.enabled || renderer.forceRenderingOff)
-                    continue;
-
-                if (caster.MovedThisFrame)
+                if (m_PersistentDeformableBoundsDirty)
                 {
-                    caster.MovedThisFrame = false;
-                    caster.FramesSinceMove = 0;
-                    Bounds newBounds = renderer.bounds;
-                    if (caster.WpoPadding > 0.0f)
-                        newBounds.Expand(caster.WpoPadding * 2.0f);
-
-                    if (caster.IsStaticLayer)
-                    {
-                        // Transition Static -> Dynamic: erase old static footprint and mark dynamic dirty.
-                        caster.IsStaticLayer = false;
-                        m_EntryListsDirty = true;
-                        EmitInvalidation(caster.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
-                        if (!newBounds.Equals(caster.PreviousBounds))
-                            EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
-                    }
-                    else
-                    {
-                        m_DynamicTransformsDirty = true;
-                        EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
-                        if (!newBounds.Equals(caster.PreviousBounds))
-                            EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
-                    }
-
-                    caster.PreviousBounds = newBounds;
-                    caster.CurrentBounds = newBounds;
-                    caster.InvalidatedThisFrame = true;
-                    continue;
+                    RebuildPersistentDeformableBounds();
+                    m_PersistentDeformableBoundsDirty = false;
                 }
 
-                if (caster.IsDeformable)
+                if (m_EntryListsDirty)
                 {
-                    // SkinnedMeshRenderer & WPO-animated casters (e.g. wind-swaying foliage):
-                    // always Dynamic with exact per-object previous+current bounds invalidation.
-                    Bounds newBounds = renderer.bounds;
-                    if (caster.WpoPadding > 0.0f)
-                        newBounds.Expand(caster.WpoPadding * 2.0f);
-                    EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
-                    if (!newBounds.Equals(caster.PreviousBounds))
-                    {
-                        EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
-                        caster.InvalidatedThisFrame = true;
-                        m_DynamicTransformsDirty = true;
-                    }
-                    caster.PreviousBounds = newBounds;
-                    caster.CurrentBounds = newBounds;
-                    continue;
+                    RebuildLayerEntryArrays(world);
+                    m_EntryListsDirty = false;
+                    m_DynamicTransformsDirty = false;
+                }
+                else if (m_DynamicTransformsDirty)
+                {
+                    m_DynamicIndirectLayer.MarkChanged();
+                    m_DynamicTransformsDirty = false;
                 }
 
-                if (!caster.IsStaticLayer)
-                {
-                    if (caster.IsRigidConservative)
-                    {
-                        caster.FramesSinceMove++;
-                        Bounds newBounds = renderer.bounds;
-                        if (caster.FramesSinceMove >= StationarySettleFrames)
-                        {
-                            // Transition Dynamic -> Static: bake into Static Slice 1 and erase from Dynamic Slice 0.
-                            caster.IsStaticLayer = true;
-                            m_EntryListsDirty = true;
-                            EmitInvalidation(caster.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
-                            if (!newBounds.Equals(caster.PreviousBounds))
-                                EmitInvalidation(newBounds, invalidateStatic: true, invalidateDynamic: true);
-                            caster.PreviousBounds = newBounds;
-                            caster.CurrentBounds = newBounds;
-                            caster.InvalidatedThisFrame = true;
-                        }
-                        else
-                        {
-                            EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
-                            if (!newBounds.Equals(caster.PreviousBounds))
-                            {
-                                EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
-                                caster.InvalidatedThisFrame = true;
-                            }
-                            caster.PreviousBounds = newBounds;
-                            caster.CurrentBounds = newBounds;
-                        }
-                    }
-                    else
-                    {
-                        Bounds newBounds = renderer.bounds;
-                        EmitInvalidation(caster.PreviousBounds, invalidateStatic: false, invalidateDynamic: true);
-                        if (!newBounds.Equals(caster.PreviousBounds))
-                        {
-                            EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
-                            caster.InvalidatedThisFrame = true;
-                        }
-                        caster.PreviousBounds = newBounds;
-                        caster.CurrentBounds = newBounds;
-                    }
-                }
+                if (m_StaticInvalidationBounds.Length > 0)
+                    m_StaticSceneRevision++;
             }
-
-            if (m_EntryListsDirty)
-            {
-                RebuildLayerEntryArrays();
-                m_EntryListsDirty = false;
-                m_DynamicTransformsDirty = false;
-            }
-            else if (m_DynamicTransformsDirty)
-            {
-                m_DynamicIndirectLayer.RefreshTransformsInPlace();
-                m_DynamicTransformsDirty = false;
-            }
-
-            if (m_StaticInvalidationBounds.Length > 0)
-                m_StaticSceneRevision++;
         }
 
         // Evaluates whether Static Unity casters need to be rasterized for this camera this frame.
@@ -767,206 +883,621 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_CameraStateCount = 0;
         }
 
-        private void SyncFromCompatibilityCache()
+        private void CopyAllEntriesFromModule(VividUnityCasterEcsModule module)
         {
-            for (int i = 0; i < m_CasterCount; i++)
-                m_Casters[i].SeenInSync = false;
-            for (int i = 0; i < m_TerrainCount; i++)
-                m_Terrains[i].SeenInSync = false;
-
-            int srcCount = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasterCount;
-            var srcEntries = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleLocalCasters;
-            m_HasTerrainCasters = VirtualShadowMapUnityCasterCompatibility.HasActiveTerrainCasters;
-            m_HasTrulyUnboundedCasters = VirtualShadowMapUnityCasterCompatibility.HasUnboundedTerrainCasters;
-
+            int srcCount = module.CompatibleLocalCasterCount;
+            var srcEntries = module.CompatibleLocalCasters;
+            m_HasTerrainCasters = module.HasActiveTerrainCasters;
             if (m_AllEntries.Length < srcCount)
                 Array.Resize(ref m_AllEntries, Mathf.NextPowerOfTwo(Mathf.Max(srcCount, 64)));
             m_AllEntryCount = srcCount;
             if (srcCount > 0)
                 Array.Copy(srcEntries, m_AllEntries, srcCount);
+        }
 
-            // Entries from CompatibilityCache are contiguous per Renderer.
-            int cursor = 0;
-            while (cursor < srcCount)
+        private void FullReconcileFromSceneEcs(SceneWorld world, VividUnityCasterEcsModule module)
+        {
+            using (s_FullReconcileMarker.Auto())
             {
-                Renderer renderer = m_AllEntries[cursor].Renderer;
-                int start = cursor;
-                while (cursor < srcCount && ReferenceEquals(m_AllEntries[cursor].Renderer, renderer))
-                    cursor++;
-                int count = cursor - start;
-                if (renderer == null)
-                    continue;
+                for (int i = 0; i < m_CasterCount; i++)
+                    m_Casters[i].SeenInSync = false;
+                for (int i = 0; i < m_TerrainCount; i++)
+                    m_Terrains[i].SeenInSync = false;
 
-                ulong entityId = EntityId.ToULong(renderer.GetEntityId());
-                float wpoPadding = 0.0f;
-                for (int e = start; e < start + count; e++)
-                {
-                    float pad = m_AllEntries[e].WpoPadding;
-                    if (pad > wpoPadding)
-                        wpoPadding = pad;
-                }
-                bool isDeformable = renderer is SkinnedMeshRenderer || wpoPadding > 0.0f;
-                bool isRigidConservative = !isDeformable && VirtualShadowMapUnityCasterCompatibility.HasConservativeBounds(renderer);
-                if (!isRigidConservative && !isDeformable)
-                    m_HasTrulyUnboundedCasters = true;
+                CopyAllEntriesFromModule(module);
+                m_HasTrulyUnboundedCasters = module.HasUnboundedTerrainCasters;
 
-                Bounds bounds = renderer.bounds;
-                if (wpoPadding > 0.0f)
-                    bounds.Expand(wpoPadding * 2.0f);
-                if (m_EntityToSlot.TryGetValue(entityId, out int existingSlot))
+                ReconcileRendererArchetype(world, module, module.StaticArchetype);
+                ReconcileRendererArchetype(world, module, module.DynamicArchetype);
+                ReconcileRendererArchetype(world, module, module.WpoDeformableArchetype);
+                ReconcileRendererArchetype(world, module, module.SkinnedDeformableArchetype);
+
+                // Compact removed casters and emit invalidation for their last known footprints.
+                int writeIdx = 0;
+                for (int readIdx = 0; readIdx < m_CasterCount; readIdx++)
                 {
-                    ref TrackedCaster existing = ref m_Casters[existingSlot];
-                    bool wasStatic = existing.IsStaticLayer;
-                    existing.Renderer = renderer;
-                    existing.SeenInSync = true;
-                    existing.WpoPadding = wpoPadding;
-                    existing.Layer = renderer.gameObject.layer;
-                    existing.IsRigidConservative = isRigidConservative;
-                    existing.IsDeformable = isDeformable;
-                    existing.InvalidatedThisFrame = true;
-                    if (isDeformable && existing.IsStaticLayer)
+                    ref TrackedCaster c = ref m_Casters[readIdx];
+                    if (!c.SeenInSync)
                     {
-                        existing.IsStaticLayer = false;
-                        existing.FramesSinceMove = 0;
-                        m_EntryListsDirty = true;
+                        EmitInvalidation(c.PreviousBounds, invalidateStatic: c.IsStaticLayer, invalidateDynamic: true);
+                        m_EntityToSlot.Remove(c.EntityIdKey);
+                        m_PendingRemovedExternalIds.Add(c.EntityIdKey);
+                        continue;
                     }
-                    existing.EntryStart = start;
-                    existing.EntryCount = count;
-                    bool invalidateStatic = wasStatic || existing.IsStaticLayer;
-                    if (!bounds.Equals(existing.CurrentBounds))
+                    if (writeIdx != readIdx)
                     {
-                        EmitInvalidation(existing.PreviousBounds, invalidateStatic, true);
-                        EmitInvalidation(bounds, invalidateStatic, true);
-                        existing.PreviousBounds = bounds;
-                        existing.CurrentBounds = bounds;
+                        m_Casters[writeIdx] = c;
+                        m_EntityToSlot[c.EntityIdKey] = writeIdx;
+                    }
+                    writeIdx++;
+                }
+                if (writeIdx < m_CasterCount)
+                    Array.Clear(m_Casters, writeIdx, m_CasterCount - writeIdx);
+                m_CasterCount = writeIdx;
+
+                ReconcileTerrainArchetype(world, module, module.TerrainArchetype);
+
+                int terrainWrite = 0;
+                for (int readIdx = 0; readIdx < m_TerrainCount; readIdx++)
+                {
+                    ref TrackedTerrain tt = ref m_Terrains[readIdx];
+                    if (!tt.SeenInSync)
+                    {
+                        EmitInvalidation(tt.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
+                        m_TerrainEntityToSlot.Remove(tt.EntityIdKey);
+                        m_PendingRemovedExternalIds.Add(tt.EntityIdKey);
+                        continue;
+                    }
+                    if (terrainWrite != readIdx)
+                    {
+                        m_Terrains[terrainWrite] = tt;
+                        m_TerrainEntityToSlot[tt.EntityIdKey] = terrainWrite;
+                    }
+                    terrainWrite++;
+                }
+                if (terrainWrite < m_TerrainCount)
+                    Array.Clear(m_Terrains, terrainWrite, m_TerrainCount - terrainWrite);
+                m_TerrainCount = terrainWrite;
+
+                m_EntryListsDirty = true;
+                m_PersistentDeformableBoundsDirty = true;
+                m_HasDirtyExternalSources = true;
+            }
+        }
+
+        private void ReconcileRendererArchetype(
+            SceneWorld world,
+            VividUnityCasterEcsModule module,
+            SceneArchetype archetype)
+        {
+            if (!archetype.IsValid || archetype.WorldId != world.WorldId)
+                return;
+
+            SceneArchetypeStorage storage = world.GetStorage(archetype);
+            if (storage.Chunks.Count == 0)
+                return;
+
+            int metaTypeIndex = SceneComponentType.Of<SceneObjectMeta>().TypeIndex;
+            int headerTypeIndex = SceneComponentType.Of<SceneUnityCasterHeader>().TypeIndex;
+            int wbTypeIndex = SceneComponentType.Of<SceneWorldBounds>().TypeIndex;
+            int prevWbTypeIndex = SceneComponentType.Of<ScenePreviousWorldBounds>().TypeIndex;
+
+            for (int c = 0; c < storage.Chunks.Count; c++)
+            {
+                SceneChunkStorage chunk = storage.Chunks[c];
+                int count = chunk.Count;
+                for (int row = 0; row < count; row++)
+                {
+                    SceneObjectMeta meta = chunk.Get<SceneObjectMeta>(row, metaTypeIndex);
+                    SceneUnityCasterHeader header = chunk.Get<SceneUnityCasterHeader>(row, headerTypeIndex);
+                    SceneWorldBounds wb = chunk.Get<SceneWorldBounds>(row, wbTypeIndex);
+                    ScenePreviousWorldBounds prevWb = chunk.Get<ScenePreviousWorldBounds>(row, prevWbTypeIndex);
+
+                    EntityId unityId = meta.UnityEntityId;
+                    ulong idKey = EntityId.ToULong(unityId);
+                    if (idKey == 0ul)
+                        continue;
+
+                    if (header.IsUnbounded)
+                        m_HasTrulyUnboundedCasters = true;
+
+                    module.TryGetManagedRenderer(unityId, out Renderer renderer);
+                    Bounds newBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in wb);
+                    Bounds prevBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in prevWb);
+
+                    if (m_EntityToSlot.TryGetValue(idKey, out int existingSlot))
+                    {
+                        ref TrackedCaster existing = ref m_Casters[existingSlot];
+                        bool wasStatic = existing.IsStaticLayer;
+                        bool nowStatic = header.IsStaticLayer;
+
+                        existing.UnityEntityId = unityId;
+                        existing.Renderer = renderer;
+                        existing.SeenInSync = true;
+                        existing.WpoPadding = header.WpoPadding;
+                        existing.Layer = header.Layer;
+                        existing.IsRigidConservative = header.IsRigidConservative;
+                        existing.IsDeformable = header.IsDeformable;
+                        existing.IsStaticLayer = nowStatic;
+                        existing.HasPropertyBlock = header.HasPropertyBlock;
+                        existing.EntryStart = header.EntryStart;
+                        existing.EntryCount = header.EntryCount;
+                        existing.InvalidatedThisFrame = true;
+
+                        bool invalidateStatic = wasStatic || nowStatic;
+                        if (header.IsDeformable)
+                        {
+                            // New deformable bounds are populated in m_PersistentDeformable*Bounds;
+                            // emit previous bounds only if static slice must be cleared or bounds moved.
+                            bool boundsChanged = !newBounds.Equals(existing.PreviousBounds);
+                            if (invalidateStatic || boundsChanged)
+                                EmitInvalidation(existing.PreviousBounds, invalidateStatic, invalidateDynamic: boundsChanged);
+                        }
+                        else
+                        {
+                            EmitInvalidation(existing.PreviousBounds, invalidateStatic, invalidateDynamic: true);
+                            if (!newBounds.Equals(existing.PreviousBounds))
+                                EmitInvalidation(newBounds, invalidateStatic, invalidateDynamic: true);
+                        }
+                        existing.PreviousBounds = newBounds;
+                        existing.CurrentBounds = newBounds;
                     }
                     else
                     {
-                        // Material/renderer property may have changed; conservatively invalidate current footprint.
-                        EmitInvalidation(bounds, invalidateStatic, true);
+                        if (m_CasterCount >= m_Casters.Length)
+                            Array.Resize(ref m_Casters, Mathf.NextPowerOfTwo(m_CasterCount + 1));
+
+                        int slot = m_CasterCount++;
+                        m_Casters[slot] = new TrackedCaster
+                        {
+                            UnityEntityId = unityId,
+                            EntityIdKey = idKey,
+                            Renderer = renderer,
+                            PreviousBounds = newBounds,
+                            CurrentBounds = newBounds,
+                            WpoPadding = header.WpoPadding,
+                            Layer = header.Layer,
+                            IsRigidConservative = header.IsRigidConservative,
+                            IsDeformable = header.IsDeformable,
+                            IsStaticLayer = header.IsStaticLayer,
+                            HasPropertyBlock = header.HasPropertyBlock,
+                            SeenInSync = true,
+                            InvalidatedThisFrame = true,
+                            EntryStart = header.EntryStart,
+                            EntryCount = header.EntryCount,
+                            DynamicIndirectStart = -1,
+                            DynamicIndirectCount = 0,
+                            PersistentDeformableSlot = -1,
+                        };
+                        m_EntityToSlot[idKey] = slot;
+
+                        if (header.IsDeformable)
+                        {
+                            if (!prevBounds.Equals(newBounds))
+                                EmitInvalidation(prevBounds, invalidateStatic: false, invalidateDynamic: true);
+                        }
+                        else
+                        {
+                            bool invalidateStatic = header.IsStaticLayer;
+                            EmitInvalidation(newBounds, invalidateStatic, invalidateDynamic: true);
+                            if (!prevBounds.Equals(newBounds))
+                                EmitInvalidation(prevBounds, invalidateStatic, invalidateDynamic: true);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ReconcileTerrainArchetype(
+            SceneWorld world,
+            VividUnityCasterEcsModule module,
+            SceneArchetype archetype)
+        {
+            if (!archetype.IsValid || archetype.WorldId != world.WorldId)
+                return;
+
+            SceneArchetypeStorage storage = world.GetStorage(archetype);
+            if (storage.Chunks.Count == 0)
+                return;
+
+            int metaTypeIndex = SceneComponentType.Of<SceneObjectMeta>().TypeIndex;
+            int headerTypeIndex = SceneComponentType.Of<SceneUnityCasterTerrainHeader>().TypeIndex;
+            int wbTypeIndex = SceneComponentType.Of<SceneWorldBounds>().TypeIndex;
+
+            for (int c = 0; c < storage.Chunks.Count; c++)
+            {
+                SceneChunkStorage chunk = storage.Chunks[c];
+                int count = chunk.Count;
+                for (int row = 0; row < count; row++)
+                {
+                    SceneObjectMeta meta = chunk.Get<SceneObjectMeta>(row, metaTypeIndex);
+                    SceneUnityCasterTerrainHeader header = chunk.Get<SceneUnityCasterTerrainHeader>(row, headerTypeIndex);
+                    SceneWorldBounds wb = chunk.Get<SceneWorldBounds>(row, wbTypeIndex);
+
+                    EntityId unityId = meta.UnityEntityId;
+                    ulong idKey = EntityId.ToULong(unityId);
+                    if (idKey == 0ul)
+                        continue;
+
+                    module.TryGetManagedTerrain(unityId, out Terrain terrain);
+                    Bounds tBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in wb);
+
+                    if (m_TerrainEntityToSlot.TryGetValue(idKey, out int existingSlot))
+                    {
+                        ref TrackedTerrain existing = ref m_Terrains[existingSlot];
+                        existing.UnityEntityId = unityId;
+                        existing.Terrain = terrain;
+                        existing.Layer = header.Layer;
+                        existing.SeenInSync = true;
+                        existing.InvalidatedThisFrame = true;
+                        EmitInvalidation(existing.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
+                        if (!tBounds.Equals(existing.PreviousBounds))
+                            EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
+                        existing.PreviousBounds = tBounds;
+                        existing.CurrentBounds = tBounds;
+                    }
+                    else
+                    {
+                        if (m_TerrainCount >= m_Terrains.Length)
+                            Array.Resize(ref m_Terrains, Mathf.NextPowerOfTwo(m_TerrainCount + 1));
+
+                        int slot = m_TerrainCount++;
+                        m_Terrains[slot] = new TrackedTerrain
+                        {
+                            UnityEntityId = unityId,
+                            EntityIdKey = idKey,
+                            Terrain = terrain,
+                            PreviousBounds = tBounds,
+                            CurrentBounds = tBounds,
+                            Layer = header.Layer,
+                            SeenInSync = true,
+                            InvalidatedThisFrame = true,
+                        };
+                        m_TerrainEntityToSlot[idKey] = slot;
+                        EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
+                    }
+                }
+            }
+        }
+
+        private void IncrementalSyncFromSceneEcs(
+            SceneWorld world,
+            VividUnityCasterEcsModule module,
+            SceneFrameChangeJournal journal,
+            bool compatChanged)
+        {
+            using (s_IncrementalSyncMarker.Auto())
+            {
+                if (compatChanged)
+                {
+                    CopyAllEntriesFromModule(module);
+                    m_EntryListsDirty = true;
+                }
+
+                NativeArray<SceneEntityChange> changes = journal.Changes;
+                if (changes.IsCreated)
+                {
+                    for (int i = 0; i < changes.Length; i++)
+                    {
+                        SceneEntityChange change = changes[i];
+                        if ((change.DomainMask & SceneDomainMask.UnityCaster) == 0)
+                            continue;
+
+                        EntityId unityId = change.UnityEntityId;
+                        ulong idKey = EntityId.ToULong(unityId);
+                        if (idKey == 0ul)
+                            continue;
+
+                        // Handle destroyed or removed entities first (or if entity is no longer alive).
+                        SceneEntity liveEntity = SceneEntity.Invalid;
+                        bool isLiveInWorld = !unityId.Equals(EntityId.None)
+                            && world.TryGetEntityByUnityId(unityId, out liveEntity)
+                            && world.Exists(liveEntity);
+
+                        if ((change.Flags & SceneEntityChangeFlags.Destroyed) != 0 && !isLiveInWorld)
+                        {
+                            RemoveCasterOrTerrainByKey(idKey);
+                            continue;
+                        }
+
+                        if (!isLiveInWorld)
+                        {
+                            RemoveCasterOrTerrainByKey(idKey);
+                            continue;
+                        }
+
+                        if (world.TryGetComponent(liveEntity, out SceneUnityCasterTerrainHeader terrainHeader))
+                        {
+                            ApplyTerrainJournalChange(world, module, liveEntity, unityId, idKey, in terrainHeader);
+                            continue;
+                        }
+
+                        if (world.TryGetComponent(liveEntity, out SceneUnityCasterHeader casterHeader))
+                        {
+                            ApplyRendererJournalChange(world, module, liveEntity, unityId, idKey, in casterHeader, change.Flags);
+                        }
+                    }
+                }
+
+                if (compatChanged)
+                {
+                    // Refresh shifted EntryStart / EntryCount offsets from unmanaged SceneUnityCasterHeader
+                    // without emitting spurious invalidations for untouched static casters.
+                    m_HasTrulyUnboundedCasters = module.HasUnboundedTerrainCasters;
+                    for (int i = 0; i < m_CasterCount; i++)
+                    {
+                        ref TrackedCaster c = ref m_Casters[i];
+                        if (world.TryGetEntityByUnityId(c.UnityEntityId, out SceneEntity entity)
+                            && world.TryGetComponent(entity, out SceneUnityCasterHeader header))
+                        {
+                            c.EntryStart = header.EntryStart;
+                            c.EntryCount = header.EntryCount;
+                            if (header.IsUnbounded)
+                                m_HasTrulyUnboundedCasters = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ApplyRendererJournalChange(
+            SceneWorld world,
+            VividUnityCasterEcsModule module,
+            SceneEntity entity,
+            EntityId unityId,
+            ulong idKey,
+            in SceneUnityCasterHeader header,
+            SceneEntityChangeFlags flags)
+        {
+            SceneWorldBounds wb = world.GetComponent<SceneWorldBounds>(entity);
+            ScenePreviousWorldBounds prevWb = world.GetComponent<ScenePreviousWorldBounds>(entity);
+            Bounds newBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in wb);
+            Bounds prevBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in prevWb);
+
+            if (!m_EntityToSlot.TryGetValue(idKey, out int slot))
+            {
+                if (m_CasterCount >= m_Casters.Length)
+                    Array.Resize(ref m_Casters, Mathf.NextPowerOfTwo(m_CasterCount + 1));
+
+                module.TryGetManagedRenderer(unityId, out Renderer renderer);
+                slot = m_CasterCount++;
+                m_Casters[slot] = new TrackedCaster
+                {
+                    UnityEntityId = unityId,
+                    EntityIdKey = idKey,
+                    Renderer = renderer,
+                    PreviousBounds = newBounds,
+                    CurrentBounds = newBounds,
+                    WpoPadding = header.WpoPadding,
+                    Layer = header.Layer,
+                    IsRigidConservative = header.IsRigidConservative,
+                    IsDeformable = header.IsDeformable,
+                    IsStaticLayer = header.IsStaticLayer,
+                    HasPropertyBlock = header.HasPropertyBlock,
+                    SeenInSync = true,
+                    InvalidatedThisFrame = true,
+                    EntryStart = header.EntryStart,
+                    EntryCount = header.EntryCount,
+                    DynamicIndirectStart = -1,
+                    DynamicIndirectCount = 0,
+                    PersistentDeformableSlot = -1,
+                };
+                m_EntityToSlot[idKey] = slot;
+                if (header.IsUnbounded)
+                    m_HasTrulyUnboundedCasters = true;
+
+                if (header.IsDeformable)
+                    m_PersistentDeformableBoundsDirty = true;
+                else
+                    EmitInvalidation(newBounds, invalidateStatic: header.IsStaticLayer, invalidateDynamic: true);
+                m_EntryListsDirty = true;
+                m_HasDirtyExternalSources = true;
+                return;
+            }
+
+            ref TrackedCaster caster = ref m_Casters[slot];
+            bool wasStatic = caster.IsStaticLayer;
+            bool nowStatic = header.IsStaticLayer;
+            bool wasDeformable = caster.IsDeformable;
+            bool nowDeformable = header.IsDeformable;
+            bool boundsChanged = !newBounds.Equals(caster.CurrentBounds);
+            bool resourcesChanged = (flags & (SceneEntityChangeFlags.ResourcesChanged | SceneEntityChangeFlags.PropertyChanged | SceneEntityChangeFlags.Added)) != 0;
+            bool transformChanged = (flags & SceneEntityChangeFlags.TransformChanged) != 0;
+
+            if (resourcesChanged && module.TryGetManagedRenderer(unityId, out Renderer updatedRenderer))
+                caster.Renderer = updatedRenderer;
+
+            caster.WpoPadding = header.WpoPadding;
+            caster.Layer = header.Layer;
+            caster.IsRigidConservative = header.IsRigidConservative;
+            caster.IsDeformable = nowDeformable;
+            caster.IsStaticLayer = nowStatic;
+            caster.HasPropertyBlock = header.HasPropertyBlock;
+            caster.EntryStart = header.EntryStart;
+            caster.EntryCount = header.EntryCount;
+            if (header.IsUnbounded)
+                m_HasTrulyUnboundedCasters = true;
+
+            if (wasDeformable != nowDeformable)
+            {
+                m_PersistentDeformableBoundsDirty = true;
+            }
+            else if (nowDeformable && boundsChanged)
+            {
+                UpdatePersistentDeformableSlotInPlace(ref caster, in newBounds);
+            }
+
+            if (wasStatic && !nowStatic)
+            {
+                // Transition Static -> Dynamic: erase old static footprint and invalidate new dynamic footprint.
+                m_EntryListsDirty = true;
+                EmitInvalidation(prevBounds, invalidateStatic: true, invalidateDynamic: true);
+                if (!nowDeformable && !newBounds.Equals(prevBounds))
+                    EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
+                caster.InvalidatedThisFrame = true;
+                m_HasDirtyExternalSources = true;
+            }
+            else if (!wasStatic && nowStatic)
+            {
+                // Transition Dynamic -> Static: bake into Static Slice 1 and erase from Dynamic Slice 0.
+                m_EntryListsDirty = true;
+                EmitInvalidation(prevBounds, invalidateStatic: true, invalidateDynamic: true);
+                if (!newBounds.Equals(prevBounds))
+                    EmitInvalidation(newBounds, invalidateStatic: true, invalidateDynamic: true);
+                caster.InvalidatedThisFrame = true;
+                m_HasDirtyExternalSources = true;
+            }
+            else if (resourcesChanged)
+            {
+                m_EntryListsDirty = true;
+                if (nowDeformable)
+                {
+                    if (!newBounds.Equals(prevBounds))
+                        EmitInvalidation(prevBounds, invalidateStatic: false, invalidateDynamic: true);
+                }
+                else
+                {
+                    EmitInvalidation(prevBounds, invalidateStatic: nowStatic, invalidateDynamic: true);
+                    if (!newBounds.Equals(prevBounds))
+                        EmitInvalidation(newBounds, invalidateStatic: nowStatic, invalidateDynamic: true);
+                }
+                caster.InvalidatedThisFrame = true;
+                m_HasDirtyExternalSources = true;
+            }
+            else
+            {
+                // Staying Dynamic or Deformable: zero Static invalidations!
+                if (transformChanged && !m_EntryListsDirty && caster.DynamicIndirectCount > 0)
+                {
+                    SceneWorldTransform ecsWt = world.GetComponent<SceneWorldTransform>(entity);
+                    m_DynamicIndirectLayer.UpdateInstanceRangeFromEcs(
+                        caster.DynamicIndirectStart,
+                        caster.DynamicIndirectCount,
+                        in ecsWt,
+                        in wb);
+                    m_DynamicTransformsDirty = true;
+                }
+
+                if (nowDeformable)
+                {
+                    if (!newBounds.Equals(prevBounds))
+                        EmitInvalidation(prevBounds, invalidateStatic: false, invalidateDynamic: true);
+                    if (boundsChanged || transformChanged)
+                    {
+                        caster.InvalidatedThisFrame = true;
+                        m_HasDirtyExternalSources = true;
                     }
                 }
                 else
                 {
-                    if (m_CasterCount >= m_Casters.Length)
-                        Array.Resize(ref m_Casters, Mathf.NextPowerOfTwo(m_CasterCount + 1));
-
-                    int slot = m_CasterCount++;
-                    bool startStatic = isRigidConservative;
-                    m_Casters[slot] = new TrackedCaster
+                    EmitInvalidation(prevBounds, invalidateStatic: false, invalidateDynamic: true);
+                    if (!newBounds.Equals(prevBounds))
                     {
-                        EntityId = entityId,
-                        Renderer = renderer,
-                        PreviousBounds = bounds,
-                        CurrentBounds = bounds,
-                        WpoPadding = wpoPadding,
-                        Layer = renderer.gameObject.layer,
-                        IsRigidConservative = isRigidConservative,
-                        IsDeformable = isDeformable,
-                        IsStaticLayer = startStatic,
-                        MovedThisFrame = false,
-                        SeenInSync = true,
-                        InvalidatedThisFrame = true,
-                        FramesSinceMove = startStatic ? StationarySettleFrames : 0,
-                        EntryStart = start,
-                        EntryCount = count,
-                    };
-                    m_EntityToSlot[entityId] = slot;
-                    EmitInvalidation(bounds, invalidateStatic: startStatic, invalidateDynamic: true);
+                        EmitInvalidation(newBounds, invalidateStatic: false, invalidateDynamic: true);
+                        caster.InvalidatedThisFrame = true;
+                        m_HasDirtyExternalSources = true;
+                    }
+                    else if (transformChanged)
+                    {
+                        caster.InvalidatedThisFrame = true;
+                        m_HasDirtyExternalSources = true;
+                    }
                 }
             }
 
-            // Compact out removed or disabled casters and invalidate their last known footprints.
-            int writeIdx = 0;
-            for (int readIdx = 0; readIdx < m_CasterCount; readIdx++)
-            {
-                ref TrackedCaster c = ref m_Casters[readIdx];
-                if (!c.SeenInSync)
-                {
-                    EmitInvalidation(c.PreviousBounds, invalidateStatic: c.IsStaticLayer, invalidateDynamic: true);
-                    m_EntityToSlot.Remove(c.EntityId);
-                    m_PendingRemovedExternalIds.Add(c.EntityId);
-                    continue;
-                }
-                if (writeIdx != readIdx)
-                {
-                    m_Casters[writeIdx] = c;
-                    m_EntityToSlot[c.EntityId] = writeIdx;
-                }
-                writeIdx++;
-            }
-            if (writeIdx < m_CasterCount)
-                Array.Clear(m_Casters, writeIdx, m_CasterCount - writeIdx);
-            m_CasterCount = writeIdx;
+            caster.PreviousBounds = newBounds;
+            caster.CurrentBounds = newBounds;
+        }
 
-            // Sync bounded heightmap Terrains for GPU Heightmap Chunk DrawMeshInstancedIndirect.
-            int terrainSrcCount = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleTerrainCount;
-            var terrainSrc = VirtualShadowMapUnityCasterCompatibility.ActiveCompatibleTerrains;
-            for (int t = 0; t < terrainSrcCount; t++)
+        private void ApplyTerrainJournalChange(
+            SceneWorld world,
+            VividUnityCasterEcsModule module,
+            SceneEntity entity,
+            EntityId unityId,
+            ulong idKey,
+            in SceneUnityCasterTerrainHeader header)
+        {
+            SceneWorldBounds wb = world.GetComponent<SceneWorldBounds>(entity);
+            ScenePreviousWorldBounds prevWb = world.GetComponent<ScenePreviousWorldBounds>(entity);
+            Bounds tBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in wb);
+            Bounds prevBounds = SceneUnityCasterBoundsUtility.ToUnityBounds(in prevWb);
+            module.TryGetManagedTerrain(unityId, out Terrain terrain);
+
+            if (m_TerrainEntityToSlot.TryGetValue(idKey, out int slot))
             {
-                Terrain terrain = terrainSrc[t];
-                if (terrain == null || terrain.terrainData == null)
-                    continue;
-                ulong entityId = EntityId.ToULong(terrain.GetEntityId());
-                Vector3 tPos = terrain.GetPosition();
-                Vector3 tSize = terrain.terrainData.size;
-                Bounds tBounds = new Bounds(tPos + tSize * 0.5f, tSize);
-                if (m_TerrainEntityToSlot.TryGetValue(entityId, out int existingSlot))
-                {
-                    ref TrackedTerrain existing = ref m_Terrains[existingSlot];
-                    existing.Terrain = terrain;
-                    existing.Layer = terrain.gameObject.layer;
-                    existing.SeenInSync = true;
-                    existing.InvalidatedThisFrame = true;
-                    EmitInvalidation(existing.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
-                    if (!tBounds.Equals(existing.PreviousBounds))
-                        EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
-                    existing.PreviousBounds = tBounds;
-                    existing.CurrentBounds = tBounds;
-                }
-                else
-                {
-                    if (m_TerrainCount >= m_Terrains.Length)
-                        Array.Resize(ref m_Terrains, Mathf.NextPowerOfTwo(m_TerrainCount + 1));
-                    int slot = m_TerrainCount++;
-                    m_Terrains[slot] = new TrackedTerrain
-                    {
-                        EntityId = entityId,
-                        Terrain = terrain,
-                        PreviousBounds = tBounds,
-                        CurrentBounds = tBounds,
-                        Layer = terrain.gameObject.layer,
-                        SeenInSync = true,
-                        InvalidatedThisFrame = true,
-                    };
-                    m_TerrainEntityToSlot[entityId] = slot;
+                ref TrackedTerrain existing = ref m_Terrains[slot];
+                existing.Terrain = terrain;
+                existing.Layer = header.Layer;
+                existing.InvalidatedThisFrame = true;
+                EmitInvalidation(prevBounds, invalidateStatic: true, invalidateDynamic: true);
+                if (!tBounds.Equals(prevBounds))
                     EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
-                }
+                existing.PreviousBounds = tBounds;
+                existing.CurrentBounds = tBounds;
             }
-
-            int terrainWrite = 0;
-            for (int readIdx = 0; readIdx < m_TerrainCount; readIdx++)
+            else
             {
-                ref TrackedTerrain tt = ref m_Terrains[readIdx];
-                if (!tt.SeenInSync)
+                if (m_TerrainCount >= m_Terrains.Length)
+                    Array.Resize(ref m_Terrains, Mathf.NextPowerOfTwo(m_TerrainCount + 1));
+
+                slot = m_TerrainCount++;
+                m_Terrains[slot] = new TrackedTerrain
                 {
-                    EmitInvalidation(tt.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
-                    m_TerrainEntityToSlot.Remove(tt.EntityId);
-                    m_PendingRemovedExternalIds.Add(tt.EntityId);
-                    continue;
-                }
-                if (terrainWrite != readIdx)
-                {
-                    m_Terrains[terrainWrite] = tt;
-                    m_TerrainEntityToSlot[tt.EntityId] = terrainWrite;
-                }
-                terrainWrite++;
+                    UnityEntityId = unityId,
+                    EntityIdKey = idKey,
+                    Terrain = terrain,
+                    PreviousBounds = tBounds,
+                    CurrentBounds = tBounds,
+                    Layer = header.Layer,
+                    SeenInSync = true,
+                    InvalidatedThisFrame = true,
+                };
+                m_TerrainEntityToSlot[idKey] = slot;
+                EmitInvalidation(tBounds, invalidateStatic: true, invalidateDynamic: true);
             }
-            if (terrainWrite < m_TerrainCount)
-                Array.Clear(m_Terrains, terrainWrite, m_TerrainCount - terrainWrite);
-            m_TerrainCount = terrainWrite;
 
             m_EntryListsDirty = true;
+            m_HasDirtyExternalSources = true;
+        }
+
+        private void RemoveCasterOrTerrainByKey(ulong idKey)
+        {
+            if (m_EntityToSlot.TryGetValue(idKey, out int slot))
+            {
+                ref TrackedCaster removed = ref m_Casters[slot];
+                if (removed.IsDeformable)
+                    m_PersistentDeformableBoundsDirty = true;
+                EmitInvalidation(removed.PreviousBounds, invalidateStatic: removed.IsStaticLayer, invalidateDynamic: true);
+                m_EntityToSlot.Remove(idKey);
+                m_PendingRemovedExternalIds.Add(idKey);
+
+                int last = --m_CasterCount;
+                if (slot != last)
+                {
+                    m_Casters[slot] = m_Casters[last];
+                    m_EntityToSlot[m_Casters[slot].EntityIdKey] = slot;
+                }
+                m_Casters[last] = default;
+                m_EntryListsDirty = true;
+                return;
+            }
+
+            if (m_TerrainEntityToSlot.TryGetValue(idKey, out int tSlot))
+            {
+                ref TrackedTerrain removedTerrain = ref m_Terrains[tSlot];
+                EmitInvalidation(removedTerrain.PreviousBounds, invalidateStatic: true, invalidateDynamic: true);
+                m_TerrainEntityToSlot.Remove(idKey);
+                m_PendingRemovedExternalIds.Add(idKey);
+
+                int last = --m_TerrainCount;
+                if (tSlot != last)
+                {
+                    m_Terrains[tSlot] = m_Terrains[last];
+                    m_TerrainEntityToSlot[m_Terrains[tSlot].EntityIdKey] = tSlot;
+                }
+                m_Terrains[last] = default;
+                m_EntryListsDirty = true;
+            }
         }
 
         // Control-plane unification: incrementally syncs loose Unity MeshRenderer/SkinnedMeshRenderer/Terrain
@@ -979,6 +1510,9 @@ namespace VividRP.Runtime.VirtualShadowMap
 
             bool fullResync = !ReferenceEquals(primitiveScene, m_LastSyncedPrimitiveScene)
                 || primitiveScene.SceneToken != m_LastSyncedPrimitiveSceneToken;
+            if (!fullResync && !m_HasDirtyExternalSources && m_PendingRemovedExternalIds.Count == 0)
+                return;
+
             if (fullResync)
             {
                 primitiveScene.ClearExternalShadowInvalidationSources();
@@ -993,45 +1527,46 @@ namespace VividRP.Runtime.VirtualShadowMap
                 m_PendingRemovedExternalIds.Clear();
             }
 
-            for (int i = 0; i < m_CasterCount; i++)
+            if (fullResync || m_HasDirtyExternalSources)
             {
-                ref TrackedCaster c = ref m_Casters[i];
-                if (!fullResync && !c.InvalidatedThisFrame)
-                    continue;
-                c.InvalidatedThisFrame = false;
+                for (int i = 0; i < m_CasterCount; i++)
+                {
+                    ref TrackedCaster c = ref m_Casters[i];
+                    if (!fullResync && !c.InvalidatedThisFrame)
+                        continue;
+                    c.InvalidatedThisFrame = false;
 
-                Renderer r = c.Renderer;
-                bool active = r != null && r.enabled && !r.forceRenderingOff;
-                uint layerMask = (uint)c.Layer < 32u ? (1u << c.Layer) : 0u;
-                bool unbounded = !c.IsRigidConservative && !c.IsDeformable;
-                primitiveScene.UpsertExternalShadowInvalidationSource(
-                    c.EntityId,
-                    in c.CurrentBounds,
-                    layerMask,
-                    isStatic: c.IsStaticLayer,
-                    isDeformable: c.IsDeformable,
-                    isUnbounded: unbounded,
-                    active: active);
-            }
+                    uint layerMask = (uint)c.Layer < 32u ? (1u << c.Layer) : 0u;
+                    bool unbounded = !c.IsRigidConservative && !c.IsDeformable;
+                    primitiveScene.UpsertExternalShadowInvalidationSource(
+                        c.EntityIdKey,
+                        in c.CurrentBounds,
+                        layerMask,
+                        isStatic: c.IsStaticLayer,
+                        isDeformable: c.IsDeformable,
+                        isUnbounded: unbounded,
+                        active: true);
+                }
 
-            for (int i = 0; i < m_TerrainCount; i++)
-            {
-                ref TrackedTerrain t = ref m_Terrains[i];
-                if (!fullResync && !t.InvalidatedThisFrame)
-                    continue;
-                t.InvalidatedThisFrame = false;
+                for (int i = 0; i < m_TerrainCount; i++)
+                {
+                    ref TrackedTerrain t = ref m_Terrains[i];
+                    if (!fullResync && !t.InvalidatedThisFrame)
+                        continue;
+                    t.InvalidatedThisFrame = false;
 
-                Terrain terrain = t.Terrain;
-                bool active = terrain != null && terrain.enabled && terrain.terrainData != null;
-                uint layerMask = (uint)t.Layer < 32u ? (1u << t.Layer) : 0u;
-                primitiveScene.UpsertExternalShadowInvalidationSource(
-                    t.EntityId,
-                    in t.CurrentBounds,
-                    layerMask,
-                    isStatic: true,
-                    isDeformable: false,
-                    isUnbounded: false,
-                    active: active);
+                    uint layerMask = (uint)t.Layer < 32u ? (1u << t.Layer) : 0u;
+                    primitiveScene.UpsertExternalShadowInvalidationSource(
+                        t.EntityIdKey,
+                        in t.CurrentBounds,
+                        layerMask,
+                        isStatic: true,
+                        isDeformable: false,
+                        isUnbounded: false,
+                        active: true);
+                }
+
+                m_HasDirtyExternalSources = false;
             }
         }
 
@@ -1090,12 +1625,43 @@ namespace VividRP.Runtime.VirtualShadowMap
             out Material customMaterial,
             out int customPassIndex)
         {
+            if (entry.Renderer is not MeshRenderer mr)
+            {
+                mesh = null;
+                cullMode = 2;
+                customMaterial = null;
+                customPassIndex = -1;
+                return false;
+            }
+
+            Matrix4x4 l2w = mr.localToWorldMatrix;
+            return TryClassifyCustomMaterialIndirectInternal(
+                in entry,
+                mr,
+                hasPropertyBlock: mr.HasPropertyBlock(),
+                isNegativeDeterminant: Matrix3x3Determinant(in l2w) < 0.0f,
+                out mesh,
+                out cullMode,
+                out customMaterial,
+                out customPassIndex);
+        }
+
+        private static bool TryClassifyCustomMaterialIndirectInternal(
+            in VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry entry,
+            MeshRenderer mr,
+            bool hasPropertyBlock,
+            bool isNegativeDeterminant,
+            out Mesh mesh,
+            out int cullMode,
+            out Material customMaterial,
+            out int customPassIndex)
+        {
             mesh = null;
             cullMode = 2;
             customMaterial = null;
             customPassIndex = -1;
 
-            if (entry.PageCasterPassIndex < 0 || entry.Renderer is not MeshRenderer mr)
+            if (entry.PageCasterPassIndex < 0 || mr == null)
                 return false;
 
             Material mat = entry.Material;
@@ -1103,7 +1669,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return false;
 
             // Renderers with MaterialPropertyBlock overrides stay on the DrawRenderer fallback path.
-            if (mr.HasPropertyBlock())
+            if (hasPropertyBlock)
                 return false;
 
             Mesh candidateMesh = entry.SharedMesh;
@@ -1120,12 +1686,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             if (mr.shadowCastingMode == ShadowCastingMode.TwoSided && !entry.MaterialDoubleSided)
                 return false;
 
-            if (!entry.MaterialDoubleSided)
-            {
-                Matrix4x4 l2w = mr.localToWorldMatrix;
-                if (Matrix3x3Determinant(in l2w) < 0.0f)
-                    return false;
-            }
+            if (!entry.MaterialDoubleSided && isNegativeDeterminant)
+                return false;
 
             int resolvedCull = entry.MaterialDoubleSided ? 0 : 2;
             if (!entry.MaterialDoubleSided && mat.HasProperty(CullPropertyId))
@@ -1148,26 +1710,58 @@ namespace VividRP.Runtime.VirtualShadowMap
                 + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
         }
 
+        private static float Matrix3x3Determinant(in float4x4 m)
+        {
+            return m.c0.x * (m.c1.y * m.c2.z - m.c2.y * m.c1.z)
+                - m.c1.x * (m.c0.y * m.c2.z - m.c2.y * m.c0.z)
+                + m.c2.x * (m.c0.y * m.c1.z - m.c1.y * m.c0.z);
+        }
+
         internal static bool TryClassifyRigidOpaqueIndirect(
             in VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry entry,
             bool isRigidConservative,
             out Mesh mesh,
             out int cullMode)
         {
+            if (!isRigidConservative || entry.Renderer is not MeshRenderer mr)
+            {
+                mesh = null;
+                cullMode = 2;
+                return false;
+            }
+
+            Matrix4x4 l2w = mr.localToWorldMatrix;
+            return TryClassifyRigidOpaqueIndirectInternal(
+                in entry,
+                mr,
+                isRigidConservative,
+                isNegativeDeterminant: Matrix3x3Determinant(in l2w) < 0.0f,
+                out mesh,
+                out cullMode);
+        }
+
+        private static bool TryClassifyRigidOpaqueIndirectInternal(
+            in VirtualShadowMapUnityCasterCompatibility.UnityLocalCasterEntry entry,
+            MeshRenderer mr,
+            bool isRigidConservative,
+            bool isNegativeDeterminant,
+            out Mesh mesh,
+            out int cullMode)
+        {
             mesh = null;
             cullMode = 2; // Cull Back
 
-            if (!isRigidConservative || entry.Renderer is not MeshRenderer mr)
+            if (!isRigidConservative || mr == null)
                 return false;
 
             Material mat = entry.Material;
             if (mat == null || entry.ShadowCasterPassIndex < 0)
                 return false;
 
-            if (!mr.TryGetComponent(out MeshFilter mf) || mf.sharedMesh == null)
+            Mesh candidateMesh = entry.SharedMesh;
+            if (candidateMesh == null && (!mr.TryGetComponent(out MeshFilter mf) || (candidateMesh = mf.sharedMesh) == null))
                 return false;
 
-            Mesh candidateMesh = mf.sharedMesh;
             if (entry.SubmeshIndex < 0 || entry.SubmeshIndex >= candidateMesh.subMeshCount
                 || candidateMesh.GetIndexCount(entry.SubmeshIndex) == 0u)
             {
@@ -1178,7 +1772,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             // materials remain on the Phase 2 DrawRenderer path so their custom ShadowCaster runs verbatim.
             if (mat.renderQueue > (int)RenderQueue.GeometryLast)
                 return false;
-            if (!string.Equals(mat.GetTag("RenderType", false), "Opaque", StringComparison.Ordinal))
+            if (!VirtualShadowMapUnityCasterCompatibility.IsMaterialRenderTypeOpaque(mat))
                 return false;
             if (mat.IsKeywordEnabled("_ALPHATEST_ON") || mat.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"))
                 return false;
@@ -1199,111 +1793,220 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
 
             // Flip Front/Back winding if the object transform has negative determinant (mirrored scale).
-            if (resolvedCull != 0)
-            {
-                Matrix4x4 l2w = mr.localToWorldMatrix;
-                if (Matrix3x3Determinant(in l2w) < 0.0f)
-                    resolvedCull = resolvedCull == 2 ? 1 : 2;
-            }
+            if (resolvedCull != 0 && isNegativeDeterminant)
+                resolvedCull = resolvedCull == 2 ? 1 : 2;
 
             mesh = candidateMesh;
             cullMode = resolvedCull;
             return true;
         }
 
-        private void RebuildLayerEntryArrays()
+        private void RebuildLayerEntryArrays(SceneWorld world)
         {
-            m_StaticEntryCount = 0;
-            m_DynamicEntryCount = 0;
-            m_StaticFallbackEntryCount = 0;
-            m_DynamicFallbackEntryCount = 0;
-            m_StaticIndirectLayer.Clear();
-            m_DynamicIndirectLayer.Clear();
+            using (s_RebuildEntriesMarker.Auto())
+            {
+                m_StaticEntryCount = 0;
+                m_DynamicEntryCount = 0;
+                m_StaticFallbackEntryCount = 0;
+                m_DynamicFallbackEntryCount = 0;
+                m_StaticIndirectLayer.Clear();
+                m_DynamicIndirectLayer.Clear();
 
+                for (int i = 0; i < m_CasterCount; i++)
+                {
+                    ref TrackedCaster c = ref m_Casters[i];
+                    c.DynamicIndirectStart = -1;
+                    c.DynamicIndirectCount = 0;
+                    if (c.EntryCount <= 0 || c.EntryStart < 0 || c.EntryStart + c.EntryCount > m_AllEntryCount)
+                        continue;
+
+                    SceneWorldTransform ecsWt = default;
+                    SceneLocalBounds ecsLb = default;
+                    SceneWorldBounds ecsWb = default;
+                    bool hasEcsComponents = world != null
+                        && world.TryGetEntityByUnityId(c.UnityEntityId, out SceneEntity entity)
+                        && world.TryGetComponent(entity, out ecsWt)
+                        && world.TryGetComponent(entity, out ecsLb)
+                        && world.TryGetComponent(entity, out ecsWb);
+
+                    bool isNegativeDet = hasEcsComponents
+                        ? Matrix3x3Determinant(in ecsWt.LocalToWorld) < 0.0f
+                        : (c.Renderer != null && Matrix3x3Determinant(c.Renderer.localToWorldMatrix) < 0.0f);
+
+                    if (c.IsStaticLayer)
+                    {
+                        int needed = m_StaticEntryCount + c.EntryCount;
+                        if (m_StaticEntries.Length < needed)
+                            Array.Resize(ref m_StaticEntries, Mathf.NextPowerOfTwo(needed));
+                        Array.Copy(m_AllEntries, c.EntryStart, m_StaticEntries, m_StaticEntryCount, c.EntryCount);
+                        m_StaticEntryCount = needed;
+
+                        for (int e = 0; e < c.EntryCount; e++)
+                        {
+                            ref readonly var entry = ref m_AllEntries[c.EntryStart + e];
+                            var mr = entry.Renderer as MeshRenderer;
+                            if (TryClassifyRigidOpaqueIndirectInternal(in entry, mr, c.IsRigidConservative, isNegativeDet, out Mesh mesh, out int cullMode))
+                            {
+                                if (hasEcsComponents)
+                                    m_StaticIndirectLayer.AddInstanceFromEcs(c.UnityEntityId, entry.Renderer, in ecsWt, in ecsLb, in ecsWb, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
+                                else
+                                    m_StaticIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
+                            }
+                            else if (TryClassifyCustomMaterialIndirectInternal(
+                                         in entry, mr, c.HasPropertyBlock, isNegativeDet,
+                                         out Mesh customMesh, out int customCull,
+                                         out Material customMat, out int customPass))
+                            {
+                                if (hasEcsComponents)
+                                    m_StaticIndirectLayer.AddInstanceFromEcs(c.UnityEntityId, entry.Renderer, in ecsWt, in ecsLb, in ecsWb, customMesh, entry.SubmeshIndex, customCull, entry.Layer, customMat, customPass, entry.WpoPadding);
+                                else
+                                    m_StaticIndirectLayer.AddInstance(entry.Renderer, customMesh, entry.SubmeshIndex, customCull, entry.Layer, customMat, customPass, entry.WpoPadding);
+                            }
+                            else
+                            {
+                                if (m_StaticFallbackEntryCount >= m_StaticFallbackEntries.Length)
+                                    Array.Resize(ref m_StaticFallbackEntries, Mathf.NextPowerOfTwo(m_StaticFallbackEntryCount + 1));
+                                m_StaticFallbackEntries[m_StaticFallbackEntryCount++] = entry;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        int needed = m_DynamicEntryCount + c.EntryCount;
+                        if (m_DynamicEntries.Length < needed)
+                            Array.Resize(ref m_DynamicEntries, Mathf.NextPowerOfTwo(needed));
+                        Array.Copy(m_AllEntries, c.EntryStart, m_DynamicEntries, m_DynamicEntryCount, c.EntryCount);
+                        m_DynamicEntryCount = needed;
+
+                        int dynIndirectStart = m_DynamicIndirectLayer.InstanceCount;
+                        for (int e = 0; e < c.EntryCount; e++)
+                        {
+                            ref readonly var entry = ref m_AllEntries[c.EntryStart + e];
+                            var mr = entry.Renderer as MeshRenderer;
+                            if (TryClassifyRigidOpaqueIndirectInternal(in entry, mr, c.IsRigidConservative, isNegativeDet, out Mesh mesh, out int cullMode))
+                            {
+                                if (hasEcsComponents)
+                                    m_DynamicIndirectLayer.AddInstanceFromEcs(c.UnityEntityId, entry.Renderer, in ecsWt, in ecsLb, in ecsWb, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
+                                else
+                                    m_DynamicIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
+                            }
+                            else if (TryClassifyCustomMaterialIndirectInternal(
+                                         in entry, mr, c.HasPropertyBlock, isNegativeDet,
+                                         out Mesh customMesh, out int customCull,
+                                         out Material customMat, out int customPass))
+                            {
+                                if (hasEcsComponents)
+                                    m_DynamicIndirectLayer.AddInstanceFromEcs(c.UnityEntityId, entry.Renderer, in ecsWt, in ecsLb, in ecsWb, customMesh, entry.SubmeshIndex, customCull, entry.Layer, customMat, customPass, entry.WpoPadding);
+                                else
+                                    m_DynamicIndirectLayer.AddInstance(entry.Renderer, customMesh, entry.SubmeshIndex, customCull, entry.Layer, customMat, customPass, entry.WpoPadding);
+                            }
+                            else
+                            {
+                                if (m_DynamicFallbackEntryCount >= m_DynamicFallbackEntries.Length)
+                                    Array.Resize(ref m_DynamicFallbackEntries, Mathf.NextPowerOfTwo(m_DynamicFallbackEntryCount + 1));
+                                m_DynamicFallbackEntries[m_DynamicFallbackEntryCount++] = entry;
+                            }
+                        }
+
+                        int dynIndirectCount = m_DynamicIndirectLayer.InstanceCount - dynIndirectStart;
+                        if (dynIndirectCount > 0)
+                        {
+                            c.DynamicIndirectStart = dynIndirectStart;
+                            c.DynamicIndirectCount = dynIndirectCount;
+                        }
+                    }
+                }
+
+                // Append bounded heightmap Terrains into StaticIndirectLayer (1 DrawMeshInstancedIndirect batch per Terrain).
+                if (m_TerrainCount > 0)
+                {
+                    Mesh chunkMesh = EnsureTerrainChunkUnitMesh();
+                    for (int t = 0; t < m_TerrainCount; t++)
+                    {
+                        Terrain terrain = m_Terrains[t].Terrain;
+                        if (terrain != null && terrain.enabled && terrain.terrainData != null)
+                            m_StaticIndirectLayer.AddTerrainChunks(terrain, chunkMesh, TerrainChunkQuads);
+                    }
+                }
+
+                m_StaticIndirectLayer.MarkChanged();
+                m_DynamicIndirectLayer.MarkChanged();
+            }
+        }
+
+        private void RebuildPersistentDeformableBounds()
+        {
+            m_PersistentDeformableDynamicBounds.Clear();
+            m_PersistentDeformableLocalBounds.Clear();
+            float dynamicFlagBits = math.asfloat(LocalInvalidationDynamicBit);
             for (int i = 0; i < m_CasterCount; i++)
             {
-                ref readonly TrackedCaster c = ref m_Casters[i];
-                if (c.EntryCount <= 0)
+                ref TrackedCaster c = ref m_Casters[i];
+                if (!c.IsDeformable)
+                {
+                    c.PersistentDeformableSlot = -1;
                     continue;
-
-                if (c.IsStaticLayer)
-                {
-                    int needed = m_StaticEntryCount + c.EntryCount;
-                    if (m_StaticEntries.Length < needed)
-                        Array.Resize(ref m_StaticEntries, Mathf.NextPowerOfTwo(needed));
-                    Array.Copy(m_AllEntries, c.EntryStart, m_StaticEntries, m_StaticEntryCount, c.EntryCount);
-                    m_StaticEntryCount = needed;
-
-                    for (int e = 0; e < c.EntryCount; e++)
-                    {
-                        ref readonly var entry = ref m_AllEntries[c.EntryStart + e];
-                        if (TryClassifyRigidOpaqueIndirect(in entry, c.IsRigidConservative, out Mesh mesh, out int cullMode))
-                        {
-                            m_StaticIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
-                        }
-                        else if (TryClassifyCustomMaterialIndirect(
-                                     in entry, out Mesh customMesh, out int customCull,
-                                     out Material customMat, out int customPass))
-                        {
-                            m_StaticIndirectLayer.AddInstance(
-                                entry.Renderer, customMesh, entry.SubmeshIndex, customCull,
-                                entry.Layer, customMat, customPass, entry.WpoPadding);
-                        }
-                        else
-                        {
-                            if (m_StaticFallbackEntryCount >= m_StaticFallbackEntries.Length)
-                                Array.Resize(ref m_StaticFallbackEntries, Mathf.NextPowerOfTwo(m_StaticFallbackEntryCount + 1));
-                            m_StaticFallbackEntries[m_StaticFallbackEntryCount++] = entry;
-                        }
-                    }
                 }
-                else
-                {
-                    int needed = m_DynamicEntryCount + c.EntryCount;
-                    if (m_DynamicEntries.Length < needed)
-                        Array.Resize(ref m_DynamicEntries, Mathf.NextPowerOfTwo(needed));
-                    Array.Copy(m_AllEntries, c.EntryStart, m_DynamicEntries, m_DynamicEntryCount, c.EntryCount);
-                    m_DynamicEntryCount = needed;
 
-                    for (int e = 0; e < c.EntryCount; e++)
-                    {
-                        ref readonly var entry = ref m_AllEntries[c.EntryStart + e];
-                        if (TryClassifyRigidOpaqueIndirect(in entry, c.IsRigidConservative, out Mesh mesh, out int cullMode))
-                        {
-                            m_DynamicIndirectLayer.AddInstance(entry.Renderer, mesh, entry.SubmeshIndex, cullMode, entry.Layer);
-                        }
-                        else if (TryClassifyCustomMaterialIndirect(
-                                     in entry, out Mesh customMesh, out int customCull,
-                                     out Material customMat, out int customPass))
-                        {
-                            m_DynamicIndirectLayer.AddInstance(
-                                entry.Renderer, customMesh, entry.SubmeshIndex, customCull,
-                                entry.Layer, customMat, customPass, entry.WpoPadding);
-                        }
-                        else
-                        {
-                            if (m_DynamicFallbackEntryCount >= m_DynamicFallbackEntries.Length)
-                                Array.Resize(ref m_DynamicFallbackEntries, Mathf.NextPowerOfTwo(m_DynamicFallbackEntryCount + 1));
-                            m_DynamicFallbackEntries[m_DynamicFallbackEntryCount++] = entry;
-                        }
-                    }
+                Bounds b = c.CurrentBounds;
+                if (b.extents.sqrMagnitude <= 1e-10f)
+                {
+                    c.PersistentDeformableSlot = -1;
+                    continue;
                 }
+
+                int slot = m_PersistentDeformableDynamicBounds.Length;
+                c.PersistentDeformableSlot = slot;
+                var item = new VividStaticShadowInvalidationBounds
+                {
+                    BoundsMin = new float4(b.min, 0.0f),
+                    BoundsMax = new float4(b.max, 0.0f),
+                };
+                m_PersistentDeformableDynamicBounds.Add(item);
+
+                item.BoundsMin.w = dynamicFlagBits;
+                m_PersistentDeformableLocalBounds.Add(item);
             }
+            m_CombinedDynamicInvalidationDirty = true;
+            m_CombinedLocalInvalidationDirty = true;
+            BumpPersistentDeformableBoundsRevision();
+        }
 
-            // Append bounded heightmap Terrains into StaticIndirectLayer (1 DrawMeshInstancedIndirect batch per Terrain).
-            if (m_TerrainCount > 0)
+        private void UpdatePersistentDeformableSlotInPlace(ref TrackedCaster caster, in Bounds newBounds)
+        {
+            int slot = caster.PersistentDeformableSlot;
+            if (m_PersistentDeformableBoundsDirty
+                || slot < 0
+                || !m_PersistentDeformableDynamicBounds.IsCreated
+                || slot >= m_PersistentDeformableDynamicBounds.Length
+                || newBounds.extents.sqrMagnitude <= 1e-10f)
             {
-                Mesh chunkMesh = EnsureTerrainChunkUnitMesh();
-                for (int t = 0; t < m_TerrainCount; t++)
-                {
-                    Terrain terrain = m_Terrains[t].Terrain;
-                    if (terrain != null && terrain.enabled && terrain.terrainData != null)
-                        m_StaticIndirectLayer.AddTerrainChunks(terrain, chunkMesh, TerrainChunkQuads);
-                }
+                m_PersistentDeformableBoundsDirty = true;
+                return;
             }
 
-            m_StaticIndirectLayer.MarkChanged();
-            m_DynamicIndirectLayer.MarkChanged();
+            var item = new VividStaticShadowInvalidationBounds
+            {
+                BoundsMin = new float4(newBounds.min, 0.0f),
+                BoundsMax = new float4(newBounds.max, 0.0f),
+            };
+            m_PersistentDeformableDynamicBounds[slot] = item;
+
+            item.BoundsMin.w = math.asfloat(LocalInvalidationDynamicBit);
+            m_PersistentDeformableLocalBounds[slot] = item;
+            m_CombinedDynamicInvalidationDirty = true;
+            m_CombinedLocalInvalidationDirty = true;
+            BumpPersistentDeformableBoundsRevision();
+        }
+
+        private void BumpPersistentDeformableBoundsRevision()
+        {
+            unchecked
+            {
+                m_PersistentDeformableBoundsRevision++;
+                if (m_PersistentDeformableBoundsRevision == 0u)
+                    m_PersistentDeformableBoundsRevision = 1u;
+            }
         }
 
         private void EmitInvalidation(Bounds bounds, bool invalidateStatic, bool invalidateDynamic)
@@ -1319,30 +2022,30 @@ namespace VividRP.Runtime.VirtualShadowMap
             if (invalidateStatic)
                 m_StaticInvalidationBounds.Add(item);
             if (invalidateDynamic)
-                m_DynamicInvalidationBounds.Add(item);
+            {
+                m_DeltaDynamicInvalidationBounds.Add(item);
+                m_CombinedDynamicInvalidationDirty = true;
+            }
 
             uint flags = (invalidateStatic ? LocalInvalidationStaticBit : 0u)
                 | (invalidateDynamic ? LocalInvalidationDynamicBit : 0u);
             if (flags != 0u)
             {
                 item.BoundsMin.w = math.asfloat(flags);
-                m_LocalInvalidationBounds.Add(item);
+                m_DeltaLocalInvalidationBounds.Add(item);
+                m_CombinedLocalInvalidationDirty = true;
             }
         }
 
         public void Dispose()
         {
-            if (m_TrackingRegistered)
-            {
-                ObjectDispatcherService.UnregisterTransformTracker(m_MeshTransformTracker);
-                ObjectDispatcherService.UnregisterTransformTracker(m_SkinnedTransformTracker);
-                m_MeshTransformTracker = null;
-                m_SkinnedTransformTracker = null;
-                m_TrackingRegistered = false;
-            }
             if (m_StaticInvalidationBounds.IsCreated) m_StaticInvalidationBounds.Dispose();
-            if (m_DynamicInvalidationBounds.IsCreated) m_DynamicInvalidationBounds.Dispose();
-            if (m_LocalInvalidationBounds.IsCreated) m_LocalInvalidationBounds.Dispose();
+            if (m_DeltaDynamicInvalidationBounds.IsCreated) m_DeltaDynamicInvalidationBounds.Dispose();
+            if (m_DeltaLocalInvalidationBounds.IsCreated) m_DeltaLocalInvalidationBounds.Dispose();
+            if (m_PersistentDeformableDynamicBounds.IsCreated) m_PersistentDeformableDynamicBounds.Dispose();
+            if (m_PersistentDeformableLocalBounds.IsCreated) m_PersistentDeformableLocalBounds.Dispose();
+            if (m_CombinedDynamicInvalidationBounds.IsCreated) m_CombinedDynamicInvalidationBounds.Dispose();
+            if (m_CombinedLocalInvalidationBounds.IsCreated) m_CombinedLocalInvalidationBounds.Dispose();
             m_StaticIndirectLayer.Dispose();
             m_DynamicIndirectLayer.Dispose();
             if (m_TerrainChunkUnitMesh != null)
@@ -1352,13 +2055,19 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
             m_EntityToSlot.Clear();
             m_TerrainEntityToSlot.Clear();
-            m_PendingMovedIds.Clear();
             m_PendingRemovedExternalIds.Clear();
+            if (m_CasterCount > 0)
+                Array.Clear(m_Casters, 0, m_CasterCount);
             if (m_TerrainCount > 0)
                 Array.Clear(m_Terrains, 0, m_TerrainCount);
             m_TerrainCount = 0;
             m_LastSyncedPrimitiveScene = null;
             m_LastSyncedPrimitiveSceneToken = 0u;
+            m_HasDirtyExternalSources = false;
+            m_PersistentDeformableBoundsDirty = true;
+            m_PersistentDeformableBoundsRevision = 1u;
+            m_CombinedDynamicInvalidationDirty = false;
+            m_CombinedLocalInvalidationDirty = false;
             m_CasterCount = 0;
             m_AllEntryCount = 0;
             m_StaticEntryCount = 0;
@@ -1366,6 +2075,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_StaticFallbackEntryCount = 0;
             m_DynamicFallbackEntryCount = 0;
             m_CameraStateCount = 0;
+            m_SyncedWorldId = 0;
+            m_LastConsumedDomainEpoch = 0u;
+            m_LastConsumedDomainRevision = 0u;
             m_LastSyncedValidationRevision = uint.MaxValue;
         }
     }

@@ -154,7 +154,7 @@ namespace VividRP.Runtime
 
         private struct LfvSortEntry
         {
-            public VividLocalFogVolume Component;
+            public int Index;
             public int Priority;
             public float DistanceSq;
         }
@@ -170,8 +170,8 @@ namespace VividRP.Runtime
         private readonly MaterialPropertyBlock m_CompositeMpb = new();
         private readonly CameraRelativeSystem<FogCameraHistoryState> m_CameraHistories = new();
 
-        // Zero-alloc scratch collections for LFV sorting and GPU upload.
-        private readonly List<VividLocalFogVolume> m_LfvScratchComponents = new(LfvMaxInstances);
+        // Zero-alloc scratch collections for LFV sorting and GPU upload (value-type ECS read path).
+        private readonly SceneLocalFogVolumeData[] m_LfvEcsScratch = new SceneLocalFogVolumeData[LfvMaxInstances];
         private readonly LfvSortEntry[] m_LfvSortScratch = new LfvSortEntry[LfvMaxInstances];
         private readonly VividLocalFogVolumeGpuInstance[] m_LfvGpuScratch = new VividLocalFogVolumeGpuInstance[LfvMaxInstances];
         private readonly Vector4[] m_LfvSphereScratch = new Vector4[LfvMaxInstances];
@@ -291,10 +291,12 @@ namespace VividRP.Runtime
             var camera = cameraData.camera;
             var heightFog = VividEnvironmentSceneRegistry.ResolveExponentialHeightFog(camera);
 
-            m_LfvScratchComponents.Clear();
-            VividEnvironmentSceneRegistry.CollectLocalFogVolumes(camera, m_LfvScratchComponents);
+            int lfvCollectedCount = VividEnvironmentEcsModule.CollectLocalFogVolumeData(
+                camera,
+                m_LfvEcsScratch,
+                LfvMaxInstances);
 
-            if (heightFog == null && m_LfvScratchComponents.Count == 0)
+            if (heightFog == null && lfvCollectedCount == 0)
                 return false;
 
             EnsureStaticBuffersAndFallbacks();
@@ -306,7 +308,7 @@ namespace VividRP.Runtime
             var nearPlane = camera != null ? Mathf.Max(camera.nearClipPlane, 0.01f) : 0.1f;
 
             // Sort LocalFogVolumes back-to-front by (fogSortPriority asc, distanceSq desc).
-            var lfvCount = GatherAndUploadLocalFogVolumes(cameraPosWS);
+            var lfvCount = GatherAndUploadLocalFogVolumes(lfvCollectedCount, cameraPosWS);
 
             // Upload directional lights & bind resident GPU local light pool (0B local light upload).
             var lightData = frameData.Contains<VividLightData>() ? frameData.Get<VividLightData>() : null;
@@ -801,21 +803,22 @@ namespace VividRP.Runtime
             VirtualShadowMapWorldSampleBinding.Bind(mpb, m_ActiveShadowData);
         }
 
-        private int GatherAndUploadLocalFogVolumes(Vector3 cameraPosWS)
+        private int GatherAndUploadLocalFogVolumes(int collectedCount, Vector3 cameraPosWS)
         {
-            var count = Mathf.Min(m_LfvScratchComponents.Count, LfvMaxInstances);
+            var count = Mathf.Min(collectedCount, LfvMaxInstances);
             if (count == 0)
                 return 0;
 
+            Unity.Mathematics.float3 camPos = new Unity.Mathematics.float3(cameraPosWS.x, cameraPosWS.y, cameraPosWS.z);
             for (int i = 0; i < count; i++)
             {
-                var c = m_LfvScratchComponents[i];
-                var d = c.transform.position - cameraPosWS;
+                ref readonly SceneLocalFogVolumeData vol = ref m_LfvEcsScratch[i];
+                Unity.Mathematics.float3 d = vol.WorldPosition - camPos;
                 m_LfvSortScratch[i] = new LfvSortEntry
                 {
-                    Component = c,
-                    Priority = c.fogSortPriority,
-                    DistanceSq = d.sqrMagnitude
+                    Index = i,
+                    Priority = vol.SortPriority,
+                    DistanceSq = Unity.Mathematics.math.lengthsq(d)
                 };
             }
 
@@ -834,9 +837,9 @@ namespace VividRP.Runtime
 
             for (int i = 0; i < count; i++)
             {
-                var comp = m_LfvSortScratch[i].Component;
-                m_LfvGpuScratch[i] = comp.PackGpuInstance(cameraPosWS);
-                m_LfvSphereScratch[i] = comp.GetCullingSphereRelativeToCamera(cameraPosWS);
+                ref readonly SceneLocalFogVolumeData vol = ref m_LfvEcsScratch[m_LfvSortScratch[i].Index];
+                m_LfvGpuScratch[i] = vol.BuildGpuInstance(in camPos);
+                m_LfvSphereScratch[i] = vol.BuildCullingSphere(in camPos);
             }
 
             m_LfvInstancesBuffer.SetData(m_LfvGpuScratch, 0, 0, count);

@@ -72,33 +72,7 @@ namespace VividRP.Runtime.GPUDriven
         private bool m_ShadowChangesRequireFullRefresh;
         private readonly HashSet<(EntityId entityId, int subMeshIndex)> m_MissingProxyWarningKeys = new(s_EntityIdSubMeshIndexComparer);
         private readonly List<VividMeshletCollectionAsset> m_CurrentReferencedMeshletAssets = new();
-        private sealed class MeshDestructionTracker : ObjectTracker<Mesh>
-        {
-            public MeshDestructionTracker()
-                : base(ObjectDispatcherService.TypeTrackingFlags.All)
-            {
-            }
-
-            public override void ProcessData(
-                List<UnityEngine.Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                if (destroyedId.Length == 0)
-                    return;
-
-                unchecked
-                {
-                    s_GlobalMeshDestructionRevision++;
-                    if (s_GlobalMeshDestructionRevision == 0u)
-                        s_GlobalMeshDestructionRevision = 1u;
-                }
-            }
-        }
-
-        private static MeshDestructionTracker s_MeshDestructionTracker;
         private static bool s_MeshDestructionTrackerRegistered;
-        private static uint s_GlobalMeshDestructionRevision = 1u;
 
         private readonly List<VividMeshletCollectionAsset> m_TrackedMeshletAssets = new();
         private readonly List<GPUDrivenMaterialProxy> m_CurrentReferencedMaterialProxies = new();
@@ -602,7 +576,7 @@ namespace VividRP.Runtime.GPUDriven
                 && m_RenderabilityDualSlabGlobalRevision == GPUDrivenDualSlabMaterialDefinition.GlobalRevision
                 && m_RenderabilityGraphGlobalContentRevision == MaterialGraphImportAsset.GlobalContentRevision
                 && m_RenderabilityFrozenCatalogGlobalRevision == MaterialProgramCatalogAsset.GlobalRuntimeRevision
-                && m_RenderabilityMeshDestructionRevision == s_GlobalMeshDestructionRevision)
+                && m_RenderabilityMeshDestructionRevision == AssetRevisionBus.GetDestructionRevision(VividTrackedAssetKind.Mesh))
             {
                 return false;
             }
@@ -1020,7 +994,7 @@ namespace VividRP.Runtime.GPUDriven
             m_RenderabilityDualSlabGlobalRevision = GPUDrivenDualSlabMaterialDefinition.GlobalRevision;
             m_RenderabilityGraphGlobalContentRevision = MaterialGraphImportAsset.GlobalContentRevision;
             m_RenderabilityFrozenCatalogGlobalRevision = MaterialProgramCatalogAsset.GlobalRuntimeRevision;
-            m_RenderabilityMeshDestructionRevision = s_GlobalMeshDestructionRevision;
+            m_RenderabilityMeshDestructionRevision = AssetRevisionBus.GetDestructionRevision(VividTrackedAssetKind.Mesh);
             m_HasCachedRenderabilitySnapshot = true;
         }
 
@@ -1029,8 +1003,7 @@ namespace VividRP.Runtime.GPUDriven
             if (s_MeshDestructionTrackerRegistered)
                 return;
 
-            s_MeshDestructionTracker ??= new MeshDestructionTracker();
-            ObjectDispatcherService.RegisterObjectTracker(s_MeshDestructionTracker);
+            AssetRevisionBus.AcquireCategory(VividTrackedAssetKind.Mesh);
             s_MeshDestructionTrackerRegistered = true;
 
 #if UNITY_EDITOR
@@ -1047,15 +1020,14 @@ namespace VividRP.Runtime.GPUDriven
             if (!s_MeshDestructionTrackerRegistered)
                 return;
 
-            if (s_MeshDestructionTracker != null)
-                ObjectDispatcherService.UnregisterObjectTracker(s_MeshDestructionTracker);
+            AssetRevisionBus.ReleaseCategory(VividTrackedAssetKind.Mesh);
             s_MeshDestructionTrackerRegistered = false;
         }
 
         private static void FlushMeshDestructionUpdates()
         {
             EnsureMeshDestructionTrackerRegistered();
-            ObjectDispatcherService.ProcessTypeUpdates(typeof(Mesh));
+            AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Mesh);
         }
 
         private void TrackFallbackMaterial(Material material)

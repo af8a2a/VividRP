@@ -759,8 +759,7 @@ namespace VividRP.Runtime.Particle
                 s_RendererManager.CompletePendingUpload();
                 CompletePendingSimulations();
                 VividParticleForceFieldRegistry.Prepare();
-                VividParticleWindZoneRegistry.Prepare();
-                VividParticleColliderRegistry.Prepare();
+                PrepareSceneParticleRegistriesIfNeeded(system);
                 state.ScheduleAutomatic(deltaTime, requireActive: false);
                 state.CompletePending();
             }
@@ -1128,8 +1127,7 @@ namespace VividRP.Runtime.Particle
                 s_RendererManager.CompletePendingUpload();
                 CompletePendingSimulations();
                 VividParticleForceFieldRegistry.Prepare();
-                VividParticleWindZoneRegistry.Prepare();
-                VividParticleColliderRegistry.Prepare();
+                PrepareSceneParticleRegistriesIfNeeded(system);
 
                 if (restart)
                     state.ResetSimulation(state.CaptureFrameSnapshot(0.0f), clearParticles: true);
@@ -1179,8 +1177,7 @@ namespace VividRP.Runtime.Particle
                 s_RendererManager.CompletePendingUpload();
                 CompletePendingSimulations();
                 VividParticleForceFieldRegistry.Prepare();
-                VividParticleWindZoneRegistry.Prepare();
-                VividParticleColliderRegistry.Prepare();
+                PrepareSceneParticleRegistriesIfNeeded(system);
                 state.SimulateDeltaImmediate(state.CaptureFrameSnapshot(deltaTime), allowEmission);
             }
 
@@ -1681,6 +1678,37 @@ namespace VividRP.Runtime.Particle
             CompletePendingSimulations();
             VividParticleWindZoneRegistry.Prepare();
             return VividParticleWindZoneRegistry.count;
+        }
+
+        private static void PrepareSceneParticleRegistriesIfNeeded(VividParticleSystem singleSystem = null)
+        {
+            bool needsWind = false;
+            bool needsColliders = false;
+            if (singleSystem != null)
+            {
+                needsWind = singleSystem.externalForces.enabled;
+                needsColliders = singleSystem.collision.enabled || singleSystem.trigger.enabled;
+            }
+            else
+            {
+                foreach (KeyValuePair<VividParticleSystem, ParticleSystemState> pair in s_States)
+                {
+                    VividParticleSystem sys = pair.Key;
+                    if (sys == null)
+                        continue;
+                    if (sys.externalForces.enabled)
+                        needsWind = true;
+                    if (sys.collision.enabled || sys.trigger.enabled)
+                        needsColliders = true;
+                    if (needsWind && needsColliders)
+                        break;
+                }
+            }
+
+            if (needsWind)
+                VividParticleWindZoneRegistry.Prepare();
+            if (needsColliders)
+                VividParticleColliderRegistry.Prepare();
         }
 
         internal static int GetWindZoneRegistryVersionForTests() =>

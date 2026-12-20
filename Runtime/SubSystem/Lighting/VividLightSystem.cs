@@ -1,13 +1,16 @@
+using System;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
+using VividRP.Runtime.SceneECS;
 
 namespace VividRP.Runtime.Lighting
 {
     /// <summary>
-    /// Top-level VividSubsystem owning VividLightScene, ObjectDispatcher tracker, GPU-resident buffer set,
-    /// and per-camera Burst culler. Schedules light culling at the beginCameraRendering boundary to overlap
-    /// Unity's ScriptableRenderContext.Cull while keeping GPU light data persistently resident.
+    /// Top-level VividSubsystem owning VividLightScene, SceneECS Light ingestion module, GPU-resident
+    /// buffer set, and per-camera Burst culler. Schedules light culling at the beginCameraRendering
+    /// boundary to overlap Unity's ScriptableRenderContext.Cull while keeping GPU light data
+    /// persistently resident.
     /// </summary>
     public sealed class VividLightSystem : VividSubsystem<VividLightSystem>
     {
@@ -15,9 +18,13 @@ namespace VividRP.Runtime.Lighting
         private static readonly ProfilerMarker s_ScheduleCullMarker = new("VividRP.LightSystem.ScheduleCull");
 
         private VividLightScene m_Scene;
-        private VividLightSceneTracker m_Tracker;
+        private VividLightEcsModule m_LightEcsModule;
         private VividLightSceneBufferSet m_BufferSet;
         private VividLightCameraCuller m_CameraCuller;
+        private Action m_BeforeMutationBarrier;
+        private int m_SyncedWorldId;
+        private uint m_LastConsumedLightEpoch;
+        private uint m_LastConsumedLightRevision;
         private int m_LastPreparedFrameIndex = -1;
 
 #if UNITY_EDITOR
@@ -35,7 +42,16 @@ namespace VividRP.Runtime.Lighting
             Initialize();
         }
 
+        internal static void PrepareFrame(int frameIndex)
+        {
+            if (!IsInitialized)
+                Initialize();
+
+            Instance.PrepareFrameIfNeeded(frameIndex);
+        }
+
         internal static VividLightScene Scene => IsInitialized ? Instance.m_Scene : null;
+        internal static VividLightEcsModule LightEcsModule => IsInitialized ? Instance.m_LightEcsModule : null;
         internal static VividLightSceneBufferSet BufferSet => IsInitialized ? Instance.m_BufferSet : null;
         internal static VividLightCameraCuller CameraCuller => IsInitialized ? Instance.m_CameraCuller : null;
 
@@ -76,7 +92,7 @@ namespace VividRP.Runtime.Lighting
             if (additionalData == null)
                 return;
 
-            RawInstance?.m_Tracker?.EnqueueDirtyAdditionalData(additionalData);
+            RawInstance?.m_LightEcsModule?.EnqueueDirtyAdditionalData(additionalData);
         }
 
         /// <summary>
@@ -124,25 +140,53 @@ namespace VividRP.Runtime.Lighting
 
         protected override void OnInitialize()
         {
+            VividSceneEcsManager.EnsureInitialized();
+
             m_Scene = new VividLightScene();
             m_BufferSet = new VividLightSceneBufferSet();
             m_CameraCuller = new VividLightCameraCuller();
-            m_Tracker = new VividLightSceneTracker(m_Scene, m_CameraCuller.CompleteAndInvalidateAll);
-            m_Tracker.RegisterAndBootstrap();
+            m_BeforeMutationBarrier = m_CameraCuller.CompleteAndInvalidateAll;
+            m_SyncedWorldId = 0;
+            m_LastConsumedLightEpoch = 0u;
+            m_LastConsumedLightRevision = 0u;
+
+            m_LightEcsModule = new VividLightEcsModule();
+            VividSceneEcsManager.Instance.RegisterModule(m_LightEcsModule);
+
+            // Populate VividLightScene immediately from bootstrapped SceneWorld light entities.
+            m_Scene.SyncFromSceneEcs(
+                VividSceneEcsManager.World,
+                m_LightEcsModule,
+                ref m_SyncedWorldId,
+                ref m_LastConsumedLightEpoch,
+                ref m_LastConsumedLightRevision,
+                m_BeforeMutationBarrier);
+
             m_LastPreparedFrameIndex = -1;
         }
 
         protected override void OnDeinitialize()
         {
             m_CameraCuller?.CompleteAndInvalidateAll();
-            m_Tracker?.Dispose();
-            m_Tracker = null;
+
+            if (m_LightEcsModule != null)
+            {
+                if (VividSceneEcsManager.IsInitialized)
+                    VividSceneEcsManager.Instance.UnregisterModule(m_LightEcsModule);
+                m_LightEcsModule.Dispose();
+                m_LightEcsModule = null;
+            }
+
+            m_BeforeMutationBarrier = null;
             m_CameraCuller?.Dispose();
             m_CameraCuller = null;
             m_BufferSet?.Dispose();
             m_BufferSet = null;
             m_Scene?.Dispose();
             m_Scene = null;
+            m_SyncedWorldId = 0;
+            m_LastConsumedLightEpoch = 0u;
+            m_LastConsumedLightRevision = 0u;
             m_LastPreparedFrameIndex = -1;
         }
 
@@ -161,9 +205,23 @@ namespace VividRP.Runtime.Lighting
                 bool isNewFrame = frameIndex != m_LastPreparedFrameIndex;
                 uint revisionBeforeSync = m_Scene.LocalLightRevision;
 
-                // Always drain targeted ObjectDispatcher updates (O(1) when empty) so late
-                // beginCameraRendering callbacks or Edit Mode inspector/gizmo drags are captured.
-                m_Tracker.SyncPendingChanges();
+                VividSceneEcsManager manager = VividSceneEcsManager.Instance;
+                // Inside a synced VividRenderPipeline frame this returns immediately in O(1);
+                // outside a pipeline frame (unit tests / editor tools) it drains Light channels
+                // inside a SceneWorld ingestion scope.
+                if (!manager.SyncDomainIfOutsidePipelineFrame(m_LightEcsModule))
+                {
+                    // O(1) zero-alloc fast check for late mid-frame VividAdditionalLightData pushes.
+                    m_LightEcsModule.FlushLateDirtyAdditionalDataIfAny(manager);
+                }
+
+                m_Scene.SyncFromSceneEcs(
+                    manager.OwnedWorld,
+                    m_LightEcsModule,
+                    ref m_SyncedWorldId,
+                    ref m_LastConsumedLightEpoch,
+                    ref m_LastConsumedLightRevision,
+                    m_BeforeMutationBarrier);
 
                 if (isNewFrame || m_Scene.LocalLightRevision != revisionBeforeSync)
                 {

@@ -188,6 +188,30 @@ namespace VividRP.Runtime.GPUDriven.Bindless
             }
         }
 
+        internal void AddPotentialDirtyTextureIdRange(NativeArray<EntityId> textureIds)
+        {
+            ThrowIfDisposed();
+
+            if (textureIds.Length == 0 || m_TextureInfos.Count == 0)
+            {
+                return;
+            }
+
+            for (int index = 0; index < textureIds.Length; index++)
+            {
+                EntityId textureId = textureIds[index];
+                if (!m_TextureInfos.ContainsKey(textureId))
+                {
+                    continue;
+                }
+
+                if (Resources.EntityIdToObject(textureId) is Texture texture)
+                {
+                    AddPotentialDirtyTexture(textureId, texture);
+                }
+            }
+        }
+
         internal void AddPotentialDestroyedDirtyTextureRange(NativeArray<EntityId> textureIds)
         {
             ThrowIfDisposed();

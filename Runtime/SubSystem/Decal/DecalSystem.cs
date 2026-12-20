@@ -8,6 +8,7 @@ using UnityEngine.PlayerLoop;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.Bindless;
+using VividRP.Runtime.GPUDriven.ObjectDispatching;
 
 namespace VividRP.Runtime.SubSystem.Decal
 {
@@ -159,17 +160,27 @@ namespace VividRP.Runtime.SubSystem.Decal
 
         private void RegisterExistingProjectors()
         {
-            var existing = Object.FindObjectsByType<DecalProjector>(FindObjectsInactive.Exclude);
-            for (int i = 0; i < existing.Length; ++i)
+            var seedIds = new NativeList<EntityId>(16, Allocator.Temp);
+            try
             {
-                DecalProjector projector = existing[i];
-                if (projector == null || !projector.isActiveAndEnabled)
-                    continue;
+                ObjectDispatcherService.CollectExistingSceneEntityIds(typeof(DecalProjector), seedIds);
+                if (seedIds.Length == 0)
+                    return;
 
-                if (!m_Projectors.Contains(projector))
-                    m_Projectors.Add(projector);
-
-                m_DecalScene?.RegisterProjector(projector);
+                VividDecalEcsModule module = VividDecalEcsModule.EnsureRegistered();
+                m_DecalScene?.BindSceneEcs(module);
+                for (int i = 0; i < seedIds.Length; ++i)
+                {
+                    if (Resources.EntityIdToObject(seedIds[i]) is DecalProjector projector && projector.isActiveAndEnabled)
+                    {
+                        if (!m_Projectors.Contains(projector))
+                            m_Projectors.Add(projector);
+                    }
+                }
+            }
+            finally
+            {
+                seedIds.Dispose();
             }
         }
 
@@ -244,7 +255,9 @@ namespace VividRP.Runtime.SubSystem.Decal
             if (!projectors.Contains(projector))
                 projectors.Add(projector);
 
-            Instance.m_DecalScene?.RegisterProjector(projector);
+            VividDecalEcsModule module = VividDecalEcsModule.EnsureRegistered();
+            Instance.m_DecalScene?.BindSceneEcs(module);
+            module.NotifyProjectorEnabledOrChanged(projector);
         }
 
         internal static void Unregister(DecalProjector projector)
@@ -253,7 +266,19 @@ namespace VividRP.Runtime.SubSystem.Decal
                 return;
 
             Instance.m_Projectors.Remove(projector);
-            Instance.m_DecalScene?.UnregisterProjector(projector);
+            VividDecalEcsModule module = VividDecalEcsModule.ActiveInstance;
+            if (module != null)
+                module.NotifyProjectorDisabled(projector);
+            else
+                Instance.m_DecalScene?.UnregisterProjector(projector);
+        }
+
+        internal static void MarkDirty(DecalProjector projector)
+        {
+            if (!HasInstance || projector == null)
+                return;
+
+            VividDecalEcsModule.ActiveInstance?.NotifyProjectorEnabledOrChanged(projector);
         }
 
         private static void PlayerLoopKick()

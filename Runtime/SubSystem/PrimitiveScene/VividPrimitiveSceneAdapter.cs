@@ -1,16 +1,20 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.SceneECS;
 
 namespace VividRP.Runtime.PrimitiveScene
 {
     internal sealed class VividPrimitiveSceneAdapter
     {
         private static readonly ProfilerMarker s_SyncMarker = new("VividRP.PrimitiveScene.Sync");
+        private static readonly ProfilerMarker s_SyncFromSceneEcsMarker = new("VividRP.PrimitiveScene.SyncFromSceneECS");
         private static readonly ProfilerMarker s_RebuildLegacyBridgeMarker = new("VividRP.PrimitiveScene.RebuildLegacyBridge");
 
         private readonly List<VividMeshletRendererChange> m_Changes = new();
@@ -19,6 +23,10 @@ namespace VividRP.Runtime.PrimitiveScene
         private readonly List<EntityId> m_RemovedPrimitiveIds = new();
         private readonly HashSet<EntityId> m_LastResourceJournalIds = new(new EntityIdComparer());
         private bool m_RequiresFullResync = true;
+        private int m_SyncedEcsWorldId;
+        private uint m_LastConsumedEcsEpoch;
+        private uint m_LastConsumedEcsRevision;
+        private uint m_LastDatabaseClearEpoch;
 
         internal bool LastSyncCoveredResourceChange(EntityId sourceId)
         {
@@ -48,6 +56,23 @@ namespace VividRP.Runtime.PrimitiveScene
                     shadowSettings?.virtualShadowMapCacheFramesStaticThreshold.value
                         ?? (int)VividPrimitiveScene.ShadowCacheFramesStaticThreshold);
                 primitiveScene.BeginFrame(frameIndex);
+
+                SceneWorld boundWorld = database.BoundSceneWorld;
+                VividMeshletEcsModule ecsModule = database.EcsModule;
+                if (boundWorld != null && ecsModule != null)
+                {
+                    SynchronizeFromSceneEcs(
+                        primitiveScene,
+                        database,
+                        boundWorld,
+                        ecsModule,
+                        legacySceneData,
+                        staticDataChanged,
+                        materialDataChanged,
+                        legacyInstanceDataRebuilt);
+                    return;
+                }
+
                 database.ConsumePrimitiveChanges(m_Changes, out bool journalRequiresFullResync);
                 bool fullResync = m_RequiresFullResync || journalRequiresFullResync;
                 bool rebuildLegacyBridge = fullResync || staticDataChanged || materialDataChanged;
@@ -99,6 +124,265 @@ namespace VividRP.Runtime.PrimitiveScene
                     throw;
                 }
             }
+        }
+
+        /// <summary>
+        /// Direct SceneECS consumption path: evaluates MeshletPrimitive domain journal state in O(1),
+        /// applies Burst-computed transform changes via VividPrimitiveScene.UpdateTransformFromSceneEcs
+        /// with zero managed resource work, and reads value-type ECS components for structural/property updates.
+        /// </summary>
+        internal void SynchronizeFromSceneEcs(
+            VividPrimitiveScene primitiveScene,
+            VividMeshletRendererDatabase database,
+            SceneWorld world,
+            VividMeshletEcsModule ecsModule,
+            VividGPUDrivenSceneData legacySceneData,
+            bool staticDataChanged,
+            bool materialDataChanged,
+            bool legacyInstanceDataRebuilt)
+        {
+            using (s_SyncFromSceneEcsMarker.Auto())
+            {
+                bool worldChanged = m_SyncedEcsWorldId != world.WorldId;
+                bool clearEpochChanged = m_LastDatabaseClearEpoch != database.ClearEpoch;
+                if (worldChanged || clearEpochChanged)
+                {
+                    m_SyncedEcsWorldId = world.WorldId;
+                    m_LastConsumedEcsEpoch = 0u;
+                    m_LastConsumedEcsRevision = 0u;
+                    m_LastDatabaseClearEpoch = database.ClearEpoch;
+                    m_RequiresFullResync = true;
+                }
+
+                SceneFrameChangeJournal journal = world.ChangeJournal;
+                SceneDomainSyncDecision decision = journal.EvaluateDomainSync(
+                    SceneDomainMask.MeshletPrimitive,
+                    m_LastConsumedEcsEpoch,
+                    m_LastConsumedEcsRevision);
+
+                bool fullResync = m_RequiresFullResync || decision == SceneDomainSyncDecision.FullReconcile;
+                bool rebuildLegacyBridge = fullResync || staticDataChanged || materialDataChanged;
+                m_LastResourceJournalIds.Clear();
+
+                try
+                {
+                    if (fullResync)
+                    {
+                        primitiveScene.InvalidateAllShadows();
+                        ReconcileAllFromSceneEcs(primitiveScene, database, world, ecsModule);
+                        primitiveScene.RecordFullResync();
+                    }
+                    else if (decision == SceneDomainSyncDecision.IncrementalJournal)
+                    {
+                        const SceneEntityChangeFlags resourceOrStructureFlags =
+                            SceneEntityChangeFlags.Added
+                            | SceneEntityChangeFlags.Destroyed
+                            | SceneEntityChangeFlags.ResourcesChanged;
+
+                        const SceneEntityChangeFlags nonTransformFlags =
+                            SceneEntityChangeFlags.Added
+                            | SceneEntityChangeFlags.PropertyChanged
+                            | SceneEntityChangeFlags.ArchetypeChanged
+                            | SceneEntityChangeFlags.ResourcesChanged;
+
+                        SceneEntityChangeFlags bridgeTriggerFlags = resourceOrStructureFlags;
+                        if (legacyInstanceDataRebuilt)
+                            bridgeTriggerFlags |= SceneEntityChangeFlags.PropertyChanged | SceneEntityChangeFlags.ArchetypeChanged;
+
+                        NativeArray<SceneEntityChange> changes = journal.Changes;
+                        for (int i = 0; i < changes.Length; i++)
+                        {
+                            SceneEntityChange change = changes[i];
+                            if ((change.DomainMask & SceneDomainMask.MeshletPrimitive) == 0)
+                                continue;
+
+                            EntityId entityId = change.UnityEntityId;
+                            if (entityId.Equals(EntityId.None))
+                                continue;
+
+                            if ((change.Flags & resourceOrStructureFlags) != 0)
+                                m_LastResourceJournalIds.Add(entityId);
+                            if ((change.Flags & bridgeTriggerFlags) != 0)
+                                rebuildLegacyBridge = true;
+
+                            if (!world.TryGetEntityByUnityId(entityId, out SceneEntity liveEntity))
+                            {
+                                primitiveScene.Remove(entityId);
+                                rebuildLegacyBridge = true;
+                                m_LastResourceJournalIds.Add(entityId);
+                                continue;
+                            }
+
+                            if ((change.Flags & nonTransformFlags) == 0
+                                && (change.Flags & SceneEntityChangeFlags.TransformChanged) != 0)
+                            {
+                                SceneWorldTransform wt = world.GetComponent<SceneWorldTransform>(liveEntity);
+                                SceneMeshletInverseTransform invWt = world.GetComponent<SceneMeshletInverseTransform>(liveEntity);
+                                SceneWorldBounds wb = world.GetComponent<SceneWorldBounds>(liveEntity);
+                                VividPrimitiveHandle candidateHandle = world.TryGetComponent(liveEntity, out ScenePrimitiveSlotBinding binding)
+                                    ? binding.ToHandle()
+                                    : VividPrimitiveHandle.Invalid;
+
+                                if (primitiveScene.UpdateTransformFromSceneEcs(
+                                    entityId,
+                                    candidateHandle,
+                                    in wt.LocalToWorld,
+                                    in invWt.WorldToObject,
+                                    in wb.Min,
+                                    in wb.Max,
+                                    out VividPrimitiveHandle resolvedHandle))
+                                {
+                                    if (!resolvedHandle.Equals(candidateHandle))
+                                        ecsModule.SetPrimitiveSlotBinding(world, entityId, resolvedHandle);
+                                    continue;
+                                }
+                            }
+
+                            uint previousStaticShadowRevision = primitiveScene.StaticShadowRevision;
+                            uint previousDynamicShadowRevision = primitiveScene.DynamicShadowRevision;
+                            RegisterOrUpdateFromSceneEcs(primitiveScene, database, world, ecsModule, liveEntity);
+                            if ((change.Flags & SceneEntityChangeFlags.ResourcesChanged) != 0
+                                && primitiveScene.StaticShadowRevision == previousStaticShadowRevision
+                                && primitiveScene.DynamicShadowRevision == previousDynamicShadowRevision)
+                            {
+                                primitiveScene.InvalidateShadowCaster(entityId);
+                            }
+                        }
+                    }
+
+                    if (rebuildLegacyBridge)
+                        RebuildLegacyBridge(primitiveScene, legacySceneData);
+
+                    database.ClearLegacyPrimitiveChanges();
+                    m_LastConsumedEcsEpoch = journal.GetDomainEpoch(SceneDomainMask.MeshletPrimitive);
+                    m_LastConsumedEcsRevision = journal.GetDomainRevision(SceneDomainMask.MeshletPrimitive);
+                    m_RequiresFullResync = false;
+                }
+                catch
+                {
+                    m_RequiresFullResync = true;
+                    throw;
+                }
+            }
+        }
+
+        private void ReconcileAllFromSceneEcs(
+            VividPrimitiveScene primitiveScene,
+            VividMeshletRendererDatabase database,
+            SceneWorld world,
+            VividMeshletEcsModule ecsModule)
+        {
+            primitiveScene.CollectSourceEntityIds(m_RemovedPrimitiveIds);
+            m_CurrentPrimitiveIds.Clear();
+
+            ReconcileArchetypeFromSceneEcs(primitiveScene, database, world, ecsModule, ecsModule.ActiveStaticArchetype);
+            ReconcileArchetypeFromSceneEcs(primitiveScene, database, world, ecsModule, ecsModule.ActiveDynamicArchetype);
+            ReconcileArchetypeFromSceneEcs(primitiveScene, database, world, ecsModule, ecsModule.ActiveDeformableArchetype);
+
+            for (int index = 0; index < m_RemovedPrimitiveIds.Count; index++)
+            {
+                EntityId entityId = m_RemovedPrimitiveIds[index];
+                if (!m_CurrentPrimitiveIds.Contains(entityId))
+                    primitiveScene.Remove(entityId);
+            }
+        }
+
+        private void ReconcileArchetypeFromSceneEcs(
+            VividPrimitiveScene primitiveScene,
+            VividMeshletRendererDatabase database,
+            SceneWorld world,
+            VividMeshletEcsModule ecsModule,
+            SceneArchetype archetype)
+        {
+            if (!archetype.IsValid || archetype.WorldId != world.WorldId)
+                return;
+
+            SceneArchetypeStorage storage = world.GetStorage(archetype);
+            for (int c = 0; c < storage.Chunks.Count; c++)
+            {
+                SceneChunkStorage chunk = storage.Chunks[c];
+                int count = chunk.Count;
+                for (int row = 0; row < count; row++)
+                {
+                    SceneEntity entity = chunk.GetEntity(row);
+                    EntityId entityId = RegisterOrUpdateFromSceneEcs(primitiveScene, database, world, ecsModule, entity);
+                    if (!entityId.Equals(EntityId.None))
+                        m_CurrentPrimitiveIds.Add(entityId);
+                }
+            }
+        }
+
+        private EntityId RegisterOrUpdateFromSceneEcs(
+            VividPrimitiveScene primitiveScene,
+            VividMeshletRendererDatabase database,
+            SceneWorld world,
+            VividMeshletEcsModule ecsModule,
+            SceneEntity entity)
+        {
+            if (!world.TryGetComponent(entity, out SceneObjectMeta meta)
+                || !world.TryGetComponent(entity, out SceneMeshletRenderHeader header))
+            {
+                return EntityId.None;
+            }
+
+            EntityId entityId = meta.UnityEntityId;
+            if (entityId.Equals(EntityId.None))
+                return EntityId.None;
+
+            if (!database.TryGetRendererResources(entityId, out VividMeshletRendererResources trackedResources))
+            {
+                primitiveScene.Remove(entityId);
+                return EntityId.None;
+            }
+
+            SceneWorldTransform wt = world.GetComponent<SceneWorldTransform>(entity);
+            SceneMeshletInverseTransform invWt = world.GetComponent<SceneMeshletInverseTransform>(entity);
+            SceneLocalBounds lb = world.GetComponent<SceneLocalBounds>(entity);
+            SceneWorldBounds wb = world.GetComponent<SceneWorldBounds>(entity);
+
+            Bounds worldBounds = default;
+            worldBounds.SetMinMax(
+                new Vector3(wb.Min.x, wb.Min.y, wb.Min.z),
+                new Vector3(wb.Max.x, wb.Max.y, wb.Max.z));
+            var localBounds = new Bounds(
+                new Vector3(lb.Center.x, lb.Center.y, lb.Center.z),
+                new Vector3(lb.Extents.x * 2.0f, lb.Extents.y * 2.0f, lb.Extents.z * 2.0f));
+
+            var ecsRenderData = new VividMeshletRendererRenderData
+            {
+                meshletRendererEntityId = entityId,
+                sourceRendererEntityId = header.SourceRendererEntityId,
+                sourceMeshEntityId = header.SourceMeshEntityId,
+                objectToWorldMatrix = VividMeshletEcsModule.ToMatrix4x4(in wt.LocalToWorld),
+                worldToObjectMatrix = VividMeshletEcsModule.ToMatrix4x4(in invWt.WorldToObject),
+                localBounds = localBounds,
+                worldBounds = worldBounds,
+                worldPositionOffsetPadding = lb.WpoPadding,
+                worldPositionOffsetDisableDistance = header.WorldPositionOffsetDisableDistance,
+                cameraLayerMask = meta.LayerBit,
+                renderingLayerMask = meta.RenderingLayerMask,
+                shaderUserValue = header.ShaderUserValue,
+                shadowCastingMode = (ShadowCastingMode) header.ShadowCastingMode,
+                motionVectorGenerationMode = (MotionVectorGenerationMode) header.MotionVectorGenerationMode,
+                flags = header.Flags,
+                subMeshCount = header.SubMeshCount,
+                materialCount = header.MaterialCount,
+            };
+
+            VividPrimitiveHandle candidateHandle = world.TryGetComponent(entity, out ScenePrimitiveSlotBinding binding)
+                ? binding.ToHandle()
+                : VividPrimitiveHandle.Invalid;
+
+            VividPrimitiveHandle handle = RegisterOrUpdateWithCandidateHandle(
+                primitiveScene,
+                candidateHandle,
+                in ecsRenderData,
+                in trackedResources);
+
+            if (!handle.Equals(candidateHandle))
+                ecsModule.SetPrimitiveSlotBinding(world, entityId, handle);
+
+            return entityId;
         }
 
         private void ReconcileAll(
@@ -158,6 +442,20 @@ namespace VividRP.Runtime.PrimitiveScene
             in VividMeshletRendererRenderData trackedData,
             in VividMeshletRendererResources trackedResources)
         {
+            VividPrimitiveHandle candidateHandle = trackedResources.MeshletRenderer != null
+                ? trackedResources.MeshletRenderer.primitiveHandle
+                : trackedResources.Terrain != null
+                    ? trackedResources.Terrain.primitiveHandle
+                    : VividPrimitiveHandle.Invalid;
+            RegisterOrUpdateWithCandidateHandle(primitiveScene, candidateHandle, in trackedData, in trackedResources);
+        }
+
+        private VividPrimitiveHandle RegisterOrUpdateWithCandidateHandle(
+            VividPrimitiveScene primitiveScene,
+            VividPrimitiveHandle candidateHandle,
+            in VividMeshletRendererRenderData trackedData,
+            in VividMeshletRendererResources trackedResources)
+        {
             m_SectionDescriptors.Clear();
             int sectionCount = Mathf.Max(0, trackedData.subMeshCount);
             for (int sourceSectionIndex = 0; sourceSectionIndex < sectionCount; sourceSectionIndex++)
@@ -206,11 +504,15 @@ namespace VividRP.Runtime.PrimitiveScene
                     wpoDisableDistance));
             }
 
-            VividPrimitiveHandle candidateHandle = trackedResources.MeshletRenderer != null
-                ? trackedResources.MeshletRenderer.primitiveHandle
-                : trackedResources.Terrain != null
-                    ? trackedResources.Terrain.primitiveHandle
-                    : VividPrimitiveHandle.Invalid;
+            if (!candidateHandle.IsValid)
+            {
+                candidateHandle = trackedResources.MeshletRenderer != null
+                    ? trackedResources.MeshletRenderer.primitiveHandle
+                    : trackedResources.Terrain != null
+                        ? trackedResources.Terrain.primitiveHandle
+                        : VividPrimitiveHandle.Invalid;
+            }
+
             VividPrimitiveHandle handle = primitiveScene.RegisterOrUpdate(
                 candidateHandle,
                 new VividPrimitiveSourceDescriptor(
@@ -228,6 +530,7 @@ namespace VividRP.Runtime.PrimitiveScene
                 trackedResources.MeshletRenderer.NotifyPrimitiveHandleAssigned(handle);
             if (trackedResources.Terrain != null)
                 trackedResources.Terrain.NotifyPrimitiveHandleAssigned(handle);
+            return handle;
         }
 
         internal static void RebuildLegacyBridge(

@@ -29,6 +29,7 @@ namespace VividRP.Runtime
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticState()
         {
+            VividEnvironmentEcsModule.ResetForDomainReload();
             s_SkyAtmospheres.Clear();
             s_SkyLights.Clear();
             s_HeightFogs.Clear();
@@ -68,11 +69,18 @@ namespace VividRP.Runtime
         internal static void Register(VividLocalFogVolume component)
         {
             RegisterUnique(s_LocalFogVolumes, component);
+            VividEnvironmentEcsModule.NotifyVolumeEnabledOrChanged(component);
         }
 
         internal static void Unregister(VividLocalFogVolume component)
         {
             s_LocalFogVolumes.Remove(component);
+            VividEnvironmentEcsModule.NotifyVolumeDisabled(component);
+        }
+
+        internal static void MarkLocalFogVolumeDirty(VividLocalFogVolume component)
+        {
+            VividEnvironmentEcsModule.NotifyVolumeEnabledOrChanged(component);
         }
 
         public static VividSkyAtmosphere ResolveSkyAtmosphere(Camera camera)

@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using Unity.Collections;
+using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 using VividRP.Runtime.GPUDriven.Meshlets;
 using VividRP.Runtime.GPUDriven.ObjectDispatching;
+using VividRP.Runtime.SceneECS;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -142,47 +144,6 @@ namespace VividRP.Runtime.GPUDriven
         private static readonly ProfilerMarker s_SyncDirtyRenderersMarker =
             new("VividRP.GPUDriven.MeshletRendererDatabase.SyncDirtyRenderers");
 
-        private sealed class MeshletRendererTransformTracker : TransformTracker<MeshletRenderer>
-        {
-            private readonly VividMeshletRendererDatabase m_Owner;
-
-            public MeshletRendererTransformTracker(VividMeshletRendererDatabase owner)
-            {
-                m_Owner = owner;
-            }
-
-            public override void ProcessTransformData(NativeArray<EntityId> transformedIds)
-            {
-                m_Owner.ApplyTransformChanges(transformedIds, default);
-            }
-
-            public override void ProcessTransformData(
-                NativeArray<EntityId> transformedIds,
-                NativeArray<Matrix4x4> localToWorldMatrices)
-            {
-                m_Owner.ApplyTransformChanges(transformedIds, localToWorldMatrices);
-            }
-        }
-
-        private sealed class MeshletRendererObjectTracker : ObjectTracker<MeshletRenderer>
-        {
-            private readonly VividMeshletRendererDatabase m_Owner;
-
-            public MeshletRendererObjectTracker(VividMeshletRendererDatabase owner)
-                : base(ObjectDispatcherService.TypeTrackingFlags.SceneObjects)
-            {
-                m_Owner = owner;
-            }
-
-            public override void ProcessData(
-                List<UnityEngine.Object> changed,
-                NativeArray<EntityId> changedId,
-                NativeArray<EntityId> destroyedId)
-            {
-                m_Owner.ApplyObjectChanges(changedId, destroyedId);
-            }
-        }
-
         private readonly List<VividMeshletRendererRenderData> m_RendererData = new();
         private readonly List<VividMeshletRendererResources> m_RendererResources = new();
         private readonly Dictionary<EntityId, int> m_EntityIdToDataIndex = new();
@@ -192,12 +153,12 @@ namespace VividRP.Runtime.GPUDriven
         private List<MeshletRenderer> m_DirtyRenderers = new();
         private List<MeshletRenderer> m_DirtyRenderersScratch = new();
         private readonly bool m_EnableEngineTracking;
-        private MeshletRendererTransformTracker m_TransformTracker;
-        private MeshletRendererObjectTracker m_ObjectTracker;
+        private VividMeshletEcsModule m_EcsModule;
         private bool m_EngineTrackingRegistered;
         private uint m_StructureRevision;
         private uint m_ResourceRevision;
         private uint m_InstanceRevision;
+        private uint m_ClearEpoch;
         private bool m_PrimitiveChangeJournalRequiresFullResync = true;
 
         private static readonly VividMeshletRendererDatabase s_Instance = new(enableEngineTracking: true);
@@ -232,6 +193,24 @@ namespace VividRP.Runtime.GPUDriven
 
         internal int SdfRendererCount => m_SdfRenderers.Count;
 
+        internal VividMeshletEcsModule EcsModule => m_EcsModule;
+
+        internal SceneWorld BoundSceneWorld =>
+            m_EnableEngineTracking && m_EcsModule != null && VividSceneEcsManager.IsInitialized
+                ? VividSceneEcsManager.World
+                : null;
+
+        internal uint ClearEpoch => m_ClearEpoch;
+
+        internal bool HasPendingDirtyRenderers => m_DirtyRenderers.Count > 0;
+
+        internal void ClearLegacyPrimitiveChanges()
+        {
+            if (m_PrimitiveChanges.Count > 0)
+                m_PrimitiveChanges.Clear();
+            m_PrimitiveChangeJournalRequiresFullResync = false;
+        }
+
         internal void GetSdfRenderer(int index, out VividMeshletRendererRenderData data, out MeshletRenderer renderer)
         {
             int rendererIndex = m_EntityIdToDataIndex[m_SdfRenderers[index]];
@@ -246,7 +225,12 @@ namespace VividRP.Runtime.GPUDriven
                 if (m_EnableEngineTracking)
                 {
                     EnsureEngineTrackingRegistered();
-                    ObjectDispatcherService.ProcessUpdates();
+                    VividSceneEcsManager manager = VividSceneEcsManager.Instance;
+                    if (!manager.SyncDomainIfOutsidePipelineFrame(m_EcsModule))
+                    {
+                        m_EcsModule.FlushLateDirtyRenderersIfAny(manager);
+                    }
+                    return;
                 }
 
                 ProcessDirtyRenderers();
@@ -313,6 +297,13 @@ namespace VividRP.Runtime.GPUDriven
                 | VividMeshletRendererChangeFlags.Transform
                 | VividMeshletRendererChangeFlags.RenderState
                 | VividMeshletRendererChangeFlags.Resources);
+            SyncPrimitiveUpsertToEcs(
+                in trackedData,
+                in trackedResources,
+                (added ? SceneEntityChangeFlags.Added : SceneEntityChangeFlags.None)
+                | SceneEntityChangeFlags.TransformChanged
+                | SceneEntityChangeFlags.PropertyChanged
+                | SceneEntityChangeFlags.ResourcesChanged);
             meshletRenderer.NotifyRendererDataSynchronized(
                 resourcesUpdated: true,
                 registeredInSingleton: ReferenceEquals(this, s_Instance));
@@ -345,6 +336,12 @@ namespace VividRP.Runtime.GPUDriven
                 VividMeshletRendererChangeFlags.Transform
                 | VividMeshletRendererChangeFlags.RenderState
                 | (validChanged ? VividMeshletRendererChangeFlags.Resources : VividMeshletRendererChangeFlags.None));
+            SyncPrimitiveUpsertToEcs(
+                in trackedData,
+                in trackedResources,
+                SceneEntityChangeFlags.TransformChanged
+                | SceneEntityChangeFlags.PropertyChanged
+                | (validChanged ? SceneEntityChangeFlags.ResourcesChanged : SceneEntityChangeFlags.None));
             meshletRenderer.NotifyRendererDataSynchronized(
                 resourcesUpdated: false,
                 registeredInSingleton: ReferenceEquals(this, s_Instance));
@@ -372,6 +369,10 @@ namespace VividRP.Runtime.GPUDriven
             MarkPrimitiveChanged(
                 updatedTrackedData.meshletRendererEntityId,
                 VividMeshletRendererChangeFlags.Transform);
+            SyncPrimitiveTransformToEcs(
+                updatedTrackedData.meshletRendererEntityId,
+                in updatedTrackedData.objectToWorldMatrix,
+                in updatedTrackedData.worldToObjectMatrix);
             meshletRenderer.NotifyRendererDataSynchronized(
                 resourcesUpdated: false,
                 registeredInSingleton: ReferenceEquals(this, s_Instance));
@@ -398,6 +399,13 @@ namespace VividRP.Runtime.GPUDriven
                 | VividMeshletRendererChangeFlags.Transform
                 | VividMeshletRendererChangeFlags.RenderState
                 | VividMeshletRendererChangeFlags.Resources);
+            SyncPrimitiveUpsertToEcs(
+                in trackedData,
+                in trackedResources,
+                (added ? SceneEntityChangeFlags.Added : SceneEntityChangeFlags.None)
+                | SceneEntityChangeFlags.TransformChanged
+                | SceneEntityChangeFlags.PropertyChanged
+                | SceneEntityChangeFlags.ResourcesChanged);
             terrain.NotifyTerrainDataSynchronized();
             return trackedData;
         }
@@ -423,6 +431,10 @@ namespace VividRP.Runtime.GPUDriven
             MarkPrimitiveChanged(
                 updatedTrackedData.meshletRendererEntityId,
                 VividMeshletRendererChangeFlags.Transform);
+            SyncPrimitiveTransformToEcs(
+                updatedTrackedData.meshletRendererEntityId,
+                in updatedTrackedData.objectToWorldMatrix,
+                in updatedTrackedData.worldToObjectMatrix);
             terrain.NotifyTerrainDataSynchronized();
             return updatedTrackedData;
         }
@@ -453,6 +465,12 @@ namespace VividRP.Runtime.GPUDriven
                 VividMeshletRendererChangeFlags.Transform
                 | VividMeshletRendererChangeFlags.RenderState
                 | (validChanged ? VividMeshletRendererChangeFlags.Resources : VividMeshletRendererChangeFlags.None));
+            SyncPrimitiveUpsertToEcs(
+                in trackedData,
+                in trackedResources,
+                SceneEntityChangeFlags.TransformChanged
+                | SceneEntityChangeFlags.PropertyChanged
+                | (validChanged ? SceneEntityChangeFlags.ResourcesChanged : SceneEntityChangeFlags.None));
             terrain.NotifyTerrainDataSynchronized();
             return trackedData;
         }
@@ -541,6 +559,7 @@ namespace VividRP.Runtime.GPUDriven
 
             MarkPrimitiveChanged(meshletRendererEntityId, VividMeshletRendererChangeFlags.Removed);
             RemoveRendererAt(removedIndex);
+            SyncPrimitiveRemoveToEcs(meshletRendererEntityId);
         }
 
         internal void UnregisterTerrain(VividTerrain terrain)
@@ -561,6 +580,7 @@ namespace VividRP.Runtime.GPUDriven
 
             MarkPrimitiveChanged(terrainEntityId, VividMeshletRendererChangeFlags.Removed);
             RemoveRendererAt(removedIndex);
+            SyncPrimitiveRemoveToEcs(terrainEntityId);
         }
 
         internal void Clear()
@@ -594,6 +614,9 @@ namespace VividRP.Runtime.GPUDriven
             m_SdfRendererIndices.Clear();
             m_PrimitiveChanges.Clear();
             m_PrimitiveChangeJournalRequiresFullResync = true;
+            m_ClearEpoch = IncrementRevision(m_ClearEpoch);
+            if (m_EnableEngineTracking && m_EcsModule != null && VividSceneEcsManager.IsInitialized)
+                m_EcsModule.ClearAllMeshletEntities(VividSceneEcsManager.World);
             if (hadRenderers)
                 MarkStructureChanged();
         }
@@ -847,10 +870,9 @@ namespace VividRP.Runtime.GPUDriven
                 return;
             }
 
-            m_TransformTracker ??= new MeshletRendererTransformTracker(this);
-            m_ObjectTracker ??= new MeshletRendererObjectTracker(this);
-            ObjectDispatcherService.RegisterTransformTracker(m_TransformTracker);
-            ObjectDispatcherService.RegisterObjectTracker(m_ObjectTracker);
+            VividSceneEcsManager.EnsureInitialized();
+            m_EcsModule ??= new VividMeshletEcsModule(this);
+            VividSceneEcsManager.Instance.RegisterModule(m_EcsModule);
             m_EngineTrackingRegistered = true;
 
 #if UNITY_EDITOR
@@ -869,17 +891,183 @@ namespace VividRP.Runtime.GPUDriven
                 return;
             }
 
-            if (m_TransformTracker != null)
+            if (m_EcsModule != null)
             {
-                ObjectDispatcherService.UnregisterTransformTracker(m_TransformTracker);
-            }
-
-            if (m_ObjectTracker != null)
-            {
-                ObjectDispatcherService.UnregisterObjectTracker(m_ObjectTracker);
+                if (VividSceneEcsManager.IsInitialized)
+                    VividSceneEcsManager.Instance.UnregisterModule(m_EcsModule);
+                m_EcsModule.Dispose();
+                m_EcsModule = null;
             }
 
             m_EngineTrackingRegistered = false;
+        }
+
+        private void SyncPrimitiveUpsertToEcs(
+            in VividMeshletRendererRenderData trackedData,
+            in VividMeshletRendererResources trackedResources,
+            SceneEntityChangeFlags flags)
+        {
+            if (!m_EnableEngineTracking)
+                return;
+
+            EnsureEngineTrackingRegistered();
+            if (m_EcsModule != null && VividSceneEcsManager.IsInitialized)
+                m_EcsModule.UpsertPrimitive(VividSceneEcsManager.World, in trackedData, in trackedResources, flags);
+        }
+
+        private void SyncPrimitiveTransformToEcs(
+            EntityId entityId,
+            in Matrix4x4 objectToWorldMatrix,
+            in Matrix4x4 worldToObjectMatrix)
+        {
+            if (!m_EnableEngineTracking)
+                return;
+
+            EnsureEngineTrackingRegistered();
+            if (m_EcsModule != null && VividSceneEcsManager.IsInitialized)
+            {
+                m_EcsModule.UpdatePrimitiveTransformOnly(
+                    VividSceneEcsManager.World,
+                    entityId,
+                    in objectToWorldMatrix,
+                    in worldToObjectMatrix);
+            }
+        }
+
+        private void SyncPrimitiveRemoveToEcs(EntityId entityId)
+        {
+            if (!m_EnableEngineTracking || m_EcsModule == null || !VividSceneEcsManager.IsInitialized)
+                return;
+
+            m_EcsModule.RemovePrimitive(VividSceneEcsManager.World, entityId);
+        }
+
+        internal bool ProcessDirtyRenderersFromEcs()
+        {
+            if (m_DirtyRenderers.Count == 0)
+                return false;
+
+            ProcessDirtyRenderers();
+            return true;
+        }
+
+        internal bool ApplyBurstTransformSnapshotFromEcs(
+            EntityId entityId,
+            in float4x4 localToWorld,
+            in float4x4 worldToObject,
+            in float3 worldBoundsMin,
+            in float3 worldBoundsMax)
+        {
+            if (entityId.Equals(EntityId.None) || !m_EntityIdToDataIndex.TryGetValue(entityId, out int dataIndex))
+                return false;
+
+            VividMeshletRendererRenderData trackedData = m_RendererData[dataIndex];
+            trackedData.objectToWorldMatrix = VividMeshletEcsModule.ToMatrix4x4(in localToWorld);
+            trackedData.worldToObjectMatrix = VividMeshletEcsModule.ToMatrix4x4(in worldToObject);
+            Bounds wb = default;
+            wb.SetMinMax(
+                new Vector3(worldBoundsMin.x, worldBoundsMin.y, worldBoundsMin.z),
+                new Vector3(worldBoundsMax.x, worldBoundsMax.y, worldBoundsMax.z));
+            trackedData.worldBounds = wb;
+            m_RendererData[dataIndex] = trackedData;
+            MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Transform);
+            return true;
+        }
+
+        internal void MarkInstancesChangedFromEcs()
+        {
+            MarkInstancesChanged();
+        }
+
+        internal void ApplyObjectChangesFromEcs(
+            NativeArray<EntityId> changedIds,
+            NativeArray<EntityId> destroyedIds)
+        {
+            ApplyObjectChanges(changedIds, destroyedIds);
+        }
+
+        internal void ApplyTransformIdsFallbackFromEcs(NativeArray<EntityId> transformedIds)
+        {
+            ApplyTransformChanges(transformedIds, default);
+        }
+
+        internal void RemovePrimitiveFromSceneUnload(EntityId entityId)
+        {
+            if (entityId.Equals(EntityId.None) || !m_EntityIdToDataIndex.TryGetValue(entityId, out int removedIndex))
+                return;
+
+            VividMeshletRendererResources resources = m_RendererResources[removedIndex];
+            if (resources.MeshletRenderer != null)
+            {
+                resources.MeshletRenderer.InvalidatePrimitiveHandle();
+                if (ReferenceEquals(this, s_Instance))
+                    resources.MeshletRenderer.NotifyUnregisteredFromDatabase();
+            }
+            if (resources.Terrain != null)
+                resources.Terrain.InvalidatePrimitiveHandle();
+
+            MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Removed);
+            RemoveRendererAt(removedIndex);
+        }
+
+        internal bool RefreshPrimitiveAfterAssetChange(
+            EntityId entityId,
+            VividTrackedAssetKind kind,
+            bool isDestroyed)
+        {
+            if (entityId.Equals(EntityId.None) || !m_EntityIdToDataIndex.TryGetValue(entityId, out int dataIndex))
+                return false;
+
+            VividMeshletRendererRenderData previousData = m_RendererData[dataIndex];
+            VividMeshletRendererResources resources = m_RendererResources[dataIndex];
+            MeshletRenderer renderer = resources.MeshletRenderer;
+            if (renderer != null && renderer.isActiveAndEnabled)
+            {
+                VividMeshletRendererRenderData trackedData = CreateRendererData(renderer, refreshMaterialPadding: true);
+                if (!isDestroyed && HasEquivalentAssetDerivedRenderData(in previousData, in trackedData))
+                {
+                    // Newly created Mesh/Material objects fire an initial ObjectDispatcher creation event
+                    // after UpdateRendererData has already captured their exact bounds/WPO state.
+                    return true;
+                }
+
+                StoreRendererData(trackedData, resources);
+                MarkResourcesChanged();
+                MarkPrimitiveChanged(
+                    entityId,
+                    VividMeshletRendererChangeFlags.Transform
+                    | VividMeshletRendererChangeFlags.RenderState
+                    | VividMeshletRendererChangeFlags.Resources);
+                if (m_EcsModule != null && VividSceneEcsManager.IsInitialized)
+                {
+                    m_EcsModule.UpsertPrimitive(
+                        VividSceneEcsManager.World,
+                        in trackedData,
+                        in resources,
+                        SceneEntityChangeFlags.PropertyChanged | SceneEntityChangeFlags.ResourcesChanged);
+                }
+                return true;
+            }
+
+            if (!isDestroyed)
+                return true;
+
+            MarkResourcesChanged();
+            MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Resources);
+            return false;
+        }
+
+        private static bool HasEquivalentAssetDerivedRenderData(
+            in VividMeshletRendererRenderData previous,
+            in VividMeshletRendererRenderData current)
+        {
+            return previous.sourceMeshEntityId.Equals(current.sourceMeshEntityId)
+                && previous.localBounds.Equals(current.localBounds)
+                && previous.worldPositionOffsetPadding == current.worldPositionOffsetPadding
+                && previous.worldPositionOffsetDisableDistance == current.worldPositionOffsetDisableDistance
+                && previous.subMeshCount == current.subMeshCount
+                && previous.materialCount == current.materialCount
+                && previous.flags == current.flags;
         }
 
         private static void ClearDirtyRendererList(List<MeshletRenderer> dirtyRenderers)
@@ -1001,6 +1189,7 @@ namespace VividRP.Runtime.GPUDriven
                     in worldToObjectMatrix,
                     trackedData);
                 MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Transform);
+                SyncPrimitiveTransformToEcs(entityId, in objectToWorldMatrix, in worldToObjectMatrix);
                 anyUpdated = true;
             }
 
@@ -1035,6 +1224,7 @@ namespace VividRP.Runtime.GPUDriven
 
                 MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Removed);
                 RemoveRendererAt(removedIndex);
+                SyncPrimitiveRemoveToEcs(entityId);
             }
 
             for (int index = 0; index < changedIds.Length; index++)
@@ -1060,6 +1250,7 @@ namespace VividRP.Runtime.GPUDriven
 
                     MarkPrimitiveChanged(entityId, VividMeshletRendererChangeFlags.Removed);
                     RemoveRendererAt(dataIndex);
+                    SyncPrimitiveRemoveToEcs(entityId);
                     continue;
                 }
 

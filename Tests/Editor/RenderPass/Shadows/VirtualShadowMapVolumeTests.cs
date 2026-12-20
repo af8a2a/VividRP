@@ -389,6 +389,130 @@ namespace VividRP.Editor.Tests
             Assert.That(allocatedBytes, Is.Zero);
         }
 
+        [Test]
+        public void VirtualShadowMapUnityCasterCompatibility_MaterialQueriesAllocateZeroBytesAfterWarmup()
+        {
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            var material = new Material(shader);
+            try
+            {
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+                for (int i = 0; i < 16; i++)
+                {
+                    VirtualShadowMapUnityCasterCompatibility.TryValidateMaterial(material, out _, out _);
+                    VirtualShadowMapUnityCasterCompatibility.FindCompatibleShadowCasterPassIndex(material);
+                    VirtualShadowMapUnityCasterCompatibility.FindCompatiblePageCasterPassIndex(material);
+                    VirtualShadowMapUnityCasterCompatibility.IsMaterialRenderTypeOpaque(material);
+                }
+
+                int validCount = 0;
+                int shadowPassSum = 0;
+                int pagePassSum = 0;
+                int opaqueCount = 0;
+                long allocatedBefore = global::System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 256; i++)
+                {
+                    if (VirtualShadowMapUnityCasterCompatibility.TryValidateMaterial(material, out _, out _))
+                        validCount++;
+                    shadowPassSum += VirtualShadowMapUnityCasterCompatibility.FindCompatibleShadowCasterPassIndex(material);
+                    pagePassSum += VirtualShadowMapUnityCasterCompatibility.FindCompatiblePageCasterPassIndex(material);
+                    if (VirtualShadowMapUnityCasterCompatibility.IsMaterialRenderTypeOpaque(material))
+                        opaqueCount++;
+                }
+                long allocatedBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+                Assert.That(allocatedBytes, Is.Zero);
+                Assert.That(validCount, Is.EqualTo(256));
+                Assert.That(shadowPassSum, Is.GreaterThanOrEqualTo(0));
+                Assert.That(pagePassSum, Is.GreaterThanOrEqualTo(-256));
+                Assert.That(opaqueCount, Is.EqualTo(256));
+            }
+            finally
+            {
+                Object.DestroyImmediate(material);
+            }
+        }
+
+        [Test]
+        public void VirtualShadowMapUnityCasterCompatibility_SetPropertyBlockAndIncrementalSyncAllocateZeroBytes()
+        {
+            Shader shader = Shader.Find("VividRP/Material/StandardLitSlab");
+            Assert.That(shader, Is.Not.Null);
+            var mat = new Material(shader);
+            var nonCasterGo = new GameObject("VSMNonCasterMPBProbe");
+            var activeCasterGo = new GameObject("VSMActiveCasterMPBProbe");
+            var mpb = new MaterialPropertyBlock();
+            int propId = Shader.PropertyToID("_VSMProbeParam");
+            try
+            {
+                var nonCasterMr = nonCasterGo.AddComponent<MeshRenderer>();
+                nonCasterMr.sharedMaterial = mat;
+                nonCasterMr.shadowCastingMode = ShadowCastingMode.Off;
+
+                var activeCasterMr = activeCasterGo.AddComponent<MeshRenderer>();
+                activeCasterMr.sharedMaterial = mat;
+                activeCasterMr.shadowCastingMode = ShadowCastingMode.On;
+
+                // Cold seed + initial MPB transition warmup.
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+                mpb.SetFloat(propId, 1.0f);
+                nonCasterMr.SetPropertyBlock(mpb);
+                activeCasterMr.SetPropertyBlock(mpb);
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+
+                // Steady per-frame SetPropertyBlock on both non-caster and already-MPB caster must not
+                // bump ValidationRevision and must allocate 0 B.
+                uint revBeforeMpb = VirtualShadowMapUnityCasterCompatibility.ValidationRevision;
+                long allocBeforeMpb = global::System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 32; i++)
+                {
+                    mpb.SetFloat(propId, i + 2.0f);
+                    nonCasterMr.SetPropertyBlock(mpb);
+                    activeCasterMr.SetPropertyBlock(mpb);
+                    VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+                }
+                long mpbAllocBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocBeforeMpb;
+                uint revAfterMpb = VirtualShadowMapUnityCasterCompatibility.ValidationRevision;
+
+                Assert.That(revAfterMpb, Is.EqualTo(revBeforeMpb),
+                    "Per-frame SetPropertyBlock must not trigger VSM compatibility rebuilds.");
+                Assert.That(mpbAllocBytes, Is.Zero,
+                    "Per-frame SetPropertyBlock filtering in VSM compatibility must allocate 0 B.");
+
+                // Warm up an actual incremental rebuild, then verify repeated real caster changes
+                // rebuild incrementally with 0 B GC (no FindObjectsByType, no GetPassName/FindKeyword GC).
+                activeCasterMr.shadowCastingMode = ShadowCastingMode.TwoSided;
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+                activeCasterMr.shadowCastingMode = ShadowCastingMode.On;
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+
+                uint revBeforeToggle = VirtualShadowMapUnityCasterCompatibility.ValidationRevision;
+                long allocBeforeToggle = global::System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 4; i++)
+                {
+                    activeCasterMr.shadowCastingMode = (i & 1) == 0
+                        ? ShadowCastingMode.TwoSided
+                        : ShadowCastingMode.On;
+                    VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+                }
+                long toggleAllocBytes = global::System.GC.GetAllocatedBytesForCurrentThread() - allocBeforeToggle;
+                uint revAfterToggle = VirtualShadowMapUnityCasterCompatibility.ValidationRevision;
+
+                Assert.That(revAfterToggle, Is.EqualTo(revBeforeToggle + 4u),
+                    "Real shadowCastingMode transitions must still update VSM compatibility revision.");
+                Assert.That(toggleAllocBytes, Is.Zero,
+                    "Incremental VSM compatibility revalidation must allocate 0 B after warmup.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(nonCasterGo);
+                Object.DestroyImmediate(activeCasterGo);
+                Object.DestroyImmediate(mat);
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+            }
+        }
+
         [TestCase(0, 2048, 2048)]
         [TestCase(4097, 512, 8192)]
         [TestCase(16384, 512, 16384)]

@@ -278,8 +278,7 @@ namespace VividRP.Runtime.Particle
             s_RendererManager.CompletePendingUpload();
             CompletePendingSimulations();
             VividParticleForceFieldRegistry.Prepare();
-            VividParticleWindZoneRegistry.Prepare();
-            VividParticleColliderRegistry.Prepare();
+            PrepareSceneParticleRegistriesIfNeeded();
 
             VividEcsQuery activeSimulationQuery = GetOrCreateActiveSimulationLineQuery();
             int matchingLineCount;

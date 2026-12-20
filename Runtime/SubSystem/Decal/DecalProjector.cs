@@ -19,37 +19,68 @@ namespace VividRP.Runtime.SubSystem.Decal
         public VividDecalMaterial Material
         {
             get => m_Material;
-            set => m_Material = value;
+            set
+            {
+                if (m_Material == value) return;
+                m_Material = value;
+                DecalSystem.MarkDirty(this);
+            }
         }
 
         public int DrawOrder
         {
             get => m_DrawOrder;
-            set => m_DrawOrder = value;
+            set
+            {
+                if (m_DrawOrder == value) return;
+                m_DrawOrder = value;
+                DecalSystem.MarkDirty(this);
+            }
         }
 
         public Color TintColor
         {
             get => m_TintColor;
-            set => m_TintColor = value;
+            set
+            {
+                if (m_TintColor == value) return;
+                m_TintColor = value;
+                DecalSystem.MarkDirty(this);
+            }
         }
 
         public float Opacity
         {
             get => m_Opacity;
-            set => m_Opacity = Mathf.Clamp01(value);
+            set
+            {
+                float clamped = Mathf.Clamp01(value);
+                if (m_Opacity.Equals(clamped)) return;
+                m_Opacity = clamped;
+                DecalSystem.MarkDirty(this);
+            }
         }
 
         public bool OverrideLayerMask
         {
             get => m_OverrideLayerMask;
-            set => m_OverrideLayerMask = value;
+            set
+            {
+                if (m_OverrideLayerMask == value) return;
+                m_OverrideLayerMask = value;
+                DecalSystem.MarkDirty(this);
+            }
         }
 
         public byte DecalLayerMask
         {
             get => m_DecalLayerMask;
-            set => m_DecalLayerMask = value;
+            set
+            {
+                if (m_DecalLayerMask == value) return;
+                m_DecalLayerMask = value;
+                DecalSystem.MarkDirty(this);
+            }
         }
 
         public Vector3 Size
@@ -57,10 +88,13 @@ namespace VividRP.Runtime.SubSystem.Decal
             get => m_BoundProxy.size;
             set
             {
-                m_BoundProxy.size = new Vector3(
+                var sanitized = new Vector3(
                     Mathf.Max(Mathf.Abs(value.x), 1e-4f),
                     Mathf.Max(Mathf.Abs(value.y), 1e-4f),
                     Mathf.Max(Mathf.Abs(value.z), 1e-4f));
+                if (m_BoundProxy.size == sanitized) return;
+                m_BoundProxy.size = sanitized;
+                DecalSystem.MarkDirty(this);
             }
         }
 
@@ -72,6 +106,12 @@ namespace VividRP.Runtime.SubSystem.Decal
         private void OnDisable()
         {
             DecalSystem.Unregister(this);
+        }
+
+        private void OnValidate()
+        {
+            if (isActiveAndEnabled)
+                DecalSystem.MarkDirty(this);
         }
 
         public BoundProxyFeature BoundProxyFeature => BoundProxyFeature.Decal;

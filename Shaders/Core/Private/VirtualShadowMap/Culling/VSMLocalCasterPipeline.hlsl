@@ -703,6 +703,7 @@ struct VSMLocalInvalidationBound
 
 StructuredBuffer<VSMLocalInvalidationBound> _VSMLocalInvalidationBounds;
 int _VSMLocalInvalidationBoundsCount;
+uint _VSMLocalInvalidationTargetMask; // 0 => default (bit0|bit1); bit0 = static, bit1 = dynamic
 
 [numthreads(64, 1, 1)]
 void VSMInvalidateLocalPagesCS(uint3 id : SV_DispatchThreadID)
@@ -714,6 +715,20 @@ void VSMInvalidateLocalPagesCS(uint3 id : SV_DispatchThreadID)
 
     uint owner = _VSMPrototypePhysicalPageOwners[slot];
     if (owner == 0u)
+        return;
+
+    uint rawTargetMask = _VSMLocalInvalidationTargetMask != 0u ? _VSMLocalInvalidationTargetMask : 3u;
+    uint targetDirtyBits = ((rawTargetMask & 1u) != 0u ? (kVSMPageDirty | kVSMPageDynamicDirty) : 0u)
+        | ((rawTargetMask & 2u) != 0u ? kVSMPageDynamicDirty : 0u);
+    if (targetDirtyBits == 0u)
+        return;
+
+    uint page = owner - 1u;
+    uint4 metadata = _VSMPrototypePageMetadata[page];
+    uint existingFlags = metadata.x;
+    bool alreadyUncached = (existingFlags & kVSMPageCached) == 0u;
+    // Pre-loop dirty-page early-out: newly allocated or already-dirty uncached pages skip projection & loop.
+    if (alreadyUncached && (existingFlags & targetDirtyBits) == targetDirtyBits)
         return;
 
     uint vsmId, mipLevel, ownerFlags;
@@ -740,7 +755,12 @@ void VSMInvalidateLocalPagesCS(uint3 id : SV_DispatchThreadID)
     {
         VSMLocalInvalidationBound b = _VSMLocalInvalidationBounds[i];
         uint reqFlags = asuint(b.boundsMin.w);
-        if (reqFlags == 0u)
+        uint reqDirty = ((reqFlags & 1u) != 0u ? (kVSMPageDirty | kVSMPageDynamicDirty) : 0u)
+            | ((reqFlags & 2u) != 0u ? kVSMPageDynamicDirty : 0u);
+        reqDirty &= targetDirtyBits;
+        if (reqDirty == 0u)
+            continue;
+        if ((alreadyUncached || dirtyFlags != 0u) && (reqDirty & ~(existingFlags | dirtyFlags)) == 0u)
             continue;
 
         float3 bMin = b.boundsMin.xyz;
@@ -762,9 +782,8 @@ void VSMInvalidateLocalPagesCS(uint3 id : SV_DispatchThreadID)
 
         if (isSinglePage)
         {
-            dirtyFlags |= ((reqFlags & 1u) != 0u ? kVSMPageDirty : 0u)
-                | ((reqFlags & 2u) != 0u ? kVSMPageDynamicDirty : 0u);
-            if ((dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) == (kVSMPageDirty | kVSMPageDynamicDirty))
+            dirtyFlags |= reqDirty;
+            if (((existingFlags | dirtyFlags) & targetDirtyBits) == targetDirtyBits)
                 break;
             continue;
         }
@@ -800,20 +819,15 @@ void VSMInvalidateLocalPagesCS(uint3 id : SV_DispatchThreadID)
 
         if (overlapsPage)
         {
-            dirtyFlags |= ((reqFlags & 1u) != 0u ? kVSMPageDirty : 0u)
-                | ((reqFlags & 2u) != 0u ? kVSMPageDynamicDirty : 0u);
-            if ((dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) == (kVSMPageDirty | kVSMPageDynamicDirty))
+            dirtyFlags |= reqDirty;
+            if (((existingFlags | dirtyFlags) & targetDirtyBits) == targetDirtyBits)
                 break;
         }
     }
 
     if (dirtyFlags != 0u)
     {
-        uint page = owner - 1u;
-        uint4 metadata = _VSMPrototypePageMetadata[page];
-        if ((dirtyFlags & kVSMPageDirty) != 0u)
-            dirtyFlags |= kVSMPageDynamicDirty;
-        metadata.x = (metadata.x | dirtyFlags) & ~kVSMPageCached;
+        metadata.x = (existingFlags | dirtyFlags) & ~kVSMPageCached;
         _VSMPrototypePageMetadata[page] = metadata;
     }
 }

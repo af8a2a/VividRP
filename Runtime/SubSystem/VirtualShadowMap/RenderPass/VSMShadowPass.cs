@@ -802,7 +802,8 @@ namespace VividRP.Runtime.RenderPass.Core
                             registry,
                             settings.virtualShadowMapPhysicalPageBudget.value,
                             settings.virtualShadowMapLocalFinePageQuotaRatio.value,
-                            settings.virtualShadowMapPagePressure.value);
+                            settings.virtualShadowMapPagePressure.value,
+                            settings.virtualShadowMapCacheDeformableMeshesInvalidate.value);
                     }
                 }
             }
@@ -2508,12 +2509,14 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
             }
 
+            bool invalidateDeformable = settings == null || settings.virtualShadowMapCacheDeformableMeshesInvalidate.value;
             if (!VirtualShadowMapPrototypeRuntime.LocalCasterPipeline.PrepareForPass(
                 this,
                 registry,
                 physicalPageBudget,
                 localFineQuota,
-                pagePressure))
+                pagePressure,
+                invalidateDeformable))
             {
                 localGrid.Disable();
                 return;

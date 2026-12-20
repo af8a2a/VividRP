@@ -237,6 +237,14 @@ namespace VividRP.Runtime
             heightFogOffset = Mathf.Clamp(heightFogOffset, -2.0f, 2.0f);
             fogPhaseG = Mathf.Clamp(fogPhaseG, 0.0f, 0.999f);
             fogSortPriority = Mathf.Clamp(fogSortPriority, -127, 127);
+            if (isActiveAndEnabled)
+                VividEnvironmentSceneRegistry.MarkLocalFogVolumeDirty(this);
+        }
+
+        public void MarkDirty()
+        {
+            if (isActiveAndEnabled)
+                VividEnvironmentSceneRegistry.MarkLocalFogVolumeDirty(this);
         }
 
         private void OnDrawGizmosSelected()

@@ -1,5 +1,7 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
@@ -50,6 +52,7 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static readonly int LocalAllocatedCountRWId = Shader.PropertyToID("_VSMLocalAllocatedCountRW");
         internal static readonly int LocalInvalidationBoundsId = Shader.PropertyToID("_VSMLocalInvalidationBounds");
         internal static readonly int LocalInvalidationBoundsCountId = Shader.PropertyToID("_VSMLocalInvalidationBoundsCount");
+        internal static readonly int LocalInvalidationTargetMaskId = Shader.PropertyToID("_VSMLocalInvalidationTargetMask");
 
         private static readonly int PageTableId = Shader.PropertyToID("_VSMPrototypePageTable");
         private static readonly int WritablePageTableId = Shader.PropertyToID("_VSMPrototypeWritablePageTable");
@@ -155,6 +158,9 @@ namespace VividRP.Runtime.VirtualShadowMap
         private GraphicsBuffer m_DummyDrawSetIndices;
         private GraphicsBuffer m_DummyPageOffsets;
         private GraphicsBuffer m_LocalInvalidationBounds;
+        private GraphicsBuffer m_LocalResidentDeformableBounds;
+        private NativeList<VividStaticShadowInvalidationBounds> m_FilteredDeformableBounds;
+        private NativeList<float4> m_ActiveLocalLightSpheres;
 
         private readonly VirtualShadowMapUnityLocalCasterRenderer m_UnityLocalCasterRenderer = new();
         private readonly MaterialPropertyBlock m_DrawProperties = new();
@@ -171,7 +177,14 @@ namespace VividRP.Runtime.VirtualShadowMap
         private int m_MaxEntriesPerVSM;
         private int m_LocalFinePageQuota;
         private bool m_PagePressureEnabled;
+        private bool m_InvalidateDeformableCasters = true;
         private bool m_HadDynamicCastersPrevFrame;
+        private VirtualShadowMapUnityCasterScene m_LastResidentDeformableScene;
+        private uint m_LastResidentDeformableRevision;
+        private ulong m_LastResidentLocalLightsHash;
+        private int m_ResidentDeformableCount;
+        private bool m_ResidentDeformableCacheValid;
+        private bool m_ResidentDeformableUploadPending;
 
         internal bool Active { get; private set; }
         internal RTHandle PhysicalPagePool => m_PhysicalPagePool;
@@ -192,6 +205,14 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal int LastLocalUnityDynamicFallbackDraws => m_UnityLocalCasterRenderer.LastDynamicDrawCalls;
         internal int LastLocalUnityStaticDrawCalls => LastLocalUnityStaticIndirectDraws + m_UnityLocalCasterRenderer.LastStaticDrawCalls;
         internal int LastLocalUnityDynamicDrawCalls => LastLocalUnityDynamicIndirectDraws + m_UnityLocalCasterRenderer.LastDynamicDrawCalls;
+        internal int ResidentDeformableLocalCount => m_ResidentDeformableCount;
+        internal bool ResidentDeformableUploadPending => m_ResidentDeformableUploadPending;
+        internal bool LastResidentDeformableFilterSkipped { get; private set; }
+        internal int LastLocalDeltaUploadCount { get; private set; }
+        internal int LastLocalResidentUploadCount { get; private set; }
+        internal int LastLocalInvalidationDispatchCount { get; private set; }
+        internal NativeArray<VividStaticShadowInvalidationBounds> FilteredResidentDeformableBounds =>
+            m_FilteredDeformableBounds.IsCreated ? m_FilteredDeformableBounds.AsArray() : default;
 
         internal void Disable()
         {
@@ -207,7 +228,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             VirtualShadowMapRegistry registry,
             int requestedPhysicalBudget,
             float localFinePageQuotaRatio = 0.85f,
-            bool pagePressureEnabled = true)
+            bool pagePressureEnabled = true,
+            bool invalidateDeformableCasters = true,
+            VirtualShadowMapUnityCasterScene unityScene = null)
         {
             Active = false;
             if (registry == null || registry.ProjectionCount <= registry.DirectionalCount
@@ -242,7 +265,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                 Mathf.Max(registry.TotalHierarchyNodes, 1),
                 Mathf.Max(registry.TotalBoundRectCount, 1),
                 Mathf.Max(registry.NextMapCount, 1));
-            EnsureLocalInvalidationBuffer(Mathf.Max(VirtualShadowMapPrototypeRuntime.UnityCasterScene.LocalInvalidationCount, 16));
+
+            VirtualShadowMapUnityCasterScene resolvedUnityScene = unityScene ?? VirtualShadowMapPrototypeRuntime.UnityCasterScene;
+            m_InvalidateDeformableCasters = invalidateDeformableCasters;
+            PrepareResidentDeformableInvalidationCache(registry, resolvedUnityScene, invalidateDeformableCasters);
+
+            int deltaLocalCount = resolvedUnityScene != null ? resolvedUnityScene.DeltaLocalInvalidationCount : 0;
+            EnsureLocalInvalidationBuffer(Mathf.Max(deltaLocalCount, 16));
+            EnsureLocalResidentDeformableBuffer(Mathf.Max(m_ResidentDeformableCount, 16));
 
             m_Registry = registry;
             m_MaxEntriesPerVSM = maxEntries;
@@ -280,10 +310,159 @@ namespace VividRP.Runtime.VirtualShadowMap
                 PassRecorder.ImportBufferForPass(pass, m_LocalAllocatedCount, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_NextMapBuffer, AccessFlags.ReadWrite);
                 PassRecorder.ImportBufferForPass(pass, m_LocalInvalidationBounds, AccessFlags.ReadWrite);
+                PassRecorder.ImportBufferForPass(
+                    pass,
+                    m_LocalResidentDeformableBounds,
+                    m_ResidentDeformableUploadPending ? AccessFlags.ReadWrite : AccessFlags.Read);
             }
 
             Active = true;
             return true;
+        }
+
+        internal void PrepareResidentDeformableInvalidationCache(
+            VirtualShadowMapRegistry registry,
+            VirtualShadowMapUnityCasterScene unityScene,
+            bool invalidateDeformableCasters)
+        {
+            if (!m_FilteredDeformableBounds.IsCreated)
+                m_FilteredDeformableBounds = new NativeList<VividStaticShadowInvalidationBounds>(32, Allocator.Persistent);
+            if (!m_ActiveLocalLightSpheres.IsCreated)
+                m_ActiveLocalLightSpheres = new NativeList<float4>(16, Allocator.Persistent);
+
+            m_ActiveLocalLightSpheres.Clear();
+            if (!invalidateDeformableCasters
+                || registry == null
+                || unityScene == null
+                || unityScene.PersistentDeformableLocalCount <= 0
+                || registry.ProjectionCount <= registry.DirectionalCount)
+            {
+                m_FilteredDeformableBounds.Clear();
+                m_ResidentDeformableCount = 0;
+                m_ResidentDeformableUploadPending = false;
+                m_ResidentDeformableCacheValid = false;
+                m_LastResidentDeformableScene = unityScene;
+                LastResidentDeformableFilterSkipped = true;
+                return;
+            }
+
+            // Collect unique active shadow-casting local lights (face 0 skips duplicate cube faces 1..5)
+            // and build their combined bounding-box + 64-bit sphere-set signature (0 B GC).
+            float3 unionMin = new float3(float.PositiveInfinity);
+            float3 unionMax = new float3(float.NegativeInfinity);
+            ulong lightsHash = 0xCBF29CE484222325ul;
+            int projCount = registry.ProjectionCount;
+            var projections = registry.Projections;
+            for (int i = registry.DirectionalCount; i < projCount; i++)
+            {
+                ref readonly VirtualShadowMapProjection p = ref projections[i];
+                if (p.Meta.w != 0u)
+                    continue;
+
+                float3 pos = new float3(p.SelectionSphere.x, p.SelectionSphere.y, p.SelectionSphere.z);
+                float range = math.max(p.SelectionSphere.w, 0.0f);
+                if (range <= 0.0f)
+                    continue;
+
+                m_ActiveLocalLightSpheres.Add(new float4(pos.x, pos.y, pos.z, range * range));
+                float3 ext = new float3(range);
+                unionMin = math.min(unionMin, pos - ext);
+                unionMax = math.max(unionMax, pos + ext);
+
+                lightsHash = MixHash64(lightsHash, math.asuint(pos.x));
+                lightsHash = MixHash64(lightsHash, math.asuint(pos.y));
+                lightsHash = MixHash64(lightsHash, math.asuint(pos.z));
+                lightsHash = MixHash64(lightsHash, math.asuint(range));
+            }
+            lightsHash = MixHash64(lightsHash, (uint)m_ActiveLocalLightSpheres.Length);
+
+            if (m_ActiveLocalLightSpheres.Length == 0)
+            {
+                m_FilteredDeformableBounds.Clear();
+                m_ResidentDeformableCount = 0;
+                m_ResidentDeformableUploadPending = false;
+                m_ResidentDeformableCacheValid = false;
+                m_LastResidentDeformableScene = unityScene;
+                LastResidentDeformableFilterSkipped = true;
+                return;
+            }
+
+            uint persistRev = unityScene.PersistentDeformableBoundsRevision;
+            bool sameScene = ReferenceEquals(m_LastResidentDeformableScene, unityScene);
+            bool bufferReady = m_ResidentDeformableCount == 0
+                || (m_LocalResidentDeformableBounds != null
+                    && m_LocalResidentDeformableBounds.IsValid()
+                    && m_LocalResidentDeformableBounds.count >= m_ResidentDeformableCount);
+
+            if (sameScene
+                && bufferReady
+                && m_ResidentDeformableCacheValid
+                && persistRev == m_LastResidentDeformableRevision
+                && lightsHash == m_LastResidentLocalLightsHash)
+            {
+                // Steady-state cache hit: 0 broadphase filtering and 0 PCIe upload
+                // (preserving any pending upload if a prior render graph aborted before Record).
+                LastResidentDeformableFilterSkipped = true;
+                return;
+            }
+
+            FilterDeformableBoundsToActiveLocalLights(
+                unityScene.PersistentDeformableLocalBounds,
+                in unionMin,
+                in unionMax);
+
+            m_ResidentDeformableCount = m_FilteredDeformableBounds.Length;
+            m_LastResidentDeformableScene = unityScene;
+            m_LastResidentDeformableRevision = persistRev;
+            m_LastResidentLocalLightsHash = lightsHash;
+            m_ResidentDeformableCacheValid = true;
+            m_ResidentDeformableUploadPending = m_ResidentDeformableCount > 0;
+            LastResidentDeformableFilterSkipped = false;
+        }
+
+        private void FilterDeformableBoundsToActiveLocalLights(
+            NativeArray<VividStaticShadowInvalidationBounds> sourceBounds,
+            in float3 unionMin,
+            in float3 unionMax)
+        {
+            m_FilteredDeformableBounds.Clear();
+            if (!sourceBounds.IsCreated || sourceBounds.Length == 0 || m_ActiveLocalLightSpheres.Length == 0)
+                return;
+
+            int count = sourceBounds.Length;
+            int lightCount = m_ActiveLocalLightSpheres.Length;
+            for (int i = 0; i < count; i++)
+            {
+                VividStaticShadowInvalidationBounds b = sourceBounds[i];
+                float3 bMin = b.BoundsMin.xyz;
+                float3 bMax = b.BoundsMax.xyz;
+                if (bMax.x < unionMin.x || bMin.x > unionMax.x
+                    || bMax.y < unionMin.y || bMin.y > unionMax.y
+                    || bMax.z < unionMin.z || bMin.z > unionMax.z)
+                {
+                    continue;
+                }
+
+                for (int l = 0; l < lightCount; l++)
+                {
+                    float4 sphere = m_ActiveLocalLightSpheres[l];
+                    float3 lightPos = sphere.xyz;
+                    float3 closest = math.clamp(lightPos, bMin, bMax);
+                    float3 diff = closest - lightPos;
+                    if (math.dot(diff, diff) <= sphere.w)
+                    {
+                        m_FilteredDeformableBounds.Add(b);
+                        break;
+                    }
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong MixHash64(ulong hash, uint value)
+        {
+            hash ^= value + 0x9E3779B97F4A7C15ul + (hash << 6) + (hash >> 2);
+            return hash;
         }
 
         internal void RecordLocalRasterPipeline(
@@ -439,19 +618,54 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.DispatchCompute(shader, kernels.AppendPhysicalPageLists, physGroups, 1, 1);
                 }
 
-                // 2B. Per-object local VSM physical page cache invalidation (moving / added / removed Unity casters).
-                if (kernels.InvalidateLocalPages >= 0 && unityScene != null && unityScene.LocalInvalidationCount > 0
-                    && m_LocalInvalidationBounds != null && m_LocalInvalidationBounds.IsValid())
+                // 2B. Per-object local VSM physical page cache invalidation:
+                // - 2B-1: Per-frame delta bounds (moved / added / removed casters; 0 B uploaded on steady frames).
+                // - 2B-2: GPU-resident broadphase-filtered deformable (WPO / Skinned) bounds (0 B uploaded on steady
+                //         frames; 0 dispatches when no deformable caster overlaps any active local light or disabled).
+                LastLocalDeltaUploadCount = 0;
+                LastLocalResidentUploadCount = 0;
+                LastLocalInvalidationDispatchCount = 0;
+                if (kernels.InvalidateLocalPages >= 0 && unityScene != null)
                 {
-                    int invCount = Mathf.Min(unityScene.LocalInvalidationCount, m_LocalInvalidationBounds.count);
-                    cmd.SetBufferData(m_LocalInvalidationBounds, unityScene.LocalInvalidationBounds, 0, 0, invCount);
-                    cmd.SetComputeIntParam(shader, LocalInvalidationBoundsCountId, invCount);
-                    cmd.SetComputeBufferParam(shader, kernels.InvalidateLocalPages, LocalInvalidationBoundsId, m_LocalInvalidationBounds);
-                    cmd.SetComputeBufferParam(shader, kernels.InvalidateLocalPages, VirtualShadowMapProjectionSet.BufferId, localGrid.UnifiedProjections);
-                    cmd.SetComputeBufferParam(shader, kernels.InvalidateLocalPages, PhysicalPageOwnersId, m_PhysicalPageOwners);
-                    cmd.SetComputeBufferParam(shader, kernels.InvalidateLocalPages, VirtualShadowMapPrototypeRuntime.PhysicalPageDescriptorsId, m_PhysicalPageDescriptors);
-                    cmd.SetComputeBufferParam(shader, kernels.InvalidateLocalPages, PageMetadataId, m_PageMetadata);
-                    cmd.DispatchCompute(shader, kernels.InvalidateLocalPages, physGroups, 1, 1);
+                    int deltaCount = unityScene.DeltaLocalInvalidationCount;
+                    if (deltaCount > 0 && m_LocalInvalidationBounds != null && m_LocalInvalidationBounds.IsValid())
+                    {
+                        int uploadCount = Mathf.Min(deltaCount, m_LocalInvalidationBounds.count);
+                        cmd.SetBufferData(m_LocalInvalidationBounds, unityScene.DeltaLocalInvalidationBounds, 0, 0, uploadCount);
+                        LastLocalDeltaUploadCount = uploadCount;
+                        uint deltaTargetMask = unityScene.DeltaLocalHasStaticInvalidations
+                            ? (VirtualShadowMapUnityCasterScene.LocalInvalidationStaticBit | VirtualShadowMapUnityCasterScene.LocalInvalidationDynamicBit)
+                            : VirtualShadowMapUnityCasterScene.LocalInvalidationDynamicBit;
+                        DispatchLocalInvalidationPass(
+                            cmd, shader, kernels.InvalidateLocalPages, localGrid,
+                            m_LocalInvalidationBounds, uploadCount, deltaTargetMask, physGroups);
+                        LastLocalInvalidationDispatchCount++;
+                    }
+
+                    if (m_InvalidateDeformableCasters
+                        && ReferenceEquals(m_LastResidentDeformableScene, unityScene)
+                        && m_ResidentDeformableCount > 0
+                        && m_LocalResidentDeformableBounds != null
+                        && m_LocalResidentDeformableBounds.IsValid())
+                    {
+                        int residentCount = Mathf.Min(m_ResidentDeformableCount, m_LocalResidentDeformableBounds.count);
+                        if (m_ResidentDeformableUploadPending && m_FilteredDeformableBounds.IsCreated
+                            && m_FilteredDeformableBounds.Length >= residentCount)
+                        {
+                            cmd.SetBufferData(m_LocalResidentDeformableBounds, m_FilteredDeformableBounds.AsArray(), 0, 0, residentCount);
+                            m_ResidentDeformableUploadPending = false;
+                            LastLocalResidentUploadCount = residentCount;
+                        }
+
+                        if (!m_ResidentDeformableUploadPending)
+                        {
+                            DispatchLocalInvalidationPass(
+                                cmd, shader, kernels.InvalidateLocalPages, localGrid,
+                                m_LocalResidentDeformableBounds, residentCount,
+                                VirtualShadowMapUnityCasterScene.LocalInvalidationDynamicBit, physGroups);
+                            LastLocalInvalidationDispatchCount++;
+                        }
+                    }
                 }
 
                 // 3. Work lists, per-(VSMId, Mip) UncachedPageRectBounds & H-mip hierarchy, physical page clear.
@@ -960,6 +1174,26 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
         }
 
+        private void DispatchLocalInvalidationPass(
+            CommandBuffer cmd,
+            ComputeShader shader,
+            int kernel,
+            VirtualShadowMapLocalLightGrid localGrid,
+            GraphicsBuffer boundsBuffer,
+            int count,
+            uint targetMask,
+            int physGroups)
+        {
+            cmd.SetComputeIntParam(shader, LocalInvalidationBoundsCountId, count);
+            cmd.SetComputeIntParam(shader, LocalInvalidationTargetMaskId, unchecked((int)targetMask));
+            cmd.SetComputeBufferParam(shader, kernel, LocalInvalidationBoundsId, boundsBuffer);
+            cmd.SetComputeBufferParam(shader, kernel, VirtualShadowMapProjectionSet.BufferId, localGrid.UnifiedProjections);
+            cmd.SetComputeBufferParam(shader, kernel, PhysicalPageOwnersId, m_PhysicalPageOwners);
+            cmd.SetComputeBufferParam(shader, kernel, VirtualShadowMapPrototypeRuntime.PhysicalPageDescriptorsId, m_PhysicalPageDescriptors);
+            cmd.SetComputeBufferParam(shader, kernel, PageMetadataId, m_PageMetadata);
+            cmd.DispatchCompute(shader, kernel, physGroups, 1, 1);
+        }
+
         private void EnsureLocalInvalidationBuffer(int requiredCount)
         {
             if (m_LocalInvalidationBounds != null && m_LocalInvalidationBounds.IsValid()
@@ -973,6 +1207,23 @@ namespace VividRP.Runtime.VirtualShadowMap
                 Mathf.NextPowerOfTwo(Mathf.Max(requiredCount, 16)),
                 sizeof(float) * 8)
             { name = "VSMLocalInvalidationBounds" };
+        }
+
+        private void EnsureLocalResidentDeformableBuffer(int requiredCount)
+        {
+            if (m_LocalResidentDeformableBounds != null && m_LocalResidentDeformableBounds.IsValid()
+                && m_LocalResidentDeformableBounds.count >= requiredCount)
+            {
+                return;
+            }
+            m_LocalResidentDeformableBounds?.Dispose();
+            m_LocalResidentDeformableBounds = new GraphicsBuffer(
+                GraphicsBuffer.Target.Structured,
+                Mathf.NextPowerOfTwo(Mathf.Max(requiredCount, 16)),
+                sizeof(float) * 8)
+            { name = "VSMLocalResidentDeformableBounds" };
+            if (m_ResidentDeformableCount > 0)
+                m_ResidentDeformableUploadPending = true;
         }
 
         public void Dispose()
@@ -1006,12 +1257,26 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_DummyDrawSetIndices?.Dispose(); m_DummyDrawSetIndices = null;
             m_DummyPageOffsets?.Dispose(); m_DummyPageOffsets = null;
             m_LocalInvalidationBounds?.Dispose(); m_LocalInvalidationBounds = null;
+            m_LocalResidentDeformableBounds?.Dispose(); m_LocalResidentDeformableBounds = null;
+            if (m_FilteredDeformableBounds.IsCreated) m_FilteredDeformableBounds.Dispose();
+            if (m_ActiveLocalLightSpheres.IsCreated) m_ActiveLocalLightSpheres.Dispose();
             m_PhysicalPagesPerRow = 0;
             m_PhysicalPageCapacity = 0;
             m_PageTableCapacity = 0;
             m_HierarchyCapacity = 0;
             m_BoundRectCapacity = 0;
             m_HadDynamicCastersPrevFrame = false;
+            m_InvalidateDeformableCasters = true;
+            m_LastResidentDeformableScene = null;
+            m_LastResidentDeformableRevision = 0u;
+            m_LastResidentLocalLightsHash = 0ul;
+            m_ResidentDeformableCount = 0;
+            m_ResidentDeformableCacheValid = false;
+            m_ResidentDeformableUploadPending = false;
+            LastResidentDeformableFilterSkipped = false;
+            LastLocalDeltaUploadCount = 0;
+            LastLocalResidentUploadCount = 0;
+            LastLocalInvalidationDispatchCount = 0;
         }
     }
 }

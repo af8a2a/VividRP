@@ -335,6 +335,147 @@ namespace VividRP.Runtime.PrimitiveScene
             return handle;
         }
 
+        /// <summary>
+        /// Transform-only value-type fast path fed directly from SceneWorld Burst Transform Fast Path
+        /// components (SceneWorldTransform, SceneMeshletInverseTransform, SceneWorldBounds).
+        /// Updates TransformTable, PreviousTransformTable, PrimitiveTable bounds/winding, ActiveCullRecords,
+        /// and shadow cache invalidation without rebuilding or comparing DrawSection descriptors.
+        /// Returns false if the primitive is not yet registered in this scene (caller falls back to RegisterOrUpdate).
+        /// </summary>
+        internal bool UpdateTransformFromSceneEcs(
+            EntityId sourceEntityId,
+            VividPrimitiveHandle candidateHandle,
+            in float4x4 objectToWorld,
+            in float4x4 worldToObject,
+            in float3 worldBoundsMin,
+            in float3 worldBoundsMax,
+            out VividPrimitiveHandle resolvedHandle)
+        {
+            ThrowIfDisposed();
+            resolvedHandle = VividPrimitiveHandle.Invalid;
+            if (sourceEntityId.Equals(EntityId.None))
+                return false;
+
+            VividPrimitiveHandle handle = VividPrimitiveHandle.Invalid;
+            if (IsValid(candidateHandle)
+                && m_PrimitiveRecords[candidateHandle.Index].SourceEntityId.Equals(sourceEntityId))
+            {
+                handle = candidateHandle;
+            }
+            else if (!m_PrimitivesByEntityId.TryGetValue(sourceEntityId, out handle) || !IsValid(handle))
+            {
+                return false;
+            }
+
+            resolvedHandle = handle;
+            int slot = handle.Index;
+            VividPrimitiveTransformData previousTransform = TransformTable[slot];
+            bool transformChanged = !AreEqual(previousTransform.ObjectToWorldMatrix, objectToWorld)
+                || !AreEqual(previousTransform.WorldToObjectMatrix, worldToObject);
+
+            VividPrimitiveData previousData = PrimitiveTable[slot];
+            VividPrimitiveData nextData = previousData;
+            nextData.WorldBoundsMin = new float4(worldBoundsMin.x, worldBoundsMin.y, worldBoundsMin.z, 0.0f);
+            nextData.WorldBoundsMax = new float4(worldBoundsMax.x, worldBoundsMax.y, worldBoundsMax.z, 0.0f);
+
+            bool flipWinding = math.determinant(objectToWorld) < 0.0f;
+            if (flipWinding)
+                nextData.Flags |= VividPrimitiveFlags.FlipWindingOrder;
+            else
+                nextData.Flags &= ~VividPrimitiveFlags.FlipWindingOrder;
+
+            bool boundsChanged = previousData.WorldBoundsMin.x != worldBoundsMin.x
+                || previousData.WorldBoundsMin.y != worldBoundsMin.y
+                || previousData.WorldBoundsMin.z != worldBoundsMin.z
+                || previousData.WorldBoundsMax.x != worldBoundsMax.x
+                || previousData.WorldBoundsMax.y != worldBoundsMax.y
+                || previousData.WorldBoundsMax.z != worldBoundsMax.z;
+            bool windingChanged = ((previousData.Flags ^ nextData.Flags) & VividPrimitiveFlags.FlipWindingOrder) != 0;
+
+            if (!transformChanged && !boundsChanged && !windingChanged)
+                return true;
+
+            if (transformChanged)
+            {
+                if (m_MovedPrimitiveSlots.Add(slot))
+                {
+                    PreviousTransformTable.Set(slot, new VividPrimitivePreviousTransformData
+                    {
+                        PreviousObjectToWorldMatrix = previousTransform.ObjectToWorldMatrix,
+                    });
+                }
+
+                TransformTable.Set(slot, new VividPrimitiveTransformData
+                {
+                    ObjectToWorldMatrix = objectToWorld,
+                    WorldToObjectMatrix = worldToObject,
+                });
+            }
+
+            bool wasStaticShadowCaster = IsStaticShadowCaster(
+                previousData.Flags,
+                (VividInstancePassMask) previousData.PassMask);
+            bool wasDynamicShadowCaster = IsDynamicShadowCaster(
+                previousData.Flags,
+                (VividInstancePassMask) previousData.PassMask);
+
+            bool wasShadowCacheStatic = (previousData.Flags & ShadowCacheStaticFlag) != 0;
+            nextData.Flags &= ~ShadowCacheStaticFlag;
+
+            if (windingChanged)
+                m_RendererBatchMasksDirty = true;
+
+            PrimitiveTable.Set(slot, nextData);
+
+            if ((uint) slot < (uint) m_PrimitiveSlotToActiveIndex.Length)
+            {
+                int activeIndex = m_PrimitiveSlotToActiveIndex[slot];
+                if ((uint) activeIndex < (uint) m_ActiveCullRecords.Length)
+                {
+                    VividPrimitiveCullRecord cull = m_ActiveCullRecords[activeIndex];
+                    cull.BoundsMin = worldBoundsMin;
+                    cull.BoundsMax = worldBoundsMax;
+                    cull.Flags = nextData.Flags;
+                    m_ActiveCullRecords[activeIndex] = cull;
+                }
+            }
+
+            if (wasShadowCacheStatic)
+                IncrementSceneRevision();
+
+            m_LastShadowInvalidatedFrame[slot] = (uint) Math.Max(m_PreparedFrameIndex, 0);
+            m_PendingShadowCacheInvalidation[slot] = false;
+            UpdateShadowInvalidationSource(slot);
+            m_ChangedPrimitiveCount++;
+
+            var passMask = (VividInstancePassMask) nextData.PassMask;
+            bool isStaticShadowCaster = IsStaticShadowCaster(nextData.Flags, passMask);
+            if (wasStaticShadowCaster || isStaticShadowCaster)
+            {
+                IncrementStaticShadowRevision();
+                if (wasStaticShadowCaster)
+                {
+                    RecordStaticShadowInvalidation(
+                        previousData.WorldBoundsMin,
+                        previousData.WorldBoundsMax);
+                }
+                if (isStaticShadowCaster && (!wasStaticShadowCaster || boundsChanged))
+                {
+                    RecordStaticShadowInvalidation(
+                        nextData.WorldBoundsMin,
+                        nextData.WorldBoundsMax);
+                }
+            }
+
+            bool isDynamicShadowCaster = IsDynamicShadowCaster(nextData.Flags, passMask);
+            if (wasDynamicShadowCaster)
+                RecordDynamicShadowInvalidation(previousData.WorldBoundsMin, previousData.WorldBoundsMax);
+            if (isDynamicShadowCaster && (!wasDynamicShadowCaster || boundsChanged))
+                RecordDynamicShadowInvalidation(nextData.WorldBoundsMin, nextData.WorldBoundsMax);
+
+            return true;
+        }
+
         internal bool Remove(EntityId sourceEntityId)
         {
             ThrowIfDisposed();

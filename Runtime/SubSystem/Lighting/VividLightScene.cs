@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Mathematics;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
+using VividRP.Runtime.SceneECS;
 #if UNITY_EDITOR
 using UnityEditor.SceneManagement;
 #endif
@@ -50,6 +52,8 @@ namespace VividRP.Runtime.Lighting
             public bool Occupied;
         }
 
+        private static readonly ProfilerMarker s_SyncFromSceneEcsMarker =
+            new("VividRP.LightScene.SyncFromSceneECS");
         private static uint s_NextSceneToken = 1u;
 
         private readonly uint m_SceneToken;
@@ -253,11 +257,111 @@ namespace VividRP.Runtime.Lighting
                 return false;
 
             ref readonly RegisteredLightEntry entry = ref m_Entries[entryIndex];
-            if (!entry.Occupied || entry.Light == null)
+            if (!entry.Occupied)
                 return false;
 
-            light = entry.Light;
-            return true;
+            if (entry.Light != null)
+            {
+                light = entry.Light;
+                return true;
+            }
+
+            if (!entry.EntityId.Equals(EntityId.None)
+                && Resources.EntityIdToObject(entry.EntityId) is Light resolved
+                && resolved != null)
+            {
+                light = resolved;
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Consumes Light-domain changes from SceneWorld's SceneFrameChangeJournal and value-type
+        /// ECS components with 0 B managed allocation and zero UnityEngine.Light interop.
+        /// Automatically falls back to an unmanaged ECS chunk reconcile if intermediate epochs were skipped.
+        /// </summary>
+        internal bool SyncFromSceneEcs(
+            SceneWorld world,
+            VividLightEcsModule lightModule,
+            ref int syncedWorldId,
+            ref uint lastConsumedEpoch,
+            ref uint lastConsumedRevision,
+            Action beforeMutationBarrier = null)
+        {
+            ThrowIfDisposed();
+            if (world == null || lightModule == null)
+                return false;
+
+            if (syncedWorldId != world.WorldId)
+            {
+                syncedWorldId = world.WorldId;
+                lastConsumedEpoch = 0u;
+                lastConsumedRevision = 0u;
+            }
+
+            SceneFrameChangeJournal journal = world.ChangeJournal;
+            SceneDomainSyncDecision decision = journal.EvaluateDomainSync(
+                SceneDomainMask.Light,
+                lastConsumedEpoch,
+                lastConsumedRevision);
+
+            if (decision == SceneDomainSyncDecision.UpToDate)
+                return false;
+
+            using (s_SyncFromSceneEcsMarker.Auto())
+            {
+                beforeMutationBarrier?.Invoke();
+
+                bool anyMutation = false;
+                if (decision == SceneDomainSyncDecision.IncrementalJournal)
+                {
+                    NativeArray<SceneEntityChange> changes = journal.Changes;
+                    for (int i = 0; i < changes.Length; i++)
+                    {
+                        SceneEntityChange change = changes[i];
+                        if ((change.DomainMask & SceneDomainMask.Light) == 0)
+                            continue;
+
+                        if (change.UnityEntityId.Equals(EntityId.None))
+                            continue;
+
+                        if (!world.TryGetEntityByUnityId(change.UnityEntityId, out SceneEntity liveEntity))
+                        {
+                            if (RemoveLightByEntityId(change.UnityEntityId))
+                                anyMutation = true;
+                            continue;
+                        }
+
+                        const SceneEntityChangeFlags structuralOrPropertyFlags =
+                            SceneEntityChangeFlags.Added
+                            | SceneEntityChangeFlags.PropertyChanged
+                            | SceneEntityChangeFlags.ArchetypeChanged
+                            | SceneEntityChangeFlags.ResourcesChanged;
+
+                        if ((change.Flags & structuralOrPropertyFlags) == 0
+                            && (change.Flags & SceneEntityChangeFlags.TransformChanged) != 0)
+                        {
+                            if (ApplyTransformFromSceneEcs(world, liveEntity, change.UnityEntityId))
+                                anyMutation = true;
+                        }
+                        else
+                        {
+                            if (UpsertFromSceneEcsEntity(world, liveEntity))
+                                anyMutation = true;
+                        }
+                    }
+                }
+                else
+                {
+                    anyMutation = ReconcileFullFromSceneEcs(world, lightModule);
+                }
+
+                lastConsumedEpoch = journal.GetDomainEpoch(SceneDomainMask.Light);
+                lastConsumedRevision = journal.GetDomainRevision(SceneDomainMask.Light);
+                return anyMutation;
+            }
         }
 
         internal void RegisterDynamicProvider(IVividDynamicLightProvider provider)
@@ -969,6 +1073,14 @@ namespace VividRP.Runtime.Lighting
                 },
             };
 
+            WriteActiveDirectionalEntry(entryIndex, ref entry, in record);
+        }
+
+        private void WriteActiveDirectionalEntry(
+            int entryIndex,
+            ref RegisteredLightEntry entry,
+            in VividDirectionalLightRecord record)
+        {
             entry.Domain = LightDomain.Directional;
             if (entry.DirectionalDenseIndex < 0)
             {
@@ -986,6 +1098,169 @@ namespace VividRP.Runtime.Lighting
 
             entry.IsActiveInDense = true;
             BumpDirectionalRevision();
+        }
+
+        private bool UpsertFromSceneEcsEntity(SceneWorld world, SceneEntity entity)
+        {
+            if (!world.TryGetComponent(entity, out SceneObjectMeta meta)
+                || !world.TryGetComponent(entity, out SceneLightHeader header))
+            {
+                return false;
+            }
+
+            ulong key = EntityId.ToULong(meta.UnityEntityId);
+            if (key == 0ul)
+                return false;
+
+            TruncateDynamicTailFromDenseRecords();
+
+            int entryIndex = GetOrCreateEntry(meta.UnityEntityId, key, light: null, additionalData: null);
+            ref RegisteredLightEntry entry = ref m_Entries[entryIndex];
+            entry.SceneHandle = meta.SceneHandle;
+            entry.IsPreviewScene = header.IsPreviewScene != 0;
+            if (world.TryGetComponent(entity, out SceneWorldTransform wt))
+                entry.LastLocalToWorld = wt.LocalToWorld;
+
+            if (header.Domain == SceneLightDomain.Local
+                && world.TryGetComponent(entity, out SceneLocalLightCullComponent cullComp))
+            {
+                if (entry.Domain == LightDomain.Directional)
+                    RemoveDirectionalDense(ref entry);
+
+                int slot = EnsurePersistentLocalSlot(entryIndex, ref entry);
+                VividLocalLightShadingGpuData shadingData = world.GetComponent<SceneLocalLightShadingComponent>(entity).Value;
+                VividLocalLightCullRecord cullRecord = world.GetComponent<SceneLocalLightCullRecordComponent>(entity).Value;
+                cullRecord.stableSlotIndex = slot;
+                VividLocalLightShadowMeta shadowMeta = world.GetComponent<SceneLocalLightShadowMetaComponent>(entity).Value;
+
+                WriteActiveLocalSlot(ref entry, slot, in cullComp.Value, in shadingData, in cullRecord, in shadowMeta);
+                return true;
+            }
+
+            if (header.Domain == SceneLightDomain.Directional
+                && world.TryGetComponent(entity, out SceneDirectionalLightComponent dirComp))
+            {
+                if (entry.LocalSlot >= 0)
+                    ReleasePersistentLocalSlot(ref entry);
+
+                WriteActiveDirectionalEntry(entryIndex, ref entry, in dirComp.Value);
+                return true;
+            }
+
+            bool wasActive = entry.IsActiveInDense || entry.Domain != LightDomain.None;
+            DeactivateEntry(ref entry);
+            return wasActive;
+        }
+
+        private bool ApplyTransformFromSceneEcs(SceneWorld world, SceneEntity entity, EntityId unityEntityId)
+        {
+            ulong key = EntityId.ToULong(unityEntityId);
+            if (key == 0ul || !m_EntityIdToEntryIndex.TryGetValue(key, out int entryIndex))
+                return UpsertFromSceneEcsEntity(world, entity);
+
+            ref RegisteredLightEntry entry = ref m_Entries[entryIndex];
+            if (!entry.Occupied || !entry.IsActiveInDense)
+                return UpsertFromSceneEcsEntity(world, entity);
+
+            if (world.TryGetComponent(entity, out SceneWorldTransform wt))
+                entry.LastLocalToWorld = wt.LocalToWorld;
+
+            if (entry.Domain == LightDomain.Local
+                && entry.LocalSlot >= 0
+                && world.TryGetComponent(entity, out SceneLocalLightCullComponent cullComp))
+            {
+                TruncateDynamicTailFromDenseRecords();
+                int slot = entry.LocalSlot;
+                int denseIdx = m_SlotToDenseIndex[slot];
+                if ((uint)denseIdx >= (uint)m_ActivePersistentLocalCount)
+                    return UpsertFromSceneEcsEntity(world, entity);
+
+                VividLocalLightShadingGpuData shadingData = world.GetComponent<SceneLocalLightShadingComponent>(entity).Value;
+                VividLocalLightCullRecord cullRecord = world.GetComponent<SceneLocalLightCullRecordComponent>(entity).Value;
+                cullRecord.stableSlotIndex = slot;
+
+                m_CullGpuMirror[slot] = cullComp.Value;
+                m_ShadingGpuMirror[slot] = shadingData;
+                m_DenseCullRecords[denseIdx] = cullRecord;
+
+                MarkPersistentSlotDirty(slot);
+                BumpLocalRevision();
+                return true;
+            }
+
+            if (entry.Domain == LightDomain.Directional
+                && world.TryGetComponent(entity, out SceneDirectionalLightComponent dirComp))
+            {
+                int dirIdx = entry.DirectionalDenseIndex;
+                if ((uint)dirIdx >= (uint)m_ActiveDirectionalRecords.Length)
+                    return UpsertFromSceneEcsEntity(world, entity);
+
+                m_ActiveDirectionalRecords[dirIdx] = dirComp.Value;
+                BumpDirectionalRevision();
+                return true;
+            }
+
+            return UpsertFromSceneEcsEntity(world, entity);
+        }
+
+        private bool ReconcileFullFromSceneEcs(SceneWorld world, VividLightEcsModule lightModule)
+        {
+            bool anyMutation = false;
+            TruncateDynamicTailFromDenseRecords();
+
+            // 1) Remove ECS-backed entries whose entity no longer exists in SceneWorld
+            //    (preserves synthetic test entries where EntityId == EntityId.None).
+            for (int i = 0; i < m_EntryHighWaterMark; i++)
+            {
+                ref RegisteredLightEntry entry = ref m_Entries[i];
+                if (!entry.Occupied || entry.EntityId.Equals(EntityId.None))
+                    continue;
+
+                if (!world.TryGetEntityByUnityId(entry.EntityId, out _))
+                {
+                    m_EntityIdToEntryIndex.Remove(entry.EntityIdKey);
+                    if (entry.Domain == LightDomain.Directional)
+                        RemoveDirectionalDense(ref entry);
+                    if (entry.LocalSlot >= 0)
+                        ReleasePersistentLocalSlot(ref entry);
+
+                    entry = default;
+                    m_FreeEntryIndices.Push(i);
+                    m_RegisteredLightCount = math.max(0, m_RegisteredLightCount - 1);
+                    anyMutation = true;
+                }
+            }
+
+            // 2) Reconcile all Light-domain archetypes directly from unmanaged ECS chunks.
+            if (ReconcileArchetypeFromSceneEcs(world, lightModule.ActiveLocalArchetype))
+                anyMutation = true;
+            if (ReconcileArchetypeFromSceneEcs(world, lightModule.ActiveDirectionalArchetype))
+                anyMutation = true;
+            if (ReconcileArchetypeFromSceneEcs(world, lightModule.InactiveLightArchetype))
+                anyMutation = true;
+
+            return anyMutation;
+        }
+
+        private bool ReconcileArchetypeFromSceneEcs(SceneWorld world, SceneArchetype archetype)
+        {
+            if (!archetype.IsValid || archetype.WorldId != world.WorldId)
+                return false;
+
+            bool anyMutation = false;
+            SceneArchetypeStorage storage = world.GetStorage(archetype);
+            for (int c = 0; c < storage.Chunks.Count; c++)
+            {
+                SceneChunkStorage chunk = storage.Chunks[c];
+                int count = chunk.Count;
+                for (int row = 0; row < count; row++)
+                {
+                    if (UpsertFromSceneEcsEntity(world, chunk.GetEntity(row)))
+                        anyMutation = true;
+                }
+            }
+
+            return anyMutation;
         }
 
         private void DeactivateEntry(ref RegisteredLightEntry entry)

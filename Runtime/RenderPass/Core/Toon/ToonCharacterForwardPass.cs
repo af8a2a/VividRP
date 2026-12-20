@@ -18,6 +18,8 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.OpaqueDepthTextureName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.ToonBangDepthName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.ClusteredDecalGridName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.LumenDiffuseHistoryName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.LumenDiffuseCoverageName, AccessFlags.Read, Optional = true)]
     public sealed class ToonCharacterForwardPass : UnsafePass,
         IAllowGlobalStateModificationPass,
         IRenderGraphPreparePass,
@@ -88,6 +90,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_OpaqueDepthHandle;
         private bool m_HasBangDepth;
         private TextureHandle m_BangDepthHandle;
+        private TextureHandle m_LumenDiffuseHistoryHandle;
+        private TextureHandle m_LumenDiffuseCoverageHandle;
         private bool m_UseStencilBangShadow;
         private bool m_DrawStencilBangShadow;
         private readonly ToonBangProjection m_BangProjection = new();
@@ -228,6 +232,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_OpaqueDepthHandle = default;
             m_HasBangDepth = false;
             m_BangDepthHandle = default;
+            m_LumenDiffuseHistoryHandle = default;
+            m_LumenDiffuseCoverageHandle = default;
         }
 
         public void PrepareRenderGraph(ContextContainer frameData)
@@ -236,6 +242,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_OpaqueDepthHandle = default;
             m_HasBangDepth = false;
             m_BangDepthHandle = default;
+            m_LumenDiffuseHistoryHandle = default;
+            m_LumenDiffuseCoverageHandle = default;
 
             if (!FrameResourceTable.TryGet(frameData, out var frameResources))
                 return;
@@ -251,6 +259,18 @@ namespace VividRP.Runtime.RenderPass.Core
                 FrameResourceSlots.ToonBangDepth,
                 AccessFlags.Read,
                 out m_BangDepthHandle);
+
+            frameResources.UseTextureSlotForPass(
+                this,
+                FrameResourceSlots.LumenDiffuseHistory,
+                AccessFlags.Read,
+                out m_LumenDiffuseHistoryHandle);
+
+            frameResources.UseTextureSlotForPass(
+                this,
+                FrameResourceSlots.LumenDiffuseCoverage,
+                AccessFlags.Read,
+                out m_LumenDiffuseCoverageHandle);
         }
 
         public override void Record(UnsafePassContext context)
@@ -296,10 +316,22 @@ namespace VividRP.Runtime.RenderPass.Core
                     VividToonConstants.ToonGTAOTextureId,
                     hasGTAO ? (RenderTargetIdentifier)m_GTAOTexture.innerHandle : defaultRes.whiteTexture);
                 nativeCmd.SetGlobalInt(VividToonConstants.ToonHasGTAOId, hasGTAO ? 1 : 0);
+                bool directDiffuseHistory = hasRealtimeGI
+                    && ReferenceEquals(lumenDiffuse?.Output, m_RealtimeDiffuseGI)
+                    && m_LumenDiffuseHistoryHandle.IsValid()
+                    && lumenDiffuse.DiffuseHistoryOutput == m_LumenDiffuseHistoryHandle
+                    && m_LumenDiffuseCoverageHandle.IsValid()
+                    && lumenDiffuse.DiffuseCoverageOutput == m_LumenDiffuseCoverageHandle;
                 nativeCmd.SetGlobalTexture(
                     VividToonConstants.ToonRealtimeDiffuseGIId,
-                    hasRealtimeGI ? (RenderTargetIdentifier)m_RealtimeDiffuseGI.innerHandle : defaultRes.blackTexture);
-                nativeCmd.SetGlobalInt(VividToonConstants.ToonHasRealtimeDiffuseGIId, hasRealtimeGI ? 1 : 0);
+                    directDiffuseHistory ? (RenderTargetIdentifier)m_LumenDiffuseHistoryHandle
+                        : hasRealtimeGI ? (RenderTargetIdentifier)m_RealtimeDiffuseGI.innerHandle : defaultRes.blackTexture);
+                nativeCmd.SetGlobalTexture(
+                    VividToonConstants.ToonRealtimeDiffuseGICoverageId,
+                    directDiffuseHistory ? (RenderTargetIdentifier)m_LumenDiffuseCoverageHandle : defaultRes.blackTexture);
+                nativeCmd.SetGlobalInt(
+                    VividToonConstants.ToonHasRealtimeDiffuseGIId,
+                    directDiffuseHistory ? (lumenDiffuse.DiffuseHistoryPreExposed ? 3 : 2) : (hasRealtimeGI ? 1 : 0));
                 nativeCmd.SetGlobalTexture(
                     VividToonConstants.OpaqueDepthTextureId,
                     hasOpaqueDepth ? (RenderTargetIdentifier)m_OpaqueDepthHandle : defaultRes.blackTexture);

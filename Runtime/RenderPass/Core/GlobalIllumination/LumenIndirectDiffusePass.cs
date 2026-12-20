@@ -21,6 +21,9 @@ namespace VividRP.Runtime.RenderPass.Core
     {
         internal RenderGraphTexture DeclaredOutput;
         internal RenderGraphTexture Output;
+        internal TextureHandle DiffuseHistoryOutput;
+        internal TextureHandle DiffuseCoverageOutput;
+        internal bool DiffuseHistoryPreExposed;
         internal TextureHandle BentNormalOutput;
         internal bool CompositeBentNormal;
         internal TextureHandle RoughSpecularOutput;
@@ -36,6 +39,9 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             DeclaredOutput = null;
             Output = null;
+            DiffuseHistoryOutput = default;
+            DiffuseCoverageOutput = default;
+            DiffuseHistoryPreExposed = false;
             BentNormalOutput = default;
             CompositeBentNormal = false;
             RoughSpecularOutput = default;
@@ -53,6 +59,8 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.LumenBentNormalName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenRoughSpecularName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenSpecularReflectionName, AccessFlags.Write, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.LumenDiffuseHistoryName, AccessFlags.Write, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.LumenDiffuseCoverageName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
     public sealed class LumenIndirectDiffusePass : ComputePass, IRenderGraphPreparePass, IRenderGraphRecordingPass
     {
@@ -94,6 +102,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private const int DirectionalTracePlanes = 3; // Radiance, ray metadata, geometric hit plane.
         private const int GroupSize = 8;
         private const GraphicsFormat ProbeFormat = GraphicsFormat.R16G16B16A16_SFloat;
+        private const GraphicsFormat CompactRadianceFormat = GraphicsFormat.B10G11R11_UFloatPack32;
+        private const GraphicsFormat CompactMetaFormat = GraphicsFormat.R8G8_UNorm;
         private const GraphicsFormat GeometryFormat = GraphicsFormat.R32G32B32A32_SFloat;
         private const GraphicsFormat PixelGeometryFormat = GraphicsFormat.R32_UInt;
         private const int RadiosityCardSize = 8; // One compute group per card.
@@ -154,11 +164,23 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int RoughSpecularHistoryOutputId = Shader.PropertyToID("_SdfRoughSpecularHistoryOutput");
         private static readonly int RoughSpecularEnabledId = Shader.PropertyToID("_SdfRoughSpecularEnabled");
         private static readonly int PreviousRoughSpecularValidId = Shader.PropertyToID("_SdfPreviousRoughSpecularValid");
+        private static readonly int PreviousPixelNormalId = Shader.PropertyToID("_SdfDiffusePreviousPixelNormal");
+        private static readonly int PixelNormalOutputId = Shader.PropertyToID("_SdfDiffusePixelNormalOutput");
+        private static readonly int CompactDiffuseFormatId = Shader.PropertyToID("_SdfCompactDiffuseFormat");
+        private static readonly int CompactRoughSpecularFormatId = Shader.PropertyToID("_SdfCompactRoughSpecularFormat");
+        private static readonly int CompactPixelNormalId = Shader.PropertyToID("_SdfCompactPixelNormal");
+        private static readonly int SkipDiffuseOutputId = Shader.PropertyToID("_SdfSkipDiffuseOutput");
+        private static readonly int SkipPixelDepthOutputId = Shader.PropertyToID("_SdfSkipPixelDepthOutput");
+        private static readonly int SkipBentSkyWriteId = Shader.PropertyToID("_SdfSkipBentSkyWrite");
         private static readonly CameraHistoryId ScreenProbeMomentsHistoryId = CameraHistoryId.Create("SdfScreenProbePixelMoments");
         private static readonly CameraHistoryId PixelGeometryHistoryId = CameraHistoryId.Create("SdfDiffusePixelGeometryHistory");
-        private static readonly CameraHistoryId PixelDepthHistoryId = CameraHistoryId.Create("SdfDiffusePixelDepthHistory");
+        private static readonly CameraHistoryId PixelNormalHistoryId = CameraHistoryId.Create("SdfDiffusePixelNormalHistory");
+        internal static readonly CameraHistoryId PixelDepthHistoryId = CameraHistoryId.Create("SdfDiffusePixelDepthHistory");
         private static readonly CameraHistoryId PixelPreExposureHistoryId = CameraHistoryId.Create("SdfScreenProbePreExposure");
         private static readonly CameraHistoryId RoughSpecularHistoryId = CameraHistoryId.Create("SdfScreenProbeRoughSpecular");
+        private static readonly CameraHistoryId CompactRoughSpecularHistoryId = CameraHistoryId.Create("SdfScreenProbeCompactRoughSpecular");
+        private static readonly CameraHistoryId CompactPixelHistoryId = CameraHistoryId.Create("SdfScreenProbeCompactPixelLighting");
+        private static readonly CameraHistoryId CompactFastUpdateHistoryId = CameraHistoryId.Create("SdfScreenProbeCompactFastUpdate");
         private static readonly CameraHistoryId BentNormalHistoryId = CameraHistoryId.Create("SdfShortRangeBentNormal");
         private static readonly CameraHistoryId RestirVarianceHistoryId = CameraHistoryId.Create("SdfRestirPixelVarianceHistory");
         private static readonly CameraHistoryId ScreenRadianceHistoryId = CameraHistoryId.Create("SdfDiffuseScreenLambertRadianceHistory");
@@ -816,8 +838,19 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly RenderGraphTexture m_PreviousPixelGeometry = RenderGraphTexture.CreateInput("Previous SDF Diffuse Pixel Geometry", PixelGeometryFormat);
         private readonly RenderGraphTexture m_CurrentPixelLighting = CreateOutput("SDF Diffuse Pixel Lighting History", ProbeFormat);
         private readonly RenderGraphTexture m_CurrentPixelGeometry = CreateOutput("SDF Diffuse Pixel Geometry History", PixelGeometryFormat);
+        private readonly RenderGraphTexture m_PreviousPixelNormal = RenderGraphTexture.CreateInput("Previous SDF Diffuse Pixel Normal", CompactMetaFormat);
+        private readonly RenderGraphTexture m_CurrentPixelNormal = CreateOutput("SDF Diffuse Pixel Normal History", CompactMetaFormat);
         private readonly RenderGraphTexture m_PreviousPixelDepth = RenderGraphTexture.CreateInput("Previous SDF Diffuse Pixel Depth", GraphicsFormat.R32_SFloat);
         private readonly RenderGraphTexture m_CurrentPixelDepth = CreateOutput("SDF Diffuse Pixel Depth History", GraphicsFormat.R32_SFloat);
+        [RenderGraphResource(Name = "Pixel Geometry Dummy", Access = AccessFlags.Write)]
+        [TransientResource]
+        private readonly RenderGraphTexture m_PixelGeometryDummy = CreateScratch("SDF Diffuse Pixel Geometry Dummy", PixelGeometryFormat);
+        [RenderGraphResource(Name = "Pixel Depth Dummy", Access = AccessFlags.Write)]
+        [TransientResource]
+        private readonly RenderGraphTexture m_PixelDepthDummy = CreateScratch("SDF Diffuse Pixel Depth Dummy", GraphicsFormat.R32_SFloat);
+        [RenderGraphResource(Name = "Pixel Normal Dummy", Access = AccessFlags.Write)]
+        [TransientResource]
+        private readonly RenderGraphTexture m_PixelNormalDummy = CreateScratch("SDF Diffuse Pixel Normal Dummy", CompactMetaFormat);
         private readonly RenderGraphTexture m_PreviousPreExposure = RenderGraphTexture.CreateInput("Previous Screen Probe PreExposure", GraphicsFormat.R32_SFloat);
         private readonly RenderGraphTexture m_CurrentPreExposure = CreateOutput("Screen Probe PreExposure History", GraphicsFormat.R32_SFloat);
         [RenderGraphResource(Name = "Short Range Bent Normal Samples", Access = AccessFlags.ReadWrite)]
@@ -967,7 +1000,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_SphereGuideKernel = -1;
         private CameraHistoryTexture m_RestirHistory;
         private CameraHistoryTexture m_RestirVarianceHistory;
-        private CameraHistoryTexture m_PixelHistory, m_PixelGeometryHistory, m_PixelDepthHistory, m_PreExposureHistory;
+        private CameraHistoryTexture m_PixelHistory, m_PixelGeometryHistory, m_PixelNormalHistory, m_PixelDepthHistory, m_PreExposureHistory;
+        private bool m_SupportsCompactRadiance;
+        private bool m_CompactDiffuseHistory, m_CompactRoughSpecular, m_CompactPixelNormal, m_BypassDiffuseOutput, m_ShareReflectionDepthHistory;
         private CameraHistoryTexture m_RadiosityReadHistory, m_RadiosityWriteHistory;
         private TextureHandle m_RadiosityInput, m_RadiosityOutput;
         private int m_RadiosityKernel = -1;
@@ -1069,7 +1104,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_AtrousKernel = -1, m_AtrousFinalKernel = -1, m_AtrousIterations;
         private int m_PixelTemporalKernel = -1, m_ScreenProbeTemporalKernel = -1, m_RestirPixelTemporalKernel = -1;
         private int m_ScreenProbeMomentsKernel = -1;
-        private int m_ScreenProbeAoKernel = -1, m_ScreenProbeStaticAoKernel = -1, m_ScreenProbeMomentsAoKernel = -1;
+        private int m_ScreenProbeAoKernel = -1, m_ScreenProbeStaticAoKernel = -1, m_ScreenProbeCompactAoKernel = -1, m_ScreenProbeCompactStaticAoKernel = -1, m_ScreenProbeMomentsAoKernel = -1;
         private int m_PixelHistoryMaxAge, m_ProbeAnchorMaxAge;
         private int m_RestirVarianceTemporalKernel = -1;
         private int m_Width, m_Height, m_ProbeWidth, m_ProbeHeight, m_LayerMask, m_LightLayerMask;
@@ -1241,6 +1276,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (m_GatherCompute.IsSupported(kernel))
                     m_OpenPbrResolveKernel = kernel;
             }
+            m_SupportsCompactRadiance = SystemInfo.IsFormatSupported(CompactRadianceFormat, GraphicsFormatUsage.LoadStore)
+                && SystemInfo.IsFormatSupported(CompactMetaFormat, GraphicsFormatUsage.LoadStore);
             if (SystemInfo.usesReversedZBuffer
                 && SystemInfo.IsFormatSupported(PixelGeometryFormat, GraphicsFormatUsage.LoadStore)
                 && HasKernel(m_GatherTemporalCompute, "TemporalSdfDiffuseGI"))
@@ -1254,6 +1291,10 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_ScreenProbeAoKernel = m_GatherTemporalCompute.FindKernel("ScreenProbeTemporalReprojectionWithAOCS");
                 if (HasKernel(m_GatherTemporalCompute, "ScreenProbeTemporalReprojectionStaticAOCS"))
                     m_ScreenProbeStaticAoKernel = m_GatherTemporalCompute.FindKernel("ScreenProbeTemporalReprojectionStaticAOCS");
+                if (HasKernel(m_GatherTemporalCompute, "ScreenProbeTemporalReprojectionCompactAOCS"))
+                    m_ScreenProbeCompactAoKernel = m_GatherTemporalCompute.FindKernel("ScreenProbeTemporalReprojectionCompactAOCS");
+                if (HasKernel(m_GatherTemporalCompute, "ScreenProbeTemporalReprojectionCompactStaticAOCS"))
+                    m_ScreenProbeCompactStaticAoKernel = m_GatherTemporalCompute.FindKernel("ScreenProbeTemporalReprojectionCompactStaticAOCS");
                 if (HasKernel(m_GatherTemporalCompute, "ScreenProbeTemporalReprojectionWithMomentsAndAOCS"))
                     m_ScreenProbeMomentsAoKernel = m_GatherTemporalCompute.FindKernel("ScreenProbeTemporalReprojectionWithMomentsAndAOCS");
                 if (HasKernel(m_GatherTemporalCompute, "TemporalSdfRestirDiffuseGI"))
@@ -1411,10 +1452,17 @@ namespace VividRP.Runtime.RenderPass.Core
             m_FrozenGuideActive = m_ProposalHistoryValid = false;
             m_DirectionalHistoryValid = m_DirectionalGuideHistoryValid = false;
             m_RestirHistory = m_RestirVarianceHistory = null;
-            m_PixelHistory = m_PixelGeometryHistory = m_PixelDepthHistory = m_PreExposureHistory = null;
+            m_PixelHistory = m_PixelGeometryHistory = m_PixelNormalHistory = m_PixelDepthHistory = m_PreExposureHistory = null;
+            m_CompactDiffuseHistory = m_CompactRoughSpecular = m_CompactPixelNormal = m_BypassDiffuseOutput = m_ShareReflectionDepthHistory = false;
+            m_PixelGeometryDummy.Resize(1, 1);
+            m_PixelDepthDummy.Resize(1, 1);
+            m_PixelNormalDummy.Resize(1, 1);
             m_RoughSpecularHistory = null;
             m_RoughSpecular = false;
+            m_RawRoughSpecular.desc.ColorFormat = ProbeFormat;
             m_RawRoughSpecular.Resize(1, 1);
+            m_RawResolved.desc.ColorFormat = ProbeFormat;
+            m_ResolvedMoving.desc.ColorFormat = GraphicsFormat.R16_SFloat;
             m_LumenReflections.ResetFrame();
             m_MeshCardGridRecorded = false;
             m_MeshCardGrid.desc.Count = 1;
@@ -1993,7 +2041,33 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             if (screenConfigured)
                 PrepareScreenHistory(frameData, camera, temporal);
-            if (pixelTemporal || bentNormal)
+            if (useSettings && !m_OffscreenOnly)
+            {
+                m_LumenReflections.Prepare(this, frameData, camera, m_Width, m_Height, settings,
+                    temporal.isFirstFrame || temporal.resetPostProcessingHistory);
+            }
+            bool hasEditorCapture = false;
+#if UNITY_EDITOR
+            hasEditorCapture = EditorTraceCapture != null || EditorLinearCapture != null || EditorGatherStageCapture != null;
+#endif
+            bool nativeTemporal = m_DirectionalCache && pixelTemporal && m_ScreenProbeTemporalKernel >= 0;
+            m_CompactDiffuseHistory = m_SupportsCompactRadiance && nativeTemporal
+                && !m_RestirPixelIntegration && m_AtrousIterations == 0 && !hasEditorCapture;
+            m_CompactRoughSpecular = m_SupportsCompactRadiance && m_RoughSpecular && nativeTemporal
+                && m_LumenReflections.Prepared;
+            m_CompactPixelNormal = m_SupportsCompactRadiance && nativeTemporal && (m_BentComposite || !bentNormal);
+            m_ShareReflectionDepthHistory = nativeTemporal
+                && m_LumenReflections.Prepared && m_LumenReflections.SceneDepthHistoryRing != null;
+            m_ResolvedMoving.desc.ColorFormat = m_CompactDiffuseHistory ? CompactMetaFormat : GraphicsFormat.R16_SFloat;
+            m_RawResolved.desc.ColorFormat = m_CompactDiffuseHistory ? CompactRadianceFormat : ProbeFormat;
+            m_RawRoughSpecular.desc.ColorFormat = m_CompactRoughSpecular ? CompactRadianceFormat : ProbeFormat;
+            if (m_CompactPixelNormal)
+            {
+                m_CurrentPixelNormal.Resize(m_Width, m_Height);
+                CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, PixelNormalHistoryId,
+                    m_PreviousPixelNormal, m_CurrentPixelNormal, m_CurrentPixelNormal.desc, out m_PixelNormalHistory, AccessFlags.Write);
+            }
+            else if (pixelTemporal || bentNormal)
             {
                 m_CurrentPixelGeometry.Resize(m_Width, m_Height);
                 CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, PixelGeometryHistoryId,
@@ -2001,19 +2075,29 @@ namespace VividRP.Runtime.RenderPass.Core
             }
             if (pixelTemporal)
                 PreparePixelHistory(camera);
+            m_BypassDiffuseOutput = m_CompactDiffuseHistory && (m_BentComposite || !bentNormal)
+                && m_LumenDebugView.Mode != LumenDebugViewMode.DiffuseGI
+                && m_PixelHistory != null && m_FastUpdateHistory != null
+                && (m_CompactPixelNormal ? m_PixelNormalHistory != null : m_PixelGeometryHistory != null)
+                && m_CurrentPixelLighting.innerHandle.IsValid() && m_CurrentFastUpdate.innerHandle.IsValid();
+            if (m_BypassDiffuseOutput)
+            {
+                m_Output.Resize(1, 1);
+                var frameResources = FrameResourceTable.GetOrCreate(frameData);
+                frameResources.PublishTexture(FrameResourceSlots.LumenDiffuseHistory, m_CurrentPixelLighting.innerHandle);
+                frameResources.PublishTexture(FrameResourceSlots.LumenDiffuseCoverage, m_CurrentFastUpdate.innerHandle);
+            }
             if (m_RoughSpecular)
             {
+                m_CurrentRoughSpecular.desc.ColorFormat = m_CompactRoughSpecular ? CompactRadianceFormat : ProbeFormat;
+                m_PreviousRoughSpecular.desc.ColorFormat = m_CurrentRoughSpecular.desc.ColorFormat;
                 m_CurrentRoughSpecular.Resize(m_Width, m_Height);
-                CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, RoughSpecularHistoryId,
+                var roughSpecHistoryId = m_CompactRoughSpecular ? CompactRoughSpecularHistoryId : RoughSpecularHistoryId;
+                CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, roughSpecHistoryId,
                     m_PreviousRoughSpecular, m_CurrentRoughSpecular, m_CurrentRoughSpecular.desc, out m_RoughSpecularHistory, AccessFlags.Write);
                 FrameResourceTable.GetOrCreate(frameData).PublishTexture(
                     FrameResourceSlots.LumenRoughSpecular,
                     m_CurrentRoughSpecular.innerHandle);
-            }
-            if (useSettings && !m_OffscreenOnly)
-            {
-                m_LumenReflections.Prepare(this, frameData, camera, m_Width, m_Height, settings,
-                    temporal.isFirstFrame || temporal.resetPostProcessingHistory);
             }
             if (bentNormal)
             {
@@ -2021,9 +2105,12 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_BentSamples.Resize(CoreUtils.DivRoundUp(m_Width, 2), CoreUtils.DivRoundUp(m_Height, 2));
                 m_CurrentBentNormal.desc.ColorFormat = m_BentComposite ? PixelGeometryFormat : ProbeFormat;
                 m_CurrentBentNormal.Resize(m_Width, m_Height);
+                bool pixelNormalOrGeomValid = m_CompactPixelNormal
+                    ? (m_PixelNormalHistory != null && m_PixelNormalHistory.IsValid())
+                    : (m_PixelGeometryHistory != null && m_PixelGeometryHistory.IsValid());
                 m_BentNormalHistoryValid = CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, BentNormalHistoryId,
                     m_PreviousBentNormal, m_CurrentBentNormal, m_CurrentBentNormal.desc, out m_BentNormalHistory, AccessFlags.Write)
-                    && motionConnected && m_PixelGeometryHistory != null && m_PixelGeometryHistory.IsValid()
+                    && motionConnected && pixelNormalOrGeomValid
                     && m_State.NearOcclusion.w == m_NearOcclusion.w && m_State.NearOcclusion.y == m_NearOcclusion.y
                     && !temporal.isFirstFrame && !temporal.resetPostProcessingHistory;
                 FrameResourceTable.GetOrCreate(frameData).PublishTexture(
@@ -2315,10 +2402,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 || !m_SpatialRestir.innerHandle.IsValid()
                 || !m_HitSamples.innerHandle.IsValid())
                 return;
-            bool pixelTemporal = m_PixelHistory != null && m_PixelGeometryHistory != null && m_ScreenMotion.innerHandle.IsValid()
+            bool hasPixelNormalOrGeom = m_CompactPixelNormal
+                ? (m_PixelNormalHistory != null && m_CurrentPixelNormal.innerHandle.IsValid() && m_PreviousPixelNormal.innerHandle.IsValid())
+                : (m_PixelGeometryHistory != null && m_CurrentPixelGeometry.innerHandle.IsValid() && m_PreviousPixelGeometry.innerHandle.IsValid());
+            bool pixelTemporal = m_PixelHistory != null && hasPixelNormalOrGeom && m_ScreenMotion.innerHandle.IsValid()
                 && m_RawResolved.innerHandle.IsValid() && m_CurrentPixelLighting.innerHandle.IsValid()
-                && m_CurrentPixelGeometry.innerHandle.IsValid() && m_PreviousPixelLighting.innerHandle.IsValid()
-                && m_PreviousPixelGeometry.innerHandle.IsValid();
+                && m_PreviousPixelLighting.innerHandle.IsValid();
             bool restirVarianceTemporal = pixelTemporal && m_RestirVarianceHistory != null
                 && m_PreviousRestirVariance.innerHandle.IsValid() && m_CurrentRestirVariance.innerHandle.IsValid();
             bool compositeBent = pixelTemporal && m_BentComposite && m_BentNormalHistory != null
@@ -2507,7 +2596,9 @@ namespace VividRP.Runtime.RenderPass.Core
                         && m_State.StochasticInterpolation == m_StochasticInterpolation
                         && (m_State.NearOcclusion.w == 2f) == m_BentDuringIntegration
                         && (!m_BentDuringIntegration || m_State.NearOcclusion.y == m_NearOcclusion.y)
-                        && m_PixelHistory.IsValid() && m_PixelGeometryHistory.IsValid(), restirVarianceTemporal, compositeBent, frame, black);
+                        && m_PixelHistory.IsValid()
+                        && (m_CompactPixelNormal ? m_PixelNormalHistory.IsValid() : m_PixelGeometryHistory.IsValid()),
+                        restirVarianceTemporal, compositeBent, frame, black);
 #if UNITY_EDITOR
                 if (m_DirectionalCache && pixelTemporal)
                     EditorGatherStageCapture?.Invoke(context, 1, m_Output.innerHandle.ResolveTexture());
@@ -2532,7 +2623,13 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ReflectionDiffuseExecuted = true;
             var diffuse = context.GetOrCreate<VividLumenIndirectDiffuseFrameData>();
             diffuse.Output = m_Output;
-            diffuse.BentNormalOutput = m_BentNormalHistory != null && m_PixelGeometryHistory != null
+            bool directDiffuseHistory = m_BypassDiffuseOutput && pixelTemporal
+                && m_CurrentPixelLighting.innerHandle.IsValid() && m_CurrentFastUpdate.innerHandle.IsValid();
+            diffuse.DiffuseHistoryOutput = directDiffuseHistory ? m_CurrentPixelLighting.innerHandle : default;
+            diffuse.DiffuseCoverageOutput = directDiffuseHistory ? m_CurrentFastUpdate.innerHandle : default;
+            diffuse.DiffuseHistoryPreExposed = directDiffuseHistory && m_PreExposure != null
+                && m_PreExposureHistory != null && m_CurrentPreExposure.innerHandle.IsValid();
+            diffuse.BentNormalOutput = m_BentNormalHistory != null && (m_PixelGeometryHistory != null || m_PixelNormalHistory != null)
                 && (!m_BentComposite || compositeBent) ? m_CurrentBentNormal.innerHandle : default;
             diffuse.CompositeBentNormal = compositeBent;
             diffuse.RoughSpecularOutput = m_RoughSpecular && m_RoughSpecularHistory != null
@@ -2728,7 +2825,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_AtrousKernel = m_AtrousFinalKernel = -1;
             m_PixelTemporalKernel = m_ScreenProbeTemporalKernel = m_RestirPixelTemporalKernel = -1;
             m_ScreenProbeMomentsKernel = -1;
-            m_ScreenProbeAoKernel = m_ScreenProbeStaticAoKernel = m_ScreenProbeMomentsAoKernel = -1;
+            m_ScreenProbeAoKernel = m_ScreenProbeStaticAoKernel = m_ScreenProbeCompactAoKernel = m_ScreenProbeCompactStaticAoKernel = m_ScreenProbeMomentsAoKernel = -1;
             m_RestirVarianceTemporalKernel = -1;
         }
 
@@ -4245,6 +4342,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeTextureParam(m_GatherCompute, kernel, DirectionalFilteredId, m_CurrentDirectionalFiltered.innerHandle);
                 cmd.SetComputeVectorParam(m_GatherCompute, ProbeCameraPositionId, m_ProbeCameraPosition);
                 cmd.SetComputeIntParam(m_GatherCompute, WriteRoughSpecularId, m_RoughSpecular ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherCompute, CompactDiffuseFormatId, m_CompactDiffuseHistory ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherCompute, CompactRoughSpecularFormatId, m_CompactRoughSpecular ? 1 : 0);
                 float roughSpecMinRoughness = 0f;
                 if (m_LumenReflections.Prepared)
                 {
@@ -4359,22 +4458,39 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private void PreparePixelHistory(Camera camera)
         {
+            m_CurrentPixelLighting.desc.ColorFormat = m_CompactDiffuseHistory ? CompactRadianceFormat : ProbeFormat;
+            m_PreviousPixelLighting.desc.ColorFormat = m_CurrentPixelLighting.desc.ColorFormat;
             m_CurrentPixelLighting.Resize(m_Width, m_Height);
             // Native Screen Probe stores premultiplied energy; other gather
             // paths retain their existing conditional-radiance history format.
-            var lightingHistoryId = m_DirectionalCache && m_ScreenProbeTemporalKernel >= 0
-                ? CoveredPixelHistoryId : PixelHistoryId;
+            var lightingHistoryId = m_CompactDiffuseHistory
+                ? CompactPixelHistoryId
+                : (m_DirectionalCache && m_ScreenProbeTemporalKernel >= 0 ? CoveredPixelHistoryId : PixelHistoryId);
             CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, lightingHistoryId,
                 m_PreviousPixelLighting, m_CurrentPixelLighting, m_CurrentPixelLighting.desc, out m_PixelHistory,
                 m_RestirPixelIntegration ? AccessFlags.ReadWrite : AccessFlags.Write);
             if (m_DirectionalCache && m_ScreenProbeTemporalKernel >= 0)
             {
+                m_CurrentFastUpdate.desc.ColorFormat = m_CompactDiffuseHistory ? CompactMetaFormat : GraphicsFormat.R8_UNorm;
+                m_PreviousFastUpdate.desc.ColorFormat = m_CurrentFastUpdate.desc.ColorFormat;
                 m_CurrentFastUpdate.Resize(m_Width, m_Height);
-                CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, FastUpdateHistoryId,
+                var fastUpdateHistoryId = m_CompactDiffuseHistory ? CompactFastUpdateHistoryId : FastUpdateHistoryId;
+                CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, fastUpdateHistoryId,
                     m_PreviousFastUpdate, m_CurrentFastUpdate, m_CurrentFastUpdate.desc, out m_FastUpdateHistory);
-                m_CurrentPixelDepth.Resize(m_Width, m_Height);
-                CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, PixelDepthHistoryId,
-                    m_PreviousPixelDepth, m_CurrentPixelDepth, m_CurrentPixelDepth.desc, out m_PixelDepthHistory, AccessFlags.Write);
+                if (m_ShareReflectionDepthHistory)
+                {
+                    // Reuse the full-res R32_SFloat depth history written by LumenReflectionPass (Clear + Resolve cover 100% of tiles).
+                    m_PixelDepthHistory = m_LumenReflections.SceneDepthHistoryRing;
+                    m_PreviousPixelDepth.innerHandle = CameraHistoryRenderGraphBridge.ImportForPass(
+                        this, m_PixelDepthHistory, 1, AccessFlags.Read);
+                    m_CurrentPixelDepth.innerHandle = default;
+                }
+                else
+                {
+                    m_CurrentPixelDepth.Resize(m_Width, m_Height);
+                    CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, PixelDepthHistoryId,
+                        m_PreviousPixelDepth, m_CurrentPixelDepth, m_CurrentPixelDepth.desc, out m_PixelDepthHistory, AccessFlags.Write);
+                }
                 m_CurrentPreExposure.Resize(1, 1);
                 CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, PixelPreExposureHistoryId,
                     m_PreviousPreExposure, m_CurrentPreExposure, m_CurrentPreExposure.desc, out m_PreExposureHistory, AccessFlags.Write);
@@ -4447,14 +4563,32 @@ namespace VividRP.Runtime.RenderPass.Core
             bool screenProbeMoments = m_DirectionalCache && m_ScreenProbeTemporalKernel >= 0 && m_ScreenProbeMomentsKernel >= 0
                 && m_ScreenProbeMomentsHistory != null && m_CurrentScreenProbeMoments.innerHandle.IsValid();
             bool roughSpecTemporal = false;
+            bool useCompactKernel = false;
             if (m_DirectionalCache && m_ScreenProbeTemporalKernel >= 0)
             {
                 bool useStaticAoFast = compositeBent && !screenProbeMoments && m_ScreenProbeStaticAoKernel >= 0
                     && hasHistory && m_TemporalCameraStatic && !m_DynamicLightingFastUpdateActive
                     && !m_FastUpdateNeighborhoodClamp;
-                kernel = compositeBent
-                    ? (screenProbeMoments ? m_ScreenProbeMomentsAoKernel : (useStaticAoFast ? m_ScreenProbeStaticAoKernel : m_ScreenProbeAoKernel))
-                    : (screenProbeMoments ? m_ScreenProbeMomentsKernel : m_ScreenProbeTemporalKernel);
+                bool canCompactKernel = compositeBent && !screenProbeMoments
+                    && m_CompactDiffuseHistory && m_CompactPixelNormal && m_BypassDiffuseOutput
+                    && m_ShareReflectionDepthHistory
+                    && (!m_RoughSpecular || m_CompactRoughSpecular);
+                if (canCompactKernel && useStaticAoFast && m_ScreenProbeCompactStaticAoKernel >= 0)
+                {
+                    kernel = m_ScreenProbeCompactStaticAoKernel;
+                    useCompactKernel = true;
+                }
+                else if (canCompactKernel && m_ScreenProbeCompactAoKernel >= 0)
+                {
+                    kernel = m_ScreenProbeCompactAoKernel;
+                    useCompactKernel = true;
+                }
+                else
+                {
+                    kernel = compositeBent
+                        ? (screenProbeMoments ? m_ScreenProbeMomentsAoKernel : (useStaticAoFast ? m_ScreenProbeStaticAoKernel : m_ScreenProbeAoKernel))
+                        : (screenProbeMoments ? m_ScreenProbeMomentsKernel : m_ScreenProbeTemporalKernel);
+                }
                 hasHistory &= m_FastUpdateHistory.IsValid();
                 bool preExposureEnabled = m_PreExposure != null && m_PreExposureHistory != null
                     && m_CurrentPreExposure.innerHandle.IsValid();
@@ -4493,17 +4627,33 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeVectorParam(m_GatherTemporalCompute, ProbePreviousCameraPositionId, previousCameraPosition);
                 bool pixelDepthValid = hasHistory && m_PixelDepthHistory != null && m_PixelDepthHistory.IsValid()
                     && m_PreviousPixelDepth.innerHandle.IsValid();
+                bool skipPixelDepthWrite = m_ShareReflectionDepthHistory && m_PixelDepthDummy.innerHandle.IsValid();
+                bool skipBentSkyWrite = compositeBent
+                    && m_LumenDebugView.Mode != LumenDebugViewMode.ShortRangeAO
+                    && m_LumenDebugView.Mode != LumenDebugViewMode.BentNormal;
+                cmd.SetComputeIntParam(m_GatherTemporalCompute, CompactDiffuseFormatId, m_CompactDiffuseHistory ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherTemporalCompute, CompactRoughSpecularFormatId, m_CompactRoughSpecular ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherTemporalCompute, CompactPixelNormalId, m_CompactPixelNormal ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherTemporalCompute, SkipDiffuseOutputId, m_BypassDiffuseOutput ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherTemporalCompute, SkipPixelDepthOutputId, skipPixelDepthWrite ? 1 : 0);
+                cmd.SetComputeIntParam(m_GatherTemporalCompute, SkipBentSkyWriteId, skipBentSkyWrite ? 1 : 0);
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, PreviousPixelDepthValidId, pixelDepthValid ? 1 : 0);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPixelDepthId,
                     pixelDepthValid ? m_PreviousPixelDepth.innerHandle : black);
-                cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelDepthOutputId, m_CurrentPixelDepth.innerHandle);
+                if (!useCompactKernel)
+                    cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelDepthOutputId,
+                        skipPixelDepthWrite ? m_PixelDepthDummy.innerHandle : m_CurrentPixelDepth.innerHandle);
+                cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPixelNormalId,
+                    m_CompactPixelNormal ? m_PreviousPixelNormal.innerHandle : black);
+                cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelNormalOutputId,
+                    m_CompactPixelNormal ? m_CurrentPixelNormal.innerHandle : m_PixelNormalDummy.innerHandle);
                 bool prevPreExposureValid = preExposureEnabled && hasHistory && m_PreviousPreExposure.innerHandle.IsValid();
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, PreExposureHistoryEnabledId, preExposureEnabled ? 1 : 0);
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, PreviousPreExposureValidId, prevPreExposureValid ? 1 : 0);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPreExposureId,
                     prevPreExposureValid ? m_PreviousPreExposure.innerHandle : black);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, CurrentPreExposureOutputId,
-                    preExposureEnabled ? m_CurrentPreExposure.innerHandle : m_CurrentPixelDepth.innerHandle);
+                    preExposureEnabled ? m_CurrentPreExposure.innerHandle : m_PixelDepthDummy.innerHandle);
                 if (m_PreExposure != null)
                     cmd.SetComputeBufferParam(m_GatherTemporalCompute, kernel, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);
                 roughSpecTemporal = m_RoughSpecular && m_RoughSpecularHistory != null
@@ -4512,6 +4662,14 @@ namespace VividRP.Runtime.RenderPass.Core
                     && m_RoughSpecularHistory.IsValid() && m_PreviousRoughSpecular.innerHandle.IsValid();
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, RoughSpecularEnabledId, roughSpecTemporal ? 1 : 0);
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, PreviousRoughSpecularValidId, prevRoughSpecValid ? 1 : 0);
+                float roughSpecMinRoughness = 0f;
+                if (m_LumenReflections.Prepared)
+                {
+                    var combine = m_LumenReflections.CombineParameters;
+                    float fadeLength = combine.z > 0f ? 1f / combine.z : 0f;
+                    roughSpecMinRoughness = Mathf.Max(0f, combine.x - fadeLength);
+                }
+                cmd.SetComputeFloatParam(m_GatherTemporalCompute, RoughSpecMinRoughnessId, roughSpecMinRoughness);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, CurrentRoughSpecularId,
                     roughSpecTemporal ? m_RawRoughSpecular.innerHandle : black);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousRoughSpecularId,
@@ -4562,15 +4720,24 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, MotionId, m_ScreenMotion.innerHandle);
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, CurrentResolvedId, m_RawResolved.innerHandle);
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPixelLightingId, m_PreviousPixelLighting.innerHandle);
-            cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPixelGeometryId, m_PreviousPixelGeometry.innerHandle);
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelLightingOutputId, m_CurrentPixelLighting.innerHandle);
-            cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelGeometryOutputId, m_CurrentPixelGeometry.innerHandle);
-            cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, OutputId, m_Output.innerHandle);
+            if (!useCompactKernel)
+            {
+                cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPixelGeometryId,
+                    m_CompactPixelNormal ? m_LumenBentNormal.innerHandle : m_PreviousPixelGeometry.innerHandle);
+                cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelGeometryOutputId,
+                    m_CompactPixelNormal ? m_PixelGeometryDummy.innerHandle : m_CurrentPixelGeometry.innerHandle);
+                cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, OutputId, m_Output.innerHandle);
+            }
             cmd.DispatchCompute(m_GatherTemporalCompute, kernel, CoreUtils.DivRoundUp(m_Width, GroupSize), CoreUtils.DivRoundUp(m_Height, GroupSize), 1);
             m_PixelHistory.MarkWritten();
             m_FastUpdateHistory?.MarkWritten();
-            m_PixelGeometryHistory.MarkWritten();
-            m_PixelDepthHistory?.MarkWritten();
+            if (m_CompactPixelNormal)
+                m_PixelNormalHistory?.MarkWritten();
+            else
+                m_PixelGeometryHistory?.MarkWritten();
+            if (!m_ShareReflectionDepthHistory)
+                m_PixelDepthHistory?.MarkWritten();
             m_PreExposureHistory?.MarkWritten();
             if (roughSpecTemporal)
                 m_RoughSpecularHistory.MarkWritten();

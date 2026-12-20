@@ -35,10 +35,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly ProfilingSampler SpatialSampler = new("Lumen Reflections Spatial Denoise");
         private static readonly ProfilingSampler DebugSampler = new("Lumen Reflections Debug View");
 
-        // CameraHistory IDs (cross-frame temporal rings only)
+        // CameraHistory IDs (cross-frame temporal rings only; depth history shared with LumenIndirectDiffusePass)
         private static readonly CameraHistoryId SpecularAndSecondMomentHistoryId = CameraHistoryId.Create("LumenReflectionSpecularHistory");
         private static readonly CameraHistoryId NumFramesAccumulatedHistoryId = CameraHistoryId.Create("LumenReflectionFramesHistory");
-        private static readonly CameraHistoryId SceneDepthHistoryId = CameraHistoryId.Create("LumenReflectionSceneDepthHistory");
         private static readonly CameraHistoryId PreExposureHistoryId = CameraHistoryId.Create("LumenReflectionPreExposureHistory");
 
         // Shader property IDs
@@ -283,6 +282,7 @@ namespace VividRP.Runtime.RenderPass.Core
         internal bool Prepared => m_Prepared;
         internal bool WantsScreenTraces => m_Prepared && m_UseScreenTraces;
         internal TextureHandle OutputHandle => m_SpecularOutput;
+        internal CameraHistoryTexture SceneDepthHistoryRing => m_SceneDepthHistoryRing;
 
         internal Vector4 CombineParameters => BuildCombineParameters(
             m_MaxRoughnessToTrace,
@@ -515,7 +515,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_PreviousNumFramesHistory = CameraHistoryRenderGraphBridge.Import(m_NumFramesHistoryRing, 1);
             m_CurrentNumFramesHistory = CameraHistoryRenderGraphBridge.Import(m_NumFramesHistoryRing, 0);
 
-            m_SceneDepthHistoryRing = history.GetOrCreateTexture(SceneDepthHistoryId, 2,
+            m_SceneDepthHistoryRing = history.GetOrCreateTexture(LumenIndirectDiffusePass.PixelDepthHistoryId, 2,
                 CameraHistoryRenderGraphBridge.CreateDescriptor(m_SceneDepthHistoryDesc.desc));
             m_PreviousSceneDepthHistory = CameraHistoryRenderGraphBridge.Import(m_SceneDepthHistoryRing, 1);
             m_CurrentSceneDepthHistory = CameraHistoryRenderGraphBridge.Import(m_SceneDepthHistoryRing, 0);

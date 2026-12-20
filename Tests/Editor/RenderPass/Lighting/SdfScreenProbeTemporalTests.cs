@@ -677,6 +677,112 @@ namespace VividRP.Editor.Tests
             }
         }
 
+        [Test]
+        public void CompactR11G11B10F_StochasticRounding_ConvergesWithoutBlueChannelStallOrInf()
+        {
+            RequireComputeAndReversedZ();
+            Assume.That(
+                SystemInfo.IsFormatSupported(GraphicsFormat.B10G11R11_UFloatPack32, GraphicsFormatUsage.LoadStore)
+                && SystemInfo.IsFormatSupported(GraphicsFormat.R8G8_UNorm, GraphicsFormatUsage.LoadStore),
+                Is.True);
+
+            using var fixture = new TemporalFixture(16, 16, useMoments: false, compactMode: true);
+            // 1) Extreme radiance must stay finite <= 64512 (never overflow B10 to +INF/NaN).
+            fixture.SetCurrentFrame(
+                (_, _) => -5f,
+                (_, _) => Vector3.back,
+                (_, _) => new Color(100000f, 100000f, 100000f, 1f),
+                moving: 0.004f,
+                roughSpecularAtPixel: (_, _) => new Color(100000f, 100000f, 100000f, 1f));
+            var bright = fixture.Step(hasHistory: false, jitterDeltaUv: Vector2.zero, clampEnabled: false,
+                roughSpecularEnabled: true, skipDiffuseOutput: true, enableScalarNoise: true, frameIndex: 0);
+            int center = 8 * 16 + 8;
+            for (int c = 0; c < 3; c++)
+            {
+                float d = bright.HistoryLightingRgba[center * 4 + c];
+                float s = bright.RoughSpecularRgba[center * 4 + c];
+                Assert.That(float.IsFinite(d) && d <= 64512f && d >= 60000f, Is.True, $"Diffuse channel {c} = {d}");
+                Assert.That(float.IsFinite(s) && s <= 64512f && s >= 60000f, Is.True, $"RoughSpec channel {c} = {s}");
+            }
+
+            // 2) Warm up steady history at (1.0, 1.0, 1.0), then shift to (1.12, 1.12, 1.12).
+            // Single-frame EMA step at age 10 (~0.0109) is smaller than 0.5 ULP of B10 (~0.0156);
+            // stochastic rounding must keep blue converging with R/G instead of stalling & drifting green.
+            fixture.SetCurrentFrame(
+                (_, _) => -5f,
+                (_, _) => Vector3.back,
+                (_, _) => new Color(1f, 1f, 1f, 1f),
+                moving: 0.004f);
+            for (int f = 0; f < 16; f++)
+                fixture.Step(hasHistory: f > 0, jitterDeltaUv: Vector2.zero, clampEnabled: false,
+                    readResult: false, skipDiffuseOutput: true, enableScalarNoise: true, frameIndex: f);
+
+            fixture.SetCurrentFrame(
+                (_, _) => -5f,
+                (_, _) => Vector3.back,
+                (_, _) => new Color(1.12f, 1.12f, 1.12f, 1f),
+                moving: 0.004f);
+            TemporalFixture.Result converged = default;
+            for (int f = 16; f < 64; f++)
+                converged = fixture.Step(hasHistory: true, jitterDeltaUv: Vector2.zero, clampEnabled: false,
+                    readResult: f == 63, skipDiffuseOutput: true, enableScalarNoise: true, frameIndex: f);
+
+            double avgR = 0, avgG = 0, avgB = 0;
+            int samples = 0;
+            for (int y = 4; y < 12; y++)
+            {
+                for (int x = 4; x < 12; x++)
+                {
+                    int idx = (y * 16 + x) * 4;
+                    avgR += converged.HistoryLightingRgba[idx + 0];
+                    avgG += converged.HistoryLightingRgba[idx + 1];
+                    avgB += converged.HistoryLightingRgba[idx + 2];
+                    samples++;
+                }
+            }
+            avgR /= samples;
+            avgG /= samples;
+            avgB /= samples;
+            Assert.That(avgB, Is.GreaterThan(1.09), $"Blue channel must not stall under B10 quantization (avgR={avgR:F4}, avgG={avgG:F4}, avgB={avgB:F4}).");
+            Assert.That(Mathf.Abs((float)(avgB - avgR)), Is.LessThan(0.025f),
+                $"Chromatic drift between R and B must remain negligible (avgR={avgR:F4}, avgB={avgB:F4}).");
+        }
+
+        [Test]
+        public void CompactPixelNormal_RejectsMismatchedNormalHistory()
+        {
+            RequireComputeAndReversedZ();
+            Assume.That(
+                SystemInfo.IsFormatSupported(GraphicsFormat.B10G11R11_UFloatPack32, GraphicsFormatUsage.LoadStore)
+                && SystemInfo.IsFormatSupported(GraphicsFormat.R8G8_UNorm, GraphicsFormatUsage.LoadStore),
+                Is.True);
+
+            using var fixture = new TemporalFixture(16, 16, useMoments: false, compactMode: true);
+            fixture.SetCurrentFrame(
+                (_, _) => -5f,
+                (_, _) => Vector3.back,
+                (_, _) => new Color(0.2f, 0.2f, 0.2f, 1f),
+                moving: 0.004f);
+            for (int f = 0; f < 10; f++)
+                fixture.Step(hasHistory: f > 0, jitterDeltaUv: Vector2.zero, clampEnabled: false,
+                    readResult: false, reprojectionFlags: 1 | 2, skipDiffuseOutput: true);
+
+            // Rotate normal by 90 degrees with normal rejection active (reprojectionFlags bit 1).
+            fixture.SetCurrentFrame(
+                (_, _) => -5f,
+                (_, _) => Vector3.right,
+                (_, _) => new Color(0.8f, 0.8f, 0.8f, 1f),
+                moving: 0.004f);
+            var rejected = fixture.Step(hasHistory: true, jitterDeltaUv: Vector2.zero, clampEnabled: false,
+                reprojectionFlags: 1 | 2, skipDiffuseOutput: true);
+
+            int center = 8 * 16 + 8;
+            Assert.That(rejected.NumFrames[center], Is.EqualTo(0f).Within(0.01f),
+                "Compact R8G8 normal history must reject orthogonal normal disocclusion.");
+            Assert.That(rejected.HistoryLightingRgba[center * 4 + 0], Is.EqualTo(0.8f).Within(0.03f),
+                "Rejected pixel must adopt current-frame lighting immediately.");
+        }
+
         private static void RequireComputeAndReversedZ()
         {
             Assume.That(
@@ -690,13 +796,15 @@ namespace VividRP.Editor.Tests
         {
             private readonly int width, height;
             private readonly bool useMoments;
+            private readonly bool compactMode;
             private readonly List<Object> owned = new();
             private readonly ComputeShader shader;
             private readonly int kernel;
             private readonly Matrix4x4 proj, view, vp, invVp;
 
             private readonly Texture2D depthTex, gbuffer0, gbuffer1, motionTex, resolvedTex, roughSpecTex, movingTex, scalarNoise;
-            private RenderTexture prevFast, outFast, prevLighting, outLighting, prevGeom, outGeom, prevDepth, outDepth, prevMoments, outMoments;
+            private readonly RenderTexture compactResolvedRt, compactRoughSpecRt;
+            private RenderTexture prevFast, outFast, prevLighting, outLighting, prevGeom, outGeom, prevNormal, outNormal, prevDepth, outDepth, prevMoments, outMoments;
             private RenderTexture prevRoughSpec, outRoughSpec;
             private RenderTexture prevPreExposure, outPreExposure;
             private readonly ComputeBuffer preExposureBuffer;
@@ -706,17 +814,19 @@ namespace VividRP.Editor.Tests
             internal struct Result
             {
                 public float[] OutputRgba;
+                public float[] HistoryLightingRgba;
                 public float[] RoughSpecularRgba;
                 public float[] MomentsRgba;
                 public float[] FastUpdate;
                 public float[] NumFrames;
             }
 
-            internal TemporalFixture(int width, int height, bool useMoments, float nearClip = 0.1f, float farClip = 100f)
+            internal TemporalFixture(int width, int height, bool useMoments, float nearClip = 0.1f, float farClip = 100f, bool compactMode = false)
             {
                 this.width = width;
                 this.height = height;
                 this.useMoments = useMoments;
+                this.compactMode = compactMode;
 
                 var asset = AssetDatabase.LoadAssetAtPath<ComputeShader>(
                     "Packages/com.vivid.render-pipelines/Shaders/Core/Private/GlobalIllumination/SdfScreenProbeGatherTemporal.compute");
@@ -740,23 +850,49 @@ namespace VividRP.Editor.Tests
                 motionTex = CreateTex2D(GraphicsFormat.R32G32B32A32_SFloat);
                 resolvedTex = CreateTex2D(GraphicsFormat.R32G32B32A32_SFloat);
                 roughSpecTex = CreateTex2D(GraphicsFormat.R32G32B32A32_SFloat);
-                movingTex = CreateTex2D(GraphicsFormat.R32_SFloat);
-                scalarNoise = CreateTex2D(GraphicsFormat.R32_SFloat, 1, 1);
-                scalarNoise.SetPixelData(new[] { 0.5f }, 0);
-                scalarNoise.Apply(false, false);
+                compactResolvedRt = compactMode ? CreateRT(GraphicsFormat.B10G11R11_UFloatPack32) : null;
+                compactRoughSpecRt = compactMode ? CreateRT(GraphicsFormat.B10G11R11_UFloatPack32) : null;
+                movingTex = CreateTex2D(compactMode ? GraphicsFormat.R8G8_UNorm : GraphicsFormat.R32_SFloat);
+                if (compactMode)
+                {
+                    scalarNoise = CreateTex2D(GraphicsFormat.R32_SFloat, 128, 8192);
+                    var noiseData = new float[128 * 8192];
+                    for (int z = 0; z < 64; z++)
+                    {
+                        for (int y = 0; y < 128; y++)
+                        {
+                            for (int x = 0; x < 128; x++)
+                            {
+                                // Spatio-temporal R2 low-discrepancy noise in [0, 1).
+                                float v = (x * 0.754877666f + y * 0.569840291f + z * 0.618033989f) % 1f;
+                                noiseData[(8191 - (z * 128 + y)) * 128 + x] = v;
+                            }
+                        }
+                    }
+                    scalarNoise.SetPixelData(noiseData, 0);
+                    scalarNoise.Apply(false, false);
+                }
+                else
+                {
+                    scalarNoise = CreateTex2D(GraphicsFormat.R32_SFloat, 1, 1);
+                    scalarNoise.SetPixelData(new[] { 0.5f }, 0);
+                    scalarNoise.Apply(false, false);
+                }
 
-                prevFast = CreateRT(GraphicsFormat.R8_UNorm);
-                outFast = CreateRT(GraphicsFormat.R8_UNorm);
-                prevLighting = CreateRT(GraphicsFormat.R16G16B16A16_SFloat);
-                outLighting = CreateRT(GraphicsFormat.R16G16B16A16_SFloat);
+                prevFast = CreateRT(compactMode ? GraphicsFormat.R8G8_UNorm : GraphicsFormat.R8_UNorm);
+                outFast = CreateRT(compactMode ? GraphicsFormat.R8G8_UNorm : GraphicsFormat.R8_UNorm);
+                prevLighting = CreateRT(compactMode ? GraphicsFormat.B10G11R11_UFloatPack32 : GraphicsFormat.R16G16B16A16_SFloat);
+                outLighting = CreateRT(compactMode ? GraphicsFormat.B10G11R11_UFloatPack32 : GraphicsFormat.R16G16B16A16_SFloat);
                 prevGeom = CreateRT(GraphicsFormat.R32_UInt);
                 outGeom = CreateRT(GraphicsFormat.R32_UInt);
+                prevNormal = CreateRT(GraphicsFormat.R8G8_UNorm);
+                outNormal = CreateRT(GraphicsFormat.R8G8_UNorm);
                 prevDepth = CreateRT(GraphicsFormat.R32_SFloat);
                 outDepth = CreateRT(GraphicsFormat.R32_SFloat);
                 prevMoments = CreateRT(GraphicsFormat.R16G16B16A16_SFloat);
                 outMoments = CreateRT(GraphicsFormat.R16G16B16A16_SFloat);
-                prevRoughSpec = CreateRT(GraphicsFormat.R16G16B16A16_SFloat);
-                outRoughSpec = CreateRT(GraphicsFormat.R16G16B16A16_SFloat);
+                prevRoughSpec = CreateRT(compactMode ? GraphicsFormat.B10G11R11_UFloatPack32 : GraphicsFormat.R16G16B16A16_SFloat);
+                outRoughSpec = CreateRT(compactMode ? GraphicsFormat.B10G11R11_UFloatPack32 : GraphicsFormat.R16G16B16A16_SFloat);
                 prevPreExposure = CreateRT(GraphicsFormat.R32_SFloat, 1, 1);
                 outPreExposure = CreateRT(GraphicsFormat.R32_SFloat, 1, 1);
                 preExposureBuffer = new ComputeBuffer(1, sizeof(float) * 4);
@@ -850,7 +986,8 @@ namespace VividRP.Editor.Tests
                 var motions = new float[width * height * 4];
                 var cRes = new float[width * height * 4];
                 var cSpec = new float[width * height * 4];
-                var cMov = new float[width * height];
+                var cMov = compactMode ? null : new float[width * height];
+                var cMovCompact = compactMode ? new byte[width * height * 2] : null;
 
                 for (int y = 0; y < height; y++)
                 {
@@ -876,16 +1013,25 @@ namespace VividRP.Editor.Tests
                         motions[i * 4 + 3] = 1f;
 
                         Color c = resolvedAtPixel(x, y);
+                        Color s = roughSpecularAtPixel != null ? roughSpecularAtPixel(x, y) : Color.clear;
                         cRes[i * 4 + 0] = c.r;
                         cRes[i * 4 + 1] = c.g;
                         cRes[i * 4 + 2] = c.b;
                         cRes[i * 4 + 3] = c.a;
-                        Color s = roughSpecularAtPixel != null ? roughSpecularAtPixel(x, y) : Color.clear;
                         cSpec[i * 4 + 0] = s.r;
                         cSpec[i * 4 + 1] = s.g;
                         cSpec[i * 4 + 2] = s.b;
                         cSpec[i * 4 + 3] = s.a;
-                        cMov[i] = moving;
+                        if (compactMode)
+                        {
+                            float encMov = moving > 0f ? Mathf.Max(Mathf.Clamp01(moving), 1f / 255f) : 0f;
+                            cMovCompact[i * 2 + 0] = (byte)Mathf.RoundToInt(encMov * 255f);
+                            cMovCompact[i * 2 + 1] = (byte)(1 + Mathf.RoundToInt(Mathf.Clamp01(c.a) * 254f));
+                        }
+                        else
+                        {
+                            cMov[i] = moving;
+                        }
                     }
                 }
 
@@ -895,12 +1041,22 @@ namespace VividRP.Editor.Tests
                 motionTex.SetPixelData(motions, 0); motionTex.Apply(false, false);
                 resolvedTex.SetPixelData(cRes, 0); resolvedTex.Apply(false, false);
                 roughSpecTex.SetPixelData(cSpec, 0); roughSpecTex.Apply(false, false);
-                movingTex.SetPixelData(cMov, 0); movingTex.Apply(false, false);
+                if (compactMode)
+                {
+                    Graphics.Blit(resolvedTex, compactResolvedRt);
+                    Graphics.Blit(roughSpecTex, compactRoughSpecRt);
+                    movingTex.SetPixelData(cMovCompact, 0); movingTex.Apply(false, false);
+                }
+                else
+                {
+                    movingTex.SetPixelData(cMov, 0); movingTex.Apply(false, false);
+                }
             }
 
             internal Result Step(bool hasHistory, Vector2 jitterDeltaUv, bool clampEnabled,
                 bool readResult = true, int reprojectionFlags = 0, bool disocclusionSpatialFilter = false,
-                float preExposure = 0f, bool roughSpecularEnabled = false, Vector4? previousCameraPosition = null)
+                float preExposure = 0f, bool roughSpecularEnabled = false, Vector4? previousCameraPosition = null,
+                bool skipDiffuseOutput = false, bool enableScalarNoise = false, int frameIndex = 0)
             {
                 LumenIndirectDiffusePass.GetHistoryScreenCoordCodec(
                     width, height, out var subPixel, out var shift, out var gatherMinMax);
@@ -933,8 +1089,14 @@ namespace VividRP.Editor.Tests
                 shader.SetInt("_SdfDiffuseHasHistory", hasHistory ? 1 : 0);
                 shader.SetInt("_SdfScreenProbeFullSphere", 1);
                 shader.SetInt("_SdfGatherHistoryDiagnostics", 0);
-                shader.SetInt("_SdfDiffuseFrame", 0);
-                shader.SetInt("_SdfTemporalScalarNoiseEnabled", 0);
+                shader.SetInt("_SdfDiffuseFrame", frameIndex);
+                shader.SetInt("_SdfTemporalScalarNoiseEnabled", enableScalarNoise ? 1 : 0);
+                shader.SetInt("_SdfCompactDiffuseFormat", compactMode ? 1 : 0);
+                shader.SetInt("_SdfCompactRoughSpecularFormat", compactMode ? 1 : 0);
+                shader.SetInt("_SdfCompactPixelNormal", compactMode ? 1 : 0);
+                shader.SetInt("_SdfSkipDiffuseOutput", skipDiffuseOutput ? 1 : 0);
+                shader.SetInt("_SdfSkipPixelDepthOutput", 0);
+                shader.SetInt("_SdfSkipBentSkyWrite", 0);
                 shader.SetVector("_SdfHistorySubPixelGridSizeAndInvSize", subPixel);
                 shader.SetVector("_SdfHistoryGatherUvMinMax", gatherMinMax);
                 shader.SetInt("_SdfHistoryCoordShiftX", shift.x);
@@ -954,13 +1116,14 @@ namespace VividRP.Editor.Tests
                 shader.SetTexture(kernel, "_SdfDiffuseGBuffer0", gbuffer0);
                 shader.SetTexture(kernel, "_SdfDiffuseGBuffer1", gbuffer1);
                 shader.SetTexture(kernel, "_SdfScreenMotion", motionTex);
-                shader.SetTexture(kernel, "_SdfDiffuseCurrentResolved", resolvedTex);
-                shader.SetTexture(kernel, "_SdfCurrentRoughSpecular", roughSpecTex);
+                shader.SetTexture(kernel, "_SdfDiffuseCurrentResolved", compactMode ? (Texture)compactResolvedRt : resolvedTex);
+                shader.SetTexture(kernel, "_SdfCurrentRoughSpecular", compactMode ? (Texture)compactRoughSpecRt : roughSpecTex);
                 shader.SetTexture(kernel, "_SdfPreviousRoughSpecular", prevRoughSpec);
                 shader.SetTexture(kernel, "_SdfRoughSpecularHistoryOutput", outRoughSpec);
                 shader.SetTexture(kernel, "_SdfResolvedMoving", movingTex);
                 shader.SetTexture(kernel, "_SdfDiffusePreviousPixelLighting", prevLighting);
                 shader.SetTexture(kernel, "_SdfDiffusePreviousPixelGeometry", prevGeom);
+                shader.SetTexture(kernel, "_SdfDiffusePreviousPixelNormal", prevNormal);
                 shader.SetTexture(kernel, "_SdfDiffusePreviousPixelDepth", prevDepth);
                 shader.SetTexture(kernel, "_SdfPreviousPreExposure", prevPreExposure);
                 shader.SetTexture(kernel, "_SdfPreviousFastUpdate", prevFast);
@@ -968,6 +1131,7 @@ namespace VividRP.Editor.Tests
                 shader.SetTexture(kernel, "_SdfFastUpdateOutput", outFast);
                 shader.SetTexture(kernel, "_SdfDiffusePixelLightingOutput", outLighting);
                 shader.SetTexture(kernel, "_SdfDiffusePixelGeometryOutput", outGeom);
+                shader.SetTexture(kernel, "_SdfDiffusePixelNormalOutput", outNormal);
                 shader.SetTexture(kernel, "_SdfDiffusePixelDepthOutput", outDepth);
                 shader.SetTexture(kernel, "_SdfCurrentPreExposureOutput", outPreExposure);
                 shader.SetTexture(kernel, "_SdfDiffuseOutput", outResolved);
@@ -984,10 +1148,12 @@ namespace VividRP.Editor.Tests
                 if (readResult)
                 {
                     var reqOut = AsyncGPUReadback.Request(outResolved, 0, GraphicsFormat.R32G32B32A32_SFloat);
+                    var reqHist = AsyncGPUReadback.Request(outLighting, 0, GraphicsFormat.R32G32B32A32_SFloat);
                     var reqFast = AsyncGPUReadback.Request(outFast, 0);
                     reqOut.WaitForCompletion();
+                    reqHist.WaitForCompletion();
                     reqFast.WaitForCompletion();
-                    Assert.That(reqOut.hasError || reqFast.hasError, Is.False);
+                    Assert.That(reqOut.hasError || reqHist.hasError || reqFast.hasError, Is.False);
 
                     float[] momentsData = null;
                     if (useMoments)
@@ -1008,12 +1174,15 @@ namespace VividRP.Editor.Tests
                     }
 
                     byte[] rawFast = reqFast.GetData<byte>().ToArray();
-                    var fastVals = new float[rawFast.Length];
-                    var numFramesVals = new float[rawFast.Length];
-                    for (int i = 0; i < rawFast.Length; i++)
+                    int fastStride = compactMode ? 2 : 1;
+                    int pixelCount = rawFast.Length / fastStride;
+                    var fastVals = new float[pixelCount];
+                    var numFramesVals = new float[pixelCount];
+                    for (int i = 0; i < pixelCount; i++)
                     {
-                        float encF = Mathf.Floor(rawFast[i] / 16f);
-                        float encN = rawFast[i] - encF * 16f;
+                        byte packed = rawFast[i * fastStride];
+                        float encF = Mathf.Floor(packed / 16f);
+                        float encN = packed - encF * 16f;
                         fastVals[i] = encF / 15f;
                         numFramesVals[i] = encN == 15f ? 10f : encN / 15f * 10f;
                     }
@@ -1021,6 +1190,7 @@ namespace VividRP.Editor.Tests
                     res = new Result
                     {
                         OutputRgba = reqOut.GetData<float>().ToArray(),
+                        HistoryLightingRgba = reqHist.GetData<float>().ToArray(),
                         RoughSpecularRgba = roughSpecData,
                         MomentsRgba = momentsData,
                         FastUpdate = fastVals,
@@ -1031,6 +1201,7 @@ namespace VividRP.Editor.Tests
                 (prevFast, outFast) = (outFast, prevFast);
                 (prevLighting, outLighting) = (outLighting, prevLighting);
                 (prevGeom, outGeom) = (outGeom, prevGeom);
+                (prevNormal, outNormal) = (outNormal, prevNormal);
                 (prevDepth, outDepth) = (outDepth, prevDepth);
                 (prevPreExposure, outPreExposure) = (outPreExposure, prevPreExposure);
                 (prevRoughSpec, outRoughSpec) = (outRoughSpec, prevRoughSpec);

@@ -70,6 +70,8 @@ namespace VividRP.Runtime
         public const string LumenBentNormalName = "Vivid.Frame.LumenBentNormal";
         public const string LumenRoughSpecularName = "Vivid.Frame.LumenRoughSpecular";
         public const string LumenSpecularReflectionName = "Vivid.Frame.LumenSpecularReflection";
+        public const string LumenDiffuseHistoryName = "Vivid.Frame.LumenDiffuseHistory";
+        public const string LumenDiffuseCoverageName = "Vivid.Frame.LumenDiffuseCoverage";
         public const string DebugViewOutputName = "Vivid.Frame.DebugViewOutput";
         public const string SceneColorPrePostProcessName = "Vivid.Frame.SceneColorPrePostProcess";
         public const string OpaqueDepthTextureName = "Vivid.Frame.OpaqueDepthTexture";
@@ -92,6 +94,12 @@ namespace VividRP.Runtime
 
         public static readonly FrameResourceSlotId LumenSpecularReflection =
             FrameResourceSlotId.Create(LumenSpecularReflectionName);
+
+        public static readonly FrameResourceSlotId LumenDiffuseHistory =
+            FrameResourceSlotId.Create(LumenDiffuseHistoryName);
+
+        public static readonly FrameResourceSlotId LumenDiffuseCoverage =
+            FrameResourceSlotId.Create(LumenDiffuseCoverageName);
 
         public static readonly FrameResourceSlotId DebugViewOutput =
             FrameResourceSlotId.Create(DebugViewOutputName);

@@ -27,10 +27,12 @@
 Texture2D<float> _SdfProbeMoving;
 Texture2D<uint> _SdfLumenBentNormal;
 Texture2D<float4> _SdfDirectionalFiltered;
-RWTexture2D<float> _SdfResolvedMovingOutput;
+RWTexture2D<float2> _SdfResolvedMovingOutput;
 RWTexture2D<float4> _SdfRoughSpecularOutput;
 float4 _SdfProbeCameraPosition;
 uint _SdfWriteRoughSpecular;
+uint _SdfCompactDiffuseFormat;
+uint _SdfCompactRoughSpecularFormat;
 float _SdfRoughSpecMinRoughness;
 
 // Cooperative 4x4 base-probe LDS cache (~2.1 KB) shared across all 64 pixels in an 8x8 tile.
@@ -1373,18 +1375,29 @@ void ScreenProbeIntegrateCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_Gro
     if (!hasReceiver)
     {
         _SdfResolvedMovingOutput[id.xy] = 0.0f;
-        _SdfDiffuseOutput[id.xy] = 0.0f;
-        if (_SdfWriteRoughSpecular != 0u)
-            _SdfRoughSpecularOutput[id.xy] = 0.0f;
+        if (_SdfCompactDiffuseFormat == 0u)
+        {
+            _SdfDiffuseOutput[id.xy] = 0.0f;
+            if (_SdfWriteRoughSpecular != 0u)
+                _SdfRoughSpecularOutput[id.xy] = 0.0f;
+        }
         return;
     }
 
     float4 roughSpecular = 0.0f;
     float moving = 0.0f;
     float4 lighting = IntegrateScreenProbeIrradiance(id.xy, size, grid, cacheBase, position, normal, roughness, moving, roughSpecular);
-    _SdfResolvedMovingOutput[id.xy] = moving;
+    _SdfResolvedMovingOutput[id.xy] = _SdfCompactDiffuseFormat != 0u
+        ? float2(EncodeScreenProbeRawMoving(moving), EncodeScreenProbePackedCoverage(lighting.a))
+        : float2(moving, lighting.a);
+    if (_SdfCompactDiffuseFormat != 0u)
+        lighting.rgb = min(max(lighting.rgb, 0.0f), 64000.0f);
     _SdfDiffuseOutput[id.xy] = lighting;
     if (_SdfWriteRoughSpecular != 0u)
+    {
+        if (_SdfCompactRoughSpecularFormat != 0u)
+            roughSpecular.rgb = min(max(roughSpecular.rgb, 0.0f), 64000.0f);
         _SdfRoughSpecularOutput[id.xy] = roughSpecular;
+    }
 }
 #endif

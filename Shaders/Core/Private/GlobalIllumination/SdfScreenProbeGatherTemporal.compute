@@ -4,6 +4,8 @@
 #pragma kernel ScreenProbeTemporalReprojectionWithMomentsCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_MOMENTS
 #pragma kernel ScreenProbeTemporalReprojectionWithAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_AO
 #pragma kernel ScreenProbeTemporalReprojectionStaticAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_AO VIVID_SDF_TEMPORAL_STATIC_FAST
+#pragma kernel ScreenProbeTemporalReprojectionCompactAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_AO VIVID_SDF_TEMPORAL_COMPACT
+#pragma kernel ScreenProbeTemporalReprojectionCompactStaticAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_AO VIVID_SDF_TEMPORAL_STATIC_FAST VIVID_SDF_TEMPORAL_COMPACT
 #pragma kernel ScreenProbeTemporalReprojectionWithMomentsAndAOCS VIVID_SDF_SCREEN_PROBE_TEMPORAL VIVID_SDF_SCREEN_PROBE_MOMENTS VIVID_SDF_SCREEN_PROBE_AO
 #pragma kernel TemporalSdfRestirDiffuseGI VIVID_SDF_RESTIR_PIXEL_HISTORY
 #pragma kernel TemporalSdfRestirVariance VIVID_SDF_RESTIR_PIXEL_HISTORY VIVID_SDF_RESTIR_VARIANCE_HISTORY
@@ -13,6 +15,146 @@
 
 #include "SdfScreenProbeCommon.hlsl"
 #include "SdfDiffuseReSTIR.hlsl"
+
+#if defined(VIVID_SDF_SCREEN_PROBE_TEMPORAL)
+Texture2D<float2> _SdfResolvedMoving;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+static const uint kCompactDiffuseFormat = 1u;
+static const uint kCompactRoughSpecularFormat = 1u;
+static const uint kCompactPixelNormal = 1u;
+static const uint kSkipDiffuseOutput = 1u;
+static const uint kSkipPixelDepthOutput = 1u;
+uint _SdfSkipBentSkyWrite;
+#else
+uint _SdfCompactDiffuseFormat;
+uint _SdfCompactRoughSpecularFormat;
+uint _SdfCompactPixelNormal;
+uint _SdfSkipDiffuseOutput;
+uint _SdfSkipPixelDepthOutput;
+uint _SdfSkipBentSkyWrite;
+#define kCompactDiffuseFormat _SdfCompactDiffuseFormat
+#define kCompactRoughSpecularFormat _SdfCompactRoughSpecularFormat
+#define kCompactPixelNormal _SdfCompactPixelNormal
+#define kSkipDiffuseOutput _SdfSkipDiffuseOutput
+#define kSkipPixelDepthOutput _SdfSkipPixelDepthOutput
+#endif
+
+// Zero-texture-fetch spatio-temporal Interleaved Gradient Noise in [0, 1) (replaces 3x BlueNoise atlas loads/px).
+float ScreenProbeTemporalIGN(uint2 pixel)
+{
+    float2 p = float2(pixel) + 5.588238f * float(_SdfDiffuseFrame & 63u);
+    return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+bool LoadScreenProbeReceiverPosNormal(uint2 pixel, out float3 position, out float3 normal)
+{
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    position = 0.0f;
+    normal = 0.0f;
+    float depth = _SdfDiffuseDepth.Load(int3(pixel, 0));
+    if (depth == UNITY_RAW_FAR_CLIP_VALUE)
+        return false;
+    float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(pixel, 0));
+    if (!VividIsSurfaceSummaryGBufferABIValid(rt1.a))
+        return false;
+    normal = VividDecodeSurfaceSummaryNormal(rt1.xy);
+    float2 uv = (float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw;
+    position = ComputeWorldSpacePosition(uv, depth, _SdfDiffuseInverseVP);
+    return true;
+#else
+    if (kCompactDiffuseFormat != 0u)
+    {
+        position = 0.0f;
+        normal = 0.0f;
+        float depth = _SdfDiffuseDepth.Load(int3(pixel, 0));
+        if (depth == UNITY_RAW_FAR_CLIP_VALUE)
+            return false;
+        bool validReceiver;
+        DecodeScreenProbePackedCoverage(_SdfResolvedMoving.Load(int3(pixel, 0)).g, validReceiver);
+        if (!validReceiver)
+            return false;
+        float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(pixel, 0));
+        normal = VividDecodeSurfaceSummaryNormal(rt1.xy);
+        float2 uv = (float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw;
+        position = ComputeWorldSpacePosition(uv, depth, _SdfDiffuseInverseVP);
+        return true;
+    }
+    return LoadReceiver(pixel, position, normal);
+#endif
+}
+
+bool LoadScreenProbeTemporalReceiver(uint2 pixel, float depth, out float3 position, out float3 normal,
+    out float roughness, out float2 octNormal, out float2 rawMeta)
+{
+    position = 0.0f;
+    normal = 0.0f;
+    roughness = 1.0f;
+    octNormal = 0.0f;
+    rawMeta = 0.0f;
+    if (depth == UNITY_RAW_FAR_CLIP_VALUE)
+        return false;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    rawMeta = _SdfResolvedMoving.Load(int3(pixel, 0));
+    bool validReceiver;
+    DecodeScreenProbePackedCoverage(rawMeta.g, validReceiver);
+    if (!validReceiver)
+        return false;
+    float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(pixel, 0));
+    octNormal = rt1.xy;
+    normal = VividDecodeSurfaceSummaryNormal(octNormal);
+    roughness = saturate(rt1.z);
+    float2 uv = (float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw;
+    position = ComputeWorldSpacePosition(uv, depth, _SdfDiffuseInverseVP);
+    return true;
+#else
+    if (kCompactDiffuseFormat != 0u)
+    {
+        rawMeta = _SdfResolvedMoving.Load(int3(pixel, 0));
+        bool validReceiver;
+        DecodeScreenProbePackedCoverage(rawMeta.g, validReceiver);
+        if (!validReceiver)
+            return false;
+        float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(pixel, 0));
+        octNormal = rt1.xy;
+        normal = VividDecodeSurfaceSummaryNormal(octNormal);
+        roughness = saturate(rt1.z);
+        float2 uv = (float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw;
+        position = ComputeWorldSpacePosition(uv, depth, _SdfDiffuseInverseVP);
+        return true;
+    }
+    float unusedDepth;
+    bool ok = LoadReceiverWithDepthAndRoughness(pixel, unusedDepth, position, normal, roughness);
+    if (ok)
+    {
+        if (kCompactPixelNormal != 0u)
+            octNormal = _SdfDiffuseGBuffer1.Load(int3(pixel, 0)).xy;
+        rawMeta = _SdfResolvedMoving.Load(int3(pixel, 0));
+    }
+    return ok;
+#endif
+}
+
+float4 LoadScreenProbeCurrentResolved(uint2 pixel)
+{
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    bool validReceiver;
+    float cov = DecodeScreenProbePackedCoverage(_SdfResolvedMoving.Load(int3(pixel, 0)).g, validReceiver);
+    if (!validReceiver || cov <= 0.0f)
+        return 0.0f;
+    return float4(_SdfDiffuseCurrentResolved.Load(int3(pixel, 0)).rgb, cov);
+#else
+    if (kCompactDiffuseFormat != 0u)
+    {
+        bool validReceiver;
+        float cov = DecodeScreenProbePackedCoverage(_SdfResolvedMoving.Load(int3(pixel, 0)).g, validReceiver);
+        if (!validReceiver || cov <= 0.0f)
+            return 0.0f;
+        return float4(_SdfDiffuseCurrentResolved.Load(int3(pixel, 0)).rgb, cov);
+    }
+    return _SdfDiffuseCurrentResolved.Load(int3(pixel, 0));
+#endif
+}
+#endif
 
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
 #include "SdfShortRangeAOReconstruction.hlsl"
@@ -27,12 +169,13 @@ uint _SdfBentHistoryValid;
 half4 UnpackSharedShortRangeAO(uint Packed)
 {
     half3 BentNormal;
-    BentNormal.z = half(Packed >> 21) / 2047.0;
-    BentNormal.x = half((Packed >> 10) & 2047) / 2047.0;
-    BentNormal.y = half(Packed & 1023) / 1023.0;
-    BentNormal = BentNormal * 2.0 - 1.0;
-    half Len = sqrt(dot(BentNormal, BentNormal));
-    return half4(BentNormal / max(Len, half(0.0001)), Len);
+    BentNormal.z = half(Packed >> 21) * half(1.0 / 2047.0);
+    BentNormal.x = half((Packed >> 10) & 2047) * half(1.0 / 2047.0);
+    BentNormal.y = half(Packed & 1023) * half(1.0 / 1023.0);
+    BentNormal = BentNormal * half(2.0) - half(1.0);
+    half LenSq = dot(BentNormal, BentNormal);
+    half InvLen = rsqrt(max(LenSq, half(1e-8)));
+    return half4(BentNormal * InvLen, LenSq * InvLen);
 }
 
 uint PackSharedShortRangeAO(half4 BentNormalAndAO)
@@ -67,7 +210,7 @@ void PreloadShortRangeAOTile(uint3 group, uint lane, int2 screenSize, out int2 r
         if (all(reconCell >= 0) && all(reconCell <= lastHalf))
         {
             uint2 receiverPixel = BentDownsampledReceiver(reconCell);
-            if (LoadReceiver(receiverPixel, pos, nrm))
+            if (LoadScreenProbeReceiverPosNormal(receiverPixel, pos, nrm))
                 depth = dot(float4(pos, 1.0f), _SdfProbeCameraForward);
         }
         SharedBentPosAndDepth[lane] = float4(pos, depth);
@@ -139,9 +282,13 @@ int2 ReconstructShortRangeAO(uint2 Pixel, float3 Position, float3 Normal, int2 r
         OutFilteredAO = half4(half3(Normal), half(1.0));
     }
 
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    float RandomScalar = ScreenProbeTemporalIGN(uint2(ScreenCoord));
+#else
     uint3 WrappedCoordinate = uint3(ScreenCoord, _SdfDiffuseFrame) & uint3(127u, 127u, 63u);
     uint3 TextureCoordinate = uint3(WrappedCoordinate.x, 8191u - (WrappedCoordinate.z * 128u + WrappedCoordinate.y), 0);
     float RandomScalar = _SdfBentScalarNoise.Load(TextureCoordinate);
+#endif
     float4 PreSum;
     PreSum.x = UpsampleWeights.x;
     PreSum.y = PreSum.x + UpsampleWeights.y;
@@ -570,8 +717,10 @@ void TemporalSdfDiffuseGI(uint3 id : SV_DispatchThreadID)
 #else
 #include "../../Public/AutoExposure.hlsl"
 
-Texture2D<float> _SdfPreviousFastUpdate;
-RWTexture2D<float> _SdfFastUpdateOutput;
+Texture2D<float2> _SdfPreviousFastUpdate;
+RWTexture2D<float2> _SdfFastUpdateOutput;
+Texture2D<float2> _SdfDiffusePreviousPixelNormal;
+RWTexture2D<float2> _SdfDiffusePixelNormalOutput;
 Texture2D<float> _SdfDiffusePreviousPixelDepth;
 RWTexture2D<float> _SdfDiffusePixelDepthOutput;
 uint _SdfPreviousPixelDepthValid;
@@ -584,6 +733,7 @@ Texture2D<float4> _SdfPreviousRoughSpecular;
 RWTexture2D<float4> _SdfRoughSpecularHistoryOutput;
 uint _SdfRoughSpecularEnabled;
 uint _SdfPreviousRoughSpecularValid;
+float _SdfRoughSpecMinRoughness;
 uint _SdfDisocclusionSpatialFilter;
 Texture2D<float> _SdfTemporalScalarNoise;
 uint _SdfTemporalScalarNoiseEnabled;
@@ -667,7 +817,7 @@ float3 ClampScreenProbeHistory(
     {
         const int2 SampleOffset = kScreenProbeOffsets3x3[NeighborId];
         const int2 NeighborScreenCoord = clamp(int2(ScreenCoord) + SampleOffset, int2(MinScreenCoord), int2(MaxScreenCoord));
-        const float4 Lighting = _SdfDiffuseCurrentResolved.Load(int3(NeighborScreenCoord, 0));
+        const float4 Lighting = LoadScreenProbeCurrentResolved(uint2(NeighborScreenCoord));
         if (Lighting.w > 0.0f)
         {
             const float3 NeighborLighting = Lighting.xyz * PreExposure;
@@ -703,7 +853,7 @@ float3 ApplyCoherentRadianceFastUpdate(
     for (uint i = 0u; i < 8u; ++i)
     {
         int2 tap = clamp(int2(ScreenCoord) + kScreenProbeOffsets3x3[i], int2(0, 0), int2(MaxScreenCoord));
-        float4 lighting = _SdfDiffuseCurrentResolved.Load(int3(tap, 0));
+        float4 lighting = LoadScreenProbeCurrentResolved(uint2(tap));
         if (lighting.w > 0.0f)
         {
             float3 sampleYCoCg = SdfHistoryYCoCg(TonemapSdfHistory(lighting.xyz * PreExposure));
@@ -731,11 +881,11 @@ float3 ApplyCoherentRadianceFastUpdate(
         int2 tap = int2(ScreenCoord) + kScreenProbeOffsets3x3[j] * probeHalfStep;
         if (any(tap < 0) || any(tap > int2(MaxScreenCoord)))
             continue;
-        float4 lighting = _SdfDiffuseCurrentResolved.Load(int3(tap, 0));
+        float4 lighting = LoadScreenProbeCurrentResolved(uint2(tap));
         if (lighting.w <= 0.0f)
             continue;
         float3 tapPosition, tapNormal;
-        if (!LoadReceiver(uint2(tap), tapPosition, tapNormal))
+        if (!LoadScreenProbeReceiverPosNormal(uint2(tap), tapPosition, tapNormal))
             continue;
         if (dot(Normal, tapNormal) < 0.85f)
             continue;
@@ -793,8 +943,25 @@ void PreloadRoughSpecularTile(uint3 group, uint lane, int2 maxScreenCoord, float
         if (idx < 100u)
         {
             int2 tap = clamp(tileBase + int2(int(idx % 10u), int(idx / 10u)), int2(0, 0), maxScreenCoord);
-            float validAlpha = _SdfDiffuseCurrentResolved.Load(int3(tap, 0)).w;
-            bool valid = validAlpha > 0.0f;
+            bool valid;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+            {
+                bool validReceiver;
+                float cov = DecodeScreenProbePackedCoverage(_SdfResolvedMoving.Load(int3(tap, 0)).g, validReceiver);
+                valid = validReceiver && cov > 0.0f;
+            }
+#else
+            if (kCompactDiffuseFormat != 0u)
+            {
+                bool validReceiver;
+                float cov = DecodeScreenProbePackedCoverage(_SdfResolvedMoving.Load(int3(tap, 0)).g, validReceiver);
+                valid = validReceiver && cov > 0.0f;
+            }
+            else
+            {
+                valid = _SdfDiffuseCurrentResolved.Load(int3(tap, 0)).w > 0.0f;
+            }
+#endif
             float3 ycocg = 0.0f;
             if (valid)
             {
@@ -889,6 +1056,44 @@ float4 FilterDisoccludedScreenProbeLighting(uint2 pixel, float3 position, float3
     float4 specSum = filterRoughSpec ? currentRoughSpec * centerWeight : 0.0f;
     float weightSum = centerWeight;
 
+#if defined(VIVID_SDF_TEMPORAL_STATIC_FAST) && defined(VIVID_SDF_TEMPORAL_COMPACT)
+    // Register-lean 4-tap cross filter for rare static-camera foliage edge disocclusion
+    // (avoids reserving 16+ VGPRs for wsBase/wsDx/wsDy/wsDz & 12-tap arrays across 100% of threads).
+    const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    [loop]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        int2 tap = int2(pixel) + offsets[i];
+        if (any(tap < 0) || any(tap >= size))
+            continue;
+        float4 tapLighting = LoadScreenProbeCurrentResolved(uint2(tap));
+        if (tapLighting.a <= 0.0f)
+            continue;
+        float tapDepth = _SdfDiffuseDepth.Load(int3(tap, 0));
+        if (tapDepth == UNITY_RAW_FAR_CLIP_VALUE)
+            continue;
+        float4 tapPackedNormal = _SdfDiffuseGBuffer1.Load(int3(tap, 0));
+        float3 tapNormal = VividDecodeSurfaceSummaryNormal(tapPackedNormal.xy);
+        float normalWeight = saturate((dot(normal, tapNormal) - 0.55f) / 0.35f);
+        if (normalWeight <= 1e-4f)
+            continue;
+        float2 tapUv = (float2(tap) + 0.5f) * _SdfDiffuseScreenSize.zw;
+        float3 tapPosition = ComputeWorldSpacePosition(tapUv, tapDepth, _SdfDiffuseInverseVP);
+        float tapEyeDepth = max(dot(float4(tapPosition, 1.0f), _SdfProbeCameraForward), 1e-4f);
+        float relativeDepth = abs(tapEyeDepth - eyeDepth) / eyeDepth;
+        float depthWeight = exp2(-depthFalloff * relativeDepth * relativeDepth);
+        float relativePlane = abs(dot(tapPosition - position, normal)) / eyeDepth;
+        float planeWeight = exp2(-planeFalloff * relativePlane * relativePlane);
+        float weight = 0.75f * depthWeight * planeWeight * normalWeight;
+        if (weight <= 1e-4f)
+            continue;
+        coveredSum += tapLighting.rgb * tapLighting.a * weight;
+        coverageSum += tapLighting.a * weight;
+        if (filterRoughSpec)
+            specSum += _SdfCurrentRoughSpecular.Load(int3(tap, 0)) * weight;
+        weightSum += weight;
+    }
+#else
     // Precompute algebraic world-position stepping for current frame depth reconstruction.
     float2 centerUv = (float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw;
     float4 cs00 = ComputeClipSpacePosition(centerUv, 0.0f);
@@ -925,7 +1130,7 @@ float4 FilterDisoccludedScreenProbeLighting(uint2 pixel, float3 position, float3
         int2 tap = int2(pixel) + offset;
         if (any(tap < 0) || any(tap >= size))
             continue;
-        float4 tapLighting = _SdfDiffuseCurrentResolved.Load(int3(tap, 0));
+        float4 tapLighting = LoadScreenProbeCurrentResolved(uint2(tap));
         if (tapLighting.a <= 0.0f)
             continue;
         float tapDepth = _SdfDiffuseDepth.Load(int3(tap, 0));
@@ -956,6 +1161,7 @@ float4 FilterDisoccludedScreenProbeLighting(uint2 pixel, float3 position, float3
             specSum += _SdfCurrentRoughSpecular.Load(int3(tap, 0)) * weight;
         weightSum += weight;
     }
+#endif
 
     if (weightSum <= 1e-5f)
         return current;
@@ -980,12 +1186,12 @@ float PackFastUpdateModeAmountAndNumFramesAccumulated(float FastUpdateModeAmount
 void UnpackFastUpdateModeAmountAndNumFramesAccumulated(float Packed,
     out float OutFastUpdateModeAmount, out float OutNumFramesAccumulated)
 {
-    Packed = round(Packed * 255.0f);
-    float EncodedFastUpdateModeAmount = floor(Packed / 16.0f);
-    float EncodedNumFramesAccumulated = Packed - EncodedFastUpdateModeAmount * 16.0f;
-    OutFastUpdateModeAmount = EncodedFastUpdateModeAmount / 15.0f;
-    OutNumFramesAccumulated = EncodedNumFramesAccumulated == 15.0f ? _SdfPixelHistoryMaxAge
-        : EncodedNumFramesAccumulated / 15.0f * min(_SdfPixelHistoryMaxAge, 15.0f);
+    uint packedByte = uint(Packed * 255.0f + 0.5f);
+    uint encodedFast = packedByte >> 4u;
+    uint encodedNum = packedByte & 15u;
+    OutFastUpdateModeAmount = float(encodedFast) * (1.0f / 15.0f);
+    OutNumFramesAccumulated = encodedNum == 15u ? _SdfPixelHistoryMaxAge
+        : float(encodedNum) * (1.0f / 15.0f) * min(_SdfPixelHistoryMaxAge, 15.0f);
 }
 
 struct ScreenProbeTemporalHistory
@@ -1009,14 +1215,10 @@ struct ScreenProbeTemporalHistory
 };
 
 bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 position, float3 normal,
-    float historyExposureScale, float invCurrentPreExposure, out ScreenProbeTemporalHistory history)
+    float historyExposureScale, float invCurrentPreExposure, float4 packedMotion, bool needRoughSpec,
+    out ScreenProbeTemporalHistory history)
 {
     history = (ScreenProbeTemporalHistory)0;
-    float4 previousClip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
-    if (previousClip.w <= 0.0 || previousClip.z <= 0.0 || previousClip.z > previousClip.w)
-        return false;
-
-    float4 packedMotion = _SdfScreenMotion.Load(int3(pixel, 0));
     if (PixelSetAsNoMotionVectors(packedMotion) || !all(isfinite(packedMotion.xy)))
         return false;
 
@@ -1064,63 +1266,15 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
         fraction = frac(previousPixel);
     }
 
-    // Precompute algebraic world-position stepping across the 2x2 history footprint + expectedReceiver
-    // to replace 5 full 4x4 matrix multiplies with 1 base multiply + vector FMAs.
-    float2 uv00 = (float2(lower) + 0.5f) * _SdfDiffuseScreenSize.zw;
-    float4 cs00 = ComputeClipSpacePosition(uv00, 0.0f);
-    float4 cs10 = ComputeClipSpacePosition(uv00 + float2(_SdfDiffuseScreenSize.z, 0.0f), 0.0f);
-    float4 cs01 = ComputeClipSpacePosition(uv00 + float2(0.0f, _SdfDiffuseScreenSize.w), 0.0f);
-    float4 wsBase = mul(_SdfScreenPreviousInverseVP, cs00);
-    float4 wsDx = float4(_SdfScreenPreviousInverseVP[0][0], _SdfScreenPreviousInverseVP[1][0],
-                         _SdfScreenPreviousInverseVP[2][0], _SdfScreenPreviousInverseVP[3][0]) * (cs10.x - cs00.x);
-    float4 wsDy = float4(_SdfScreenPreviousInverseVP[0][1], _SdfScreenPreviousInverseVP[1][1],
-                         _SdfScreenPreviousInverseVP[2][1], _SdfScreenPreviousInverseVP[3][1]) * (cs01.y - cs00.y);
-    float4 wsDz = float4(_SdfScreenPreviousInverseVP[0][2], _SdfScreenPreviousInverseVP[1][2],
-                         _SdfScreenPreviousInverseVP[2][2], _SdfScreenPreviousInverseVP[3][2]);
-
-    float expectedDepth = VividPreviousDeviceZ(packedMotion, currentDepth, previousClip.z / previousClip.w);
-    float2 prevDeltaPx = previousPixel - float2(lower);
-    float4 hExpected = wsBase + prevDeltaPx.x * wsDx + prevDeltaPx.y * wsDy + expectedDepth * wsDz;
-    float3 expectedReceiver = hExpected.xyz * rcp(hExpected.w);
-    if (!fullSphere)
-        history.objectMotionPixels = length((previousUv - ScreenUv(previousClip)) * _SdfDiffuseScreenSize.xy);
-    float eyeDepth = fullSphere ? 0.0f : dot(float4(position, 1.0), _SdfProbeCameraForward);
-    float4 prevForward = dot(_SdfProbePreviousCameraForward.xyz, _SdfProbePreviousCameraForward.xyz) > 0.5f
-        ? _SdfProbePreviousCameraForward : _SdfProbeCameraForward;
-    float reprojectedSceneDepth = max(dot(float4(expectedReceiver, 1.0f), prevForward), 1e-4f);
-    float4 prevScenePlane = float4(normal, dot(expectedReceiver, normal));
-    float distanceThreshold = _SdfHistoryTemporalParams.x > 0.0f ? _SdfHistoryTemporalParams.x : 0.01f;
-    float normalCosThreshold = _SdfHistoryTemporalParams.y > 0.0f ? _SdfHistoryTemporalParams.y : 0.70710678f;
-    float randomScalar = LoadScreenProbeTemporalScalarNoise(pixel);
-    bool usePlaneDisocclusion = (_SdfTemporalReprojectionFlags & 1u) != 0u;
-    bool rejectBasedOnNormal = (_SdfTemporalReprojectionFlags & 2u) != 0u;
-    bool cameraStatic = (_SdfTemporalReprojectionFlags & 8u) != 0u;
-    bool staticSubpixelOnly = cameraStatic && length(motion * _SdfDiffuseScreenSize.xy) < 0.25f;
-    history.staticSubpixelOnly = staticSubpixelOnly;
-    float3 viewDir = _SdfProbeCameraPosition.w > 0.5f
-        ? SafeNormalize(_SdfProbeCameraPosition.xyz - position)
-        : -_SdfProbeCameraForward.xyz;
-    float grazingNdotV = clamp(saturate(dot(viewDir, normal)), 0.1f, 1.0f);
-    // Keep threshold blue-noise dithering narrow (0.85..1.15) to avoid salt-and-pepper false history drops on continuous walls.
-    float baseThreshold = distanceThreshold * lerp(0.85f, 1.15f, randomScalar);
-    float linearDepthDisocclusionThreshold = (baseThreshold / grazingNdotV) * reprojectedSceneDepth;
-    float lumenDisocclusionThreshold = usePlaneDisocclusion
-        ? max(baseThreshold, 0.015f) * reprojectedSceneDepth
-        : linearDepthDisocclusionThreshold;
-    float depthTolerance = fullSphere ? 0.0f : clamp(0.008 * eyeDepth, 0.025, 0.12);
-    float planeTolerance = fullSphere ? 0.0f : clamp(0.006 * eyeDepth, 0.02, 0.10);
-    float geometryWeight = 0.0;
-    float coveredWeight = 0.0;
-
-    bool applyNormalReject = rejectBasedOnNormal && !staticSubpixelOnly;
-    bool needPackedGeometry = !fullSphere || _SdfPreviousPixelDepthValid == 0u || applyNormalReject;
-
     float2 invFrac = 1.0f - fraction;
     float4 bilinearWeights = float4(
         invFrac.x * invFrac.y,
         fraction.x * invFrac.y,
         invFrac.x * fraction.y,
         fraction.x * fraction.y);
+
+    float geometryWeight = 0.0;
+    float coveredWeight = 0.0;
 
     if (fullSphere)
     {
@@ -1144,57 +1298,162 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
         bool useGather = allInBounds && activeCount > 1u;
         float2 gatherUv = (float2(lower) + 1.0f) * _SdfDiffuseScreenSize.zw;
 
+        bool cameraStatic = (_SdfTemporalReprojectionFlags & 8u) != 0u;
+        float2 motionPx = motion * _SdfDiffuseScreenSize.xy;
+        bool staticSubpixelOnly = cameraStatic && (dot(motionPx, motionPx) < 0.0625f);
+        history.staticSubpixelOnly = staticSubpixelOnly;
+        bool rejectBasedOnNormal = (_SdfTemporalReprojectionFlags & 2u) != 0u;
+        bool applyNormalReject = rejectBasedOnNormal && !staticSubpixelOnly;
+        bool needPackedGeometry = _SdfPreviousPixelDepthValid == 0u || applyNormalReject;
+
         uint4 packed4 = 0u;
+        float4 prevNormX4 = 0.0f;
+        float4 prevNormY4 = 0.0f;
         float4 depth4 = 0.0f;
         if (useGather)
         {
-            if (needPackedGeometry)
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+            if (applyNormalReject)
+            {
+                prevNormX4 = _SdfDiffusePreviousPixelNormal.GatherRed(sampler_PointClamp, gatherUv).wzxy;
+                prevNormY4 = _SdfDiffusePreviousPixelNormal.GatherGreen(sampler_PointClamp, gatherUv).wzxy;
+            }
+            depth4 = _SdfDiffusePreviousPixelDepth.GatherRed(sampler_PointClamp, gatherUv).wzxy;
+#else
+            if (kCompactPixelNormal != 0u)
+            {
+                if (applyNormalReject)
+                {
+                    prevNormX4 = _SdfDiffusePreviousPixelNormal.GatherRed(sampler_PointClamp, gatherUv).wzxy;
+                    prevNormY4 = _SdfDiffusePreviousPixelNormal.GatherGreen(sampler_PointClamp, gatherUv).wzxy;
+                }
+            }
+            else if (needPackedGeometry)
+            {
                 packed4 = _SdfDiffusePreviousPixelGeometry.GatherRed(sampler_PointClamp, gatherUv).wzxy;
+            }
             depth4 = _SdfPreviousPixelDepthValid != 0u
                 ? _SdfDiffusePreviousPixelDepth.GatherRed(sampler_PointClamp, gatherUv).wzxy
                 : float4(f16tof32(packed4.x & 65535u), f16tof32(packed4.y & 65535u),
                          f16tof32(packed4.z & 65535u), f16tof32(packed4.w & 65535u));
+#endif
         }
 
         // Stage 1: Evaluate depth/plane/normal validity across active taps before fetching lighting channels.
         float4 validW = 0.0f;
-        [unroll]
-        for (uint i = 0u; i < 4u; ++i)
+#if defined(VIVID_SDF_TEMPORAL_STATIC_FAST) && defined(VIVID_SDF_TEMPORAL_COMPACT)
+        // Fast coplanar static-camera path: on a static camera with zero object velocity, TAA jitter only shifts XY
+        // and leaves deviceZ unchanged (expectedDepth == currentDepth). When all 4 depth taps lie within 0.4% of
+        // currentDepth (<< 1.5% plane disocclusion threshold), skip BOTH 4x4 matrix multiplies & 16-VGPR stepping.
+        bool fastDepthAccept = useGather && staticSubpixelOnly && !VividHasObjectVelocity(packedMotion)
+            && all(depth4 > 0.0f) && all(abs(depth4 - currentDepth) <= currentDepth * 0.004f);
+        if (fastDepthAccept)
         {
-            float weight = activeWeights[i];
-            if (weight <= 0.0f)
-                continue;
-            int2 offset = int2(i & 1u, i >> 1u);
-            int2 tap = lower + offset;
-            uint packed = useGather ? packed4[i] : (needPackedGeometry ? _SdfDiffusePreviousPixelGeometry.Load(int3(tap, 0)) : 0u);
-            float depth = useGather ? depth4[i]
-                : (_SdfPreviousPixelDepthValid != 0u ? _SdfDiffusePreviousPixelDepth.Load(int3(tap, 0)) : f16tof32(packed & 65535u));
-            if (depth <= 0.0f)
-                continue;
+            validW = activeWeights;
+        }
+        else
+#endif
+        {
+            float4 previousClip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
+            if (previousClip.w <= 0.0 || previousClip.z <= 0.0 || previousClip.z > previousClip.w)
+                return false;
 
-            float4 hws = wsBase + float(offset.x) * wsDx + float(offset.y) * wsDy + depth * wsDz;
-            float3 samplePosition = hws.xyz * rcp(hws.w);
-            bool depthRejected;
-            if (usePlaneDisocclusion)
+            float2 uv00 = (float2(lower) + 0.5f) * _SdfDiffuseScreenSize.zw;
+            float4 cs00 = ComputeClipSpacePosition(uv00, 0.0f);
+            float4 cs10 = ComputeClipSpacePosition(uv00 + float2(_SdfDiffuseScreenSize.z, 0.0f), 0.0f);
+            float4 cs01 = ComputeClipSpacePosition(uv00 + float2(0.0f, _SdfDiffuseScreenSize.w), 0.0f);
+            float4 wsBase = mul(_SdfScreenPreviousInverseVP, cs00);
+            float4 wsDx = float4(_SdfScreenPreviousInverseVP[0][0], _SdfScreenPreviousInverseVP[1][0],
+                                 _SdfScreenPreviousInverseVP[2][0], _SdfScreenPreviousInverseVP[3][0]) * (cs10.x - cs00.x);
+            float4 wsDy = float4(_SdfScreenPreviousInverseVP[0][1], _SdfScreenPreviousInverseVP[1][1],
+                                 _SdfScreenPreviousInverseVP[2][1], _SdfScreenPreviousInverseVP[3][1]) * (cs01.y - cs00.y);
+            float4 wsDz = float4(_SdfScreenPreviousInverseVP[0][2], _SdfScreenPreviousInverseVP[1][2],
+                                 _SdfScreenPreviousInverseVP[2][2], _SdfScreenPreviousInverseVP[3][2]);
+
+            float expectedDepth = VividPreviousDeviceZ(packedMotion, currentDepth, previousClip.z / previousClip.w);
+            float2 prevDeltaPx = previousPixel - float2(lower);
+            float4 hExpected = wsBase + prevDeltaPx.x * wsDx + prevDeltaPx.y * wsDy + expectedDepth * wsDz;
+            float3 expectedReceiver = hExpected.xyz * rcp(hExpected.w);
+            float4 prevForward = dot(_SdfProbePreviousCameraForward.xyz, _SdfProbePreviousCameraForward.xyz) > 0.5f
+                ? _SdfProbePreviousCameraForward : _SdfProbeCameraForward;
+            float reprojectedSceneDepth = max(dot(float4(expectedReceiver, 1.0f), prevForward), 1e-4f);
+            float4 prevScenePlane = float4(normal, dot(expectedReceiver, normal));
+            float distanceThreshold = _SdfHistoryTemporalParams.x > 0.0f ? _SdfHistoryTemporalParams.x : 0.01f;
+            float normalCosThreshold = _SdfHistoryTemporalParams.y > 0.0f ? _SdfHistoryTemporalParams.y : 0.70710678f;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+            float randomScalar = _SdfTemporalScalarNoiseEnabled != 0u ? ScreenProbeTemporalIGN(pixel) : 0.5f;
+#else
+            float randomScalar = LoadScreenProbeTemporalScalarNoise(pixel);
+#endif
+            bool usePlaneDisocclusion = (_SdfTemporalReprojectionFlags & 1u) != 0u;
+            float3 viewDir = _SdfProbeCameraPosition.w > 0.5f
+                ? SafeNormalize(_SdfProbeCameraPosition.xyz - position)
+                : -_SdfProbeCameraForward.xyz;
+            float grazingNdotV = clamp(saturate(dot(viewDir, normal)), 0.1f, 1.0f);
+            float baseThreshold = distanceThreshold * lerp(0.85f, 1.15f, randomScalar);
+            float linearDepthDisocclusionThreshold = (baseThreshold / grazingNdotV) * reprojectedSceneDepth;
+            float lumenDisocclusionThreshold = usePlaneDisocclusion
+                ? max(baseThreshold, 0.015f) * reprojectedSceneDepth
+                : linearDepthDisocclusionThreshold;
+
+            [unroll]
+            for (uint i = 0u; i < 4u; ++i)
             {
-                float planeDistance = abs(dot(float4(samplePosition, -1.0f), prevScenePlane));
-                depthRejected = planeDistance >= lumenDisocclusionThreshold;
-                if (!depthRejected && !staticSubpixelOnly)
+                float weight = activeWeights[i];
+                if (weight <= 0.0f)
+                    continue;
+                int2 offset = int2(i & 1u, i >> 1u);
+                int2 tap = lower + offset;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+                float depth = useGather ? depth4[i] : _SdfDiffusePreviousPixelDepth.Load(int3(tap, 0));
+#else
+                uint packed = (kCompactPixelNormal == 0u)
+                    ? (useGather ? packed4[i] : (needPackedGeometry ? _SdfDiffusePreviousPixelGeometry.Load(int3(tap, 0)) : 0u))
+                    : 0u;
+                float depth = useGather ? depth4[i]
+                    : (_SdfPreviousPixelDepthValid != 0u ? _SdfDiffusePreviousPixelDepth.Load(int3(tap, 0)) : f16tof32(packed & 65535u));
+#endif
+                if (depth <= 0.0f)
+                    continue;
+
+                float4 hws = wsBase + float(offset.x) * wsDx + float(offset.y) * wsDy + depth * wsDz;
+                float3 samplePosition = hws.xyz * rcp(hws.w);
+                bool depthRejected;
+                if (usePlaneDisocclusion)
+                {
+                    float planeDistance = abs(dot(float4(samplePosition, -1.0f), prevScenePlane));
+                    depthRejected = planeDistance >= lumenDisocclusionThreshold;
+                    if (!depthRejected && !staticSubpixelOnly)
+                    {
+                        float historySampleSceneDepth = max(dot(float4(samplePosition, 1.0f), prevForward), 1e-4f);
+                        depthRejected = abs(historySampleSceneDepth - reprojectedSceneDepth) >= linearDepthDisocclusionThreshold * 3.0f;
+                    }
+                }
+                else
                 {
                     float historySampleSceneDepth = max(dot(float4(samplePosition, 1.0f), prevForward), 1e-4f);
-                    depthRejected = abs(historySampleSceneDepth - reprojectedSceneDepth) >= linearDepthDisocclusionThreshold * 3.0f;
+                    depthRejected = abs(historySampleSceneDepth - reprojectedSceneDepth) >= lumenDisocclusionThreshold;
                 }
+                if (depthRejected)
+                    continue;
+                if (applyNormalReject)
+                {
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+                    float3 prevNrm = VividDecodeSurfaceSummaryNormal(useGather
+                        ? float2(prevNormX4[i], prevNormY4[i])
+                        : _SdfDiffusePreviousPixelNormal.Load(int3(tap, 0)));
+#else
+                    float3 prevNrm = kCompactPixelNormal != 0u
+                        ? VividDecodeSurfaceSummaryNormal(useGather
+                            ? float2(prevNormX4[i], prevNormY4[i])
+                            : _SdfDiffusePreviousPixelNormal.Load(int3(tap, 0)))
+                        : UnpackProbeNormal(float(packed >> 16u));
+#endif
+                    if (dot(prevNrm, normal) < normalCosThreshold)
+                        continue;
+                }
+                validW[i] = weight;
             }
-            else
-            {
-                float historySampleSceneDepth = max(dot(float4(samplePosition, 1.0f), prevForward), 1e-4f);
-                depthRejected = abs(historySampleSceneDepth - reprojectedSceneDepth) >= lumenDisocclusionThreshold;
-            }
-            if (depthRejected)
-                continue;
-            if (applyNormalReject && dot(UnpackProbeNormal(float(packed >> 16u)), normal) < normalCosThreshold)
-                continue;
-            validW[i] = weight;
         }
 
         uint validCount = (validW.x > 0.0f ? 1u : 0u) + (validW.y > 0.0f ? 1u : 0u)
@@ -1205,6 +1464,8 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
         // Stage 2: Batch history fetches with hardware GatherRed / bilinear SampleLevel when all 4 taps are valid.
         bool gatherChannels = allInBounds && validCount > 1u;
         float4 fastUpdate4 = gatherChannels ? _SdfPreviousFastUpdate.GatherRed(sampler_PointClamp, gatherUv).wzxy : 0.0f;
+        float4 prevCovPacked4 = (gatherChannels && kCompactDiffuseFormat != 0u)
+            ? _SdfPreviousFastUpdate.GatherGreen(sampler_PointClamp, gatherUv).wzxy : 0.0f;
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
         uint4 bent4 = (gatherChannels && _SdfBentHistoryValid != 0u)
             ? _SdfBentPrevious.GatherRed(sampler_PointClamp, gatherUv).wzxy : 0u;
@@ -1212,22 +1473,32 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
         float3 lightScale = historyExposureScale * _SdfHistoryLightScale.rgb;
 
         bool canFastBilinear4 = false;
+#if !defined(VIVID_SDF_TEMPORAL_COMPACT)
         float4 prevAlpha4 = 0.0f;
+#endif
         if (allInBounds && validCount == 4u)
         {
-            prevAlpha4 = _SdfDiffusePreviousPixelLighting.GatherAlpha(sampler_PointClamp, gatherUv).wzxy;
-            canFastBilinear4 = all(prevAlpha4 > 0.0f);
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+            canFastBilinear4 = all(prevCovPacked4 > 0.0f);
+#else
+            if (kCompactDiffuseFormat != 0u)
+            {
+                canFastBilinear4 = all(prevCovPacked4 > 0.0f);
+            }
+            else
+            {
+                prevAlpha4 = _SdfDiffusePreviousPixelLighting.GatherAlpha(sampler_PointClamp, gatherUv).wzxy;
+                canFastBilinear4 = all(prevAlpha4 > 0.0f);
+            }
+#endif
         }
 
 #if !defined(VIVID_SDF_SCREEN_PROBE_MOMENTS)
         if (canFastBilinear4 && (_SdfGatherHistoryDiagnostics & 2097152u) == 0u)
         {
-            // All 4 bilinear taps passed depth/plane/normal checks and have valid history alpha:
-            // fraction is quantized to a power-of-2 subpixel grid (exact multiple of 1/256), so
-            // hardware bilinear SampleLevel replaces 4x RGBA16F manual loads for diffuse & rough specular.
             float2 bilinearUv = (float2(lower) + fraction + 0.5f) * _SdfDiffuseScreenSize.zw;
             history.coveredLighting = _SdfDiffusePreviousPixelLighting.SampleLevel(sampler_LinearClamp, bilinearUv, 0.0f).rgb * lightScale;
-            if (_SdfRoughSpecularEnabled != 0u && _SdfPreviousRoughSpecularValid != 0u)
+            if (needRoughSpec && _SdfPreviousRoughSpecularValid != 0u)
             {
                 float4 prevSpec = _SdfPreviousRoughSpecular.SampleLevel(sampler_LinearClamp, bilinearUv, 0.0f);
                 history.roughSpecular = prevSpec.rgb * lightScale;
@@ -1239,8 +1510,24 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
             for (uint i = 0u; i < 4u; ++i)
             {
                 float weight = validW[i];
-                float2 ageAndCoverage = UnpackScreenProbePixelHistory(prevAlpha4[i]);
-                coveredWeight += weight * ageAndCoverage.y;
+                float tapCov;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+                {
+                    bool tapValid;
+                    tapCov = DecodeScreenProbePackedCoverage(prevCovPacked4[i], tapValid);
+                }
+#else
+                if (kCompactDiffuseFormat != 0u)
+                {
+                    bool tapValid;
+                    tapCov = DecodeScreenProbePackedCoverage(prevCovPacked4[i], tapValid);
+                }
+                else
+                {
+                    tapCov = UnpackScreenProbePixelHistory(prevAlpha4[i]).y;
+                }
+#endif
+                coveredWeight += weight * tapCov;
                 float fastUpdate, numFramesAccumulated;
                 UnpackFastUpdateModeAmountAndNumFramesAccumulated(fastUpdate4[i], fastUpdate, numFramesAccumulated);
                 history.age += weight * (numFramesAccumulated + 1.0f);
@@ -1254,7 +1541,7 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
         else
 #endif
         {
-            bool fastRoughSpecBilinear = canFastBilinear4 && _SdfRoughSpecularEnabled != 0u && _SdfPreviousRoughSpecularValid != 0u;
+            bool fastRoughSpecBilinear = canFastBilinear4 && needRoughSpec && _SdfPreviousRoughSpecularValid != 0u;
             if (fastRoughSpecBilinear)
             {
                 float2 bilinearUv = (float2(lower) + fraction + 0.5f) * _SdfDiffuseScreenSize.zw;
@@ -1269,17 +1556,50 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
                 if (weight <= 0.0f)
                     continue;
                 int2 tap = lower + int2(i & 1u, i >> 1u);
-                float4 sample = _SdfDiffusePreviousPixelLighting.Load(int3(tap, 0));
-                if (sample.a <= 0.0f)
-                    continue;
+                float packedFast;
+                float tapCov;
+                float4 sample;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+                {
+                    float2 prevMeta = gatherChannels
+                        ? float2(fastUpdate4[i], prevCovPacked4[i])
+                        : _SdfPreviousFastUpdate.Load(int3(tap, 0));
+                    bool tapValid;
+                    tapCov = DecodeScreenProbePackedCoverage(prevMeta.g, tapValid);
+                    if (!tapValid)
+                        continue;
+                    packedFast = prevMeta.r;
+                    sample = _SdfDiffusePreviousPixelLighting.Load(int3(tap, 0));
+                }
+#else
+                if (kCompactDiffuseFormat != 0u)
+                {
+                    float2 prevMeta = gatherChannels
+                        ? float2(fastUpdate4[i], prevCovPacked4[i])
+                        : _SdfPreviousFastUpdate.Load(int3(tap, 0));
+                    bool tapValid;
+                    tapCov = DecodeScreenProbePackedCoverage(prevMeta.g, tapValid);
+                    if (!tapValid)
+                        continue;
+                    packedFast = prevMeta.r;
+                    sample = _SdfDiffusePreviousPixelLighting.Load(int3(tap, 0));
+                }
+                else
+                {
+                    sample = _SdfDiffusePreviousPixelLighting.Load(int3(tap, 0));
+                    if (sample.a <= 0.0f)
+                        continue;
+                    tapCov = UnpackScreenProbePixelHistory(sample.a).y;
+                    packedFast = gatherChannels ? fastUpdate4[i] : _SdfPreviousFastUpdate.Load(int3(tap, 0)).r;
+                }
+#endif
                 geometryWeight += weight;
 
 #if defined(VIVID_SDF_SCREEN_PROBE_MOMENTS)
                 float3 unscaledRgb = sample.rgb;
 #endif
                 sample.rgb *= lightScale;
-                float2 ageAndCoverage = UnpackScreenProbePixelHistory(sample.a);
-                float covered = weight * ageAndCoverage.y;
+                float covered = weight * tapCov;
 #if defined(VIVID_SDF_SCREEN_PROBE_MOMENTS)
                 if (_SdfScreenProbeMomentsHistoryValid != 0u)
                 {
@@ -1287,10 +1607,10 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
                     if (moments.w > 0.0 && moments.z >= 1.0)
                     {
                         float invPrevPreExposure = historyExposureScale * invCurrentPreExposure;
-                        float3 oldLighting = DecodeScreenProbeCoveredHistory(unscaledRgb, ageAndCoverage.y)
-                            * (invPrevPreExposure / max(ageAndCoverage.y, 1e-5));
-                        float3 newLighting = DecodeScreenProbeCoveredHistory(sample.rgb, ageAndCoverage.y)
-                            * (invCurrentPreExposure / max(ageAndCoverage.y, 1e-5));
+                        float3 oldLighting = DecodeScreenProbeCoveredHistory(unscaledRgb, tapCov)
+                            * (invPrevPreExposure / max(tapCov, 1e-5));
+                        float3 newLighting = DecodeScreenProbeCoveredHistory(sample.rgb, tapCov)
+                            * (invCurrentPreExposure / max(tapCov, 1e-5));
                         float oldY = RestirLuminance(oldLighting), newY = RestirLuminance(newLighting);
                         float mean = moments.x + log2((1.0 + newY) / (1.0 + oldY));
                         float radianceScale = oldY > 1e-5 ? newY / oldY : RestirLuminance(_SdfHistoryLightScale.rgb);
@@ -1306,14 +1626,13 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
                     }
                 }
 #endif
-                history.coveredLighting += weight * DecodeScreenProbeCoveredHistory(sample.rgb, ageAndCoverage.y);
-                float packedFast = gatherChannels ? fastUpdate4[i] : _SdfPreviousFastUpdate.Load(int3(tap, 0));
+                history.coveredLighting += weight * DecodeScreenProbeCoveredHistory(sample.rgb, tapCov);
                 float fastUpdate, numFramesAccumulated;
                 UnpackFastUpdateModeAmountAndNumFramesAccumulated(packedFast, fastUpdate, numFramesAccumulated);
                 history.age += weight * (numFramesAccumulated + 1.0f);
                 history.fastUpdate += weight * fastUpdate;
                 history.footprint += weight;
-                if (!fastRoughSpecBilinear && _SdfRoughSpecularEnabled != 0u && _SdfPreviousRoughSpecularValid != 0u)
+                if (!fastRoughSpecBilinear && needRoughSpec && _SdfPreviousRoughSpecularValid != 0u)
                 {
                     float4 prevSpec = _SdfPreviousRoughSpecular.Load(int3(tap, 0));
                     prevSpec.rgb *= lightScale;
@@ -1331,8 +1650,31 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
             }
         }
     }
+#if !defined(VIVID_SDF_TEMPORAL_COMPACT)
     else
     {
+        float4 previousClip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
+        if (previousClip.w <= 0.0 || previousClip.z <= 0.0 || previousClip.z > previousClip.w)
+            return false;
+        float2 uv00 = (float2(lower) + 0.5f) * _SdfDiffuseScreenSize.zw;
+        float4 cs00 = ComputeClipSpacePosition(uv00, 0.0f);
+        float4 cs10 = ComputeClipSpacePosition(uv00 + float2(_SdfDiffuseScreenSize.z, 0.0f), 0.0f);
+        float4 cs01 = ComputeClipSpacePosition(uv00 + float2(0.0f, _SdfDiffuseScreenSize.w), 0.0f);
+        float4 wsBase = mul(_SdfScreenPreviousInverseVP, cs00);
+        float4 wsDx = float4(_SdfScreenPreviousInverseVP[0][0], _SdfScreenPreviousInverseVP[1][0],
+                             _SdfScreenPreviousInverseVP[2][0], _SdfScreenPreviousInverseVP[3][0]) * (cs10.x - cs00.x);
+        float4 wsDy = float4(_SdfScreenPreviousInverseVP[0][1], _SdfScreenPreviousInverseVP[1][1],
+                             _SdfScreenPreviousInverseVP[2][1], _SdfScreenPreviousInverseVP[3][1]) * (cs01.y - cs00.y);
+        float4 wsDz = float4(_SdfScreenPreviousInverseVP[0][2], _SdfScreenPreviousInverseVP[1][2],
+                             _SdfScreenPreviousInverseVP[2][2], _SdfScreenPreviousInverseVP[3][2]);
+        float expectedDepth = VividPreviousDeviceZ(packedMotion, currentDepth, previousClip.z / previousClip.w);
+        float2 prevDeltaPx = previousPixel - float2(lower);
+        float4 hExpected = wsBase + prevDeltaPx.x * wsDx + prevDeltaPx.y * wsDy + expectedDepth * wsDz;
+        float3 expectedReceiver = hExpected.xyz * rcp(hExpected.w);
+        history.objectMotionPixels = length((previousUv - ScreenUv(previousClip)) * _SdfDiffuseScreenSize.xy);
+        float eyeDepth = dot(float4(position, 1.0), _SdfProbeCameraForward);
+        float depthTolerance = clamp(0.008 * eyeDepth, 0.025, 0.12);
+        float planeTolerance = clamp(0.006 * eyeDepth, 0.02, 0.10);
         [unroll]
         for (uint i = 0u; i < 4u; ++i)
         {
@@ -1398,12 +1740,12 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
 #endif
             history.coveredLighting += weight * DecodeScreenProbeCoveredHistory(sample.rgb, ageAndCoverage.y);
             float fastUpdate, numFramesAccumulated;
-            UnpackFastUpdateModeAmountAndNumFramesAccumulated(_SdfPreviousFastUpdate.Load(int3(tap, 0)),
+            UnpackFastUpdateModeAmountAndNumFramesAccumulated(_SdfPreviousFastUpdate.Load(int3(tap, 0)).r,
                 fastUpdate, numFramesAccumulated);
             history.age += weight * (numFramesAccumulated + 1.0f);
             history.fastUpdate += weight * fastUpdate;
             history.footprint += weight;
-            if (_SdfRoughSpecularEnabled != 0u && _SdfPreviousRoughSpecularValid != 0u)
+            if (needRoughSpec && _SdfPreviousRoughSpecularValid != 0u)
             {
                 float4 prevSpec = _SdfPreviousRoughSpecular.Load(int3(tap, 0));
                 prevSpec.rgb *= historyExposureScale * _SdfHistoryLightScale.rgb;
@@ -1417,6 +1759,7 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
             coveredWeight += covered;
         }
     }
+#endif
 
     if (fullSphere)
     {
@@ -1448,8 +1791,6 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
     return true;
 }
 
-Texture2D<float> _SdfResolvedMoving;
-
 float ScreenProbePriorFrameCount(float storedAge, float confidence, float fastUpdate)
 {
     return min(storedAge * confidence, (1.0 - fastUpdate) * _SdfPixelHistoryMaxAge);
@@ -1464,9 +1805,16 @@ float ScreenProbeCurrentSampleWeight(bool bLightingIsValid, float NewNumFramesAc
 }
 
 groupshared uint gs_TemporalTileHasReceiver;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+groupshared uint gs_TemporalWaveHasReceiver[4];
+#endif
 
 [numthreads(8, 8, 1)]
-#if defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
+#if defined(VIVID_SDF_TEMPORAL_STATIC_FAST) && defined(VIVID_SDF_TEMPORAL_COMPACT)
+void ScreenProbeTemporalReprojectionCompactStaticAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#elif defined(VIVID_SDF_TEMPORAL_COMPACT)
+void ScreenProbeTemporalReprojectionCompactAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#elif defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
 void ScreenProbeTemporalReprojectionStaticAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
 #elif defined(VIVID_SDF_SCREEN_PROBE_MOMENTS) && defined(VIVID_SDF_SCREEN_PROBE_AO)
 void ScreenProbeTemporalReprojectionWithMomentsAndAOCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 localId : SV_GroupThreadID, uint lane : SV_GroupIndex)
@@ -1483,15 +1831,75 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     bool inBounds = all(id.xy < uint2(screenSize));
     float currentPreExposure = _SdfPreExposureHistoryEnabled != 0u ? VividGetPreExposure() : 1.0f;
 
-    if (lane == 0u)
-        gs_TemporalTileHasReceiver = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    float depth = UNITY_RAW_FAR_CLIP_VALUE;
+    float depth = inBounds ? _SdfDiffuseDepth.Load(int3(id.xy, 0)) : UNITY_RAW_FAR_CLIP_VALUE;
     float roughness = 1.0f;
     float3 position = 0.0f;
     float3 normal = 0.0f;
-    bool receiver = inBounds && LoadReceiverWithDepthAndRoughness(id.xy, depth, position, normal, roughness);
+    float2 octNormal = 0.0f;
+    float2 rawMeta = 0.0f;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    // Wave-level sky-tile early exit avoids the zero-init barrier (1 barrier on wave32, 0 on wave64).
+    bool nonSky = inBounds && (depth != UNITY_RAW_FAR_CLIP_VALUE);
+    bool waveHasReceiver = WaveActiveAnyTrue(nonSky);
+    uint waveSize = WaveGetLaneCount();
+    bool tileHasReceiver;
+    if (waveSize >= 64u)
+    {
+        tileHasReceiver = waveHasReceiver;
+    }
+    else
+    {
+        if (WaveIsFirstLane())
+            gs_TemporalWaveHasReceiver[lane / waveSize] = waveHasReceiver ? 1u : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        tileHasReceiver = (gs_TemporalWaveHasReceiver[0] | gs_TemporalWaveHasReceiver[1]
+            | (waveSize < 32u ? (gs_TemporalWaveHasReceiver[2] | gs_TemporalWaveHasReceiver[3]) : 0u)) != 0u;
+    }
+    int2 reconBase = 0;
+    int2 aoBase = 0;
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
+    bool needRoughSpecClamp = false;
+#endif
+    bool receiver = false;
+    float4 preloadedResolved = 0.0f;
+    float4 preloadedRoughSpec = 0.0f;
+    float4 preloadedMotion = 0.0f;
+    bool needRoughSpec = false;
+    if (tileHasReceiver)
+    {
+        PreloadShortRangeAOTile(group, lane, screenSize, reconBase, aoBase);
+#if !defined(VIVID_SDF_TEMPORAL_STATIC_FAST)
+        float3 camDelta = _SdfProbeCameraPosition.xyz - _SdfProbePreviousCameraPosition.xyz;
+        needRoughSpecClamp = _SdfRoughSpecularEnabled != 0u
+            && _SdfDiffuseHasHistory != 0u
+            && _SdfPreviousRoughSpecularValid != 0u
+            && _SdfProbeCameraPosition.w > 0.5f
+            && _SdfProbePreviousCameraPosition.w > 0.5f
+            && dot(camDelta, camDelta) > 1e-10f;
+        if (needRoughSpecClamp)
+            PreloadRoughSpecularTile(group, lane, maxScreenCoord, currentPreExposure);
+#endif
+        if (nonSky)
+        {
+            receiver = LoadScreenProbeTemporalReceiver(id.xy, depth, position, normal, roughness, octNormal, rawMeta);
+            if (receiver)
+            {
+                // Overlap per-pixel current lighting, rough specular, and motion fetches with PreloadShortRangeAOTile.
+                needRoughSpec = (_SdfRoughSpecularEnabled != 0u) && (roughness > _SdfRoughSpecMinRoughness);
+                preloadedResolved = _SdfDiffuseCurrentResolved.Load(int3(id.xy, 0));
+                if (needRoughSpec)
+                    preloadedRoughSpec = _SdfCurrentRoughSpecular.Load(int3(id.xy, 0));
+                if (_SdfDiffuseHasHistory != 0u)
+                    preloadedMotion = _SdfScreenMotion.Load(int3(id.xy, 0));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+#else
+    if (lane == 0u)
+        gs_TemporalTileHasReceiver = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    bool receiver = inBounds && LoadScreenProbeTemporalReceiver(id.xy, depth, position, normal, roughness, octNormal, rawMeta);
     if (receiver)
         gs_TemporalTileHasReceiver = 1u;
     GroupMemoryBarrierWithGroupSync();
@@ -1525,6 +1933,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
 #endif
         GroupMemoryBarrierWithGroupSync();
     }
+#endif
 
     if (!inBounds)
         return;
@@ -1542,25 +1951,54 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
         // Fast sky/background exit: depth == UNITY_RAW_FAR_CLIP_VALUE (0.0) rejects history taps in
         // ReadScreenProbeTemporalHistory before lighting/fastUpdate/roughSpec/moments are ever read,
         // and DeferredLit skips sky pixels — omit unused history UAV writes to cut sky write bandwidth.
+        bool isSky = (depth == UNITY_RAW_FAR_CLIP_VALUE);
+        if (!isSky && kCompactDiffuseFormat != 0u)
+            _SdfFastUpdateOutput[id.xy] = 0.0f;
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
-        _SdfBentOutput[id.xy] = PackSharedShortRangeAO(half4(0.0, 1.0, 0.0, 1.0));
+        if (!isSky || _SdfSkipBentSkyWrite == 0u)
+            _SdfBentOutput[id.xy] = PackSharedShortRangeAO(half4(0.0, 1.0, 0.0, 1.0));
 #endif
-        _SdfDiffusePixelGeometryOutput[id.xy] = f32tof16(depth);
-        _SdfDiffusePixelDepthOutput[id.xy] = depth;
-        _SdfDiffuseOutput[id.xy] = 0.0f;
+#if !defined(VIVID_SDF_TEMPORAL_COMPACT)
+        if (kCompactPixelNormal == 0u)
+            _SdfDiffusePixelGeometryOutput[id.xy] = f32tof16(depth);
+        if (kSkipPixelDepthOutput == 0u)
+            _SdfDiffusePixelDepthOutput[id.xy] = depth;
+        if (kSkipDiffuseOutput == 0u)
+            _SdfDiffuseOutput[id.xy] = 0.0f;
+#endif
         return;
     }
 
-    float4 result = _SdfDiffuseCurrentResolved.Load(int3(id.xy, 0));
+    float4 result;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    {
+        bool unusedValid;
+        float rawCov = DecodeScreenProbePackedCoverage(rawMeta.g, unusedValid);
+        result = float4(preloadedResolved.rgb, rawCov);
+    }
+#else
+    bool needRoughSpec = (_SdfRoughSpecularEnabled != 0u) && (roughness > _SdfRoughSpecMinRoughness);
+    float4 preloadedMotion = (_SdfDiffuseHasHistory != 0u) ? _SdfScreenMotion.Load(int3(id.xy, 0)) : 0.0f;
+    if (kCompactDiffuseFormat != 0u)
+    {
+        bool unusedValid;
+        float rawCov = DecodeScreenProbePackedCoverage(rawMeta.g, unusedValid);
+        result = float4(_SdfDiffuseCurrentResolved.Load(int3(id.xy, 0)).rgb, rawCov);
+    }
+    else
+    {
+        result = _SdfDiffuseCurrentResolved.Load(int3(id.xy, 0));
+    }
     // Depth from an unresolved or unlit foreground still occludes history.
-    uint geometry = f32tof16(depth) | (uint(PackProbeNormal(normal)) << 16u);
+    uint geometry = (kCompactPixelNormal == 0u) ? (f32tof16(depth) | (uint(PackProbeNormal(normal)) << 16u)) : 0u;
+#endif
     bool hasLighting = receiver && result.a > 0.0;
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
     const bool fullSphere = true;
 #else
     bool fullSphere = _SdfScreenProbeFullSphere != 0u;
 #endif
-    float moving = receiver ? _SdfResolvedMoving.Load(int3(id.xy, 0)) : 0.0;
+    float moving = receiver ? rawMeta.r : 0.0;
     float invFractionMoving = _SdfHistoryTemporalParams.z > 0.0f ? _SdfHistoryTemporalParams.z : 10.0f;
     float maxFastUpdateAmount = _SdfHistoryTemporalParams.w > 0.0f ? _SdfHistoryTemporalParams.w : 0.9f;
     float age = hasLighting ? 1.0 : 0.0;
@@ -1586,7 +2024,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     bool bLightingIsValid = hasLighting && (!fullSphere || moving > 0.0);
     bool readHistory = receiver && (fullSphere || hasLighting);
     bool historyRead = readHistory && _SdfDiffuseHasHistory != 0u
-        && ReadScreenProbeTemporalHistory(id.xy, depth, position, normal, historyExposureScale, invCurrentPreExposure, history);
+        && ReadScreenProbeTemporalHistory(id.xy, depth, position, normal, historyExposureScale, invCurrentPreExposure, preloadedMotion, needRoughSpec, history);
     bool historyAccepted = false;
     float fastUpdate = 0.0;
     float ageConfidence = 1.0;
@@ -1614,20 +2052,24 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
         }
     }
 
-    float4 currentRoughSpec = _SdfRoughSpecularEnabled != 0u ? _SdfCurrentRoughSpecular.Load(int3(id.xy, 0)) : 0.0f;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    float4 currentRoughSpec = preloadedRoughSpec;
+#else
+    float4 currentRoughSpec = needRoughSpec ? _SdfCurrentRoughSpecular.Load(int3(id.xy, 0)) : 0.0f;
+#endif
     [branch]
     if (_SdfDisocclusionSpatialFilter != 0u && fullSphere && receiver && (numFramesAccumulated < 4.0f || !hasLighting))
     {
         float4 filteredRoughSpec = currentRoughSpec;
         bool useWideFootprint = !hasLighting || numFramesAccumulated < 2.0f;
         float4 filtered = FilterDisoccludedScreenProbeLighting(
-            id.xy, position, normal, result, _SdfRoughSpecularEnabled != 0u, useWideFootprint, filteredRoughSpec);
+            id.xy, position, normal, result, needRoughSpec, useWideFootprint, filteredRoughSpec);
         float spatialBlend = hasLighting ? saturate(1.0f - 0.25f * numFramesAccumulated) : 1.0f;
         result = lerp(result, filtered, spatialBlend);
         hasLighting = result.a > 0.0f;
         if (hasLighting)
             age = max(age, 1.0f);
-        if (_SdfRoughSpecularEnabled != 0u)
+        if (needRoughSpec)
             currentRoughSpec = lerp(currentRoughSpec, filteredRoughSpec, spatialBlend);
     }
 
@@ -1729,7 +2171,20 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
         blendedPreExposed = min(coveredPreExposed / max(rawBlendedCoverage, 1e-5), 65000.0);
     }
 
-    if (_SdfRoughSpecularEnabled != 0u)
+    float compactDither = 0.5f;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    if (_SdfTemporalScalarNoiseEnabled != 0u && (_SdfGatherHistoryDiagnostics & 128u) == 0u)
+        compactDither = ScreenProbeTemporalIGN(id.xy);
+#else
+    if ((kCompactDiffuseFormat != 0u || kCompactRoughSpecularFormat != 0u)
+        && _SdfTemporalScalarNoiseEnabled != 0u
+        && (_SdfGatherHistoryDiagnostics & 128u) == 0u)
+    {
+        compactDither = ScreenProbeTemporalIGN(id.xy);
+    }
+#endif
+
+    if (needRoughSpec)
     {
         float3 currentRoughSpecPreExposed = currentRoughSpec.rgb * currentPreExposure;
         float3 blendedRoughSpecPreExposed = currentRoughSpecPreExposed;
@@ -1780,8 +2235,30 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
             // Sky visibility is geometric occlusion (view-independent), so accumulate with Diffuse GI weight.
             blendedSkyVis = lerp(history.skyVisibility, currentRoughSpec.a, currentWeight);
         }
-        _SdfRoughSpecularHistoryOutput[id.xy] = RoundSdfHistory(
-            float4(min(blendedRoughSpecPreExposed, 65000.0f), saturate(blendedSkyVis)));
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+        float3 quantizedSpec = (_SdfGatherHistoryDiagnostics & 128u) != 0u
+            ? min(max(blendedRoughSpecPreExposed, 0.0f), 64512.0f)
+            : SdfQuantizeR11G11B10F(blendedRoughSpecPreExposed, compactDither);
+        _SdfRoughSpecularHistoryOutput[id.xy] = float4(quantizedSpec, 1.0f);
+#else
+        if (kCompactRoughSpecularFormat != 0u)
+        {
+            float3 quantizedSpec = (_SdfGatherHistoryDiagnostics & 128u) != 0u
+                ? min(max(blendedRoughSpecPreExposed, 0.0f), 64512.0f)
+                : SdfQuantizeR11G11B10F(blendedRoughSpecPreExposed, compactDither);
+            _SdfRoughSpecularHistoryOutput[id.xy] = float4(quantizedSpec, 1.0f);
+        }
+        else
+        {
+            _SdfRoughSpecularHistoryOutput[id.xy] = RoundSdfHistory(
+                float4(min(blendedRoughSpecPreExposed, 65000.0f), saturate(blendedSkyVis)));
+        }
+#endif
+    }
+    else if (_SdfRoughSpecularEnabled != 0u)
+    {
+        // Clear smooth-pixel RoughSpec history so adjacent rough pixels never bilinearly blend stale radiance.
+        _SdfRoughSpecularHistoryOutput[id.xy] = 0.0f;
     }
 
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
@@ -1809,17 +2286,51 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
     _SdfBentOutput[id.xy] = PackSharedShortRangeAO(OutShortRangeAO);
 #endif
-    _SdfDiffusePixelGeometryOutput[id.xy] = geometry;
-    _SdfDiffusePixelDepthOutput[id.xy] = depth;
-    _SdfFastUpdateOutput[id.xy] = PackFastUpdateModeAmountAndNumFramesAccumulated(currentFastUpdate, numFramesAccumulated);
+    float packedFast = PackFastUpdateModeAmountAndNumFramesAccumulated(currentFastUpdate, numFramesAccumulated);
+    float packedCov = age > 0.0f ? EncodeScreenProbePackedCoverage(result.a) : 0.0f;
+#if defined(VIVID_SDF_TEMPORAL_COMPACT)
+    _SdfDiffusePixelNormalOutput[id.xy] = octNormal;
+    _SdfFastUpdateOutput[id.xy] = float2(packedFast, packedCov);
+    float3 coveredRgb = max(blendedPreExposed, 0.0f) * saturate(result.a);
+    float3 quantizedDiffuse = (_SdfGatherHistoryDiagnostics & 128u) != 0u
+        ? min(coveredRgb, 64512.0f)
+        : SdfQuantizeR11G11B10F(coveredRgb, compactDither);
+    _SdfDiffusePixelLightingOutput[id.xy] = float4(quantizedDiffuse, 1.0f);
+#else
+    if (kCompactPixelNormal != 0u)
+        _SdfDiffusePixelNormalOutput[id.xy] = octNormal;
+    else
+        _SdfDiffusePixelGeometryOutput[id.xy] = geometry;
+    if (kSkipPixelDepthOutput == 0u)
+        _SdfDiffusePixelDepthOutput[id.xy] = depth;
+    _SdfFastUpdateOutput[id.xy] = kCompactDiffuseFormat != 0u
+        ? float2(packedFast, packedCov)
+        : float2(packedFast, 0.0f);
 #if defined(VIVID_SDF_SCREEN_PROBE_MOMENTS)
     _SdfScreenProbeMomentsOutput[id.xy] = SdfRoundToNearestHalf(float4(moments, age > 0.0 ? result.a : 0.0));
 #endif
-    float historyAlpha = PackScreenProbePixelHistory(age, result.a, historyStatus);
-    float3 historyRgb = EncodeScreenProbeCoveredHistory(blendedPreExposed, result.a);
-    float4 outputResult = RoundSdfHistory(float4(min(blendedPreExposed * invCurrentPreExposure, 65000.0), result.a));
-    _SdfDiffusePixelLightingOutput[id.xy] = float4(historyRgb, historyAlpha);
-    _SdfDiffuseOutput[id.xy] = outputResult;
+    if (kCompactDiffuseFormat != 0u)
+    {
+        float3 coveredRgb = (_SdfGatherHistoryDiagnostics & 2097152u) != 0u
+            ? max(blendedPreExposed, 0.0f)
+            : max(blendedPreExposed, 0.0f) * saturate(result.a);
+        float3 quantizedDiffuse = (_SdfGatherHistoryDiagnostics & 128u) != 0u
+            ? min(coveredRgb, 64512.0f)
+            : SdfQuantizeR11G11B10F(coveredRgb, compactDither);
+        _SdfDiffusePixelLightingOutput[id.xy] = float4(quantizedDiffuse, 1.0f);
+    }
+    else
+    {
+        float historyAlpha = PackScreenProbePixelHistory(age, result.a, historyStatus);
+        float3 historyRgb = EncodeScreenProbeCoveredHistory(blendedPreExposed, result.a);
+        _SdfDiffusePixelLightingOutput[id.xy] = float4(historyRgb, historyAlpha);
+    }
+    if (kSkipDiffuseOutput == 0u)
+    {
+        float4 outputResult = RoundSdfHistory(float4(min(blendedPreExposed * invCurrentPreExposure, 65000.0), result.a));
+        _SdfDiffuseOutput[id.xy] = outputResult;
+    }
+#endif
 }
 
 // Explicit Editor diagnostic dispatch only. Reuse the production history reader
@@ -1839,9 +2350,9 @@ void InspectScreenProbeTemporalHistoryCS(uint3 id : SV_DispatchThreadID)
     float inspectDepth = _SdfDiffuseDepth.Load(int3(pixel, 0));
     bool receiver = LoadReceiver(pixel, position, normal);
     ScreenProbeTemporalHistory history = (ScreenProbeTemporalHistory)0;
-    bool valid = receiver && ReadScreenProbeTemporalHistory(pixel, inspectDepth, position, normal, 1.0f, 1.0f, history);
-    float4 clip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
     float4 encodedMotion = _SdfScreenMotion.Load(int3(pixel, 0));
+    bool valid = receiver && ReadScreenProbeTemporalHistory(pixel, inspectDepth, position, normal, 1.0f, 1.0f, encodedMotion, false, history);
+    float4 clip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
     float2 motion = VividDecodeMotionUV(encodedMotion);
     float2 previousPixel = float2(pixel) + (_SdfScreenJitterDelta - motion) * _SdfDiffuseScreenSize.xy;
     float eyeDepth = dot(float4(position, 1.0), _SdfProbeCameraForward);

@@ -171,6 +171,41 @@ float4 RoundSdfAnchorHistory(float4 value)
     return (_SdfGatherHistoryDiagnostics & 32u) != 0u ? value : RoundSdfHistory(value);
 }
 
+// Compact R8G8_UNorm coverage encoding:
+// 0/255 = invalid / non-receiver; 1/255 = valid with 0 coverage; 2..255/255 = coverage in (0..1] (255/255 == 1.0).
+float EncodeScreenProbePackedCoverage(float coverage)
+{
+    return (1.0f + round(saturate(coverage) * 254.0f)) * (1.0f / 255.0f);
+}
+
+float DecodeScreenProbePackedCoverage(float packed, out bool isValid)
+{
+    float q = round(packed * 255.0f);
+    isValid = q >= 0.5f;
+    return saturate((q - 1.0f) * (1.0f / 254.0f));
+}
+
+// Preserves strict moving > 0 semantics when quantized to R8_UNorm (any non-zero moving >= 1/255).
+float EncodeScreenProbeRawMoving(float moving)
+{
+    return moving > 0.0f ? max(saturate(moving), 1.0f / 255.0f) : 0.0f;
+}
+
+// UE5 QuantizeForFloatRenderTarget-style branchless vectorized stochastic rounding for B10G11R11_UFloatPack32.
+// Eliminates 5-bit blue-channel EMA quantization stalling & green/magenta drift while guaranteeing <= 64512 (no +INF).
+float3 SdfQuantizeR11G11B10F(float3 value, float dither)
+{
+    float3 x = (value >= 0.0f) ? min(value, 64512.0f) : 0.0f;
+    float u = saturate(dither);
+    float3 subScale = float3(1048576.0f, 1048576.0f, 524288.0f);
+    float3 invSubScale = float3(1.0f / 1048576.0f, 1.0f / 1048576.0f, 1.0f / 524288.0f);
+    float3 subQ = floor(x * subScale + u) * invSubScale;
+    uint3 fracMask = uint3(0x0001FFFFu, 0x0001FFFFu, 0x0003FFFFu);
+    uint3 add = min(uint3(u * float3(131072.0f, 131072.0f, 262144.0f)), fracMask);
+    float3 normQ = min(asfloat((asuint(x) + add) & ~fracMask), 64512.0f);
+    return (x <= 0.0f) ? 0.0f : ((x < 6.103515625e-5f) ? subQ : normQ);
+}
+
 bool LoadReceiverWithDepthAndRoughness(uint2 pixel, out float depth, out float3 position, out float3 normal, out float roughness)
 {
     position = 0.0;

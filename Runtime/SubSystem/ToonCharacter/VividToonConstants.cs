@@ -37,6 +37,7 @@ namespace VividRP.Runtime.ToonCharacter
         public static readonly int ToonGTAOTextureId = Shader.PropertyToID("_ToonGTAOTexture");
         public static readonly int ToonHasGTAOId = Shader.PropertyToID("_ToonHasGTAO");
         public static readonly int ToonRealtimeDiffuseGIId = Shader.PropertyToID("_ToonRealtimeDiffuseGI");
+        public static readonly int ToonRealtimeDiffuseGICoverageId = Shader.PropertyToID("_ToonRealtimeDiffuseGICoverage");
         public static readonly int ToonHasRealtimeDiffuseGIId = Shader.PropertyToID("_ToonHasRealtimeDiffuseGI");
 
         // _ToonGlobalParams0:

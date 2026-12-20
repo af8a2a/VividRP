@@ -10,6 +10,8 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.LumenBentNormalName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenRoughSpecularName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenSpecularReflectionName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.LumenDiffuseHistoryName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.LumenDiffuseCoverageName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.VirtualShadowMapLocalMaskName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
     public class DeferredLightingPass : ComputePass, IStablePassResourceLayout, IRenderGraphRecordingPass
@@ -40,6 +42,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int GBuffer3Id = Shader.PropertyToID("_GBuffer3");
         private static readonly int DiffuseIrradianceId = Shader.PropertyToID("_DiffuseIrradiance");
         private static readonly int RealtimeDiffuseGIId = Shader.PropertyToID("_RealtimeDiffuseGI");
+        private static readonly int RealtimeDiffuseGICoverageId = Shader.PropertyToID("_RealtimeDiffuseGICoverage");
         private static readonly int RealtimeDiffuseGIEnabledId = Shader.PropertyToID("_RealtimeDiffuseGIEnabled");
         private static readonly int BentNormalId = Shader.PropertyToID("_RealtimeBentNormal");
         private static readonly int PackedBentNormalId = Shader.PropertyToID("_RealtimePackedBentNormal");
@@ -226,6 +229,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_BentNormal;
         private TextureHandle m_RoughSpecular;
         private TextureHandle m_LumenReflections;
+        private TextureHandle m_LumenDiffuseHistory;
+        private TextureHandle m_LumenDiffuseCoverage;
         private TextureHandle m_SdfScreenSourceRadiance;
         private TextureHandle m_SdfScreenSourceGeometry;
         private TextureHandle m_SubstrateClosureBufferHandle;
@@ -423,12 +428,16 @@ namespace VividRP.Runtime.RenderPass.Core
                 frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenBentNormal, AccessFlags.Read, out m_BentNormal);
                 frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenRoughSpecular, AccessFlags.Read, out m_RoughSpecular);
                 frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenSpecularReflection, AccessFlags.Read, out m_LumenReflections);
+                frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenDiffuseHistory, AccessFlags.Read, out m_LumenDiffuseHistory);
+                frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenDiffuseCoverage, AccessFlags.Read, out m_LumenDiffuseCoverage);
             }
             else
             {
                 m_BentNormal = default;
                 m_RoughSpecular = default;
                 m_LumenReflections = default;
+                m_LumenDiffuseHistory = default;
+                m_LumenDiffuseCoverage = default;
             }
             m_SdfScreenSource = m_ClearSdfScreenSourceKernel >= 0 && frameData.Contains<VividSdfScreenTraceData>()
                 ? frameData.Get<VividSdfScreenTraceData>() : null;
@@ -751,9 +760,16 @@ namespace VividRP.Runtime.RenderPass.Core
             var rgDefaultResource = context.renderGraphContext.defaultResources;
             context.TryGet<VividLumenIndirectDiffuseFrameData>(out var diffuse);
             bool hasRealtimeGI = HasRealtimeDiffuseGI(diffuse);
+            bool directDiffuseHistory = hasRealtimeGI && ReferenceEquals(diffuse?.Output, m_RealtimeDiffuseGI)
+                && m_LumenDiffuseHistory.IsValid() && diffuse.DiffuseHistoryOutput == m_LumenDiffuseHistory
+                && m_LumenDiffuseCoverage.IsValid() && diffuse.DiffuseCoverageOutput == m_LumenDiffuseCoverage;
             cmd.SetComputeTextureParam(m_DeferredLitCompute, kernel, RealtimeDiffuseGIId,
-                hasRealtimeGI ? m_RealtimeDiffuseGI.innerHandle : rgDefaultResource.blackTexture);
-            cmd.SetComputeIntParam(m_DeferredLitCompute, RealtimeDiffuseGIEnabledId, hasRealtimeGI ? 1 : 0);
+                directDiffuseHistory ? m_LumenDiffuseHistory
+                    : hasRealtimeGI ? m_RealtimeDiffuseGI.innerHandle : rgDefaultResource.blackTexture);
+            cmd.SetComputeTextureParam(m_DeferredLitCompute, kernel, RealtimeDiffuseGICoverageId,
+                directDiffuseHistory ? m_LumenDiffuseCoverage : rgDefaultResource.blackTexture);
+            cmd.SetComputeIntParam(m_DeferredLitCompute, RealtimeDiffuseGIEnabledId,
+                directDiffuseHistory ? (diffuse.DiffuseHistoryPreExposed ? 3 : 2) : (hasRealtimeGI ? 1 : 0));
             bool skyHandled = false;
             bool realtimeOnly = false;
             bool openPbrDiffuse = false;

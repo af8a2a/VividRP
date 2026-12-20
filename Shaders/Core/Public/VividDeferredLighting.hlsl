@@ -47,6 +47,7 @@ uint _VividEyeDebugMode;
 #if defined(VIVID_REALTIME_DIFFUSE_GI)
 #include "VividBentNormalPacking.hlsl"
 Texture2D<float4> _RealtimeDiffuseGI;
+Texture2D<float2> _RealtimeDiffuseGICoverage;
 Texture2D<float4> _RealtimeBentNormal;
 Texture2D<uint> _RealtimePackedBentNormal;
 Texture2D<float4> _RealtimeRoughSpecular;
@@ -152,7 +153,34 @@ float4 LoadVividRealtimeDiffuseGI(uint2 pixelCoord, float3 diffuseAlbedo, bool i
     #if defined(VIVID_REALTIME_DIFFUSE_GI)
         if (VividHasRealtimeDiffuseGI())
         {
-            float4 gi = _RealtimeDiffuseGI.Load(int3(pixelCoord, 0));
+            float4 gi;
+            bool preMultipliedOnly = false;
+            if (_RealtimeDiffuseGIEnabled >= 2u)
+            {
+                float3 coveredRgb = max(_RealtimeDiffuseGI.Load(int3(pixelCoord, 0)).rgb, 0.0f);
+                if (_RealtimeDiffuseGIOnly != 0u)
+                {
+                    if (_RealtimeDiffuseGIEnabled == 3u)
+                        coveredRgb *= VividGetOneOverPreExposure();
+                    gi = float4(coveredRgb, 1.0f);
+                    preMultipliedOnly = true;
+                }
+                else
+                {
+                    float packedCov = _RealtimeDiffuseGICoverage.Load(int3(pixelCoord, 0)).g;
+                    if (_RealtimeDiffuseGIEnabled == 3u)
+                        coveredRgb *= VividGetOneOverPreExposure();
+                    float coverage = saturate((packedCov * 255.0f - 1.0f) * (1.0f / 254.0f));
+                    float3 rgb = (coverage >= (253.5f / 254.0f))
+                        ? coveredRgb
+                        : (coverage > 1e-4f ? coveredRgb / coverage : 0.0f);
+                    gi = float4(rgb, coverage);
+                }
+            }
+            else
+            {
+                gi = _RealtimeDiffuseGI.Load(int3(pixelCoord, 0));
+            }
             if (_RealtimeBentNormalEnabled == 2u)
             {
                 float3 BentNormal = UnpackScreenBentNormal(_RealtimePackedBentNormal.Load(int3(pixelCoord, 0)));
@@ -167,7 +195,7 @@ float4 LoadVividRealtimeDiffuseGI(uint2 pixelCoord, float3 diffuseAlbedo, bool i
                 gi.rgb *= max(AO, ((AO * a + b) * AO + c) * AO);
             }
             // Compose the covered energy over black when fallback is suppressed.
-            return _RealtimeDiffuseGIOnly != 0u ? float4(gi.rgb * gi.a, 1.0) : gi;
+            return (_RealtimeDiffuseGIOnly != 0u && !preMultipliedOnly) ? float4(gi.rgb * gi.a, 1.0) : gi;
         }
     #endif
     return 0.0;

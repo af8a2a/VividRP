@@ -23,6 +23,7 @@ Texture2D<float> _ToonBangDepthTexture;
 Texture2D<float> _DirectionalShadowTexture;
 Texture2D<float> _ToonGTAOTexture;
 Texture2D<float4> _ToonRealtimeDiffuseGI;
+Texture2D<float2> _ToonRealtimeDiffuseGICoverage;
 
 float4 _ToonScreenSize;
 // x = maxDirectLuminance, y = minAmbientFloor, z = outlineGlobalScale, w = rimGlobalScale
@@ -143,7 +144,21 @@ float4 VividToonSampleRealtimeDiffuseGI(float2 screenUV)
     if (_ToonHasRealtimeDiffuseGI == 0u)
         return 0.0f.xxxx;
 
-    float4 gi = _ToonRealtimeDiffuseGI.SampleLevel(sampler_LinearClamp, saturate(screenUV), 0);
+    float2 uv = saturate(screenUV);
+    if (_ToonHasRealtimeDiffuseGI >= 2u)
+    {
+        float3 coveredRgb = max(_ToonRealtimeDiffuseGI.SampleLevel(sampler_LinearClamp, uv, 0).rgb, 0.0f.xxx);
+        if (_ToonHasRealtimeDiffuseGI == 3u)
+            coveredRgb *= VividGetOneOverPreExposure();
+        float packedCov = _ToonRealtimeDiffuseGICoverage.SampleLevel(sampler_LinearClamp, uv, 0).g;
+        float coverage = saturate((packedCov * 255.0f - 1.0f) * (1.0f / 254.0f));
+        float3 rgb = (coverage >= (253.5f / 254.0f))
+            ? coveredRgb
+            : (coverage > 1e-4f ? coveredRgb / coverage : 0.0f.xxx);
+        return float4(rgb, coverage);
+    }
+
+    float4 gi = _ToonRealtimeDiffuseGI.SampleLevel(sampler_LinearClamp, uv, 0);
     return float4(max(gi.rgb, 0.0f.xxx), saturate(gi.a));
 }
 

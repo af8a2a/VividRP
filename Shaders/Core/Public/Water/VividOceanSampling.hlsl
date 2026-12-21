@@ -114,6 +114,10 @@ void VividOceanCascadeDepthAttenuation(float smoothDepth, float patchSize, out f
     float lambdaC = max(patchSize * wlRatio, 0.5f);
     float kC = 6.2831853f / lambdaC;
     float kd = kC * max(smoothDepth * depthScale, 0.02f);
+    // For kd >= 1.61, sqrt(tanh(kd)) / 0.96 >= 1.0008 -> physAtten saturates identically to 1.0.
+    if (kd >= 1.61f)
+        return;
+
     float physAtten = saturate(sqrt(tanh(kd)) * (1.0f / 0.96f));
     float targetY = lerp(minVert, 1.0f, physAtten);
     attenY = lerp(1.0f, targetY, blend);
@@ -177,6 +181,14 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
     // Vertex skips finest micro-chop cascade (c == 3) which sits below Clipmap vertex spacing
     int maxCascade = fragmentDetail ? cascadeCount : min(cascadeCount, 3);
 
+    float dispTexResSq = 65536.0f;
+    if (fragmentDetail && useAnisoGrad)
+    {
+        uint dispW, dispH, dispSlices;
+        _VividOceanDisplacementArray.GetDimensions(dispW, dispH, dispSlices);
+        dispTexResSq = (float)max(dispW * dispH, 1u);
+    }
+
     float smoothBedDepth = -1.0f;
     #if defined(VIVID_OCEAN_SHORE_FIELD)
     if (_VividOceanShoreDepthAttenParams.x > 1e-4f)
@@ -200,7 +212,8 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
         float depthAttenY = 1.0f;
         float depthAttenXZ = 1.0f;
         #if defined(VIVID_OCEAN_SHORE_FIELD)
-        VividOceanCascadeDepthAttenuation(smoothBedDepth, L, depthAttenY, depthAttenXZ);
+        if (smoothBedDepth >= 0.0f)
+            VividOceanCascadeDepthAttenuation(smoothBedDepth, L, depthAttenY, depthAttenXZ);
         #endif
         float depthVarScale = depthAttenY * depthAttenY;
 
@@ -214,9 +227,20 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
             float2 uvDx = dWorldXZ_dx * invL;
             float2 uvDy = dWorldXZ_dy * invL;
 
-            float4 disp = (fragmentDetail && useAnisoGrad)
-                ? _VividOceanDisplacementArray.SampleGrad(sampler_VividOceanDisplacementArray, float3(uv, (float)c), uvDx, uvDy)
-                : _VividOceanDisplacementArray.SampleLevel(sampler_VividOceanDisplacementArray, float3(uv, (float)c), 0.0f);
+            // Displacement/TemporalFoam never drive surface normals; isotropic trilinear SampleLevel avoids
+            // 4x Aniso-8x RGBA16F texture fetches while keeping full Aniso-8x SampleGrad on Derivatives & LEADR Moments.
+            float maxGradSq = max(dot(uvDx, uvDx), dot(uvDy, uvDy));
+            float gradTexelSq = maxGradSq * dispTexResSq;
+            float4 disp;
+            if (fragmentDetail && useAnisoGrad)
+            {
+                float dispLod = 0.5f * log2(max(gradTexelSq, 1.0f));
+                disp = _VividOceanDisplacementArray.SampleLevel(sampler_VividOceanDisplacementArray, float3(uv, (float)c), dispLod);
+            }
+            else
+            {
+                disp = _VividOceanDisplacementArray.SampleLevel(sampler_VividOceanDisplacementArray, float3(uv, (float)c), 0.0f);
+            }
             if (dispFade > 1e-3f)
                 o.displacementWS += float3(disp.x * (lambda * depthAttenXZ), disp.y * depthAttenY, disp.z * (lambda * depthAttenXZ)) * (amplitudeScale * dispFade);
 
@@ -236,15 +260,18 @@ VividOceanWaveSample VividSampleOceanFftCascadesGrad(
                 cascadeFoam[c] = cFoam;
 
                 // Exact LEADR directional slope variance from hardware-filtered (E[Sx], E[Sz], E[Sx^2], E[Sz^2]).
-                // Scaling BOTH resolved slope by depthAttenY and LEADR variance by depthAttenY^2 preserves exact
-                // total slope energy across all mip levels & distances (zero specular shimmer or sparkle pop).
-                float4 mom = useAnisoGrad
-                    ? _VividOceanSlopeMomentsArray.SampleGrad(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), uvDx, uvDy)
-                    : _VividOceanSlopeMomentsArray.SampleLevel(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), 0.0f);
-                float2 mipVar = max(mom.zw - mom.xy * mom.xy, 0.0f.xx);
-                // Any residual resolved slope energy attenuated by normFade transfers smoothly into LEADR variance
-                float2 fadedSlopeEnergy = (mom.xy * mom.xy) * saturate(1.0f - normFade);
-                leadrVar += (mipVar + fadedSlopeEnergy) * (ampSq * depthVarScale);
+                // Skip fetching SlopeMoments when hardware strictly samples mip 0 (gradTexelSq <= 0.25) and normFade == 1,
+                // where sub-texel variance E[S^2]-E[S]^2 is identically zero (saves 1-3 Aniso-8x RGBA16F taps near camera).
+                if (!useAnisoGrad || gradTexelSq > 0.25f || normFade < 0.999f)
+                {
+                    float4 mom = useAnisoGrad
+                        ? _VividOceanSlopeMomentsArray.SampleGrad(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), uvDx, uvDy)
+                        : _VividOceanSlopeMomentsArray.SampleLevel(sampler_VividOceanSlopeMomentsArray, float3(uv, (float)c), 0.0f);
+                    float2 mipVar = max(mom.zw - mom.xy * mom.xy, 0.0f.xx);
+                    // Any residual resolved slope energy attenuated by normFade transfers smoothly into LEADR variance
+                    float2 fadedSlopeEnergy = (mom.xy * mom.xy) * saturate(1.0f - normFade);
+                    leadrVar += (mipVar + fadedSlopeEnergy) * (ampSq * depthVarScale);
+                }
             }
         }
         else if (fragmentDetail)
@@ -660,6 +687,31 @@ float3 VividOceanGradNoise2D(float2 p)
     return float3(val * 0.5f + 0.5f, grad * 0.5f);
 }
 
+// Value-only C2 quintic 2D gradient noise (bit-identical to VividOceanGradNoise2D(p).x, skipping analytic gradient ALU).
+float VividOceanGradNoise2DVal(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+
+    float2 ga = VividOceanGradHash22(i + float2(0.0f, 0.0f));
+    float2 gb = VividOceanGradHash22(i + float2(1.0f, 0.0f));
+    float2 gc = VividOceanGradHash22(i + float2(0.0f, 1.0f));
+    float2 gd = VividOceanGradHash22(i + float2(1.0f, 1.0f));
+
+    float va = dot(ga, f);
+    float vb = dot(gb, f - float2(1.0f, 0.0f));
+    float vc = dot(gc, f - float2(0.0f, 1.0f));
+    float vd = dot(gd, f - float2(1.0f, 1.0f));
+
+    float k0 = va;
+    float k1 = vb - va;
+    float k2 = vc - va;
+    float k3 = va - vb - vc + vd;
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    return val * 0.5f + 0.5f;
+}
+
 // ============================================================================
 // Ocean Micro-Capillary Waves, Langmuir Wind-Streak Whitecaps & Shoreline Surf
 // ============================================================================
@@ -689,7 +741,8 @@ float2 VividEvaluateOceanCapillaryRipples(
 
 #if defined(VIVID_OCEAN_FFT_CASCADES)
     float fadeNear = 1.0f - smoothstep(14.0f, 72.0f, camDist);
-    if (fadeNear > 1e-3f)
+    [branch]
+    if (fadeNear > 1e-3f && strength > 1e-4f)
     {
         float2 p2 = mul(rot2, windUV * (scale * 1.95f)) + float2(-time * speed * 1.10f, time * speed * 0.36f);
         float2 p3 = mul(rot3, windUV * (scale * 4.10f)) + float2(-time * speed * 1.58f, -time * speed * 0.54f);
@@ -736,35 +789,44 @@ float2 VividEvaluateOceanCapillaryRipples(
 }
 
 // Cellular bubble breakup + optional Langmuir wind-aligned foam streaks (P1 conditional evaluation).
+// When needCellOutput is false and evalWindStreaks is true, evaluates the 2 streak octaves first and
+// early-exits bit-identically whenever the streak envelope is zero (~75% of open ocean pixels), skipping c0..c2.
 float VividEvaluateOceanWhitecapPatternConditional(
     float2 worldXZ,
     float2 windDirXZ,
     float time,
     float foamScale,
     bool evalWindStreaks,
-    out float windStreaks)
+    out float windStreaks,
+    bool needCellOutput = true)
 {
     float2 fwd = length(windDirXZ) > 1e-4f ? normalize(windDirXZ) : float2(0.86f, 0.51f);
     float2 right = float2(-fwd.y, fwd.x);
     float2 windUV = float2(dot(worldXZ, fwd), dot(worldXZ, right));
 
+    windStreaks = 0.0f;
+    float streakEnv = 0.0f;
+    if (evalWindStreaks)
+    {
+        float2 streakSpace = float2(windUV.x * 0.22f, windUV.y * 1.0f);
+        float s0 = VividOceanGradNoise2DVal(streakSpace * (foamScale * 0.30f) - float2(time * 0.14f, 0.0f));
+        float s1 = VividOceanGradNoise2DVal(streakSpace * (foamScale * 0.68f) - float2(time * 0.24f, 5.2f));
+        streakEnv = smoothstep(0.58f, 0.88f, s0 * 0.65f + s1 * 0.35f);
+        if (!needCellOutput && streakEnv <= 0.0f)
+            return 0.0f;
+    }
+
     const float2x2 rotA = float2x2( 0.8660f,  0.5000f, -0.5000f,  0.8660f);
     const float2x2 rotB = float2x2(-0.5000f,  0.8660f, -0.8660f, -0.5000f);
 
     // Rotated multi-scale organic whitecap froth (zero lattice lines)
-    float c0 = VividOceanGradNoise2D(windUV * (foamScale * 0.38f) - float2(time * 0.24f, 0.0f)).x;
-    float c1 = VividOceanGradNoise2D(mul(rotA, windUV * (foamScale * 0.96f)) - float2(time * 0.18f, 0.12f) + 11.4f).x;
-    float c2 = VividOceanGradNoise2D(mul(rotB, windUV * (foamScale * 2.40f)) - float2(time * 0.34f, -0.15f) + 37.9f).x;
+    float c0 = VividOceanGradNoise2DVal(windUV * (foamScale * 0.38f) - float2(time * 0.24f, 0.0f));
+    float c1 = VividOceanGradNoise2DVal(mul(rotA, windUV * (foamScale * 0.96f)) - float2(time * 0.18f, 0.12f) + 11.4f);
+    float c2 = VividOceanGradNoise2DVal(mul(rotB, windUV * (foamScale * 2.40f)) - float2(time * 0.34f, -0.15f) + 37.9f);
     float cell = saturate(c0 * 0.44f + c1 * 0.36f + c2 * 0.20f);
 
-    windStreaks = 0.0f;
     if (evalWindStreaks)
-    {
-        float2 streakSpace = float2(windUV.x * 0.22f, windUV.y * 1.0f);
-        float s0 = VividOceanGradNoise2D(streakSpace * (foamScale * 0.30f) - float2(time * 0.14f, 0.0f)).x;
-        float s1 = VividOceanGradNoise2D(streakSpace * (foamScale * 0.68f) - float2(time * 0.24f, 5.2f)).x;
-        windStreaks = smoothstep(0.58f, 0.88f, s0 * 0.65f + s1 * 0.35f) * smoothstep(0.36f, 0.78f, cell);
-    }
+        windStreaks = streakEnv * smoothstep(0.36f, 0.78f, cell);
     return cell;
 }
 
@@ -1135,12 +1197,19 @@ float VividOceanShoreDirectionWeight(float2 worldXZ, float shoreDist, float2 sho
 float3 VividOceanReefBlockage(float2 positionXZ, float invScale)
 {
 #if defined(VIVID_OCEAN_SHORE_FIELD)
-    float dist, depth;
-    float2 normal;
-    if (VividOceanTrySampleShoreField(positionXZ, dist, depth, normal))
+    float2 uv = (positionXZ - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
+    if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f)
     {
-        float u = saturate(dist * (0.25f * invScale));
-        return float3((1.0f - u) * (1.0f - u) * (1.0f + 2.0f * u), -1.5f * u * (1.0f - u) * normal);
+        float4 sf = _VividOceanShoreFieldMap.SampleLevel(sampler_LinearClamp, uv, 0.0f);
+        float dist = max(sf.x, 0.0f);
+        float u = dist * (0.25f * invScale);
+        if (u >= 1.0f)
+            return 0.0f.xxx;
+        float2 n = sf.zw;
+        float nLenSq = dot(n, n);
+        float2 normal = (nLenSq > 1e-6f) ? (n * rsqrt(nLenSq)) : float2(0.0f, 1.0f);
+        float oneMinusU = 1.0f - u;
+        return float3(oneMinusU * oneMinusU * (1.0f + 2.0f * u), -1.5f * u * oneMinusU * normal);
     }
 #endif
     return 0.0f.xxx;
@@ -1158,7 +1227,7 @@ float3 VividOceanReefPath(float2 p, float2 forward, float2 side, float invScale)
 // The scalar is a path correction in metres. Its gradient steers both
 // the horizontal displacement and the surface normal along the same crest.
 float3 VividOceanReefDetour(float2 p, float2 incident, float shoreDist, float wavelength,
-    float phase, float waveNumber, out float transmission, out float3 ripples)
+    float phase, float waveNumber, bool evalRipples, out float transmission, out float3 ripples)
 {
     transmission = 1.0f;
     ripples = 0.0f.xxx;
@@ -1184,13 +1253,17 @@ float3 VividOceanReefDetour(float2 p, float2 incident, float shoreDist, float wa
 
     // Resolve the two shorter wavelets separately where an obstruction
     // shadows the opposite route. They superpose as they enter the lee.
-    float2 blockage = float2(left.x, right.x);
-    float2 weights = blockage.yx * (1.0f - 0.72f * blockage);
-    float2 s, c;
-    sincos(phase - (waveNumber * 2.4f * scale) * blockage, s, c);
-    float2 slope = weights.x * c.x * (incident + 2.4f * left.yz)
-                 + weights.y * c.y * (incident + 2.4f * right.yz);
-    ripples = float3(dot(s, weights), -waveNumber * slope);
+    // Skip sincos & ripple gradient completely when active Coastal 2D SWE takes over.
+    if (evalRipples)
+    {
+        float2 blockage = float2(left.x, right.x);
+        float2 weights = blockage.yx * (1.0f - 0.72f * blockage);
+        float2 s, c;
+        sincos(phase - (waveNumber * 2.4f * scale) * blockage, s, c);
+        float2 slope = weights.x * c.x * (incident + 2.4f * left.yz)
+                     + weights.y * c.y * (incident + 2.4f * right.yz);
+        ripples = float3(dot(s, weights), -waveNumber * slope);
+    }
 
     // The opposite signs turn the incident rays outwards ahead of the
     // obstruction, then bend them back towards the slower lee centre.
@@ -1300,7 +1373,7 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     // Keep the compressed beach phase as the clock for the sand and foam histories.
     float kEff = kDeep * kCompress;
     float obliqueWeight = lerp(0.52f, 0.12f, snellBend);
-    float organicWarp = (VividOceanGradNoise2D(worldXZ * 0.048f).x - 0.5f) * 1.45f;
+    float organicWarp = (VividOceanGradNoise2DVal(worldXZ * 0.048f) - 0.5f) * 1.45f;
 
     float omega1 = sqrt(9.81f * kDeep);
     float phaseCoord = shoreDist * kEff - dot(worldXZ, deepDir) * (kDeep * obliqueWeight);
@@ -1331,12 +1404,25 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     [branch]
     if (reef > 0.0f)
     {
+        // Inside active 2D Coastal SWE coverage, hand off fake sinusoidal diffraction ripples to genuine
+        // 2D SWE reflected & diffracted wave trains (keeping full fallback outside the 96m SWE window).
+        float analyticRippleWeight = 0.60f;
+        #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
+        if (_VividShallowWaterParams.x > 0.5f && _VividShallowWaterBounds.z > 1e-6f && _VividShallowWaterBounds.w > 1e-6f)
+        {
+            float2 sweUV = (worldXZ - _VividShallowWaterBounds.xy) * _VividShallowWaterBounds.zw;
+            if (all(sweUV > 0.0f) && all(sweUV < 1.0f))
+                analyticRippleWeight *= (1.0f - VividShallowWaterDomainMask(sweUV));
+        }
+        #endif
+        bool evalAnalyticRipples = (analyticRippleWeight > 1e-3f);
+
         float transmission;
-        float kRipple = min(kDeep * 3.45f, 2.85f);
-        float ripplePhase = sqrt(9.81f * kRipple) * time - kRipple * dot(worldXZ, deepDir) + organicWarp * 1.35f;
+        float kRipple = evalAnalyticRipples ? min(kDeep * 3.45f, 2.85f) : 0.0f;
+        float ripplePhase = evalAnalyticRipples ? (sqrt(9.81f * kRipple) * time - kRipple * dot(worldXZ, deepDir) + organicWarp * 1.35f) : 0.0f;
         float3 ripples;
         float3 detour = VividOceanReefDetour(worldXZ, deepDir, shoreDist, L0,
-            ripplePhase, kRipple, transmission, ripples);
+            ripplePhase, kRipple, evalAnalyticRipples, transmission, ripples);
         o.reefTransport = float3(detour.yz, 1.0f - transmission) * reef;
         // Keep the primary swell smooth across the reef silhouette (avoid a sharp trueDepth cliff
         // that pins inside-rock vertices higher than surrounding wave troughs and creates a steep
@@ -1349,20 +1435,12 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
             sqrt(9.81f * kShort) * time - kShort * dist + 1.85f + organicWarp * 0.75f);
         float2 reefSlope;
         float3 bent = VividOceanRollerProfile(phase, steepSkew, -travel * kDeep, -travel * kShort, reefSlope);
-        // Inside active 2D Coastal SWE coverage, hand off fake sinusoidal diffraction ripples to genuine
-        // 2D SWE reflected & diffracted wave trains (keeping full fallback outside the 96m SWE window).
-        float analyticRippleWeight = 0.60f;
-        #if defined(VIVID_SHALLOW_WATER_GLOBAL_FIELD)
-        if (_VividShallowWaterParams.x > 0.5f && _VividShallowWaterBounds.z > 1e-6f && _VividShallowWaterBounds.w > 1e-6f)
+        if (evalAnalyticRipples)
         {
-            float2 sweUV = (worldXZ - _VividShallowWaterBounds.xy) * _VividShallowWaterBounds.zw;
-            if (all(sweUV > 0.0f) && all(sweUV < 1.0f))
-                analyticRippleWeight *= (1.0f - VividShallowWaterDomainMask(sweUV));
+            ripples *= analyticRippleWeight;
+            bent.x += ripples.x;
+            reefSlope += ripples.yz;
         }
-        #endif
-        ripples *= analyticRippleWeight;
-        bent.x += ripples.x;
-        reefSlope += ripples.yz;
         profile = lerp(profile, bent, reef);
         slope = lerp(slope, reefSlope, reef);
         pitchDir = lerp(inwardDir, travel * rsqrt(max(dot(travel, travel), 1e-4f)), reef);
@@ -2080,6 +2158,7 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
     [loop]
     for (uint i = 0u; i + 1u < nodeCount; i++)
     {
+        // Keep VGPR footprint minimal (node buffer is ~2 KB and L1-resident; avoid holding 12-VGPR cached structs).
         VividOceanWakeNodeData a = _VividOceanWakeNodes[i];
         VividOceanWakeNodeData b = _VividOceanWakeNodes[i + 1u];
 
@@ -2094,20 +2173,18 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
         if (abLenSq < 1e-4f || abLenSq > 225.0f)
             continue;
 
-        float segLen = sqrt(abLenSq);
-
         // --- A. Huygens Kelvin Wave Packet at segment midpoint ---
         float sMid = 0.5f * (a.posAndAge.w + b.posAndAge.w);
         float ageMid = 0.5f * (a.posAndAge.z + b.posAndAge.z);
         float maxAgeMid = max(0.5f * (a.strengthParams.z + b.strengthParams.z), 1.0f);
         float ageNorm = saturate(ageMid / maxAgeMid);
-        float ageFade = pow(saturate(1.0f - ageNorm), 1.35f);
         float speedMid = 0.5f * (a.dirAndSpeed.z + b.dirAndSpeed.z);
         float speedScale = saturate(speedMid / 4.0f);
         float halfBeam = max(0.5f * (a.dirAndSpeed.w + b.dirAndSpeed.w), 0.35f);
         float kStr = 0.5f * (a.strengthParams.x + b.strengthParams.x) * kelvinGlobal;
 
-        if (kStr > 1e-4f && ageFade > 1e-3f && speedScale > 1e-3f && sMid > 0.8f)
+        // Reject cheap ring-radius & age bounds BEFORE pow() and sqrt(abLenSq).
+        if (kStr > 1e-4f && ageNorm < 0.995f && speedScale > 1e-3f && sMid > 0.8f)
         {
             // Exact sin(19.4712 deg) = 1/3 expanding ring radius
             float ringR = halfBeam * 0.65f + sMid * 0.33333333f;
@@ -2122,18 +2199,20 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
             if (rSq <= maxR * maxR && rSq >= minR * minR)
             {
                 float r = sqrt(max(rSq, 1e-5f));
-                float2 dir = rel / r;
+                float2 dir = rel * rcp(r);
 
                 float2 fwdRaw = a.dirAndSpeed.xy + b.dirAndSpeed.xy;
-                float fwdLen = length(fwdRaw);
-                float2 fwd = (fwdLen > 1e-4f) ? (fwdRaw / fwdLen) : float2(0.0f, 1.0f);
+                float fwdLenSq = dot(fwdRaw, fwdRaw);
+                float2 fwd = (fwdLenSq > 1e-8f) ? (fwdRaw * rsqrt(fwdLenSq)) : float2(0.0f, 1.0f);
                 float2 right = float2(fwd.y, -fwd.x);
 
                 // Suppress forward-facing hemisphere so waves stay behind bow along the 19.47 deg wedge
                 float fwdDot = dot(dir, fwd);
                 float aftMask = smoothstep(0.28f, -0.22f, fwdDot);
-                if (aftMask > 1e-3f)
+                float ageFade = (aftMask > 1e-3f) ? pow(saturate(1.0f - ageNorm), 1.35f) : 0.0f;
+                if (aftMask > 1e-3f && ageFade > 1e-3f)
                 {
+                    float segLen = sqrt(abLenSq);
                     float dr = r - ringR;
                     float invSigma = rcp(sigma);
                     float normDr = dr * invSigma;
@@ -2141,7 +2220,7 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
 
                     // Riemann arc-length weight keeps integral amplitude invariant to node spacing
                     float bowRamp = smoothstep(0.8f, 4.5f, sMid);
-                    float geomDecay = rcp(sqrt(1.0f + sMid * 0.045f));
+                    float geomDecay = rsqrt(1.0f + sMid * 0.045f);
                     float dsNorm = segLen * invSigma * 0.45f;
                     float w = kStr * speedScale * ageFade * bowRamp * geomDecay * ringEnv * dsNorm;
 
@@ -2220,7 +2299,7 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
                         float core = exp(-uSq * 1.65f) * wAmp;
                         // Twin jets are offset from the track, not radial rings around
                         // each clamped segment endpoint. Fade the end caps along the tangent.
-                        float axial = dot(dVec, ab) * (invW / segLen);
+                        float axial = dot(dVec, ab) * (invW * rsqrt(abLenSq));
                         float lateral = sqrt(max(uSq - axial * axial, 0.0f)) - 0.72f;
                         float twin = exp(-lateral * lateral * 8.5f - axial * axial * 3.0f)
                             * smoothstep(38.0f, 3.5f, sSeg) * wAmp;
@@ -2260,9 +2339,9 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
         // A bounded local shear avoids stretching the noise indefinitely along a curved wake.
         float2 advect = float2(0.24f, 0.18f) * simTime + flowDir * 0.65f;
 
-        float n0 = VividOceanGradNoise2D(worldXZ * 0.34f - advect).x;
-        float n1 = VividOceanGradNoise2D(worldXZ * 0.92f + advect * 0.65f + float2(4.7f, 2.3f)).x;
-        float n2 = VividOceanGradNoise2D(worldXZ * 2.15f - advect * 0.45f + float2(11.3f, 7.9f)).x;
+        float n0 = VividOceanGradNoise2DVal(worldXZ * 0.34f - advect);
+        float n1 = VividOceanGradNoise2DVal(worldXZ * 0.92f + advect * 0.65f + float2(4.7f, 2.3f));
+        float n2 = VividOceanGradNoise2DVal(worldXZ * 2.15f - advect * 0.45f + float2(11.3f, 7.9f));
         float fbm = n0 * 0.50f + n1 * 0.32f + n2 * 0.18f;
 
         // Soft lacy breakup on Kelvin 19.47 deg cusp whitewater

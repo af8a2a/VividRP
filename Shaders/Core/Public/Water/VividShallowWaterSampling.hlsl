@@ -255,7 +255,9 @@ float VividEvaluateVoronoiCausticLayer(float2 uv, float time)
     }
 
     float edge = sqrt(minDist2) - sqrt(minDist1);
-    return pow(saturate(1.0f - edge * 3.1f), 6.0f);
+    float ridge = saturate(1.0f - edge * 3.1f);
+    float ridge2 = ridge * ridge;
+    return ridge2 * ridge2 * ridge2;
 }
 
 float VividEvaluateShallowCaustics(float2 seabedXZ, float2 flowDirXZ, float time, float scale, float speed)

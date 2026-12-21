@@ -1529,47 +1529,189 @@ void VSMBuildPageWorkLists(uint lane : SV_GroupIndex) { RunVSMBuildPageWorkLists
 void VSMBuildPageWorkListsFeedback(uint lane : SV_GroupIndex) { RunVSMBuildPageWorkLists(lane); }
 #endif
 
-void ClearVSMPhysicalPage(uint physicalPageIndex, uint2 texel)
+// Returns clear mode for a physical page slot:
+//   0 = skip (unowned, clean, deferred, or static-cached with both slices proven empty -> 0 reads, 0 writes)
+//   1 = staticUncached (zero both Static and Final slices -> 0 reads)
+//   2 = staticCached & staticKnownEmpty (zero Final slice only -> 0 Static reads)
+//   3 = staticCached & staticNonEmpty (copy Static slice -> Final slice)
+uint ResolveVSMClearMode(uint physicalPageIndex, out uint2 physicalPageOrigin)
 {
-    if (physicalPageIndex >= (uint)_VSMPrototypePhysicalPageCapacity
-        || texel.x >= (uint)_VSMPrototypePageSize
-        || texel.y >= (uint)_VSMPrototypePageSize)
-    {
-        return;
-    }
+    physicalPageOrigin = 0u.xx;
+    if (physicalPageIndex >= (uint)_VSMPrototypePhysicalPageCapacity)
+        return 0u;
 
-    uint encodedVirtualPage =
-        _VSMPrototypePhysicalPageOwners[physicalPageIndex];
+    uint encodedVirtualPage = _VSMPrototypePhysicalPageOwners[physicalPageIndex];
     if (encodedVirtualPage == 0u)
-        return;
+        return 0u;
 
     uint virtualPageIndex = encodedVirtualPage - 1u;
     uint flags = _VSMPrototypePageMetadata[virtualPageIndex].x;
-    if ((flags & (kVSMPageDirty | kVSMPageDynamicDirty)) == 0u || (flags & kVSMPageDeferred) != 0u) return;
-    uint2 physicalPage = uint2(
-        physicalPageIndex % (uint)_VSMPrototypePhysicalPagesPerRow,
-        physicalPageIndex / (uint)_VSMPrototypePhysicalPagesPerRow);
-    uint2 physicalTexel = physicalPage * (uint)_VSMPrototypePageSize
-        + texel;
+    if ((flags & (kVSMPageDirty | kVSMPageDynamicDirty)) == 0u || (flags & kVSMPageDeferred) != 0u)
+        return 0u;
+
+    uint row = (uint)max(_VSMPrototypePhysicalPagesPerRow, 1);
+    physicalPageOrigin = uint2(physicalPageIndex % row, physicalPageIndex / row) * (uint)_VSMPrototypePageSize;
+
     bool staticUncached = (flags & kVSMPageDirty) != 0u;
     if (staticUncached)
+        return 1u;
+
+    if (_VSMPageOccupancySkipDisabled == 0)
+    {
+        bool staticKnownEmpty = (flags & (kVSMPageStaticOccupancyKnown | kVSMPageStaticEmpty))
+            == (kVSMPageStaticOccupancyKnown | kVSMPageStaticEmpty);
+        if (staticKnownEmpty)
+        {
+            bool finalKnownEmpty = (flags & (kVSMPageDynamicOccupancyKnown | kVSMPageDynamicEmpty))
+                == (kVSMPageDynamicOccupancyKnown | kVSMPageDynamicEmpty);
+            // Both Static and Final slices are already proven all-zero from the previous frame.
+            return finalKnownEmpty ? 0u : 2u;
+        }
+    }
+    return 3u;
+}
+
+groupshared uint g_VSMClearMode;
+groupshared uint2 g_VSMClearOrigin;
+
+void ClearVSMPhysicalPageGroup(uint physicalPageIndex, uint2 texel, uint lane)
+{
+    if (lane == 0u)
+        g_VSMClearMode = ResolveVSMClearMode(physicalPageIndex, g_VSMClearOrigin);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint mode = g_VSMClearMode;
+    if (mode == 0u || texel.x >= (uint)_VSMPrototypePageSize || texel.y >= (uint)_VSMPrototypePageSize)
+        return;
+
+    uint2 physicalTexel = g_VSMClearOrigin + texel;
+    if (mode == 1u)
+    {
         _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_STATIC_DEPTH_SLICE)] = 0u;
-    // Static-cached pages initialize final depth from static, then raster dynamic.
-    // Static-uncached pages initialize both slices to zero, then merge after raster.
-    _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_FINAL_DEPTH_SLICE)] = staticUncached ? 0u
-        : _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_STATIC_DEPTH_SLICE)];
+        _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_FINAL_DEPTH_SLICE)] = 0u;
+    }
+    else if (mode == 2u)
+    {
+        _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_FINAL_DEPTH_SLICE)] = 0u;
+    }
+    else
+    {
+        // Static-cached non-empty pages initialize final depth from static, then raster dynamic.
+        _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_FINAL_DEPTH_SLICE)] =
+            _VSMPhysicalPagePoolRW[uint3(physicalTexel, VIVID_VSM_STATIC_DEPTH_SLICE)];
+    }
 }
 
 [numthreads(8, 8, 1)]
-void VSMPrototypeClearPhysicalPages(uint3 id : SV_DispatchThreadID)
+void VSMPrototypeClearPhysicalPages(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    ClearVSMPhysicalPage(id.z, id.xy);
+    ClearVSMPhysicalPageGroup(id.z, id.xy, lane);
 }
 
 [numthreads(8, 8, 1)]
-void VSMClearPhysicalPagesIndirect(uint3 id : SV_DispatchThreadID)
+void VSMClearPhysicalPagesIndirect(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    ClearVSMPhysicalPage(_VSMPageWorkList[id.z], id.xy);
+    ClearVSMPhysicalPageGroup(_VSMPageWorkList[id.z], id.xy, lane);
+}
+
+groupshared uint g_VSMClearCompactCount;
+
+// Compact non-empty clear work (mode != 0) into the scratch merge work list before rasterization,
+// packing the clear mode into bits [24..25] so VSMClearPhysicalPagesFastIndirect avoids launching
+// threadgroups for already-empty static-cached pages and reads zero metadata/owner buffers.
+[numthreads(64, 1, 1)]
+void VSMSelectClearPages(uint lane : SV_GroupIndex)
+{
+    if (lane == 0u) g_VSMClearCompactCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint capacity = (uint)max(_VSMPrototypePhysicalPageCapacity, 0);
+    uint srcCount = min(_VSMPageWorkDispatchArgs.Load(8u), capacity);
+    uint alignedCount = (srcCount + 63u) & ~63u;
+    for (uint i = lane; i < alignedCount; i += 64u)
+    {
+        uint slot = 0u;
+        uint mode = 0u;
+        if (i < srcCount)
+        {
+            slot = _VSMPageWorkList[i];
+            uint2 unusedOrigin;
+            mode = ResolveVSMClearMode(slot, unusedOrigin);
+        }
+        bool active = mode != 0u;
+        uint waveCount = WaveActiveCountBits(active);
+        if (waveCount != 0u)
+        {
+            uint baseIdx = 0u;
+            if (WaveIsFirstLane())
+                InterlockedAdd(g_VSMClearCompactCount, waveCount, baseIdx);
+            baseIdx = WaveReadLaneFirst(baseIdx);
+            uint rank = WavePrefixCountBits(active);
+            if (active && baseIdx + rank < capacity)
+                _VSMMergePageWorkListRW[baseIdx + rank] = (slot & 0x00ffffffu) | (mode << 24u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u)
+    {
+        uint tiles = ((uint)_VSMPrototypePageSize + 31u) / 32u;
+        uint activePages = min(g_VSMClearCompactCount, capacity);
+        _VSMMergePageDispatchArgsRW.Store3(0u, uint3(tiles, tiles, activePages));
+    }
+}
+
+// 16x16 threads x 2x2 coalesced texels = 32x32 tile per group (4x4 groups/page vs 16x16),
+// 100% contiguous 64-byte warp loads/stores and zero barriers.
+[numthreads(16, 16, 1)]
+void VSMClearPhysicalPagesFastIndirect(uint3 group : SV_GroupID, uint2 lane : SV_GroupThreadID)
+{
+    uint packed = _VSMMergePageWorkList[group.z];
+    uint slot = packed & 0x00ffffffu;
+    uint mode = packed >> 24u;
+    uint size = (uint)_VSMPrototypePageSize;
+    uint row = (uint)max(_VSMPrototypePhysicalPagesPerRow, 1);
+    uint2 origin = uint2(slot % row, slot / row) * size;
+    uint2 base = group.xy * 32u + lane;
+
+    if (mode == 1u)
+    {
+        [unroll] for (uint y = 0u; y < 2u; y++)
+            [unroll] for (uint x = 0u; x < 2u; x++)
+            {
+                uint2 texel = base + uint2(x * 16u, y * 16u);
+                if (all(texel < size))
+                {
+                    uint2 p = origin + texel;
+                    _VSMPhysicalPagePoolRW[uint3(p, VIVID_VSM_STATIC_DEPTH_SLICE)] = 0u;
+                    _VSMPhysicalPagePoolRW[uint3(p, VIVID_VSM_FINAL_DEPTH_SLICE)] = 0u;
+                }
+            }
+    }
+    else if (mode == 2u)
+    {
+        [unroll] for (uint y = 0u; y < 2u; y++)
+            [unroll] for (uint x = 0u; x < 2u; x++)
+            {
+                uint2 texel = base + uint2(x * 16u, y * 16u);
+                if (all(texel < size))
+                    _VSMPhysicalPagePoolRW[uint3(origin + texel, VIVID_VSM_FINAL_DEPTH_SLICE)] = 0u;
+            }
+    }
+    else if (mode == 3u)
+    {
+        [unroll] for (uint y = 0u; y < 2u; y++)
+            [unroll] for (uint x = 0u; x < 2u; x++)
+            {
+                uint2 texel = base + uint2(x * 16u, y * 16u);
+                if (all(texel < size))
+                {
+                    uint2 p = origin + texel;
+                    _VSMPhysicalPagePoolRW[uint3(p, VIVID_VSM_FINAL_DEPTH_SLICE)] =
+                        _VSMPhysicalPagePoolRW[uint3(p, VIVID_VSM_STATIC_DEPTH_SLICE)];
+                }
+            }
+    }
 }
 
 // Publish only pages completed by this frame's depth-production work list.
@@ -1629,17 +1771,37 @@ void ReduceVSMPageOccupancy(uint physicalPageIndex, uint lane)
     uint2 origin = uint2(physicalPageIndex % row, physicalPageIndex / row) * size;
     if (lane == 0u) g_VSMPageNonempty = 0u;
     GroupMemoryBarrierWithGroupSync();
+    uint totalTexels = size * size;
+    uint neededMask = (scanStatic ? 1u : 0u) | (scanDynamic ? 2u : 0u);
     uint nonempty = 0u;
-    for (uint texel = lane; texel < size * size; texel += 64u)
+    uint stepCount = (totalTexels + 255u) / 256u;
+    for (uint step = 0u; step < stepCount; step++)
     {
-        int4 address = int4(origin + uint2(texel % size, texel / size), 0, 0);
-        if (scanStatic && (nonempty & 1u) == 0u
-            && _VSMPhysicalPagePool.Load(int4(address.xy, VIVID_VSM_STATIC_DEPTH_SLICE, 0)) != 0u) nonempty |= 1u;
-        if (scanDynamic && (nonempty & 2u) == 0u
-            && _VSMPhysicalPagePool.Load(int4(address.xy, VIVID_VSM_FINAL_DEPTH_SLICE, 0)) != 0u) nonempty |= 2u;
-        if ((!scanDynamic || (nonempty & 2u) != 0u) && (!scanStatic || (nonempty & 1u) != 0u)) break;
+        uint texel = step * 256u + lane;
+        if (texel < totalTexels)
+        {
+            int2 coord = int2(origin + uint2(texel % size, texel / size));
+            if (scanStatic && (nonempty & 1u) == 0u
+                && _VSMPhysicalPagePool.Load(int4(coord, VIVID_VSM_STATIC_DEPTH_SLICE, 0)) != 0u) nonempty |= 1u;
+            if (scanDynamic && (nonempty & 2u) == 0u
+                && _VSMPhysicalPagePool.Load(int4(coord, VIVID_VSM_FINAL_DEPTH_SLICE, 0)) != 0u) nonempty |= 2u;
+        }
+        // Periodically publish wave hits and exit all 256 threads uniformly once satisfied.
+        if ((step & 3u) == 3u && step + 1u < stepCount)
+        {
+            uint waveMask = WaveActiveBitOr(nonempty);
+            if (WaveIsFirstLane() && waveMask != 0u)
+                InterlockedOr(g_VSMPageNonempty, waveMask);
+            GroupMemoryBarrierWithGroupSync();
+            uint knownNonempty = g_VSMPageNonempty;
+            if ((knownNonempty & neededMask) == neededMask)
+                break;
+            nonempty |= knownNonempty;
+        }
     }
-    InterlockedOr(g_VSMPageNonempty, nonempty);
+    uint finalWaveMask = WaveActiveBitOr(nonempty);
+    if (WaveIsFirstLane() && finalWaveMask != 0u)
+        InterlockedOr(g_VSMPageNonempty, finalWaveMask);
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0u) return;
     if (scanStatic)
@@ -1651,13 +1813,13 @@ void ReduceVSMPageOccupancy(uint physicalPageIndex, uint lane)
     _VSMPrototypePageMetadata[page].x = flags;
 }
 
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void VSMPrototypeReducePageOccupancy(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     ReduceVSMPageOccupancy(group.x, lane);
 }
 
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void VSMReducePageOccupancyIndirect(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     ReduceVSMPageOccupancy(_VSMPageWorkList[(uint)_VSMPrototypePhysicalPageCapacity + group.x], lane);

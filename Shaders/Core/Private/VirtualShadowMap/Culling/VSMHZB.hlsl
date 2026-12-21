@@ -12,36 +12,84 @@ RWStructuredBuffer<VividVSMProjection> _VSMHZBPreviousProjectionsRW;
 RWStructuredBuffer<uint4> _VSMHZBDeferred;
 // Dispatch xyz, deferred count, recovered count. A source emits at most once.
 RWByteAddressBuffer _VSMHZBDeferredArgs;
-int _VSMHZBEnabled, _VSMHZBHistoryValid, _VSMHZBBuildLayer, _VSMHZBFullBuild;
+int _VSMHZBEnabled, _VSMHZBHistoryValid, _VSMHZBBuildLayer, _VSMHZBFullStatic, _VSMHZBFullFinal;
 
 ByteAddressBuffer _VSMHZBPageWorkArgs;
 RWByteAddressBuffer _VSMHZBBuildArgs;
+StructuredBuffer<uint> _VSMHZBActivePages;
+RWStructuredBuffer<uint> _VSMHZBActivePagesRW;
 groupshared float g_VSMHZBDepth[256];
+groupshared uint g_VSMHZBActiveCount;
 
-[numthreads(1, 1, 1)]
-void VSMPrepareShadowHZB(uint3 id : SV_DispatchThreadID)
+bool VSMHZBSlotNeedsBuild(uint slot, out uint2 page, out uint dirtyFlags, out bool buildStatic, out bool buildFinal)
 {
-    uint pages = _VSMHZBFullBuild != 0 ? (uint)_VSMPrototypePhysicalPageCapacity
-        : _VSMHZBPageWorkArgs.Load(12u);
-    _VSMHZBBuildArgs.Store3(0u, uint3(pages * 16u, 1u, 1u));
-    _VSMHZBBuildArgs.Store3(12u, uint3(pages, 1u, 1u));
-}
-
-bool VSMHZBPage(uint index, out uint2 page, out uint dirtyFlags)
-{
-    uint slot = _VSMHZBFullBuild != 0 ? index
-        : _VSMPageWorkList[(uint)_VSMPrototypePhysicalPageCapacity + index];
-    uint owner = _VSMHZBOwnersRead[slot];
-    page = uint2(slot % (uint)_VSMPrototypePhysicalPagesPerRow,
-        slot / (uint)_VSMPrototypePhysicalPagesPerRow);
+    uint row = (uint)max(_VSMPrototypePhysicalPagesPerRow, 1);
+    page = uint2(slot % row, slot / row);
     dirtyFlags = 0u;
+    buildStatic = false;
+    buildFinal = false;
+    if (slot >= (uint)_VSMPrototypePhysicalPageCapacity) return false;
+    uint owner = _VSMHZBOwnersRead[slot];
     if (owner == 0u) return false;
     uint4 metadata = _VSMHZBMetadataRead[owner - 1u];
     if ((metadata.x & kVSMPageDeferred) != 0u) return false;
     // Before FinalizeDirtyPages dirty bits live in metadata.x; after FinalizeDirtyPages
     // completed redrawn bits are preserved in metadata.w.
     dirtyFlags = metadata.x | metadata.w;
-    return true;
+    buildStatic = (_VSMHZBBuildLayer == 1 || _VSMHZBBuildLayer == 2)
+        && (_VSMHZBFullStatic != 0 || (dirtyFlags & kVSMPageDirty) != 0u);
+    buildFinal = (_VSMHZBBuildLayer == 0 || _VSMHZBBuildLayer == 2)
+        && (_VSMHZBFullFinal != 0 || (dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) != 0u);
+    return buildStatic || buildFinal;
+}
+
+// Compact only physical pages that actually need HZB rebuild for the requested slice(s).
+// On static-cached frames with no dynamic GPU-driven meshlets, this emits 0 active pages so
+// VSMBuildShadowHZB & VSMBuildShadowHZBTop dispatch (0, 1, 1) with zero wasted VRAM traffic.
+[numthreads(64, 1, 1)]
+void VSMPrepareShadowHZB(uint lane : SV_GroupIndex)
+{
+    if (lane == 0u) g_VSMHZBActiveCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint capacity = (uint)max(_VSMPrototypePhysicalPageCapacity, 0);
+    bool scanAll = ((_VSMHZBBuildLayer == 1 || _VSMHZBBuildLayer == 2) && _VSMHZBFullStatic != 0)
+        || ((_VSMHZBBuildLayer == 0 || _VSMHZBBuildLayer == 2) && _VSMHZBFullFinal != 0);
+    uint srcCount = scanAll ? capacity : min(_VSMHZBPageWorkArgs.Load(12u), capacity);
+    uint alignedCount = (srcCount + 63u) & ~63u;
+
+    for (uint i = lane; i < alignedCount; i += 64u)
+    {
+        bool active = false;
+        uint slot = 0u;
+        if (i < srcCount)
+        {
+            slot = scanAll ? i : _VSMPageWorkList[capacity + i];
+            uint2 unusedPage;
+            uint unusedDirty;
+            bool buildStatic, buildFinal;
+            active = VSMHZBSlotNeedsBuild(slot, unusedPage, unusedDirty, buildStatic, buildFinal);
+        }
+        uint waveCount = WaveActiveCountBits(active);
+        if (waveCount != 0u)
+        {
+            uint baseIdx = 0u;
+            if (WaveIsFirstLane())
+                InterlockedAdd(g_VSMHZBActiveCount, waveCount, baseIdx);
+            baseIdx = WaveReadLaneFirst(baseIdx);
+            uint rank = WavePrefixCountBits(active);
+            if (active && baseIdx + rank < capacity)
+                _VSMHZBActivePagesRW[baseIdx + rank] = slot;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u)
+    {
+        uint pages = min(g_VSMHZBActiveCount, capacity);
+        _VSMHZBBuildArgs.Store3(0u, uint3(pages * 16u, 1u, 1u));
+        _VSMHZBBuildArgs.Store3(12u, uint3(pages, 1u, 1u));
+    }
 }
 
 void VSMHZBStore(uint mip, uint3 pos, float depth)
@@ -61,15 +109,12 @@ void VSMHZBStore(uint mip, uint3 pos, float depth)
 [numthreads(16, 16, 1)]
 void VSMBuildShadowHZB(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    uint slot = _VSMHZBActivePages[group.x / 16u];
     uint2 page;
     uint dirtyFlags;
-    if (!VSMHZBPage(group.x / 16u, page, dirtyFlags)) return;
-    bool fullBuild = _VSMHZBFullBuild != 0;
-    bool buildStatic = (_VSMHZBBuildLayer == 1 || _VSMHZBBuildLayer == 2)
-        && (fullBuild || (dirtyFlags & kVSMPageDirty) != 0u);
-    bool buildFinal = (_VSMHZBBuildLayer == 0 || _VSMHZBBuildLayer == 2)
-        && (fullBuild || (dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) != 0u);
-    if (!buildStatic && !buildFinal) return;
+    bool buildStatic, buildFinal;
+    if (!VSMHZBSlotNeedsBuild(slot, page, dirtyFlags, buildStatic, buildFinal)) return;
+
     uint tile = group.x % 16u;
     uint2 origin = page * 128u + uint2(tile & 3u, tile >> 2u) * 32u;
     // ReductionCommon.ush: reverse Morton bits so every reduction reads
@@ -78,22 +123,31 @@ void VSMBuildShadowHZB(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     [unroll] for (uint bit = 0u; bit < 4u; bit++)
         pixel |= uint2((lane >> (2u * bit)) & 1u, (lane >> (2u * bit + 1u)) & 1u) << (3u - bit);
     uint2 source = origin + pixel * 2u;
-    float4 staticDepth;
-    staticDepth.x = asfloat(_VSMPhysicalPagePool.Load(int4(source, 1, 0)));
-    staticDepth.y = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 0), 1, 0)));
-    staticDepth.z = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(0, 1), 1, 0)));
-    staticDepth.w = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 1), 1, 0)));
-    // Static first, retaining four depths for the pointwise dynamic merge.
+
+    // Static-cached pages already initialized Slice 0 (Final) from Slice 1 (Static) in ClearPhysicalPages,
+    // so when only Slice 0 needs HZB rebuild we avoid reading Slice 1 altogether (-50% VRAM read bandwidth).
+    bool needStaticRead = buildStatic || (dirtyFlags & kVSMPageDirty) != 0u;
+    float4 staticDepth = 0.0f.xxxx;
+    if (needStaticRead)
+    {
+        staticDepth.x = asfloat(_VSMPhysicalPagePool.Load(int4(source, 1, 0)));
+        staticDepth.y = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 0), 1, 0)));
+        staticDepth.z = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(0, 1), 1, 0)));
+        staticDepth.w = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 1), 1, 0)));
+    }
+    // Static first, retaining four depths for the pointwise dynamic merge when needed.
     for (int slice = 1; slice >= 0; slice--)
     {
         if (slice == 1 ? !buildStatic : !buildFinal) continue;
         float4 values = staticDepth;
         if (slice == 0)
         {
-            values.x = max(values.x, asfloat(_VSMPhysicalPagePool.Load(int4(source, 0, 0))));
-            values.y = max(values.y, asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 0), 0, 0))));
-            values.z = max(values.z, asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(0, 1), 0, 0))));
-            values.w = max(values.w, asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 1), 0, 0))));
+            float4 finalDepth;
+            finalDepth.x = asfloat(_VSMPhysicalPagePool.Load(int4(source, 0, 0)));
+            finalDepth.y = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 0), 0, 0)));
+            finalDepth.z = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(0, 1), 0, 0)));
+            finalDepth.w = asfloat(_VSMPhysicalPagePool.Load(int4(source + uint2(1, 1), 0, 0)));
+            values = needStaticRead ? max(staticDepth, finalDepth) : finalDepth;
         }
         float depth = min(min(values.x, values.y), min(values.z, values.w));
         g_VSMHZBDepth[lane] = depth;
@@ -120,15 +174,11 @@ void VSMBuildShadowHZB(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 [numthreads(2, 2, 1)]
 void VSMBuildShadowHZBTop(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
 {
+    uint slot = _VSMHZBActivePages[group.x];
     uint2 page;
     uint dirtyFlags;
-    if (!VSMHZBPage(group.x, page, dirtyFlags)) return;
-    bool fullBuild = _VSMHZBFullBuild != 0;
-    bool buildStatic = (_VSMHZBBuildLayer == 1 || _VSMHZBBuildLayer == 2)
-        && (fullBuild || (dirtyFlags & kVSMPageDirty) != 0u);
-    bool buildFinal = (_VSMHZBBuildLayer == 0 || _VSMHZBBuildLayer == 2)
-        && (fullBuild || (dirtyFlags & (kVSMPageDirty | kVSMPageDynamicDirty)) != 0u);
-    if (!buildStatic && !buildFinal) return;
+    bool buildStatic, buildFinal;
+    if (!VSMHZBSlotNeedsBuild(slot, page, dirtyFlags, buildStatic, buildFinal)) return;
     uint2 source = page * 4u + tid.xy * 2u;
     for (uint slice = 0u; slice < 2u; slice++)
     {

@@ -353,10 +353,11 @@ namespace VividRP.Runtime.GPUDriven
         /// </summary>
         public float ResolveWorldPositionOffsetPadding(Material sourceMaterial)
         {
-            float padding = float.IsFinite(m_WorldPositionOffsetPadding)
+            float constantPad = float.IsFinite(m_WorldPositionOffsetPadding)
                 ? Mathf.Max(0.0f, m_WorldPositionOffsetPadding)
                 : 0.0f;
 
+            float padding = constantPad;
             string[] props = m_WorldPositionOffsetPaddingProperties;
             if (props != null && props.Length > 0)
             {
@@ -371,6 +372,7 @@ namespace VividRP.Runtime.GPUDriven
                     }
                 }
 
+                float dynamicPad = 0.0f;
                 for (int i = 0; i < m_WpoPaddingPropertyIds.Length; i++)
                 {
                     int propId = m_WpoPaddingPropertyIds[i];
@@ -388,8 +390,14 @@ namespace VividRP.Runtime.GPUDriven
                     }
 
                     if (float.IsFinite(value))
-                        padding += Mathf.Abs(value);
+                        dynamicPad += Mathf.Abs(value);
                 }
+
+                // When a shader binds dynamic WPO amplitude properties (e.g. FoliageSlab wind amplitudes),
+                // only attach the constant safety bias if at least one dynamic amplitude is non-zero.
+                // Materials with zero amplitude (e.g. static ReefPolyps using FoliageSlab) resolve to 0
+                // so VSM caches them in the static layer instead of invalidating and redrawing every frame.
+                padding = dynamicPad > 1e-5f ? (constantPad + dynamicPad) : 0.0f;
             }
 
             if (sourceMaterial != null)

@@ -1159,3 +1159,5 @@ void VSMShadowResolveUE11(uint3 id : SV_DispatchThreadID)
 #pragma kernel VSMResolveLocalShadowsAllS4 VIVID_VSM_LOCAL_SKIP_EMPTY_WRITE VIVID_VSM_PAGE_PRESSURE VIVID_SMRT_TEMPLATE_STATIC_SAMPLES_PER_RAY=4
 #pragma kernel VSMResetLocalResolveArgsCS
 #pragma kernel VSMBuildLocalResolveTilesCS
+#pragma kernel VSMSelectClearPages
+#pragma kernel VSMClearPhysicalPagesFastIndirect

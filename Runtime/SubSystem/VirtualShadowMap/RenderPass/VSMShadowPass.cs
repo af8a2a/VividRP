@@ -251,6 +251,9 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_VSMInvalidateDynamicPagesKernel = -1;
 
         private int m_VirtualShadowMapClearPhysicalPagesKernel = -1;
+        private int m_VSMSelectClearPagesKernel = -1;
+        private int m_VSMClearPhysicalPagesFastKernel = -1;
+        private static readonly int VSMPageWorkDispatchArgsId = Shader.PropertyToID("_VSMPageWorkDispatchArgs");
 
         private int m_VirtualShadowMapFinalizeDirtyPagesKernel = -1;
 
@@ -349,6 +352,12 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VirtualShadowMapClearPhysicalPagesKernel = FindKernelOrInvalid(
                 m_VirtualShadowMapPageManagementCompute,
                 VSMPrototypeClearPhysicalPagesKernelName);
+            m_VSMSelectClearPagesKernel = FindKernelOrInvalid(
+                m_VirtualShadowMapPageManagementCompute,
+                "VSMSelectClearPages");
+            m_VSMClearPhysicalPagesFastKernel = FindKernelOrInvalid(
+                m_VirtualShadowMapPageManagementCompute,
+                "VSMClearPhysicalPagesFastIndirect");
             m_VSMResetMergePagesKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMResetMergePages");
             m_VSMSelectMergePagesKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMSelectMergePages");
             m_VSMMergeStaticPagesKernel = FindKernelOrInvalid(m_VirtualShadowMapPageManagementCompute, "VSMMergeStaticPhysicalPagesIndirect");
@@ -832,6 +841,7 @@ namespace VividRP.Runtime.RenderPass.Core
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapHZB.PreviousProjections, AccessFlags.ReadWrite);
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapHZB.DeferredArgs, AccessFlags.ReadWrite);
             PassRecorder.ImportBufferForPass(this, VirtualShadowMapHZB.BuildArgs, AccessFlags.ReadWrite);
+            PassRecorder.ImportBufferForPass(this, VirtualShadowMapHZB.ActivePages, AccessFlags.ReadWrite);
             for (int i = 0; i < clipmaps.Count && m_HasUnityShadowCasters; i++)
             {
                 var drawSettings = new ShadowDrawingSettings(m_CullingResults, m_MainLightVisibleIndex);
@@ -1196,7 +1206,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             ComputeShader compute = m_VirtualShadowMapPageManagementCompute;
             VirtualShadowMapPerformanceThrottle.BeginCull(nativeCmd, cullKernel);
-            VirtualShadowMapHZB.BindCull(nativeCmd, compute, cullKernel, postHZB);
+            VirtualShadowMapHZB.BindCull(nativeCmd, compute, cullKernel, postHZB, casterLayer);
             nativeCmd.SetComputeIntParam(compute, RasterWindowPagesId,
                 VirtualShadowMapPrototypeRuntime.RasterWindowScale);
             var vsmCulling = VirtualShadowMapCullingParameters.ForCurrentFrame(casterLayer);
@@ -1764,31 +1774,57 @@ namespace VividRP.Runtime.RenderPass.Core
 
             using (new ProfilingScope(nativeCmd, VSMProfiling.Clear))
             {
-                nativeCmd.SetComputeBufferParam(
-                    m_VirtualShadowMapPageManagementCompute,
-                    m_VirtualShadowMapClearPhysicalPagesKernel,
-                    VSMPrototypePageMetadataId,
-                    pageMetadata);
-                nativeCmd.SetComputeBufferParam(
-                    m_VirtualShadowMapPageManagementCompute,
-                    m_VirtualShadowMapClearPhysicalPagesKernel,
-                    VSMPrototypePhysicalPageOwnersId,
-                    physicalPageOwners);
-                nativeCmd.SetComputeTextureParam(
-                    m_VirtualShadowMapPageManagementCompute,
-                    m_VirtualShadowMapClearPhysicalPagesKernel,
-                    VSMPhysicalPagePoolRWId,
-                    physicalPagePool);
-
                 SetVirtualShadowMapPageManagementParameters(nativeCmd);
-                nativeCmd.SetComputeBufferParam(m_VirtualShadowMapPageManagementCompute,
-                    m_VirtualShadowMapClearPhysicalPagesKernel, VSMPageWorkListId,
-                    VirtualShadowMapPrototypeRuntime.PageWorkList);
-                nativeCmd.DispatchCompute(
-                    m_VirtualShadowMapPageManagementCompute,
-                    m_VirtualShadowMapClearPhysicalPagesKernel,
-                    VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs,
-                    VirtualShadowMapPrototypeRuntime.ClearWorkArgsOffset);
+                if (m_VSMSelectClearPagesKernel >= 0 && m_VSMClearPhysicalPagesFastKernel >= 0)
+                {
+                    var shader = m_VirtualShadowMapPageManagementCompute;
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMSelectClearPagesKernel,
+                        VSMPageWorkDispatchArgsId, VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs);
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMSelectClearPagesKernel,
+                        VSMPageWorkListId, VirtualShadowMapPrototypeRuntime.PageWorkList);
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMSelectClearPagesKernel,
+                        VSMPrototypePhysicalPageOwnersId, physicalPageOwners);
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMSelectClearPagesKernel,
+                        VSMPrototypePageMetadataId, pageMetadata);
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMSelectClearPagesKernel,
+                        MergeListRWId, VirtualShadowMapPrototypeRuntime.MergePageWorkList);
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMSelectClearPagesKernel,
+                        MergeArgsRWId, VirtualShadowMapPrototypeRuntime.MergePageDispatchArgs);
+                    nativeCmd.DispatchCompute(shader, m_VSMSelectClearPagesKernel, 1, 1, 1);
+
+                    nativeCmd.SetComputeBufferParam(shader, m_VSMClearPhysicalPagesFastKernel,
+                        MergeListId, VirtualShadowMapPrototypeRuntime.MergePageWorkList);
+                    nativeCmd.SetComputeTextureParam(shader, m_VSMClearPhysicalPagesFastKernel,
+                        VSMPhysicalPagePoolRWId, physicalPagePool);
+                    nativeCmd.DispatchCompute(shader, m_VSMClearPhysicalPagesFastKernel,
+                        VirtualShadowMapPrototypeRuntime.MergePageDispatchArgs, 0);
+                }
+                else
+                {
+                    nativeCmd.SetComputeBufferParam(
+                        m_VirtualShadowMapPageManagementCompute,
+                        m_VirtualShadowMapClearPhysicalPagesKernel,
+                        VSMPrototypePageMetadataId,
+                        pageMetadata);
+                    nativeCmd.SetComputeBufferParam(
+                        m_VirtualShadowMapPageManagementCompute,
+                        m_VirtualShadowMapClearPhysicalPagesKernel,
+                        VSMPrototypePhysicalPageOwnersId,
+                        physicalPageOwners);
+                    nativeCmd.SetComputeTextureParam(
+                        m_VirtualShadowMapPageManagementCompute,
+                        m_VirtualShadowMapClearPhysicalPagesKernel,
+                        VSMPhysicalPagePoolRWId,
+                        physicalPagePool);
+                    nativeCmd.SetComputeBufferParam(m_VirtualShadowMapPageManagementCompute,
+                        m_VirtualShadowMapClearPhysicalPagesKernel, VSMPageWorkListId,
+                        VirtualShadowMapPrototypeRuntime.PageWorkList);
+                    nativeCmd.DispatchCompute(
+                        m_VirtualShadowMapPageManagementCompute,
+                        m_VirtualShadowMapClearPhysicalPagesKernel,
+                        VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs,
+                        VirtualShadowMapPrototypeRuntime.ClearWorkArgsOffset);
+                }
             }
 
             bool canDrawStaticMeshletCasters = false;
@@ -2175,7 +2211,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     0);
             }
 
-            VirtualShadowMapHZB.Commit(nativeCmd);
+            VirtualShadowMapHZB.Commit(nativeCmd, needFinalSlice: canDrawDynamicMeshletCasters);
 
             // UE PropagateMappedMips: rebuild aliases after final validity is known.
             // Finalize publishes only completed work. This dispatch overwrites

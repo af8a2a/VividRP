@@ -16,8 +16,10 @@ namespace VividRP.Runtime.VirtualShadowMap
         internal static GraphicsBuffer Deferred { get; private set; }
         internal static GraphicsBuffer DeferredArgs { get; private set; }
         internal static GraphicsBuffer BuildArgs { get; private set; }
+        internal static GraphicsBuffer ActivePages { get; private set; }
         private static RenderTexture s_Pool;
         private static bool s_Valid;
+        private static bool s_FinalSliceValid;
         private static ulong s_Generation;
         private static ComputeShader s_Compute;
         private static int s_Build, s_BuildTop, s_Prepare, s_Snapshot, s_Reset;
@@ -32,8 +34,13 @@ namespace VividRP.Runtime.VirtualShadowMap
         private static readonly int ValidId = Shader.PropertyToID("_VSMHZBHistoryValid");
         private static readonly int LayerId = Shader.PropertyToID("_VSMHZBBuildLayer");
         private static readonly int BuildArgsId = Shader.PropertyToID("_VSMHZBBuildArgs");
+        private static readonly int ActivePagesId = Shader.PropertyToID("_VSMHZBActivePages");
+        private static readonly int ActivePagesRWId = Shader.PropertyToID("_VSMHZBActivePagesRW");
         private static readonly int PageWorkArgsId = Shader.PropertyToID("_VSMHZBPageWorkArgs");
-        private static readonly int FullBuildId = Shader.PropertyToID("_VSMHZBFullBuild");
+        private static readonly int FullStaticId = Shader.PropertyToID("_VSMHZBFullStatic");
+        private static readonly int FullFinalId = Shader.PropertyToID("_VSMHZBFullFinal");
+        private static readonly int PhysicalPageCapacityId = Shader.PropertyToID("_VSMPrototypePhysicalPageCapacity");
+        private static readonly int PhysicalPagesPerRowId = Shader.PropertyToID("_VSMPrototypePhysicalPagesPerRow");
         private static readonly int OwnersId = Shader.PropertyToID("_VSMHZBOwnersRead");
         private static readonly int PoolId = Shader.PropertyToID("_VSMPhysicalPagePool");
         private static readonly int WorkListId = Shader.PropertyToID("_VSMPageWorkList");
@@ -68,11 +75,13 @@ namespace VividRP.Runtime.VirtualShadowMap
             var pool = VirtualShadowMapPrototypeRuntime.PhysicalPagePool.rt;
             int entries = VirtualShadowMapPrototypeRuntime.PageTableEntryCount;
             int projections = VirtualShadowMapPrototypeRuntime.Projections.Buffer.count;
+            int capacity = Mathf.Max(VirtualShadowMapPrototypeRuntime.PhysicalPageCapacity, 1);
             // The managed RTHandle can survive destruction/release of its native texture.
             // ImportTexture requires a live RenderTexture, not just its stale nameID.
             if (s_Pool == pool && Texture?.rt != null && Texture.rt.IsCreated()
                 && PreviousTable.count == entries
-                && PreviousProjections.count == projections) return;
+                && PreviousProjections.count == projections
+                && ActivePages != null && ActivePages.IsValid() && ActivePages.count == capacity) return;
             ReleaseResources();
             s_Pool = pool;
             var descriptor = new RenderTextureDescriptor(pool.width / 2, pool.height / 2)
@@ -95,6 +104,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             PreviousProjections = new GraphicsBuffer(GraphicsBuffer.Target.Structured, projections, VirtualShadowMapProjection.Stride) { name = "VSMHZBPreviousProjections" };
             BuildArgs = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments, 6, 4)
                 { name = "VSMHZBBuildArgs" };
+            ActivePages = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 4) { name = "VSMHZBActivePages" };
             DeferredArgs = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments, 5, 4)
                 { name = "VSMHZBDeferredArgs" };
         }
@@ -106,10 +116,11 @@ namespace VividRP.Runtime.VirtualShadowMap
             Deferred = new GraphicsBuffer(GraphicsBuffer.Target.Structured, sourceCapacity, 16) { name = "VSMHZBDeferred" };
         }
 
-        internal static void BindCull(CommandBuffer cmd, ComputeShader compute, int kernel, bool post)
+        internal static void BindCull(CommandBuffer cmd, ComputeShader compute, int kernel, bool post, int casterLayer = 0)
         {
+            bool sliceValid = casterLayer == 0 ? s_Valid : (s_Valid && s_FinalSliceValid);
             cmd.SetComputeIntParam(compute, EnabledId, Enabled ? 1 : 0);
-            cmd.SetComputeIntParam(compute, ValidId, s_Valid && s_Generation == VirtualShadowMapPrototypeRuntime.Projections.Generation ? 1 : 0);
+            cmd.SetComputeIntParam(compute, ValidId, sliceValid && s_Generation == VirtualShadowMapPrototypeRuntime.Projections.Generation ? 1 : 0);
             cmd.SetComputeTextureParam(compute, kernel, TextureId, Texture);
             cmd.SetComputeBufferParam(compute, kernel, TableId, PreviousTable);
             cmd.SetComputeBufferParam(compute, kernel, ProjectionsId, PreviousProjections);
@@ -120,7 +131,11 @@ namespace VividRP.Runtime.VirtualShadowMap
             cmd.DispatchCompute(compute, s_Reset, 1, 1, 1);
         }
 
-        internal static void InvalidateHistory() => s_Valid = false;
+        internal static void InvalidateHistory()
+        {
+            s_Valid = false;
+            s_FinalSliceValid = false;
+        }
 
         internal static void BindInvalidation(CommandBuffer cmd, ComputeShader compute, int kernel)
         {
@@ -132,17 +147,29 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         internal static void Build(CommandBuffer cmd, int slice)
         {
+            Build(cmd, slice, !s_Valid, !s_FinalSliceValid);
+        }
+
+        private static void Build(CommandBuffer cmd, int slice, bool fullStatic, bool fullFinal)
+        {
             if (!Enabled) return;
             using var scope = new ProfilingScope(cmd, BuildSampler);
             cmd.SetComputeIntParam(s_Compute, LayerId, slice);
-            cmd.SetComputeIntParam(s_Compute, FullBuildId, s_Valid ? 0 : 1);
+            cmd.SetComputeIntParam(s_Compute, FullStaticId, fullStatic ? 1 : 0);
+            cmd.SetComputeIntParam(s_Compute, FullFinalId, fullFinal ? 1 : 0);
+            cmd.SetComputeIntParam(s_Compute, PhysicalPageCapacityId, VirtualShadowMapPrototypeRuntime.PhysicalPageCapacity);
+            cmd.SetComputeIntParam(s_Compute, PhysicalPagesPerRowId, VirtualShadowMapPrototypeRuntime.PhysicalPagesPerRow);
             cmd.SetComputeBufferParam(s_Compute, s_Prepare, PageWorkArgsId, VirtualShadowMapPrototypeRuntime.PageWorkDispatchArgs);
+            cmd.SetComputeBufferParam(s_Compute, s_Prepare, WorkListId, VirtualShadowMapPrototypeRuntime.PageWorkList);
+            cmd.SetComputeBufferParam(s_Compute, s_Prepare, OwnersId, VirtualShadowMapPrototypeRuntime.PhysicalPageOwners);
+            cmd.SetComputeBufferParam(s_Compute, s_Prepare, MetadataReadId, VirtualShadowMapPrototypeRuntime.PageMetadata);
+            cmd.SetComputeBufferParam(s_Compute, s_Prepare, ActivePagesRWId, ActivePages);
             cmd.SetComputeBufferParam(s_Compute, s_Prepare, BuildArgsId, BuildArgs);
             cmd.DispatchCompute(s_Compute, s_Prepare, 1, 1, 1);
             for (int pass = 0; pass < 2; pass++)
             {
                 int kernel = pass == 0 ? s_Build : s_BuildTop;
-                cmd.SetComputeBufferParam(s_Compute, kernel, WorkListId, VirtualShadowMapPrototypeRuntime.PageWorkList);
+                cmd.SetComputeBufferParam(s_Compute, kernel, ActivePagesId, ActivePages);
                 cmd.SetComputeBufferParam(s_Compute, kernel, OwnersId, VirtualShadowMapPrototypeRuntime.PhysicalPageOwners);
                 cmd.SetComputeBufferParam(s_Compute, kernel, MetadataReadId, VirtualShadowMapPrototypeRuntime.PageMetadata);
                 if (pass == 0)
@@ -156,10 +183,20 @@ namespace VividRP.Runtime.VirtualShadowMap
         }
 
         // Called only after final merge/finalization. No CPU readback or full atlas copy.
-        internal static void Commit(CommandBuffer cmd)
+        // Slice 1 (Static HZB) is always maintained for VSMCacheInvalidation & static meshlet culling.
+        // Slice 0 (Final HZB) is only consumed by GPU-driven dynamic meshlet culling; skip building it
+        // when no dynamic meshlets exist and mark s_FinalSliceValid = false so future dynamic meshlets
+        // trigger a clean full Slice 0 rebuild before relying on it.
+        internal static void Commit(CommandBuffer cmd, bool needFinalSlice = true)
         {
-            if (!Enabled) { s_Valid = false; return; }
-            Build(cmd, 2);
+            if (!Enabled)
+            {
+                s_Valid = false;
+                s_FinalSliceValid = false;
+                return;
+            }
+            int slice = needFinalSlice ? 2 : 1;
+            Build(cmd, slice, fullStatic: !s_Valid, fullFinal: needFinalSlice && !s_FinalSliceValid);
             using var scope = new ProfilingScope(cmd, SnapshotSampler);
             cmd.SetComputeBufferParam(s_Compute, s_Snapshot, TableRWId, PreviousTable);
             cmd.SetComputeBufferParam(s_Compute, s_Snapshot, ProjectionsRWId, PreviousProjections);
@@ -169,6 +206,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             cmd.SetComputeBufferParam(s_Compute, s_Snapshot, MetadataId, VirtualShadowMapPrototypeRuntime.PageMetadata);
             cmd.DispatchCompute(s_Compute, s_Snapshot, CoreUtils.DivRoundUp(VirtualShadowMapPrototypeRuntime.PageTableEntryCount, 64), 1, 1);
             s_Valid = true;
+            s_FinalSliceValid = needFinalSlice;
             s_Generation = VirtualShadowMapPrototypeRuntime.Projections.Generation;
         }
 
@@ -180,8 +218,10 @@ namespace VividRP.Runtime.VirtualShadowMap
             Deferred?.Dispose(); Deferred = null;
             DeferredArgs?.Dispose(); DeferredArgs = null;
             BuildArgs?.Dispose(); BuildArgs = null;
+            ActivePages?.Dispose(); ActivePages = null;
             s_Pool = null;
             s_Valid = false;
+            s_FinalSliceValid = false;
         }
     }
 }

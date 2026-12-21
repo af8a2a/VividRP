@@ -3,8 +3,13 @@
 #pragma kernel FilterSdfDirectionalHits
 
 #pragma kernel ScreenProbeCompositeTracesWithScatterCS
+#pragma kernel ScreenProbeCompositeTracesWithScatterIndirectCS VIVID_SDF_ACTIVE_PROBE_INDIRECT
+#pragma kernel ScreenProbeGatherAndCompositeScreenOnlyIndirectCS VIVID_SDF_ACTIVE_PROBE_INDIRECT VIVID_SDF_FUSED_SCREEN_ONLY
 #pragma kernel ScreenProbeTemporallyAccumulateTraceRadianceCS
+#pragma kernel ScreenProbeTemporallyAccumulateTraceRadianceIndirectCS VIVID_SDF_ACTIVE_PROBE_INDIRECT
 #pragma kernel ScreenProbeFilterGatherTracesCS
+#pragma kernel ScreenProbeFilterGatherTracesIndirectCS VIVID_SDF_ACTIVE_PROBE_INDIRECT
+#pragma require wavebasic : VIVID_SDF_FUSED_SCREEN_ONLY
 #pragma kernel ScreenProbeFilterGatherLegacyTracesCS
 #pragma kernel ScreenProbePrepareAnchorCS VIVID_SDF_ANCHOR_PIXEL_HISTORY
 #pragma kernel ScreenProbePrepareAnchorNoPixelHistoryCS
@@ -273,7 +278,12 @@ uint _SdfDirectionalHasHistory;
 
 groupshared float4 SharedTraceRadiance[64];
 groupshared float4 SharedTraceMetadata[64];
+#if !defined(VIVID_SDF_FUSED_SCREEN_ONLY)
 groupshared float4 SharedTracePlane[64];
+#else
+RWTexture2D<float> _SdfProbeMovingOutput;
+groupshared float SharedMovingWaveSum[4];
+#endif
 groupshared uint SharedBinDeferred[64];
 groupshared float4 SharedTemporalGeometry;
 groupshared uint SharedTemporalHasUv;
@@ -298,11 +308,9 @@ uint _SdfDitherTraceDirections;
 uint _SdfSpatialFilterPassIndex;
 uint _SdfSpatialFilterWideMode;
 
-uint DitherSphereBin(uint2 tile, uint ray)
+uint DitherSphereBinFromContinuous(uint2 tile, uint seed, float2 continuous)
 {
-    uint seed = ProbeSeed(tile), parent;
-    float mass;
-    float2 continuous = SphereRayTexel(tile, ray, seed, parent, mass) - 0.5;
+    continuous -= 0.5;
     uint2 owner = GetScreenProbeTileCoord(tile);
     float2 threshold = _SdfHasScatterNoise != 0u
         ? _SdfScatterNoise.Load(ProbeDirectionBlueNoiseCoord(owner, (_SdfDiffuseFrame & 63u) + 31u))
@@ -313,16 +321,117 @@ uint DitherSphereBin(uint2 tile, uint ray)
     return uint(q.x + 8 * q.y);
 }
 
-[numthreads(64, 1, 1)]
-void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
+uint DitherSphereBin(uint2 tile, uint ray)
 {
+    uint seed = ProbeSeed(tile), parent;
+    float mass;
+    float2 continuous = SphereRayTexel(tile, ray, seed, parent, mass);
+    return DitherSphereBinFromContinuous(tile, seed, continuous);
+}
+
+[numthreads(64, 1, 1)]
+#if defined(VIVID_SDF_FUSED_SCREEN_ONLY)
+void ScreenProbeGatherAndCompositeScreenOnlyIndirectCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
+#elif defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+void ScreenProbeCompositeTracesWithScatterIndirectCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
+#else
+void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
+#endif
+{
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+    uint2 tile = UnpackActiveProbeTile(_SdfActiveProbeList[group.x]);
+#else
     uint2 tile = group.xy;
+#endif
     uint2 offset = DirectionalMetadataOffset(DirectionalGrid());
+#if defined(VIVID_SDF_FUSED_SCREEN_ONLY)
+    const uint rayCount = 64u;
+    uint guideCode = _SdfDirectionalGuideEnabled != 0u
+        ? uint(round(_SdfDirectionalGuide.Load(int3(ProbeTraceAddress(tile, bin), 0)).x)) : bin;
+    SharedBinDeferred[bin] = (_SdfDirectionalGuideEnabled != 0u && guideCode == SphereRayDeferred) ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    float4 sample = 0.0;
+    float4 metadata = float4(SphereRayCulled, 0.0, 0.0, 0.0);
+    float movingContribution = 0.0;
+    if (_SdfDirectionalGuideEnabled == 0u || guideCode < SphereRayDeferred)
+    {
+        uint seed = ProbeSeed(tile);
+        uint rayBin = bin;
+        float inverseRelativePdf = 1.0;
+        float2 continuous = SphereRayTexel(tile, bin, seed, rayBin, inverseRelativePdf);
+        float3 direction = ProbeSphereDirection(continuous / 8.0);
+        sample = float4(0.0, 0.0, 0.0, -1.0);
+        if (_SdfDiffuseUseScreenRays != 0u)
+        {
+            uint2 packedRay = _SdfScreenRaysCompact.Load(int3(ProbeTraceAddress(tile, bin), 0));
+            FProbeRayDistance screen = DecodeProbeRayDistance(packedRay.y);
+            if (screen.bHit)
+            {
+                float3 radiance = UnpackFromR11G11B10f(packedRay.x) / VividGetPreExposure();
+                sample = float4(clamp(radiance, 0.0, 65000.0), clamp(screen.HitDistance, 1e-3, 65000.0));
+                if (screen.bMoving)
+                    movingContribution = inverseRelativePdf;
+            }
+        }
+        uint targetBin = rayBin;
+        if (_SdfDitherTraceDirections != 0u)
+        {
+            uint ditheredBin = DitherSphereBinFromContinuous(tile, seed, continuous);
+            if (SharedBinDeferred[ditheredBin] == 0u)
+                targetBin = ditheredBin;
+        }
+        metadata = float4(targetBin, inverseRelativePdf, VividEncodeSurfaceSummaryNormal(direction));
+        if (_SdfProbeMaxRayIntensity > 0.0)
+        {
+            float peak = Max3(sample.r, sample.g, sample.b) * inverseRelativePdf * VividGetPreExposure();
+            float softKnee = 0.35 * _SdfProbeMaxRayIntensity;
+            if (peak > softKnee)
+            {
+                float excess = peak - softKnee;
+                float headroom = max(_SdfProbeMaxRayIntensity - softKnee, 1e-4);
+                float compressed = softKnee + headroom * (excess / (excess + headroom));
+                sample.rgb *= compressed / max(peak, 1e-8);
+            }
+        }
+    }
+    SharedTraceRadiance[bin] = sample;
+    SharedTraceMetadata[bin] = metadata;
+
+    uint waveSize = WaveGetLaneCount();
+    uint waveId = bin / waveSize;
+    uint waveCount = (64u + waveSize - 1u) / waveSize;
+    float waveMoving = WaveActiveSum(movingContribution);
+    if (WaveIsFirstLane())
+        SharedMovingWaveSum[waveId] = waveMoving;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (bin == 0u)
+    {
+        float totalMoving = 0.0;
+        [loop]
+        for (uint w = 0u; w < waveCount; ++w)
+            totalMoving += SharedMovingWaveSum[w];
+        _SdfProbeMovingOutput[tile] = saturate(totalMoving * (1.0 / 64.0));
+    }
+#else
     float4 geometry = _SdfDiffuseGeometry[tile];
+    if (geometry.w < 0.0)
+    {
+        if (bin < DirectionalGatherBinCount)
+        {
+            uint2 output = DirectionalGatherAddress(tile, bin);
+            _SdfDirectionalCompositeOutput[output] = 0.0;
+            _SdfDirectionalCompositeOutput[output + offset] = 0.0;
+            if (_SdfScreenProbeFullSphere == 0u)
+                _SdfDirectionalCompositeOutput[output + 2u * offset] = 0.0;
+        }
+        return;
+    }
     uint rayCount = ProbeRayCount();
     uint guideCode = (_SdfScreenProbeFullSphere != 0u && _SdfDirectionalGuideEnabled != 0u && bin < rayCount)
         ? uint(round(_SdfDirectionalGuide.Load(int3(ProbeTraceAddress(tile, bin), 0)).x)) : bin;
-    SharedBinDeferred[bin] = (geometry.w >= 0.0 && _SdfScreenProbeFullSphere != 0u && _SdfDirectionalGuideEnabled != 0u
+    SharedBinDeferred[bin] = (_SdfScreenProbeFullSphere != 0u && _SdfDirectionalGuideEnabled != 0u
         && guideCode == SphereRayDeferred) ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
 
@@ -331,15 +440,17 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
         float4 sample = 0.0;
         float4 metadata = float4(SphereRayCulled, 0.0, 0.0, 0.0);
         float4 plane = 0.0;
-        if (geometry.w >= 0.0 && (_SdfScreenProbeFullSphere == 0u || _SdfDirectionalGuideEnabled == 0u || guideCode < SphereRayDeferred))
+        if (_SdfScreenProbeFullSphere == 0u || _SdfDirectionalGuideEnabled == 0u || guideCode < SphereRayDeferred)
         {
             uint2 address = DirectionalAddress(tile, bin);
             sample = _SdfDirectionalRays.Load(int3(address, 0));
             metadata = _SdfDirectionalRays.Load(int3(address + offset, 0));
-            plane = _SdfDirectionalRays.Load(int3(address + 2u * offset, 0));
-            float3 direction = VividDecodeSurfaceSummaryNormal(metadata.zw);
             if (_SdfScreenProbeFullSphere == 0u)
+            {
+                plane = _SdfDirectionalRays.Load(int3(address + 2u * offset, 0));
+                float3 direction = VividDecodeSurfaceSummaryNormal(metadata.zw);
                 metadata.x = DirectionalGatherBin(direction, GetLocalFrame(UnpackProbeNormal(geometry.w)));
+            }
             else if (_SdfDitherTraceDirections != 0u)
             {
                 uint ditheredBin = DitherSphereBin(tile, bin);
@@ -362,12 +473,14 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
         }
         SharedTraceRadiance[bin] = sample;
         SharedTraceMetadata[bin] = metadata;
-        SharedTracePlane[bin] = plane;
+        if (_SdfScreenProbeFullSphere == 0u)
+            SharedTracePlane[bin] = plane;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (bin >= DirectionalGatherBinCount)
         return;
+#endif
 
     // The tracing stage has already selected one winner per ray. Scatter its
     // cosine mass to the gather chart and reduce in ray order at each bin.
@@ -375,11 +488,13 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
     float drawWeight = 0.0;
     float coveredWeight = 0.0;
     float4 hit = 0.0;
+#if !defined(VIVID_SDF_FUSED_SCREEN_ONLY)
     float4 hitPlane = 0.0;
     float3 firstEndpoint = 0.0;
     float3 firstNormal = 0.0;
     float4 firstPlane = 0.0;
     bool planeConsistent = true;
+#endif
     [loop]
     for (uint ray = 0u; ray < rayCount; ++ray)
     {
@@ -392,28 +507,36 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
             continue;
         radiance += sample.rgb * metadata.y;
         coveredWeight += metadata.y;
-        float4 plane = SharedTracePlane[ray];
-        if (sample.a > 0.0 && plane.w > 0.0)
+#if !defined(VIVID_SDF_FUSED_SCREEN_ONLY)
+        float4 plane = 0.0;
+        if (_SdfScreenProbeFullSphere == 0u)
         {
-            float3 endpoint = sample.a * VividDecodeSurfaceSummaryNormal(metadata.zw);
-            float3 normal = VividDecodeSurfaceSummaryNormal(plane.xy);
-            if (dot(firstNormal, firstNormal) > 0.5)
-                planeConsistent = planeConsistent && SameDirectionalHitPlane(firstPlane, plane) && dot(firstNormal, normal) > 0.97
-                    && max(abs(dot(endpoint - firstEndpoint, firstNormal)), abs(dot(endpoint - firstEndpoint, normal)))
-                        < clamp(0.01 * sample.a, 0.025, 0.08);
-            else
+            plane = SharedTracePlane[ray];
+            if (sample.a > 0.0 && plane.w > 0.0)
             {
-                firstEndpoint = endpoint;
-                firstNormal = normal;
-                firstPlane = plane;
+                float3 endpoint = sample.a * VividDecodeSurfaceSummaryNormal(metadata.zw);
+                float3 normal = VividDecodeSurfaceSummaryNormal(plane.xy);
+                if (dot(firstNormal, firstNormal) > 0.5)
+                    planeConsistent = planeConsistent && SameDirectionalHitPlane(firstPlane, plane) && dot(firstNormal, normal) > 0.97
+                        && max(abs(dot(endpoint - firstEndpoint, firstNormal)), abs(dot(endpoint - firstEndpoint, normal)))
+                            < clamp(0.01 * sample.a, 0.025, 0.08);
+                else
+                {
+                    firstEndpoint = endpoint;
+                    firstNormal = normal;
+                    firstPlane = plane;
+                }
             }
+            else
+                planeConsistent = false;
         }
-        else
-            planeConsistent = false;
+#endif
         if (hit.x == 0.0 || (sample.a > 0.0 && (hit.x < 0.0 || sample.a < hit.x)))
         {
             hit = float4(sample.a, 0.0, metadata.zw);
+#if !defined(VIVID_SDF_FUSED_SCREEN_ONLY)
             hitPlane = plane;
+#endif
         }
     }
     hit.y = drawWeight;
@@ -422,13 +545,21 @@ void ScreenProbeCompositeTracesWithScatterCS(uint3 group : SV_GroupID, uint bin 
     {
         _SdfDirectionalCompositeOutput[output] = float4(0.0, 0.0, 0.0, -1.0);
         _SdfDirectionalCompositeOutput[output + offset] = float4(0.0, -1.0, 0.0, 0.0);
-        _SdfDirectionalCompositeOutput[output + 2u * offset] = 0.0;
+#if !defined(VIVID_SDF_FUSED_SCREEN_ONLY)
+        if (_SdfScreenProbeFullSphere == 0u)
+            _SdfDirectionalCompositeOutput[output + 2u * offset] = 0.0;
+#endif
         return;
     }
     _SdfDirectionalCompositeOutput[output] = float4(radiance / max(coveredWeight, 1e-5), coveredWeight);
     _SdfDirectionalCompositeOutput[output + offset] = hit;
-    hitPlane.w *= planeConsistent ? 1.0 : 0.0;
-    _SdfDirectionalCompositeOutput[output + 2u * offset] = hitPlane;
+#if !defined(VIVID_SDF_FUSED_SCREEN_ONLY)
+    if (_SdfScreenProbeFullSphere == 0u)
+    {
+        hitPlane.w *= planeConsistent ? 1.0 : 0.0;
+        _SdfDirectionalCompositeOutput[output + 2u * offset] = hitPlane;
+    }
+#endif
 }
 
 float ProbeTraceHitWeight(float4 center, float4 other, float3 delta)
@@ -663,9 +794,17 @@ float DecodeSpatialFilterHitDistance(float SignedDistance)
 }
 
 [numthreads(64, 1, 1)]
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+void ScreenProbeTemporallyAccumulateTraceRadianceIndirectCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
+#else
 void ScreenProbeTemporallyAccumulateTraceRadianceCS(uint3 group : SV_GroupID, uint bin : SV_GroupIndex)
+#endif
 {
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+    uint2 tile = UnpackActiveProbeTile(_SdfActiveProbeList[group.x]);
+#else
     uint2 tile = group.xy;
+#endif
     uint2 grid = DirectionalGrid();
     if (bin == 0u)
     {
@@ -949,7 +1088,11 @@ void GatherNeighborRadiancePreloaded(
 }
 
 [numthreads(8, 8, 1)]
-void ScreenProbeFilterGatherTracesCS(uint3 DispatchThreadId : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+void ScreenProbeFilterGatherTracesIndirectCS(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#else
+void ScreenProbeFilterGatherTracesCS(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#endif
 {
     static const int2 AllOffsets[12] =
     {
@@ -958,11 +1101,15 @@ void ScreenProbeFilterGatherTracesCS(uint3 DispatchThreadId : SV_DispatchThreadI
         int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)
     };
 
-    uint2 ScreenProbeAtlasCoord = DispatchThreadId.xy / 8u;
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+    uint2 ScreenProbeAtlasCoord = UnpackActiveProbeTile(_SdfActiveProbeList[group.x]);
+#else
+    uint2 ScreenProbeAtlasCoord = group.xy;
+#endif
     uint2 ScreenProbeViewSize = DirectionalGrid();
-    uint2 ProbeTexelCoord = DispatchThreadId.xy - ScreenProbeAtlasCoord * 8u;
+    uint2 ProbeTexelCoord = gtid.xy;
     uint ProbeTexelIndex = ProbeTexelCoord.x + ProbeTexelCoord.y * 8u;
-    uint2 Address = DispatchThreadId.xy;
+    uint2 Address = ScreenProbeAtlasCoord * 8u + ProbeTexelCoord;
     uint2 MetadataOffset = DirectionalMetadataOffset(ScreenProbeViewSize);
     uint StateFrameIndexMod64 = _SdfDiffuseFrame & 63u;
 

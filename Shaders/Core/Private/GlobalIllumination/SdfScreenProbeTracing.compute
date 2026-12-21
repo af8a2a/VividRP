@@ -23,6 +23,8 @@
 #pragma kernel CaptureScreenProbeSceneColor VIVID_CAPTURE_SCENE_COLOR
 #pragma kernel TraceLumenScreenRays VIVID_LUMEN_SCREEN
 #pragma kernel TraceLumenScreenRaysWithSdf VIVID_LUMEN_SCREEN VIVID_SDF_RECEIVER
+#pragma kernel TraceLumenScreenRaysIndirect VIVID_LUMEN_SCREEN VIVID_SDF_ACTIVE_PROBE_INDIRECT
+#pragma kernel TraceLumenScreenRaysWithSdfIndirect VIVID_LUMEN_SCREEN VIVID_SDF_RECEIVER VIVID_SDF_ACTIVE_PROBE_INDIRECT
 #pragma require wavebasic waveballot : VIVID_LUMEN_SCREEN
 #pragma kernel TraceDiffuseScreenRays
 #pragma kernel TraceReceiverDiffuseScreenRays VIVID_SDF_RECEIVER
@@ -130,39 +132,6 @@ void BuildMeshSdfCardGridCS(uint3 cell : SV_DispatchThreadID)
     _MeshSdfCardGridWrite[offset] = count;
 }
 #endif
-
-uint EncodeProbeRayDistance(float HitDistance, bool bHit, bool bMoving, bool bReachedRadianceCache)
-{
-    HitDistance = max(HitDistance, 0.0f);
-
-    uint EncodedRay = 0;
-
-    // Encode extra data in sign bit and in the least important bits of mantissa
-    EncodedRay = asuint(HitDistance) & 0x7FFFFFFC;
-    EncodedRay |= bHit ? (1 << 0) : 0;
-    EncodedRay |= bMoving ? (1 << 1) : 0;
-    EncodedRay |= bReachedRadianceCache ? (1 << 31) : 0;
-
-    return EncodedRay;
-}
-
-struct FProbeRayDistance
-{
-    float HitDistance;
-    bool bHit;
-    bool bMoving;
-    bool bReachedRadianceCache;
-};
-
-FProbeRayDistance DecodeProbeRayDistance(uint Encoded)
-{
-    FProbeRayDistance ProbeRayDistance;
-    ProbeRayDistance.bHit = (Encoded & (1 << 0)) != 0;
-    ProbeRayDistance.bMoving = (Encoded & (1 << 1)) != 0;
-    ProbeRayDistance.bReachedRadianceCache = (Encoded & (1 << 31)) != 0;
-    ProbeRayDistance.HitDistance = asfloat(Encoded & 0x7FFFFFFC);
-    return ProbeRayDistance;
-}
 
 uint _SdfLumenScreenTrace;
 uint _SdfScreenPreviousRadianceValid;
@@ -299,8 +268,11 @@ void StoreDirectionalRay(uint2 tile, uint ray, uint bin, float inverseRelativePd
     _SdfDiffuseProbes[address] = float4(clamp(radiance, 0.0, 65000.0), hit);
     _SdfDiffuseProbes[address + DirectionalMetadataOffset(DirectionalGrid())] =
         float4(bin, inverseRelativePdf, VividEncodeSurfaceSummaryNormal(direction));
-    _SdfDiffuseProbes[address + 2u * DirectionalMetadataOffset(DirectionalGrid())] = hit > 0.0
-        ? PackDirectionalHitPlane(hitNormal, hitInstance) : 0.0;
+    if (_SdfScreenProbeFullSphere == 0u)
+    {
+        _SdfDiffuseProbes[address + 2u * DirectionalMetadataOffset(DirectionalGrid())] = hit > 0.0
+            ? PackDirectionalHitPlane(hitNormal, hitInstance) : 0.0;
+    }
 }
 
 void StoreTraceSample(uint2 tile, uint ray, uint state, float distance, float3 radiance,
@@ -783,12 +755,21 @@ ProbeRaySample TraceProbeRay(uint2 tile, uint ray, uint seed, uint2 screenSize,
     bool reachedRadianceCache = false;
     if (_SdfDiffuseUseScreenRays != 0u)
     {
-        float4 screenHit = _SdfScreenRays.Load(int3(ProbeTraceAddress(tile, ray), 0));
-        FProbeRayDistance screen = DecodeProbeRayDistance(asuint(screenHit.a));
+        uint2 rayAddress = ProbeTraceAddress(tile, ray);
+        float4 screenHit = 0.0;
+        FProbeRayDistance screen = (FProbeRayDistance)0;
         if (_SdfLumenScreenTrace != 0u)
         {
+            uint2 packedRay = _SdfScreenRaysCompact.Load(int3(rayAddress, 0));
+            screen = DecodeProbeRayDistance(packedRay.y);
             screenDistance = screen.HitDistance;
             reachedRadianceCache = screen.bReachedRadianceCache;
+            if (screen.bHit)
+                screenHit.rgb = UnpackFromR11G11B10f(packedRay.x) / VividGetPreExposure();
+        }
+        else
+        {
+            screenHit = _SdfScreenRays.Load(int3(rayAddress, 0));
         }
         if (_SdfLumenScreenTrace != 0u ? screen.bHit : screenHit.a > 0.0)
         {
@@ -1190,9 +1171,10 @@ FProbeRayDistance LoadCompactScreenRay(uint2 tile, uint ray, out float3 radiance
     radiance = 0.0;
     if (_SdfDiffuseUseScreenRays != 0u)
     {
-        float4 payload = _SdfScreenRays.Load(int3(ProbeTraceAddress(tile, ray), 0));
-        screen = DecodeProbeRayDistance(asuint(payload.a));
-        radiance = payload.rgb;
+        uint2 payload = _SdfScreenRaysCompact.Load(int3(ProbeTraceAddress(tile, ray), 0));
+        screen = DecodeProbeRayDistance(payload.y);
+        if (screen.bHit)
+            radiance = UnpackFromR11G11B10f(payload.x) / VividGetPreExposure();
     }
     return screen;
 }
@@ -2029,18 +2011,32 @@ groupshared float3x3 SharedLumenProbeBasis;
 
 // LumenScreenProbeTracing.usf, ScreenProbeTraceScreenTexturesCS, desktop opaque path.
 [numthreads(8, 8, 1)]
-#if defined(VIVID_SDF_RECEIVER)
-void TraceLumenScreenRaysWithSdf(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+    #if defined(VIVID_SDF_RECEIVER)
+void TraceLumenScreenRaysWithSdfIndirect(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+    #else
+void TraceLumenScreenRaysIndirect(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+    #endif
 #else
-void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+    #if defined(VIVID_SDF_RECEIVER)
+void TraceLumenScreenRaysWithSdf(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+    #else
+void TraceLumenScreenRays(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+    #endif
 #endif
 {
-    uint2 tile = id.xy / 8u;
-    uint ray = (id.x & 7u) + (id.y & 7u) * 8u;
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+    uint2 tile = UnpackActiveProbeTile(_SdfActiveProbeList[group.x]);
+#else
+    uint2 tile = group.xy;
+#endif
+    uint2 texelCoord = tile * 8u + gtid.xy;
+    uint ray = gtid.x + gtid.y * 8u;
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
     uint2 grid = ProbeGridSize(size);
+#if !defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
     if (tile.x >= grid.x || tile.y >= ProbeAtlasHeight(grid)) return;
-    _SdfScreenRaysOutput[id.xy] = 0.0;
+#endif
 
     float maxDistance = max(_SdfDiffuseMaxDistance, _SdfFarTraceDistance);
     if (lane == 0u)
@@ -2091,8 +2087,11 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIn
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (SharedLumenProbeValid == 0u) return;
-    if (IsSphereRayCulled(tile, ray)) return;
+    if (SharedLumenProbeValid == 0u || IsSphereRayCulled(tile, ray))
+    {
+        _SdfScreenRaysCompactOutput[texelCoord] = uint2(0u, 0u);
+        return;
+    }
 
     float3 position = SharedLumenProbePosition;
     float3 origin = SharedLumenProbeOrigin;
@@ -2116,7 +2115,7 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIn
     float hitDistance = min(distance(position, hitPosition) + (!hit && !uncertain ? 0.02 : 0.0), maxDistance);
 
     bool moving = false;
-    float3 lighting = 0.0;
+    uint packedLighting = 0u;
     if (hit)
     {
         float2 ndc = (hitUVz.xy - 0.5) / ScreenNdcToUvScale();
@@ -2134,7 +2133,7 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIn
             prevNdc.z = hitUVz.z - VividDecodeMotionDeviceZ(encoded);
         }
         float vignette = min(HitVignette(ndc), HitVignette(prevNdc.xy));
-        float2 noiseUV = id.xy + 0.5f + (_SdfDiffuseFrame & 63u) * (float2(47, 17) * 0.695f);
+        float2 noiseUV = texelCoord + 0.5f + (_SdfDiffuseFrame & 63u) * (float2(47, 17) * 0.695f);
         float noise = frac(52.9829189f * frac(dot(noiseUV, float2(0.06711056f, 0.00583715f))));
         hit = vignette >= noise;
         if (hit)
@@ -2147,9 +2146,9 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIn
                 float3 color = _SdfScreenPreviousRadiance.SampleLevel(sampler_PointClamp, clamp(prevUV, edge, 1.0 - edge), 0).rgb;
                 float exposure = VividGetPreExposure();
                 color = -min(-color, 0.0) * (exposure / history.y);
-                // Lumen QuantizeFloatColor, followed by the default R11G11B10 trace target conversion.
+                // Lumen QuantizeFloatColor, stored directly in RG32_UInt (pre-exposed R11G11B10F + encoded distance).
                 float3 error = asfloat(asuint(color * float3(1.0/64, 1.0/64, 1.0/32)) & ~0x007fffffu);
-                lighting = UnpackFromR11G11B10f(PackToR11G11B10f(color + error * noise)) / exposure;
+                packedLighting = PackToR11G11B10f(color + error * noise);
                 float hitSpeed = hitHasObjectVelocity
                     ? distance(hitPosition, ComputeWorldSpacePosition(prevUV, prevNdc.z, _SdfScreenPreviousInverseVP))
                     : 0.0;
@@ -2157,7 +2156,7 @@ void TraceLumenScreenRays(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIn
             }
         }
     }
-    _SdfScreenRaysOutput[id.xy] = float4(lighting, asfloat(EncodeProbeRayDistance(hitDistance, hit, moving,
-        level < WorldClipmaps && hitDistance >= traceDistance)));
+    _SdfScreenRaysCompactOutput[texelCoord] = uint2(packedLighting, EncodeProbeRayDistance(hitDistance, hit, moving,
+        level < WorldClipmaps && hitDistance >= traceDistance));
 }
 #endif

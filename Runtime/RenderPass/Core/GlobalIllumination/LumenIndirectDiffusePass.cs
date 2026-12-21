@@ -467,6 +467,11 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int JitterDeltaId = Shader.PropertyToID("_SdfScreenJitterDelta");
         private static readonly int ScreenRaysId = Shader.PropertyToID("_SdfScreenRays");
         private static readonly int ScreenRaysOutputId = Shader.PropertyToID("_SdfScreenRaysOutput");
+        private static readonly int ScreenRaysCompactId = Shader.PropertyToID("_SdfScreenRaysCompact");
+        private static readonly int ScreenRaysCompactOutputId = Shader.PropertyToID("_SdfScreenRaysCompactOutput");
+        private static readonly int ActiveProbeListId = Shader.PropertyToID("_SdfActiveProbeList");
+        private static readonly int ActiveProbeListRWId = Shader.PropertyToID("_SdfActiveProbeListRW");
+        private static readonly int ActiveProbeArgsRWId = Shader.PropertyToID("_SdfActiveProbeArgsRW");
         private static readonly int UseScreenRaysId = Shader.PropertyToID("_SdfDiffuseUseScreenRays");
         private static readonly int TraceSourcesId = Shader.PropertyToID("_SdfDiffuseTraceSources");
         private static readonly int RayDiagnosticsId = Shader.PropertyToID("_SdfDiffuseRayDiagnostics");
@@ -942,6 +947,16 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_WorldRawRadiance;
         [RenderGraphResource(Name = "Screen Ray Samples", Access = AccessFlags.ReadWrite)]
         private RenderGraphTexture m_ScreenRays = CreateOutput("Diffuse GI Screen Rays", ProbeFormat);
+        [RenderGraphResource(Name = "Screen Rays Compact Dummy", Access = AccessFlags.ReadWrite)]
+        [TransientResource]
+        private readonly RenderGraphTexture m_CompactScreenRaysDummy = CreateScratch("Screen Rays Compact Dummy", GraphicsFormat.R32G32_UInt);
+        [RenderGraphResource(Name = "Active Screen Probe List", Access = AccessFlags.ReadWrite)]
+        [TransientResource]
+        private readonly RenderGraphBuffer m_ActiveProbeList = RenderGraphBuffer.CreateStructured("Active Screen Probe List", sizeof(uint));
+        [RenderGraphResource(Name = "Active Screen Probe Dispatch Arguments", Access = AccessFlags.ReadWrite)]
+        [TransientResource]
+        private readonly RenderGraphBuffer m_ActiveProbeArgs = RenderGraphBuffer.CreateStructured("Active Screen Probe Dispatch Arguments", 4, sizeof(uint),
+            GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments);
         private VividMeshSdfGpuScene m_Scene;
         private ComputeShader m_TraceCompute;
         private ComputeShader m_GatherCompute;
@@ -998,6 +1013,19 @@ namespace VividRP.Runtime.RenderPass.Core
         private Vector4 m_ProbeCameraPosition;
         private GraphicsBuffer m_PreExposure;
         private int m_SphereGuideKernel = -1;
+        private int m_SphereGuideIndirectKernel = -1;
+        private int m_ResetActiveProbesKernel = -1;
+        private int m_CompactActiveProbesKernel = -1;
+        private int m_FinalizeAdaptivePlacementKernel = -1;
+        private int m_LumenTraceIndirectKernel = -1;
+        private int m_LumenReceiverIndirectKernel = -1;
+        private int m_DirectionalCompositeIndirectKernel = -1;
+        private int m_FusedScreenOnlyCompositeIndirectKernel = -1;
+        private int m_DirectionalTemporalIndirectKernel = -1;
+        private int m_LumenDirectionalFilterIndirectKernel = -1;
+        private bool m_ActiveProbeIndirectSupported;
+        private bool m_UseActiveProbeIndirect;
+        private bool m_FusedScreenOnlyComposite;
         private CameraHistoryTexture m_RestirHistory;
         private CameraHistoryTexture m_RestirVarianceHistory;
         private CameraHistoryTexture m_PixelHistory, m_PixelGeometryHistory, m_PixelNormalHistory, m_PixelDepthHistory, m_PreExposureHistory;
@@ -1311,6 +1339,14 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_CompactPlacementKernels[2] = m_GatherCompute.FindKernel("PrefixAdaptiveRows");
                 m_CompactPlacementKernels[3] = m_GatherCompute.FindKernel("PrefixAdaptiveAtlas");
                 m_CompactPlacementKernels[4] = m_GatherCompute.FindKernel("WriteAdaptiveAtlas");
+                if (HasKernel(m_GatherCompute, "ResetActiveProbesCS")
+                    && HasKernel(m_GatherCompute, "CompactAdaptiveAndActiveProbesCS")
+                    && HasKernel(m_GatherCompute, "FinalizeAdaptivePlacementCS"))
+                {
+                    m_ResetActiveProbesKernel = m_GatherCompute.FindKernel("ResetActiveProbesCS");
+                    m_CompactActiveProbesKernel = m_GatherCompute.FindKernel("CompactAdaptiveAndActiveProbesCS");
+                    m_FinalizeAdaptivePlacementKernel = m_GatherCompute.FindKernel("FinalizeAdaptivePlacementCS");
+                }
             }
             if (SystemInfo.IsFormatSupported(GraphicsFormat.R16_SFloat, GraphicsFormatUsage.LoadStore | GraphicsFormatUsage.Sample)
                 && HasKernel(m_GatherCompute, "FilterSdfDiffuseAtrous") && HasKernel(m_GatherCompute, "FilterSdfDiffuseAtrousFinal"))
@@ -1324,6 +1360,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_HitFilterKernel = m_FilterCompute.FindKernel("FilterSdfDirectionalHits");
             if (HasKernel(m_ImportanceSamplingCompute, "PrepareSphereDirectionalGuide"))
                 m_SphereGuideKernel = m_ImportanceSamplingCompute.FindKernel("PrepareSphereDirectionalGuide");
+            if (HasKernel(m_ImportanceSamplingCompute, "PrepareSphereDirectionalGuideIndirect"))
+                m_SphereGuideIndirectKernel = m_ImportanceSamplingCompute.FindKernel("PrepareSphereDirectionalGuideIndirect");
             if (HasKernel(m_ImportanceSamplingCompute, "PrepareSdfDirectionalGuide"))
                 m_DirectionalGuideKernel = m_ImportanceSamplingCompute.FindKernel("PrepareSdfDirectionalGuide");
             if (HasKernel(m_FilterCompute, "ScreenProbeCompositeTracesWithScatterCS")
@@ -1339,9 +1377,17 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_DirectionalResolveKernel = m_GatherCompute.FindKernel("ScreenProbeIntegrateCS");
                 if (HasKernel(m_GatherCompute, "ScreenProbeIntegrateFastCS"))
                     m_DirectionalResolveFastKernel = m_GatherCompute.FindKernel("ScreenProbeIntegrateFastCS");
+                if (HasKernel(m_FilterCompute, "ScreenProbeCompositeTracesWithScatterIndirectCS"))
+                    m_DirectionalCompositeIndirectKernel = m_FilterCompute.FindKernel("ScreenProbeCompositeTracesWithScatterIndirectCS");
+                if (HasKernel(m_FilterCompute, "ScreenProbeGatherAndCompositeScreenOnlyIndirectCS"))
+                    m_FusedScreenOnlyCompositeIndirectKernel = m_FilterCompute.FindKernel("ScreenProbeGatherAndCompositeScreenOnlyIndirectCS");
+                if (HasKernel(m_FilterCompute, "ScreenProbeTemporallyAccumulateTraceRadianceIndirectCS"))
+                    m_DirectionalTemporalIndirectKernel = m_FilterCompute.FindKernel("ScreenProbeTemporallyAccumulateTraceRadianceIndirectCS");
             }
             if (HasKernel(m_FilterCompute, "ScreenProbeFilterGatherTracesCS"))
                 m_LumenDirectionalFilterKernel = m_FilterCompute.FindKernel("ScreenProbeFilterGatherTracesCS");
+            if (HasKernel(m_FilterCompute, "ScreenProbeFilterGatherTracesIndirectCS"))
+                m_LumenDirectionalFilterIndirectKernel = m_FilterCompute.FindKernel("ScreenProbeFilterGatherTracesIndirectCS");
             if (HasKernel(m_FilterCompute, "ScreenProbePrepareAnchorCS"))
                 m_PrepareAnchorKernel = m_FilterCompute.FindKernel("ScreenProbePrepareAnchorCS");
             if (HasKernel(m_FilterCompute, "ScreenProbePrepareAnchorNoPixelHistoryCS"))
@@ -1374,6 +1420,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 && HasKernel(m_TraceCompute, "TraceDiffuseScreenRays") && HasKernel(m_TraceCompute, "GatherScreenDiffuseProbes"))
             {
                 if (SystemInfo.IsFormatSupported(GraphicsFormat.R16_SFloat, GraphicsFormatUsage.LoadStore | GraphicsFormatUsage.Sample)
+                    && SystemInfo.IsFormatSupported(GraphicsFormat.R32G32_UInt, GraphicsFormatUsage.LoadStore)
                     && HasKernel(m_TraceCompute, "TraceLumenScreenRaysWithSdf") && HasKernel(m_TraceCompute, "TraceLumenScreenRays")
                     && HasKernel(m_TraceCompute, "BuildScreenProbeClosestHZB") && HasKernel(m_TraceCompute, "CaptureScreenProbeSceneColor"))
                 {
@@ -1381,12 +1428,24 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_ClosestHzbKernel = m_TraceCompute.FindKernel("BuildScreenProbeClosestHZB");
                     m_LumenTraceKernel = m_TraceCompute.FindKernel("TraceLumenScreenRays");
                     m_SceneColorKernel = m_TraceCompute.FindKernel("CaptureScreenProbeSceneColor");
+                    if (HasKernel(m_TraceCompute, "TraceLumenScreenRaysIndirect")
+                        && HasKernel(m_TraceCompute, "TraceLumenScreenRaysWithSdfIndirect"))
+                    {
+                        m_LumenTraceIndirectKernel = m_TraceCompute.FindKernel("TraceLumenScreenRaysIndirect");
+                        m_LumenReceiverIndirectKernel = m_TraceCompute.FindKernel("TraceLumenScreenRaysWithSdfIndirect");
+                    }
                 }
                 m_ScreenTraceKernel = m_TraceCompute.FindKernel("TraceDiffuseScreenRays");
                 if (HasKernel(m_TraceCompute, "TraceReceiverDiffuseScreenRays"))
                     m_ScreenReceiverTraceKernel = m_TraceCompute.FindKernel("TraceReceiverDiffuseScreenRays");
                 m_ScreenGatherKernel = m_TraceCompute.FindKernel("GatherScreenDiffuseProbes");
             }
+            m_ActiveProbeIndirectSupported = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12
+                && m_ResetActiveProbesKernel >= 0 && m_CompactActiveProbesKernel >= 0 && m_FinalizeAdaptivePlacementKernel >= 0
+                && m_SphereGuideIndirectKernel >= 0
+                && m_LumenTraceIndirectKernel >= 0 && m_LumenReceiverIndirectKernel >= 0
+                && m_DirectionalCompositeIndirectKernel >= 0 && m_DirectionalTemporalIndirectKernel >= 0
+                && m_LumenDirectionalFilterIndirectKernel >= 0;
             m_CompactTraceSupported = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12
                 && FindCompactKernels();
             m_FeedbackTraceKernels[0] = FindOptionalKernel("TraceSdfDiffuseCachedProbesFeedback");
@@ -1454,6 +1513,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RestirHistory = m_RestirVarianceHistory = null;
             m_PixelHistory = m_PixelGeometryHistory = m_PixelNormalHistory = m_PixelDepthHistory = m_PreExposureHistory = null;
             m_CompactDiffuseHistory = m_CompactRoughSpecular = m_CompactPixelNormal = m_BypassDiffuseOutput = m_ShareReflectionDepthHistory = false;
+            m_UseActiveProbeIndirect = m_FusedScreenOnlyComposite = false;
+            m_ActiveProbeList.desc.Count = 1;
+            m_CompactScreenRaysDummy.Resize(1, 1);
             m_PixelGeometryDummy.Resize(1, 1);
             m_PixelDepthDummy.Resize(1, 1);
             m_PixelNormalDummy.Resize(1, 1);
@@ -1669,7 +1731,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 && m_DirectionalCompositeKernel >= 0 && (!legacyGather || settings.screenProbeDirectionalCache.value)
                 && DirectionalGatherBins * m_ProbeWidth <= SystemInfo.maxTextureSize && DirectionalTracePlanes * m_AtlasHeight <= SystemInfo.maxTextureSize;
             m_FullSphere = m_DirectionalCache && !legacyGather && settings.screenProbeFullSphere.value
-                && 8 * DirectionalTracePlanes * (m_ProbeHeight + (m_AdaptiveProbes ? (m_ProbeHeight + 1) / 2 : 0)) <= SystemInfo.maxTextureSize;
+                && 8 * 2 * (m_ProbeHeight + (m_AdaptiveProbes ? (m_ProbeHeight + 1) / 2 : 0)) <= SystemInfo.maxTextureSize;
             m_LumenScreenTrace = screenInputs && m_LumenTraceKernel >= 0 && m_FullSphere && settings.lumenScreenTracing.value;
             screenConfigured |= m_LumenScreenTrace;
             if (!m_UseSdf && !screenConfigured)
@@ -1802,7 +1864,8 @@ namespace VividRP.Runtime.RenderPass.Core
             int directionalWidth = m_DirectionalCache ? RaysPerProbe * m_ProbeWidth : 1;
             m_DirectionalGuideTexture.Resize(m_DirectionalGuide && !m_FrozenGuideActive ? directionalWidth : 1,
                 m_DirectionalGuide && !m_FrozenGuideActive ? directionHeight : 1);
-            m_DirectionalRayTexture.Resize(directionalWidth, m_DirectionalCache ? DirectionalTracePlanes * directionHeight : 1);
+            int directionalTracePlanes = m_FullSphere ? 2 : DirectionalTracePlanes;
+            m_DirectionalRayTexture.Resize(directionalWidth, m_DirectionalCache ? directionalTracePlanes * directionHeight : 1);
             m_DirectionalTemporal.Resize(m_DirectionalCache ? gatherColumns * m_ProbeWidth : 1,
                 m_DirectionalCache ? directionHeight : 1);
             int rayCount = m_RestirPixelIntegration ? 1 : RaysPerProbe;
@@ -1981,7 +2044,9 @@ namespace VividRP.Runtime.RenderPass.Core
             // Dense reservoirs and card lighting need the exact raster hit pixel.
             bool storeScreenPixel = screenConfigured && (m_RestirPixelIntegration
                 || (m_ScreenCardLightingRequested && m_ReceiverVisibilitySource != null && m_RadiosityInput.IsValid()));
-            m_ScreenRays.desc.ColorFormat = (m_LumenScreenTrace || storeScreenPixel) ? GeometryFormat : ProbeFormat;
+            m_ScreenRays.desc.ColorFormat = m_LumenScreenTrace
+                ? GraphicsFormat.R32G32_UInt
+                : storeScreenPixel ? GeometryFormat : ProbeFormat;
             if (m_MeshDetailDistance > 0f && m_FullSphere && m_FarKernel >= 0 && m_ClipmapNear != null)
             {
                 var grid = m_State.ObjectGrid ??= new VividGlobalSdfObjectGrid();
@@ -2050,6 +2115,17 @@ namespace VividRP.Runtime.RenderPass.Core
 #if UNITY_EDITOR
             hasEditorCapture = EditorTraceCapture != null || EditorLinearCapture != null || EditorGatherStageCapture != null;
 #endif
+            int totalProbeSlots = m_ProbeWidth * m_AtlasHeight;
+            m_UseActiveProbeIndirect = m_ActiveProbeIndirectSupported && m_FullSphere && m_DirectionalCache
+                && !m_FrozenGuideActive && totalProbeSlots > 0 && totalProbeSlots <= 65535;
+            m_FusedScreenOnlyComposite = m_UseActiveProbeIndirect && !m_UseSdf && m_LumenScreenTrace
+                && !hasEditorCapture && !m_RecordRayDiagnostics && !m_RecordFirstHitDiagnostics
+                && m_LumenDebugView.Mode == LumenDebugViewMode.None
+                && m_FusedScreenOnlyCompositeIndirectKernel >= 0;
+            if (m_UseActiveProbeIndirect)
+                m_ActiveProbeList.desc.Count = totalProbeSlots;
+            if (m_FusedScreenOnlyComposite)
+                m_DirectionalRayTexture.Resize(1, 1);
             bool nativeTemporal = m_DirectionalCache && pixelTemporal && m_ScreenProbeTemporalKernel >= 0;
             m_CompactDiffuseHistory = m_SupportsCompactRadiance && nativeTemporal
                 && !m_RestirPixelIntegration && m_AtrousIterations == 0 && !hasEditorCapture;
@@ -2134,7 +2210,7 @@ namespace VividRP.Runtime.RenderPass.Core
             if (m_DirectionalCache)
             {
                 int gatherWidth = gatherColumns * m_ProbeWidth;
-                m_CurrentDirectional.Resize(gatherWidth, DirectionalTracePlanes * directionHeight);
+                m_CurrentDirectional.Resize(gatherWidth, directionalTracePlanes * directionHeight);
                 m_DirectionalHistoryValid = CameraHistoryRenderGraphBridge.PrepareTexturePair(this, camera, DirectionalHistoryId,
                     m_PreviousDirectional, m_CurrentDirectional, m_CurrentDirectional.desc, out m_DirectionalHistory);
                 m_CurrentDirectionalFiltered.Resize(gatherWidth, directionHeight);
@@ -2389,6 +2465,8 @@ namespace VividRP.Runtime.RenderPass.Core
             var black = context.renderGraphContext.defaultResources.blackTexture;
             var placement = m_AdaptiveProbes ? m_AdaptivePlacement.innerHandle : black;
             if ((m_AdaptiveProbes && !placement.IsValid())
+                || (m_UseActiveProbeIndirect && (!m_ActiveProbeList.IsValid() || !m_ActiveProbeArgs.IsValid()))
+                || !m_CompactScreenRaysDummy.innerHandle.IsValid()
                 || ((m_SpatialFilter || m_RestirGather || m_DirectionalCache) && !m_FilteredProbes.innerHandle.IsValid())
                 || (m_DirectionalCache && (m_DirectionalHistory == null || !m_CurrentDirectional.innerHandle.IsValid()
                     || m_DirectionalGuideHistory == null || !m_CurrentDirectionalFiltered.innerHandle.IsValid()
@@ -2447,7 +2525,19 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeIntParam(m_TraceCompute, RestirOpenPbrDiffuseId, m_RestirOpenPbrDiffuse ? 1 : 0);
             cmd.SetComputeIntParam(m_TraceCompute, RecordRayDiagnosticsId, m_RecordRayDiagnostics ? 1 : 0);
             cmd.SetComputeIntParam(m_TraceCompute, RecordFirstHitDiagnosticsId, m_RecordFirstHitDiagnostics ? 1 : 0);
-            cmd.SetComputeTextureParam(m_TraceCompute, traceKernel, ScreenRaysId, useScreenRays ? m_ScreenRays.innerHandle : black);
+            if (m_LumenScreenTrace)
+            {
+                cmd.SetComputeTextureParam(m_TraceCompute, traceKernel, ScreenRaysCompactId,
+                    useScreenRays ? m_ScreenRays.innerHandle : m_CompactScreenRaysDummy.innerHandle);
+                cmd.SetComputeTextureParam(m_TraceCompute, traceKernel, ScreenRaysId, black);
+                if (m_PreExposure != null)
+                    cmd.SetComputeBufferParam(m_TraceCompute, traceKernel, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);
+            }
+            else
+            {
+                cmd.SetComputeTextureParam(m_TraceCompute, traceKernel, ScreenRaysId, useScreenRays ? m_ScreenRays.innerHandle : black);
+                cmd.SetComputeTextureParam(m_TraceCompute, traceKernel, ScreenRaysCompactId, m_CompactScreenRaysDummy.innerHandle);
+            }
             cmd.SetComputeTextureParam(m_TraceCompute, traceKernel, PlacementId, placement);
             cmd.SetComputeMatrixParam(m_TraceCompute, PreviousViewProjectionId, m_State.ViewProjection);
             m_InverseViewProjection = m_ViewProjection.inverse;
@@ -2483,7 +2573,44 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeFloatParam(m_GatherCompute, RayBiasId, m_Bias);
                 cmd.SetComputeFloatParam(m_GatherCompute, MaxDistanceId, m_TraceDistance);
                 cmd.SetComputeIntParam(m_GatherCompute, ProbeResolveRepairModeId, repairScreenRays ? 2 : m_RealtimeOnly ? 1 : 0);
-                if (m_AdaptiveProbes)
+                if (m_UseActiveProbeIndirect)
+                {
+                    using var scope = new ProfilingScope(cmd, PlacementSampler);
+                    int tileGroupsY = CoreUtils.DivRoundUp(m_ProbeHeight, GroupSize);
+                    cmd.SetComputeBufferParam(m_GatherCompute, m_ResetActiveProbesKernel, ActiveProbeArgsRWId, m_ActiveProbeArgs.innerHandle);
+                    cmd.DispatchCompute(m_GatherCompute, m_ResetActiveProbesKernel, 1, 1, 1);
+                    if (m_AdaptiveProbes)
+                    {
+                        for (int i = 0; i < 2; i++)
+                        {
+                            int kernel = m_CompactPlacementKernels[i];
+                            BindReceiver(cmd, m_GatherCompute, kernel);
+                            BindSubstrateClosureBuffer(cmd, m_GatherCompute, kernel);
+                            cmd.SetComputeTextureParam(m_GatherCompute, kernel, PlacementOutputId, placement);
+                            cmd.DispatchCompute(m_GatherCompute, kernel, groupsX, tileGroupsY, 1);
+                        }
+                    }
+                    BindReceiver(cmd, m_GatherCompute, m_CompactActiveProbesKernel);
+                    cmd.SetComputeTextureParam(m_GatherCompute, m_CompactActiveProbesKernel, GeometryId, m_Geometry.innerHandle);
+                    cmd.SetComputeTextureParam(m_GatherCompute, m_CompactActiveProbesKernel, ProbeMovingOutputId, m_ProbeMoving.innerHandle);
+                    cmd.SetComputeTextureParam(m_GatherCompute, m_CompactActiveProbesKernel, PlacementOutputId, placement);
+                    cmd.SetComputeBufferParam(m_GatherCompute, m_CompactActiveProbesKernel, ActiveProbeListRWId, m_ActiveProbeList.innerHandle);
+                    cmd.SetComputeBufferParam(m_GatherCompute, m_CompactActiveProbesKernel, ActiveProbeArgsRWId, m_ActiveProbeArgs.innerHandle);
+                    cmd.DispatchCompute(m_GatherCompute, m_CompactActiveProbesKernel, groupsX, tileGroupsY, 1);
+                    if (m_AdaptiveProbes)
+                    {
+                        int adaptiveHeight = m_AtlasHeight - m_ProbeHeight;
+                        if (adaptiveHeight > 0)
+                        {
+                            cmd.SetComputeTextureParam(m_GatherCompute, m_FinalizeAdaptivePlacementKernel, GeometryId, m_Geometry.innerHandle);
+                            cmd.SetComputeTextureParam(m_GatherCompute, m_FinalizeAdaptivePlacementKernel, ProbeMovingOutputId, m_ProbeMoving.innerHandle);
+                            cmd.SetComputeTextureParam(m_GatherCompute, m_FinalizeAdaptivePlacementKernel, PlacementOutputId, placement);
+                            cmd.SetComputeBufferParam(m_GatherCompute, m_FinalizeAdaptivePlacementKernel, ActiveProbeArgsRWId, m_ActiveProbeArgs.innerHandle);
+                            cmd.DispatchCompute(m_GatherCompute, m_FinalizeAdaptivePlacementKernel, groupsX, CoreUtils.DivRoundUp(adaptiveHeight, GroupSize), 1);
+                        }
+                    }
+                }
+                else if (m_AdaptiveProbes)
                 {
                     using var scope = new ProfilingScope(cmd, PlacementSampler);
                     int tileGroupsY = CoreUtils.DivRoundUp(m_ProbeHeight, GroupSize);
@@ -2525,21 +2652,24 @@ namespace VividRP.Runtime.RenderPass.Core
                     RecordDirectionalGuide(cmd, placement, black, useDirectionalGuideHistory, frame, groupsX, groupsY);
                 if (useScreenRays)
                     RecordScreenTrace(cmd, groupsX, groupsY, placement, black, validScreenRadiance);
-                using (new ProfilingScope(cmd, GatherSampler))
+                if (!m_FusedScreenOnlyComposite)
                 {
-                    if (m_LumenDebugView.HasSurfaceCacheFeedback)
+                    using (new ProfilingScope(cmd, GatherSampler))
                     {
-                        m_LumenDebugView.BeginFeedback(cmd, m_TraceCompute, m_DebugClearCardFeedbackKernel, m_State.Frame);
-                        m_LumenDebugView.BindFeedback(cmd, m_TraceCompute, traceKernel);
+                        if (m_LumenDebugView.HasSurfaceCacheFeedback)
+                        {
+                            m_LumenDebugView.BeginFeedback(cmd, m_TraceCompute, m_DebugClearCardFeedbackKernel, m_State.Frame);
+                            m_LumenDebugView.BindFeedback(cmd, m_TraceCompute, traceKernel);
+                        }
+                        if (compactTrace)
+                        {
+                            RecordMeshSdfCardGrid(cmd, traceKernel, cameraData);
+                            RecordCompactProbeTraces(cmd, cache, black, placement, useScreenRays, receiverVariant,
+                                traceKernel, groupsX, groupsY);
+                        }
+                        else
+                            cmd.DispatchCompute(m_TraceCompute, traceKernel, groupsX, groupsY, 1);
                     }
-                    if (compactTrace)
-                    {
-                        RecordMeshSdfCardGrid(cmd, traceKernel, cameraData);
-                        RecordCompactProbeTraces(cmd, cache, black, placement, useScreenRays, receiverVariant,
-                            traceKernel, groupsX, groupsY);
-                    }
-                    else
-                        cmd.DispatchCompute(m_TraceCompute, traceKernel, groupsX, groupsY, 1);
                 }
                 if (m_DirectionalCache || m_HitDistanceFilter || (m_SpatialFilter && !m_RestirGather))
                 {
@@ -2558,7 +2688,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     }
                 }
                 if (m_DirectionalCache)
-                    RecordDirectionalCache(cmd, black, useDirectionalHistory, groupsX, groupsY);
+                    RecordDirectionalCache(cmd, black, useDirectionalHistory, useScreenRays, groupsX, groupsY);
                 else if (m_RestirGather)
                     RecordRestir(cmd, black, useScreenRays ? m_ScreenHzb.innerHandle : black, hasHistory && m_RestirHistory.IsValid()
                         && m_PreviousRestir.innerHandle.IsValid(), useScreenRays, frame, groupsX, groupsY);
@@ -3350,7 +3480,9 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(shader, classify, ProbeDirectionNoiseId, directionNoise);
             cmd.SetComputeTextureParam(shader, classify, DirectionalGuideId, guide);
             cmd.SetComputeTextureParam(shader, classify, FarRadianceId, far);
-            cmd.SetComputeTextureParam(shader, classify, ScreenRaysId, screenRays);
+            cmd.SetComputeTextureParam(shader, classify, ScreenRaysCompactId, useScreenRays ? m_ScreenRays.innerHandle : m_CompactScreenRaysDummy.innerHandle);
+            if (m_PreExposure != null)
+                cmd.SetComputeBufferParam(shader, classify, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);
             cmd.SetComputeBufferParam(shader, classify, CompactMeshRaysId, m_CompactMeshRays.innerHandle);
             if (skipEmptyMesh && m_MeshCardGrid.innerHandle.IsValid())
                 cmd.SetComputeBufferParam(shader, classify, MeshCardGridId, m_MeshCardGrid.innerHandle);
@@ -4755,7 +4887,11 @@ namespace VividRP.Runtime.RenderPass.Core
             using var scope = new ProfilingScope(cmd, ScreenTraceSampler);
             bool materialLookup = m_UseSdf && m_ScreenReceiverTraceKernel >= 0
                 && m_ReceiverVisibility.IsValid() && m_ReceiverEntities != null && m_ReceiverCount > 0;
-            int kernel = m_LumenScreenTrace ? (materialLookup ? m_LumenReceiverKernel : m_LumenTraceKernel) : materialLookup ? m_ScreenReceiverTraceKernel : m_ScreenTraceKernel;
+            int kernel = m_LumenScreenTrace
+                ? (m_UseActiveProbeIndirect
+                    ? (materialLookup ? m_LumenReceiverIndirectKernel : m_LumenTraceIndirectKernel)
+                    : (materialLookup ? m_LumenReceiverKernel : m_LumenTraceKernel))
+                : materialLookup ? m_ScreenReceiverTraceKernel : m_ScreenTraceKernel;
             if (m_LumenScreenTrace)
             {
                 cmd.SetComputeVectorParam(m_TraceCompute, ClosestHzbSizeId, m_ClosestHzbSize);
@@ -4793,8 +4929,22 @@ namespace VividRP.Runtime.RenderPass.Core
             BindScreenTraceHistory(cmd, m_TraceCompute, kernel, true, black);
             // Keep the screen hit distance so Hybrid can shade it through the current SDF path.
             cmd.SetComputeIntParam(m_TraceCompute, ScreenRadianceValidId, validScreenRadiance ? 1 : 0);
-            cmd.SetComputeTextureParam(m_TraceCompute, kernel, ScreenRaysOutputId, m_ScreenRays.innerHandle);
-            cmd.DispatchCompute(m_TraceCompute, kernel, m_LumenScreenTrace ? m_ProbeWidth : groupsX, m_LumenScreenTrace ? m_AtlasHeight : groupsY, 1);
+            if (m_LumenScreenTrace)
+            {
+                cmd.SetComputeTextureParam(m_TraceCompute, kernel, ScreenRaysCompactOutputId, m_ScreenRays.innerHandle);
+                if (m_UseActiveProbeIndirect)
+                {
+                    cmd.SetComputeBufferParam(m_TraceCompute, kernel, ActiveProbeListId, m_ActiveProbeList.innerHandle);
+                    cmd.DispatchCompute(m_TraceCompute, kernel, m_ActiveProbeArgs.innerHandle, 0);
+                }
+                else
+                    cmd.DispatchCompute(m_TraceCompute, kernel, m_ProbeWidth, m_AtlasHeight, 1);
+            }
+            else
+            {
+                cmd.SetComputeTextureParam(m_TraceCompute, kernel, ScreenRaysOutputId, m_ScreenRays.innerHandle);
+                cmd.DispatchCompute(m_TraceCompute, kernel, groupsX, groupsY, 1);
+            }
         }
 
         private void BindScreenTraceHistory(ComputeCommandBuffer cmd, ComputeShader shader, int kernel,
@@ -4906,7 +5056,9 @@ namespace VividRP.Runtime.RenderPass.Core
             bool hasHistory, int frame, int groupsX, int groupsY)
         {
             using var scope = new ProfilingScope(cmd, DirectionalGuideSampler);
-            int kernel = m_FullSphere ? m_SphereGuideKernel : m_DirectionalGuideKernel;
+            int kernel = m_FullSphere
+                ? (m_UseActiveProbeIndirect ? m_SphereGuideIndirectKernel : m_SphereGuideKernel)
+                : m_DirectionalGuideKernel;
             BindReceiver(cmd, m_ImportanceSamplingCompute, kernel);
             BindProbeFrame(cmd, m_ImportanceSamplingCompute);
             BindDirectionalGuideMode(cmd, m_ImportanceSamplingCompute);
@@ -4945,7 +5097,13 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (m_PreExposure != null)
                     cmd.SetComputeBufferParam(m_ImportanceSamplingCompute, kernel, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);
                 cmd.SetComputeTextureParam(m_ImportanceSamplingCompute, kernel, DirectionalGuideOutputId, m_DirectionalGuideTexture.innerHandle);
-                cmd.DispatchCompute(m_ImportanceSamplingCompute, kernel, m_ProbeWidth, m_AtlasHeight, 1);
+                if (m_UseActiveProbeIndirect)
+                {
+                    cmd.SetComputeBufferParam(m_ImportanceSamplingCompute, kernel, ActiveProbeListId, m_ActiveProbeList.innerHandle);
+                    cmd.DispatchCompute(m_ImportanceSamplingCompute, kernel, m_ActiveProbeArgs.innerHandle, 0);
+                }
+                else
+                    cmd.DispatchCompute(m_ImportanceSamplingCompute, kernel, m_ProbeWidth, m_AtlasHeight, 1);
                 return;
             }
             bool proposalValid = m_FrozenGuideActive && hasHistory && m_ProposalHistoryValid && m_PreviousProposal.innerHandle.IsValid();
@@ -4957,14 +5115,16 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.DispatchCompute(m_ImportanceSamplingCompute, kernel, groupsX, groupsY, 1);
         }
 
-        private void RecordDirectionalCache(ComputeCommandBuffer cmd, TextureHandle black, bool hasHistory, int groupsX, int groupsY)
+        private void RecordDirectionalCache(ComputeCommandBuffer cmd, TextureHandle black, bool hasHistory, bool useScreenRays, int groupsX, int groupsY)
         {
             var shader = m_FilterCompute;
             var geometry = m_Geometry.innerHandle;
             var composite = m_CurrentDirectional.innerHandle;
             var temporal = m_DirectionalTemporal.innerHandle;
             var filtered = m_CurrentDirectionalFiltered.innerHandle;
-            int kernel = m_DirectionalCompositeKernel;
+            int kernel = m_FusedScreenOnlyComposite
+                ? m_FusedScreenOnlyCompositeIndirectKernel
+                : m_UseActiveProbeIndirect ? m_DirectionalCompositeIndirectKernel : m_DirectionalCompositeKernel;
             cmd.SetComputeTextureParam(shader, kernel, ProbeDirectionNoiseId, m_ProbeDirectionNoise.IsValid() ? m_ProbeDirectionNoise : black);
             cmd.SetComputeIntParam(shader, HasProbeDirectionNoiseId, m_ProbeDirectionNoise.IsValid() ? 1 : 0);
             cmd.SetComputeTextureParam(shader, kernel, ScatterNoiseId, m_ScatterNoise.IsValid() ? m_ScatterNoise : black);
@@ -4977,10 +5137,28 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 cmd.SetComputeFloatParam(shader, ProbeMaxIntensityId, m_MaxRayIntensity);
                 cmd.SetComputeBufferParam(shader, kernel, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);
-                cmd.SetComputeTextureParam(shader, kernel, GeometryId, geometry);
-                cmd.SetComputeTextureParam(shader, kernel, DirectionalRaysId, m_DirectionalRayTexture.innerHandle);
                 cmd.SetComputeTextureParam(shader, kernel, DirectionalCompositeOutputId, composite);
-                cmd.DispatchCompute(shader, kernel, m_ProbeWidth, m_AtlasHeight, 1);
+                if (m_FusedScreenOnlyComposite)
+                {
+                    cmd.SetComputeIntParam(shader, UseScreenRaysId, useScreenRays ? 1 : 0);
+                    cmd.SetComputeTextureParam(shader, kernel, ScreenRaysCompactId,
+                        useScreenRays ? m_ScreenRays.innerHandle : m_CompactScreenRaysDummy.innerHandle);
+                    cmd.SetComputeTextureParam(shader, kernel, ProbeMovingOutputId, m_ProbeMoving.innerHandle);
+                    cmd.SetComputeBufferParam(shader, kernel, ActiveProbeListId, m_ActiveProbeList.innerHandle);
+                    cmd.DispatchCompute(shader, kernel, m_ActiveProbeArgs.innerHandle, 0);
+                }
+                else
+                {
+                    cmd.SetComputeTextureParam(shader, kernel, GeometryId, geometry);
+                    cmd.SetComputeTextureParam(shader, kernel, DirectionalRaysId, m_DirectionalRayTexture.innerHandle);
+                    if (m_UseActiveProbeIndirect)
+                    {
+                        cmd.SetComputeBufferParam(shader, kernel, ActiveProbeListId, m_ActiveProbeList.innerHandle);
+                        cmd.DispatchCompute(shader, kernel, m_ActiveProbeArgs.innerHandle, 0);
+                    }
+                    else
+                        cmd.DispatchCompute(shader, kernel, m_ProbeWidth, m_AtlasHeight, 1);
+                }
             }
             using (new ProfilingScope(cmd, DirectionalTemporalSampler))
             {
@@ -4988,7 +5166,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     && !m_DynamicLightingFastUpdateActive && m_SteadyStaticFrames >= SteadyStaticRayBudgetFrames;
                 int temporalHistoryFlags = (hasHistory && m_ProbeTemporal ? 1 : 0) | (steadyDeferHistory ? 2 : 0);
                 bool anyHistory = temporalHistoryFlags != 0;
-                kernel = m_DirectionalTemporalKernel;
+                kernel = m_UseActiveProbeIndirect ? m_DirectionalTemporalIndirectKernel : m_DirectionalTemporalKernel;
                 cmd.SetComputeIntParam(shader, DirectionalHasHistoryId, temporalHistoryFlags);
                 bool hasMotion = anyHistory && m_ScreenMotion != null && !ReferenceEquals(m_ScreenMotion, m_LocalMotion)
                     && m_ScreenMotion.innerHandle.IsValid();
@@ -5002,12 +5180,21 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeTextureParam(shader, kernel, DirectionalPreviousId, anyHistory ? m_PreviousDirectional.innerHandle : black);
                 cmd.SetComputeTextureParam(shader, kernel, DirectionalCompositeId, composite);
                 cmd.SetComputeTextureParam(shader, kernel, DirectionalTemporalOutputId, temporal);
-                cmd.DispatchCompute(shader, kernel, m_ProbeWidth, m_AtlasHeight, 1);
+                if (m_UseActiveProbeIndirect)
+                {
+                    cmd.SetComputeBufferParam(shader, kernel, ActiveProbeListId, m_ActiveProbeList.innerHandle);
+                    cmd.DispatchCompute(shader, kernel, m_ActiveProbeArgs.innerHandle, 0);
+                }
+                else
+                    cmd.DispatchCompute(shader, kernel, m_ProbeWidth, m_AtlasHeight, 1);
             }
             using (new ProfilingScope(cmd, DirectionalFilterSampler))
             {
                 bool lumenFilter = m_SpatialFilterScalarNoise.IsValid() && m_SpatialFilterVectorNoise.IsValid();
-                kernel = lumenFilter ? m_LumenDirectionalFilterKernel : m_DirectionalFilterKernel;
+                bool useIndirectSpatial = lumenFilter && m_UseActiveProbeIndirect;
+                kernel = useIndirectSpatial
+                    ? m_LumenDirectionalFilterIndirectKernel
+                    : lumenFilter ? m_LumenDirectionalFilterKernel : m_DirectionalFilterKernel;
                 cmd.SetComputeTextureParam(shader, kernel, PlacementId, m_AdaptiveProbes ? m_AdaptivePlacement.innerHandle : black);
                 cmd.SetComputeTextureParam(shader, kernel, GeometryId, geometry);
                 cmd.SetComputeTextureParam(shader, kernel, DirectionalCompositeId, composite);
@@ -5022,6 +5209,8 @@ namespace VividRP.Runtime.RenderPass.Core
                         Mathf.Max(m_SkyTraceDistance, Mathf.Max(m_TraceDistance, m_FarDistance)));
                     cmd.SetComputeFloatParam(shader, FarDistanceId, m_FarDistance);
                 }
+                if (useIndirectSpatial)
+                    cmd.SetComputeBufferParam(shader, kernel, ActiveProbeListId, m_ActiveProbeList.innerHandle);
                 // Use this frame's hit distances with the two-frame radiance estimate.
                 TextureHandle spatialInput = temporal;
                 bool steadySpatial = m_TemporalCameraStatic && !m_DynamicLightingFastUpdateActive
@@ -5035,7 +5224,10 @@ namespace VividRP.Runtime.RenderPass.Core
                         cmd.SetComputeIntParam(shader, SpatialFilterPassIndexId, pass);
                     cmd.SetComputeTextureParam(shader, kernel, DirectionalSpatialInputId, spatialInput);
                     cmd.SetComputeTextureParam(shader, kernel, DirectionalFilteredOutputId, spatialOutput);
-                    cmd.DispatchCompute(shader, kernel, m_ProbeWidth, m_AtlasHeight, 1);
+                    if (useIndirectSpatial)
+                        cmd.DispatchCompute(shader, kernel, m_ActiveProbeArgs.innerHandle, 0);
+                    else
+                        cmd.DispatchCompute(shader, kernel, m_ProbeWidth, m_AtlasHeight, 1);
                     spatialInput = spatialOutput;
                 }
             }

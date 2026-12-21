@@ -10,6 +10,10 @@
 #pragma kernel PrefixAdaptiveRows
 #pragma kernel PrefixAdaptiveAtlas
 #pragma kernel WriteAdaptiveAtlas
+#pragma kernel ResetActiveProbesCS VIVID_SDF_ACTIVE_PROBE_COMPACT
+#pragma kernel CompactAdaptiveAndActiveProbesCS VIVID_SDF_ACTIVE_PROBE_COMPACT
+#pragma kernel FinalizeAdaptivePlacementCS VIVID_SDF_ACTIVE_PROBE_COMPACT
+#pragma require wavebasic waveballot : VIVID_SDF_ACTIVE_PROBE_COMPACT
 // Full-resolution wavelet reconstruction stabilizes uncertainty within each native radiance footprint.
 #pragma kernel FilterSdfDiffuseAtrous VIVID_SDF_ATROUS VIVID_SDF_ATROUS_GEOMETRY_GUARD
 #pragma kernel FilterSdfDiffuseAtrousFinal VIVID_SDF_ATROUS VIVID_SDF_ATROUS_FINAL VIVID_SDF_ATROUS_GEOMETRY_GUARD
@@ -150,6 +154,17 @@ void MarkAdaptiveCandidates(uint3 id : SV_DispatchThreadID)
 {
     uint2 size = uint2(_SdfDiffuseScreenSize.xy), grid = ProbeGridSize(size), tile = id.xy;
     if (any(tile >= grid)) return;
+    uint2 first = min(tile, max(grid, 2u) - 2u), last = min(first + 1u, grid - 1u);
+    uint2 firstPixel = ProbeReceiverPixel(first, size);
+    float2 span = float2(ProbeReceiverPixel(last, size) - firstPixel) + 2.0;
+    bool cornerValid[4];
+    float3 cornerPos[4];
+    float3 cornerNormal[4];
+    [unroll] for (uint c = 0u; c < 4u; ++c)
+    {
+        uint2 offset = uint2(c & 1u, c >> 1u);
+        cornerValid[c] = LoadReceiver(ProbeReceiverPixel(min(first + offset, last), size), cornerPos[c], cornerNormal[c]);
+    }
     uint mask = 0u;
     [loop] for (uint i = 0u; i < 8u; ++i)
     {
@@ -158,15 +173,14 @@ void MarkAdaptiveCandidates(uint3 id : SV_DispatchThreadID)
         if (any(pixel >= size) || !LoadReceiver(pixel, p, n)) continue;
         bool isFoliage = IsTwoSidedFoliagePixel(pixel);
         float depth = max(dot(float4(p, 1), _SdfProbeCameraForward), 0.1);
-        uint2 first = min(tile, max(grid, 2u) - 2u), last = min(first + 1u, grid - 1u);
-        float2 f = saturate((float2(pixel) - float2(ProbeReceiverPixel(first, size)) + 1.0)
-            / (float2(ProbeReceiverPixel(last, size) - ProbeReceiverPixel(first, size)) + 2.0));
+        float2 f = saturate((float2(pixel) - float2(firstPixel) + 1.0) / span);
         float total = 0;
         [unroll] for (uint j = 0u; j < 4u; ++j)
         {
+            if (!cornerValid[j]) continue;
             uint2 offset = uint2(j & 1u, j >> 1u);
             float2 w = lerp(1.0 - f, f, float2(offset));
-            total += w.x * w.y * CandidatePlaneWeight(ProbeReceiverPixel(min(first + offset, last), size), p, n, depth, isFoliage);
+            total += w.x * w.y * ScreenProbeSurfaceWeight(cornerPos[j] - p, n, cornerNormal[j], depth, isFoliage);
         }
         if (total < MinProbeInterpolationWeight) mask |= 1u << i;
     }
@@ -253,6 +267,152 @@ void WriteAdaptiveAtlas(uint3 id : SV_DispatchThreadID)
         ++start;
     }
 }
+
+#if defined(VIVID_SDF_ACTIVE_PROBE_COMPACT)
+RWStructuredBuffer<uint> _SdfActiveProbeListRW;
+RWStructuredBuffer<uint> _SdfActiveProbeArgsRW;
+RWTexture2D<float> _SdfProbeMovingOutput;
+groupshared uint SharedCompactWaveCounts[4];
+groupshared uint SharedCompactGroupBase;
+
+[numthreads(1, 1, 1)]
+void ResetActiveProbesCS()
+{
+    _SdfActiveProbeArgsRW[0] = 0u; // Active probe count (DispatchIndirect.x)
+    _SdfActiveProbeArgsRW[1] = 1u; // DispatchIndirect.y
+    _SdfActiveProbeArgsRW[2] = 1u; // DispatchIndirect.z
+    _SdfActiveProbeArgsRW[3] = 0u; // Compacted adaptive slot count
+}
+
+[numthreads(8, 8, 1)]
+void CompactAdaptiveAndActiveProbesCS(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    uint2 size = uint2(_SdfDiffuseScreenSize.xy);
+    uint2 grid = ProbeGridSize(size);
+    uint2 tile = id.xy;
+    bool inBounds = all(tile < grid);
+
+    // 1. Validate base screen probe, populate geometry history, and compact per-8x8-group
+    // so neighboring screen probes stay contiguous in _SdfActiveProbeListRW for L2 cache locality.
+    float3 basePos = 0.0;
+    float3 baseNormal = 0.0;
+    bool baseValid = inBounds && LoadReceiver(ProbeReceiverPixel(tile, size), basePos, baseNormal);
+    if (inBounds)
+    {
+        _SdfDiffuseGeometry[tile] = baseValid
+            ? float4(basePos, PackProbeNormal(baseNormal))
+            : float4(0.0, 0.0, 0.0, -1.0);
+        if (!baseValid)
+            _SdfProbeMovingOutput[tile] = 0.0;
+    }
+
+    uint waveSize = WaveGetLaneCount();
+    uint waveId = lane / waveSize;
+    uint waveCount = (64u + waveSize - 1u) / waveSize;
+    uint baseWaveCount = WaveActiveCountBits(baseValid);
+    uint baseWaveOffset = WavePrefixCountBits(baseValid);
+    if (WaveIsFirstLane())
+        SharedCompactWaveCounts[waveId] = baseWaveCount;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u)
+    {
+        uint groupTotal = 0u;
+        [loop]
+        for (uint w = 0u; w < waveCount; ++w)
+        {
+            uint c = SharedCompactWaveCounts[w];
+            SharedCompactWaveCounts[w] = groupTotal;
+            groupTotal += c;
+        }
+        uint groupBase = 0u;
+        if (groupTotal > 0u)
+            InterlockedAdd(_SdfActiveProbeArgsRW[0], groupTotal, groupBase);
+        SharedCompactGroupBase = groupBase;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (baseValid)
+        _SdfActiveProbeListRW[SharedCompactGroupBase + SharedCompactWaveCounts[waveId] + baseWaveOffset] = PackActiveProbeTile(tile);
+
+    if (_SdfDiffuseAdaptiveProbes == 0u)
+        return;
+
+    // 2. Single-dispatch wave-compacted adaptive placement + active list append.
+    // Row prefix is zeroed so CompactAdaptiveRange(tile, grid) reads exact start + 0 without ABI changes.
+    if (inBounds && tile.x == 0u)
+        _SdfAdaptivePlacementOutput[uint2(0u, 3u * grid.y + tile.y)] = 0.0;
+
+    uint mask = inBounds ? (uint)_SdfAdaptivePlacementOutput[tile + uint2(0u, grid.y)] : 0u;
+    uint count = countbits(mask);
+    uint budget = grid.x * grid.y / 2u;
+
+    uint adaptiveWaveTotal = WaveActiveSum(count);
+    uint adaptiveWavePrefix = WavePrefixSum(count);
+    uint adaptiveWaveBase = 0u;
+    if (adaptiveWaveTotal > 0u && WaveIsFirstLane())
+        InterlockedAdd(_SdfActiveProbeArgsRW[3], adaptiveWaveTotal, adaptiveWaveBase);
+    adaptiveWaveBase = WaveReadLaneFirst(adaptiveWaveBase);
+    uint start = adaptiveWaveBase + adaptiveWavePrefix;
+
+    if (inBounds)
+        _SdfAdaptivePlacementOutput[tile + uint2(0u, 2u * grid.y)] = float(start);
+
+    uint allocated = (inBounds && start < budget) ? min(count, budget - start) : 0u;
+    uint activeAdaptiveWaveTotal = WaveActiveSum(allocated);
+    uint activeAdaptiveWavePrefix = WavePrefixSum(allocated);
+    uint adaptiveListBase = 0u;
+    if (activeAdaptiveWaveTotal > 0u && WaveIsFirstLane())
+        InterlockedAdd(_SdfActiveProbeArgsRW[0], activeAdaptiveWaveTotal, adaptiveListBase);
+    adaptiveListBase = WaveReadLaneFirst(adaptiveListBase);
+    uint listWrite = adaptiveListBase + activeAdaptiveWavePrefix;
+
+    uint slot = start;
+    while (inBounds && mask != 0u && slot < budget)
+    {
+        uint bit = firstbitlow(mask);
+        mask &= mask - 1u;
+        uint code = 8u * (tile.x + grid.x * tile.y) + bit;
+        uint2 atlasSlot = AdaptiveAtlasSlot(slot, grid);
+        _SdfAdaptivePlacementOutput[atlasSlot + uint2(0u, 3u * grid.y)] = float(code);
+
+        float3 adaptivePos = 0.0;
+        float3 adaptiveNormal = 0.0;
+        bool adaptiveValid = LoadReceiver(AdaptiveCandidatePixel(tile, bit), adaptivePos, adaptiveNormal);
+        _SdfDiffuseGeometry[atlasSlot] = adaptiveValid
+            ? float4(adaptivePos, PackProbeNormal(adaptiveNormal))
+            : float4(0.0, 0.0, 0.0, -1.0);
+        if (!adaptiveValid)
+            _SdfProbeMovingOutput[atlasSlot] = 0.0;
+        _SdfActiveProbeListRW[listWrite] = PackActiveProbeTile(atlasSlot);
+        ++listWrite;
+        ++slot;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void FinalizeAdaptivePlacementCS(uint3 id : SV_DispatchThreadID)
+{
+    uint2 size = uint2(_SdfDiffuseScreenSize.xy);
+    uint2 grid = ProbeGridSize(size);
+    uint adaptiveHeight = ProbeAtlasHeight(grid) - grid.y;
+    if (id.x >= grid.x || id.y >= adaptiveHeight)
+        return;
+
+    uint budget = grid.x * grid.y / 2u;
+    uint adaptiveCount = min(_SdfActiveProbeArgsRW[3], budget);
+    if (id.x == 0u && id.y == 0u)
+        _SdfAdaptivePlacementOutput[uint2(0u, 5u * grid.y)] = float(adaptiveCount);
+
+    uint slot = id.y * grid.x + id.x;
+    if (slot >= adaptiveCount)
+    {
+        uint2 atlasSlot = uint2(id.x, grid.y + id.y);
+        _SdfDiffuseGeometry[atlasSlot] = float4(0.0, 0.0, 0.0, -1.0);
+        _SdfProbeMovingOutput[atlasSlot] = 0.0;
+    }
+}
+#endif
 
 [numthreads(8, 8, 1)]
 void PlaceSdfAdaptiveProbes(uint3 id : SV_DispatchThreadID)

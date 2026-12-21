@@ -1,6 +1,7 @@
 #pragma use_dxc
 #pragma kernel PrepareSdfDirectionalGuide
 #pragma kernel PrepareSphereDirectionalGuide
+#pragma kernel PrepareSphereDirectionalGuideIndirect VIVID_SDF_ACTIVE_PROBE_INDIRECT
 
 #if defined(PLATFORM_SUPPORTS_WAVE_INTRINSICS) || defined(UNITY_COMPILER_DXC) || defined(UNITY_HW_SUPPORTS_WAVE)
 #define VIVID_IMPORTANCE_WAVE_INTRINSICS 1
@@ -66,9 +67,17 @@ uint WrapSphereBin(int2 q)
 }
 
 [numthreads(8, 8, 1)]
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+void PrepareSphereDirectionalGuideIndirect(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#else
 void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#endif
 {
+#if defined(VIVID_SDF_ACTIVE_PROBE_INDIRECT)
+    uint2 tile = UnpackActiveProbeTile(_SdfActiveProbeList[group.x]);
+#else
     uint2 tile = group.xy;
+#endif
     uint2 grid = DirectionalGrid();
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
 
@@ -295,6 +304,8 @@ void PrepareSphereDirectionalGuide(uint3 group : SV_GroupID, uint lane : SV_Grou
     score = activeCell ? max(score, 0.1) : score;
     SphereScore[lane] = score;
     GroupMemoryBarrierWithGroupSync();
+    // Uniform-index LDS broadcast rank: every lane in the wave reads the same SphereScore[i]
+    // (hardware 0-conflict broadcast) with zero extra LDS arrays or non-uniform WaveReadLaneAt stalls.
     uint rank = 0u;
     [unroll]
     for (uint i = 0u; i < 64u; ++i)

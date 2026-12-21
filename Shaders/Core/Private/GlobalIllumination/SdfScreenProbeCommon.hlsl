@@ -52,6 +52,8 @@ Texture2D<float4> _SdfScreenMotion;
 Texture2D<float4> _SdfScreenPreviousRadiance;
 Texture2D<float2> _SdfScreenPreviousGeometry;
 Texture2D<float4> _SdfScreenRays;
+Texture2D<uint2> _SdfScreenRaysCompact;
+StructuredBuffer<uint> _SdfActiveProbeList;
 Texture2D<float> _SdfAdaptivePlacement;
 Texture2D<float4> _SdfDiffuseProbeInput;
 Texture2D<float> _SdfDiffuseHitSamplesInput;
@@ -62,6 +64,7 @@ RWTexture2D<float> _SdfAdaptivePlacementOutput;
 RWTexture2D<float4> _SdfDiffuseFilteredProbes;
 RWTexture2D<float> _SdfDiffuseHitSamples;
 RWTexture2D<float4> _SdfScreenRaysOutput;
+RWTexture2D<uint2> _SdfScreenRaysCompactOutput;
 RWTexture2D<float4> _SdfDiffuseProbes;
 RWTexture2D<float4> _SdfDiffuseGeometry;
 RWTexture2D<float4> _SdfDiffuseHitLighting;
@@ -189,6 +192,49 @@ float DecodeScreenProbePackedCoverage(float packed, out bool isValid)
 float EncodeScreenProbeRawMoving(float moving)
 {
     return moving > 0.0f ? max(saturate(moving), 1.0f / 255.0f) : 0.0f;
+}
+
+uint PackActiveProbeTile(uint2 tile)
+{
+    return tile.x | (tile.y << 16u);
+}
+
+uint2 UnpackActiveProbeTile(uint packedTile)
+{
+    return uint2(packedTile & 0xFFFFu, packedTile >> 16u);
+}
+
+uint EncodeProbeRayDistance(float HitDistance, bool bHit, bool bMoving, bool bReachedRadianceCache)
+{
+    HitDistance = max(HitDistance, 0.0f);
+
+    uint EncodedRay = 0u;
+
+    // Encode extra data in sign bit and in the least important bits of mantissa
+    EncodedRay = asuint(HitDistance) & 0x7FFFFFFCu;
+    EncodedRay |= bHit ? (1u << 0u) : 0u;
+    EncodedRay |= bMoving ? (1u << 1u) : 0u;
+    EncodedRay |= bReachedRadianceCache ? (1u << 31u) : 0u;
+
+    return EncodedRay;
+}
+
+struct FProbeRayDistance
+{
+    float HitDistance;
+    bool bHit;
+    bool bMoving;
+    bool bReachedRadianceCache;
+};
+
+FProbeRayDistance DecodeProbeRayDistance(uint Encoded)
+{
+    FProbeRayDistance ProbeRayDistance;
+    ProbeRayDistance.bHit = (Encoded & (1u << 0u)) != 0u;
+    ProbeRayDistance.bMoving = (Encoded & (1u << 1u)) != 0u;
+    ProbeRayDistance.bReachedRadianceCache = (Encoded & (1u << 31u)) != 0u;
+    ProbeRayDistance.HitDistance = asfloat(Encoded & 0x7FFFFFFCu);
+    return ProbeRayDistance;
 }
 
 // UE5 QuantizeForFloatRenderTarget-style branchless vectorized stochastic rounding for B10G11R11_UFloatPack32.

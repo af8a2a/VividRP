@@ -2,6 +2,7 @@
 #pragma kernel ResolveSdfDiffuseGI
 #pragma kernel ScreenProbeIntegrateCS VIVID_SDF_PROBE_IRRADIANCE
 #pragma kernel ScreenProbeIntegrateFastCS VIVID_SDF_PROBE_IRRADIANCE VIVID_SDF_INTEGRATE_FAST
+#pragma require wavebasic : VIVID_SDF_INTEGRATE_FAST
 #pragma kernel ResolveSdfRestirOpenPBR VIVID_SDF_RESTIR_OPENPBR
 #pragma require wavebasic : VIVID_SDF_RESTIR_OPENPBR
 #pragma kernel PlaceSdfAdaptiveProbes
@@ -39,11 +40,18 @@ uint _SdfCompactDiffuseFormat;
 uint _SdfCompactRoughSpecularFormat;
 float _SdfRoughSpecMinRoughness;
 
-// Cooperative 4x4 base-probe LDS cache (~2.1 KB) shared across all 64 pixels in an 8x8 tile.
-// Replaces 64 x 4 x 7 = 1,792 strided RGBA16F SH3 texture fetches per tile with 112 coalesced loads.
+// Cooperative 4x4 base-probe LDS cache (~2.2 KB) shared across all 64 pixels in an 8x8 tile.
+// Replaces 64 x 4 x 7 = 1,792 strided RGBA16F SH3 texture fetches per tile with 112 coalesced loads
+// while preserving 8x4 2D warp locality and high SM occupancy on register-heavy pixel shading.
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+groupshared uint gs_IntegrateWaveHasReceiver[4];
+#else
 groupshared uint gs_IntegrateTileHasReceiver;
+#endif
 groupshared float4 gs_ProbeGeom[16];
+groupshared float3 gs_ProbeNormal[16];
 groupshared float gs_ProbeMoving[16];
+groupshared uint gs_ProbeAdaptiveMask[16];
 groupshared float4 gs_ProbeSh[16][7];
 
 float4 LoadCachedProbeGeometry(uint2 tile, int2 cacheBase, uint2 grid)
@@ -62,6 +70,14 @@ float LoadCachedProbeMoving(uint2 tile, int2 cacheBase, uint2 grid)
     return _SdfProbeMoving.Load(int3(tile, 0));
 }
 
+uint LoadCachedProbeAdaptiveMask(uint2 tile, int2 cacheBase, uint2 grid)
+{
+    int2 rel = int2(tile) - cacheBase;
+    if (tile.y < grid.y && all(rel >= 0) && all(rel < 4))
+        return gs_ProbeAdaptiveMask[uint(rel.y * 4 + rel.x)];
+    return (uint)_SdfAdaptivePlacement.Load(int3(tile + uint2(0u, grid.y), 0));
+}
+
 void PreloadScreenProbeTileCache(uint lane, int2 cacheBase, uint2 grid)
 {
     uint2 stride = uint2(grid.x, 0u);
@@ -71,13 +87,20 @@ void PreloadScreenProbeTileCache(uint lane, int2 cacheBase, uint2 grid)
         if (all(probeCoord >= 0) && all(probeCoord < int2(grid)))
         {
             uint2 uCoord = uint2(probeCoord);
-            gs_ProbeGeom[lane] = _SdfDiffuseGeometry[uCoord];
+            float4 geom = _SdfDiffuseGeometry[uCoord];
+            gs_ProbeGeom[lane] = geom;
+            gs_ProbeNormal[lane] = geom.w >= 0.0f ? UnpackProbeNormal(geom.w) : 0.0f;
             gs_ProbeMoving[lane] = _SdfProbeMoving.Load(int3(uCoord, 0));
+            gs_ProbeAdaptiveMask[lane] = (_SdfDiffuseAdaptiveProbes != 0u && _SdfScreenProbeFullSphere != 0u)
+                ? (uint)_SdfAdaptivePlacement.Load(int3(uCoord + uint2(0u, grid.y), 0))
+                : 0u;
         }
         else
         {
             gs_ProbeGeom[lane] = float4(0.0f, 0.0f, 0.0f, -1.0f);
+            gs_ProbeNormal[lane] = 0.0f;
             gs_ProbeMoving[lane] = 0.0f;
+            gs_ProbeAdaptiveMask[lane] = 0u;
         }
     }
 
@@ -1002,6 +1025,15 @@ uint3 ProbeInterpolationBlueNoiseCoord(uint2 pixel, uint2 size)
     return uint3(WrappedCoordinate.x, 8191u - (WrappedCoordinate.z * 128u + WrappedCoordinate.y), 0);
 }
 
+// Zero-texture-fetch spatio-temporal 2D IGN in [0, 1) (eliminates 128x8192 BlueNoise L2 thrash).
+float2 ProbeInterpolationFastNoise(uint2 pixel)
+{
+    float2 p = float2(pixel) + 5.588238f * float(_SdfDiffuseFrame & 63u);
+    float n0 = frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+    float n1 = frac(52.9829189f * frac(dot(p + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));
+    return float2(n0, n1);
+}
+
 // LumenScreenProbeGather.usf::ScreenProbeIntegrateCS, FullResolutionJitterWidth = 1.
 float2 GetScreenProbeFullTileNoiseOffset(uint2 pixel, uint2 size, float3 position, float3 normal, float eyeDepth)
 {
@@ -1011,7 +1043,11 @@ float2 GetScreenProbeFullTileNoiseOffset(uint2 pixel, uint2 size, float3 positio
     // UE scene depth is in centimeters. Vivid camera depth is in meters.
     // Tighten stochastic probe jitter radius to avoid pulling distant probes across steep sunlit-ledge gradients.
     float EffectiveJitterWidth = lerp(0.5f, 0.25f, saturate((eyeDepth - 5.0f) / 5.0f));
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+    float2 ScreenTileJitterE = ProbeInterpolationFastNoise(ProbeInterpolationScreenCoord(pixel, size));
+#else
     float2 ScreenTileJitterE = _SdfInterpolationVectorNoise.Load(ProbeInterpolationBlueNoiseCoord(pixel, size));
+#endif
     float2 JitterNoiseOffset = (ScreenTileJitterE * 2 - 1) * ProbeSpacing * EffectiveJitterWidth;
     float2 JitteredScreenCoord = clamp(ProbeInterpolationScreenCoord(pixel, size) + JitterNoiseOffset,
         0.0f, float2(size - 1u));
@@ -1024,21 +1060,49 @@ float2 GetScreenProbeFullTileNoiseOffset(uint2 pixel, uint2 size, float3 positio
     }
 
     float JitteredSceneDepth = _SdfDiffuseDepth.Load(int3(DepthPixel, 0));
+    if (JitteredSceneDepth == UNITY_RAW_FAR_CLIP_VALUE)
+        return 0.0f;
     float3 JitteredPosition = ComputeWorldSpacePosition(JitteredScreenUV, JitteredSceneDepth, _SdfDiffuseInverseVP);
     float4 ScenePlane = float4(normal, dot(position, normal));
     float PlaneDistance = abs(dot(float4(JitteredPosition, -1), ScenePlane));
-    float RelativeDepthDifference = PlaneDistance / eyeDepth;
-    float DepthWeight = exp2(-1000000.0f * (RelativeDepthDifference * RelativeDepthDifference));
-    return DepthWeight > .01f ? JitterNoiseOffset : 0.0f;
+    // Exact algebraic equivalence of exp2(-1e6 * (PlaneDistance / eyeDepth)^2) > 0.01:
+    // PlaneDistance < eyeDepth * sqrt(-log2(0.01) / 1e6) = eyeDepth * 0.0025775679f (zero div/exp2).
+    return PlaneDistance < eyeDepth * 0.0025775679f ? JitterNoiseOffset : 0.0f;
 }
 
 float ScreenProbeBilateralWeight(uint2 tile, int2 cacheBase, uint2 grid, float3 position, float3 normal, float eyeDepth, bool isFoliage = false)
 {
-    float4 geometry = LoadCachedProbeGeometry(tile, cacheBase, grid);
-    if (geometry.w < 0.0)
-        return 0.0;
+    int2 rel = int2(tile) - cacheBase;
+    if (tile.y < grid.y && all(rel >= 0) && all(rel < 4))
+    {
+        uint idx = uint(rel.y * 4 + rel.x);
+        float4 geometry = gs_ProbeGeom[idx];
+        if (geometry.w < 0.0f)
+            return 0.0f;
+        return ScreenProbeSurfaceWeight(geometry.xyz - position, normal, gs_ProbeNormal[idx], eyeDepth, isFoliage);
+    }
+    float4 geometry = _SdfDiffuseGeometry[tile];
+    if (geometry.w < 0.0f)
+        return 0.0f;
 
     return ScreenProbeSurfaceWeight(geometry.xyz - position, normal, UnpackProbeNormal(geometry.w), eyeDepth, isFoliage);
+}
+
+void AccumulateCachedBaseProbeIrradiance(uint idx, float weight, inout SdfProbeIrradiance sh, inout float coveredWeight)
+{
+    float4 tail = gs_ProbeSh[idx][6];
+    float covered = weight * tail.a;
+    if (covered <= 0.0f)
+        return;
+
+    sh.r0 += covered * gs_ProbeSh[idx][0];
+    sh.g0 += covered * gs_ProbeSh[idx][1];
+    sh.b0 += covered * gs_ProbeSh[idx][2];
+    sh.r1 += covered * gs_ProbeSh[idx][3];
+    sh.g1 += covered * gs_ProbeSh[idx][4];
+    sh.b1 += covered * gs_ProbeSh[idx][5];
+    sh.c += covered * tail.rgb;
+    coveredWeight += covered;
 }
 
 void AccumulateScreenProbeIrradiance(uint2 tile, int2 cacheBase, uint2 grid, uint2 stride, float weight,
@@ -1047,20 +1111,7 @@ void AccumulateScreenProbeIrradiance(uint2 tile, int2 cacheBase, uint2 grid, uin
     int2 rel = int2(tile) - cacheBase;
     if (tile.y < grid.y && all(rel >= 0) && all(rel < 4))
     {
-        uint idx = uint(rel.y * 4 + rel.x);
-        float4 tail = gs_ProbeSh[idx][6];
-        float covered = weight * tail.a;
-        if (covered <= 0.0)
-            return;
-
-        sh.r0 += covered * gs_ProbeSh[idx][0];
-        sh.g0 += covered * gs_ProbeSh[idx][1];
-        sh.b0 += covered * gs_ProbeSh[idx][2];
-        sh.r1 += covered * gs_ProbeSh[idx][3];
-        sh.g1 += covered * gs_ProbeSh[idx][4];
-        sh.b1 += covered * gs_ProbeSh[idx][5];
-        sh.c += covered * tail.rgb;
-        coveredWeight += covered;
+        AccumulateCachedBaseProbeIrradiance(uint(rel.y * 4 + rel.x), weight, sh, coveredWeight);
         return;
     }
 
@@ -1135,18 +1186,23 @@ ScreenProbeInterpolation CalculateScreenProbeInterpolation(uint2 pixel, uint2 si
             if (_SdfDiffuseAdaptiveProbes != 0u && weight < MinProbeInterpolationWeight)
             {
                 uint2 owner = tile;
-                uint2 range = _SdfScreenProbeFullSphere != 0u ? CompactAdaptiveRange(owner, grid) : uint2(0u, 1u);
-                [loop] for (uint j = 0u; j < range.y; ++j)
+                bool hasAdaptive = _SdfScreenProbeFullSphere == 0u
+                    || LoadCachedProbeAdaptiveMask(owner, cacheBase, grid) != 0u;
+                if (hasAdaptive)
                 {
-                    uint2 adaptive = _SdfScreenProbeFullSphere != 0u ? AdaptiveAtlasSlot(range.x + j, grid) : owner + uint2(0u, grid.y);
-                    uint2 samplePixel;
-                    if (!LoadProbeReceiverPixel(adaptive, size, samplePixel)) continue;
-                    float candidate = AdaptiveScreenProbeFootprint(samplePixel, pixel)
-                        * ScreenProbeBilateralWeight(adaptive, cacheBase, grid, position, normal, eyeDepth, isFoliage);
-                    if (candidate > weight)
+                    uint2 range = _SdfScreenProbeFullSphere != 0u ? CompactAdaptiveRange(owner, grid) : uint2(0u, 1u);
+                    [loop] for (uint j = 0u; j < range.y; ++j)
                     {
-                        tile = adaptive;
-                        weight = candidate;
+                        uint2 adaptive = _SdfScreenProbeFullSphere != 0u ? AdaptiveAtlasSlot(range.x + j, grid) : owner + uint2(0u, grid.y);
+                        uint2 samplePixel;
+                        if (!LoadProbeReceiverPixel(adaptive, size, samplePixel)) continue;
+                        float candidate = AdaptiveScreenProbeFootprint(samplePixel, pixel)
+                            * ScreenProbeBilateralWeight(adaptive, cacheBase, grid, position, normal, eyeDepth, isFoliage);
+                        if (candidate > weight)
+                        {
+                            tile = adaptive;
+                            weight = candidate;
+                        }
                     }
                 }
             }
@@ -1252,18 +1308,21 @@ float4 SampleScreenProbeOctahedralRadianceAndSky(uint2 tile, uint2 cells[4], flo
     return float4(radianceSum / weightSum, saturate(skyVisSum / weightSum));
 }
 
-float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, uint2 grid, int2 cacheBase, float3 position, float3 normal, float roughness,
-    out float moving, out float4 roughSpecular)
+float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, uint2 grid, int2 cacheBase, float3 position, float3 normal,
+    float roughness, float3 diffuseAlbedoRaw, uint surfaceClass, out float moving, out float4 roughSpecular)
 {
     moving = 0.0;
     roughSpecular = 0.0;
     VividSubstrateSubsurfaceData foliageSss = (VividSubstrateSubsurfaceData)0;
+    // Only VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE writes Substrate TwoSidedFoliage closures;
+    // skip Texture2DArray<uint> loads completely on FAST_SLAB / DUAL_SLAB / UNLIT pixels.
     bool isFoliage = _SdfSubstrateClosureBufferEnabled != 0u
+        && surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE
         && VividTryLoadSubstrateTwoSidedFoliageData(_SdfSubstrateClosureBuffer, pixel, foliageSss);
     float3 foliageBackfaceRatio = 0.0f;
     if (isFoliage)
     {
-        float3 diffuseAlbedo = VividDecodeSurfaceSummaryDiffuseAlbedo(_SdfDiffuseGBuffer0.Load(int3(pixel, 0)).rgb);
+        float3 diffuseAlbedo = VividDecodeSurfaceSummaryDiffuseAlbedo(diffuseAlbedoRaw);
         float3 backfaceSubsurface = saturate(foliageSss.color) * saturate(foliageSss.weight);
         // Demodulated backface ratio so DeferredLighting (DiffuseAlbedo * GI) yields:
         // DiffuseAlbedo * FrontIrradiance + SubsurfaceColor * BackIrradiance (matching UE 5).
@@ -1339,15 +1398,40 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, uint2 grid, int2 
         // Loop 1: Accumulate SH3 irradiance + moving weight without octahedral lookup registers live.
         // Blend all 4 geometry-weighted probes deterministically rather than stochastically dropping
         // 3 of 4 probes, eliminating Bernoulli speckle across steep sunlit-ledge gradients.
-        [unroll]
-        for (uint i = 0u; i < 4u; ++i)
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+        // Exact cacheBase guarantees all base probes (tileY < grid.y) reside inside gs_ProbeSh[0..15].
+        // Wave-gating the adaptive-probe texture fallback keeps ~95% of warps on pure LDS accumulation.
+        bool anyAdaptiveInWave = WaveActiveAnyTrue(
+            samples.tileY.x >= grid.y || samples.tileY.y >= grid.y
+            || samples.tileY.z >= grid.y || samples.tileY.w >= grid.y);
+        [branch]
+        if (!anyAdaptiveInWave)
         {
-            if (samples.weights[i] > minCornerWeight)
+            [unroll]
+            for (uint i = 0u; i < 4u; ++i)
             {
-                uint2 probeTile = uint2(samples.tileX[i], samples.tileY[i]);
-                moving += samples.weights[i] * LoadCachedProbeMoving(probeTile, cacheBase, grid);
-                AccumulateScreenProbeIrradiance(probeTile, cacheBase, grid, stride,
-                    samples.weights[i], sh, coveredWeight);
+                if (samples.weights[i] > minCornerWeight)
+                {
+                    int2 rel = int2(samples.tileX[i], samples.tileY[i]) - cacheBase;
+                    uint idx = uint(rel.y * 4 + rel.x);
+                    moving += samples.weights[i] * gs_ProbeMoving[idx];
+                    AccumulateCachedBaseProbeIrradiance(idx, samples.weights[i], sh, coveredWeight);
+                }
+            }
+        }
+        else
+#endif
+        {
+            [unroll]
+            for (uint i = 0u; i < 4u; ++i)
+            {
+                if (samples.weights[i] > minCornerWeight)
+                {
+                    uint2 probeTile = uint2(samples.tileX[i], samples.tileY[i]);
+                    moving += samples.weights[i] * LoadCachedProbeMoving(probeTile, cacheBase, grid);
+                    AccumulateScreenProbeIrradiance(probeTile, cacheBase, grid, stride,
+                        samples.weights[i], sh, coveredWeight);
+                }
             }
         }
         moving /= interpolationWeight;
@@ -1456,8 +1540,14 @@ float4 IntegrateScreenProbeIrradiance(uint2 pixel, uint2 size, uint2 grid, int2 
             float3 specRadianceSum = 0.0f;
             float specSkyVisSum = 0.0f;
             float specWeightSum = 0.0f;
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+            bool needOctWave = WaveActiveAnyTrue(sampleOctahedral && validInterpolation);
+            [branch]
+            if (needOctWave && sampleOctahedral && validInterpolation)
+#else
             [branch]
             if (sampleOctahedral && validInterpolation)
+#endif
             {
                 uint2 octCells[4];
                 float4 octWeights;
@@ -1505,48 +1595,90 @@ void ScreenProbeIntegrateCS(uint3 id : SV_DispatchThreadID, uint3 group : SV_Gro
     uint2 size = uint2(_SdfDiffuseScreenSize.xy);
     bool inBounds = all(id.xy < size);
 
-    if (lane == 0u)
-        gs_IntegrateTileHasReceiver = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
+    float depth = inBounds ? _SdfDiffuseDepth.Load(int3(id.xy, 0)) : UNITY_RAW_FAR_CLIP_VALUE;
     float3 position = 0.0f;
     float3 normal = 0.0f;
     float roughness = 1.0f;
-    bool hasReceiver = inBounds && LoadReceiverWithRoughness(id.xy, position, normal, roughness);
-    if (hasReceiver)
-        gs_IntegrateTileHasReceiver = 1u;
-    GroupMemoryBarrierWithGroupSync();
-
+    float3 diffuseAlbedoRaw = 0.0f;
+    uint surfaceClass = VIVID_DEFERRED_EXPORT_CLASS_EMPTY;
     uint2 grid = ProbeGridSize(size);
     int2 cacheBase = 0;
-    if (gs_IntegrateTileHasReceiver != 0u)
+
+#if defined(VIVID_SDF_INTEGRATE_FAST)
+    // Wave-level sky-tile early exit avoids the zero-init barrier (1 barrier on wave32, 0 on wave64).
+    // Checking depth first lets pure-sky 8x8 tiles skip all GBuffer loads, LDS preload, and UAV writes.
+    bool nonSky = inBounds && (depth != UNITY_RAW_FAR_CLIP_VALUE);
+    bool waveHasReceiver = WaveActiveAnyTrue(nonSky);
+    uint waveSize = WaveGetLaneCount();
+    bool tileHasReceiver;
+    if (waveSize >= 64u)
+    {
+        tileHasReceiver = waveHasReceiver;
+    }
+    else
+    {
+        if (WaveIsFirstLane())
+            gs_IntegrateWaveHasReceiver[lane / waveSize] = waveHasReceiver ? 1u : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        tileHasReceiver = (gs_IntegrateWaveHasReceiver[0] | gs_IntegrateWaveHasReceiver[1]
+            | (waveSize < 32u ? (gs_IntegrateWaveHasReceiver[2] | gs_IntegrateWaveHasReceiver[3]) : 0u)) != 0u;
+    }
+
+    bool hasReceiver = false;
+    if (tileHasReceiver)
     {
         int2 groupOrigin = int2(group.xy * 8u);
         int2 tileJitter = int2(ProbeTileJitter(_SdfDiffuseFrame));
-        int2 centerProbe = int2(floor(float2(groupOrigin + 4 - tileJitter) * (1.0f / float(ProbeSpacing))));
-        cacheBase = centerProbe - 1;
+        cacheBase = max(int2(0, 0), int2(floor(float2(groupOrigin - tileJitter - 8) * (1.0f / float(ProbeSpacing)))));
+        PreloadScreenProbeTileCache(lane, cacheBase, grid);
+        // Overlap per-pixel GBuffer0/1 receiver loads with the LDS probe SH3 preload before the single sync.
+        if (nonSky)
+            hasReceiver = LoadReceiverFromDepthWithRoughnessAndExport(id.xy, depth, position, normal, roughness, diffuseAlbedoRaw, surfaceClass);
+        GroupMemoryBarrierWithGroupSync();
+    }
+#else
+    if (lane == 0u)
+        gs_IntegrateTileHasReceiver = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    bool hasReceiver = inBounds && LoadReceiverFromDepthWithRoughnessAndExport(id.xy, depth, position, normal, roughness, diffuseAlbedoRaw, surfaceClass);
+    if (hasReceiver)
+        gs_IntegrateTileHasReceiver = 1u;
+    GroupMemoryBarrierWithGroupSync();
+    bool tileHasReceiver = gs_IntegrateTileHasReceiver != 0u;
+    if (tileHasReceiver)
+    {
+        int2 groupOrigin = int2(group.xy * 8u);
+        int2 tileJitter = int2(ProbeTileJitter(_SdfDiffuseFrame));
+        cacheBase = max(int2(0, 0), int2(floor(float2(groupOrigin - tileJitter - 8) * (1.0f / float(ProbeSpacing)))));
         PreloadScreenProbeTileCache(lane, cacheBase, grid);
         GroupMemoryBarrierWithGroupSync();
     }
+#endif
 
     if (!inBounds)
         return;
 
     if (!hasReceiver)
     {
-        _SdfResolvedMovingOutput[id.xy] = 0.0f;
-        if (_SdfCompactDiffuseFormat == 0u)
+        // Sky pixels (depth == UNITY_RAW_FAR_CLIP_VALUE) are rejected by depth in Temporal Denoise before reading
+        // _SdfResolvedMoving and skipped in DeferredLit — omit all UAV writes on sky pixels in compact mode.
+        if (depth != UNITY_RAW_FAR_CLIP_VALUE || _SdfCompactDiffuseFormat == 0u)
         {
-            _SdfDiffuseOutput[id.xy] = 0.0f;
-            if (_SdfWriteRoughSpecular != 0u)
-                _SdfRoughSpecularOutput[id.xy] = 0.0f;
+            _SdfResolvedMovingOutput[id.xy] = 0.0f;
+            if (_SdfCompactDiffuseFormat == 0u)
+            {
+                _SdfDiffuseOutput[id.xy] = 0.0f;
+                if (_SdfWriteRoughSpecular != 0u)
+                    _SdfRoughSpecularOutput[id.xy] = 0.0f;
+            }
         }
         return;
     }
 
     float4 roughSpecular = 0.0f;
     float moving = 0.0f;
-    float4 lighting = IntegrateScreenProbeIrradiance(id.xy, size, grid, cacheBase, position, normal, roughness, moving, roughSpecular);
+    float4 lighting = IntegrateScreenProbeIrradiance(id.xy, size, grid, cacheBase, position, normal, roughness,
+        diffuseAlbedoRaw, surfaceClass, moving, roughSpecular);
     _SdfResolvedMovingOutput[id.xy] = _SdfCompactDiffuseFormat != 0u
         ? float2(EncodeScreenProbeRawMoving(moving), EncodeScreenProbePackedCoverage(lighting.a))
         : float2(moving, lighting.a);

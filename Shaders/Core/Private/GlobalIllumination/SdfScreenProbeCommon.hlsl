@@ -252,19 +252,22 @@ float3 SdfQuantizeR11G11B10F(float3 value, float dither)
     return (x <= 0.0f) ? 0.0f : ((x < 6.103515625e-5f) ? subQ : normQ);
 }
 
-bool LoadReceiverWithDepthAndRoughness(uint2 pixel, out float depth, out float3 position, out float3 normal, out float roughness)
+bool LoadReceiverFromDepthWithRoughnessAndExport(uint2 pixel, float depth, out float3 position, out float3 normal,
+    out float roughness, out float3 diffuseAlbedoRaw, out uint surfaceClass)
 {
     position = 0.0;
     normal = 0.0;
     roughness = 1.0;
-    depth = _SdfDiffuseDepth.Load(int3(pixel, 0));
+    diffuseAlbedoRaw = 0.0;
+    surfaceClass = VIVID_DEFERRED_EXPORT_CLASS_EMPTY;
     if (depth == UNITY_RAW_FAR_CLIP_VALUE)
         return false;
     float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(pixel, 0));
     if (!VividIsSurfaceSummaryGBufferABIValid(rt1.a))
         return false;
-    uint exportHeader = VividDecodeDeferredExportHeader(_SdfDiffuseGBuffer0.Load(int3(pixel, 0)).a);
-    uint surfaceClass = VividGetDeferredExportClass(exportHeader);
+    float4 rt0 = _SdfDiffuseGBuffer0.Load(int3(pixel, 0));
+    uint exportHeader = VividDecodeDeferredExportHeader(rt0.a);
+    surfaceClass = VividGetDeferredExportClass(exportHeader);
     bool isStylizedDiffuseGiReceiver = (surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_UNLIT)
         && VividHasDeferredExportFlag(exportHeader, VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_SSR);
     if (surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_FAST_SLAB
@@ -277,7 +280,22 @@ bool LoadReceiverWithDepthAndRoughness(uint2 pixel, out float depth, out float3 
     position = ComputeWorldSpacePosition(uv, depth, _SdfDiffuseInverseVP);
     normal = VividDecodeSurfaceSummaryNormal(rt1.xy);
     roughness = saturate(rt1.z);
+    diffuseAlbedoRaw = rt0.rgb;
     return true;
+}
+
+bool LoadReceiverWithDepthRoughnessAndExport(uint2 pixel, out float depth, out float3 position, out float3 normal,
+    out float roughness, out float3 diffuseAlbedoRaw, out uint surfaceClass)
+{
+    depth = _SdfDiffuseDepth.Load(int3(pixel, 0));
+    return LoadReceiverFromDepthWithRoughnessAndExport(pixel, depth, position, normal, roughness, diffuseAlbedoRaw, surfaceClass);
+}
+
+bool LoadReceiverWithDepthAndRoughness(uint2 pixel, out float depth, out float3 position, out float3 normal, out float roughness)
+{
+    float3 unusedAlbedo;
+    uint unusedClass;
+    return LoadReceiverWithDepthRoughnessAndExport(pixel, depth, position, normal, roughness, unusedAlbedo, unusedClass);
 }
 
 bool LoadReceiverWithRoughness(uint2 pixel, out float3 position, out float3 normal, out float roughness)

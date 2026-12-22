@@ -27,6 +27,14 @@ Material:
         m_Texture: {fileID: 0}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
+    - _OceanCloudMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _OceanWhitecapMaskMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     - _ShoreFoamMaskMap:
         m_Texture: {fileID: 2800000, guid: 4677958610f4c7340a366536962c662b, type: 3}
         m_Scale: {x: 1, y: 1}
@@ -52,17 +60,33 @@ Material:
     - _DetailNormalScale: 0
     - _DetailNormalTiling: 0.25
     - _EdgeFadeDepth: 0.14
+    - _FoamLeadrRoughnessBoost: 0.2
     - _FoamScale: 1.65
     - _GlitterRoughness: 0.18
     - _GlitterStrength: 0.26
     - _HorizonRoughness: 0.14
     - _LocalWakeScale: 1.1
+    - _ReefFoamBaseDecay: 0.25
+    - _ReefFoamBoilCollapse: 0.92
+    - _ReefFoamDensityGamma: 0.62
+    - _ReefFoamDistanceFade: 0.38
+    - _ReefFoamDriftScale: 1
+    - _ReefFoamFootDecay: 0.11
+    - _ReefFoamImpactRate: 20
+    - _ReefFoamOrbitalScale: 1
+    - _ReefFoamRippleSuppress: 0.65
+    - _ReefFoamSplashReach: 0.68
+    - _ReefFoamSplashStrength: 1
+    - _ReefFoamTroughMinOpacity: 0.38
     - _ReflectionIntensity: 1.05
     - _RefractionStrength: 0.95
     - _RockCrashWashIntensity: 1.15
+    - _RockRunoffFoamCoverage: 1
+    - _RockRunoffFoamDecayScale: 1
     - _SSRMaxDistance: 28
     - _SSRStrength: 0.75
     - _SSRThickness: 0.42
+    - _SandDryHalfLife: 7.5
     - _ScatterDistortion: 0.42
     - _ScatterPower: 4.2
     - _ScatterStrength: 1.15
@@ -73,6 +97,9 @@ Material:
     - _ShoreFoamContrast: 1.18
     - _ShoreFoamDistortion: 0.48
     - _ShoreFoamFlowSpeed: 0.36
+    - _ShoreFoamHalfLife: 2.8
+    - _ShoreFoamHeight: 0.022
+    - _ShoreFoamLifecycle: 0
     - _ShoreFoamMode: 1
     - _ShoreFoamTileScale: 0.135
     - _ShoreSurfDepth: 1.15
@@ -90,6 +117,8 @@ Material:
     - _WaveHeightScale: 0.92
     - _WaveSpeed: 1
     - _WetShoreDarkening: 0.35
+    - _WhitecapFoldModulation: 1
+    - _WhitecapHatsThreshold: 0.48
     - _WhitecapIntensity: 0.85
     - _WhitecapThreshold: 0.38
     - _WindCoupling: 0.75
@@ -99,6 +128,7 @@ Material:
     - _CrestScatterColor: {r: 0.055, g: 0.62, b: 0.48, a: 1}
     - _DeepScatterColor: {r: 0.007, g: 0.044, b: 0.095, a: 1}
     - _FoamColor: {r: 0.92, g: 0.96, b: 0.98, a: 1}
+    - _OceanCloudProjection: {r: 0, g: 0, b: 0, a: 0}
     - _ScatterColor: {r: 0.014, g: 0.24, b: 0.3, a: 1}
     - _ShallowColor: {r: 0.68, g: 0.95, b: 0.9, a: 1}
     - _WindDirection: {r: 0.86, g: 0, b: 0.51, a: 0}

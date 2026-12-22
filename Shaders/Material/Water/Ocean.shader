@@ -245,6 +245,8 @@ Shader "VividRP/Material/Water/Ocean"
             // Use one clock for the displaced breaker, its foam and the wet rock pass.
             float _VividOceanSimTime;
             Texture2D<float> _OceanSandHeight;
+            // Signed surface history, in the same wrapped XZ grid. Sand retains positive
+            // pore moisture. Flooded rock shelves retain negative, short-lived water.
             Texture2D<float> _VividOceanSandMoisture;
             // G/A: mobile foam and its travel moment. R/B: sand residue and film,
             // or negative run-up height and feed in water cells off a rock face.
@@ -254,6 +256,11 @@ Shader "VividRP/Material/Water/Ocean"
             // R = active water film depth, G = entrained foam mass, BA = world XZ flow velocity (m/s).
             Texture2D<float4> _VividOceanRockRunoff;
             float4 _VividOceanRockRunoffGrid; // origin XZ, inverse extent, extent in metres
+            // Local top surface. R/G are metres of water and entrained foam
+            // equivalent, BA is horizontal velocity (m/s). No writeback to SWE.
+            Texture2D<float> _OceanRockBed;
+            Texture2D<float4> _OceanRockFilm;
+            float4 _OceanRockFilmGrid;
 
             float OceanShoreTime()
             {
@@ -418,6 +425,73 @@ Shader "VividRP/Material/Water/Ocean"
                 return _VividOceanRockRunoff.SampleLevel(sampler_LinearClamp, uv, 0.0f);
             }
 
+            // Blend only supported directions. Opposing normals across a ridge can
+            // cancel at half weight and turn a tiny change into a 180 degree flip.
+            float2 OceanBlendFacing(float2 baseDir, float2 faceDir, float weight)
+            {
+                float agreement = smoothstep(-0.98f, -0.70f, dot(baseDir, faceDir));
+                float2 dir = lerp(baseDir, faceDir, weight * agreement);
+                return dir * rsqrt(max(dot(dir, dir), 1e-8f));
+            }
+
+            #if defined(VIVID_OCEAN_SHORE_FIELD)
+            // Use the same world-space grade for the visible film and its history.
+            // Keep the four taps shared with the overhang rejection test.
+            float2 OceanShelfDownhill(float2 uv, out float highest)
+            {
+                const float radius = 0.55f;
+                float2 r = float2(radius * _VividOceanShoreFieldParams.z, 0.0f);
+                float2 lo = float2(_OceanSandHeight.SampleLevel(sampler_LinearClamp, uv - r.xy, 0),
+                                   _OceanSandHeight.SampleLevel(sampler_LinearClamp, uv - r.yx, 0));
+                float2 hi = float2(_OceanSandHeight.SampleLevel(sampler_LinearClamp, uv + r.xy, 0),
+                                   _OceanSandHeight.SampleLevel(sampler_LinearClamp, uv + r.yx, 0));
+                highest = max(max(lo.x, lo.y), max(hi.x, hi.y));
+                return (lo - hi) / (2.0f * radius);
+            }
+
+            float2 OceanShelfFacing(float2 downhill, float2 shoreNormal)
+            {
+                float grade = length(downhill);
+                float2 bedDir = downhill * rcp(max(grade, 1e-6f));
+                // The distance-field normal can point across a ridge on dry land.
+                // Only use it to guide a nearly level bed, never reverse a slope.
+                return OceanBlendFacing(bedDir, shoreNormal, 1.0f - smoothstep(0.015f, 0.10f, grade));
+            }
+
+            // Distinguish a low shelf surrounded by water from the sloping mainland.
+            // The cliff-protected depth spans small boulders. Require deep water on
+            // three sides and some water on the fourth. A local height spike
+            // from a rock or pier leg must not cut a hole in neighbouring sand.
+            float OceanRockReceiver(float2 uv, float trueDepth)
+            {
+                // Center check first: on ~95% of mainland beach/cliff pixels bed <= trueDepth + 0.08,
+                // returning 0 identically while skipping all four +-5m neighborhood taps.
+                float bed = _VividOceanShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, uv, 0);
+                float bedDiff = bed - trueDepth;
+                if (bedDiff <= 0.08f)
+                    return 0.0f;
+
+                float2 r = float2(5.0f * _VividOceanShoreFieldParams.z, 0.0f);
+                float2 a = float2(_VividOceanShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, uv - r.xy, 0),
+                                  _VividOceanShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, uv + r.xy, 0));
+                float2 b = float2(_VividOceanShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, uv - r.yx, 0),
+                                  _VividOceanShoreSmoothDepthMap.SampleLevel(sampler_LinearClamp, uv + r.yx, 0));
+                float third = min(min(max(a.x, a.y), max(b.x, b.y)), max(min(a.x, a.y), min(b.x, b.y)));
+                float shallowest = min(min(a.x, a.y), min(b.x, b.y));
+                return smoothstep(0.19f, 0.32f, shallowest) * smoothstep(0.48f, 0.66f, third)
+                    * smoothstep(0.08f, 0.24f, bedDiff);
+            }
+            #endif
+
+            // Approximate pile-up at the toe of a shelf. Limit
+            // its run-up to one incident amplitude and a small fraction of the
+            // maximum wall reach. A trough supplies no extra water.
+            float OceanShelfHead(float waterY)
+            {
+                return waterY + min(max(waterY, 0.0f), 0.12f * _ShoreWetHeight);
+            }
+
+
             // Trace seaward from the visible rock face into active reef-wash history cells.
             // Blending -wind with the pixel's outward horizontal normal lets both broad sloping
             // windward boulder faces and curved flanks read the adjacent water cells cleanly.
@@ -440,17 +514,22 @@ Shader "VividRP/Material/Water/Ocean"
                 // Search up to 2.65m seaward so sloping coastal boulders reach active reef cells
                 // (depth > 0.53m) without abrupt cutoff on upper wet rock shelves.
                 static const float kTapMeters[6] = { 0.14f, 0.52f, 0.96f, 1.46f, 2.02f, 2.65f };
+                // Average pairs from the same impact. Taking two independent maxima
+                // paired an old high-water mark with the feed of a different crest.
                 float2 state = 0.0f.xx;
+                float sum = 0.0f;
                 [unroll]
                 for (int i = 0; i < 6; ++i)
                 {
                     float d = kTapMeters[i];
-                    float2 tap = uv + stepUV * d;
-                    float2 wash = -_VividOceanShoreFoamHistory.SampleLevel(sampler_LinearClamp, tap, 0.0f).rb;
-                    float tapAtten = exp2(-0.14f * max(d - 0.50f, 0.0f));
-                    state = max(state, wash * tapAtten);
+                    float2 wash = max(-_VividOceanShoreFoamHistory.SampleLevel(
+                        sampler_LinearClamp, uv + stepUV * d, 0.0f).rb, 0.0f.xx);
+                    float attenuation = exp2(-0.32f * d);
+                    float influence = wash.x * attenuation;
+                    state += wash * (influence * attenuation);
+                    sum += influence;
                 }
-                return state;
+                return state / (sum + 0.012f);
             }
 
             // Stretch-free 3D triplanar noise + exact tangent-space gradient projected onto (acrossDirWS, downDirWS).
@@ -511,6 +590,44 @@ Shader "VividRP/Material/Water/Ocean"
                 return acc;
             }
 
+            // Bilinear filtering across a ledge can project the water below it
+            // onto a dry rock. Reject mismatched heights and weight velocity by
+            // water mass. Unsupported vertical faces retain the wall solution.
+            float4 OceanRockFilmAt(float3 rockWS, out float support)
+            {
+                #if defined(VIVID_OCEAN_SHORE_FIELD) && defined(VIVID_OCEAN_FFT_CASCADES)
+                float2 uv = (rockWS.xz - _OceanRockFilmGrid.xy) * _OceanRockFilmGrid.z;
+                float2 edge = min(uv, 1.0f - uv);
+                support = smoothstep(0.015f, 0.07f, min(edge.x, edge.y));
+                if (support <= 0.0f)
+                    return 0.0f.xxxx;
+                uint width, height;
+                _OceanRockFilm.GetDimensions(width, height);
+                float2 pos = uv * float2(width, height) - 0.5f;
+                int2 base = int2(floor(pos));
+                float2 f = frac(pos);
+                float4 q = 0.0f.xxxx;
+                float sum = 0.0f;
+                [unroll]
+                for (int i = 0; i < 4; ++i)
+                {
+                    int2 offset = int2(i & 1, i >> 1);
+                    int3 coord = int3(base + offset, 0);
+                    float2 bilinear = lerp(1.0f - f, f, float2(offset));
+                    float mismatch = abs(_OceanRockBed.Load(coord) - rockWS.y);
+                    float w = bilinear.x * bilinear.y * (1.0f - smoothstep(0.065f, 0.21f, mismatch));
+                    float4 cell = _OceanRockFilm.Load(coord);
+                    q += float4(cell.rg, cell.ba * cell.r) * w;
+                    sum += w;
+                }
+                support *= smoothstep(0.08f, 0.63f, sum);
+                return float4(q.rg / max(sum, 1e-4f), q.ba / max(q.r, 0.0001f));
+                #else
+                support = 0.0f;
+                return 0.0f.xxxx;
+                #endif
+            }
+
             // Sample the climbing wave sheet and 3D gravity-driven runoff streams on exposed rock
             // and just below the waterline so Pass 1 and Pass 2 join seamlessly.
             struct OceanRockSheet
@@ -528,34 +645,31 @@ Shader "VividRP/Material/Water/Ocean"
             };
 
             OceanRockSheet OceanSampleRockSheet(
-                float3 rockWS, float height, float3 macroN, float3 detailN,
+                float3 rockWS, float height, float3 macroN, float3 detailN, float geometricUp,
                 float crevice01, float ridge01, float2 wind, float dist,
-                float camDist, float waterY, float pulse, float simTime,
+                float camDist, float waterY, float pulse, float receiver, float shelfWater,
+                float2 drain, float wallWeight, float simTime,
                 out float3 downDirWS, out float3 acrossDirWS)
             {
                 OceanRockSheet sheet = (OceanRockSheet)0;
 
                 // Build 3D steepest-descent surface tangent frame (gravity projected onto rock face)
                 float horizLen = length(macroN.xz);
-                float2 outwardXZ = (horizLen > 0.10f) ? (macroN.xz * rcp(horizLen)) : -wind;
-                float3 gravTan = float3(0.0f, -1.0f, 0.0f) - macroN * (-macroN.y);
-                float3 flatDrain = float3(-wind.x, 0.0f, -wind.y);
+                float3 flatDrain = float3(drain.x, 0.0f, drain.y);
                 flatDrain = SafeNormalize(flatDrain - macroN * dot(flatDrain, macroN));
-                float slopeBlend = smoothstep(0.08f, 0.26f, horizLen);
-                float3 gravDownWS = SafeNormalize(lerp(flatDrain, gravTan * rcp(max(horizLen, 1e-4f)), slopeBlend));
+                float3 gravTan = macroN * macroN.y - float3(0.0f, 1.0f, 0.0f);
+                float3 gravDownWS = SafeNormalize(lerp(flatDrain, gravTan * rcp(max(horizLen, 1e-4f)), wallWeight));
                 downDirWS = gravDownWS;
                 acrossDirWS = SafeNormalize(cross(macroN, downDirWS));
 
                 float overhangMask = smoothstep(-0.24f, 0.06f, macroN.y);
                 float distCamFade = 1.0f - smoothstep(75.0f, 140.0f, camDist);
-                float windwardFactor = lerp(0.58f, 1.18f, smoothstep(-0.55f, 0.55f, dot(outwardXZ, -wind)));
-                float strength = _RockCrashWashIntensity * (1.0f - smoothstep(0.65f, 2.4f, dist))
-                    * distCamFade * smoothstep(-0.32f, 0.04f, height)
-                    * overhangMask;
+                float strength = receiver * _RockCrashWashIntensity * (1.0f - smoothstep(0.65f, 2.4f, dist))
+                    * distCamFade * smoothstep(-0.32f, 0.04f, height) * overhangMask;
                 if (strength < 1e-3f || !OceanShoreWetnessEnabled())
                     return sheet;
 
-                // Sample world-space P1 overtopping & gravity runoff field (covers windward, rock crown & leeward slopes!)
+                // Keep the transported water, air and velocity together across the crest.
                 float simWeight;
                 float4 runoffSim = OceanSampleRockRunoffField(rockWS.xz, simWeight);
                 // Height-coherence & vertical ceiling gate: covers up to 1.65m reef boulder crowns while preventing
@@ -567,76 +681,77 @@ Shader "VividRP/Material/Water/Ocean"
                 float simWater = max(runoffSim.r, 0.0f) * simWeight;
                 float simFoam = max(runoffSim.g, 0.0f) * simWeight;
                 float2 simVelXZ = runoffSim.ba * simWeight;
-                float simPresence = smoothstep(0.014f, 0.12f, simWater + simFoam * 0.55f);
+                float support;
+                float4 film = OceanRockFilmAt(rockWS, support);
+                // Near a vertical face a single XZ cell covers a tall strip of
+                // rock. Hand it back to the wall wash before that strip appears.
+                support *= smoothstep(0.18f, 0.57f, min(geometricUp, macroN.y));
+                float coverage = smoothstep(0.00045f, 0.014f, film.r);
+                float airFraction = saturate(film.g / max(film.r, 0.0015f));
+                simVelXZ = lerp(simVelXZ, film.ba, support);
 
-                // Project simulated 2D horizontal momentum onto the 3D rock surface tangent plane,
-                // decomposing into gravity-aligned downhill flow vs parallel/uphill wave-driven flow.
-                // Parallel/uphill deflection is strictly gated by real-time wave presence (waveNear)
-                // or active high-momentum overtopping, so the moment a wave retreats from the boulder,
-                // water immediately converges to 100% pure 3D steepest-descent gravity drainage!
-                float waveNear = saturate(max(pulse * 1.35f, smoothstep(0.42f, -0.04f, height - waterY)));
+                // Contact, run-up and retained water overlap. Use a single film
+                // so the same wave cannot deposit foam twice on the way through.
+                float tracking;
+                float2 history = OceanRockWashHistory(rockWS.xz, wind, drain, dist, tracking);
+                float hAboveWater = height - waterY;
+                float shelfGap = height - OceanShelfHead(waterY);
+                float surgeContact = (1.0f - smoothstep(-0.03f, 0.055f, shelfGap)) * smoothstep(0.0f, 0.075f, waterY);
+                float contact = max(1.0f - smoothstep(-0.035f, 0.045f, hAboveWater), surgeContact);
+                float windward = smoothstep(-0.58f, 0.48f, dot(drain, -wind));
+                float wall = smoothstep(0.12f, 0.52f, horizLen) * lerp(0.28f, 1.0f, windward);
+                float2 state = lerp(float2(_ShoreWetHeight * pulse, pulse), history, tracking);
+                float climb = smoothstep(0.01f, 0.22f, state.x) * wall;
+                float crestHead = state.x + 0.05f * (crevice01 - ridge01);
+                float rise = climb * smoothstep(-0.035f, 0.14f, crestHead - height);
+                float carried = smoothstep(0.008f, 0.52f, simWater);
+                float held = shelfWater * (1.0f - smoothstep(0.05f, 0.25f, height));
+                float liquid = max(max(contact, rise), max(held, carried));
+                // The visible waterline can wet the toe immediately. Beyond it
+                // the film must have travelled here from a neighbouring cell.
+                float toe = (1.0f - smoothstep(0.025f, 0.19f, height)) * contact;
+                liquid = lerp(liquid, max(coverage, toe), support);
+                carried = lerp(carried, coverage, support);
+                float activeStrength = saturate(strength * liquid);
+                [branch]
+                if (activeStrength < 0.003f)
+                    return sheet;
+
+                float waveNear = max(surgeContact, rise * smoothstep(0.035f, 0.44f, state.y));
+                waveNear = lerp(waveNear, toe * surgeContact, support);
+                // Only a live impact or a moving bore can push uphill.
                 float3 simVel3D = float3(simVelXZ.x, 0.0f, simVelXZ.y);
-                simVel3D -= macroN * dot(simVel3D, macroN);
+                float vertical = -dot(simVel3D, macroN) / max(macroN.y, 0.35f);
+                simVel3D = lerp(simVel3D - macroN * dot(simVel3D, macroN),
+                    float3(simVelXZ.x, vertical, simVelXZ.y), support);
                 float simSpeed = length(simVel3D);
                 float3 simDown3D = gravDownWS * max(dot(simVel3D, gravDownWS), 0.0f);
                 float3 simCrossUp3D = simVel3D - simDown3D;
                 float activeBoreCarry = smoothstep(0.38f, 1.05f, simWater) * smoothstep(1.10f, 2.60f, simSpeed);
                 float parallelAllow = saturate(max(waveNear, activeBoreCarry * 0.72f));
+                parallelAllow = lerp(parallelAllow, 1.0f, support);
                 float3 gatedSimVel3D = simDown3D + simCrossUp3D * parallelAllow;
                 float gatedSimSpeed = length(gatedSimVel3D);
                 float simFlowMix = smoothstep(0.22f, 0.95f, gatedSimSpeed) * smoothstep(0.04f, 0.22f, simWater);
+                // Keep a stable tangent frame at reversal. Only advect the phase.
+                simFlowMix *= 1.0f - support;
                 if (simFlowMix > 1e-3f)
                 {
                     downDirWS = SafeNormalize(lerp(gravDownWS, gatedSimVel3D * rcp(max(gatedSimSpeed, 1e-4f)), simFlowMix * 0.85f));
                     acrossDirWS = SafeNormalize(cross(macroN, downDirWS));
                 }
 
-                float tracking;
-                float2 history = OceanRockWashHistory(rockWS.xz, wind, outwardXZ, dist, tracking);
-                float liveHead = max(waterY, 0.0f) + _ShoreWetHeight * (0.26f + 0.52f * pulse) * windwardFactor;
-                float2 instant = float2(liveHead, saturate(pulse * 1.15f + smoothstep(0.28f, -0.05f, height - waterY) * 0.45f));
-
-                // Keep a modest live waterline meniscus strictly for clear glossy wet film, while
-                // driving white foam head/energy from genuine active wave impulse, history, or P1 sim
-                // so foam genuinely drains completely away during wave troughs with zero stuck collar!
-                float2 liveFloor = float2(max(waterY, 0.0f) + 0.30f * _ShoreWetHeight * max(pulse, 0.18f) * windwardFactor,
-                    pulse * 0.85f);
-                float2 trackedState = max(history, liveFloor);
-                float2 state = lerp(instant, trackedState, tracking);
-
-                float activeStrength = strength * lerp(saturate(pulse + 0.35f),
-                    max(smoothstep(0.04f, 0.45f, history.x), smoothstep(0.05f, 0.40f, state.x) * 0.65f), tracking);
-                activeStrength = max(activeStrength, strength * simPresence);
-                [branch]
-                if (activeStrength < 1e-3f || (state.x < 0.02f && simPresence < 0.005f))
-                    return sheet;
-
-                // 1. Organic crevice-guided wet high-water envelope (lingers higher in crevices, drains off ridges)
+                float uphill = smoothstep(0.15f, 1.35f, -dot(simVel3D, gravDownWS));
+                float feed = max(waveNear, carried * uphill);
+                float recede01 = 1.0f - feed;
+                float runoff01 = recede01 * smoothstep(0.0f, 0.20f, hAboveWater);
+                sheet.film = saturate(strength * smoothstep(0.0f, 0.55f, liquid));
                 float contour = VividOceanGradNoise2DVal(rockWS.xz * 0.72f + rockWS.y * 0.28f);
                 float detailContour = VividOceanGradNoise2DVal(rockWS.xz * 2.05f + float2(4.1f, 9.3f));
-                float creviceRetention = lerp(-0.14f, 0.36f, crevice01) - 0.14f * ridge01;
-                float wetHead = state.x * (0.76f + 0.40f * contour + 0.18f * detailContour + creviceRetention);
-                float belowHead = wetHead - height;
-                if (belowHead < -0.18f && simPresence < 0.005f)
-                    return sheet;
 
-                float headEnv = max(smoothstep(-0.18f, 0.30f, belowHead), simPresence);
-                sheet.film = saturate(max(saturate(activeStrength) * headEnv, simPresence * saturate(strength) * 1.15f));
-
-                // 2. Separate Uprush (active surging crest) vs Gravity Runoff (stranded draining sheet & rivulets)
-                float feed = max(smoothstep(0.06f, 0.72f, state.y), smoothstep(0.25f, 0.90f, simWater) * smoothstep(0.5f, 2.2f, simSpeed));
-                float hAboveWater = height - waterY;
-                float nearWaterFill = 1.0f - smoothstep(-0.04f, max(0.24f, 0.34f * wetHead), hAboveWater);
-                float uprush01 = feed * (1.0f - smoothstep(-0.08f, 0.44f, hAboveWater));
-                float runoff01 = saturate(max((1.0f - 0.65f * feed) * smoothstep(-0.06f, 0.18f, hAboveWater),
-                    smoothstep(0.05f, 0.35f, simWater) * smoothstep(0.25f, 1.4f, simSpeed)));
-                float recede01 = saturate((1.0f - feed) * (0.38f + 0.62f * runoff01));
-
-                // 3. Dual-phase half-cycle 3D flow advection driven by wave-gated momentum + steepest-descent gravity.
-                //    Thin draining films decelerate naturally from bed friction & surface tension instead of sliding
-                //    at constant speed long after the wave has departed.
+                // Decelerate the draining sheet as the water thins.
                 float slopeSin = saturate(horizLen);
-                float filmMobility = lerp(0.34f, 1.0f, saturate(max(waveNear, smoothstep(0.08f, 0.65f, max(simWater, headEnv * 0.75f)))));
+                float filmMobility = lerp(0.27f, 1.0f, smoothstep(0.0f, 0.80f, liquid));
                 float gravSpeed = lerp(0.18f, 0.86f, sqrt(slopeSin)) * (0.76f + 0.44f * crevice01) * filmMobility;
                 float effectiveSpeed = max(gravSpeed, min(gatedSimSpeed * 0.48f, 1.45f));
                 float flowRate = 0.32f;
@@ -648,20 +763,24 @@ Shader "VividRP/Material/Water/Ocean"
                 float w0 = 1.0f - w1;
                 float phaseContrastGain = rsqrt(max(w0 * w0 + w1 * w1, 0.50f));
 
-                // Deflect streamlines around fine GBuffer1 rock bumps/ridges
+                // Centre the displacement around the peak weight of each phase.
+                // Velocity changes then shear the pattern locally without dragging
+                // the full cycle's worth of texture backwards on a reversal.
                 float acrossTilt = dot(detailN - macroN, acrossDirWS);
-                float3 lateralDeflect = acrossDirWS * clamp(acrossTilt * 0.18f, -0.14f, 0.14f);
-                float3 advPos0 = rockWS - downDirWS * (p0 * flowStride) + lateralDeflect;
-                float3 advPos1 = rockWS - downDirWS * (p1 * flowStride) + lateralDeflect;
+                float3 lateralDeflect = acrossDirWS * clamp(acrossTilt * 0.045f, -0.04f, 0.04f);
+                float3 travel = lerp(downDirWS * flowStride,
+                    simVel3D * (rcp(flowRate) / (1.0f + 0.65f * simSpeed)), support);
+                float3 advPos0 = rockWS - (p0 - 0.5f) * travel + lateralDeflect;
+                float3 advPos1 = rockWS - (p1 - 0.5f) * travel + lateralDeflect;
 
-                // 4. Static rock-locked organic drainage channels (crevice01 + domain-warped meandering rock grooves).
-                //    Domain warp & natural wavelength eliminate ruler-regular comb teeth along steep waterline skirts!
-                float3 grooveWarp = acrossDirWS * ((contour - 0.5f) * 0.28f) + downDirWS * ((detailContour - 0.5f) * 0.20f);
+                // Anchor channels to gravity even when the active bore points uphill.
+                float3 crossSlope = SafeNormalize(cross(macroN, gravDownWS));
+                float3 grooveWarp = crossSlope * ((contour - 0.5f) * 0.28f) + gravDownWS * ((detailContour - 0.5f) * 0.20f);
                 float3 channelBase = OceanSampleRockNoise3D(
-                    rockWS + lateralDeflect * 0.55f + grooveWarp, macroN, acrossDirWS, downDirWS,
+                    rockWS + grooveWarp, macroN, acrossDirWS, downDirWS,
                     float2(1.95f, 0.78f), float2(1.85f, 1.85f));
                 float3 channelFine = OceanSampleRockNoise3D(
-                    rockWS + lateralDeflect * 0.80f + grooveWarp * 1.15f, macroN, acrossDirWS, downDirWS,
+                    rockWS + grooveWarp * 1.15f, macroN, acrossDirWS, downDirWS,
                     float2(3.60f, 1.45f), float2(3.20f, 3.20f));
                 float rockGroove = saturate(channelBase.x * 0.78f + channelFine.x * 0.22f);
                 float grooveAffinity = saturate(0.52f * (crevice01 - 0.32f) * 1.55f + 0.58f * rockGroove - 0.34f * ridge01);
@@ -691,35 +810,42 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 surge = surge0 * w0 + surge1 * w1;
                 float3 ripple = ripple0 * w0 + ripple1 * w1;
 
-                // Softly braided clear liquid sheet & crevice rivulets (gradual organic edges, never sharp puddle cutouts!)
-                float rivuletRaw = smoothstep(0.24f, 0.82f, grooveAffinity + 0.24f * (surge.x - 0.48f) + 0.14f * headEnv);
-                float rivuletMask = rivuletRaw * smoothstep(0.0f, 0.42f, headEnv) * saturate(activeStrength);
-                // Simulated leeward/crown streams thin softly into crevice-guided rivulets as simWater drops
-                float simRivulet = smoothstep(0.025f, 0.34f, simWater)
-                    * smoothstep(0.20f, 0.76f, grooveAffinity + 0.22f * (surge.x - 0.46f) + 0.30f * saturate(simWater));
-                sheet.rivulet = saturate(max(rivuletMask, simRivulet * saturate(strength)));
-
-                // Active transparent flowing liquid sheet: smooth, continuous water glazing rock faces & crevices
-                float broadSheet = nearWaterFill * (0.68f + 0.32f * surge.x) * saturate(activeStrength);
-                float drainingStreams = sheet.rivulet * (0.72f + 0.28f * surge.x);
-                float simOvertopSheet = saturate(simWater * 1.10f)
-                    * lerp(simRivulet, 0.76f + 0.24f * surge.x, smoothstep(0.22f, 0.72f, simWater))
-                    * saturate(strength);
-                sheet.sheetThickness = saturate(max(max(broadSheet, drainingStreams) * headEnv, simOvertopSheet));
+                // Narrow and separate streams as the film empties. Ridges shed
+                // first, wet crevices retain a moving meniscus after the crest.
+                float vein = grooveAffinity + 0.25f * (surge.x - 0.5f) + 0.11f * (ripple.x - 0.5f);
+                float threshold = lerp(0.56f, 0.25f, liquid);
+                float channel = smoothstep(threshold - 0.14f, threshold + 0.22f, vein);
+                sheet.rivulet = channel * activeStrength;
+                float spread = lerp(0.17f + 0.83f * channel, 1.0f, max(feed, 0.6f * carried));
+                float filled = smoothstep(0.003f, 0.025f, film.r);
+                spread = lerp(spread, lerp(0.19f + 0.81f * channel, 1.0f, max(filled, feed)), support);
+                sheet.sheetThickness = saturate(activeStrength * spread * (0.78f + 0.35f * surge.x));
 
                 // Tangent-space liquid normal: subtle smooth rivulet ripples (never harsh beveled edges)
                 float2 meniscusSlope = float2(channelBase.y * 0.14f + channelFine.y * 0.05f,
                     channelBase.z * 0.035f) * (0.40f + 0.60f * sheet.rivulet);
                 float2 rippleSlope = float2(ripple.y * 0.045f + surge.y * 0.09f,
-                    ripple.z * 0.055f + surge.z * 0.11f) * (0.45f + 0.55f * runoff01 + 0.32f * uprush01);
+                    ripple.z * 0.055f + surge.z * 0.11f) * (0.45f + 0.55f * runoff01 + 0.32f * feed);
                 sheet.flowNormalTS = (meniscusSlope + rippleSlope) * smoothstep(0.05f, 0.48f, sheet.sheetThickness);
 
-                // 5. Crisp two-scale cellular runoff foam matched directly to OceanReefLace seafoam:
-                //    - Coarse `pockets` carves organic macro patches & clean open dark-rock gaps (no full-rock blanket)
-                //    - Fine warped & axis-swapped `webs` (3.2x finer) provides realistic 2-5cm micro-bubble lacy
-                //      networks (zero 15cm cartoon donut rings AND zero blurry smoky grey fog!)
-                //    - Single crisp threshold-erosion curve (smoothstep(cut, cut + 0.16, pattern)) where `cut` rises
-                //      as foam thins, so receding strands shrink cleanly into crisp white filaments over dark wet rock!
+                float rim = surgeContact * (1.0f - smoothstep(0.025f, 0.18f, -shelfGap))
+                    * (1.0f - 0.75f * wall);
+                float lip = rise * (1.0f - smoothstep(0.04f, 0.30f, crestHead - height));
+                float aeration = max(max(saturate(state.y * 1.7f) * rise, rim), lip);
+                float entrained = max(saturate(simFoam * 2.5f) * carried, held * held * 0.82f);
+                float split = lerp(0.22f + 0.78f * channel, 1.0f, feed);
+                float air = max(aeration * 0.80f, entrained * (0.40f + 0.55f * channel));
+                float bubbles = smoothstep(0.055f, 0.61f, airFraction);
+                air = lerp(air, max(toe * rim * 0.62f, bubbles * (0.83f + 0.24f * channel)), support);
+                split = lerp(split, lerp(0.35f + 0.65f * channel, 1.0f, max(filled, feed)), support);
+
+                // movingPatch is saturated and ridge attenuation cannot exceed one.
+                // Leave a small margin below the 0.025 coverage threshold.
+                [branch]
+                if (sheet.sheetThickness <= 0.01f || activeStrength * air * split * 1.12f * max(_RockRunoffFoamCoverage, 0.0f) < 0.0249f)
+                    return sheet;
+
+                // Carry coarse islands and fine bubbles with the same liquid.
                 float baseMip = clamp(log2(max(camDist * 0.055f, 1.0f)), 0.0f, 2.5f);
                 float fineMip = clamp(log2(max(camDist * 0.11f, 1.0f)) + 0.35f * recede01, 0.0f, 3.0f);
                 float2 pocketWall = float2(0.58f, 0.24f);
@@ -747,92 +873,35 @@ Shader "VividRP/Material/Water/Ocean"
                     web1 = OceanSampleRockMaskTriplanar(advPos1.zyx + warp1, macroN.zyx, webWall, webTop, float2(0.73f, 0.11f), fineMip);
                 }
 
-                // Contrast-preserving dual-phase blend (same variance preservation as EvaluateOceanShoreSurfMultiRamp / OceanReefLace!)
+                // Preserve contrast through both flow phases.
                 float pat0 = dot(web0.gba, float3(0.36f, 0.22f, 0.26f)) + dot(pock0.gba, float3(0.24f, 0.14f, 0.20f));
                 float pat1 = dot(web1.gba, float3(0.36f, 0.22f, 0.26f)) + dot(pock1.gba, float3(0.24f, 0.14f, 0.20f));
                 float rawPat = pat0 * w0 + pat1 * w1;
                 float pattern = 0.54f + (rawPat - 0.54f) * phaseContrastGain;
 
-                // Subtle zero-swim downhill elongation of fine lace during recession (keeps crisp strands without blurring!)
-                float stretchSlopeGate = smoothstep(0.14f, 0.45f, slopeSin) * smoothstep(0.0f, 0.24f, hAboveWater);
-                float stretchStep = lerp(0.04f, 0.13f, recede01) * stretchSlopeGate;
-                if (stretchStep > 0.01f)
-                {
-                    float3 domPos = (w0 >= w1) ? (advPos0.zyx + warp0) : (advPos1.zyx + warp1);
-                    float2 domOff = (w0 >= w1) ? float2(0.19f, 0.63f) : float2(0.73f, 0.11f);
-                    float4 webTrail = OceanSampleRockMaskTriplanar(domPos + downDirWS.zyx * stretchStep, macroN.zyx,
-                        webWall, webTop, domOff, fineMip + 0.15f);
-                    float pockDom = (w0 >= w1) ? dot(pock0.gba, float3(0.24f, 0.14f, 0.20f)) : dot(pock1.gba, float3(0.24f, 0.14f, 0.20f));
-                    float trailPat = dot(webTrail.gba, float3(0.36f, 0.22f, 0.26f)) + pockDom;
-                    pattern = lerp(pattern, max(pattern, trailPat) * 0.72f + trailPat * 0.28f, lerp(0.18f, 0.42f, recede01));
-                }
-
                 float4 pockMask = pock0 * w0 + pock1 * w1;
                 float4 webMask = web0 * w0 + web1 * w1;
 
-                // Separate active foam supply from static wet floor: foam drains away cleanly in quiet troughs!
-                float liveFoamHead = max(history.x, max(waterY, 0.0f) + 0.34f * _ShoreWetHeight * pulse * windwardFactor);
-                float trackedFoamEnergy = max(
-                    smoothstep(0.06f, 0.46f, history.x) * (0.28f + 0.72f * smoothstep(0.02f, 0.38f, history.y)),
-                    smoothstep(0.05f, 0.55f, pulse) * 0.92f);
-                float foamDrive = lerp(saturate(pulse * 1.10f + 0.20f), trackedFoamEnergy, tracking);
-                float foamHeadLocal = liveFoamHead * (0.76f + 0.40f * contour + 0.18f * detailContour + creviceRetention);
-                float belowFoamHead = foamHeadLocal - height;
-
-                // Top-down gravity recession & organic ridge shedding (convex knobs expose dark glossy stone!)
-                float foamHeightFade = smoothstep(-0.06f, 0.22f, belowFoamHead)
-                    * (1.0f - smoothstep(foamHeadLocal * lerp(0.56f, 0.28f, recede01), max(foamHeadLocal * lerp(0.90f, 0.70f, recede01), 0.12f), height));
-                float ridgeShed = 1.0f - 0.42f * ridge01;
-                float creviceGather = lerp(0.58f, 1.15f, grooveAffinity) * ridgeShed;
-
-                float uprushLip = smoothstep(-0.04f, 0.16f, belowFoamHead) * (1.0f - smoothstep(0.10f, 0.34f, belowFoamHead))
-                    * smoothstep(0.0f, 0.14f, hAboveWater) * uprush01 * (0.55f + 0.45f * pockMask.a);
-                float activeWaterlineDensity = nearWaterFill * foamDrive * (0.35f + 0.65f * feed) * (0.65f + 0.35f * surge.x);
-                float drainingRivuletDensity = sheet.rivulet * foamDrive * lerp(0.78f, 0.42f, recede01) * creviceGather;
-                float streamDensity = max(uprushLip, max(activeWaterlineDensity, drainingRivuletDensity) * foamHeightFade);
-
-                // P1 shallow-film overtopping density: braided cleanly into rock crevices so dark wet stone
-                // stays clearly visible between crisp cellular whitewater streams (no solid snow blanket!)
-                float simVeinMask = lerp(0.16f + 0.84f * sheet.rivulet, 0.72f, smoothstep(0.55f, 1.25f, simWater)) * creviceGather;
-                float simDensity = smoothstep(0.08f, 0.60f, simFoam) * simVeinMask * (0.55f + 0.45f * pockMask.a);
-
-                // CryENGINE-style rock breathing space: carve ~55%+ clean glistening dark wet rock between localized
-                // impact pockets & crevice rivulets so rocks never wear a continuous chalky splash collar.
-                float rockBreakupA = OceanSampleWhitecapMaskLevel(rockWS.xz * 0.14f + float2(0.19f, 0.47f), 0.0f).a;
-                float rockPocketGate = smoothstep(0.32f, 0.76f, rockBreakupA * 0.58f + grooveAffinity * 0.28f + pockMask.a * 0.14f);
-                float energyEnvelope = saturate(max(activeStrength * foamDrive, strength * simPresence));
-                float density = saturate(max(streamDensity, simDensity * 0.88f) * energyEnvelope * lerp(0.18f, 1.0f, rockPocketGate) * max(_RockRunoffFoamCoverage, 0.0f));
-
-                // Unified OceanWhitecapMask_1024 additive erosion + 3-scale micro-bubble perforation on wet stone
-                float4 rockMicro = OceanSampleWhitecapMaskLevel(rockWS.xz * 0.36f + float2(rockWS.y * 0.22f, -rockWS.y * 0.18f), 0.0f);
-                float rockBubCut = saturate(4.5f * (rockMicro.g - 0.76f));
-                float erosionPattern = lerp(pattern, rockMicro.r, 0.42f) + 0.12f * (grooveAffinity - 0.50f) + 0.08f * (surge.x - 0.50f);
-                float cut = lerp(0.79f, 0.48f, density) + 0.07f * recede01;
+                // Aerate the advancing edge. After impact the remaining air
+                // travels with runoff and collapses faster than the clear film.
+                float movingPatch = smoothstep(0.25f, 0.68f, 0.52f * pockMask.a + 0.29f * surge.x + 0.19f * contour);
+                float density = saturate(activeStrength * air * split * (0.48f + 0.64f * movingPatch)
+                    * (1.0f - 0.38f * ridge01) * max(_RockRunoffFoamCoverage, 0.0f));
+                float erosion = pattern + 0.15f * (vein - 0.48f) + 0.12f * (surge.x - 0.50f);
+                float cut = lerp(0.85f, 0.56f, density) + 0.05f * recede01;
                 float softness = lerp(0.12f, 0.21f, saturate(camDist / 60.0f));
-                float flakes = smoothstep(cut, cut + softness, erosionPattern) * lerp(rockBubCut, 1.0f, saturate(density * 0.75f) * 0.45f);
-                float strandOpacity = smoothstep(0.06f, 0.30f, density) * lerp(0.42f, 0.88f, smoothstep(0.18f, 0.80f, density));
-                float foamCoverage = saturate(flakes * strandOpacity);
+                float flakes = smoothstep(cut, cut + softness, erosion);
+                float foamCoverage = flakes * smoothstep(0.025f, 0.27f, density)
+                    * lerp(0.44f, 0.90f, density) * smoothstep(0.01f, 0.19f, sheet.sheetThickness);
                 sheet.foam = foamCoverage;
 
                 // Crisp subtle micro-bubble relief (matches seafoam brightness & porosity without dark cartoon outlines)
                 float bubbleCells = saturate(webMask.b * 0.55f + webMask.a * 0.45f);
                 sheet.foamRelief = saturate(foamCoverage * (0.55f + 0.45f * bubbleCells));
 
-                float2 foamGrad = 0.0f.xx;
-                [branch]
-                if (foamCoverage > 0.06f)
-                {
-                    float3 domPos = (w0 >= w1) ? (advPos0.zyx + warp0) : (advPos1.zyx + warp1);
-                    float2 domOff = (w0 >= w1) ? float2(0.19f, 0.63f) : float2(0.73f, 0.11f);
-                    float eps = 0.045f;
-                    float4 mC = (w0 >= w1) ? web0 : web1;
-                    float4 mA = OceanSampleRockMaskTriplanar(domPos + acrossDirWS.zyx * eps, macroN.zyx, webWall, webTop, domOff, fineMip + 0.15f);
-                    float4 mD = OceanSampleRockMaskTriplanar(domPos + downDirWS.zyx * eps, macroN.zyx, webWall, webTop, domOff, fineMip + 0.15f);
-                    float hC = mC.g * 0.55f + mC.b * 0.45f;
-                    float hA = mA.g * 0.55f + mA.b * 0.45f;
-                    float hD = mD.g * 0.55f + mD.b * 0.45f;
-                    foamGrad = float2(hA - hC, hD - hC) * 1.45f;
-                }
+                // Derive relief from both advected phases. Selecting the phase with
+                // the larger weight caused a normal pop twice per cycle.
+                float2 foamGrad = (surge.yz * 0.09f + ripple.yz * 0.046f) * (0.60f + 0.65f * bubbleCells);
                 sheet.foamGradTS = clamp(foamGrad, -0.55f.xx, 0.55f.xx) * smoothstep(0.12f, 0.50f, foamCoverage);
 
                 // Light pore depth so crisp white bubble clusters stay clean & luminous like adjacent sea foam
@@ -1318,7 +1387,7 @@ Shader "VividRP/Material/Water/Ocean"
             // Use the same bed coordinates on both sides of the moving waterline.
             OceanSwashSample OceanEvaluateSwash(float3 bed, float seaLevel, float waterY, float trueDepth,
                 VividCoastalShoalingSample roller, float2 swellXZ, float2 windDir, float camDist,
-                float3 dx, float3 dy, bool contactOnly)
+                float3 dx, float3 dy, float rockReceiver, bool contactOnly)
             {
                 OceanSwashSample wash = (OceanSwashSample)0;
                 #if defined(VIVID_OCEAN_SHORE_FIELD)
@@ -1330,12 +1399,14 @@ Shader "VividRP/Material/Water/Ocean"
                     || exposed < -0.30f || h > 0.65f)
                     return wash;
 
-                // Reject steep faces and objects above the seabed.
+                // Classify the entire shelf before the local beach slope test. A flat
+                // triangle on the rock must not read stranded bubbles or emit swash.
+                if (rockReceiver >= 1.0f)
+                    return wash;
                 float3 n = cross(dx, dy);
                 float slopeSq = dot(n.xz, n.xz) / max(n.y * n.y, 1e-12f);
-                // Flat rock facets above a steep drop are not beach. Apply this
-                // to both the sand history input and the visible swash.
-                float beach = (1.0f - roller.reefContact.x) * (1.0f - smoothstep(0.13f, 0.25f, slopeSq))
+                float beach = (1.0f - rockReceiver) * (1.0f - roller.reefContact.x)
+                    * (1.0f - smoothstep(0.13f, 0.25f, slopeSq))
                     * (1.0f - smoothstep(0.39f, 0.62f, abs(h + trueDepth)))
                     * smoothstep(-0.30f, -0.09f, exposed) * (1.0f - smoothstep(50.0f, 95.0f, camDist))
                     * saturate(_ShoreFoamLifecycle);
@@ -1353,8 +1424,8 @@ Shader "VividRP/Material/Water/Ocean"
                     wash.bedSlope = OceanSwashSlope(uv, bed.y, wash.bedSlope);
                     slopeSq = dot(wash.bedSlope, wash.bedSlope);
                     if (!contactOnly && _SandDryHalfLife > 0.0f)
-                        wash.moisture = beach * _VividOceanSandMoisture.SampleLevel(sampler_LinearRepeat,
-                            bed.xz * _VividOceanShoreFieldParams.z, 0.0f);
+                        wash.moisture = beach * max(0.0f, _VividOceanSandMoisture.SampleLevel(sampler_LinearRepeat,
+                            bed.xz * _VividOceanShoreFieldParams.z, 0.0f));
                 }
 
                 // Sample before testing this breaker's age, including during a dry trough.
@@ -1522,10 +1593,10 @@ Shader "VividRP/Material/Water/Ocean"
             }
 
             OceanSwashSample OceanSandSwash(float3 bed, float seaLevel, float waterY, float trueDepth,
-                VividCoastalShoalingSample roller, float2 swellXZ, float2 windDir, float camDist)
+                VividCoastalShoalingSample roller, float2 swellXZ, float2 windDir, float camDist, float rockReceiver)
             {
                 return OceanEvaluateSwash(bed, seaLevel, waterY, trueDepth, roller, swellXZ, windDir, camDist,
-                    ddx(bed), ddy(bed), false);
+                    ddx(bed), ddy(bed), rockReceiver, false);
             }
 
             float OceanCloudOcclusion(float2 worldXZ)
@@ -1586,7 +1657,8 @@ Shader "VividRP/Material/Water/Ocean"
                 // first crossing within the bracket to avoid visible steps.
                 float above = 1.0f;
                 float gap = 1.0f - OceanBubbleShape(p, p.uv + ray, dx, dy).x;
-                float hit = 0.0f;
+                float lower = 0.0f;
+                float inside = 0.0f;
                 [loop]
                 for (int k = 1; k <= 6; ++k)
                 {
@@ -1594,18 +1666,19 @@ Shader "VividRP/Material/Water/Ocean"
                     float h = OceanBubbleShape(p, p.uv + z * ray, dx, dy).x;
                     if (h >= z)
                     {
-                        float lower = z;
-                        float inside = h - z;
-                        float mid = 0.5f * (above + lower);
-                        float g = mid - OceanBubbleShape(p, p.uv + mid * ray, dx, dy).x;
-                        if (g > 0.0f) { above = mid; gap = g; }
-                        else { lower = mid; inside = -g; }
-                        hit = lerp(above, lower, gap / max(gap + inside, 1e-5f));
+                        lower = z;
+                        inside = h - z;
                         break;
                     }
                     above = z;
                     gap = z - h;
                 }
+                // z reaches zero on the final step. Refine once after all hits.
+                float mid = 0.5f * (above + lower);
+                float g = mid - OceanBubbleShape(p, p.uv + mid * ray, dx, dy).x;
+                if (g > 0.0f) { above = mid; gap = g; }
+                else { lower = mid; inside = -g; }
+                float hit = lerp(above, lower, gap / max(gap + inside, 1e-5f));
                 return p.uv + ray * lerp(h0, hit, nearWeight);
             }
 
@@ -1914,26 +1987,33 @@ Shader "VividRP/Material/Water/Ocean"
 
             void SampleRockSurfaceGeometry(
                 float2 screenUV, float3 centerWS, float centerDepth, float centerLinearZ, float3 V,
-                bool hasGB1, float3 gbCenterN,
+                bool needGeometricNormal, bool hasGB1, float3 gbCenterN,
                 out float3 geomN, out float3 detailN, out float3 macroN, out float crevice01, out float ridge01)
             {
                 float2 texel = _RefractionScreenSize.zw;
-                float dR = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV + float2(texel.x, 0.0f), 0).r;
-                float dL = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV - float2(texel.x, 0.0f), 0).r;
-                float dU = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV + float2(0.0f, texel.y), 0).r;
-                float dD = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV - float2(0.0f, texel.y), 0).r;
+                // Only rock-film support and the missing G-buffer fallback need the 1-pixel normal.
+                geomN = 0.0f.xxx;
+                [branch]
+                if (!hasGB1 || needGeometricNormal)
+                {
+                    float dR = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV + float2(texel.x, 0.0f), 0).r;
+                    float dL = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV - float2(texel.x, 0.0f), 0).r;
+                    float dU = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV + float2(0.0f, texel.y), 0).r;
+                    float dD = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, screenUV - float2(0.0f, texel.y), 0).r;
 
-                float3 posR = ComputeWorldSpacePosition(screenUV + float2(texel.x, 0.0f), dR, UNITY_MATRIX_I_VP);
-                float3 posL = ComputeWorldSpacePosition(screenUV - float2(texel.x, 0.0f), dL, UNITY_MATRIX_I_VP);
-                float3 posU = ComputeWorldSpacePosition(screenUV + float2(0.0f, texel.y), dU, UNITY_MATRIX_I_VP);
-                float3 posD = ComputeWorldSpacePosition(screenUV - float2(0.0f, texel.y), dD, UNITY_MATRIX_I_VP);
-
-                float3 pX = (abs(dR - centerDepth) < abs(dL - centerDepth)) ? (posR - centerWS) : (centerWS - posL);
-                float3 pY = (abs(dU - centerDepth) < abs(dD - centerDepth)) ? (posU - centerWS) : (centerWS - posD);
-
-                geomN = SafeNormalize(cross(pY, pX));
-                if (dot(geomN, V) < 0.0f)
-                    geomN = -geomN;
+                    // Reconstruct only the closer neighbour on each axis, keeping the original tie break.
+                    bool right = abs(dR - centerDepth) < abs(dL - centerDepth);
+                    bool up = abs(dU - centerDepth) < abs(dD - centerDepth);
+                    float2 uvX = screenUV + float2(right ? texel.x : -texel.x, 0.0f);
+                    float2 uvY = screenUV + float2(0.0f, up ? texel.y : -texel.y);
+                    float3 posX = ComputeWorldSpacePosition(uvX, right ? dR : dL, UNITY_MATRIX_I_VP);
+                    float3 posY = ComputeWorldSpacePosition(uvY, up ? dU : dD, UNITY_MATRIX_I_VP);
+                    float3 pX = right ? posX - centerWS : centerWS - posX;
+                    float3 pY = up ? posY - centerWS : centerWS - posY;
+                    geomN = SafeNormalize(cross(pY, pX));
+                    if (dot(geomN, V) < 0.0f)
+                        geomN = -geomN;
+                }
                 detailN = hasGB1 ? gbCenterN : geomN;
                 macroN = detailN;
 
@@ -2020,6 +2100,7 @@ Shader "VividRP/Material/Water/Ocean"
                 ridge01 = saturate(-signedConcavity);
             }
 
+            [earlydepthstencil]
             float4 FragCoastalWetness(WetVaryings input) : SV_Target
             {
                 UNITY_SETUP_INSTANCE_ID(input);
@@ -2068,6 +2149,10 @@ Shader "VividRP/Material/Water/Ocean"
                 float sfDistRock = 0.0f;
                 float sfDepthRock = 0.0f;
                 float2 sfNormalRock = -windDir;
+                float shelf = 0.0f;
+                float shelfWater = 0.0f;
+                float2 bedFacing = -windDir;
+                float bedGrade = 0.0f;
                 bool hasShoreSample = false;
                 #if defined(VIVID_OCEAN_SHORE_FIELD)
                 {
@@ -2089,7 +2174,7 @@ Shader "VividRP/Material/Water/Ocean"
                 // Evaluate initial FFT displacement ONCE and reuse it in OceanShoreElevationWithInit.
                 // Pass 2 (FragOcean) draws with edgeAlpha == 1.0 whenever verticalDepth >= _EdgeFadeDepth and reads
                 // _OpaqueColorPyramid (never Pass 1's output), so deeply submerged cove seabed can early-discard
-                // BEFORE the 5-tap _OceanSandHeight overhang check and SampleRockSurfaceGeometry (9+ taps)!
+                // BEFORE OceanShelfDownhill (5 taps), OceanRockReceiver (5 taps), and SampleRockSurfaceGeometry (9+ taps)!
                 VividOceanWaveSample wInit = VividSampleOceanWaves(
                     float3(rockWS.x, input.seaLevelY, rockWS.z),
                     _Time.y, camDist, windDir, effWaveScale, _WaveChoppiness, _WaveSpeed, _WhitecapThreshold, false);
@@ -2106,15 +2191,24 @@ Shader "VividRP/Material/Water/Ocean"
                     // Using +-0.55m max preserves vertical coastal cliffs & grounded boulders while keeping
                     // suspended planks 100% dry even immediately beside wet pier pilings.
                     float2 sfUV = (rockWS.xz - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
-                    float2 stepUV = float2(0.55f * _VividOceanShoreFieldParams.z, 0.0f);
                     float gH0 = _OceanSandHeight.SampleLevel(sampler_LinearClamp, sfUV, 0.0f);
-                    float gHR = _OceanSandHeight.SampleLevel(sampler_LinearClamp, sfUV + stepUV.xy, 0.0f);
-                    float gHL = _OceanSandHeight.SampleLevel(sampler_LinearClamp, sfUV - stepUV.xy, 0.0f);
-                    float gHU = _OceanSandHeight.SampleLevel(sampler_LinearClamp, sfUV + stepUV.yx, 0.0f);
-                    float gHD = _OceanSandHeight.SampleLevel(sampler_LinearClamp, sfUV - stepUV.yx, 0.0f);
-                    float maxGroundedH = max(gH0, max(max(gHR, gHL), max(gHU, gHD)));
+                    float highest;
+                    float2 downhill = OceanShelfDownhill(sfUV, highest);
+                    float maxGroundedH = max(gH0, highest);
                     if (maxGroundedH > -85.0f && rockWS.y > maxGroundedH + 0.48f)
                         discard;
+
+                    shelf = OceanRockReceiver(sfUV, sfDepthRock);
+                    bedGrade = length(downhill);
+                    bedFacing = OceanShelfFacing(downhill, sfNormalRock);
+                    // Only the upper surface owns the 2D film. Do not project it up a cliff.
+                    [branch]
+                    if (shelf > 0.0f)
+                    {
+                        float grounded = 1.0f - smoothstep(0.10f, 0.27f, abs(gH0 - rockWS.y));
+                        shelfWater = shelf * grounded * max(0.0f, -_VividOceanSandMoisture.SampleLevel(
+                            sampler_LinearRepeat, rockWS.xz * _VividOceanShoreFieldParams.z, 0.0f));
+                    }
                 }
                 #endif
 
@@ -2122,11 +2216,10 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 gbCenterN;
                 bool hasGB1 = TryDecodeRefractionGBufferNormal(screenUV, V, gbCenterN);
 
-                // Flat sandy beach pixels outside the 2.4m rock-wash strip have surfaceSteepness == 0 and zero rock runoff
-                // (never trigger crevice darkening or rock sheet), so they can reject dry upland sand early and skip the
-                // +-2px rock geometry stencil bit-identically.
+                // Flat sandy beach pixels have surfaceSteepness == 0 and receiver == 0 (never trigger rock runoff
+                // or crevice darkening), so they can reject dry upland sand early and skip the +-2px rock stencil bit-identically.
                 #if defined(VIVID_OCEAN_SHORE_FIELD)
-                bool isFlatBeachSand = hasGB1 && hasShoreSample && sfDistRock >= 2.4f && length(gbCenterN.xz) < 0.13f;
+                bool isFlatBeachSand = hasGB1 && shelf <= 0.0f && bedGrade < 0.25f && length(gbCenterN.xz) < 0.13f;
                 #else
                 bool isFlatBeachSand = false;
                 #endif
@@ -2145,8 +2238,14 @@ Shader "VividRP/Material/Water/Ocean"
                 [branch]
                 if (!isFlatBeachSand && heightAboveSea < wInit.displacementWS.y - (max(_EdgeFadeDepth, 0.05f) + 0.12f))
                 {
-                    float preHorizLen = hasGB1 ? length(gbCenterN.xz) : 0.0f;
-                    float2 prelimOutwardXZ = (preHorizLen > 0.12f) ? (gbCenterN.xz * rcp(preHorizLen)) : -windDir;
+                    float2 prelimOutwardXZ = bedFacing;
+                    if (hasGB1)
+                    {
+                        float preHorizLen = length(gbCenterN.xz);
+                        float preWallW = smoothstep(0.36f, 0.82f, preHorizLen);
+                        float2 preFaceDir = gbCenterN.xz * rcp(max(preHorizLen, 1e-4f));
+                        prelimOutwardXZ = OceanBlendFacing(bedFacing, preFaceDir, preWallW);
+                    }
                     VividCoastalShoalingSample preCShore;
                     float2 preSwellXZ;
                     float preWaveY = OceanShoreElevationWithInit(rockWS.xz, input.seaLevelY, sfDistRock, sfDepthRock,
@@ -2165,15 +2264,22 @@ Shader "VividRP/Material/Water/Ocean"
                 if (!isFlatBeachSand)
                 {
                     centerLinearZ = LinearEyeDepth(rawDepth, _ZBufferParams);
-                    SampleRockSurfaceGeometry(screenUV, rockWS, rawDepth, centerLinearZ, V,
+                    // Match the support of receiver and strength in OceanSampleRockSheet.
+                    bool needRockNormal = heightAboveSea > -0.32f && sfDistRock < 2.4f && _RockCrashWashIntensity > 0.0f;
+                    #if defined(VIVID_OCEAN_SHORE_FIELD)
+                    needRockNormal = needRockNormal && (shelf > 0.0f || bedGrade > 0.30f);
+                    #endif
+                    SampleRockSurfaceGeometry(screenUV, rockWS, rawDepth, centerLinearZ, V, needRockNormal,
                         hasGB1, gbCenterN, geomN, detailN, macroN, crevice01, ridge01);
                 }
 
-                // Smooth macroN drives slope & windward reach (eliminates low-poly triangle seams),
-                // while GBuffer1 detailN preserves crisp rock Normal Map cracks & specular relief.
+                // Small variations in the normal map must not turn a level shelf
+                // into a windward wall. Use one facing for run-up and drainage.
                 float rockHorizLen = length(macroN.xz);
                 float surfaceSteepness = smoothstep(0.15f, 0.62f, rockHorizLen);
-                float2 rockOutwardXZ = (rockHorizLen > 0.12f) ? (macroN.xz * rcp(rockHorizLen)) : -windDir;
+                float2 faceDir = macroN.xz * rcp(max(rockHorizLen, 1e-4f));
+                float wallWeight = smoothstep(0.36f, 0.82f, rockHorizLen);
+                float2 rockOutwardXZ = OceanBlendFacing(bedFacing, faceDir, wallWeight);
                 float cosHit = dot(-rockOutwardXZ, windDir);
                 // Keep flat horizontal surfaces neutral (no phantom windward cliff-splash boost on flat decks/ledges)
                 float windwardSplash = lerp(1.0f, lerp(0.72f, 1.38f, smoothstep(-0.45f, 0.65f, cosHit)), surfaceSteepness);
@@ -2222,16 +2328,21 @@ Shader "VividRP/Material/Water/Ocean"
                 float lowerFade = smoothstep(-2.60f, -2.15f, heightAboveSea);
                 float wetness = saturate(upperFade * lowerFade * shoreProximity * distFade);
 
+                // Grounded shelves and steep faces can carry a rock sheet. Keep the
+                // climbing film off the beach and the adjacent suspended geometry.
+                float receiver = max(shelf, smoothstep(0.30f, 0.61f, bedGrade) * surfaceSteepness);
+                #if !defined(VIVID_OCEAN_SHORE_FIELD)
+                receiver = surfaceSteepness;
+                #endif
                 float3 downDirWS, acrossDirWS;
                 OceanRockSheet sheet = OceanSampleRockSheet(
-                    rockWS, heightAboveSea, macroN, detailN, crevice01, ridge01,
-                    windDir, sfDistRock, camDist, exactWaveY,
-                    cShore.reefContact.y * surfaceSteepness, OceanShoreTime(),
-                    downDirWS, acrossDirWS);
+                    rockWS, heightAboveSea, macroN, detailN, geomN.y, crevice01, ridge01,
+                    windDir, sfDistRock, camDist, exactWaveY, cShore.reefContact.y,
+                    receiver, shelfWater, rockOutwardXZ, wallWeight, OceanShoreTime(), downDirWS, acrossDirWS);
                 wetness = max(wetness, sheet.film * distFade);
 
                 OceanSwashSample swash = OceanEvaluateSwash(rockWS, input.seaLevelY, exactWaveY, sfDepthRock,
-                    cShore, swellXZ, windDir, camDist, dRockWS_dx, dRockWS_dy, false);
+                    cShore, swellXZ, windDir, camDist, dRockWS_dx, dRockWS_dy, shelf, false);
                 if (max(wetness, max(swash.moisture, swash.foam)) <= 1e-3f)
                     discard;
 
@@ -2258,11 +2369,8 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 rockBg = max(_OpaqueColorPyramid.SampleLevel(sampler_PointClamp, screenUV, 0).rgb, 0.0f.xxx);
                 float fogTrans = VividEvaluateEnvironmentAerialPerspectiveAndFog(rockWS, input.positionCS.xy).a;
 
-                // Separate active flowing clear liquid film (sheet + crevice rivulets + live receding waterline)
-                // from lingering damp porous stone so draining water reads distinctly over wet rock.
-                float liveFilmReach = max(_ShoreWetHeight * lerp(0.28f, 0.56f, surfaceSteepness), 0.14f);
-                float liveWaterFilm = (1.0f - smoothstep(-0.06f, liveFilmReach, hAboveLiveWater)) * surfaceSteepness * wetness;
-                float liquidMask = saturate(max(sheet.sheetThickness, liveWaterFilm * 0.82f) * distFade);
+                // An exposed face reflects as liquid only while it carries water.
+                float liquidMask = saturate(sheet.sheetThickness * distFade);
                 float ior = max(_WaterIOR, 1.1f);
 
                 // Controlled depth-guarded micro-refraction through the flowing transparent water film (<= 2.5px)
@@ -2371,12 +2479,14 @@ Shader "VividRP/Material/Water/Ocean"
                     filmSun *= rcp(1.0f + 0.72f * max(filmSun.r, max(filmSun.g, filmSun.b)));
 
                     float filmGloss = saturate(0.40f + 0.75f * glossControl);
-                    float skyReflBlend = saturate(filmF * (0.28f + 0.14f * sheet.rivulet) * filmGloss);
-                    float3 liquidCoated = lerp(wetResult, filmSky, skyReflBlend) + filmSun * (0.72f * filmGloss);
+                    float skyReflBlend = saturate(filmF * (0.90f + 0.48f * sheet.rivulet) * filmGloss);
+                    float glint = saturate(length(sheet.flowNormalTS) * 3.2f);
+                    skyReflBlend += (1.0f - skyReflBlend) * (0.04f + 0.13f * glint) * sheet.rivulet * filmGloss;
+                    float3 liquidCoated = lerp(wetResult, filmSky, skyReflBlend) + filmSun * filmGloss;
                     wetResult = lerp(wetResult, liquidCoated, liquidMask * fogTrans);
                 }
 
-                // Use one wash layer across the transition from beach to steep rock.
+                // Apply just one bubble layer across mixed coastal receivers.
                 swash.moisture *= shoreProximity;
                 swash.film *= shoreProximity;
                 swash.water *= shoreProximity;
@@ -2935,18 +3045,15 @@ Shader "VividRP/Material/Water/Ocean"
                 if (weight < 0.001f)
                     return;
 
+                float distEnvelope = 1.0f - smoothstep(1.35f, 3.60f, dist);
+                if (distEnvelope <= 1e-3f || camDist >= 170.0f)
+                    return;
+
                 float2 mass = _VividOceanShoreFoamHistory.SampleLevel(sampler_LinearClamp, uv, 0.0f).ga;
                 if (mass.x < 0.004f)
                     return;
 
-                // Tight spatial envelope around rocks (~0..3.6m) so outer water returns cleanly to pure refraction
-                float distEnvelope = 1.0f - smoothstep(1.35f, 3.60f, dist);
-                if (distEnvelope <= 1e-3f)
-                    return;
-
                 float time = OceanShoreTime();
-                OceanReefFoamFlow flow = OceanEvaluateReefFoamFlow(xz, wind, windSpeed, normal, dist, depth, paths, time);
-                float2 laceXZ = xz - flow.orbitalOffset;
                 float spent = smoothstep(0.85f, 3.40f, mass.y / mass.x);
                 float shelter = smoothstep(0.02f, 0.26f, paths.z);
                 float visibility = mass.x * distEnvelope * (1.0f + spent * (0.18f + 0.26f * shelter));
@@ -2962,6 +3069,8 @@ Shader "VividRP/Material/Water/Ocean"
                 if (effDensity <= 0.02f)
                     return;
 
+                OceanReefFoamFlow flow = OceanEvaluateReefFoamFlow(xz, wind, windSpeed, normal, dist, depth, paths, time);
+                float2 laceXZ = xz - flow.orbitalOffset;
                 const float traceRate = 0.72f;
                 float clock = time * traceRate;
                 float2 phase = frac(clock + float2(0.0f, 0.5f));
@@ -3027,6 +3136,14 @@ Shader "VividRP/Material/Water/Ocean"
 
                 float distFade = 1.0f - smoothstep(140.0f, 520.0f, camDist);
                 if (distFade <= 1e-3f)
+                    return result;
+
+                // At full tracking the breaker ends at 4.5 m and the return trail
+                // ends by 1.9 + 1.5 * 1.15 + 0.25 m, including its patch offset.
+                // The shallow lip still needs its sampled contact alpha for other foam sources.
+                float activeBand = VividOceanShoreBreakerWeight(shoreHorizDist);
+                [branch]
+                if (lifecycle == 1.0f && activeBand == 0.0f && verticalDepth >= 0.095f)
                     return result;
 
                 float2 nShore = (dot(shoreNormalXZ, shoreNormalXZ) > 1e-4f) ? normalize(shoreNormalXZ) : float2(0.0f, 1.0f);
@@ -3097,7 +3214,6 @@ Shader "VividRP/Material/Water/Ocean"
                 float drain = (1.0f - smoothstep(0.0f, 0.40f, age)) * exp2(-2.35f * age);
                 float front = incoming + drain;
                 float runup = smoothstep(-0.19f, 0.19f, liveHeight);
-                float activeBand = VividOceanShoreBreakerWeight(shoreHorizDist);
                 // Reserve the beach phase for sand. A rock only breaks the
                 // incoming wave at contact, even at the edge of the history.
                 float wall = max(roller.reefContact.x, OceanReefFoamWeight(trueDepth, shoreHorizDist));
@@ -3254,8 +3370,19 @@ Shader "VividRP/Material/Water/Ocean"
                 float2 uvDx = dWorldXZ_dx * tileScale;
                 float2 uvDy = dWorldXZ_dy * tileScale;
 
-                float4 mask0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, uvDx, uvDy);
-                float4 mask1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, uvDx, uvDy);
+                // Contrast-preserving dual-phase blend: a sharpened cross-fade window (40% of the cycle) plus
+                // variance re-normalization around the layer mean, so two uncorrelated lace webs never average
+                // into a doubled, low-contrast scribble while both phases are visible.
+                float w1 = smoothstep(0.30f, 0.70f, phaseBlend);
+                float w0 = 1.0f - w1;
+
+                // The two phases have flat plateaus. Skip the absent phase, including its veil.
+                float4 mask0 = 0.0f.xxxx;
+                float4 mask1 = 0.0f.xxxx;
+                [branch] if (w0 > 0.0f)
+                    mask0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, uvDx, uvDy);
+                [branch] if (w1 > 0.0f)
+                    mask1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, uvDx, uvDy);
 
                 // 5. Normalized AC3 Multi-Ramp pattern: ramp RGB acts as per-layer weights, so the pattern stays in
                 //    [0, 1] in every zone (R wisps outside -> G lace mid-apron -> B froth at impact).
@@ -3263,11 +3390,6 @@ Shader "VividRP/Material/Water/Ocean"
                 float p0 = dot(layerW, mask0.rgb);
                 float p1 = dot(layerW, mask1.rgb);
 
-                // Contrast-preserving dual-phase blend: a sharpened cross-fade window (40% of the cycle) plus
-                // variance re-normalization around the layer mean, so two uncorrelated lace webs never average
-                // into a doubled, low-contrast scribble while both phases are visible.
-                float w1 = smoothstep(0.30f, 0.70f, phaseBlend);
-                float w0 = 1.0f - w1;
                 float patternMean = dot(layerW, kShoreFoamMaskMean);
                 float pattern = patternMean + (p0 * w0 + p1 * w1 - patternMean) * rsqrt(max(w0 * w0 + w1 * w1, 0.5f));
                 float relief01 = mask0.a * w0 + mask1.a * w1;
@@ -3357,12 +3479,21 @@ Shader "VividRP/Material/Water/Ocean"
 
                 // 7. Blurred foam density (coarse-mip taps) drives the aerated bubble cloud, so the turquoise veil
                 //    hugs the dense foam body instead of glowing as a uniform disc under the whole apron.
-                float2 blurDx = float2(max(length(uvDx) * 10.0f, 0.035f), 0.0f);
-                float2 blurDy = float2(0.0f, max(length(uvDy) * 10.0f, 0.035f));
-                float3 blur0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, blurDx, blurDy).rgb;
-                float3 blur1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, blurDx, blurDy).rgb;
-                float blurPattern = dot(layerW, blur0 * w0 + blur1 * w1);
-                float veilDensity = saturate((blurPattern - erodeThreshold * 0.55f) / 0.30f);
+                float veilDensity = 0.0f;
+                [branch]
+                if (foamAmount > 0.12f && ramp.a > 0.0f)
+                {
+                    float2 blurDx = float2(max(length(uvDx) * 10.0f, 0.035f), 0.0f);
+                    float2 blurDy = float2(0.0f, max(length(uvDy) * 10.0f, 0.035f));
+                    float3 blur0 = 0.0f.xxx;
+                    float3 blur1 = 0.0f.xxx;
+                    [branch] if (w0 > 0.0f)
+                        blur0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, blurDx, blurDy).rgb;
+                    [branch] if (w1 > 0.0f)
+                        blur1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, blurDx, blurDy).rgb;
+                    float blurPattern = dot(layerW, blur0 * w0 + blur1 * w1);
+                    veilDensity = saturate((blurPattern - erodeThreshold * 0.55f) / 0.30f);
+                }
 
                 float fade = contactAlpha * distFade;
                 result.surfaceFoam = saturate(surfaceFoam * fade);
@@ -4038,25 +4169,20 @@ Shader "VividRP/Material/Water/Ocean"
                     float2 tapUV = lerp(screenUV, clamp(rawTapUV, 0.002f.xx, 0.998f.xx), tapEdgeFade);
 
                     // Strict foreground rejection (cliffs, rocks, hulls above the surface never bleed into refraction)
-                    float tapRawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, tapUV, 0).r;
+                    // With zero distortion we already have this depth and world-space position.
                     float refractedDepth = verticalDepth;
                     float3 finalBedWS = seabedWS;
-                    if (tapRawDepth != UNITY_RAW_FAR_CLIP_VALUE)
+                    [branch]
+                    if (any(tapUV != screenUV))
                     {
-                        float tapLinearZ = LinearEyeDepth(tapRawDepth, _ZBufferParams);
-                        if (tapLinearZ < frontViewZ - 0.02f)
-                        {
-                            tapUV = screenUV;
-                        }
-                        else
+                        float tapRawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, tapUV, 0).r;
+                        if (tapRawDepth != UNITY_RAW_FAR_CLIP_VALUE && LinearEyeDepth(tapRawDepth, _ZBufferParams) >= frontViewZ - 0.02f)
                         {
                             finalBedWS = ComputeWorldSpacePosition(tapUV, tapRawDepth, UNITY_MATRIX_I_VP);
                             refractedDepth = max(input.positionWS.y - finalBedWS.y, 0.0f);
                         }
-                    }
-                    else
-                    {
-                        tapUV = screenUV;
+                        else
+                            tapUV = screenUV;
                     }
 
                     // Keep ultra-shallow submerged rock/sand crisp (mip ~ 0 below 0.25m) so the waterline
@@ -4066,9 +4192,9 @@ Shader "VividRP/Material/Water/Ocean"
                         saturate(_Turbidity) * saturate(refractedDepth / max(_AbsorptionDepth, 0.2f)) * turbidityDepthRamp * _OpaqueColorPyramidMaxMip * 0.6f,
                         0.0f,
                         _OpaqueColorPyramidMaxMip * 0.6f);
-                    float3 refractedBg = _RefractionEnable != 0u
-                        ? max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, tapUV, turbidityMip).rgb, 0.0f.xxx)
-                        : max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, screenUV, 0).rgb, 0.0f.xxx);
+                    float2 colorUV = _RefractionEnable != 0u ? tapUV : screenUV;
+                    float colorMip = _RefractionEnable != 0u ? turbidityMip : 0.0f;
+                    float3 refractedBg = max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, colorUV, colorMip).rgb, 0.0f.xxx);
 
                     // Match submerged porous rock darkening & saturation smoothly to Pass 1 (VividOceanShoreWetness)
                     // so submerged boulders stay rich dark wet stone across the waterline instead of jumping pale tan.
@@ -4436,7 +4562,7 @@ Shader "VividRP/Material/Water/Ocean"
         }
 
         // Drawn explicitly at the FFT / refraction boundary, once per simulation interval.
-        // Blend R = contact + oldR * (1 - contact) * retention into the same world texel.
+        // Blend R = signed contact + oldR * (1 - contact) * retention.
         Pass
         {
             Name "VividOceanSandMoisture"
@@ -4479,27 +4605,44 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 dy = ddy(bed);
                 float2 gradient = float2(dx.y, dy.y) * (width * grid.z);
                 float2 previousUV = (xz - _OceanSandUpdate.xy) * grid.z;
-                if (h < -0.90f || h > 0.65f || dot(gradient, gradient) > 0.25f)
+                if (h < -0.90f || h > 0.65f)
+                    return float4(0, 0, 0, 1);
+
+                float4 field = _VividOceanShoreFieldMap.SampleLevel(sampler_PointClamp, uv, 0.0f);
+                float rockWeight = OceanRockReceiver(uv, field.y);
+                bool shelf = rockWeight > 0.5f;
+                if (shelf ? _RockCrashWashIntensity <= 1e-3f : (_SandDryHalfLife <= 0.0f || dot(gradient, gradient) > 0.25f))
                     return float4(0, 0, 0, 1);
 
                 float dt = _OceanSandUpdate.w;
-                // Local drainage belongs to the sand, independent of the wave seed.
                 float drainage = OceanDrainage(xz * 0.55f, 0.0f.xx);
-                float halfLife = _SandDryHalfLife * lerp(1.20f, 0.80f, drainage);
+                float halfLife = shelf ? lerp(0.83f, 0.42f, drainage) : _SandDryHalfLife * lerp(1.20f, 0.80f, drainage);
                 float retain = exp2(-dt / max(halfLife, 0.01f));
                 if (any(previousUV < 0.0f) || any(previousUV >= 1.0f))
                     retain = 0.0f;
-
-                float2 field = _VividOceanShoreFieldMap.SampleLevel(sampler_PointClamp, uv, 0.0f).rg;
                 float windSpeed;
                 float2 wind = ResolveOceanWindDirection(bed, windSpeed);
                 float2 outward = dot(gradient, gradient) > 0.015f ? -normalize(gradient) : -wind;
+                if (shelf)
+                {
+                    float highest;
+                    float2 downhill = OceanShelfDownhill(uv, highest);
+                    outward = OceanShelfFacing(downhill, field.zw);
+                }
                 VividCoastalShoalingSample roller;
                 float2 swellXZ;
                 float waterY = OceanShoreElevation(xz, seaLevel, field.x, field.y, outward,
                     wind, windSpeed, 0.0f, roller, swellXZ);
+                // Record actual overtopping on low rock, including sheltered ledges
+                // with no windward bore. Never seed a shelf from procedural sand run-up.
+                if (shelf)
+                {
+                    float submersion = smoothstep(-0.020f, 0.050f, OceanShelfHead(waterY) - h);
+                    float fill = 1.0f - exp2(-10.0f * min(dt, 0.2f) * submersion);
+                    return float4(-fill, 0.0f, 0.0f, 1.0f - (1.0f - fill) * retain);
+                }
                 float water = OceanEvaluateSwash(bed, seaLevel, waterY, field.y, roller, swellXZ, wind,
-                    0.0f, dx, dy, true).water;
+                    0.0f, dx, dy, rockWeight, true).water;
                 // Count actual submersion and the thin advancing film, never the drying stain.
                 float contact = max(smoothstep(-0.01f, 0.06f, waterY - h), water);
                 // A long rendering gap can dry the bed, but one sampled crest must not
@@ -4513,7 +4656,7 @@ Shader "VividRP/Material/Water/Ocean"
             ENDHLSL
         }
 
-        // P1: World-Space Shallow-Film Rock Overtopping & Gravity Runoff Evolution.
+        // Coarse overtopping history used by coastal foam and distant rocks.
         // Simulates wave bore momentum climbing windward rock faces, overtopping boulder crowns/saddles,
         // branching along rock heightfield topography down leeward chutes, and splashing back into the sea.
         Pass
@@ -4772,6 +4915,168 @@ Shader "VividRP/Material/Water/Ocean"
                     return 0.0f.xxxx;
 
                 return float4(min(water, 2.5f), min(foam, 1.5f), vel.x, vel.y);
+                #else
+                return 0.0f.xxxx;
+                #endif
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VividOceanRockFilm"
+            Tags { "LightMode" = "VividOceanRockFilm" }
+            Cull Off
+            ZWrite Off
+            ZTest Always
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma use_dxc
+            #pragma multi_compile _ VIVID_OCEAN_FFT_CASCADES
+            #pragma multi_compile _ VIVID_OCEAN_SHORE_FIELD
+            #pragma vertex VertRockFilm
+            #pragma fragment FragRockFilm
+
+            Texture2D<float4> _OceanRockFilmPrevious;
+            float4 _OceanRockFilmUpdate; // offset into previous grid (texels), sea level, dt
+
+            float4 VertRockFilm(uint id : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(id);
+            }
+
+            float4 RockFilmCell(int2 p, int2 size)
+            {
+                if (any(p < 0) || any(p >= size))
+                    return 0.0f.xxxx;
+                return _OceanRockFilmPrevious.Load(int3(p, 0));
+            }
+
+            // An edge uses the same donor fraction on either side. A thin film
+            // cannot cross a step unless its depth or kinetic head clears it.
+            float RockFilmOut(float4 donor, float rise, float speed, float headDrop, float dtOverDx)
+            {
+                float forward = max(speed, 0.0f);
+                float head = donor.r + forward * forward * (0.5f / 9.81f);
+                float passable = 1.0f - smoothstep(head, head + 0.028f, rise);
+                float spill = min(0.24f, 2.0f * sqrt(max(headDrop, 0.0f)));
+                // Limit all four outgoing faces together, including the worst
+                // case spill on every face. Never drain more than the donor owns.
+                float courant = min(dtOverDx, 0.96f / (dot(abs(donor.ba), 1.0f.xx) + 4.0f * 0.24f));
+                return (forward + spill) * courant * passable;
+            }
+
+            float4 RockFilmFlux(float4 a, float4 b, float rise, float2 n, float dtOverDx)
+            {
+                float drop = a.r - b.r - rise;
+                float fromA = RockFilmOut(a, rise, dot(a.ba, n), drop, dtOverDx);
+                float fromB = RockFilmOut(b, -rise, -dot(b.ba, n), -drop, dtOverDx);
+                return float4(b.rg, b.ba * b.r) * fromB - float4(a.rg, a.ba * a.r) * fromA;
+            }
+
+            float4 FragRockFilm(float4 positionCS : SV_POSITION) : SV_Target
+            {
+                #if defined(VIVID_OCEAN_SHORE_FIELD) && defined(VIVID_OCEAN_FFT_CASCADES)
+                if (!OceanShoreWetnessEnabled() || _RockCrashWashIntensity <= 1e-3f)
+                    return 0.0f.xxxx;
+
+                uint width, height;
+                _OceanRockBed.GetDimensions(width, height);
+                int2 size = int2(width, height);
+                int2 p = int2(positionCS.xy);
+                int2 old = p + int2(_OceanRockFilmUpdate.xy);
+                float sea = _OceanRockFilmUpdate.z;
+                float dt = _OceanRockFilmUpdate.w;
+                float dx = _OceanRockFilmGrid.w / width;
+                float2 xz = _OceanRockFilmGrid.xy + positionCS.xy * dx;
+                float bed = _OceanRockBed.Load(int3(p, 0));
+                float h = bed - sea;
+                if (h < -0.32f || h > 1.55f * _ShoreWetHeight + 0.35f || any(p < 1) || any(p >= size - 1))
+                    return 0.0f.xxxx;
+                float2 uv = (xz - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
+                float4 field = _VividOceanShoreFieldMap.SampleLevel(sampler_LinearClamp, uv, 0.0f);
+                if (field.x > 3.5f)
+                    return 0.0f.xxxx;
+                float4 c = RockFilmCell(old, size);
+                if (dt <= 0.0f)
+                    return c;
+
+                const int2 x = int2(1, 0), z = int2(0, 1);
+                float4 r = RockFilmCell(old + x, size);
+                float4 l = RockFilmCell(old - x, size);
+                float4 u = RockFilmCell(old + z, size);
+                float4 d = RockFilmCell(old - z, size);
+                float4 rise = float4(_OceanRockBed.Load(int3(p + x, 0)), _OceanRockBed.Load(int3(p - x, 0)),
+                                     _OceanRockBed.Load(int3(p + z, 0)), _OceanRockBed.Load(int3(p - z, 0))) - bed;
+                float4 q = float4(c.rg, c.ba * c.r);
+                q += RockFilmFlux(c, r, rise.x,  x, dt / dx);
+                q += RockFilmFlux(c, l, rise.y, -x, dt / dx);
+                q += RockFilmFlux(c, u, rise.z,  z, dt / dx);
+                q += RockFilmFlux(c, d, rise.w, -z, dt / dx);
+
+                // Free-surface pressure and gravity along the actual mesh. Limit
+                // the slope contribution of a drop into open sea or a high step.
+                float4 surface = clamp(rise + float4(r.r, l.r, u.r, d.r) - c.r, -dx, dx);
+                float2 slope = (surface.xz - surface.yw) * (0.5f / dx);
+                float2 v = q.ba / max(q.r, 0.0001f);
+                v -= (9.81f * dt) * slope / (1.0f + dot(slope, slope));
+                v *= exp2(-dt * lerp(2.65f, 0.62f, smoothstep(0.001f, 0.035f, q.r)));
+                q.ba = q.r * v;
+
+                // Only the shore-facing toe admits new water. Higher cells must
+                // receive it across an edge, even at the peak of the breaker.
+                [branch]
+                if (h < 0.27f && h > -0.24f && _WaveHeightScale > 1e-4f)
+                {
+                    float highest;
+                    float2 downhill = OceanShelfDownhill(uv, highest);
+                    float2 outward = OceanShelfFacing(downhill, field.zw);
+                    float windSpeed;
+                    float2 wind = ResolveOceanWindDirection(float3(xz.x, bed, xz.y), windSpeed);
+                    float front = smoothstep(-0.15f, 0.65f, -dot(outward, wind));
+                    float rock = max(OceanRockReceiver(uv, field.y), smoothstep(0.30f, 0.68f, length(downhill)));
+                    float2 toe = xz + outward * 0.48f;
+                    float seaBed = _OceanRockBed.SampleLevel(sampler_LinearClamp, (toe - _OceanRockFilmGrid.xy) * _OceanRockFilmGrid.z, 0);
+                    // Water wrapping round a boulder can still push up the lee
+                    // side of a low lip. It has less head and follows the toe.
+                    float inlet = lerp(0.44f, 1.0f, front) * rock * (1.0f - smoothstep(-0.12f, 0.045f, seaBed - sea))
+                        * smoothstep(-0.24f, -0.035f, h) * (1.0f - smoothstep(0.04f, lerp(0.12f, 0.27f, front), h));
+                    [branch]
+                    if (inlet > 1e-3f && bed <= highest + 0.48f)
+                    {
+                        VividCoastalShoalingSample roller;
+                        float2 swell;
+                        float wave = OceanShoreElevation(xz, sea, field.x, field.y, outward, wind, windSpeed, 0.0f, roller, swell);
+                        float head = OceanShelfHead(wave) - h;
+                        float wet = smoothstep(0.0f, 0.09f, head) * smoothstep(0.015f, 0.18f, wave);
+                        float impact = saturate(roller.reefContact.y + max(wave, 0.0f) * 1.5f);
+                        float fill = 1.0f - exp2(-dt * 28.0f * wet * inlet * _RockCrashWashIntensity);
+                        float incoming = max(min(head * 0.48f, 0.065f + 0.075f * impact) - q.r, 0.0f) * fill;
+                        float2 push = normalize(front * wind - outward * lerp(1.0f, 0.75f, front));
+                        float runup = lerp(0.09f, 0.55f, front) * impact * _ShoreWetHeight;
+                        float speed = min(4.65f, sqrt(19.62f * max(0.0f, head + runup)));
+                        q += float4(1.0f, 0.36f + 0.50f * impact, push * speed) * incoming;
+                    }
+                }
+
+                if (q.r < 0.00008f)
+                    return 0.0f.xxxx;
+                v = q.ba / q.r;
+                v *= min(1.0f, 4.8f / max(length(v), 1e-4f));
+                // Water returning below the tide line leaves this solver. The
+                // separate surface simulation already owns splashback there.
+                float sink = 1.0f - smoothstep(-0.26f, -0.025f, h);
+                float drain = lerp(1.65f, 0.34f, smoothstep(0.001f, 0.015f, q.r)) + 18.0f * sink;
+                float water = min(q.r, 0.30f) * exp2(-dt * drain);
+                // Small falls keep bubbles alive in moving channels. No new
+                // source on dry cells or in pools after the current stalls.
+                float fall = smoothstep(0.08f, 0.70f, -dot(v, slope)) * smoothstep(0.001f, 0.009f, water);
+                float air = saturate(q.g / q.r);
+                air += (1.0f - air) * (1.0f - exp2(-dt * fall * 0.72f));
+                float decay = lerp(0.94f, 0.57f, fall) * max(_RockRunoffFoamDecayScale, 0.1f);
+                float foam = air * water * exp2(-dt * decay);
+                return float4(water, foam, v);
                 #else
                 return 0.0f.xxxx;
                 #endif

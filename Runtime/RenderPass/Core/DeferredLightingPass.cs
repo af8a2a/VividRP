@@ -291,6 +291,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private Matrix4x4 m_PixelCoordToViewDirWS = Matrix4x4.identity;
 
         public bool IsPassResourceLayoutDirty => m_IsPassResourceLayoutDirty;
+        internal RenderGraphTexture SurfaceAlbedo => m_GBuffer0;
+        internal RenderGraphTexture SurfaceNormal => m_GBuffer1;
 
         public DeferredLightingPass()
             : this(nameof(DeferredLightingPass))

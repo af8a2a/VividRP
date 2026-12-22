@@ -2078,6 +2078,8 @@ namespace VividRP.Runtime
             TextureHandle pendingUnderwaterDepthHandle = default;
             TextureHandle pendingUnderwaterOpaqueDepthHandle = default;
             TextureHandle pendingUnderwaterDirShadowHandle = default;
+            TextureHandle underwaterAlbedoHandle = default;
+            TextureHandle underwaterNormalHandle = default;
             int pendingUnderwaterWidth = 0;
             int pendingUnderwaterHeight = 0;
             bool hasPendingUnderwater = false;
@@ -2121,6 +2123,8 @@ namespace VividRP.Runtime
                             pendingUnderwaterDepthHandle,
                             pendingUnderwaterOpaqueDepthHandle,
                             pendingUnderwaterDirShadowHandle,
+                            underwaterAlbedoHandle,
+                            underwaterNormalHandle,
                             oceanDispHandle,
                             oceanDerivHandle,
                             shallowOutHandle,
@@ -2215,6 +2219,13 @@ namespace VividRP.Runtime
                                 accelerationStructureCache,
                                 resources,
                                 passDefinition?.PassName));
+                        }
+
+                        // Use the same opaque surface summary that lit this camera's scene color.
+                        if (pass is RenderPass.Core.DeferredLightingPass lighting && VividOceanSystem.IsActive)
+                        {
+                            textureCache.TryGetValue(lighting.SurfaceAlbedo, out underwaterAlbedoHandle);
+                            textureCache.TryGetValue(lighting.SurfaceNormal, out underwaterNormalHandle);
                         }
                     }
                     else if (pass is ComputePass computePass)
@@ -2352,6 +2363,8 @@ namespace VividRP.Runtime
                         pendingUnderwaterDepthHandle,
                         pendingUnderwaterOpaqueDepthHandle,
                         pendingUnderwaterDirShadowHandle,
+                        underwaterAlbedoHandle,
+                        underwaterNormalHandle,
                         oceanDispHandle,
                         oceanDerivHandle,
                         shallowOutHandle,

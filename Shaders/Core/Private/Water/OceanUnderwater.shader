@@ -13,6 +13,7 @@ Shader "Hidden/VividRP/OceanUnderwater"
 
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
+    #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl"
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividShallowWaterSampling.hlsl"
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Water/VividOceanSampling.hlsl"
 
@@ -20,12 +21,16 @@ Shader "Hidden/VividRP/OceanUnderwater"
     Texture2D<float> _OceanUnderSceneDepth;
     Texture2D<float> _OceanUnderOpaqueDepth;
     Texture2D<float> _OceanUnderDirShadow;
+    Texture2D<float4> _OceanUnderSurfaceAlbedo;
+    Texture2D<float4> _OceanUnderSurfaceNormal;
     Texture2D<float4> _OceanUnderGodRaysTex;
+    float _VividOceanSimTime;
 
     float4 _OceanUnderViewportSize;   // (width, height, 1/width, 1/height)
     float4 _OceanUnderHalfSize;       // (halfW, halfH, 1/halfW, 1/halfH)
     float4 _OceanUnderSeaParams;      // (seaLevelY, waveHeightScale, waveChoppiness, meniscusHalfWidth)
     float4 _OceanUnderSunDirAndElev;  // (sunDirWS.xyz, sunElevation)
+    float4 _OceanUnderSunPath;        // (entry offset XZ / depth, path length / depth, surface sun available)
     float4 _OceanUnderSunRadiance;    // (sunRadiance.rgb, godRayIntensity)
     float4 _OceanUnderAbsorption;     // (sigmaR, sigmaG, sigmaB, absorptionScale)
     float4 _OceanUnderScatterColor;   // (scatterRGB, hgAnisotropy)
@@ -128,23 +133,29 @@ Shader "Hidden/VividRP/OceanUnderwater"
         return surfaceY;
     }
 
-    // Evaluates physical FFT-derivative convergence caustics at a given surface XZ coordinate.
-    // Negative horizontal divergence -(dDx/dx + dDz/dz) corresponds directly to wave-lens focusing!
-    float EvaluateFftWaveFocusingSingle(float2 surfXZ)
+    #if defined(VIVID_OCEAN_FFT_CASCADES)
+    void SampleFocusingDerivatives(float2 surfXZ, out float4 deriv1, out float4 deriv2, out float4 deriv3)
+    {
+        int cascadeCount = clamp((int)round(_VividOceanCascadeParams.y), 1, 4);
+        float4 sizes = max(_VividOceanCascadePatchSizes, 0.5f.xxxx);
+        int mid = min(2, cascadeCount - 1);
+        int low = max(mid - 1, 0);
+        deriv1 = mid > 0
+            ? _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(surfXZ / sizes[low], low), 0)
+            : 0.0f.xxxx;
+        deriv2 = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(surfXZ / sizes[mid], mid), 0);
+        deriv3 = (cascadeCount >= 4)
+            ? _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(surfXZ / sizes.w, 3.0f), 0.0f)
+            : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    #endif
+
+    // Volumetric shafts retain their own positive scattering profile.
+    float EvaluateShaftFocusing(float2 surfXZ)
     {
     #if defined(VIVID_OCEAN_FFT_CASCADES)
-        int cascadeCount = clamp((int)round(_VividOceanCascadeParams.y), 1, 4);
-        float L1 = max(_VividOceanCascadePatchSizes.y, 1.0f);
-        float L2 = max(_VividOceanCascadePatchSizes.z, 1.0f);
-        float L3 = max(_VividOceanCascadePatchSizes.w, 0.5f);
-
-        float4 deriv1 = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(surfXZ / L1, 1.0f), 0.0f);
-        float4 deriv2 = _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(surfXZ / L2, 2.0f), 0.0f);
-        float4 deriv3 = (cascadeCount >= 4)
-            ? _VividOceanDerivativesArray.SampleLevel(sampler_LinearRepeat, float3(surfXZ / L3, 3.0f), 0.0f)
-            : float4(0.0f, 0.0f, 0.0f, 0.0f);
-
-        // Horizontal convergence of wave facets (negative Jacobian trace = concave lens focusing sunlight)
+        float4 deriv1, deriv2, deriv3;
+        SampleFocusingDerivatives(surfXZ, deriv1, deriv2, deriv3);
         float conv2 = saturate(-(deriv2.z + deriv2.w) * 1.35f + 0.15f);
         float conv3 = saturate(-(deriv3.z + deriv3.w) * 1.15f + 0.12f);
         float slopeRidge = saturate(1.0f - length(deriv2.xy * 1.25f + deriv3.xy * 0.9f));
@@ -159,37 +170,78 @@ Shader "Hidden/VividRP/OceanUnderwater"
     #endif
     }
 
-    // Evaluates chromatic FFT-driven seabed/hull caustics with RGB dispersion split & Voronoi fine-scale breakup
-    float3 EvaluateUnderwaterFftCaustics(float3 hitPosWS, float depthBelowSurface, float3 sunDirWS)
+    // Signed horizontal convergence. The divergence of each periodic FFT cascade
+    // integrates to zero. An odd soft limit preserves the sign and maps flat water to zero.
+    float SurfaceConvergence(float2 surfXZ, out float2 slope)
+    {
+    #if defined(VIVID_OCEAN_FFT_CASCADES)
+        float4 swell, wave, ripple;
+        SampleFocusingDerivatives(surfXZ, swell, wave, ripple);
+        float4 d = (0.24f * swell + wave + 0.50f * ripple) * _OceanUnderSeaParams.y;
+        slope = d.xy;
+        float convergence = -5.0f * (d.z + d.w);
+        return convergence * rsqrt(1.0f + convergence * convergence);
+    #else
+        slope = 0.0f.xx;
+        return 0.0f;
+    #endif
+    }
+
+    // A narrow ridge borrows light from its shoulders. For the x^6 Voronoi
+    // profile, the integrals of 7*x^6 and 4*x^3 on [0,1] are both one.
+    float CompensatedRidge(float ridge)
+    {
+        return (7.0f * ridge - 4.0f * sqrt(ridge)) / 3.0f;
+    }
+
+    float3 EvaluateUnderwaterFftCaustics(float2 baseSurfXZ, float depthBelowSurface, float3 sunDirWS)
     {
         float strength = _OceanUnderCausticsParams.x;
-        if (strength <= 1e-4f || depthBelowSurface <= 0.005f)
-            return 0.0f.xxx;
-
-        const float ior = 1.333f;
-        float3 refractedSun = refract(-sunDirWS, float3(0.0f, 1.0f, 0.0f), rcp(ior));
-        refractedSun = (dot(refractedSun, refractedSun) > 1e-4f) ? normalize(refractedSun) : float3(0.0f, -1.0f, 0.0f);
-
-        // Trace from submerged hit point back up along refracted sun ray to the waving surface
-        float2 sunOffset = (-refractedSun.xz / max(abs(refractedSun.y), 0.25f)) * depthBelowSurface;
-        float2 baseSurfXZ = hitPosWS.xz + sunOffset;
 
         // Chromatic dispersion shift proportional to water depth (red/green/blue focus slightly offset)
         float dispMeters = _OceanUnderCausticsParams.w * min(depthBelowSurface * 0.06f, 0.28f);
         float2 dispDir = (length(sunDirWS.xz) > 1e-4f) ? normalize(sunDirWS.xz) : float2(0.86f, 0.51f);
 
-        float cR = EvaluateFftWaveFocusingSingle(baseSurfXZ + dispDir * dispMeters);
-        float cG = EvaluateFftWaveFocusingSingle(baseSurfXZ);
-        float cB = EvaluateFftWaveFocusingSingle(baseSurfXZ - dispDir * dispMeters);
+        float2 slope, unusedSlope;
+        float cG = SurfaceConvergence(baseSurfXZ, slope);
+        float cR = SurfaceConvergence(baseSurfXZ + dispDir * dispMeters, unusedSlope);
+        float cB = SurfaceConvergence(baseSurfXZ - dispDir * dispMeters, unusedSlope);
 
-        // Blend subtle fine Voronoi capillary caustic detail for crisp near-seabed shimmer
-        float fineCap = VividEvaluateShallowCaustics(baseSurfXZ * 0.65f, dispDir, _Time.y, _OceanUnderCausticsParams.y, 0.85f);
-        float3 caustics = float3(cR, cG, cB) * 0.82f + fineCap.xxx * float3(0.32f, 0.36f, 0.40f);
+        float activity = 1.0f;
+    #if defined(VIVID_OCEAN_FFT_CASCADES)
+        activity = saturate(8.0f * length(slope) + abs(cG));
+    #endif
+        float t = _VividOceanSimTime * 0.85f;
+        // Refract fine detail with the local slope, limiting shear on distant receivers.
+        float2 p = (baseSurfXZ + slope * min(depthBelowSurface * 0.45f, 0.9f)) * _OceanUnderCausticsParams.y;
+        float a = VividEvaluateVoronoiCausticLayer(p + dispDir * (t * 0.32f), t);
+        float b = VividEvaluateVoronoiCausticLayer(p * 1.31f - float2(dispDir.y, -dispDir.x) * (t * 0.24f)
+            + float2(7.13f, 3.71f), t * 1.23f + 2.1f);
+        float detail = activity * (CompensatedRidge(a) + CompensatedRidge(b));
+        float3 caustics = 0.95f * float3(cR, cG, cB) + 1.25f * detail;
 
-        // Smooth fade right near zero depth (avoid seam) and exponential attenuation with depth
+        // Contrast fade only. Spectral absorption applies to the entire direct term.
         float nearFade = smoothstep(0.02f, 0.35f, depthBelowSurface);
         float depthFade = exp(-depthBelowSurface / max(_OceanUnderCausticsParams.z, 0.5f));
-        return caustics * (strength * nearFade * depthFade);
+        return clamp(caustics * (strength * nearFade * depthFade), -0.85f, 2.0f);
+    }
+
+    // The composite receives combined scene lighting. Reconstruct only a bounded
+    // Lambertian share of the main light using the actual opaque receiver.
+    float3 EstimateSunDiffuse(float2 uv, float3 sceneColor, float3 sunDirWS, float3 sunRad)
+    {
+        float4 rt0 = _OceanUnderSurfaceAlbedo.SampleLevel(sampler_PointClamp, uv, 0);
+        float4 rt1 = _OceanUnderSurfaceNormal.SampleLevel(sampler_PointClamp, uv, 0);
+        uint materialClass = VividGetDeferredExportClass(VividDecodeDeferredExportHeader(rt0.a));
+        if (!VividIsSurfaceSummaryGBufferABIValid(rt1.a) || materialClass <= VIVID_DEFERRED_EXPORT_CLASS_UNLIT
+            || materialClass == VIVID_DEFERRED_EXPORT_CLASS_ERROR)
+            return 0.0f.xxx;
+
+        float3 normalWS = VividDecodeSurfaceSummaryNormal(rt1.xy);
+        float3 albedo = VividDecodeSurfaceSummaryDiffuseAlbedo(rt0.rgb);
+        float shadow = saturate(_OceanUnderDirShadow.SampleLevel(sampler_PointClamp, uv, 0).r);
+        float irradiance = saturate(dot(normalWS, sunDirWS)) * shadow;
+        return min(sceneColor, VividApplyPreExposure(albedo * sunRad * (irradiance * INV_PI)));
     }
 
     float3 EvaluateBeerLambertTransmittance(float distanceMeters)
@@ -255,11 +307,6 @@ Shader "Hidden/VividRP/OceanUnderwater"
             : 1.0f;
         float shaftShadowMod = lerp(0.62f, 1.0f, hitShadow);
 
-        const float ior = 1.333f;
-        float3 refractedSun = refract(-sunDirWS, float3(0.0f, 1.0f, 0.0f), rcp(ior));
-        refractedSun = (dot(refractedSun, refractedSun) > 1e-4f) ? normalize(refractedSun) : float3(0.0f, -1.0f, 0.0f);
-        float2 sunRayTiltXZ = -refractedSun.xz / max(abs(refractedSun.y), 0.25f);
-
         float seaLevelY = _OceanUnderSeaParams.x;
         float3 scatterTint = max(_OceanUnderScatterColor.rgb, 0.02f.xxx);
         float3 accumShafts = 0.0f.xxx;
@@ -274,14 +321,14 @@ Shader "Hidden/VividRP/OceanUnderwater"
                 continue;
 
             float dSub = max(depthBelowSea, 0.02f);
-            float2 surfXZ = sampleWS.xz + sunRayTiltXZ * dSub;
+            float2 surfXZ = sampleWS.xz + _OceanUnderSunPath.xy * dSub;
 
             // Live FFT wave-lens focusing shaft modulation
-            float waveShaft = EvaluateFftWaveFocusingSingle(surfXZ);
+            float waveShaft = EvaluateShaftFocusing(surfXZ);
             float shaftFactor = 0.22f + waveShaft * 1.85f;
 
             // Spectral attenuation from surface -> sample point -> camera
-            float3 sunTrans = EvaluateBeerLambertTransmittance(dSub / max(abs(refractedSun.y), 0.35f));
+            float3 sunTrans = EvaluateBeerLambertTransmittance(dSub * _OceanUnderSunPath.z);
             float3 viewTrans = EvaluateBeerLambertTransmittance(t);
 
             accumShafts += (sunTrans * viewTrans) * (shaftFactor * stepLen);
@@ -367,27 +414,31 @@ Shader "Hidden/VividRP/OceanUnderwater"
         float3 sunRad = max(_OceanUnderSunRadiance.rgb, 0.0f.xxx);
 
         // -----------------------------------------------------------------
-        // 1. FFT-Derivative Shadowed Caustics on Submerged Seabed, Reefs & Hulls
+        // 1. Surface -> opaque receiver. Only the sunlit share traverses this leg.
         // -----------------------------------------------------------------
         float3 litScene = sceneColor;
-        if (hasSceneHit && !hitIsOceanUnderside && _OceanUnderCausticsParams.x > 1e-4f)
+        if (hasSceneHit && !hitIsOceanUnderside && _OceanUnderSunPath.w > 0.0f)
         {
-            float3 hitPosWS = ScreenUVToWorldPos(sampleUV, sceneRawDepth);
-            float surfaceYAtHit = EvaluateLiveOceanSurfaceY(hitPosWS.xz);
-            float depthBelowSurf = surfaceYAtHit - hitPosWS.y;
-            if (depthBelowSurf > 0.005f)
+            float3 direct = EstimateSunDiffuse(sampleUV, sceneColor, sunDirWS, sunRad);
+            if (any(direct > 0.0f))
             {
-                float dirShadow = _OceanUnderDirShadow.SampleLevel(sampler_LinearClamp, sampleUV, 0).r;
-                float3 caustics = EvaluateUnderwaterFftCaustics(hitPosWS, depthBelowSurf, sunDirWS);
-                // Distance fade so distant seabed caustics stay crisp without shimmering
-                float distFade = 1.0f - smoothstep(22.0f, 65.0f, rayDist);
-                float3 causticsPreExposed = VividApplyPreExposure(caustics * sunRad * (dirShadow * sunElevation * distFade * 0.95f));
-                litScene += causticsPreExposed;
+                float3 hitPosWS = ScreenUVToWorldPos(sampleUV, sceneRawDepth);
+                float depthBelowSurf = max(EvaluateLiveOceanSurfaceY(hitPosWS.xz) - hitPosWS.y, 0.0f);
+                float3 sunPath = _OceanUnderSunPath.xyz * depthBelowSurf;
+                float3 sunTrans = EvaluateBeerLambertTransmittance(sunPath.z);
+                float3 gain = 1.0f.xxx;
+                if (_OceanUnderCausticsParams.x > 1e-4f && depthBelowSurf > 0.02f && rayDist < 65.0f)
+                {
+                    float3 redistribution = EvaluateUnderwaterFftCaustics(hitPosWS.xz + sunPath.xy, depthBelowSurf, sunDirWS);
+                    float distFade = 1.0f - smoothstep(22.0f, 65.0f, rayDist);
+                    gain += redistribution * (sunElevation * distFade);
+                }
+                litScene = (sceneColor - direct) + direct * sunTrans * gain;
             }
         }
 
         // -----------------------------------------------------------------
-        // 2. Beer-Lambert Spectral Absorption + Depth-Dependent In-Scattering + HG Sun Halo
+        // 2. Receiver -> camera. The sunlit share now has T(sun path) * T(view path).
         // -----------------------------------------------------------------
         float3 transmittance = EvaluateBeerLambertTransmittance(rayDist);
 

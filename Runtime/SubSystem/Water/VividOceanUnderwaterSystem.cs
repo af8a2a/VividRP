@@ -24,12 +24,15 @@ namespace VividRP.Runtime
         private static readonly int SceneDepthId = Shader.PropertyToID("_OceanUnderSceneDepth");
         private static readonly int OpaqueDepthId = Shader.PropertyToID("_OceanUnderOpaqueDepth");
         private static readonly int DirShadowId = Shader.PropertyToID("_OceanUnderDirShadow");
+        private static readonly int SurfaceAlbedoId = Shader.PropertyToID("_OceanUnderSurfaceAlbedo");
+        private static readonly int SurfaceNormalId = Shader.PropertyToID("_OceanUnderSurfaceNormal");
         private static readonly int GodRaysTexId = Shader.PropertyToID("_OceanUnderGodRaysTex");
 
         private static readonly int ViewportSizeId = Shader.PropertyToID("_OceanUnderViewportSize");
         private static readonly int HalfSizeId = Shader.PropertyToID("_OceanUnderHalfSize");
         private static readonly int SeaParamsId = Shader.PropertyToID("_OceanUnderSeaParams");
         private static readonly int SunDirAndElevId = Shader.PropertyToID("_OceanUnderSunDirAndElev");
+        private static readonly int SunPathId = Shader.PropertyToID("_OceanUnderSunPath");
         private static readonly int SunRadianceId = Shader.PropertyToID("_OceanUnderSunRadiance");
         private static readonly int AbsorptionId = Shader.PropertyToID("_OceanUnderAbsorption");
         private static readonly int ScatterColorId = Shader.PropertyToID("_OceanUnderScatterColor");
@@ -43,6 +46,7 @@ namespace VividRP.Runtime
             public Vector4 HalfSize;
             public Vector4 SeaParams;
             public Vector4 SunDirAndElev;
+            public Vector4 SunPath;
             public Vector4 SunRadiance;
             public Vector4 Absorption;
             public Vector4 ScatterColor;
@@ -70,6 +74,8 @@ namespace VividRP.Runtime
             public TextureHandle SceneDepth;
             public TextureHandle OpaqueDepth;
             public TextureHandle DirShadow;
+            public TextureHandle SurfaceAlbedo;
+            public TextureHandle SurfaceNormal;
             public TextureHandle GodRaysTex;
         }
 
@@ -163,11 +169,13 @@ namespace VividRP.Runtime
             // Resolve main directional sun direction & radiance with 0 B GC
             Vector3 sunDirWS = new Vector3(0.32f, 0.85f, 0.42f).normalized;
             Vector3 sunColor = new Vector3(3.2f, 3.0f, 2.7f);
+            bool hasSun = false;
             if (frameData.Contains<VividLightData>())
             {
                 var lightData = frameData.Get<VividLightData>();
                 if (lightData != null && lightData.hasMainDirectionalLight)
                 {
+                    hasSun = true;
                     var dl = lightData.mainDirectionalLight;
                     if (dl.directionWS.sqrMagnitude > 1e-4f)
                         sunDirWS = dl.directionWS.normalized;
@@ -179,12 +187,19 @@ namespace VividRP.Runtime
             }
             else if (RenderSettings.sun != null)
             {
+                hasSun = RenderSettings.sun.isActiveAndEnabled;
                 sunDirWS = (-RenderSettings.sun.transform.forward).normalized;
                 Color c = RenderSettings.sun.color.linear * Mathf.Clamp(RenderSettings.sun.intensity, 0.0f, 6.0f);
                 sunColor = new Vector3(c.r, c.g, c.b);
             }
 
             float sunElev = Mathf.Clamp01(sunDirWS.y * 2.4f + 0.08f);
+            // Snell's law at the mean water normal. For one metre of vertical depth,
+            // xy points back to the entry point in XZ and z is the distance in water.
+            const float waterIor = 1.333f;
+            Vector2 refractedXZ = new Vector2(sunDirWS.x, sunDirWS.z) / waterIor;
+            float pathPerDepth = 1.0f / Mathf.Sqrt(1.0f - refractedXZ.sqrMagnitude);
+            bool hasSurfaceSun = hasSun && sunDirWS.y > 0.0f && sunColor.sqrMagnitude > 0.0f;
             int halfW = Mathf.Max(1, width / 2);
             int halfH = Mathf.Max(1, height / 2);
             int frameIdx = Time.frameCount & 63;
@@ -203,6 +218,8 @@ namespace VividRP.Runtime
                     Mathf.Max(settings.choppiness, 0.0f),
                     Mathf.Clamp(settings.underwaterMeniscusHalfWidth, 0.008f, 0.15f)),
                 SunDirAndElev = new Vector4(sunDirWS.x, sunDirWS.y, sunDirWS.z, sunElev),
+                SunPath = new Vector4(refractedXZ.x * pathPerDepth, refractedXZ.y * pathPerDepth,
+                    pathPerDepth, hasSurfaceSun ? 1.0f : 0.0f),
                 SunRadiance = new Vector4(sunColor.x, sunColor.y, sunColor.z, Mathf.Max(settings.underwaterGodRayIntensity, 0.0f)),
                 Absorption = new Vector4(
                     Mathf.Max(absCol.r, 0.005f),
@@ -238,6 +255,8 @@ namespace VividRP.Runtime
             TextureHandle sceneDepthHandle,
             TextureHandle opaqueDepthHandle,
             TextureHandle dirShadowHandle,
+            TextureHandle surfaceAlbedoHandle,
+            TextureHandle surfaceNormalHandle,
             TextureHandle oceanDispHandle,
             TextureHandle oceanDerivHandle,
             TextureHandle shallowOutHandle,
@@ -254,6 +273,11 @@ namespace VividRP.Runtime
 
             if (!TryPrepareUnderwaterSnapshot(frameData, width, height, out var snapshot))
                 return;
+
+            // Direct sunlight still crosses water when caustic modulation is disabled.
+            if (!surfaceAlbedoHandle.IsValid() || !surfaceNormalHandle.IsValid())
+                snapshot.SunPath.w = 0.0f;
+            bool useSurface = snapshot.SunPath.w > 0.0f;
 
             var colorDesc = renderGraph.GetTextureDesc(colorHandle);
             colorDesc.name = "OceanUnderwater_SceneColorCopy";
@@ -314,6 +338,8 @@ namespace VividRP.Runtime
                 passData.SceneDepth = sceneDepthHandle;
                 passData.OpaqueDepth = opaqueDepthHandle;
                 passData.DirShadow = dirShadowHandle;
+                passData.SurfaceAlbedo = useSurface ? surfaceAlbedoHandle : default;
+                passData.SurfaceNormal = useSurface ? surfaceNormalHandle : default;
                 passData.GodRaysTex = godRaysHalf;
 
                 builder.UseTexture(colorHandle, AccessFlags.ReadWrite);
@@ -322,6 +348,11 @@ namespace VividRP.Runtime
                 builder.UseTexture(opaqueDepthHandle, AccessFlags.Read);
                 if (dirShadowHandle.IsValid())
                     builder.UseTexture(dirShadowHandle, AccessFlags.Read);
+                if (useSurface)
+                {
+                    builder.UseTexture(surfaceAlbedoHandle, AccessFlags.Read);
+                    builder.UseTexture(surfaceNormalHandle, AccessFlags.Read);
+                }
                 builder.UseTexture(godRaysHalf, AccessFlags.Read);
                 if (oceanDispHandle.IsValid())
                     builder.UseTexture(oceanDispHandle, AccessFlags.Read);
@@ -348,6 +379,7 @@ namespace VividRP.Runtime
             mpb.SetVector(HalfSizeId, p.HalfSize);
             mpb.SetVector(SeaParamsId, p.SeaParams);
             mpb.SetVector(SunDirAndElevId, p.SunDirAndElev);
+            mpb.SetVector(SunPathId, p.SunPath);
             mpb.SetVector(SunRadianceId, p.SunRadiance);
             mpb.SetVector(AbsorptionId, p.Absorption);
             mpb.SetVector(ScatterColorId, p.ScatterColor);
@@ -384,6 +416,8 @@ namespace VividRP.Runtime
 
             PopulateCommonParams(nativeCmd, s_Mpb, in data.Params, data.SceneDepth, data.OpaqueDepth, data.DirShadow, Texture2D.whiteTexture);
             nativeCmd.SetGlobalTexture(SceneColorId, (RenderTargetIdentifier)data.SceneColorCopy);
+            nativeCmd.SetGlobalTexture(SurfaceAlbedoId, data.SurfaceAlbedo.IsValid() ? (RenderTargetIdentifier)data.SurfaceAlbedo : Texture2D.blackTexture);
+            nativeCmd.SetGlobalTexture(SurfaceNormalId, data.SurfaceNormal.IsValid() ? (RenderTargetIdentifier)data.SurfaceNormal : Texture2D.blackTexture);
             nativeCmd.SetGlobalTexture(GodRaysTexId, (RenderTargetIdentifier)data.GodRaysTex);
 
             CoreUtils.SetRenderTarget(nativeCmd, data.ColorTarget, ClearFlag.None);

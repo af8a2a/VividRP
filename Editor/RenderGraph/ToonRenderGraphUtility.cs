@@ -211,13 +211,9 @@ namespace VividRP.Editor.RenderGraph
                 }
             }
 
-            // Connect DirectionalShadow, GTAO, Lumen RealtimeDiffuseGI, and Clustered LightGrid ports to ToonCharacterForwardPass
+            // Connect DirectionalShadow, Lumen RealtimeDiffuseGI, and Clustered LightGrid ports to ToonCharacterForwardPass
             if (shadowSource != null)
                 changed |= ConnectIfMissing(lightingScope, shadowSource, toonForwardNode.GetInputPortByName("m_DirectionalShadowTexture"));
-
-            IPort gtaoSource = deferred.GetInputPortByName("m_GTAOTexture")?.FirstConnectedPort;
-            if (gtaoSource != null)
-                changed |= ConnectIfMissing(lightingScope, gtaoSource, toonForwardNode.GetInputPortByName("m_GTAOTexture"));
 
             IPort lumenDiffuseSource = deferred.GetInputPortByName("m_RealtimeDiffuseGI")?.FirstConnectedPort;
             if (lumenDiffuseSource != null)

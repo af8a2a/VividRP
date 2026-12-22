@@ -33,11 +33,8 @@ Texture2D<float> _DirectionalShadowTexture;
 Texture2D<uint4> _VSMLocalShadowMaskBits;
 StructuredBuffer<uint> _VSMPrunedLightOffsetCount;
 StructuredBuffer<uint> _VSMPrunedLightIndices;
-Texture2D<float> _GTAOTexture;
-Texture2D<float4> _ScreenSpaceReflectionTexture;
 
 uint _VSMLocalShadowMaskEnabled;
-uint _ScreenSpaceReflectionEnabled;
 uint _VividSlabLutReady;
 uint _VividOpenPBRLutsReady;
 uint _SubstrateClosureBufferEnabled;
@@ -236,31 +233,6 @@ float SampleDirectionalShadow(uint2 pixelCoord)
 {
     float2 uv = (float2(pixelCoord) + 0.5) * _ScreenSize.zw;
     return _DirectionalShadowTexture.SampleLevel(sampler_PointClamp, uv, 0).x;
-}
-
-float SampleGTAO(uint2 pixelCoord)
-{
-    if (VividHasRealtimeDiffuseGI())
-        return 1.0;
-
-    float2 uv = (float2(pixelCoord) + 0.5) * _ScreenSize.zw;
-    return _GTAOTexture.SampleLevel(sampler_PointClamp, uv, 0).x;
-}
-
-float4 LoadScreenSpaceReflection(
-    uint2 pixelCoord,
-    VividSurfaceSummaryData summary)
-{
-    if (_ScreenSpaceReflectionEnabled == 0u || VividHasRealtimeDiffuseGI())
-        return float4(0.0, 0.0, 0.0, 0.0);
-
-    if (!VividHasDeferredExportFlag(
-            summary.deferredExportHeader,
-            VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_SSR))
-        return float4(0.0, 0.0, 0.0, 0.0);
-
-    float4 reflection = _ScreenSpaceReflectionTexture.Load(int3(pixelCoord, 0));
-    return float4(VividApplyPreExposure(max(reflection.rgb, 0.0)), saturate(reflection.a));
 }
 
 float EvaluateDeferredDirectionalShadowAttenuation(
@@ -1740,20 +1712,14 @@ VividSimpleSlabDeferredLighting EvaluateDeferredDualSlabLighting(
     VividSimpleSlabDeferredLighting result;
     result.indirectDiffuseLighting = baseIndirectLighting.diffuse * baseEnvironmentWeight
         + topIndirectLighting.diffuse * topWeight;
-    result.screenSpaceReplaceableSpecularLighting = baseIndirectLighting.singleScatterSpecular * baseEnvironmentWeight
-        + topIndirectLighting.singleScatterSpecular * topWeight;
-    result.indirectSpecularLighting = result.screenSpaceReplaceableSpecularLighting
+    result.indirectSpecularLighting = baseIndirectLighting.singleScatterSpecular * baseEnvironmentWeight
+        + topIndirectLighting.singleScatterSpecular * topWeight
         + baseIndirectLighting.multipleScatterSpecular * baseEnvironmentWeight
         + topIndirectLighting.multipleScatterSpecular * topWeight;
     result.diffuseLighting = baseSimpleDirectLighting.diffuse + topSimpleDirectLighting.diffuse
         + result.indirectDiffuseLighting;
     result.specularLighting = baseSimpleDirectLighting.specular + topSimpleDirectLighting.specular
         + result.indirectSpecularLighting;
-    // The single SSR signal is shared by both closures (Sidecar ABI v1 has one
-    // normal/SSR trace). Match the exact weights of the replaced environment SS,
-    // including vertical transmission, and preserve both MS lobes.
-    result.screenSpaceReflectionFGD = baseEnergy.singleScatterSpecularAlbedo * baseEnvironmentWeight
-        + topEnergy.singleScatterSpecularAlbedo * topWeight;
     // The pixel compositor adds combined material emission once, outside layers.
     return result;
 }
@@ -1779,7 +1745,7 @@ bool TryEvaluateDeferredHairLighting(
 
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
 
-    // summary.ambientOcclusion already carries hair.ambientOcclusion * SampleGTAO(pixelCoord).
+    // summary.ambientOcclusion carries hair.ambientOcclusion.
     VividHairFurBSDFInputs bsdfIn = VividCreateDefaultHairFurBSDFInputs();
     bsdfIn.baseColor = hair.baseColor;
     bsdfIn.tangentWS = hair.tangentWS;
@@ -1848,7 +1814,6 @@ bool TryEvaluateDeferredHairLighting(
     result.indirectSpecularLighting = max(specRadiance, 0.0f.xxx) * F_env * lerp(0.35f, 1.0f, bsdfIn.ambientOcclusion);
     result.diffuseLighting = result.indirectDiffuseLighting;
     result.specularLighting = result.indirectSpecularLighting;
-    result.screenSpaceReflectionFGD = F_env.xxx;
 
     // 2. Direct Directional Lights (Marschner R/TT/TRT + Medulla + Dual Scattering shadow penetration)
     VividDirectionalLightRange dirLights = VividLight::Directionals();
@@ -2051,7 +2016,6 @@ bool TryEvaluateDeferredEyeLighting(
         result.indirectSpecularLighting = max(envSpecRadiance, 0.0f.xxx) * (F_env * lerp(0.55f, 1.0f, ao));
         result.diffuseLighting = result.indirectDiffuseLighting;
         result.specularLighting = result.indirectSpecularLighting;
-        result.screenSpaceReflectionFGD = F_env.xxx;
     }
 
     float3 totalCaustics = 0.0f.xxx;
@@ -2241,8 +2205,6 @@ float3 VividEvaluateDeferredSurfacePixel(
         return VividApplyPreExposure(float3(1.0, 0.0, 1.0));
     }
 
-    summary.ambientOcclusion *= saturate(SampleGTAO(pixelCoord));
-
     float2 uv = (float2(pixelCoord) + 0.5) * _ScreenSize.zw;
     float3 positionWS = ComputeWorldSpacePosition(uv, deviceDepth, UNITY_MATRIX_I_VP);
     VividSimpleSlabDeferredLighting lightLoopOutput;
@@ -2357,11 +2319,6 @@ float3 VividEvaluateDeferredSurfacePixel(
         SafeNormalize(GetWorldSpaceCameraViewDir(positionWS)), summary.perceptualRoughness);
     float3 specularLighting = VividApplyPreExposure(max(lightLoopOutput.specularLighting
         - (1.0 - specularVisibility) * lightLoopOutput.indirectSpecularLighting, 0.0));
-    float4 screenSpaceReflection = LoadScreenSpaceReflection(pixelCoord, summary);
-    float reflectionWeight = screenSpaceReflection.a;
-    float3 preExposedReplaceableSpecular = VividApplyPreExposure(max(lightLoopOutput.screenSpaceReplaceableSpecularLighting, 0.0));
-    specularLighting = max(specularLighting - preExposedReplaceableSpecular * (reflectionWeight * specularVisibility), 0.0)
-        + screenSpaceReflection.rgb * lightLoopOutput.screenSpaceReflectionFGD * reflectionWeight;
     float3 lighting = diffuseLighting + specularLighting;
     #if VIVID_DEFERRED_ENABLE_OPENPBR_V2
     [branch]
@@ -2381,7 +2338,7 @@ float3 VividEvaluateDeferredSurfacePixel(
     #endif
     float3 indirectLighting = VividApplyPreExposure(max(
         lightLoopOutput.indirectDiffuseLighting + lightLoopOutput.indirectSpecularLighting * specularVisibility, 0.0));
-    debugLighting = float4(indirectLighting, reflectionWeight);
+    debugLighting = float4(indirectLighting, 0.0);
     return emission + lighting;
 }
 

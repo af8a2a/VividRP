@@ -17,89 +17,34 @@ namespace VividRP.Editor.Tests
     {
         // Focused shader test: packed GBuffer -> production classification/indirect args ->
         // production Clear/Deferred. Not a substitute for the existing full SRP pixel tests.
-        [TestCase(true, 0.0f, true, false)]
-        [TestCase(false, 1.0f, true, false)]
-        [TestCase(true, 0.4f, true, false)]
-        [TestCase(false, 0.0f, false, false)]
-        [TestCase(true, 0.4f, true, true)]
+        [TestCase(true, true, false)]
+        [TestCase(false, true, false)]
+        [TestCase(false, false, false)]
+        [TestCase(true, true, true)]
         public void ProductionFastSlab_MatchesLightingAndCompositingContract(
-            bool directLights, float ssrWeight, bool lutReady, bool mixedTile)
+            bool directLights, bool lutReady, bool mixedTile)
         {
             if (!SystemInfo.supportsComputeShaders || !SystemInfo.supportsAsyncGPUReadback)
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(directLights, ssrWeight, lutReady, mixedTile);
-        }
-
-        [Test]
-        public void StandaloneAoAndSsr_OnlyContributeWithoutRealtimeGI()
-        {
-            if (!SystemInfo.supportsComputeShaders || !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
-                Assert.Ignore("Compute and RGBAFloat textures required.");
-
-            var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(VividPackagePathUtility.GetPreferredAssetPath(
-                "Tests/Editor/SubSystem/GPUDriven/SimpleSlabDeferredLightingTests.compute"));
-            int kernel = shader.FindKernel("SampleStandaloneEffects");
-            var gtao = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
-            var ssr = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
-            try
-            {
-                gtao.SetPixel(0, 0, new Color(0.25f, 0, 0, 1));
-                gtao.Apply();
-                ssr.SetPixel(0, 0, new Color(0.5f, 0.25f, 0.125f, 0.75f));
-                ssr.Apply();
-                using var preExposure = new ComputeBuffer(1, 16);
-                using var output = new ComputeBuffer(1, 16);
-                using var cmd = new CommandBuffer();
-                var pixels = new Vector4[1];
-                preExposure.SetData(new[] { new Vector4(2, 0, 0, 0) });
-                Assert.That(Sample(true), Is.EqualTo(new Vector4(1, 0, 0, 0)));
-                Assert.That(Sample(false), Is.EqualTo(new Vector4(0.25f, 1, 0.5f, 0.75f)));
-
-                Vector4 Sample(bool realtimeGI)
-                {
-                    cmd.Clear();
-                    cmd.SetComputeTextureParam(shader, kernel, "_GTAOTexture", gtao);
-                    cmd.SetComputeTextureParam(shader, kernel, "_ScreenSpaceReflectionTexture", ssr);
-                    cmd.SetComputeBufferParam(shader, kernel, "_VividAutoExposurePreExposureBuffer", preExposure);
-                    cmd.SetComputeBufferParam(shader, kernel, "_Expected", output);
-                    cmd.SetComputeIntParam(shader, "_RealtimeDiffuseGIEnabled", realtimeGI ? 1 : 0);
-                    cmd.SetComputeIntParam(shader, "_ScreenSpaceReflectionEnabled", 1);
-                    cmd.DispatchCompute(shader, kernel, 1, 1, 1);
-                    Graphics.ExecuteCommandBuffer(cmd);
-                    output.GetData(pixels);
-                    return pixels[0];
-                }
-            }
-            finally
-            {
-                Object.DestroyImmediate(gtao);
-                Object.DestroyImmediate(ssr);
-            }
+            fixture.Run(directLights, lutReady, mixedTile);
         }
 
         // 1: mip-colored sky, 2: partial probes + sky, 3: overlapping probes
         // consume all weight, 4: invalid first probe, 5: different N/R face fades.
-        [TestCase(1, 0.0f, true)]
-        [TestCase(1, 1.0f, true)]
-        [TestCase(2, 0.0f, true)]
-        [TestCase(2, 0.4f, true)]
-        [TestCase(2, 1.0f, true)]
-        [TestCase(2, 1.0f, false)]
-        [TestCase(3, 0.0f, true)]
-        [TestCase(3, 1.0f, true)]
-        [TestCase(4, 0.0f, true)]
-        [TestCase(5, 0.0f, true)]
-        [TestCase(5, 1.0f, true)]
-        public void ProductionFastSlab_SeparatesEnvironmentLobesAndSsr(
-            int environment, float ssrWeight, bool ssrEnabled)
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        [TestCase(4)]
+        [TestCase(5)]
+        public void ProductionFastSlab_SeparatesEnvironmentLobes(int environment)
         {
             if (!SystemInfo.supportsComputeShaders || !SystemInfo.supportsAsyncGPUReadback)
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(false, ssrWeight, true, false, environment, ssrEnabled);
+            fixture.Run(false, true, false, environment);
         }
 
         [TestCase(1)] // Tube
@@ -112,7 +57,7 @@ namespace VividRP.Editor.Tests
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(true, 0, true, false, areaCase: areaCase);
+            fixture.Run(true, true, false, areaCase: areaCase);
         }
 
         [Test]
@@ -125,30 +70,28 @@ namespace VividRP.Editor.Tests
             fixture.AssertAreaViewHemisphere();
         }
 
-        // Every tile also contains FastSlab, Unlit, AO-zero and no-SSR pixels.
+        // Every tile also contains FastSlab, Unlit, and AO-zero pixels.
         // Mode 3 forces an invalid Sidecar, which must remain diagnostic.
-        [TestCase(1, 0.0f, 0.0f, false, false)]
-        [TestCase(1, 1.0f / 255.0f, 0.0f, true, false)]
-        [TestCase(1, 0.4f, 0.0f, true, false)]
-        [TestCase(1, 0.4f, 0.4f, true, false)]
-        [TestCase(1, 0.4f, 1.0f, false, false)]
-        [TestCase(1, 1.0f, 1.0f, true, false)]
-        [TestCase(2, 0.0f, 1.0f, false, false)]
-        [TestCase(2, 1.0f / 255.0f, 0.0f, true, false)]
-        [TestCase(2, 0.4f, 0.0f, true, false)]
-        [TestCase(2, 0.4f, 0.4f, true, false)]
-        [TestCase(2, 0.4f, 1.0f, false, false)]
-        [TestCase(2, 1.0f, 1.0f, true, false)]
-        [TestCase(2, 0.4f, 1.0f, true, true)]
-        [TestCase(3, 0.4f, 1.0f, false, true)]
-        public void ProductionDualSlab_MatchesLayerWeightsAndSingleScatterSsr(
-            int dualMode, float layerWeight, float ssrWeight, bool directLights, bool mixedTile)
+        [TestCase(1, 0.0f, false, false)]
+        [TestCase(1, 1.0f / 255.0f, true, false)]
+        [TestCase(1, 0.4f, true, false)]
+        [TestCase(1, 0.4f, false, false)]
+        [TestCase(1, 1.0f, true, false)]
+        [TestCase(2, 0.0f, false, false)]
+        [TestCase(2, 1.0f / 255.0f, true, false)]
+        [TestCase(2, 0.4f, true, false)]
+        [TestCase(2, 0.4f, false, false)]
+        [TestCase(2, 1.0f, true, false)]
+        [TestCase(2, 0.4f, true, true)]
+        [TestCase(3, 0.4f, false, true)]
+        public void ProductionDualSlab_MatchesLayerWeights(
+            int dualMode, float layerWeight, bool directLights, bool mixedTile)
         {
             if (!SystemInfo.supportsComputeShaders || !SystemInfo.supportsAsyncGPUReadback)
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(directLights, ssrWeight, true, mixedTile, environment: 5,
+            fixture.Run(directLights, true, mixedTile, environment: 5,
                 dualMode: dualMode, layerWeight: layerWeight);
         }
 
@@ -161,7 +104,7 @@ namespace VividRP.Editor.Tests
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(true, 0.4f, lutReady, false, environment: 2, areaCase: areaCase, dualMode: dualMode);
+            fixture.Run(true, lutReady, false, environment: 2, areaCase: areaCase, dualMode: dualMode);
         }
 
         [TestCase(1, 0.4f)]
@@ -174,27 +117,27 @@ namespace VividRP.Editor.Tests
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(false, 0, true, false, environment: 6, dualMode: dualMode, layerWeight: layerWeight);
+            fixture.Run(false, true, false, environment: 6, dualMode: dualMode, layerWeight: layerWeight);
         }
 
         // Both raster entrypoints use the same independent reference as compute.
-        // The non-sky pixels include metal/dielectric, AO-zero, Unlit and SSR opt-out.
-        [TestCase(0, true, 0.0f, true, false)]
-        [TestCase(0, false, 1.0f, true, false)]
-        [TestCase(0, true, 0.4f, false, false)]
-        [TestCase(1, true, 0.4f, true, true)]
-        [TestCase(2, true, 0.4f, true, true)]
-        [TestCase(2, false, 1.0f, true, false)]
-        [TestCase(2, true, 1.0f, false, false)]
-        [TestCase(3, false, 1.0f, true, true)]
+        // The non-sky pixels include metal/dielectric, AO-zero, and Unlit.
+        [TestCase(0, true, true, false)]
+        [TestCase(0, false, true, false)]
+        [TestCase(0, true, false, false)]
+        [TestCase(1, true, true, true)]
+        [TestCase(2, true, true, true)]
+        [TestCase(2, false, true, false)]
+        [TestCase(2, true, false, false)]
+        [TestCase(3, false, true, true)]
         public void RasterDeferredEntryPoints_MatchNativeComputeContract(
-            int dualMode, bool directLights, float ssrWeight, bool lutReady, bool mixedTile)
+            int dualMode, bool directLights, bool lutReady, bool mixedTile)
         {
             if (!SystemInfo.supportsComputeShaders || !SystemInfo.supportsAsyncGPUReadback)
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(directLights, ssrWeight, lutReady, mixedTile, environment: 5,
+            fixture.Run(directLights, lutReady, mixedTile, environment: 5,
                 dualMode: dualMode, verifyRaster: true);
         }
 
@@ -209,7 +152,7 @@ namespace VividRP.Editor.Tests
                 Assert.Ignore("Compute and GPU readback required.");
             RTHandles.Initialize(1, 1);
             using var fixture = new PixelFixture();
-            fixture.Run(true, 0.4f, lutReady, false, verifyRaster: true, overrideClass: exportClass);
+            fixture.Run(true, lutReady, false, verifyRaster: true, overrideClass: exportClass);
         }
 
         private sealed class PixelFixture : IDisposable
@@ -255,8 +198,8 @@ namespace VividRP.Editor.Tests
                 }
             }
 
-            internal void Run(bool directLights, float ssrWeight, bool lutReady, bool mixedTile,
-                int environment = 0, bool ssrEnabled = true, int areaCase = 0,
+            internal void Run(bool directLights, bool lutReady, bool mixedTile,
+                int environment = 0, int areaCase = 0,
                 int dualMode = 0, float layerWeight = 0.4f, bool verifyRaster = false, int overrideClass = 0)
             {
                 ComputeShader production = Load("Shaders/Material/DeferredLit.compute");
@@ -296,9 +239,6 @@ namespace VividRP.Editor.Tests
                 }
                 sky.Apply(false, false);
                 Texture2D shadow = Solid(new Color(0.25f, 0, 0, 0));
-                // These inputs use pixel-coordinate Load(), not normalized-UV sampling.
-                Texture2D ao = Solid(new Color(0.5f, 0, 0, 0), 8);
-                Texture2D ssr = Solid(new Color(0.8f, 0.1f, 0.3f, ssrWeight), 8);
                 var ltc = Track(new Texture2DArray(1, 1, 3, TextureFormat.RGBAFloat, false, true));
                 for (int slice = 0; slice < 3; ++slice)
                     ltc.SetPixels(new[] { new Color(2, 0, 1.3f, 0) }, slice);
@@ -386,7 +326,6 @@ namespace VividRP.Editor.Tests
                     Int(shader, "_ClusteredAreaLightGridEnabled", 0);
                     Int(shader, "_ClusteredReflectionProbeGridEnabled", 0);
                     Int(shader, "_ClusteredDecalGridEnabled", 0);
-                    Int(shader, "_ScreenSpaceReflectionEnabled", ssrEnabled ? 1 : 0);
                     Int(shader, "_MaterialTileCountX", 1);
                     Int(shader, "_MaterialFeatureTileListOffset", variant);
                     Int(shader, "_VividSlabLutReady", lutReady ? 1 : 0);
@@ -419,9 +358,7 @@ namespace VividRP.Editor.Tests
                 }
                 Int(production, "_VividOpenPBRLutsReady", 0);
                 Texture(production, shade, "_LayerAux1", layerAux1);
-                Texture(production, shade, "_GTAOTexture", ao);
                 Texture(production, shade, "_DirectionalShadowTexture", shadow);
-                Texture(production, shade, "_ScreenSpaceReflectionTexture", ssr);
                 Texture(production, shade, "_RealtimeRoughSpecular", shadow);
                 Int(production, "_RealtimeRoughSpecularEnabled", 0);
                 Texture(production, shade, "_ReflectionAtlas", atlas);
@@ -433,12 +370,10 @@ namespace VividRP.Editor.Tests
                 Bind(production, shade, "_MaterialTileFeatureFlags", flags);
                 Bind(production, shade, "_MaterialFeatureTileList", tiles);
                 Bind(control, reference, "_Expected", expected);
-                m_Cmd.SetComputeFloatParam(control, "_TestSSRWeight", ssrWeight);
                 m_Cmd.SetComputeFloatParam(control, "_TestExposure", 2.5f);
                 Int(control, "_TestLutReady", lutReady ? 1 : 0);
                 Int(control, "_TestMixedTile", mixedTile ? 1 : 0);
                 Int(control, "_TestEnvironment", environment);
-                Int(control, "_TestSSREnabled", ssrEnabled ? 1 : 0);
                 Int(control, "_TestDualMode", dualMode);
                 Int(control, "_TestOverrideClass", overrideClass);
                 m_Cmd.SetComputeFloatParam(control, "_TestLayerWeight", layerWeight);
@@ -539,11 +474,11 @@ namespace VividRP.Editor.Tests
                     {
                         Assert.That(actual[i][c], Is.EqualTo(expected[i][c]).Within(0.003f), $"pixel {i}, channel {c}");
                         if (whiteEnvironment && c < 3 && i % 8 != 7)
-                            Assert.That(actual[i][c], Is.InRange(0.0f, 1.253f), "unit environment times AO 0.5 and exposure 2.5");
+                            Assert.That(actual[i][c], Is.InRange(0.0f, 2.503f), "unit environment times exposure 2.5");
                         // White base and top opacity == green diffuse albedo:
                         // vertical composition preserves unit green energy.
                         if (whiteEnvironment && verticalLayer && i % 8 == 0 && c == 1)
-                            Assert.That(actual[i][c], Is.EqualTo(1.25f).Within(0.003f));
+                            Assert.That(actual[i][c], Is.EqualTo(2.5f).Within(0.003f));
                     }
             }
 

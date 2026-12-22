@@ -94,7 +94,6 @@
 | 文档 | 内容概要 |
 | --- | --- |
 | [VirtualTextureCoreArchitecture.md](VirtualTextureCoreArchitecture.md) | 虚拟纹理核心（VT Core）架构：`VirtualTextureSystem`、Producer 注册、Allocation、Page-Table Space、Stack/Layer、Physical Pool、Feedback 与每帧绑定 |
-| [AmbientOcclusion.md](AmbientOcclusion.md) | `Ambient Occlusion` Volume 组件：XeGTAO 与 FidelityFX CACAO 双后端切换、质量档位（0–4 自适应重要性采样）与瞬态资源说明 |
 | [FFTBloom.md](FFTBloom.md) | `BloomPass` 的 `Convolution FFT` 模式：2 的幂频域构造、Wave32/Wave64 与 LDS 兼容路径、频谱核缓存与性能边界 |
 | [LocalExposure.md](LocalExposure.md) | 基于双边网格（64×64 tile × 32 亮度切片）的 `LocalExposurePass` 后处理管线顺序、作用范围与 Volume 参数 |
 | [SkyAtmosphereAndVolumetricFogUEArchitecture.md](SkyAtmosphereAndVolumetricFogUEArchitecture.md) | 参考 UE 5.7.4 重构 `SkyAtmosphere` / `SkyLight` / `ExponentialHeightFog` / `VolumetricFog` / `LocalFogVolume` 的权威架构、组件契约、单位适配规范与分阶段路线 |

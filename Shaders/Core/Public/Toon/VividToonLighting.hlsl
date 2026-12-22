@@ -488,9 +488,8 @@ float3 VividToonEvaluateLighting(
     localSpecAccum = VividToonSoftClampRadiance(localSpecAccum, maxLocalLum * 1.25f);
     float3 localLightColor = diffuseAlbedo * kD * localDiffuseAccum * diffuseEnergyScale + localSpecAccum;
 
-    // 3. Indirect Lighting: Per-Part GTAO + Lumen Real-Time Diffuse GI + APV / Sky SH + Real Sky/Probe Specular IBL
-    float rawGTAO = VividToonSampleGTAO(s.screenUV);
-    float effectiveAO = saturate(s.occlusion) * lerp(1.0f, rawGTAO, saturate(s.gtaoWeight));
+    // 3. Indirect Lighting: Material AO + Lumen Real-Time Diffuse GI + APV / Sky SH + Real Sky/Probe Specular IBL
+    float effectiveAO = saturate(s.occlusion);
 
     // 3a. Indirect Diffuse (Lumen Screen-Probe GI -> APV -> Sky SH; all already PI-normalized in VividRP!)
     float3 fallbackIrradiance = VividHasProbeVolumeGI()

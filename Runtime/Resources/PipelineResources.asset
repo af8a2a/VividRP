@@ -15,14 +15,6 @@ MonoBehaviour:
   m_Entries:
   - ResourceName: Runtime/Resources/OpenPBRLuts.openpbrlut
     ResourceObject: {fileID: 8237776664536028983, guid: 4c4e05512ce52ed46be5cfbccfeeb0be, type: 3}
-  - ResourceName: Shaders/Core/Private/Archived/CACAO/CACAO.compute
-    ResourceObject: {fileID: 7200000, guid: fecfefb7d0a18f34789c1a502b3ca429, type: 3}
-  - ResourceName: Shaders/Core/Private/Archived/GTAO/GTAO.compute
-    ResourceObject: {fileID: 7200000, guid: 09dbe8037a2fc9a4f9129f9f21253064, type: 3}
-  - ResourceName: Shaders/Core/Private/Archived/ScreenSpaceReflection/ScreenSpaceReflection.compute
-    ResourceObject: {fileID: 7200000, guid: 6133c13e2211d524da9cbefa3ebf9198, type: 3}
-  - ResourceName: Shaders/Core/Private/Archived/ScreenSpaceReflection/ScreenSpaceReflectionHybrid.raytrace
-    ResourceObject: {fileID: 4807578003741378534, guid: 434ac92cfb51a8146be7c318b46e1605, type: 3}
   - ResourceName: Shaders/Core/Private/AutoExposure/AutoExposure.compute
     ResourceObject: {fileID: 7200000, guid: 42f3d055f6e68f94784c895cccbe859c, type: 3}
   - ResourceName: Shaders/Core/Private/Blit
@@ -319,12 +311,6 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 18ddc824351467b42860e3699b452d69, type: 3}
   - ResourceName: Shaders/FullScreenUV
     ResourceObject: {fileID: 4800000, guid: d59dc5dd19265494ca5c586c2e4ce4fe, type: 3}
-  - ResourceName: Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureBufferResolve
-    ResourceObject: {fileID: 4800000, guid: 8a123f9cfc8d68541b51956a253fb1a5, type: 3}
-  - ResourceName: Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureClassification
-    ResourceObject: {fileID: 7200000, guid: c7a15d9b78aeee14b9725cb68e74b23e, type: 3}
-  - ResourceName: Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureDeferredLit
-    ResourceObject: {fileID: 7200000, guid: f90eff7e011a35e4fb4ad64315eabde5, type: 3}
   - ResourceName: Shaders/Material/DeferredLit
     ResourceObject: {fileID: 7200000, guid: 4c43bc7556866e04b985dc155321bc61, type: 3}
   - ResourceName: Shaders/Material/Hair/HairDotsVertexUpdate.compute

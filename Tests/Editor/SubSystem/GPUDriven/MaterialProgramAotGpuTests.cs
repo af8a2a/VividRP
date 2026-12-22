@@ -511,9 +511,6 @@ namespace VividRP.Editor.Tests
                     skyData.specularCubemap = sky;
                 }
                 PassRecorder.GetFrameData()
-                    .GetOrCreate<VividScreenSpaceReflectionData>()
-                    .Reset();
-                PassRecorder.GetFrameData()
                     .GetOrCreate<VividClusteredLightingData>()
                     .Reset();
                 PassRecorder.ImportTexture(
@@ -642,7 +639,7 @@ namespace VividRP.Editor.Tests
                         environmentLighting ? environmentRadiance.g * preExposure : 0.0f,
                         environmentLighting ? environmentRadiance.b * preExposure : 0.0f,
                         0.0f),
-                    "Debug RGB is pre-SSR indirect lighting; alpha is zero when SSR is disabled, not a dispatch marker.");
+                    "Debug RGB is indirect lighting; alpha is zero, not a dispatch marker.");
             }
             finally
             {
@@ -837,17 +834,6 @@ namespace VividRP.Editor.Tests
                     height,
                     GraphicsFormat.R8G8B8A8_UNorm,
                     "LayerAux1"));
-                RenderTexture screenSpaceReflection = TrackObject(
-                    CreateRenderTexture(
-                        width,
-                        height,
-                        GraphicsFormat.R16G16B16A16_SFloat,
-                        "ScreenSpaceReflection"));
-                RenderTexture gtao = TrackObject(CreateRenderTexture(
-                    width,
-                    height,
-                    GraphicsFormat.R8_UNorm,
-                    "GTAO"));
                 RenderTexture directionalShadow = TrackObject(
                     CreateRenderTexture(
                         1,
@@ -868,7 +854,7 @@ namespace VividRP.Editor.Tests
                     enableRandomWrite: true));
 
                 Texture2D slabLut = TrackObject(CreateSolidTexture2D(
-                    64, 64, new Color(1, 0, 1, 0), "SyntheticSlabF90Lut"));
+                    64, 64, Color.clear, "SyntheticSlabF0Lut"));
                 Texture2DArray ltcData = TrackObject(CreateSolidTexture2DArray(
                     1,
                     1,
@@ -883,7 +869,7 @@ namespace VividRP.Editor.Tests
                         Color.clear,
                         "ReflectionAtlas"));
                 Cubemap skyTexture = TrackObject(CreateSolidCubemap(
-                    Color.clear,
+                    new Color(0.5f, 0.25f, 1.0f, 1.0f),
                     "SkyTexture"));
 
                 // Five 8x8 tiles exercise lit P0, unlit P0, the production
@@ -1242,14 +1228,9 @@ namespace VividRP.Editor.Tests
                     commandBuffer,
                     depth,
                     new Color(0.5f, 0.0f, 0.0f, 0.0f));
-                // Synthetic Slab basis (1,0,1,0) selects F90=1 for these fixtures.
-                // A uniform SSR sample then gives an exact lighting
+                // Synthetic Slab basis (0,0,0,0) selects F0 for these fixtures.
+                // A uniform sky cubemap then gives an exact lighting
                 // delta over Resolve's emissive clear, without scene lights.
-                ClearRenderTexture(
-                    commandBuffer,
-                    screenSpaceReflection,
-                    new Color(0.5f, 0.25f, 1.0f, 1.0f));
-                ClearRenderTexture(commandBuffer, gtao, Color.white);
                 ClearRenderTexture(commandBuffer, directionalShadow, Color.white);
 
                 commandBuffer.SetRenderTarget(
@@ -1309,8 +1290,6 @@ namespace VividRP.Editor.Tests
                     layerAux1,
                     depth,
                     directionalShadow,
-                    gtao,
-                    screenSpaceReflection,
                     lighting,
                     lightingDebug,
                     materialTileFeatureFlags,
@@ -1444,7 +1423,7 @@ namespace VividRP.Editor.Tests
                 AssertColor(
                     lightingReadback.GetPixel(4, 4),
                     new Color(0.625f, 0.5f, 1.5f, 1.0f),
-                    "StandardLit emission plus Deferred SSR lighting");
+                    "StandardLit emission plus Deferred sky IBL lighting");
                 AssertColor(
                     lightingReadback.GetPixel(12, 4),
                     new Color(0.25f, 0.5f, 1.0f, 1.0f),
@@ -1459,11 +1438,11 @@ namespace VividRP.Editor.Tests
                     "dispatcher miss classified and lit through CatchAll");
                 AssertColor(
                     lightingReadback.GetPixel(36, 4),
-                    new Color(0.02f, 0.03f, 0.04f, 1.0f),
+                    new Color(0.04f, 0.04f, 0.08f, 1.0f),
                     "Deferred Dual Slab must consume the tile-adaptive sidecar");
                 AssertColor(
                     debugReadback.GetPixel(4, 4),
-                    new Color(0.0f, 0.0f, 0.0f, 1.0f),
+                    new Color(0.5f, 0.25f, 1.0f, 0.0f),
                     "StandardLit Deferred variant debug output");
                 AssertColor(
                     debugReadback.GetPixel(12, 4),
@@ -1471,7 +1450,7 @@ namespace VividRP.Editor.Tests
                     "Unlit tile must not enter a Deferred lighting variant");
                 AssertColor(
                     debugReadback.GetPixel(20, 4),
-                    new Color(0.0f, 0.0f, 0.0f, 1.0f),
+                    new Color(0.135f, 0.03625f, 0.395f, 0.0f),
                     "generic P3 shares FastSlab lighting without a handwritten branch");
                 AssertColor(
                     debugReadback.GetPixel(28, 4),
@@ -2409,8 +2388,6 @@ namespace VividRP.Editor.Tests
             RenderTexture layerAux1,
             RenderTexture depth,
             RenderTexture directionalShadow,
-            RenderTexture gtao,
-            RenderTexture screenSpaceReflection,
             RenderTexture lighting,
             RenderTexture lightingDebug,
             GraphicsBuffer featureFlags,
@@ -2441,10 +2418,6 @@ namespace VividRP.Editor.Tests
                 compute.FindKernel("DeferredLit_Variant3"),
             };
 
-            commandBuffer.SetComputeIntParam(
-                compute,
-                Property("_ScreenSpaceReflectionEnabled"),
-                1);
             commandBuffer.SetComputeIntParam(
                 compute,
                 Property("_MaterialTileCountX"),
@@ -2561,11 +2534,11 @@ namespace VividRP.Editor.Tests
             commandBuffer.SetComputeVectorParam(
                 compute,
                 Property("_SkyTextureTint"),
-                Color.black);
+                Color.white);
             commandBuffer.SetComputeVectorParam(
                 compute,
                 Property("_SkyTextureParams"),
-                Vector4.zero);
+                new Vector4(1.0f, 0.0f, 0.0f, 1.0f));
             commandBuffer.SetComputeMatrixParam(
                 compute,
                 Property("_PixelCoordToViewDirWS"),
@@ -2584,8 +2557,6 @@ namespace VividRP.Editor.Tests
                 layerAux1,
                 depth,
                 directionalShadow,
-                gtao,
-                screenSpaceReflection,
                 lighting,
                 lightingDebug);
             commandBuffer.SetComputeTextureParam(
@@ -2621,8 +2592,6 @@ namespace VividRP.Editor.Tests
                     layerAux1,
                     depth,
                     directionalShadow,
-                    gtao,
-                    screenSpaceReflection,
                     lighting,
                     lightingDebug);
                 commandBuffer.SetComputeTextureParam(compute, kernel,
@@ -2722,8 +2691,6 @@ namespace VividRP.Editor.Tests
             RenderTexture layerAux1,
             RenderTexture depth,
             RenderTexture directionalShadow,
-            RenderTexture gtao,
-            RenderTexture screenSpaceReflection,
             RenderTexture lighting,
             RenderTexture lightingDebug)
         {
@@ -2752,13 +2719,6 @@ namespace VividRP.Editor.Tests
                 kernel,
                 Property("_DirectionalShadowTexture"),
                 directionalShadow);
-            commandBuffer.SetComputeTextureParam(
-                compute, kernel, Property("_GTAOTexture"), gtao);
-            commandBuffer.SetComputeTextureParam(
-                compute,
-                kernel,
-                Property("_ScreenSpaceReflectionTexture"),
-                screenSpaceReflection);
             commandBuffer.SetComputeTextureParam(
                 compute, kernel, Property("_LightingTexture"), lighting);
             commandBuffer.SetComputeTextureParam(

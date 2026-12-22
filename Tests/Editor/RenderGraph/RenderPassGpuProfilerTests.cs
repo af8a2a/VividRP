@@ -42,7 +42,7 @@ namespace VividRP.Editor.Tests
         [TestCase(typeof(FinalBlitPass), 8)]
         [TestCase(typeof(SkyInjectionPass), 4)]
         [TestCase(typeof(LightGridPass), 2)]
-        [TestCase(typeof(GTAOPass), 3)]
+        [TestCase(typeof(LumenIndirectDiffusePass), 3)]
         [TestCase(typeof(DirectionalRayTracedShadowPass), 1)]
         [TestCase(typeof(RTASBuildPass), 6)]
         [TestCase(typeof(VirtualTextureFeedbackPass), 5)]

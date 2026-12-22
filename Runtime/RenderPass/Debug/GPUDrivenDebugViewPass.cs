@@ -7,6 +7,22 @@ using VividRP.Runtime.GPUDriven;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    public enum VisibilityBufferDebugVisualizationMode
+    {
+        Instance = 0,
+        Cluster = 1,
+        ClusterLOD = 2,
+        Triangle = 3,
+        Wireframe = 4,
+        BarycentricCoordinates = 5,
+    }
+
+    public enum VisibilityBufferAttributeComparisonMode
+    {
+        Disabled = 0,
+        Attributes0Error = 1,
+    }
+
     public enum GPUDrivenDebugViewMode
     {
         None = 0,

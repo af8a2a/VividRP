@@ -193,15 +193,6 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/GPUDriven/VisibilityBufferGBufferResolve.compute")]
         public ComputeShader VisibilityBufferGBufferResolveCompute;
 
-        [VividResourcePath("Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureClassification")]
-        public ComputeShader ExperimentalClosureClassificationCompute;
-
-        [VividResourcePath("Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureDeferredLit")]
-        public ComputeShader ExperimentalClosureDeferredLitCompute;
-
-        [VividResourcePath("Shaders/Material/Archived/Experimental/Closure/ExperimentalClosureBufferResolve")]
-        public Shader ExperimentalClosureBufferResolveShader;
-
         [VividResourcePath("Shaders/Core/Private/Lighting/VividLightGrid.compute")]
         public ComputeShader VividLightGridCompute;
 
@@ -217,12 +208,6 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/ColorPyramid/ColorPyramid.compute")]
         public ComputeShader ColorPyramidCompute;
 
-        [VividResourcePath("Shaders/Core/Private/Archived/ScreenSpaceReflection/ScreenSpaceReflection.compute")]
-        public ComputeShader ScreenSpaceReflectionCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Archived/ScreenSpaceReflection/ScreenSpaceReflectionHybrid.raytrace")]
-        public RayTracingShader ScreenSpaceReflectionHybridTraceRayTracing;
-
         [VividResourcePath("Shaders/Core/Private/GlobalIllumination/ReferencedPathtracing/ReferencedPathtracing.raytrace")]
         public RayTracingShader ReferencedPathtracingRayTracing;
 
@@ -234,12 +219,6 @@ namespace VividRP.Runtime
 
         [VividResourcePath("Shaders/Core/Private/GlobalIllumination/ReferencedPathtracing/ReferencedPathtracingEnvironmentSampling.compute")]
         public ComputeShader ReferencedPathTracingEnvironmentSamplingCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Archived/GTAO/GTAO.compute")]
-        public ComputeShader GTAOCompute;
-
-        [VividResourcePath("Shaders/Core/Private/Archived/CACAO/CACAO.compute")]
-        public ComputeShader CACAOCompute;
 
 
         [VividResourcePath("Shaders/Core/Private/Debug/ClusterDebug")]

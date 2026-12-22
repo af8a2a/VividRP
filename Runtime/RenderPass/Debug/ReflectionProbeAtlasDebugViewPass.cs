@@ -5,6 +5,13 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    public enum ReflectionProbeAtlasDebugMode
+    {
+        None = 0,
+        Atlas = 1,
+        Slot = 2,
+    }
+
     /// <summary>
     /// On-demand reflection probe atlas diagnostic producer owned by <see cref="FinalBlitPass"/>.
     /// Reads global <see cref="VividReflectionProbeAtlasSystem"/> textures and writes to

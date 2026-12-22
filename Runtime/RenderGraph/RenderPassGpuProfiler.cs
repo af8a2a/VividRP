@@ -166,15 +166,13 @@ namespace VividRP.Runtime
                 case "PreDepthPass": case "HZBGeneratePass": case "GBufferPass":
                 case "DrawObjectPass": case "MotionVectorPass": case "MaterialClassificationPass":
                 case "VisibilityBufferPass": case "VisibilityBufferResolvePass":
-                case "VisibilityBufferGBufferResolvePass": case "ExperimentalVisibilityBufferPass":
-                case "ExperimentalClosureBufferPass": case "ExperimentalClosureClassificationPass": return 0;
+                case "VisibilityBufferGBufferResolvePass": return 0;
                 case "CSMShadowPass": case "ScreenSpaceShadowPass": case "ShadowCasterPass":
                 case "ShadowClassifyPass": case "VSMShadowPass": case "DirectionalRayTracedShadowPass":
                 case "SIGMAShadowDenoisePass": return 1;
                 case "LightGridPass": case "LightGridGlobalPass": case "ReGIRGridBuildPass":
-                case "DeferredLightingPass": case "DeferredDirectionalLightingPass":
-                case "ExperimentalClosureDeferredLightingPass": return 2;
-                case "GTAOPass": case "ScreenSpaceReflectionPass": return 3;
+                case "DeferredLightingPass": case "DeferredDirectionalLightingPass": return 2;
+                case "LumenIndirectDiffusePass": case "LumenReflectionPass": return 3;
                 case "SkyInjectionPass": case "AtmosphericScatteringPass": case "VolumetricDensityPass":
                 case "VolumetricLightingPass": case "VolumetricMaxZPass":
                 case "SkyAtmosphereLutPass": case "SkyAtmosphereCompositePass":

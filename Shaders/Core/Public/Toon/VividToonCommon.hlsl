@@ -21,7 +21,6 @@
 Texture2D<float> _OpaqueDepthTexture;
 Texture2D<float> _ToonBangDepthTexture;
 Texture2D<float> _DirectionalShadowTexture;
-Texture2D<float> _ToonGTAOTexture;
 Texture2D<float4> _ToonRealtimeDiffuseGI;
 Texture2D<float2> _ToonRealtimeDiffuseGICoverage;
 
@@ -36,7 +35,6 @@ float4 _ToonOutlineDistanceParams0;
 float4 _ToonOutlineDistanceParams1;
 uint _ToonHasOpaqueDepth;
 uint _ToonHasBangDepth;
-uint _ToonHasGTAO;
 uint _ToonHasRealtimeDiffuseGI;
 
 void VividToonSetupPerObject()
@@ -129,14 +127,6 @@ float VividToonSampleOpaqueLinearEyeDepth(float2 screenUV)
 
     float rawDepth = _OpaqueDepthTexture.SampleLevel(sampler_PointClamp, saturate(screenUV), 0).r;
     return VividToonRawDepthToLinearEyeDepth(rawDepth);
-}
-
-float VividToonSampleGTAO(float2 screenUV)
-{
-    if (_ToonHasGTAO == 0u)
-        return 1.0f;
-
-    return saturate(_ToonGTAOTexture.SampleLevel(sampler_LinearClamp, saturate(screenUV), 0).r);
 }
 
 float4 VividToonSampleRealtimeDiffuseGI(float2 screenUV)

@@ -3180,6 +3180,7 @@ MonoBehaviour:
           - m_LayeredLightListBuffer
           - m_LogBaseBuffer
           - m_SkyIBLCubemap
+          - m_GBuffer1
           m_ValueList:
           - rid: 2979790403973939326
           - rid: 2979790403973939327
@@ -3197,6 +3198,7 @@ MonoBehaviour:
           - rid: 2979790403973939339
           - rid: 2979790403973939340
           - rid: 2979790403973939341
+          - rid: 6823191440177758305
         m_PolymorphicPortSelections:
           m_KeyList: []
           m_ValueList: []
@@ -6349,34 +6351,6 @@ MonoBehaviour:
             UseDynamicScaleExplicit: 0
             ScaleFactor: {x: 1, y: 1}
             Name: Texture
-    - rid: 5830558519488413724
-      type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphTexture, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Value:
-          desc:
-            Width: 1920
-            Height: 1080
-            Slices: 1
-            Dimension: 2
-            ColorFormat: 4
-            DepthBufferBits: 0
-            MsaaSamples: 1
-            FilterMode: 1
-            WrapMode: 1
-            AnisoLevel: 1
-            MipMapBias: 0
-            UseMipMap: 0
-            AutoGenerateMips: 0
-            MipCount: 1
-            ClearBuffer: 0
-            ClearColor: {r: 0, g: 0, b: 0, a: 0}
-            IsShadowMap: 0
-            EnableRandomWrite: 0
-            BindTextureMS: 0
-            UseDynamicScale: 0
-            UseDynamicScaleExplicit: 0
-            ScaleFactor: {x: 1, y: 1}
-            Name: Texture
     - rid: 5830558519488413725
       type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphBuffer, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
       data:
@@ -7019,66 +6993,6 @@ MonoBehaviour:
       type: {class: 'Constant`1[[System.Boolean, System.Private.CoreLib]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
       data:
         m_Value: 0
-    - rid: 5830559021539524696
-      type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphTexture, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Value:
-          desc:
-            Width: 1920
-            Height: 1080
-            Slices: 1
-            Dimension: 2
-            ColorFormat: 4
-            DepthBufferBits: 0
-            MsaaSamples: 1
-            FilterMode: 1
-            WrapMode: 1
-            AnisoLevel: 1
-            MipMapBias: 0
-            UseMipMap: 0
-            AutoGenerateMips: 0
-            MipCount: 1
-            ClearBuffer: 0
-            ClearColor: {r: 0, g: 0, b: 0, a: 0}
-            IsShadowMap: 0
-            EnableRandomWrite: 0
-            BindTextureMS: 0
-            UseDynamicScale: 0
-            UseDynamicScaleExplicit: 0
-            ScaleFactor: {x: 1, y: 1}
-            Name: Texture
-    - rid: 5830559021539524703
-      type: {class: WireModel, ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Guid:
-          m_Value0: 6784591771840679118
-          m_Value1: 5699062543396293610
-        m_HashGuid:
-          serializedVersion: 2
-          Hash: ce0c9a2a45b6275eeacbde333023174f
-        m_Version: 2
-        m_FromPortReference:
-          m_NodeModelGuid:
-            m_Value0: 18301508426393405796
-            m_Value1: 2111531579469088042
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: 6449ffc0f204fcfd2a4546bec8aa4d1d
-          m_UniqueId: MainPortName
-          m_PortDirection: 2
-          m_PortOrientation: 0
-          m_Title: MainPortName
-        m_ToPortReference:
-          m_NodeModelGuid:
-            m_Value0: 11133795590564504784
-            m_Value1: 8614032987270008446
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: d06468a91930839a7eceb9e15c318b77
-          m_UniqueId: m_HzbTexture
-          m_PortDirection: 1
-          m_PortOrientation: 0
-          m_Title: HZB (R)
     - rid: 5836216800282673152
       type: {class: 'Constant`1[[System.Boolean, System.Private.CoreLib]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
       data:
@@ -9007,38 +8921,6 @@ MonoBehaviour:
           m_PortDirection: 1
           m_PortOrientation: 0
           m_Title: MotionVectors (R)
-    - rid: 6538283654046547968
-      type: {class: WireModel, ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Guid:
-          m_Value0: 16426190845138279471
-          m_Value1: 15524478805082241999
-        m_HashGuid:
-          serializedVersion: 2
-          Hash: 2f9c3d418b8df5e3cffb0194380772d7
-        m_Version: 2
-        m_FromPortReference:
-          m_NodeModelGuid:
-            m_Value0: 11133795590564504784
-            m_Value1: 8614032987270008446
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: d06468a91930839a7eceb9e15c318b77
-          m_UniqueId: m_GTAOTexture
-          m_PortDirection: 2
-          m_PortOrientation: 0
-          m_Title: GTAOTexture (W)
-        m_ToPortReference:
-          m_NodeModelGuid:
-            m_Value0: 8157211344893881794
-            m_Value1: 17810888210725321172
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: c2ad2fda7f3c3471d4b9792676fc2cf7
-          m_UniqueId: m_GTAOTexture
-          m_PortDirection: 1
-          m_PortOrientation: 0
-          m_Title: GTAOTexture (R)
     - rid: 6538283675527938059
       type: {class: VariableNodeModelImp, ns: Unity.GraphToolkit.Editor.Implementation, asm: UnityEditor.GraphToolkitModule}
       data:
@@ -10247,7 +10129,6 @@ MonoBehaviour:
           - m_LayeredLightListBuffer
           - m_LogBaseBuffer
           - m_SkyIBLCubemap
-          - m_GTAOTexture
           - m_RealtimeDiffuseGI
           m_ValueList:
           - rid: 6823191188996882531
@@ -10263,7 +10144,6 @@ MonoBehaviour:
           - rid: 6823191188996882541
           - rid: 6823191188996882542
           - rid: 6823191188996882543
-          - rid: 6823191201081983046
           - rid: 6823191201081983047
         m_PolymorphicPortSelections:
           m_KeyList: []
@@ -11250,38 +11130,6 @@ MonoBehaviour:
       type: {class: ToonEyeOverlayPass, ns: VividRP.Editor.RenderGraph.Generated, asm: VividRP.Editor}
       data:
         m_PassName: 
-    - rid: 6823191201081983044
-      type: {class: WireModel, ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Guid:
-          m_Value0: 8572863731763174160
-          m_Value1: 11303593641672825990
-        m_HashGuid:
-          serializedVersion: 2
-          Hash: 10db929f24eef87686dc4531876ede9c
-        m_Version: 2
-        m_FromPortReference:
-          m_NodeModelGuid:
-            m_Value0: 11133795590564504784
-            m_Value1: 8614032987270008446
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: d06468a91930839a7eceb9e15c318b77
-          m_UniqueId: m_GTAOTexture
-          m_PortDirection: 2
-          m_PortOrientation: 0
-          m_Title: GTAOTexture (W)
-        m_ToPortReference:
-          m_NodeModelGuid:
-            m_Value0: 1977451119750826917
-            m_Value1: 882373069492070160
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: a54b72015151711b102772b6a1d13e0c
-          m_UniqueId: m_GTAOTexture
-          m_PortDirection: 1
-          m_PortOrientation: 0
-          m_Title: GTAOTexture (R)
     - rid: 6823191201081983045
       type: {class: WireModel, ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
       data:
@@ -11314,7 +11162,7 @@ MonoBehaviour:
           m_PortDirection: 1
           m_PortOrientation: 0
           m_Title: RealtimeDiffuseGI (R)
-    - rid: 6823191201081983046
+    - rid: 6823191201081983047
       type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphTexture, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
       data:
         m_Value:
@@ -11342,7 +11190,7 @@ MonoBehaviour:
             UseDynamicScaleExplicit: 0
             ScaleFactor: {x: 1, y: 1}
             Name: Texture
-    - rid: 6823191201081983047
+    - rid: 6823191440177758305
       type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphTexture, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
       data:
         m_Value:
@@ -13207,7 +13055,7 @@ MonoBehaviour:
         - rid: 8515051663678505545
         - rid: 8515051663678505548
         - rid: 8515051663678505550
-        - rid: 8515051720831926346
+        - rid: -2
         - rid: 8515051898187808889
         - rid: 5491569128883355713
         - rid: 5491569313814675539
@@ -13253,7 +13101,7 @@ MonoBehaviour:
         - rid: 8515051663678505568
         - rid: 8515051663678505569
         - rid: 8515051663678505572
-        - rid: 8515051720831926352
+        - rid: -2
         - rid: 8515051898187808888
         - rid: 5491569450071621776
         - rid: 5491569450071621780
@@ -13266,8 +13114,8 @@ MonoBehaviour:
         - rid: 5830558983871266816
         - rid: 5830558983871266817
         - rid: 5830558983871266818
-        - rid: 5830559021539524703
-        - rid: 6538283654046547968
+        - rid: -2
+        - rid: -2
         - rid: 6538283675527938060
         - rid: 5836216800307052685
         - rid: 5836216800307052689
@@ -13331,7 +13179,7 @@ MonoBehaviour:
         - rid: 6823191188996882525
         - rid: 6823191188996882526
         - rid: 6823191188996882527
-        - rid: 6823191201081983044
+        - rid: -2
         - rid: 6823191201081983045
         m_GraphStickyNoteModels: []
         m_GraphPlacematModels: []
@@ -15829,8 +15677,6 @@ MonoBehaviour:
           - m_LogBaseBuffer
           - m_GBuffer4
           - m_AreaLightBuffer
-          - m_GTAOTexture
-          - m_ScreenSpaceReflectionTexture
           - m_ReflectionProbeBuffer
           - m_LayerAux0
           - m_LayerAux1
@@ -15854,8 +15700,6 @@ MonoBehaviour:
           - rid: 8515051663678505650
           - rid: 8515051663678505653
           - rid: 8515051684490641477
-          - rid: 8515051720831926335
-          - rid: 5830558519488413724
           - rid: 5830558519488413725
           - rid: 6538283880352055310
           - rid: 6538283880352055311
@@ -18234,145 +18078,6 @@ MonoBehaviour:
           m_PortDirection: 1
           m_PortOrientation: 0
           m_Title: source (R)
-    - rid: 8515051720831926335
-      type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphTexture, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Value:
-          desc:
-            Width: 1920
-            Height: 1080
-            Slices: 1
-            Dimension: 2
-            ColorFormat: 4
-            DepthBufferBits: 0
-            MsaaSamples: 1
-            FilterMode: 1
-            WrapMode: 1
-            AnisoLevel: 1
-            MipMapBias: 0
-            UseMipMap: 0
-            AutoGenerateMips: 0
-            MipCount: 1
-            ClearBuffer: 0
-            ClearColor: {r: 0, g: 0, b: 0, a: 0}
-            IsShadowMap: 0
-            EnableRandomWrite: 0
-            BindTextureMS: 0
-            UseDynamicScale: 0
-            UseDynamicScaleExplicit: 0
-            ScaleFactor: {x: 1, y: 1}
-            Name: Texture
-    - rid: 8515051720831926346
-      type: {class: UserNodeModelImp, ns: Unity.GraphToolkit.Editor.Implementation, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Guid:
-          m_Value0: 11133795590564504784
-          m_Value1: 8614032987270008446
-        m_HashGuid:
-          serializedVersion: 2
-          Hash: d06468a91930839a7eceb9e15c318b77
-        m_Version: 2
-        m_Position: {x: 677.27673, y: 1069.3258}
-        m_Title: 
-        m_Tooltip: 
-        m_NodePreviewModel:
-          rid: -2
-        m_State: 0
-        m_InputConstantsById:
-          m_KeyList:
-          - __option_DebugExport
-          - m_GBuffer1
-          - m_HzbTexture
-          m_ValueList:
-          - rid: 8515051720831926347
-          - rid: 8515051720831926349
-          - rid: 5830559021539524696
-        m_PolymorphicPortSelections:
-          m_KeyList: []
-          m_ValueList: []
-        m_InputPortInfos:
-          expandedPortsById:
-            m_KeyList: []
-            m_ValueList: 
-        m_OutputPortInfos:
-          expandedPortsById:
-            m_KeyList: []
-            m_ValueList: 
-        m_Collapsed: 0
-        m_CurrentModeIndex: 0
-        m_ElementColor:
-          m_Color: {r: 0, g: 0, b: 0, a: 0}
-          m_HasUserColor: 0
-        m_Node:
-          rid: 8515051720831926350
-    - rid: 8515051720831926347
-      type: {class: 'Constant`1[[System.Boolean, System.Private.CoreLib]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Value: 0
-    - rid: 8515051720831926349
-      type: {class: 'Constant`1[[VividRP.Runtime.RenderGraphTexture, VividRP.Runtime]]', ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Value:
-          desc:
-            Width: 1920
-            Height: 1080
-            Slices: 1
-            Dimension: 2
-            ColorFormat: 4
-            DepthBufferBits: 0
-            MsaaSamples: 1
-            FilterMode: 1
-            WrapMode: 1
-            AnisoLevel: 1
-            MipMapBias: 0
-            UseMipMap: 0
-            AutoGenerateMips: 0
-            MipCount: 1
-            ClearBuffer: 0
-            ClearColor: {r: 0, g: 0, b: 0, a: 0}
-            IsShadowMap: 0
-            EnableRandomWrite: 0
-            BindTextureMS: 0
-            UseDynamicScale: 0
-            UseDynamicScaleExplicit: 0
-            ScaleFactor: {x: 1, y: 1}
-            Name: Texture
-    - rid: 8515051720831926350
-      type: {class: GTAOPass, ns: VividRP.Editor.RenderGraph.Generated, asm: VividRP.Editor}
-      data:
-        m_PassName: GTAOPass
-    - rid: 8515051720831926352
-      type: {class: WireModel, ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
-      data:
-        m_Guid:
-          m_Value0: 6662825989568950839
-          m_Value1: 6901942339992085213
-        m_HashGuid:
-          serializedVersion: 2
-          Hash: 37727fb4ef1c775cdde2747bfd9fc85f
-        m_Version: 2
-        m_FromPortReference:
-          m_NodeModelGuid:
-            m_Value0: 9017372178556125646
-            m_Value1: 17911526276657985583
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: ce0154663824247d2f3846d13f8692f8
-          m_UniqueId: MainPortName
-          m_PortDirection: 2
-          m_PortOrientation: 0
-          m_Title: MainPortName
-        m_ToPortReference:
-          m_NodeModelGuid:
-            m_Value0: 11133795590564504784
-            m_Value1: 8614032987270008446
-          m_NodeModelHashGuid:
-            serializedVersion: 2
-            Hash: d06468a91930839a7eceb9e15c318b77
-          m_UniqueId: m_GBuffer1
-          m_PortDirection: 1
-          m_PortOrientation: 0
-          m_Title: GBuffer1 (R)
     - rid: 8515051741483630665
       type: {class: UserNodeModelImp, ns: Unity.GraphToolkit.Editor.Implementation, asm: UnityEditor.GraphToolkitModule}
       data:

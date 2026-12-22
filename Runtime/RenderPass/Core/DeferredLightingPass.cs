@@ -66,9 +66,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int SubstrateClosureBufferEnabledId = Shader.PropertyToID("_SubstrateClosureBufferEnabled");
         private static readonly int DepthTextureId = Shader.PropertyToID("_DepthTexture");
         private static readonly int DirectionalShadowTextureId = Shader.PropertyToID("_DirectionalShadowTexture");
-        private static readonly int GTAOTextureId = Shader.PropertyToID("_GTAOTexture");
-        private static readonly int ScreenSpaceReflectionTextureId = Shader.PropertyToID("_ScreenSpaceReflectionTexture");
-        private static readonly int ScreenSpaceReflectionEnabledId = Shader.PropertyToID("_ScreenSpaceReflectionEnabled");
         private static readonly int LightingTextureId = Shader.PropertyToID("_LightingTexture");
         private static readonly int LightingDebugTextureId = Shader.PropertyToID("_LightingDebugTexture");
         private static readonly int SubsurfaceDiffuseId = Shader.PropertyToID("_SubsurfaceDiffuse");
@@ -144,14 +141,6 @@ namespace VividRP.Runtime.RenderPass.Core
             Name = "DirectionalShadowTexture",
             Access = AccessFlags.Read)]
         private RenderGraphTexture m_DirectionalShadowTexture;
-
-        [RenderGraphResource(Name = "GTAOTexture", Access = AccessFlags.Read)]
-        private RenderGraphTexture m_GTAOTexture;
-
-        [RenderGraphResource(
-            Name = "ScreenSpaceReflectionOutput",
-            Access = AccessFlags.Read)]
-        private RenderGraphTexture m_ScreenSpaceReflectionTexture;
 
         [RenderGraphResource(Name = "Color", Access = AccessFlags.Write, AttachmentIndex = 0)]
         private RenderGraphTexture m_ColorTexture;
@@ -275,8 +264,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly RenderGraphTexture m_LocalLayerAux0;
         private readonly RenderGraphTexture m_LocalLayerAux1;
         private readonly RenderGraphTexture m_LocalDirectionalShadowTexture;
-        private readonly RenderGraphTexture m_LocalGTAOTexture;
-        private readonly RenderGraphTexture m_LocalScreenSpaceReflectionTexture;
         private readonly RenderGraphBuffer m_LocalDirectionalLightBuffer;
         private readonly RenderGraphBuffer m_LocalPunctualLightBuffer;
         private readonly RenderGraphBuffer m_LocalAreaLightBuffer;
@@ -285,7 +272,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly RenderGraphBuffer m_LocalLayeredOffsetBuffer;
         private readonly RenderGraphBuffer m_LocalLayeredLightListBuffer;
         private readonly RenderGraphBuffer m_LocalLogBaseBuffer;
-        private RenderGraphTexture m_FrameContextScreenSpaceReflectionTexture;
         private Color m_SkyTextureTint = Color.white;
         private Vector4 m_SkyTextureParams;
         private Matrix4x4 m_PixelCoordToViewDirWS = Matrix4x4.identity;
@@ -330,16 +316,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LocalDirectionalShadowTexture.desc.FilterMode = FilterMode.Point;
             m_LocalDirectionalShadowTexture.desc.WrapMode = TextureWrapMode.Clamp;
             m_DirectionalShadowTexture = m_LocalDirectionalShadowTexture;
-            m_LocalGTAOTexture = RenderGraphTexture.CreateInput("GTAOTexture", GraphicsFormat.R8_UNorm);
-            m_LocalGTAOTexture.desc.FilterMode = FilterMode.Point;
-            m_LocalGTAOTexture.desc.WrapMode = TextureWrapMode.Clamp;
-            m_GTAOTexture = m_LocalGTAOTexture;
-            m_LocalScreenSpaceReflectionTexture = RenderGraphTexture.CreateInput(
-                "ScreenSpaceReflectionOutput",
-                GraphicsFormat.R16G16B16A16_SFloat);
-            m_LocalScreenSpaceReflectionTexture.desc.FilterMode = FilterMode.Point;
-            m_LocalScreenSpaceReflectionTexture.desc.WrapMode = TextureWrapMode.Clamp;
-            m_ScreenSpaceReflectionTexture = m_LocalScreenSpaceReflectionTexture;
             // ClearDeferredLit / ClearDeferredLitSdfSource unconditionally overwrites every pixel of Color and Debug.
             m_ColorTexture = RenderGraphTexture.CreateOutput("Color", GraphicsFormat.R16G16B16A16_SFloat);
             m_ColorTexture.desc.EnableRandomWrite = true;
@@ -424,7 +400,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_MaterialTileCount = Mathf.Max(1, m_ClearDispatchGroupCountX * m_ClearDispatchGroupCountY);
             m_PixelCoordToViewDirWS = cameraData.GetPixelCoordToViewDirWSMatrix();
 
-            PrepareScreenSpaceReflectionResource(frameData);
             if (FrameResourceTable.TryGet(frameData, out var frameResources))
             {
                 frameResources.UseTextureSlotForPass(this, FrameResourceSlots.LumenBentNormal, AccessFlags.Read, out m_BentNormal);
@@ -474,14 +449,6 @@ namespace VividRP.Runtime.RenderPass.Core
             // unbound local sentinel at 1x1 and never rewrite an override's
             // descriptor from the consumer pass.
             m_DepthTexture.Resize(width, height);
-            if (ReferenceEquals(m_GTAOTexture, m_LocalGTAOTexture))
-                PassRecorder.ImportTexture(m_LocalGTAOTexture, RenderGraphDummyTextures.White2D);
-            else
-                m_GTAOTexture.Resize(width, height);
-            if (ReferenceEquals(m_ScreenSpaceReflectionTexture, m_LocalScreenSpaceReflectionTexture))
-                PassRecorder.ImportTexture(m_LocalScreenSpaceReflectionTexture, RenderGraphDummyTextures.Black2D);
-            else
-                m_ScreenSpaceReflectionTexture.Resize(width, height);
             m_ColorTexture.Resize(width, height);
             m_DebugTexture.Resize(width, height);
             m_SubsurfaceDiffuse.Resize(width, height);
@@ -565,8 +532,6 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SubstrateClosureBufferHandle = default;
             m_HasSubstrateClosureBuffer = false;
             ResetDeferredLitVariantKernels();
-            m_ScreenSpaceReflectionTexture = m_LocalScreenSpaceReflectionTexture;
-            m_FrameContextScreenSpaceReflectionTexture = null;
             m_SlabLutTexture?.ClearImportedHandle();
             m_IsPassResourceLayoutDirty = false;
             m_DirectionalLightCount = 0;
@@ -681,40 +646,6 @@ namespace VividRP.Runtime.RenderPass.Core
                     kernel,
                     DirectionalShadowTextureId,
                     m_DirectionalShadowTexture.innerHandle);
-            }
-            if (ReferenceEquals(m_GTAOTexture, m_LocalGTAOTexture)
-                || m_GTAOTexture == null
-                || !m_GTAOTexture.innerHandle.IsValid())
-            {
-                cmd.SetComputeTextureParam(
-                    m_DeferredLitCompute,
-                    kernel,
-                    GTAOTextureId,
-                    rgDefaultResource.whiteTexture);
-            }
-            else
-            {
-                cmd.SetComputeTextureParam(m_DeferredLitCompute, kernel, GTAOTextureId, m_GTAOTexture.innerHandle);
-            }
-            if (ReferenceEquals(m_ScreenSpaceReflectionTexture, m_LocalScreenSpaceReflectionTexture)
-                || m_ScreenSpaceReflectionTexture == null
-                || !m_ScreenSpaceReflectionTexture.innerHandle.IsValid())
-            {
-                cmd.SetComputeTextureParam(
-                    m_DeferredLitCompute,
-                    kernel,
-                    ScreenSpaceReflectionTextureId,
-                    rgDefaultResource.blackTexture);
-                cmd.SetComputeIntParam(m_DeferredLitCompute, ScreenSpaceReflectionEnabledId, 0);
-            }
-            else
-            {
-                cmd.SetComputeTextureParam(
-                    m_DeferredLitCompute,
-                    kernel,
-                    ScreenSpaceReflectionTextureId,
-                    m_ScreenSpaceReflectionTexture.innerHandle);
-                cmd.SetComputeIntParam(m_DeferredLitCompute, ScreenSpaceReflectionEnabledId, 1);
             }
             cmd.SetComputeTextureParam(m_DeferredLitCompute, kernel, LightingTextureId, m_ColorTexture.innerHandle);
             cmd.SetComputeTextureParam(m_DeferredLitCompute, kernel, LightingDebugTextureId, m_DebugTexture.innerHandle);
@@ -1127,32 +1058,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             cmd.SetComputeBufferParam(m_DeferredLitCompute, kernel, propertyId, buffer.innerHandle);
-        }
-
-        private void PrepareScreenSpaceReflectionResource(ContextContainer frameData)
-        {
-            if (!ReferenceEquals(m_ScreenSpaceReflectionTexture, m_LocalScreenSpaceReflectionTexture)
-                && !ReferenceEquals(m_ScreenSpaceReflectionTexture, m_FrameContextScreenSpaceReflectionTexture))
-            {
-                return;
-            }
-
-            var resolvedTexture = m_LocalScreenSpaceReflectionTexture;
-            if (frameData != null && frameData.Contains<VividScreenSpaceReflectionData>())
-            {
-                var ssrData = frameData.Get<VividScreenSpaceReflectionData>();
-                if (ssrData?.hasValidTexture == true && ssrData.reflectionTexture != null)
-                    resolvedTexture = ssrData.reflectionTexture;
-            }
-
-            if (ReferenceEquals(m_ScreenSpaceReflectionTexture, resolvedTexture))
-                return;
-
-            m_ScreenSpaceReflectionTexture = resolvedTexture;
-            m_FrameContextScreenSpaceReflectionTexture = ReferenceEquals(resolvedTexture, m_LocalScreenSpaceReflectionTexture)
-                ? null
-                : resolvedTexture;
-            m_IsPassResourceLayoutDirty = true;
         }
 
         private static RenderGraphTexture CreateSkyIBLCubemapTexture(string name)

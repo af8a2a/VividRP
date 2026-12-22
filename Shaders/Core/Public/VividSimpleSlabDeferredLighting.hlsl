@@ -36,9 +36,6 @@ struct VividSimpleSlabDeferredLighting
     float3 specularLighting;
     float3 indirectDiffuseLighting;
     float3 indirectSpecularLighting;
-    // Only this part of the environment response may be replaced by SSR.
-    float3 screenSpaceReplaceableSpecularLighting;
-    float3 screenSpaceReflectionFGD;
 };
 
 VividSimpleSlabPreLightData VividPrepareSimpleSlabDeferredLighting(
@@ -233,8 +230,6 @@ VividSimpleSlabDeferredLighting VividComposeSimpleSlabDeferredLighting(
     result.indirectSpecularLighting = indirectLighting.singleScatterSpecular + indirectLighting.multipleScatterSpecular;
     result.specularLighting = directLighting.specular + result.indirectSpecularLighting;
     result.indirectDiffuseLighting = indirectLighting.diffuse;
-    result.screenSpaceReplaceableSpecularLighting = indirectLighting.singleScatterSpecular;
-    result.screenSpaceReflectionFGD = energy.singleScatterSpecularAlbedo;
     // The pixel compositor owns emission. Neither albedo nor energy is applied again here.
     return result;
 }

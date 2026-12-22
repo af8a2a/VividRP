@@ -5,6 +5,17 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    public enum ExposureDebugMode
+    {
+        None = 0,
+        [InspectorName("Scene EV100 Values")]
+        SceneEV100Values = 1,
+        [InspectorName("Metering Weighted")]
+        MeteringWeighted = 2,
+        [InspectorName("Histogram View")]
+        HistogramView = 3,
+    }
+
     /// <summary>
     /// On-demand exposure diagnostic producer owned by <see cref="UberPostPass"/>.
     /// Reads the pre-post linear HDR scene color and <see cref="VividExposureData"/> and writes

@@ -42,9 +42,6 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Name = "DirectionalShadowTexture", Access = AccessFlags.Read)]
         private RenderGraphTexture m_DirectionalShadowTexture;
 
-        [RenderGraphResource(Name = "GTAOTexture", Access = AccessFlags.Read)]
-        private RenderGraphTexture m_GTAOTexture;
-
         [RenderGraphResource(Name = "RealtimeDiffuseGI", Access = AccessFlags.Read)]
         private RenderGraphTexture m_RealtimeDiffuseGI;
 
@@ -73,7 +70,6 @@ namespace VividRP.Runtime.RenderPass.Core
         private RenderGraphTexture m_SkyIBLCubemap;
 
         private readonly RenderGraphTexture m_LocalDirectionalShadow;
-        private readonly RenderGraphTexture m_LocalGTAOTexture;
         private readonly RenderGraphTexture m_LocalRealtimeDiffuseGI;
         private readonly RenderGraphBuffer m_LocalDirectionalLightBuffer;
         private readonly RenderGraphBuffer m_LocalPunctualLightBuffer;
@@ -119,11 +115,6 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_LocalDirectionalShadow = RenderGraphTexture.CreateInput("DirectionalShadowTexture", GraphicsFormat.R16_SFloat);
             m_DirectionalShadowTexture = m_LocalDirectionalShadow;
-
-            m_LocalGTAOTexture = RenderGraphTexture.CreateInput("GTAOTexture", GraphicsFormat.R8_UNorm);
-            m_LocalGTAOTexture.desc.FilterMode = FilterMode.Point;
-            m_LocalGTAOTexture.desc.WrapMode = TextureWrapMode.Clamp;
-            m_GTAOTexture = m_LocalGTAOTexture;
 
             m_LocalRealtimeDiffuseGI = RenderGraphTexture.CreateInput("RealtimeDiffuseGI", GraphicsFormat.R16G16B16A16_SFloat);
             m_LocalRealtimeDiffuseGI.desc.FilterMode = FilterMode.Bilinear;
@@ -183,8 +174,6 @@ namespace VividRP.Runtime.RenderPass.Core
 
             if (ReferenceEquals(m_DirectionalShadowTexture, m_LocalDirectionalShadow))
                 PassRecorder.ImportTexture(m_LocalDirectionalShadow, RenderGraphDummyTextures.White2D);
-            if (ReferenceEquals(m_GTAOTexture, m_LocalGTAOTexture))
-                PassRecorder.ImportTexture(m_LocalGTAOTexture, RenderGraphDummyTextures.White2D);
             if (ReferenceEquals(m_RealtimeDiffuseGI, m_LocalRealtimeDiffuseGI))
                 PassRecorder.ImportTexture(m_LocalRealtimeDiffuseGI, RenderGraphDummyTextures.Black2D);
 
@@ -291,9 +280,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 bool hasShadow = !ReferenceEquals(m_DirectionalShadowTexture, m_LocalDirectionalShadow)
                     && m_DirectionalShadowTexture != null
                     && m_DirectionalShadowTexture.innerHandle.IsValid();
-                bool hasGTAO = !ReferenceEquals(m_GTAOTexture, m_LocalGTAOTexture)
-                    && m_GTAOTexture != null
-                    && m_GTAOTexture.innerHandle.IsValid();
                 var lumenDiffuse = m_LumenDiffuseData;
                 bool hasRealtimeGI = !ReferenceEquals(m_RealtimeDiffuseGI, m_LocalRealtimeDiffuseGI)
                     && m_RealtimeDiffuseGI != null
@@ -312,10 +298,6 @@ namespace VividRP.Runtime.RenderPass.Core
                 nativeCmd.SetGlobalTexture(
                     VividToonConstants.DirectionalShadowTextureId,
                     hasShadow ? (RenderTargetIdentifier)m_DirectionalShadowTexture.innerHandle : defaultRes.whiteTexture);
-                nativeCmd.SetGlobalTexture(
-                    VividToonConstants.ToonGTAOTextureId,
-                    hasGTAO ? (RenderTargetIdentifier)m_GTAOTexture.innerHandle : defaultRes.whiteTexture);
-                nativeCmd.SetGlobalInt(VividToonConstants.ToonHasGTAOId, hasGTAO ? 1 : 0);
                 bool directDiffuseHistory = hasRealtimeGI
                     && ReferenceEquals(lumenDiffuse?.Output, m_RealtimeDiffuseGI)
                     && m_LumenDiffuseHistoryHandle.IsValid()

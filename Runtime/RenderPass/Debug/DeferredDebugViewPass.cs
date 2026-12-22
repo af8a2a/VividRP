@@ -8,6 +8,14 @@ using VividRP.Runtime.GPUDriven.VirtualTexture;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    public enum ReGIRDebugVisualizationMode
+    {
+        None = 0,
+        Cells = 1,
+        ReservoirOccupancy = 2,
+        ReservoirWeight = 3,
+    }
+
     internal sealed class VividReGIRFrameData : ContextItem
     {
         internal RenderGraphBuffer Parameters;

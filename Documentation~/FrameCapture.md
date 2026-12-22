@@ -76,7 +76,7 @@ VividFrameCapture.Capture(Camera.main, new VividFrameCapture.Settings
 
 - 捕获帧额外插入拷贝 Pass，会打断 Native Render Pass 合并并增加 GPU 负载；该帧不用于计时。
 - 快照为最近点降采样，min/max 基于快照像素而非全分辨率。纹理数组只取 slice 0；深度-模板只取深度。
-- 行序按 Unity 纹理内存（自下而上）翻转为自上而下；个别以自上而下约定写入的纹理在查看器中可能上下颠倒。
+- 行序依据 `SystemInfo.graphicsUVStartsAtTop` 处理（仅在自下而上的平台上翻转），PNG 一律自上而下输出。内容完全相同的 PNG 按 SHA-256 去重复用，以减小导出体积。
 - 只覆盖 `PassResource` 声明的资源；Pass 在 `Prepare` 中通过 `ImportTextureForPass` / `ImportBufferForPass` 额外导入的句柄、全局纹理不在 reads/writes 中。`culled` 与 `history` 不写（VividRP Pass 均禁用剔除；History 绑定目前无法与其它导入区分）。
 - 图编辑器中的 Local Subgraph / SubSystem 名称不在运行时 `RenderGraphData` 中，因此 `group` 使用脚本目录。
 - GPU 计时需要 `SystemInfo.supportsGpuRecorder`；Scene View 与 Game View 同时渲染同一图时，单帧会出现两次样本而被丢弃——计时时请只保留目标视图。

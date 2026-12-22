@@ -260,7 +260,7 @@ namespace VividRP.Editor.FrameCapture
             return (float)((m + 0.5) / 256.0 * Math.Pow(2.0, e - 128));
         }
 
-        /// <summary>Flips bottom-up rows (Unity texture memory order) to top-down in place.</summary>
+        /// <summary>Flips bottom-up rows (render-target memory order on OpenGL-style platforms) to top-down in place.</summary>
         internal static void FlipRows(float[] rgba, int width, int height)
         {
             var row = width * 4;

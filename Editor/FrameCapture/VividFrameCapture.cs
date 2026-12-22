@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using Unity.Collections;
 using Unity.Profiling;
@@ -357,6 +358,7 @@ namespace VividRP.Editor.FrameCapture
             private readonly List<SnapshotWork> m_Snapshots = new List<SnapshotWork>();
             private readonly Dictionary<long, RenderTexture> m_Staging = new Dictionary<long, RenderTexture>();
             private readonly HashSet<string> m_UsedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, string> m_WrittenByHash = new Dictionary<string, string>(StringComparer.Ordinal);
             private readonly List<PassTiming> m_Timings = new List<PassTiming>();
             private readonly EditorApplication.CallbackFunction m_Update;
             private readonly AssemblyReloadEvents.AssemblyReloadCallback m_Reload;
@@ -498,10 +500,15 @@ namespace VividRP.Editor.FrameCapture
                 if (resources == null)
                     return;
 
-                CollectAccess(info, resources.Textures, passEvent);
-                CollectAccess(info, resources.Buffers, passEvent);
-                CollectAccess(info, resources.RenderLists, passEvent);
-                CollectAccess(info, resources.AccelerationStructures, passEvent);
+                var transientCount = 0;
+                CollectAccess(info, resources.Textures, passEvent, ref transientCount);
+                CollectAccess(info, resources.Buffers, passEvent, ref transientCount);
+                CollectAccess(info, resources.RenderLists, passEvent, ref transientCount);
+                CollectAccess(info, resources.AccelerationStructures, passEvent, ref transientCount);
+                if (transientCount == 1)
+                    info.AddNote("1 pass-local transient resource not snapshotted.");
+                else if (transientCount > 1)
+                    info.AddNote($"{transientCount} pass-local transient resources not snapshotted.");
 
                 if (!passEvent.Active)
                     return;
@@ -567,7 +574,7 @@ namespace VividRP.Editor.FrameCapture
                 return string.IsNullOrWhiteSpace(name) ? entry.Name : name;
             }
 
-            private void CollectAccess(FrameCapturePass info, PassResourceEntry[] entries, in VividFrameCapturePassEvent passEvent)
+            private void CollectAccess(FrameCapturePass info, PassResourceEntry[] entries, in VividFrameCapturePassEvent passEvent, ref int transientCount)
             {
                 if (entries == null)
                     return;
@@ -593,7 +600,7 @@ namespace VividRP.Editor.FrameCapture
                     if ((entry.Access & AccessFlags.Write) != 0 && !info.Writes.Contains(resource.Id))
                         info.Writes.Add(resource.Id);
                     if (entry.IsTransient && passEvent.Active)
-                        info.AddNote($"'{resource.Name}' is a pass-local transient resource and is not snapshotted.");
+                        transientCount++;
                 }
             }
 
@@ -950,8 +957,11 @@ namespace VividRP.Editor.FrameCapture
                         NativeArray<float>.Copy(data, rgba, texels);
                     }
 
-                    // Readback rows follow Unity texture memory (bottom-up); the PNG is written top-down.
-                    FrameCaptureEncoding.FlipRows(rgba, work.Width, work.Height);
+                    // The copy kernel reads texels in memory order. Render targets are stored top-down on
+                    // platforms where UV (0,0) is the top-left (D3D, Vulkan, Metal) and bottom-up on OpenGL;
+                    // the PNG is always written top-down.
+                    if (!SystemInfo.graphicsUVStartsAtTop)
+                        FrameCaptureEncoding.FlipRows(rgba, work.Width, work.Height);
                     FrameCaptureEncoding.ApplyMissingChannelDefaults(rgba, work.Traits.Channels);
                     var stats = FrameCaptureEncoding.ComputeStats(rgba);
                     var image = FrameCaptureEncoding.Encode(rgba, work.Traits, stats);
@@ -960,7 +970,15 @@ namespace VividRP.Editor.FrameCapture
                         : ImageConversion.EncodeArrayToPNG(image.Rgba8, GraphicsFormat.R8G8B8A8_UNorm, (uint)work.Width, (uint)work.Height);
                     if (png == null || png.Length == 0)
                         throw new InvalidOperationException("PNG encoding failed.");
-                    File.WriteAllBytes(Path.Combine(m_Folder, "textures", work.FileName), png);
+                    string hash;
+                    using (var sha = SHA256.Create())
+                        hash = BitConverter.ToString(sha.ComputeHash(png));
+                    if (!m_WrittenByHash.TryGetValue(hash, out var relativePath))
+                    {
+                        File.WriteAllBytes(Path.Combine(m_Folder, "textures", work.FileName), png);
+                        relativePath = "textures/" + work.FileName;
+                        m_WrittenByHash[hash] = relativePath;
+                    }
 
                     var snapshot = work.Snapshot;
                     snapshot.Encoding = image.Encoding;
@@ -968,7 +986,7 @@ namespace VividRP.Editor.FrameCapture
                     snapshot.Bias = image.Encoding == FrameCaptureEncodingName.Linear ? image.Bias : null;
                     snapshot.Min = stats.Min;
                     snapshot.Max = stats.Max;
-                    snapshot.Image = "textures/" + work.FileName;
+                    snapshot.Image = relativePath;
                     if (stats.NonFiniteTexels > 0)
                         work.Pass.AddNote($"'{work.ResourceName}' has {stats.NonFiniteTexels} snapshot texels with NaN/Inf (excluded from min/max).");
                     if (image.Encoding == FrameCaptureEncodingName.Rgbe && work.Traits.Channels == 4

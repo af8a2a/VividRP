@@ -7,14 +7,15 @@ namespace VividRP.Runtime
     /// <summary>
     /// Phase 6: Zero-GC GPU Analytical Long-Range Kelvin Wake &amp; Propeller Wash Subsystem.
     /// Uploads compact curved vessel wake breadcrumb rings (up to 128 nodes = 6 KB VRAM) from active
-    /// <see cref="VividOceanBuoyancyBody"/> instances, computes a tight world XZ AABB for O(1) shader
-    /// early-out across 95%+ of ocean pixels, and publishes <c>_VividOceanWakeNodes</c>,
-    /// <c>_VividOceanWakeParams</c>, <c>_VividOceanWakeBounds</c>, and global keyword
+    /// <see cref="VividOceanBuoyancyBody"/> instances, bounds groups of consecutive wake segments
+    /// for vertex and fragment sampling, and publishes the wake data and global keyword
     /// <c>VIVID_OCEAN_KELVIN_WAKE</c> consumed directly by <c>VividOceanSampling.hlsl</c> / <c>Ocean.shader</c>.
     /// </summary>
     public static class VividOceanKelvinWakeSystem
     {
         public const int MaxWakeNodes = 128;
+        // Matches the four-segment groups and 32 float4 bounds in VividOceanSampling.hlsl.
+        private const int SegmentsPerGroup = 4;
         private const float BoundsPaddingMeters = 42.0f;
         private const string KelvinWakeKeywordName = "VIVID_OCEAN_KELVIN_WAKE";
 
@@ -32,8 +33,10 @@ namespace VividRP.Runtime
         private static readonly int WakeNodesId = Shader.PropertyToID("_VividOceanWakeNodes");
         private static readonly int WakeParamsId = Shader.PropertyToID("_VividOceanWakeParams");
         private static readonly int WakeBoundsId = Shader.PropertyToID("_VividOceanWakeBounds");
+        private static readonly int WakeGroupBoundsId = Shader.PropertyToID("_VividOceanWakeGroupBounds");
 
         private static readonly VividOceanWakeNodeGpuData[] s_NodeScratch = new VividOceanWakeNodeGpuData[MaxWakeNodes];
+        private static readonly Vector4[] s_GroupBounds = new Vector4[(MaxWakeNodes - 1 + SegmentsPerGroup - 1) / SegmentsPerGroup];
 
         private static GraphicsBuffer s_WakeNodeBuffer;
         private static GlobalKeyword s_KelvinKeyword;
@@ -80,6 +83,39 @@ namespace VividRP.Runtime
                     MaxWakeNodes,
                     VividOceanWakeNodeGpuData.Stride);
                 s_WakeNodeBuffer.SetData(s_NodeScratch);
+            }
+        }
+
+        // A group includes the shared end node. Both the expanding ring and wash capsule
+        // have monotonically increasing support in arc length and half beam. Bounding the
+        // endpoints also covers every midpoint and closest point, including tight turns.
+        private static void BuildGroupBounds(int nodeCount)
+        {
+            for (int first = 0; first < nodeCount - 1; first += SegmentsPerGroup)
+            {
+                int last = Mathf.Min(first + SegmentsPerGroup, nodeCount - 1);
+                Vector4 start = s_NodeScratch[first].PosAndAge;
+                float minX = start.x, maxX = start.x, minZ = start.y, maxZ = start.y;
+                float arc = start.w;
+                float beam = s_NodeScratch[first].DirAndSpeed.w;
+                for (int i = first + 1; i <= last; ++i)
+                {
+                    ref readonly var node = ref s_NodeScratch[i];
+                    Vector4 p = node.PosAndAge;
+                    minX = Mathf.Min(minX, p.x);
+                    minZ = Mathf.Min(minZ, p.y);
+                    maxX = Mathf.Max(maxX, p.x);
+                    maxZ = Mathf.Max(maxZ, p.y);
+                    arc = Mathf.Max(arc, p.w);
+                    beam = Mathf.Max(beam, node.DirAndSpeed.w);
+                }
+
+                // Mirror maxR and cutoff in VividSampleOceanKelvinWake, rounded outwards.
+                float ring = beam * 0.65f + arc / 3f + (1.12f + arc * 0.046f) * 2.6f;
+                float wash = beam * (0.58f + 0.026f * arc) * 2.35f;
+                float padding = Mathf.Max(ring, wash) + 0.01f;
+                s_GroupBounds[first / SegmentsPerGroup] =
+                    new Vector4(minX - padding, minZ - padding, maxX + padding, maxZ + padding);
             }
         }
 
@@ -146,9 +182,11 @@ namespace VividRP.Runtime
                 return;
             }
 
+            BuildGroupBounds(totalNodes);
             s_WakeNodeBuffer.SetData(s_NodeScratch, 0, 0, totalNodes);
 
             preGraphCmd.SetGlobalBuffer(WakeNodesId, s_WakeNodeBuffer);
+            preGraphCmd.SetGlobalVectorArray(WakeGroupBoundsId, s_GroupBounds);
             preGraphCmd.SetGlobalVector(WakeParamsId, new Vector4(
                 totalNodes,
                 Mathf.Max(settings.kelvinWakeGlobalScale, 0.0f),

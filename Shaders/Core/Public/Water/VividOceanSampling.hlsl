@@ -2088,7 +2088,7 @@ VividOceanStormFoamSample VividEvaluateOceanStormFoam(
 // ============================================================================
 // Phase 6: Long-Range Analytical 19.47-Degree Kelvin Wake & Propeller Wash
 //   - Byte-identical mirror of VividOceanKelvinWakeSystem.VividOceanWakeNodeGpuData
-//   - O(1) AABB early-out skips 95%+ of ocean pixels outside active ship tracks
+//   - Global and four-segment bounds reject samples outside the curved track
 //   - Computes exact Kelvin diverging echelon waves + transverse stern arcs +
 //     turbulent centerline propeller whitewater extending 120-250m behind vessels
 // ============================================================================
@@ -2112,6 +2112,7 @@ struct VividOceanWakeNodeData
 StructuredBuffer<VividOceanWakeNodeData> _VividOceanWakeNodes;
 float4 _VividOceanWakeParams; // (nodeCount, kelvinGlobalScale, propWashGlobalScale, simTime)
 float4 _VividOceanWakeBounds; // (minX, minZ, maxX, maxZ)
+float4 _VividOceanWakeGroupBounds[32]; // 128 nodes, four segments per group, shared endpoints
 
 VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalFragmentDetail)
 {
@@ -2158,6 +2159,18 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
     [loop]
     for (uint i = 0u; i + 1u < nodeCount; i++)
     {
+        // Test once per group before touching the node buffer. Keep the original
+        // segment order so overlapping wave packets accumulate identically.
+        if ((i & 3u) == 0u)
+        {
+            float4 bounds = _VividOceanWakeGroupBounds[i >> 2u];
+            if (any(worldXZ < bounds.xy) || any(worldXZ > bounds.zw))
+            {
+                i += 3u;
+                continue;
+            }
+        }
+
         // Keep VGPR footprint minimal (node buffer is ~2 KB and L1-resident; avoid holding 12-VGPR cached structs).
         VividOceanWakeNodeData a = _VividOceanWakeNodes[i];
         VividOceanWakeNodeData b = _VividOceanWakeNodes[i + 1u];
@@ -2331,6 +2344,12 @@ VividOceanKelvinWakeSample VividSampleOceanKelvinWake(float2 worldXZ, bool evalF
             float clampedSlope = slopeLen / (1.0f + slopeLen * 1.15f);
             o.slopeXZ = rawSlope * (clampedSlope / slopeLen);
         }
+
+        // The three noise octaves only modulate foam and wash. The slope and
+        // displacement above still apply to water with no breaking crests.
+        [branch]
+        if (cuspFoamAccum == 0.0f && washCoreMax == 0.0f && washTwinMax == 0.0f)
+            return o;
 
         // World-space continuous lacy cellular foam breakup (ZERO Voronoi / UV seams on curved tracks!)
         float2 flowDir = (washFlowWeight > 1e-4f && length(washFlowDir) > 1e-4f)

@@ -242,15 +242,9 @@ float VividEvaluateVoronoiCausticLayer(float2 uv, float time)
             float2 offset = 0.5f + 0.42f * sin(time + 6.2831853f * rnd);
             float2 diff = lattice + offset - f;
             float dist = dot(diff, diff);
-            if (dist < minDist1)
-            {
-                minDist2 = minDist1;
-                minDist1 = dist;
-            }
-            else if (dist < minDist2)
-            {
-                minDist2 = dist;
-            }
+            // Insert into the sorted nearest pair, including equal-distance ties.
+            minDist2 = min(minDist2, max(minDist1, dist));
+            minDist1 = min(minDist1, dist);
         }
     }
 

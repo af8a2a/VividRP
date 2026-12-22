@@ -1,0 +1,76 @@
+// VividRP Frame Capture: copies (and point-downsamples) one render graph texture into a
+// float staging texture for AsyncGPUReadback. Editor-only diagnostic shader.
+#pragma kernel CopyFloat
+#pragma kernel CopyFloatArray
+#pragma kernel CopyDepth
+#pragma kernel CopyDepthArray
+#pragma kernel CopyUInt
+#pragma kernel CopySInt
+
+Texture2D<float4> _CaptureSourceFloat;
+Texture2DArray<float4> _CaptureSourceFloatArray;
+Texture2D<float> _CaptureSourceDepth;
+Texture2DArray<float> _CaptureSourceDepthArray;
+Texture2D<uint4> _CaptureSourceUInt;
+Texture2D<int4> _CaptureSourceSInt;
+RWTexture2D<float4> _CaptureDestination;
+
+// x, y: source size; z, w: destination size.
+uint4 _CaptureSize;
+uint _CaptureSlice;
+
+bool OutOfBounds(uint2 id)
+{
+    return id.x >= _CaptureSize.z || id.y >= _CaptureSize.w;
+}
+
+// Nearest source texel for the destination texel center. Point sampling keeps depth,
+// IDs and other non-filterable data exact (no averaging across texels).
+int2 SourceTexel(uint2 id)
+{
+    float2 uv = ((float2)id + 0.5) / (float2)_CaptureSize.zw;
+    uint2 texel = (uint2)(uv * (float2)_CaptureSize.xy);
+    return (int2)min(texel, _CaptureSize.xy - 1);
+}
+
+[numthreads(8, 8, 1)]
+void CopyFloat(uint3 id : SV_DispatchThreadID)
+{
+    if (OutOfBounds(id.xy)) return;
+    _CaptureDestination[id.xy] = _CaptureSourceFloat.Load(int3(SourceTexel(id.xy), 0));
+}
+
+[numthreads(8, 8, 1)]
+void CopyFloatArray(uint3 id : SV_DispatchThreadID)
+{
+    if (OutOfBounds(id.xy)) return;
+    _CaptureDestination[id.xy] = _CaptureSourceFloatArray.Load(int4(SourceTexel(id.xy), _CaptureSlice, 0));
+}
+
+[numthreads(8, 8, 1)]
+void CopyDepth(uint3 id : SV_DispatchThreadID)
+{
+    if (OutOfBounds(id.xy)) return;
+    _CaptureDestination[id.xy] = float4(_CaptureSourceDepth.Load(int3(SourceTexel(id.xy), 0)), 0, 0, 1);
+}
+
+[numthreads(8, 8, 1)]
+void CopyDepthArray(uint3 id : SV_DispatchThreadID)
+{
+    if (OutOfBounds(id.xy)) return;
+    _CaptureDestination[id.xy] = float4(_CaptureSourceDepthArray.Load(int4(SourceTexel(id.xy), _CaptureSlice, 0)), 0, 0, 1);
+}
+
+[numthreads(8, 8, 1)]
+void CopyUInt(uint3 id : SV_DispatchThreadID)
+{
+    if (OutOfBounds(id.xy)) return;
+    _CaptureDestination[id.xy] = (float4)_CaptureSourceUInt.Load(int3(SourceTexel(id.xy), 0));
+}
+
+[numthreads(8, 8, 1)]
+void CopySInt(uint3 id : SV_DispatchThreadID)
+{
+    if (OutOfBounds(id.xy)) return;
+    _CaptureDestination[id.xy] = (float4)_CaptureSourceSInt.Load(int3(SourceTexel(id.xy), 0));
+}

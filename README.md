@@ -343,6 +343,7 @@ Packages/VividRP/
 - [Bindless 原生插件设置说明](Documentation~/Bindless.md)
 - [启动内存隔离与安全防护说明](Documentation~/StartupMemoryIsolation.md)
 - [Agentic PIX M3 验收记录](Documentation~/AgenticPixM3Acceptance.md) / [AgenticDebugger 说明](Editor/AgenticDebugger/README.md)
+- [逐 Pass 帧捕获（Frame Capture）](Documentation~/FrameCapture.md)
 - [Roslyn RenderPass 节点生成器说明](SourceGenerators~/README.md)
 
 ### 演进路线图（`Roadmap~`）

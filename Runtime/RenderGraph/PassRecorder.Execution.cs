@@ -2083,6 +2083,11 @@ namespace VividRP.Runtime
             int pendingUnderwaterWidth = 0;
             int pendingUnderwaterHeight = 0;
             bool hasPendingUnderwater = false;
+#if UNITY_EDITOR
+            var frameCapture = s_FrameCaptureRecorder;
+            if (frameCapture != null)
+                frameCapture = BeginFrameCapture(frameCapture, renderGraph, graphAsset);
+#endif
 
             using (RenderPassProfilingUtility.RecordRenderGraphRecordPassesMarker.Auto())
             {
@@ -2201,6 +2206,23 @@ namespace VividRP.Runtime
                                 bufferCache);
                         }
 
+#if UNITY_EDITOR
+                        if (frameCapture != null)
+                        {
+                            frameCapture = NotifyFrameCapturePass(
+                                frameCapture,
+                                renderGraph,
+                                passIndex,
+                                pass,
+                                resources,
+                                passDefinition,
+                                false,
+                                enableAsyncCompute,
+                                markers,
+                                textureCache,
+                                bufferCache);
+                        }
+#endif
                         continue;
                     }
 
@@ -2329,6 +2351,24 @@ namespace VividRP.Runtime
                             hasPendingUnderwater = true;
                         }
                     }
+
+#if UNITY_EDITOR
+                    if (frameCapture != null)
+                    {
+                        frameCapture = NotifyFrameCapturePass(
+                            frameCapture,
+                            renderGraph,
+                            passIndex,
+                            pass,
+                            resources,
+                            passDefinition,
+                            true,
+                            enableAsyncCompute,
+                            markers,
+                            textureCache,
+                            bufferCache);
+                    }
+#endif
                 }
 
                 if (hasPendingOceanSpraySim)
@@ -2393,6 +2433,11 @@ namespace VividRP.Runtime
                     VividOceanSystem.RecordBuoyancyReadbackPass(renderGraph, oceanBuoyHandle);
                 }
             }
+
+#if UNITY_EDITOR
+            if (frameCapture != null)
+                EndFrameCapture(frameCapture, renderGraph);
+#endif
 
             using (RenderPassProfilingUtility.RecordRenderGraphClearResourceCachesMarker.Auto())
             {

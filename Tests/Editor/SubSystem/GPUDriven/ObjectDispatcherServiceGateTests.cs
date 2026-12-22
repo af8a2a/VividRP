@@ -2,8 +2,15 @@ using System;
 using System.Collections.Generic;
 using NUnit.Framework;
 using Unity.Collections;
+using UnityEditor;
 using UnityEngine;
+using UnityEngine.LowLevel;
+using UnityEngine.PlayerLoop;
+using UnityEngine.Rendering;
+using VividRP.Runtime;
 using VividRP.Runtime.GPUDriven.ObjectDispatching;
+using VividRP.Runtime.SceneECS;
+using VividRP.Runtime.VirtualShadowMap;
 using Object = UnityEngine.Object;
 
 namespace VividRP.Editor.Tests
@@ -308,6 +315,247 @@ namespace VividRP.Editor.Tests
             {
                 AssetRevisionBus.ReleaseCategory(VividTrackedAssetKind.Mesh);
                 AssetRevisionBus.ReleaseCategory(VividTrackedAssetKind.Texture2D);
+            }
+        }
+
+        [Test]
+        public void PlayerLoopPreRenderSlot_IsOrderedAfterSkinnedMeshesAndCloth_AndBeforeFinishFrameRendering()
+        {
+            ObjectDispatcherService.EnsureSyncedIfOutsidePipelineFrame();
+
+            PlayerLoopSystem root = PlayerLoop.GetCurrentPlayerLoop();
+            int serviceIdx = -1;
+            int updateRenderersIdx = -1;
+            int updateSkinnedIdx = -1;
+            int clothFinishIdx = -1;
+            int finishRenderingIdx = -1;
+
+            for (int i = 0; i < root.subSystemList.Length; i++)
+            {
+                if (root.subSystemList[i].type != typeof(PostLateUpdate))
+                    continue;
+
+                PlayerLoopSystem[] subs = root.subSystemList[i].subSystemList;
+                for (int j = 0; j < subs.Length; j++)
+                {
+                    Type t = subs[j].type;
+                    if (t == typeof(ObjectDispatcherService)) serviceIdx = j;
+                    else if (t == typeof(PostLateUpdate.UpdateAllRenderers)) updateRenderersIdx = j;
+                    else if (t == typeof(PostLateUpdate.UpdateAllSkinnedMeshes)) updateSkinnedIdx = j;
+                    else if (t == typeof(PostLateUpdate.PhysicsSkinnedClothFinishUpdate)) clothFinishIdx = j;
+                    else if (t == typeof(PostLateUpdate.FinishFrameRendering)) finishRenderingIdx = j;
+                }
+                break;
+            }
+
+            Assert.That(serviceIdx, Is.GreaterThanOrEqualTo(0), "ObjectDispatcherService must be registered in PostLateUpdate.");
+            Assert.That(finishRenderingIdx, Is.GreaterThan(serviceIdx),
+                "ObjectDispatcherService must execute before PostLateUpdate.FinishFrameRendering.");
+            if (updateRenderersIdx >= 0)
+                Assert.That(serviceIdx, Is.GreaterThan(updateRenderersIdx),
+                    "ObjectDispatcherService must execute after PostLateUpdate.UpdateAllRenderers.");
+            if (updateSkinnedIdx >= 0)
+                Assert.That(serviceIdx, Is.GreaterThan(updateSkinnedIdx),
+                    "ObjectDispatcherService must execute after PostLateUpdate.UpdateAllSkinnedMeshes.");
+            if (clothFinishIdx >= 0)
+                Assert.That(serviceIdx, Is.GreaterThan(clothFinishIdx),
+                    "ObjectDispatcherService must execute after PostLateUpdate.PhysicsSkinnedClothFinishUpdate.");
+        }
+
+        [Test]
+        public void PlayerLoopPreRenderSync_DeduplicatesMultipleRendersInSameFrame_PreservesJournalAndAllocatesZeroBytes()
+        {
+            Shader unlitShader = Shader.Find("VividRP/Material/Unlit");
+            if (unlitShader == null)
+                unlitShader = AssetDatabase.LoadAssetAtPath<Shader>("Packages/com.vivid.render-pipelines/Shaders/Material/Unlit/Unlit.shader");
+            Assert.That(unlitShader, Is.Not.Null);
+
+            var tracker = new RecordingEntityIdTracker(ObjectDispatcherService.TypeTrackingFlags.All);
+            var mat = new Material(unlitShader);
+            GameObject cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            cube.name = "_UnitTest_MultiRenderGate_Cube";
+            cube.transform.position = new Vector3(12f, 2f, 8f);
+            var mr = cube.GetComponent<MeshRenderer>();
+            mr.sharedMaterial = mat;
+            mr.shadowCastingMode = ShadowCastingMode.On;
+            EntityId cubeId = mr.GetEntityId();
+
+            AnimationClip clipFrame1 = null;
+            AnimationClip clipLateUpdate = null;
+            AnimationClip clipMidRender = null;
+
+            using var vsmScene = new VirtualShadowMapUnityCasterScene();
+            ObjectDispatcherService.RegisterObjectTracker(tracker);
+            try
+            {
+                VividUnityCasterEcsModule casterModule = VividUnityCasterEcsModule.EnsureRegistered();
+                SceneWorld world = casterModule.BoundWorld;
+                VividSceneEcsManager ecsManager = VividSceneEcsManager.Instance;
+
+                // Warm up steady state so cube starts settled in StaticArchetype.
+                int f = 70000;
+                for (int w = 0; w < VirtualShadowMapUnityCasterScene.StationarySettleFrames + 3; w++)
+                {
+                    ObjectDispatcherService.SyncPlayerLoopFrame(++f);
+                    RunPipelineRenderGate(f, vsmScene, runVsm: true);
+                }
+
+                // --- Frame F: PostLateUpdate drains ONCE; 3 independent Render() calls in same frame must NOT re-drain ---
+                int frameF = ++f;
+                clipFrame1 = new AnimationClip { name = "MultiRender_FrameF" };
+                cube.transform.position = new Vector3(18f, 2f, 8f);
+
+                ObjectDispatcherServiceStats statsBefore = ObjectDispatcherService.GetStats();
+                long ingestionPassesBefore = ecsManager.TotalIngestionPasses;
+                int callbacksBefore = tracker.CallbackCount;
+
+                // Canonical Play Mode main-thread pre-render sync (PostLateUpdate).
+                ObjectDispatcherService.SyncPlayerLoopFrame(frameF);
+                Assert.That(ObjectDispatcherService.IsPreRenderSyncedForFrame(frameF), Is.True);
+                Assert.That(tracker.CallbackCount - callbacksBefore, Is.EqualTo(1));
+
+                // Duplicate PostLateUpdate call in same frame must be O(1) no-op.
+                ObjectDispatcherService.SyncPlayerLoopFrame(frameF);
+
+                // Render #1 (e.g. auxiliary/minimap camera that does NOT run VSM).
+                Assert.That(RunPipelineRenderGate(frameF, vsmScene, runVsm: false), Is.True);
+
+                // Mutate an object between Render #1 and Render #2; must NOT wipe Frame F's journal mid-frame.
+                clipMidRender = new AnimationClip { name = "MultiRender_MidRender" };
+
+                // Render #2 (e.g. Main Camera with VSM): must still see Frame F's intact journal (Static -> Dynamic).
+                Assert.That(RunPipelineRenderGate(frameF, vsmScene, runVsm: true), Is.True);
+                Assert.That(vsmScene.StaticInvalidationCount, Is.EqualTo(1),
+                    "VSM running on Render #2 of the same frame must still consume Frame F's intact ChangeJournal.");
+
+                // Render #3 (e.g. SceneView or manual Camera.Render in same frame): must also skip draining.
+                Assert.That(RunPipelineRenderGate(frameF, vsmScene, runVsm: true), Is.True);
+
+                ObjectDispatcherServiceStats statsAfterF = ObjectDispatcherService.GetStats();
+                Assert.That(statsAfterF.TotalDrainPasses - statsBefore.TotalDrainPasses, Is.EqualTo(1),
+                    "PostLateUpdate + 3 independent Render() passes in the same frame must execute exactly 1 ObjectDispatcher drain.");
+                Assert.That(statsAfterF.LastFrameDrainPassCount, Is.EqualTo(1));
+                Assert.That(ecsManager.TotalIngestionPasses - ingestionPassesBefore, Is.EqualTo(1),
+                    "SceneWorld ingestion and VSM StationaryFrames must advance exactly once across multiple Render() passes in the same frame.");
+                Assert.That(world.TryGetEntityByUnityId(cubeId, out SceneEntity cubeEntity), Is.True);
+                Assert.That(world.GetComponent<ScenePreviousWorldTransform>(cubeEntity).StationaryFrames, Is.Zero,
+                    "Extra Render() passes in the same frame must not advance StationaryFrames prematurely.");
+
+                // --- Frame F + 1: next PostLateUpdate sync picks up mid-frame object and advances StationaryFrames by 1 ---
+                int frameNext = ++f;
+                ObjectDispatcherService.SyncPlayerLoopFrame(frameNext);
+                Assert.That(RunPipelineRenderGate(frameNext, vsmScene, runVsm: true), Is.True);
+                Assert.That(tracker.CallbackCount - callbacksBefore, Is.EqualTo(2),
+                    "Changes occurring between same-frame Render() calls must be collected on the next frame's PostLateUpdate sync.");
+                Assert.That(world.GetComponent<ScenePreviousWorldTransform>(cubeEntity).StationaryFrames, Is.EqualTo(1u));
+
+                // --- Frame F + 2: Early manual Camera.Render() in Update() prior to PostLateUpdate must NOT block PostLateUpdate ---
+                int frameEarly = ++f;
+                ObjectDispatcherServiceStats statsBeforeEarly = ObjectDispatcherService.GetStats();
+                Assert.That(RunPipelineRenderGate(frameEarly, vsmScene, runVsm: false), Is.True);
+                Assert.That(ObjectDispatcherService.IsPreRenderSyncedForFrame(frameEarly), Is.False,
+                    "Early Render() before PostLateUpdate must not stamp PreRenderSyncedFrame.");
+                Assert.That(ObjectDispatcherService.GetStats().TotalDrainPasses - statsBeforeEarly.TotalDrainPasses, Is.EqualTo(1));
+
+                clipLateUpdate = new AnimationClip { name = "MultiRender_LateUpdate" };
+                ObjectDispatcherService.SyncPlayerLoopFrame(frameEarly);
+                Assert.That(ObjectDispatcherService.IsPreRenderSyncedForFrame(frameEarly), Is.True);
+                Assert.That(ObjectDispatcherService.GetStats().TotalDrainPasses - statsBeforeEarly.TotalDrainPasses, Is.EqualTo(2),
+                    "PostLateUpdate must still drain LateUpdate mutations after an earlier Update() Camera.Render().");
+
+                // Subsequent Render() passes in frameEarly now share PostLateUpdate's snapshot with 0 extra drains.
+                Assert.That(RunPipelineRenderGate(frameEarly, vsmScene, runVsm: true), Is.True);
+                Assert.That(RunPipelineRenderGate(frameEarly, vsmScene, runVsm: true), Is.True);
+                Assert.That(ObjectDispatcherService.GetStats().TotalDrainPasses - statsBeforeEarly.TotalDrainPasses, Is.EqualTo(2));
+
+                // --- Zero-GC verification across 64 steady frames with 2 independent Render() passes per frame ---
+                for (int w = 0; w < 8; w++)
+                {
+                    int wf = ++f;
+                    ObjectDispatcherService.SyncPlayerLoopFrame(wf);
+                    RunPipelineRenderGate(wf, vsmScene, runVsm: true);
+                    RunPipelineRenderGate(wf, vsmScene, runVsm: true);
+                }
+
+                _ = GC.GetAllocatedBytesForCurrentThread();
+                long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+                bool allSynced = true;
+                for (int i = 0; i < 64; i++)
+                {
+                    int mf = ++f;
+                    ObjectDispatcherService.SyncPlayerLoopFrame(mf);
+                    allSynced &= RunPipelineRenderGate(mf, vsmScene, runVsm: true);
+                    allSynced &= RunPipelineRenderGate(mf, vsmScene, runVsm: true);
+                }
+                long allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - beforeBytes;
+                Assert.That(allocatedBytes, Is.Zero,
+                    "64 steady frames of PostLateUpdate pre-render sync + 2 Render() passes/frame must allocate 0 B.");
+                Assert.That(allSynced, Is.True);
+            }
+            finally
+            {
+                ObjectDispatcherService.ClearPreRenderSyncStamp();
+                ObjectDispatcherService.UnregisterObjectTracker(tracker);
+                Object.DestroyImmediate(cube);
+                Object.DestroyImmediate(mat);
+                if (clipFrame1 != null) Object.DestroyImmediate(clipFrame1);
+                if (clipMidRender != null) Object.DestroyImmediate(clipMidRender);
+                if (clipLateUpdate != null) Object.DestroyImmediate(clipLateUpdate);
+                VirtualShadowMapUnityCasterCompatibility.EnsureUpdated();
+            }
+        }
+
+        [Test]
+        public void HasNonPreviewCamera_SkipsPreviewOnlyLists_AndDetectsMixedMultiCameraStacks()
+        {
+            var previewGo = new GameObject("_UnitTest_PreviewCam");
+            var mainGo = new GameObject("_UnitTest_MainCam");
+            try
+            {
+                var previewCam = previewGo.AddComponent<Camera>();
+                previewCam.cameraType = CameraType.Preview;
+                var mainCam = mainGo.AddComponent<Camera>();
+                mainCam.cameraType = CameraType.Game;
+
+                var empty = new List<Camera>();
+                var previewOnly = new List<Camera> { previewCam };
+                var mixed = new List<Camera> { previewCam, mainCam };
+
+                Assert.That(VividRenderPipeline.HasNonPreviewCamera(null), Is.False);
+                Assert.That(VividRenderPipeline.HasNonPreviewCamera(empty), Is.False);
+                Assert.That(VividRenderPipeline.HasNonPreviewCamera(previewOnly), Is.False);
+                Assert.That(VividRenderPipeline.HasNonPreviewCamera(mixed), Is.True);
+
+                _ = GC.GetAllocatedBytesForCurrentThread();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                bool any = false;
+                for (int i = 0; i < 128; i++)
+                    any |= VividRenderPipeline.HasNonPreviewCamera(mixed);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero);
+                Assert.That(any, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(previewGo);
+                Object.DestroyImmediate(mainGo);
+            }
+        }
+
+        private static bool RunPipelineRenderGate(int frameIndex, VirtualShadowMapUnityCasterScene vsmScene, bool runVsm)
+        {
+            ObjectDispatcherService.BeginPipelineFrame(frameIndex);
+            try
+            {
+                ObjectDispatcherService.SyncPipelineFrame(frameIndex);
+                bool synced = ObjectDispatcherService.IsInsideSyncedPipelineFrame;
+                if (runVsm)
+                    vsmScene.BeginFrameUpdate();
+                return synced;
+            }
+            finally
+            {
+                ObjectDispatcherService.EndPipelineFrame();
             }
         }
 

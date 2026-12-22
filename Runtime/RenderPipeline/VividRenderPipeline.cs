@@ -145,6 +145,13 @@ namespace VividRP.Runtime
             VirtualTextureSystem.BeginFrame(frameIndex, cameras);
             try
             {
+                // Play Mode already completed the canonical main-thread pre-render sync in
+                // PostLateUpdate (before FinishFrameRendering), so this call is an O(1) no-op across
+                // all cameras and extra Render() passes in the same frame. In Edit Mode (or an early
+                // manual Camera.Render() prior to PostLateUpdate), sync once here outside the camera loop.
+                if (HasNonPreviewCamera(cameras))
+                    ObjectDispatcherService.SyncPipelineFrame(frameIndex);
+
                 foreach (var camera in cameras)
                     RenderCamera(context, camera, frameIndex);
 
@@ -227,6 +234,21 @@ namespace VividRP.Runtime
             return budgetBytes >= int.MaxValue ? int.MaxValue : (int)budgetBytes;
         }
 
+        internal static bool HasNonPreviewCamera(List<Camera> cameras)
+        {
+            if (cameras == null)
+                return false;
+
+            for (int i = 0; i < cameras.Count; i++)
+            {
+                Camera camera = cameras[i];
+                if (camera != null && camera.cameraType != CameraType.Preview)
+                    return true;
+            }
+
+            return false;
+        }
+
         private void RenderCamera(ScriptableRenderContext context, Camera camera, int frameIndex)
         {
 #if UNITY_EDITOR
@@ -256,12 +278,10 @@ namespace VividRP.Runtime
             using (s_BeginCameraRenderingMarker.Auto())
             {
                 DispatchBeginCameraRendering(context, camera);
-                if (camera.cameraType != CameraType.Preview)
-                    ObjectDispatcherService.SyncPipelineFrame(frameIndex);
 
                 // Schedule after beginCameraRendering callbacks so their final camera
-                // and authoring changes are captured, while Unity culling can overlap
-                // the PrimitiveScene Burst jobs below.
+                // state is captured while Unity culling overlaps the PrimitiveScene Burst jobs below.
+                // SceneWorld ingestion already ran once at PostLateUpdate / Render() entry.
                 if (!VividGPUDrivenSystem.ScheduleCullForCamera(camera, frameIndex)
                     && camera.cameraType != CameraType.Preview)
                 {

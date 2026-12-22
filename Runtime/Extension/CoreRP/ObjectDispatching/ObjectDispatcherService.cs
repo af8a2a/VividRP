@@ -113,11 +113,13 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             }
         }
 
-        // Only drain from PostLateUpdate if no pipeline render has synced for this many Unity frames
-        // (e.g., minimized window or headless scene with no cameras), preventing internal queue buildup
-        // while keeping normal rendered frames at 0 PostLateUpdate native calls.
+        // In Edit Mode (where Time.frameCount does not advance on repaints), only drain from
+        // PostLateUpdate if no pipeline render has synced for this many Unity frames (e.g., minimized
+        // window or headless scene with no cameras), keeping internal queues bounded.
         private const int IdlePlayerLoopDrainThresholdFrames = 8;
 
+        private static readonly ProfilerMarker s_SyncPlayerLoopFrameMarker =
+            new("VividRP.ObjectDispatcher.SyncPlayerLoopFrame");
         private static readonly ProfilerMarker s_SyncPipelineFrameMarker =
             new("VividRP.ObjectDispatcher.SyncPipelineFrame");
         private static readonly ProfilerMarker s_DrainAllChannelsMarker =
@@ -137,6 +139,8 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
         private int m_PipelineFrameDepth;
         private int m_ActivePipelineFrameIndex = int.MinValue;
         private bool m_ActivePipelineFrameSynced;
+        private int m_PreRenderSyncedFrameIndex = int.MinValue;
+        private bool m_HasPreRenderSyncedFrame;
         private int m_LastSyncedUnityFrameCount = -1;
         private uint m_SyncEpoch;
         private int m_DrainPassCountThisFrame;
@@ -189,6 +193,8 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             m_ChangedObjects.Clear();
             m_PipelineFrameDepth = 0;
             m_ActivePipelineFrameSynced = false;
+            m_PreRenderSyncedFrameIndex = int.MinValue;
+            m_HasPreRenderSyncedFrame = false;
             m_IsDraining = false;
             m_IsDisposed = true;
 
@@ -200,6 +206,12 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
 
         internal static bool IsInsideSyncedPipelineFrame =>
             s_Instance != null && s_Instance.m_PipelineFrameDepth > 0 && s_Instance.m_ActivePipelineFrameSynced;
+
+        internal static bool IsPreRenderSyncedForFrame(int frameIndex) =>
+            s_Instance != null
+            && !s_Instance.m_IsDisposed
+            && s_Instance.m_HasPreRenderSyncedFrame
+            && s_Instance.m_PreRenderSyncedFrameIndex == frameIndex;
 
         internal static bool IsDraining => s_Instance != null && s_Instance.m_IsDraining;
 
@@ -276,6 +288,28 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             return false;
         }
 
+        /// <summary>
+        /// Executes the canonical main-thread pre-render drain once per Play Mode Unity frame
+        /// (PostLateUpdate after UpdateAllRenderers / UpdateAllSkinnedMeshes /
+        /// PhysicsSkinnedClothFinishUpdate and before FinishFrameRendering). Subsequent
+        /// VividRenderPipeline.Render calls for the same <paramref name="frameIndex"/> (multi-camera
+        /// stacks, Game+Scene View, or extra Camera.Render calls) share this snapshot with O(1) cost.
+        /// </summary>
+        internal static void SyncPlayerLoopFrame(int frameIndex)
+        {
+            EnsureInitialized();
+            s_Instance.SyncPlayerLoopFrameInternal(frameIndex);
+        }
+
+        internal static void ClearPreRenderSyncStamp()
+        {
+            if (s_Instance == null || s_Instance.m_IsDisposed)
+                return;
+
+            s_Instance.m_HasPreRenderSyncedFrame = false;
+            s_Instance.m_PreRenderSyncedFrameIndex = int.MinValue;
+        }
+
         internal static void BeginPipelineFrame(int frameIndex)
         {
             EnsureInitialized();
@@ -283,8 +317,10 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
         }
 
         /// <summary>
-        /// Executes the single unified ObjectDispatcher drain for the active VividRenderPipeline frame.
-        /// Subsequent calls within the same pipeline frame are O(1) no-ops with zero native calls and 0 B GC.
+        /// Executes the single unified ObjectDispatcher drain for the active VividRenderPipeline frame
+        /// when not already synced by the Play Mode PostLateUpdate pre-render pass (Edit Mode, or an
+        /// early manual Camera.Render call prior to PostLateUpdate). Subsequent calls within the same
+        /// pipeline frame or same pre-render synced frame are O(1) no-ops with 0 native calls and 0 B GC.
         /// </summary>
         internal static void SyncPipelineFrame(int frameIndex)
         {
@@ -366,7 +402,7 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
         internal static void ForceSyncNow()
         {
             EnsureInitialized();
-            s_Instance.DrainAllChannels(beginAssetFrameDispatch: true);
+            s_Instance.DrainAllChannels(beginAssetFrameDispatch: true, frameIndex: Time.frameCount);
         }
 
         internal static void RegisterObjectTracker(ObjectTracker tracker)
@@ -446,14 +482,45 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             s_Instance.InsertIntoPlayerLoop();
         }
 
+        private void SyncPlayerLoopFrameInternal(int frameIndex)
+        {
+            if (m_IsDisposed || !m_Dispatcher.valid || m_PipelineFrameDepth > 0 || m_IsDraining)
+                return;
+
+            if (m_HasPreRenderSyncedFrame && m_PreRenderSyncedFrameIndex == frameIndex)
+                return;
+
+            using (s_SyncPlayerLoopFrameMarker.Auto())
+            {
+                m_DrainPassCountThisFrame = 0;
+                m_DrainNativeCallCountThisFrame = 0;
+                DrainAllChannels(beginAssetFrameDispatch: true, frameIndex: frameIndex);
+                m_PreRenderSyncedFrameIndex = frameIndex;
+                m_HasPreRenderSyncedFrame = true;
+                m_LastSyncedUnityFrameCount = Time.frameCount;
+                m_LastFrameDrainPassCount = m_DrainPassCountThisFrame;
+                m_LastFrameNativeCallCount = m_DrainNativeCallCountThisFrame;
+            }
+        }
+
         private void BeginPipelineFrameInternal(int frameIndex)
         {
             if (m_PipelineFrameDepth == 0)
             {
                 m_ActivePipelineFrameIndex = frameIndex;
-                m_ActivePipelineFrameSynced = false;
-                m_DrainPassCountThisFrame = 0;
-                m_DrainNativeCallCountThisFrame = 0;
+                bool alreadySyncedByPlayerLoop = m_HasPreRenderSyncedFrame && m_PreRenderSyncedFrameIndex == frameIndex;
+                if (m_HasPreRenderSyncedFrame && !alreadySyncedByPlayerLoop)
+                {
+                    m_HasPreRenderSyncedFrame = false;
+                    m_PreRenderSyncedFrameIndex = int.MinValue;
+                }
+
+                m_ActivePipelineFrameSynced = alreadySyncedByPlayerLoop;
+                if (!alreadySyncedByPlayerLoop)
+                {
+                    m_DrainPassCountThisFrame = 0;
+                    m_DrainNativeCallCountThisFrame = 0;
+                }
             }
 
             m_PipelineFrameDepth++;
@@ -467,9 +534,25 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             if (m_PipelineFrameDepth > 0 && m_ActivePipelineFrameSynced)
                 return;
 
+            if (m_HasPreRenderSyncedFrame && m_PreRenderSyncedFrameIndex == frameIndex)
+            {
+                if (m_PipelineFrameDepth > 0)
+                {
+                    m_ActivePipelineFrameIndex = frameIndex;
+                    m_ActivePipelineFrameSynced = true;
+                }
+                return;
+            }
+
             using (s_SyncPipelineFrameMarker.Auto())
             {
-                DrainAllChannels(beginAssetFrameDispatch: true);
+                if (m_PipelineFrameDepth == 0)
+                {
+                    m_DrainPassCountThisFrame = 0;
+                    m_DrainNativeCallCountThisFrame = 0;
+                }
+
+                DrainAllChannels(beginAssetFrameDispatch: true, frameIndex: frameIndex);
                 if (m_PipelineFrameDepth > 0)
                 {
                     m_ActivePipelineFrameIndex = frameIndex;
@@ -477,7 +560,7 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                 }
                 else
                 {
-                    m_LastFrameDrainPassCount = 1;
+                    m_LastFrameDrainPassCount = m_DrainPassCountThisFrame;
                     m_LastFrameNativeCallCount = m_DrainNativeCallCountThisFrame;
                 }
 
@@ -511,7 +594,7 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                 return;
             }
 
-            DrainAllChannels(beginAssetFrameDispatch: true);
+            DrainAllChannels(beginAssetFrameDispatch: true, frameIndex: Time.frameCount);
         }
 
         private void EnsureTypeSyncedIfOutsidePipelineFrameInternal(Type trackedType, bool includeTransforms)
@@ -752,7 +835,7 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             }
         }
 
-        private void DrainAllChannels(bool beginAssetFrameDispatch)
+        private void DrainAllChannels(bool beginAssetFrameDispatch, int frameIndex)
         {
             if (m_IsDisposed || !m_Dispatcher.valid || m_IsDraining)
                 return;
@@ -769,7 +852,6 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
                     if (beginAssetFrameDispatch)
                         AssetRevisionBus.BeginFrameDispatch(m_SyncEpoch);
 
-                    int frameIndex = m_PipelineFrameDepth > 0 ? m_ActivePipelineFrameIndex : Time.frameCount;
                     int notifiedHookCount = 0;
                     try
                     {
@@ -890,24 +972,40 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             }
         }
 
-        private void OnPlayerLoopSafetyTick()
+        private void OnPlayerLoopPreRenderTick()
         {
             if (m_IsDisposed || !m_Dispatcher.valid || m_PipelineFrameDepth > 0)
                 return;
 
             int currentUnityFrame = Time.frameCount;
+            if (Application.isPlaying)
+            {
+                // Play Mode canonical single-frame ingestion point on the Main Thread:
+                // executes after Update/LateUpdate/UpdateAllRenderers/UpdateAllSkinnedMeshes/
+                // PhysicsSkinnedClothFinishUpdate and before FinishFrameRendering so all cameras
+                // and Render() calls in this frame share one consistent SceneWorld snapshot.
+                SyncPlayerLoopFrameInternal(currentUnityFrame);
+                return;
+            }
+
+            // Edit Mode: Time.frameCount does not advance on inspector/SceneView repaints, so
+            // VividRenderPipeline.Render owns per-render ingestion. Clear any prior Play Mode stamp
+            // and keep only the idle safety valve to keep Unity's internal change buffers bounded.
+            m_HasPreRenderSyncedFrame = false;
+            m_PreRenderSyncedFrameIndex = int.MinValue;
+
             if (m_LastSyncedUnityFrameCount >= 0
                 && unchecked(currentUnityFrame - m_LastSyncedUnityFrameCount) < IdlePlayerLoopDrainThresholdFrames)
             {
                 return;
             }
 
-            // Safety valve: no VividRenderPipeline.Render ran for several frames, so drain once to
-            // keep Unity's internal ObjectDispatcher change buffers bounded.
             m_DrainPassCountThisFrame = 0;
             m_DrainNativeCallCountThisFrame = 0;
-            DrainAllChannels(beginAssetFrameDispatch: true);
+            DrainAllChannels(beginAssetFrameDispatch: true, frameIndex: currentUnityFrame);
             m_LastSyncedUnityFrameCount = currentUnityFrame;
+            m_LastFrameDrainPassCount = m_DrainPassCountThisFrame;
+            m_LastFrameNativeCallCount = m_DrainNativeCallCountThisFrame;
         }
 
         private void InsertIntoPlayerLoop()
@@ -987,7 +1085,7 @@ namespace VividRP.Runtime.GPUDriven.ObjectDispatching
             return new PlayerLoopSystem
             {
                 type = typeof(ObjectDispatcherService),
-                updateDelegate = OnPlayerLoopSafetyTick,
+                updateDelegate = OnPlayerLoopPreRenderTick,
             };
         }
     }

@@ -188,7 +188,8 @@ void ResolveWeights(float2 terrainUv, out float weights[8])
 
 float3 DecodeNormal(float4 packedNormal, float scale)
 {
-    float2 normalXY = packedNormal.wy * 2.0 - 1.0;
+    // Match Unity's UnpackNormalmapRGorAG: DXT5nm stores X in A (R=1), BC5 stores X in R (A=1).
+    float2 normalXY = float2(packedNormal.x * packedNormal.w, packedNormal.y) * 2.0 - 1.0;
     normalXY *= scale;
     return float3(normalXY, sqrt(saturate(1.0 - dot(normalXY, normalXY))));
 }

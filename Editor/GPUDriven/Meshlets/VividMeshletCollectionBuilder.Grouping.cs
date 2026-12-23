@@ -77,10 +77,12 @@ namespace VividRP.Editor.GPUDriven.Meshlets
 
         // Like vk_lod_clusters' clusterlod partition/lockBoundary: connectivity is based on
         // position, while group compaction retains the original vertex IDs (including seams).
-        private static unsafe NativeArray<uint> CreatePositionRemap(in VividMeshOptimizer.VertexLayout layout)
+        private static unsafe NativeArray<uint> CreatePositionRemap(
+            in VividMeshOptimizer.VertexLayout layout,
+            Allocator scratchAllocator = Allocator.Temp)
         {
             int vertexCount = layout.Vertices.Length * sizeof(float) / (int) layout.PositionStride;
-            var remap = new NativeArray<uint>(vertexCount, Allocator.Temp);
+            var remap = new NativeArray<uint>(vertexCount, scratchAllocator);
             MeshOptimizerBindings.meshopt_generatePositionRemap(
                 (uint*) remap.GetUnsafePtr(),
                 (float*) ((byte*) layout.Vertices.GetUnsafeReadOnlyPtr() + layout.PositionOffset),
@@ -91,10 +93,11 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         private static unsafe NativeArray<NativeList<int>> GroupMeshlets(MeshLODNodeLevel level, int meshletsPerGroup,
             in VividMeshOptimizer.VertexLayout layout, NativeArray<uint> positionRemap, Allocator allocator)
         {
+            Allocator scratchAllocator = allocator == Allocator.Persistent ? Allocator.Persistent : Allocator.Temp;
             int nodeCount = level.Nodes.Length;
-            using var clusterIndices = new NativeList<uint>(Allocator.Temp);
-            var clusterCounts = new NativeArray<uint>(nodeCount, Allocator.Temp);
-            using var partitions = new NativeArray<uint>(nodeCount, Allocator.Temp);
+            using var clusterIndices = new NativeList<uint>(scratchAllocator);
+            var clusterCounts = new NativeArray<uint>(nodeCount, scratchAllocator);
+            using var partitions = new NativeArray<uint>(nodeCount, scratchAllocator);
             for (int nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++)
             {
                 MeshLODNode node = level.Nodes[nodeIndex];
@@ -275,10 +278,11 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 : null;
 
             // Count canonical undirected edge incidence across the simplified group to locate open borders.
+            Allocator scratchAllocator = allocator == Allocator.Persistent ? Allocator.Persistent : Allocator.Temp;
             int estimatedEdges = math.max(16, simplifiedMeshlets.Indices.Length);
-            using var edgeCounts = new NativeHashMap<ulong, int>(estimatedEdges, Allocator.Temp);
-            using var canonicalCentroidSum = new NativeHashMap<uint, float3>(simplifiedMeshlets.Vertices.Length, Allocator.Temp);
-            using var canonicalCentroidWeight = new NativeHashMap<uint, float>(simplifiedMeshlets.Vertices.Length, Allocator.Temp);
+            using var edgeCounts = new NativeHashMap<ulong, int>(estimatedEdges, scratchAllocator);
+            using var canonicalCentroidSum = new NativeHashMap<uint, float3>(simplifiedMeshlets.Vertices.Length, scratchAllocator);
+            using var canonicalCentroidWeight = new NativeHashMap<uint, float>(simplifiedMeshlets.Vertices.Length, scratchAllocator);
 
             for (int m = 0; m < simplifiedMeshlets.Meshlets.Length; m++)
             {
@@ -312,8 +316,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 }
             }
 
-            using var openBorderCanonicals = new NativeHashSet<uint>(simplifiedMeshlets.Vertices.Length, Allocator.Temp);
-            using (NativeKeyValueArrays<ulong, int> edgePairs = edgeCounts.GetKeyValueArrays(Allocator.Temp))
+            using var openBorderCanonicals = new NativeHashSet<uint>(simplifiedMeshlets.Vertices.Length, scratchAllocator);
+            using (NativeKeyValueArrays<ulong, int> edgePairs = edgeCounts.GetKeyValueArrays(scratchAllocator))
             {
                 for (int i = 0; i < edgePairs.Length; i++)
                 {
@@ -429,10 +433,11 @@ namespace VividRP.Editor.GPUDriven.Meshlets
 
         private static NativeArray<byte> LockGroupBoundaries(MeshLODNodeLevel level,
             NativeArray<NativeList<int>> groups, NativeArray<uint> positionRemap,
-            NativeArray<byte> persistentLocks = default)
+            NativeArray<byte> persistentLocks = default,
+            Allocator scratchAllocator = Allocator.Temp)
         {
-            var owners = new NativeArray<int>(positionRemap.Length, Allocator.Temp);
-            var locks = new NativeArray<byte>(positionRemap.Length, Allocator.Temp);
+            var owners = new NativeArray<int>(positionRemap.Length, scratchAllocator);
+            var locks = new NativeArray<byte>(positionRemap.Length, scratchAllocator);
             if (persistentLocks.IsCreated)
             {
                 for (int i = 0; i < locks.Length; i++)

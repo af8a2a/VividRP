@@ -63,6 +63,15 @@ namespace VividRP.Runtime
         private static readonly int ShoreFieldOriginAndStepId = Shader.PropertyToID("_ShoreFieldOriginAndStep");
         private static readonly int ShoreExclusionCenterFwdId = Shader.PropertyToID("_ShoreExclusionCenterFwd");
         private static readonly int ShoreExclusionExtentsId = Shader.PropertyToID("_ShoreExclusionExtents");
+        private static readonly int ShoreTerrainHeightTexId = Shader.PropertyToID("_ShoreTerrainHeightTex");
+        private static readonly int ShoreTerrainHolesTexId = Shader.PropertyToID("_ShoreTerrainHolesTex");
+        private static readonly int ShoreTerrainOriginId = Shader.PropertyToID("_ShoreTerrainOrigin");
+        private static readonly int ShoreTerrainSizeAndInvXId = Shader.PropertyToID("_ShoreTerrainSizeAndInvX");
+        private static readonly int ShoreTerrainHeightTexParamsId = Shader.PropertyToID("_ShoreTerrainHeightTexParams");
+        private static readonly int ShoreTerrainInvSizeZAndFlagsId = Shader.PropertyToID("_ShoreTerrainInvSizeZAndFlags");
+
+        private const int TerrainHeightCapturePassIndex = 3;
+        private const int TerrainWaterlineSlicePassIndex = 4;
 
         private static readonly ProfilingSampler s_CaptureSampler = new("Ocean.ShoreFieldCaptureAndJFA");
         private static readonly ProfilingSampler s_MoistureSampler = new("Ocean.SandMoisture");
@@ -98,6 +107,9 @@ namespace VividRP.Runtime
         private static readonly Vector4[] s_ExclusionCenterFwd = new Vector4[MaxVesselExclusions];
         private static readonly Vector4[] s_ExclusionExtents = new Vector4[MaxVesselExclusions];
         private static readonly List<Renderer> s_PassiveFloats = new(MaxVesselExclusions);
+        private static readonly List<Terrain> s_ScratchUnityTerrains = new(4);
+        private static readonly HashSet<EntityId> s_DrawnTerrainIds = new();
+        private static MaterialPropertyBlock s_TerrainCaptureProperties;
 
         private static Shader s_HeightCaptureShader;
         private static Material s_HeightCaptureMaterial;
@@ -269,6 +281,9 @@ namespace VividRP.Runtime
             s_HeightRTH?.Release();
             s_HeightRTH = null;
             s_HistoryProperties = null;
+            s_TerrainCaptureProperties = null;
+            s_ScratchUnityTerrains.Clear();
+            s_DrawnTerrainIds.Clear();
             s_HistoryRenderer = null;
             s_HistoryShader = null;
             s_HasMoisture = s_HasRockRunoff = false;
@@ -726,7 +741,7 @@ namespace VividRP.Runtime
 #if UNITY_EDITOR
             // An async placeholder writes zero height. Caching that draw would turn
             // the whole bay into shoreline until the capture window moves.
-            int capturePassCount = Mathf.Min(s_HeightCaptureMaterial.passCount, 3);
+            int capturePassCount = Mathf.Min(s_HeightCaptureMaterial.passCount, 5);
             for (int pass = 0; pass < capturePassCount; pass++)
             {
                 if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, pass))
@@ -837,15 +852,18 @@ namespace VividRP.Runtime
                 cmd.SetRenderTarget(s_HeightRT, depthId);
                 cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                 cmd.DrawRendererList(rendererList);
+                DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, HalfSizeMeters, TerrainHeightCapturePassIndex);
 
                 // Reuse the culled geometry and depth scratch at 12.5 cm per cell.
                 // Leave the height map used by FFT attenuation and coastal foam intact.
                 if (s_RockBed != null)
                 {
-                    cmd.SetGlobalVector(ShoreCaptureBoundsId, new Vector4(centerX, centerZ, 2f / RockFilmExtent, topY));
+                    float rockHalfExtent = RockFilmExtent * 0.5f;
+                    cmd.SetGlobalVector(ShoreCaptureBoundsId, new Vector4(centerX, centerZ, 1.0f / rockHalfExtent, topY));
                     cmd.SetRenderTarget(s_RockBed.nameID, depthId);
                     cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                     cmd.DrawRendererList(bedList);
+                    DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, rockHalfExtent, TerrainHeightCapturePassIndex);
                     cmd.SetGlobalVector(ShoreCaptureBoundsId, new Vector4(centerX, centerZ, 1.0f / HalfSizeMeters, topY));
                 }
 
@@ -863,6 +881,7 @@ namespace VividRP.Runtime
                     cmd.SetRenderTarget(pongId, depthId);
                     cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                     cmd.DrawRendererList(waterlineList);
+                    DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, HalfSizeMeters, TerrainWaterlineSlicePassIndex);
 
                     cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreHeightTexRWId, s_HeightRT);
                     cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreUndersideTexId, pingId);
@@ -924,6 +943,174 @@ namespace VividRP.Runtime
             }
 
             return true;
+        }
+
+        private static void DrawActiveTerrainsToShoreCapture(
+            CommandBuffer cmd,
+            Camera activeCamera,
+            float centerX,
+            float centerZ,
+            float halfSize,
+            int passIndex)
+        {
+            if (s_HeightCaptureMaterial == null || passIndex < 0 || passIndex >= s_HeightCaptureMaterial.passCount)
+                return;
+
+            s_TerrainCaptureProperties ??= new MaterialPropertyBlock();
+            s_DrawnTerrainIds.Clear();
+
+            float minX = centerX - halfSize;
+            float maxX = centerX + halfSize;
+            float minZ = centerZ - halfSize;
+            float maxZ = centerZ + halfSize;
+            int cullingMask = activeCamera.cullingMask;
+            bool filterByCameraScene = activeCamera.scene.IsValid();
+
+            IReadOnlyList<VividTerrain> vividTerrains = VividTerrain.ActiveTerrains;
+            for (int i = 0; i < vividTerrains.Count; i++)
+            {
+                VividTerrain vividTerrain = vividTerrains[i];
+                if (vividTerrain == null || !vividTerrain.isActiveAndEnabled)
+                    continue;
+                if (filterByCameraScene && vividTerrain.gameObject.scene != activeCamera.scene)
+                    continue;
+                if ((cullingMask & (1 << vividTerrain.gameObject.layer)) == 0)
+                    continue;
+
+                UnityEngine.Terrain sourceTerrain = vividTerrain.SourceTerrain;
+                if (sourceTerrain != null)
+                    s_DrawnTerrainIds.Add(sourceTerrain.GetEntityId());
+
+                Texture heightTex = null;
+                Texture holesTex = null;
+                Vector3 origin = vividTerrain.transform.position;
+                Vector3 size = Vector3.zero;
+                int validResolution = 0;
+                bool isUnityHeightmap = false;
+
+                if (sourceTerrain != null
+                    && sourceTerrain.terrainData != null
+                    && sourceTerrain.terrainData.heightmapTexture != null)
+                {
+                    TerrainData td = sourceTerrain.terrainData;
+                    heightTex = td.heightmapTexture;
+                    holesTex = td.holesTexture;
+                    origin = sourceTerrain.transform.position;
+                    size = td.size;
+                    validResolution = td.heightmapResolution;
+                    isUnityHeightmap = true;
+                }
+                else if (vividTerrain.Data != null && vividTerrain.Data.NormalizedHeightTexture != null)
+                {
+                    VividTerrainData vtd = vividTerrain.Data;
+                    heightTex = vtd.NormalizedHeightTexture;
+                    size = vtd.Size;
+                    validResolution = vtd.SourceHeightmapResolution > 1
+                        ? vtd.SourceHeightmapResolution
+                        : heightTex.width;
+                    isUnityHeightmap = false;
+                }
+
+                DrawSingleTerrainToShoreCapture(
+                    cmd,
+                    passIndex,
+                    heightTex,
+                    holesTex,
+                    origin,
+                    size,
+                    validResolution,
+                    isUnityHeightmap,
+                    minX,
+                    maxX,
+                    minZ,
+                    maxZ);
+            }
+
+            s_ScratchUnityTerrains.Clear();
+            UnityEngine.Terrain.GetActiveTerrains(s_ScratchUnityTerrains);
+            for (int i = 0; i < s_ScratchUnityTerrains.Count; i++)
+            {
+                UnityEngine.Terrain terrain = s_ScratchUnityTerrains[i];
+                if (terrain == null || !terrain.isActiveAndEnabled || !terrain.drawHeightmap)
+                    continue;
+                if (s_DrawnTerrainIds.Contains(terrain.GetEntityId()))
+                    continue;
+                if (filterByCameraScene && terrain.gameObject.scene != activeCamera.scene)
+                    continue;
+                if ((cullingMask & (1 << terrain.gameObject.layer)) == 0)
+                    continue;
+
+                TerrainData td = terrain.terrainData;
+                if (td == null || td.heightmapTexture == null)
+                    continue;
+
+                DrawSingleTerrainToShoreCapture(
+                    cmd,
+                    passIndex,
+                    td.heightmapTexture,
+                    td.holesTexture,
+                    terrain.transform.position,
+                    td.size,
+                    td.heightmapResolution,
+                    isUnityHeightmap: true,
+                    minX,
+                    maxX,
+                    minZ,
+                    maxZ);
+            }
+            s_ScratchUnityTerrains.Clear();
+        }
+
+        private static void DrawSingleTerrainToShoreCapture(
+            CommandBuffer cmd,
+            int passIndex,
+            Texture heightTex,
+            Texture holesTex,
+            Vector3 origin,
+            Vector3 size,
+            int validResolution,
+            bool isUnityHeightmap,
+            float minX,
+            float maxX,
+            float minZ,
+            float maxZ)
+        {
+            if (heightTex == null || size.x <= 1e-4f || size.z <= 1e-4f || validResolution < 2)
+                return;
+
+            if (origin.x + size.x < minX || origin.x > maxX || origin.z + size.z < minZ || origin.z > maxZ)
+                return;
+
+            s_TerrainCaptureProperties.Clear();
+            s_TerrainCaptureProperties.SetTexture(ShoreTerrainHeightTexId, heightTex);
+            s_TerrainCaptureProperties.SetTexture(
+                ShoreTerrainHolesTexId,
+                holesTex != null ? holesTex : Texture2D.whiteTexture);
+            s_TerrainCaptureProperties.SetVector(
+                ShoreTerrainOriginId,
+                new Vector4(origin.x, origin.y, origin.z, 0.0f));
+            s_TerrainCaptureProperties.SetVector(
+                ShoreTerrainSizeAndInvXId,
+                new Vector4(size.x, size.y, size.z, 1.0f / size.x));
+            s_TerrainCaptureProperties.SetVector(
+                ShoreTerrainHeightTexParamsId,
+                new Vector4(
+                    validResolution - 1,
+                    1.0f / Mathf.Max(1, heightTex.width),
+                    1.0f / Mathf.Max(1, heightTex.height),
+                    isUnityHeightmap ? 1.0f : 0.0f));
+            s_TerrainCaptureProperties.SetVector(
+                ShoreTerrainInvSizeZAndFlagsId,
+                new Vector4(1.0f / size.z, holesTex != null ? 1.0f : 0.0f, 0.0f, 0.0f));
+
+            cmd.DrawProcedural(
+                Matrix4x4.identity,
+                s_HeightCaptureMaterial,
+                passIndex,
+                MeshTopology.Triangles,
+                3,
+                1,
+                s_TerrainCaptureProperties);
         }
 
         private static int CollectVesselExclusions()

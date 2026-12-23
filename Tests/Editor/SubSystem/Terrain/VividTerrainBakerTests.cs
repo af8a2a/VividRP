@@ -5,12 +5,14 @@ using System.Linq;
 using System.Reflection;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using VividRP.Editor.TerrainTools;
 using VividRP.Runtime;
 using VividRP.Runtime.GPUDriven;
 using VividRP.Runtime.GPUDriven.Meshlets;
+using VividRP.Runtime.VirtualShadowMap;
 using Object = UnityEngine.Object;
 
 namespace VividRP.Editor.Tests
@@ -897,6 +899,474 @@ namespace VividRP.Editor.Tests
             Assert.That(result.Component.HasBakedData, Is.True);
             Assert.That(result.Data.SourceTerrainDataGUID, Is.EqualTo(AssetDatabase.AssetPathToGUID(sourcePath)));
             Assert.That(AssetDatabase.LoadAssetAtPath<VividTerrainData>(bakedPath), Is.SameAs(result.Data));
+        }
+
+        [Test]
+        public void EnableOnTerrain_CoexistsWithBuiltInTerrainArbitratesVSMAndSyncsEdits()
+        {
+            EnsureSupportedPlatform();
+            TerrainData source = CreateTerrainData("CoexistSource", out _);
+            string sourcePath = TempFolder + "/CoexistSource.asset";
+            string bakedPath = TempFolder + "/CoexistSource_VividTerrain.asset";
+            AssetDatabase.CreateAsset(source, sourcePath);
+
+            var gameObject = new GameObject("Editable VividTerrain");
+            m_GameObjects.Add(gameObject);
+            UnityEngine.Terrain terrain = gameObject.AddComponent<UnityEngine.Terrain>();
+            terrain.terrainData = source;
+            TerrainCollider collider = gameObject.AddComponent<TerrainCollider>();
+            collider.terrainData = source;
+
+            Assert.That(terrain.drawHeightmap, Is.True);
+            Assert.That(VirtualShadowMapUnityCasterCompatibility.IsActiveSceneTerrainCaster(terrain), Is.True);
+
+            VividTerrainConversionUtility.Result enabled = VividTerrainConversionUtility.EnableOnTerrain(
+                terrain,
+                bakedPath,
+                new VividTerrainBakeSettings(1, 32, optimizeVertexCache: true)
+            );
+
+            Assert.That(enabled.Component.gameObject, Is.SameAs(gameObject));
+            Assert.That(gameObject.GetComponent<UnityEngine.Terrain>(), Is.SameAs(terrain));
+            Assert.That(gameObject.GetComponent<TerrainCollider>(), Is.SameAs(collider));
+            Assert.That(enabled.Component.HasSourceTerrain, Is.True);
+            Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.True);
+            Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+            Assert.That(terrain.drawHeightmap, Is.False);
+            Assert.That(
+                VirtualShadowMapUnityCasterCompatibility.IsActiveSceneTerrainCaster(terrain),
+                Is.False,
+                "Built-in Terrain heightmap must not cast VSM shadows while VividTerrain owns heightmap rendering."
+            );
+
+            // Editing the source TerrainData triggers TerrainCallbacks and immediately falls back to built-in rendering.
+            float[,] editedHeights = source.GetHeights(0, 0, source.heightmapResolution, source.heightmapResolution);
+            editedHeights[16, 16] = 0.9f;
+            source.SetHeights(0, 0, editedHeights);
+
+            Assert.That(enabled.Component.IsBakedDataOutdated, Is.True);
+            Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.False);
+            Assert.That(terrain.drawHeightmap, Is.True);
+            Assert.That(VirtualShadowMapUnityCasterCompatibility.IsActiveSceneTerrainCaster(terrain), Is.True);
+
+            // Rebuilding in place updates the same VividTerrainData asset and restores GPUDriven ownership.
+            string originalDataGuid = AssetDatabase.AssetPathToGUID(bakedPath);
+            VividTerrainConversionUtility.Result rebuilt = VividTerrainConversionUtility.RebuildTerrain(enabled.Component);
+
+            Assert.That(rebuilt.Data, Is.SameAs(enabled.Data));
+            Assert.That(AssetDatabase.AssetPathToGUID(rebuilt.AssetPath), Is.EqualTo(originalDataGuid));
+            Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+            Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.True);
+            Assert.That(terrain.drawHeightmap, Is.False);
+            Assert.That(rebuilt.Data.LocalBounds.max.y, Is.EqualTo(9.0f).Within(0.01f));
+
+            // Disabling VividTerrain restores built-in Terrain heightmap rendering and VSM casting.
+            enabled.Component.enabled = false;
+            Assert.That(terrain.drawHeightmap, Is.True);
+            Assert.That(VirtualShadowMapUnityCasterCompatibility.IsActiveSceneTerrainCaster(terrain), Is.True);
+        }
+
+        [Test]
+        public void RebuildAssetInPlace_UpdatesGeometryAndControlMapsWithoutDuplicatingSiblingAssets()
+        {
+            EnsureSupportedPlatform();
+            TerrainData source = CreateTerrainData("InPlaceRebuildSource", out _);
+            string sourcePath = TempFolder + "/InPlaceRebuildSource.asset";
+            string bakedPath = TempFolder + "/InPlaceRebuildSource_VividTerrain.asset";
+            string firstLayerPath = TempFolder + "/InPlaceLayer0.terrainlayer";
+            string secondLayerPath = TempFolder + "/InPlaceLayer1.terrainlayer";
+            AssetDatabase.CreateAsset(source, sourcePath);
+
+            var firstLayer = new TerrainLayer { name = "InPlace Layer 0" };
+            var secondLayer = new TerrainLayer { name = "InPlace Layer 1" };
+            AssetDatabase.CreateAsset(firstLayer, firstLayerPath);
+            AssetDatabase.CreateAsset(secondLayer, secondLayerPath);
+            source.terrainLayers = new[] { firstLayer, secondLayer };
+            source.alphamapResolution = 8;
+
+            var initialAlphamaps = new float[8, 8, 2];
+            for (int y = 0; y < 8; y++)
+            {
+                for (int x = 0; x < 8; x++)
+                {
+                    initialAlphamaps[y, x, 0] = 1.0f;
+                    initialAlphamaps[y, x, 1] = 0.0f;
+                }
+            }
+
+            source.SetAlphamaps(0, 0, initialAlphamaps);
+            EditorUtility.SetDirty(source);
+            AssetDatabase.SaveAssets();
+
+            var bakeParams = new VividTerrainBaker.Parameters
+            {
+                SourceTerrainData = source,
+                SourceTerrainDataGUID = AssetDatabase.AssetPathToGUID(sourcePath),
+                Settings = new VividTerrainBakeSettings(1, 16, optimizeVertexCache: false),
+                CompositeMaxResolution = 128,
+                LogErrorHandler = Assert.Fail,
+            };
+
+            VividTerrainData baked = VividTerrainBaker.BakeToAsset(bakedPath, bakeParams);
+            string initialControlPath = AssetDatabase.GetAssetPath(baked.ControlMaps[0]);
+            string initialControlVtPath = AssetDatabase.GetAssetPath(baked.ControlVirtualTextures[0]);
+            string initialCompositeVtPath = AssetDatabase.GetAssetPath(baked.CompositeVirtualTexture);
+
+            // Modify both heights and alphamaps, then rebuild in place.
+            float[,] updatedHeights = source.GetHeights(0, 0, source.heightmapResolution, source.heightmapResolution);
+            updatedHeights[8, 8] = 0.8f;
+            source.SetHeights(0, 0, updatedHeights);
+
+            var updatedAlphamaps = new float[8, 8, 2];
+            for (int y = 0; y < 8; y++)
+            {
+                for (int x = 0; x < 8; x++)
+                {
+                    updatedAlphamaps[y, x, 0] = 0.0f;
+                    updatedAlphamaps[y, x, 1] = 1.0f;
+                }
+            }
+
+            source.SetAlphamaps(0, 0, updatedAlphamaps);
+            EditorUtility.SetDirty(source);
+            AssetDatabase.SaveAssets();
+
+            VividTerrainData rebuilt = VividTerrainBaker.RebuildAssetInPlace(baked, bakeParams);
+
+            Assert.That(rebuilt, Is.SameAs(baked));
+            Assert.That(rebuilt.LocalBounds.max.y, Is.EqualTo(8.0f).Within(0.01f));
+            Assert.That(AssetDatabase.GetAssetPath(rebuilt.ControlMaps[0]), Is.EqualTo(initialControlPath));
+            Assert.That(AssetDatabase.GetAssetPath(rebuilt.ControlVirtualTextures[0]), Is.EqualTo(initialControlVtPath));
+            Assert.That(AssetDatabase.GetAssetPath(rebuilt.CompositeVirtualTexture), Is.EqualTo(initialCompositeVtPath));
+
+            Color32 updatedControlPixel = rebuilt.ControlMaps[0].GetPixels32(0)[0];
+            Assert.That(updatedControlPixel.r, Is.EqualTo(0));
+            Assert.That(updatedControlPixel.g, Is.EqualTo(255));
+
+            VividMeshletCollectionAsset[] persistedMeshlets = AssetDatabase.LoadAllAssetsAtPath(bakedPath)
+                .OfType<VividMeshletCollectionAsset>()
+                .ToArray();
+            Assert.That(persistedMeshlets, Has.Length.EqualTo(4));
+
+            Texture2D[] persistedHeightTextures = AssetDatabase.LoadAllAssetsAtPath(bakedPath)
+                .OfType<Texture2D>()
+                .ToArray();
+            Assert.That(persistedHeightTextures, Has.Length.EqualTo(1));
+        }
+
+        [Test]
+        public void RebuildIncremental_HeightEditOnlyRebuildsDirtyChunkAndPreservesSurface()
+        {
+            EnsureSupportedPlatform();
+            TerrainData source = CreateTerrainData("IncrementalGeomSource", out _);
+            string sourcePath = TempFolder + "/IncrementalGeomSource.asset";
+            string bakedPath = TempFolder + "/IncrementalGeomSource_VividTerrain.asset";
+            AssetDatabase.CreateAsset(source, sourcePath);
+
+            var gameObject = new GameObject("Incremental Geom Terrain");
+            m_GameObjects.Add(gameObject);
+            UnityEngine.Terrain terrain = gameObject.AddComponent<UnityEngine.Terrain>();
+            terrain.terrainData = source;
+            gameObject.AddComponent<TerrainCollider>().terrainData = source;
+
+            VividTerrainConversionUtility.Result enabled = VividTerrainConversionUtility.EnableOnTerrain(
+                terrain,
+                bakedPath,
+                new VividTerrainBakeSettings(1, 16, optimizeVertexCache: false)
+            );
+
+            VividTerrainData data = enabled.Data;
+            Assert.That(data.HasContentHashes, Is.True);
+            string initialGeometryHash = data.GeometryContentHash;
+            string initialSurfaceHash = data.SurfaceContentHash;
+            Texture2D initialHeightTexture = data.NormalizedHeightTexture;
+            var initialMeshlets = new VividMeshletCollectionAsset[4];
+            for (int i = 0; i < 4; i++)
+            {
+                initialMeshlets[i] = data.Chunks[i].MeshletCollection;
+                Assert.That(data.Chunks[i].ContentHash, Is.Not.EqualTo(0UL));
+            }
+
+            // Modify an interior height sample inside chunk (0, 0) away from the chunk border at 16.
+            source.SetHeights(4, 4, new float[,] { { 0.85f } });
+
+            Assert.That(enabled.Component.OutdatedFlags, Is.EqualTo(VividTerrainOutdatedFlags.Geometry));
+            Assert.That(enabled.Component.IsSurfaceOutdated, Is.False);
+            Assert.That(enabled.Component.AllGeometryChunksDirty, Is.False);
+            Assert.That(enabled.Component.DirtyGeometryChunkCount, Is.EqualTo(1));
+            Assert.That(enabled.Component.DirtyGeometryChunkIndices, Does.Contain(0));
+            Assert.That(terrain.drawHeightmap, Is.True);
+
+            VividTerrainConversionUtility.IncrementalResult result =
+                VividTerrainConversionUtility.RebuildTerrainIncremental(enabled.Component);
+
+            Assert.That(result.RebuiltChunkCount, Is.EqualTo(1));
+            Assert.That(result.ReusedChunkCount, Is.EqualTo(3));
+            Assert.That(result.RebuiltSurface, Is.False);
+            Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+            Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.True);
+            Assert.That(terrain.drawHeightmap, Is.False);
+
+            Assert.That(result.Data.Chunks[0].MeshletCollection, Is.Not.SameAs(initialMeshlets[0]));
+            Assert.That(result.Data.Chunks[1].MeshletCollection, Is.SameAs(initialMeshlets[1]));
+            Assert.That(result.Data.Chunks[2].MeshletCollection, Is.SameAs(initialMeshlets[2]));
+            Assert.That(result.Data.Chunks[3].MeshletCollection, Is.SameAs(initialMeshlets[3]));
+            Assert.That(result.Data.NormalizedHeightTexture, Is.SameAs(initialHeightTexture));
+            Assert.That(result.Data.GeometryContentHash, Is.Not.EqualTo(initialGeometryHash));
+            Assert.That(result.Data.SurfaceContentHash, Is.EqualTo(initialSurfaceHash));
+
+            var heightSamples = result.Data.NormalizedHeightTexture.GetPixelData<ushort>(0);
+            float bakedSampleHeight = heightSamples[4 * source.heightmapResolution + 4] / (float) ushort.MaxValue;
+            Assert.That(bakedSampleHeight, Is.EqualTo(0.85f).Within(0.001f));
+
+            VividMeshletCollectionAsset[] persistedMeshlets = AssetDatabase.LoadAllAssetsAtPath(bakedPath)
+                .OfType<VividMeshletCollectionAsset>()
+                .ToArray();
+            Assert.That(persistedMeshlets, Has.Length.EqualTo(4));
+        }
+
+        [Test]
+        public void RebuildIncremental_AlphamapEditOnlyRefreshesSurfaceAndSkipsGeometry()
+        {
+            EnsureSupportedPlatform();
+            TerrainData source = CreateTerrainData("IncrementalSurfaceSource", out _);
+            string sourcePath = TempFolder + "/IncrementalSurfaceSource.asset";
+            string bakedPath = TempFolder + "/IncrementalSurfaceSource_VividTerrain.asset";
+            string layer0Path = TempFolder + "/IncrementalLayer0.terrainlayer";
+            string layer1Path = TempFolder + "/IncrementalLayer1.terrainlayer";
+            AssetDatabase.CreateAsset(source, sourcePath);
+
+            var layer0 = new TerrainLayer { name = "Inc Layer 0" };
+            var layer1 = new TerrainLayer { name = "Inc Layer 1" };
+            AssetDatabase.CreateAsset(layer0, layer0Path);
+            AssetDatabase.CreateAsset(layer1, layer1Path);
+            source.terrainLayers = new[] { layer0, layer1 };
+            source.alphamapResolution = 8;
+
+            var initialWeights = new float[8, 8, 2];
+            for (int y = 0; y < 8; y++)
+            {
+                for (int x = 0; x < 8; x++)
+                {
+                    initialWeights[y, x, 0] = 1.0f;
+                    initialWeights[y, x, 1] = 0.0f;
+                }
+            }
+            source.SetAlphamaps(0, 0, initialWeights);
+
+            var gameObject = new GameObject("Incremental Surface Terrain");
+            m_GameObjects.Add(gameObject);
+            UnityEngine.Terrain terrain = gameObject.AddComponent<UnityEngine.Terrain>();
+            terrain.terrainData = source;
+
+            VividTerrainConversionUtility.Result enabled = VividTerrainConversionUtility.EnableOnTerrain(
+                terrain,
+                bakedPath,
+                new VividTerrainBakeSettings(1, 16, optimizeVertexCache: false)
+            );
+
+            string initialGeometryHash = enabled.Data.GeometryContentHash;
+            string initialSurfaceHash = enabled.Data.SurfaceContentHash;
+            var initialMeshlets = enabled.Data.Chunks.Select(chunk => chunk.MeshletCollection).ToArray();
+
+            bool previousLivePreview = VividTerrainEditorSyncManager.LiveAlphamapPreviewEnabled;
+            try
+            {
+                VividTerrainEditorSyncManager.LiveAlphamapPreviewEnabled = true;
+
+                var updatedWeights = new float[8, 8, 2];
+                for (int y = 0; y < 8; y++)
+                {
+                    for (int x = 0; x < 8; x++)
+                    {
+                        updatedWeights[y, x, 0] = 0.25f;
+                        updatedWeights[y, x, 1] = 0.75f;
+                    }
+                }
+                source.SetAlphamaps(0, 0, updatedWeights);
+
+                Assert.That(enabled.Component.OutdatedFlags, Is.EqualTo(VividTerrainOutdatedFlags.Surface));
+                Assert.That(enabled.Component.IsGeometryOutdated, Is.False);
+                Assert.That(enabled.Component.DirtyGeometryChunkCount, Is.Zero);
+                // With Live Alphamap Preview enabled, GPUDriven stays active and binds live alphamapTextures[0].
+                Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.True);
+                Assert.That(enabled.Component.IsUsingLiveAlphamapPreview, Is.True);
+                Assert.That(terrain.drawHeightmap, Is.False);
+                Assert.That(
+                    enabled.Component.TryGetLiveAlphamapOverride(out Texture2D liveControl0, out _, out uint liveRevision),
+                    Is.True);
+                Assert.That(liveControl0, Is.SameAs(source.alphamapTextures[0]));
+                Assert.That(liveRevision, Is.GreaterThan(0u));
+
+                // Toggling Live Alphamap Preview off immediately falls back to built-in Terrain rendering.
+                VividTerrainEditorSyncManager.LiveAlphamapPreviewEnabled = false;
+                Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.False);
+                Assert.That(enabled.Component.IsUsingLiveAlphamapPreview, Is.False);
+                Assert.That(terrain.drawHeightmap, Is.True);
+
+                VividTerrainConversionUtility.IncrementalResult result =
+                    VividTerrainConversionUtility.RebuildTerrainIncremental(enabled.Component);
+
+                Assert.That(result.RebuiltChunkCount, Is.Zero);
+                Assert.That(result.ReusedChunkCount, Is.EqualTo(4));
+                Assert.That(result.RebuiltSurface, Is.True);
+                Assert.That(result.Data.GeometryContentHash, Is.EqualTo(initialGeometryHash));
+                Assert.That(result.Data.SurfaceContentHash, Is.Not.EqualTo(initialSurfaceHash));
+                for (int i = 0; i < 4; i++)
+                {
+                    Assert.That(result.Data.Chunks[i].MeshletCollection, Is.SameAs(initialMeshlets[i]));
+                }
+
+                Color32 updatedControlPixel = result.Data.ControlMaps[0].GetPixels32(0)[0];
+                Assert.That(updatedControlPixel.r, Is.EqualTo(64).Within(1));
+                Assert.That(updatedControlPixel.g, Is.EqualTo(191).Within(1));
+            }
+            finally
+            {
+                VividTerrainEditorSyncManager.LiveAlphamapPreviewEnabled = previousLivePreview;
+            }
+        }
+
+        [Test]
+        public void SaveAndBuildGates_ReconcileAutoRebuildAndEnforceStrictFailure()
+        {
+            EnsureSupportedPlatform();
+            TerrainData source = CreateTerrainData("GateSource", out _);
+            string sourcePath = TempFolder + "/GateSource.asset";
+            string bakedPath = TempFolder + "/GateSource_VividTerrain.asset";
+            AssetDatabase.CreateAsset(source, sourcePath);
+
+            var gameObject = new GameObject("Gate VividTerrain");
+            m_GameObjects.Add(gameObject);
+            UnityEngine.Terrain terrain = gameObject.AddComponent<UnityEngine.Terrain>();
+            terrain.terrainData = source;
+
+            VividTerrainConversionUtility.Result enabled = VividTerrainConversionUtility.EnableOnTerrain(
+                terrain,
+                bakedPath,
+                new VividTerrainBakeSettings(1, 16, optimizeVertexCache: false)
+            );
+
+            bool previousAutoSave = VividTerrainEditorSyncManager.AutoBuildOnSceneSave;
+            try
+            {
+                VividTerrainEditorSyncManager.AutoBuildOnSceneSave = true;
+
+                // Edit height inside chunk (0, 0).
+                source.SetHeights(4, 4, new float[,] { { 0.75f } });
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.True);
+
+                // Temp/AutoSave paths must be skipped.
+                int skippedCount = VividTerrainEditorSyncManager.HandleSceneSaving(gameObject.scene, "Temp/AutoSave.unity");
+                Assert.That(skippedCount, Is.Zero);
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.True);
+
+                // Strict Player Build gate must reject outdated terrains when autoRebuild is false.
+                Assert.Throws<BuildFailedException>(() =>
+                    VividTerrainBuildPreprocessor.ValidateAndSyncTerrainsForBuild(
+                        autoRebuild: false,
+                        searchFolder: TempFolder));
+
+                // Normal scene save auto-rebuilds outdated terrain incrementally.
+                int rebuiltOnSave = VividTerrainEditorSyncManager.HandleSceneSaving(
+                    gameObject.scene,
+                    TempFolder + "/GateScene.unity");
+                Assert.That(rebuiltOnSave, Is.EqualTo(1));
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+                Assert.That(terrain.drawHeightmap, Is.False);
+
+                // Edit again and verify BuildPreprocessor auto-rebuild repairs it.
+                source.SetHeights(20, 20, new float[,] { { 0.9f } });
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.True);
+
+                int rebuiltOnBuild = VividTerrainBuildPreprocessor.ValidateAndSyncTerrainsForBuild(
+                    autoRebuild: true,
+                    searchFolder: TempFolder);
+                Assert.That(rebuiltOnBuild, Is.EqualTo(1));
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+                Assert.That(terrain.drawHeightmap, Is.False);
+            }
+            finally
+            {
+                VividTerrainEditorSyncManager.AutoBuildOnSceneSave = previousAutoSave;
+            }
+        }
+
+        [Test]
+        public void AsyncGeometryRebuild_RunsOnWorkerThreadReusesCleanChunksAndRejectsStaleRevision()
+        {
+            EnsureSupportedPlatform();
+            TerrainData source = CreateTerrainData("AsyncRebuildSource", out _);
+            string sourcePath = TempFolder + "/AsyncRebuildSource.asset";
+            string bakedPath = TempFolder + "/AsyncRebuildSource_VividTerrain.asset";
+            AssetDatabase.CreateAsset(source, sourcePath);
+
+            var gameObject = new GameObject("Async VividTerrain");
+            m_GameObjects.Add(gameObject);
+            UnityEngine.Terrain terrain = gameObject.AddComponent<UnityEngine.Terrain>();
+            terrain.terrainData = source;
+
+            bool previousAutoAsync = VividTerrainAsyncRebuildManager.AutoAsyncRebuildEnabled;
+            try
+            {
+                VividTerrainAsyncRebuildManager.AutoAsyncRebuildEnabled = false;
+                VividTerrainConversionUtility.Result enabled = VividTerrainConversionUtility.EnableOnTerrain(
+                    terrain,
+                    bakedPath,
+                    new VividTerrainBakeSettings(1, 16, optimizeVertexCache: false)
+                );
+
+                var initialMeshlets = enabled.Data.Chunks.Select(chunk => chunk.MeshletCollection).ToArray();
+                Texture2D initialHeightTexture = enabled.Data.NormalizedHeightTexture;
+
+                // 1. Dispatch background rebuild for an interior edit in chunk (0, 0).
+                source.SetHeights(4, 4, new float[,] { { 0.8f } });
+                Assert.That(enabled.Component.IsGeometryOutdated, Is.True);
+                Assert.That(terrain.drawHeightmap, Is.True);
+
+                Assert.That(VividTerrainAsyncRebuildManager.TryDispatchAsyncGeometryRebuildNow(enabled.Component), Is.True);
+                Assert.That(VividTerrainAsyncRebuildManager.WaitForInFlightJobForTests(enabled.Component), Is.True);
+                int committed = VividTerrainAsyncRebuildManager.ProcessCompletedJobsNow();
+
+                Assert.That(committed, Is.EqualTo(1));
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+                Assert.That(enabled.Component.IsUsingGPUDrivenRendering, Is.True);
+                Assert.That(terrain.drawHeightmap, Is.False);
+                Assert.That(enabled.Data.Chunks[0].MeshletCollection, Is.Not.SameAs(initialMeshlets[0]));
+                Assert.That(enabled.Data.Chunks[0].MeshletCollection.Meshlets, Is.Not.Empty);
+                Assert.That(enabled.Data.Chunks[1].MeshletCollection, Is.SameAs(initialMeshlets[1]));
+                Assert.That(enabled.Data.Chunks[2].MeshletCollection, Is.SameAs(initialMeshlets[2]));
+                Assert.That(enabled.Data.Chunks[3].MeshletCollection, Is.SameAs(initialMeshlets[3]));
+                Assert.That(enabled.Data.NormalizedHeightTexture, Is.SameAs(initialHeightTexture));
+
+                // 2. Race-condition guard: advancing GeometryEditRevision before commit discards stale payload.
+                source.SetHeights(4, 4, new float[,] { { 0.6f } });
+                Assert.That(VividTerrainAsyncRebuildManager.TryDispatchAsyncGeometryRebuildNow(enabled.Component), Is.True);
+                Assert.That(VividTerrainAsyncRebuildManager.WaitForInFlightJobForTests(enabled.Component), Is.True);
+
+                // Simulate a newer brush stroke arriving before the completed job commits on the main thread.
+                source.SetHeights(4, 4, new float[,] { { 0.95f } });
+                int staleCommitted = VividTerrainAsyncRebuildManager.ProcessCompletedJobsNow();
+                Assert.That(staleCommitted, Is.Zero);
+                Assert.That(enabled.Component.IsGeometryOutdated, Is.True);
+                Assert.That(terrain.drawHeightmap, Is.True);
+
+                // 3. Re-dispatching at the latest revision commits the 0.95f edit and restores GPUDriven.
+                Assert.That(VividTerrainAsyncRebuildManager.TryDispatchAsyncGeometryRebuildNow(enabled.Component), Is.True);
+                Assert.That(VividTerrainAsyncRebuildManager.WaitForInFlightJobForTests(enabled.Component), Is.True);
+                Assert.That(VividTerrainAsyncRebuildManager.ProcessCompletedJobsNow(), Is.EqualTo(1));
+                Assert.That(enabled.Component.IsBakedDataOutdated, Is.False);
+                Assert.That(terrain.drawHeightmap, Is.False);
+
+                var heightSamples = enabled.Data.NormalizedHeightTexture.GetPixelData<ushort>(0);
+                float committedHeight = heightSamples[4 * source.heightmapResolution + 4] / (float) ushort.MaxValue;
+                Assert.That(committedHeight, Is.EqualTo(0.95f).Within(0.001f));
+            }
+            finally
+            {
+                VividTerrainAsyncRebuildManager.CancelAllPendingAndInFlight();
+                VividTerrainAsyncRebuildManager.AutoAsyncRebuildEnabled = previousAutoAsync;
+            }
         }
 
         private static TerrainData CreateTerrainData(string name, out float expectedMaximumHeight)

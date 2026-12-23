@@ -34,7 +34,9 @@ namespace VividRP.Runtime.GPUDriven
             Texture baseColor,
             Texture normal,
             Texture mask,
-            GPUDrivenMaterialMaskMode maskMode = GPUDrivenMaterialMaskMode.None)
+            GPUDrivenMaterialMaskMode maskMode = GPUDrivenMaterialMaskMode.None,
+            bool allowRuntimeTextureProducer = false,
+            uint runtimeContentRevision = 0u)
         {
             StreamedVirtualTexture = streamedVirtualTexture;
             BaseVirtualTexture = null;
@@ -44,6 +46,8 @@ namespace VividRP.Runtime.GPUDriven
             Normal = normal;
             Mask = mask;
             MaskMode = maskMode;
+            AllowRuntimeTextureProducer = allowRuntimeTextureProducer;
+            RuntimeContentRevision = runtimeContentRevision;
             AddressMode = ResolveAddressMode(baseColor ?? normal ?? mask, out bool unsupportedAddressMode);
             bool baseColorIsMixed = IsMixedAddressMode(baseColor, AddressMode, ref unsupportedAddressMode);
             bool normalIsMixed = IsMixedAddressMode(normal, AddressMode, ref unsupportedAddressMode);
@@ -66,6 +70,8 @@ namespace VividRP.Runtime.GPUDriven
             Normal = null;
             Mask = null;
             MaskMode = maskMode;
+            AllowRuntimeTextureProducer = false;
+            RuntimeContentRevision = 0u;
             VividVirtualTextureAsset primaryVt = baseVirtualTexture ?? normalVirtualTexture ?? maskVirtualTexture;
             AddressMode = primaryVt != null && primaryVt.AddressMode == VividVirtualTextureAddressMode.Clamp
                 ? GPUDrivenSurfaceAddressMode.Clamp
@@ -98,6 +104,10 @@ namespace VividRP.Runtime.GPUDriven
         internal bool HasMixedAddressModes { get; }
 
         internal bool HasUnsupportedAddressMode { get; }
+
+        internal bool AllowRuntimeTextureProducer { get; }
+
+        internal uint RuntimeContentRevision { get; }
 
         private static bool IsMixedAddressMode(
             Texture texture,

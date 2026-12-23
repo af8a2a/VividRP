@@ -248,6 +248,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             internal GPUDrivenVirtualTextureAtlasAllocator.Allocation AtlasAllocation;
             internal RectInt MipTailRegion;
             internal int MaxMip;
+            internal uint RuntimeContentRevision;
             internal int ResidentMipTailPageCount;
             internal uint LastTouchedUpdate;
             internal uint CreatedUpdate;
@@ -945,7 +946,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
         public VividSurfaceBindingData CreateSurfaceBinding(in GPUDrivenSurfaceTextureSet textures)
         {
-            return CreateSurfaceBinding(textures, allowRuntimeTextureProducer: false);
+            return CreateSurfaceBinding(textures, allowRuntimeTextureProducer: textures.AllowRuntimeTextureProducer);
         }
 
         private VividSurfaceBindingData CreateSurfaceBinding(
@@ -1022,6 +1023,14 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 }
                 else
                 {
+                    if (allowRuntimeTextureProducer
+                        && !hasAnyStreamed
+                        && existingEntry.HasAllocation
+                        && existingEntry.RuntimeContentRevision != textures.RuntimeContentRevision)
+                    {
+                        FlushRuntimeTextureBindingPages(key, ref existingEntry, textures.RuntimeContentRevision);
+                    }
+
                     TouchBindingEntry(ref existingEntry);
                     m_Bindings[key] = existingEntry;
                     return existingEntry.Binding;
@@ -1229,6 +1238,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 AtlasAllocation = atlasAllocation,
                 MipTailRegion = mipTailRegion,
                 MaxMip = maxMip,
+                RuntimeContentRevision = textures.RuntimeContentRevision,
                 HasAllocation = true,
             };
             TouchNewBindingEntry(ref bindingEntry);
@@ -2367,6 +2377,52 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             bindingEntry.LastTouchedUpdate = m_SurfaceBindingUpdate;
             bindingEntry.CreatedUpdate = m_SurfaceBindingUpdate;
+        }
+
+        private void FlushRuntimeTextureBindingPages(
+            in TextureSetKey key,
+            ref BindingEntry bindingEntry,
+            uint newRevision)
+        {
+            for (int mip = 0; mip <= bindingEntry.MaxMip; mip++)
+            {
+                VirtualTextureSystem.FlushRegion(
+                    VirtualTextureSpaceId,
+                    mip,
+                    GetRegionAtMip(bindingEntry.PageRegion, mip));
+            }
+
+            if (bindingEntry.MipTailResident)
+            {
+                m_ResidentMipTailCount = Mathf.Max(0, m_ResidentMipTailCount - 1);
+                bindingEntry.MipTailResident = false;
+            }
+
+            if (bindingEntry.ResidentMipTailPageCount > 0)
+            {
+                m_ResidentMipTailPageCount = Mathf.Max(
+                    0,
+                    m_ResidentMipTailPageCount - bindingEntry.ResidentMipTailPageCount);
+                bindingEntry.ResidentMipTailPageCount = 0;
+            }
+
+            int mipTailPageCount = GetPageCount(bindingEntry.MipTailRegion);
+            for (int pageIndex = 0; pageIndex < mipTailPageCount; pageIndex++)
+            {
+                VirtualTextureSystem.TryQueuePageResident(
+                    VirtualTextureSpaceId,
+                    GetPageCoord(bindingEntry.MipTailRegion, bindingEntry.MaxMip, pageIndex),
+                    locked: true,
+                    frameIndex: Time.frameCount);
+            }
+
+            if (!m_PendingMipTailEntries.Contains(key))
+            {
+                m_PendingMipTailEntries.Add(key);
+            }
+
+            bindingEntry.RuntimeContentRevision = newRevision;
+            IncrementBindingRevision();
         }
 
         private void ReleaseBindingEntries(IReadOnlyList<TextureSetKey> bindingKeys)

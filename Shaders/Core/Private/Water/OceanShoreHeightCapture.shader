@@ -144,6 +144,180 @@ Shader "Hidden/VividRP/OceanShoreHeightCapture"
             }
             ENDHLSL
         }
+
+        // Pass 3: Analytic top-down height capture for GPUDriven VividTerrain and Unity Terrain.
+        //         Writes both world-Y height and matching SV_Depth so ZTest LEqual composes cleanly
+        //         with rocks, piers, and structures already rasterized in Pass 0.
+        Pass
+        {
+            Name "OceanShoreTerrainHeightCapture"
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            Blend One Zero
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma use_dxc
+            #pragma vertex VertShoreTerrain
+            #pragma fragment FragShoreTerrainHeight
+
+            Texture2D<float4> _ShoreTerrainHeightTex;
+            Texture2D<float4> _ShoreTerrainHolesTex;
+            SamplerState sampler_LinearClamp;
+            SamplerState sampler_PointClamp;
+
+            float4 _ShoreTerrainOrigin;          // (originX, originY, originZ, unused)
+            float4 _ShoreTerrainSizeAndInvX;     // (sizeX, sizeY, sizeZ, invSizeX)
+            float4 _ShoreTerrainHeightTexParams; // (validResMinus1, invTexW, invTexH, isUnityHeightmap)
+            float4 _ShoreTerrainInvSizeZAndFlags;// (invSizeZ, hasHoles, unused, unused)
+
+            struct TerrainVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 captureNdc : TEXCOORD0;
+            };
+
+            TerrainVaryings VertShoreTerrain(uint vertexID : SV_VertexID)
+            {
+                TerrainVaryings o;
+                float2 uv = float2((vertexID << 1) & 2, vertexID & 2);
+                float2 captureNdc = uv * 2.0f - 1.0f;
+                float2 clipPos = captureNdc;
+                #if UNITY_UV_STARTS_AT_TOP
+                    clipPos.y = -clipPos.y;
+                #endif
+                o.positionCS = float4(clipPos, 0.5f, 1.0f);
+                o.captureNdc = captureNdc;
+                return o;
+            }
+
+            float4 FragShoreTerrainHeight(TerrainVaryings input, out float outDepth : SV_Depth) : SV_Target
+            {
+                float halfSize = rcp(max(_ShoreCaptureBounds.z, 1e-6f));
+                float2 worldXZ = _ShoreCaptureBounds.xy + input.captureNdc * halfSize;
+                float2 terrainUV = float2(
+                    (worldXZ.x - _ShoreTerrainOrigin.x) * _ShoreTerrainSizeAndInvX.w,
+                    (worldXZ.y - _ShoreTerrainOrigin.z) * _ShoreTerrainInvSizeZAndFlags.x);
+                if (any(terrainUV < 0.0f) || any(terrainUV > 1.0f))
+                    discard;
+
+                if (_ShoreTerrainInvSizeZAndFlags.y > 0.5f)
+                {
+                    float hole = _ShoreTerrainHolesTex.SampleLevel(sampler_PointClamp, terrainUV, 0).r;
+                    if (hole < 0.5f)
+                        discard;
+                }
+
+                float2 heightSampleUV = (terrainUV * _ShoreTerrainHeightTexParams.x + 0.5f) * _ShoreTerrainHeightTexParams.yz;
+                float4 rawH = _ShoreTerrainHeightTex.SampleLevel(sampler_LinearClamp, heightSampleUV, 0);
+                // Unity's TerrainData.heightmapTexture encodes normalized height in [0, 0.5] (matching kMaxHeight = 2 * size.y).
+                float normH = _ShoreTerrainHeightTexParams.w > 0.5f ? (UnpackHeightmap(rawH) * 2.0f) : rawH.r;
+                float worldY = _ShoreTerrainOrigin.y + normH * _ShoreTerrainSizeAndInvX.y;
+
+                float depth01 = saturate((_ShoreCaptureBounds.w - worldY) * _ShoreCaptureDepthRange.y);
+                #if UNITY_REVERSED_Z
+                    outDepth = 1.0f - depth01;
+                #else
+                    outDepth = depth01;
+                #endif
+                return float4(worldY, 0.0f, 0.0f, 1.0f);
+            }
+            ENDHLSL
+        }
+
+        // Pass 4: Analytic waterline-slice terrain height capture underneath suspended pier decks/canopies.
+        Pass
+        {
+            Name "OceanShoreTerrainWaterlineSliceCapture"
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            Blend One Zero
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma use_dxc
+            #pragma vertex VertShoreTerrain
+            #pragma fragment FragShoreTerrainWaterlineSlice
+
+            Texture2D<float4> _ShoreTerrainHeightTex;
+            Texture2D<float4> _ShoreTerrainHolesTex;
+            Texture2D<float2> _ShoreUndersideTex;
+            SamplerState sampler_LinearClamp;
+            SamplerState sampler_PointClamp;
+
+            float4 _ShoreTerrainOrigin;
+            float4 _ShoreTerrainSizeAndInvX;
+            float4 _ShoreTerrainHeightTexParams;
+            float4 _ShoreTerrainInvSizeZAndFlags;
+
+            struct TerrainVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 captureNdc : TEXCOORD0;
+            };
+
+            TerrainVaryings VertShoreTerrain(uint vertexID : SV_VertexID)
+            {
+                TerrainVaryings o;
+                float2 uv = float2((vertexID << 1) & 2, vertexID & 2);
+                float2 captureNdc = uv * 2.0f - 1.0f;
+                float2 clipPos = captureNdc;
+                #if UNITY_UV_STARTS_AT_TOP
+                    clipPos.y = -clipPos.y;
+                #endif
+                o.positionCS = float4(clipPos, 0.5f, 1.0f);
+                o.captureNdc = captureNdc;
+                return o;
+            }
+
+            float4 FragShoreTerrainWaterlineSlice(TerrainVaryings input, out float outDepth : SV_Depth) : SV_Target
+            {
+                float halfSize = rcp(max(_ShoreCaptureBounds.z, 1e-6f));
+                float2 worldXZ = _ShoreCaptureBounds.xy + input.captureNdc * halfSize;
+                float2 terrainUV = float2(
+                    (worldXZ.x - _ShoreTerrainOrigin.x) * _ShoreTerrainSizeAndInvX.w,
+                    (worldXZ.y - _ShoreTerrainOrigin.z) * _ShoreTerrainInvSizeZAndFlags.x);
+                if (any(terrainUV < 0.0f) || any(terrainUV > 1.0f))
+                    discard;
+
+                if (_ShoreTerrainInvSizeZAndFlags.y > 0.5f)
+                {
+                    float hole = _ShoreTerrainHolesTex.SampleLevel(sampler_PointClamp, terrainUV, 0).r;
+                    if (hole < 0.5f)
+                        discard;
+                }
+
+                float2 heightSampleUV = (terrainUV * _ShoreTerrainHeightTexParams.x + 0.5f) * _ShoreTerrainHeightTexParams.yz;
+                float4 rawH = _ShoreTerrainHeightTex.SampleLevel(sampler_LinearClamp, heightSampleUV, 0);
+                // Unity's TerrainData.heightmapTexture encodes normalized height in [0, 0.5] (matching kMaxHeight = 2 * size.y).
+                float normH = _ShoreTerrainHeightTexParams.w > 0.5f ? (UnpackHeightmap(rawH) * 2.0f) : rawH.r;
+                float worldY = _ShoreTerrainOrigin.y + normH * _ShoreTerrainSizeAndInvX.y;
+
+                int2 coord = int2(input.positionCS.xy);
+                float hBack = _ShoreUndersideTex.Load(int3(coord, 0)).x;
+                uint w, h;
+                _ShoreUndersideTex.GetDimensions(w, h);
+                int2 maxCoord = int2(max((int)w - 1, 0), max((int)h - 1, 0));
+                float hBackMin = min(hBack, min(
+                    min(_ShoreUndersideTex.Load(int3(clamp(coord + int2( 1, 0), int2(0, 0), maxCoord), 0)).x,
+                        _ShoreUndersideTex.Load(int3(clamp(coord + int2(-1, 0), int2(0, 0), maxCoord), 0)).x),
+                    min(_ShoreUndersideTex.Load(int3(clamp(coord + int2(0,  1), int2(0, 0), maxCoord), 0)).x,
+                        _ShoreUndersideTex.Load(int3(clamp(coord + int2(0, -1), int2(0, 0), maxCoord), 0)).x)));
+                if (hBackMin < 5000.0f && worldY >= hBackMin - 0.05f)
+                    discard;
+
+                float depth01 = saturate((_ShoreCaptureBounds.w - worldY) * _ShoreCaptureDepthRange.y);
+                #if UNITY_REVERSED_Z
+                    outDepth = 1.0f - depth01;
+                #else
+                    outDepth = depth01;
+                #endif
+                return float4(worldY, 0.0f, 0.0f, 1.0f);
+            }
+            ENDHLSL
+        }
     }
 
     FallBack Off

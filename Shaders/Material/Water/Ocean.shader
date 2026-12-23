@@ -1273,16 +1273,18 @@ Shader "VividRP/Material/Water/Ocean"
                 float distanceM = history.a / max(history.g, 0.005f);
                 float2 source = xz - outflow * min(distanceM, 3.0f);
                 OceanFoamPatch mobile;
-                float lifted = OceanHistoryLace(source, dx, dy, smoothstep(0.005f, 0.145f, history.g), 0.0f, 0.0f.xx, mobile);
-                if (0.85f * lifted > 0.62f * residue || (residue == 0.0f && mobile.opacity > layer.opacity))
+                float liftedDensity = smoothstep(0.015f, 0.38f, history.g);
+                float liftedBreakup = lerp(0.32f, 0.08f, liftedDensity);
+                float lifted = OceanHistoryLace(source, dx, dy, liftedDensity, liftedBreakup, 0.0f.xx, mobile);
+                if (0.72f * lifted > 0.62f * residue || (residue == 0.0f && mobile.opacity > layer.opacity))
                 {
                     layer = mobile;
-                    layer.opacity *= 0.85f;
+                    layer.opacity *= 0.72f;
                 }
                 float edge = min(min(uv.x, uv.y), min(1.0f - uv.x, 1.0f - uv.y));
                 float fade = smoothstep(0.0f, 0.06f, edge);
                 layer.opacity *= fade;
-                return fade * max(0.62f * residue, 0.85f * lifted);
+                return fade * max(0.62f * residue, 0.72f * lifted);
             }
 
             // Vertical component of downhill gravity is g * sin(theta)^2. Express
@@ -1560,9 +1562,12 @@ Shader "VividRP/Material/Water/Ocean"
                     wash.slope = downhill * (0.11f - 0.23f * lip) + slope * smoothstep(0.0f, 0.045f, depth);
                 }
 
-                // Leave a scalloped strip of transparent water ahead of the bubbles.
-                float lead = lerp(0.024f, 0.095f, sheet.a) * smoothstep(0.012f, 0.34f, advance);
+                // Leave a scalloped strip of transparent water ahead of the bubbles, and wait for
+                // the arriving crest bore so fresh swash foam rides up WITH the advancing water
+                // instead of popping in prematurely at the sand-water contact line.
+                float lead = lerp(0.024f, 0.095f, sheet.a) * lerp(0.55f, 1.0f, smoothstep(0.012f, 0.34f, advance));
                 float foamMask = smoothstep(lead, lead + 0.058f, depth);
+                float crestArrival = smoothstep(-0.025f, 0.045f, age);
                 float drainage = smoothstep(0.115f, turnAge + duration * (0.37f + 0.43f * hold), age);
                 float field = 0.18f * sheet.a + 0.18f * sheet.g + 0.26f * pores.a
                     + 0.41f * pores.g + 0.35f * pores.b + 0.09f * hold;
@@ -1570,7 +1575,7 @@ Shader "VividRP/Material/Water/Ocean"
                 float cutoff = 0.445f + (0.37f - 0.16f * hold - 0.10f * gathered) * drainage
                     + 0.055f * (1.0f - foamMask);
                 float lace = smoothstep(cutoff, cutoff + 0.14f, field);
-                float body = saturate(_ShoreSurfIntensity * 1.24f) * strength * supply * foamMask;
+                float body = saturate(_ShoreSurfIntensity * 1.24f) * strength * supply * foamMask * crestArrival;
                 float thinning = 1.0f - 0.55f * drainage;
                 float drainFade = 1.0f - smoothstep(0.48f, 1.0f, localRetreat);
                 float freshFoam = body * lace * thinning * drainFade * 0.90f;
@@ -3210,16 +3215,20 @@ Shader "VividRP/Material/Water/Ocean"
                 // In tracked mode distance shapes the footprint without sustaining foam.
                 // The incoming front wraps through age zero into one decaying wash.
                 float age = roller.breakerAge;
-                float incoming = smoothstep(0.865f, 1.0f, age);
+                float incoming = smoothstep(0.90f, 1.0f, age);
                 float drain = (1.0f - smoothstep(0.0f, 0.40f, age)) * exp2(-2.35f * age);
                 float front = incoming + drain;
                 float runup = smoothstep(-0.19f, 0.19f, liveHeight);
                 // Reserve the beach phase for sand. A rock only breaks the
                 // incoming wave at contact, even at the edge of the history.
                 float wall = max(roller.reefContact.x, OceanReefFoamWeight(trueDepth, shoreHorizDist));
-                float beachPulse = front * lerp(0.41f, 1.0f, runup);
-                float froth = 0.36f * baseMask + impactCollar + 0.26f * roller.swashRunup
-                    + 0.46f * roller.breakingEnergy * _ShoalingSurfBoost + organicWarp * 0.4f;
+                float beachPulse = front * lerp(0.24f, 1.0f, runup);
+                // On sandy beaches, build froth across the approaching shoaling bore rather than
+                // adding the cliff-only impactCollar right at shoreHorizDist = 0, so white foam
+                // rolls in from the water surface and washes smoothly up onto the sand.
+                float beachSurfBand = smoothstep(0.0f, 0.65f, shoreHorizDist) * (1.0f - smoothstep(1.35f, 4.0f, shoreHorizDist));
+                float froth = 0.36f * baseMask + 0.22f * beachSurfBand * lerp(0.35f, 1.0f, windward01)
+                    + 0.26f * roller.swashRunup + 0.46f * roller.breakingEnergy * _ShoalingSurfBoost + organicWarp * 0.4f;
 
                 // The breaker reaches offshore pixels first. Estimate its age at the
                 // beach using the shallow-water wavelength compression (about 1.5x).

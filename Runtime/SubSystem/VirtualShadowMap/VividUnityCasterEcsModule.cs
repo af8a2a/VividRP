@@ -818,6 +818,38 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
         }
 
+        internal static void NotifyTerrainCasterStateChanged(Terrain terrain)
+        {
+            VividUnityCasterEcsModule instance = s_Instance;
+            if (instance == null || instance.m_IsDisposed || terrain == null)
+                return;
+
+            instance.RefreshSingleTerrainCaster(terrain);
+        }
+
+        private void RefreshSingleTerrainCaster(Terrain terrain)
+        {
+            EntityId entityId = terrain.GetEntityId();
+            if (entityId.Equals(EntityId.None))
+                return;
+
+            if (!VirtualShadowMapUnityCasterCompatibility.IsActiveSceneTerrainCaster(terrain))
+            {
+                if (RemoveTrackedTerrain(entityId))
+                {
+                    m_World?.DestroyEntityByUnityId(entityId, SceneDomainMask.UnityCaster);
+                    m_ValidationDirty = true;
+                }
+                return;
+            }
+
+            if (UpsertTrackedTerrain(entityId, terrain))
+            {
+                m_DirtyCompatibilityIds.Add(entityId);
+                m_ValidationDirty = true;
+            }
+        }
+
         private void OnTerrainHeightmapChanged(Terrain terrain, RectInt heightRegion, bool synched)
         {
             if (m_IsDisposed || !VirtualShadowMapUnityCasterCompatibility.IsActiveSceneTerrainCaster(terrain))
@@ -1420,6 +1452,7 @@ namespace VividRP.Runtime.VirtualShadowMap
                         bool hasTreesOrDetails = td != null
                             && VirtualShadowMapUnityCasterCompatibility.HasTerrainTreesOrDetails(td);
                         bool canChunkIndirect = td != null
+                            && terrain.drawHeightmap
                             && td.heightmapTexture != null
                             && td.heightmapResolution >= 2
                             && !(terrain.drawTreesAndFoliage && hasTreesOrDetails);

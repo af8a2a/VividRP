@@ -1682,16 +1682,25 @@ namespace VividRP.Runtime.GPUDriven
             IGPUDrivenTextureBackend textureBackend
         )
         {
-            uint terrainRevision = ComputeTerrainMaterialRevision(terrainData);
+            Texture2D liveControl0 = null;
+            Texture2D liveControl1 = null;
+            uint liveAlphamapRevision = 0u;
+            bool hasLiveAlphamap = terrain != null
+                && terrain.TryGetLiveAlphamapOverride(
+                    out liveControl0,
+                    out liveControl1,
+                    out liveAlphamapRevision);
+            uint terrainRevision = ComputeTerrainMaterialRevision(terrainData, hasLiveAlphamap, liveAlphamapRevision);
             uint terrainRVTRecordIndex = 0u;
-            bool usesTerrainRVT = terrainData != null
+            bool usesTerrainRVT = !hasLiveAlphamap
+                                  && terrainData != null
                                   && textureBackend is IGPUDrivenTerrainRuntimeVirtualTextureBackend terrainRVTBackend
                                   && terrainRVTBackend.TryGetOrCreateTerrainRuntimeVirtualTexture(
                                       terrain,
                                       terrainData,
                                       terrainRevision,
                                       out terrainRVTRecordIndex);
-            EntityId objectId = usesTerrainRVT && terrain != null
+            EntityId objectId = (usesTerrainRVT || hasLiveAlphamap) && terrain != null
                 ? terrain.GetEntityId()
                 : terrainData != null
                     ? terrainData.GetEntityId()
@@ -1702,7 +1711,8 @@ namespace VividRP.Runtime.GPUDriven
             }
 
             if (terrainData != null
-                && m_MaterialMetadataByObjectId.TryGetValue(objectId, out MaterialMetadata metadata))
+                && m_MaterialMetadataByObjectId.TryGetValue(objectId, out MaterialMetadata metadata)
+                && metadata.Revision == terrainRevision)
             {
                 materialIndex = metadata.MaterialIndex;
                 m_MaterialIndexByObjectId.Add(objectId, materialIndex);
@@ -1715,7 +1725,8 @@ namespace VividRP.Runtime.GPUDriven
             {
                 int supportedLayerCount = terrainData.SupportedSurfaceLayerCount;
                 VividVirtualTextureAsset compositeVirtualTexture = terrainData.CompositeVirtualTexture;
-                bool usesComposite = supportedLayerCount > 1
+                bool usesComposite = !hasLiveAlphamap
+                                     && supportedLayerCount > 1
                                      && compositeVirtualTexture != null
                                      && textureBackend.CanUseStreamedVirtualTexture(compositeVirtualTexture);
                 if (usesComposite)
@@ -1751,7 +1762,8 @@ namespace VividRP.Runtime.GPUDriven
                                 layer.MaskMapTexture,
                                 layer.MaskMapTexture != null
                                     ? GPUDrivenMaterialMaskMode.PackedMetallicOcclusionSmoothness
-                                    : GPUDrivenMaterialMaskMode.None)
+                                    : GPUDrivenMaterialMaskMode.None,
+                                allowRuntimeTextureProducer: hasLiveAlphamap)
                         );
                         if (usesLayerBlend)
                         {
@@ -1764,13 +1776,13 @@ namespace VividRP.Runtime.GPUDriven
 
                     if (usesLayerBlend)
                     {
-                        uint controlBindingIndex0 = AppendTerrainControlBinding(
-                            sceneData,
-                            textureBackend,
-                            terrainData,
-                            0);
+                        uint controlBindingIndex0 = hasLiveAlphamap
+                            ? AppendLiveTerrainControlBinding(sceneData, textureBackend, liveControl0, liveAlphamapRevision)
+                            : AppendTerrainControlBinding(sceneData, textureBackend, terrainData, 0);
                         uint controlBindingIndex1 = supportedLayerCount > 4
-                            ? AppendTerrainControlBinding(sceneData, textureBackend, terrainData, 1)
+                            ? (hasLiveAlphamap
+                                ? AppendLiveTerrainControlBinding(sceneData, textureBackend, liveControl1, liveAlphamapRevision)
+                                : AppendTerrainControlBinding(sceneData, textureBackend, terrainData, 1))
                             : VividSurfaceBindingData.InvalidResource;
                         terrainMaterialIndex = (uint) sceneData.TerrainMaterialCount;
                         sceneData.MutableTerrainMaterials.Add(new VividTerrainMaterialData
@@ -1796,7 +1808,35 @@ namespace VividRP.Runtime.GPUDriven
                 sceneData.MutableSurfaceBindings.Add(textureBackend.CreateSurfaceBinding(surfaceTextures));
             }
 
-            materialIndex = sceneData.AddLegacyMaterial(materialData);
+            bool usesSpecialTerrainResolve = (materialData.MaterialFlags
+                & (VividMaterialFlags.Terrain
+                    | VividMaterialFlags.TerrainRuntimeVirtualTexture)) != 0;
+            if (!usesSpecialTerrainResolve
+                && surfaceBindingIndex < (uint) sceneData.SurfaceBindingCount)
+            {
+                uint parameterLaneAddress = (uint) sceneData.MaterialParameterLaneCount;
+                uint resourceBindingAddress = (uint) sceneData.MaterialResourceCount;
+                GPUDrivenCompiledMaterialInstance compiledMaterial =
+                    GPUDrivenMaterialCompiler.CompileStandardSingleSlab(
+                        materialData,
+                        parameterLaneAddress,
+                        resourceBindingAddress,
+                        surfaceBindingIndex);
+                sceneData.MutableMaterialParameterLanes.AddRange(
+                    compiledMaterial.ParameterLanes);
+                AppendGenericMaterialResources(
+                    sceneData,
+                    compiledMaterial,
+                    materialData,
+                    sceneData.SurfaceBindings[(int) surfaceBindingIndex]);
+                materialIndex = sceneData.AddMaterial(
+                    compiledMaterial.LegacyMaterialData,
+                    compiledMaterial.RuntimeHeader);
+            }
+            else
+            {
+                materialIndex = sceneData.AddLegacyMaterial(materialData);
+            }
             m_MaterialIndexByObjectId.Add(objectId, materialIndex);
             if (terrainData != null)
             {
@@ -1808,7 +1848,10 @@ namespace VividRP.Runtime.GPUDriven
             return materialIndex;
         }
 
-        private static uint ComputeTerrainMaterialRevision(VividTerrainData terrainData)
+        private static uint ComputeTerrainMaterialRevision(
+            VividTerrainData terrainData,
+            bool hasLiveAlphamap = false,
+            uint liveAlphamapRevision = 0u)
         {
             if (terrainData == null)
             {
@@ -1818,6 +1861,8 @@ namespace VividRP.Runtime.GPUDriven
             unchecked
             {
                 uint hash = 2166136261u;
+                hash = (hash ^ (hasLiveAlphamap ? 1u : 0u)) * 16777619u;
+                hash = (hash ^ liveAlphamapRevision) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Layers.Count) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Size.GetHashCode()) * 16777619u;
                 hash = (hash ^ GetObjectRevisionId(terrainData.SourceMaterial)) * 16777619u;
@@ -2769,6 +2814,30 @@ namespace VividRP.Runtime.GPUDriven
                 layer.TileSize,
                 layer.TileOffset);
             return new float4(tilingOffset.x, tilingOffset.y, tilingOffset.z, tilingOffset.w);
+        }
+
+        private static uint AppendLiveTerrainControlBinding(
+            VividGPUDrivenSceneData sceneData,
+            IGPUDrivenTextureBackend textureBackend,
+            Texture2D liveControlMap,
+            uint liveRevision)
+        {
+            if (liveControlMap == null)
+            {
+                return VividSurfaceBindingData.InvalidResource;
+            }
+
+            return AppendSurfaceBinding(
+                sceneData,
+                textureBackend,
+                new GPUDrivenSurfaceTextureSet(
+                    streamedVirtualTexture: null,
+                    baseColor: null,
+                    normal: null,
+                    mask: liveControlMap,
+                    maskMode: GPUDrivenMaterialMaskMode.PackedMetallicOcclusionSmoothness,
+                    allowRuntimeTextureProducer: true,
+                    runtimeContentRevision: liveRevision));
         }
 
         private static uint AppendTerrainControlBinding(

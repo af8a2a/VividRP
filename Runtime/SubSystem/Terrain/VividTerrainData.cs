@@ -190,18 +190,23 @@ namespace VividRP.Runtime
         [SerializeField]
         private VividMeshletCollectionAsset m_MeshletCollection;
 
+        [SerializeField, HideInInspector]
+        private ulong m_ContentHash;
+
         public VividTerrainChunkData(
             Vector2Int coordinate,
             Vector2Int heightmapSampleMin,
             Vector2Int heightmapSampleMax,
             Bounds localBounds,
-            VividMeshletCollectionAsset meshletCollection)
+            VividMeshletCollectionAsset meshletCollection,
+            ulong contentHash = 0UL)
         {
             m_Coordinate = coordinate;
             m_HeightmapSampleMin = heightmapSampleMin;
             m_HeightmapSampleMax = heightmapSampleMax;
             m_LocalBounds = localBounds;
             m_MeshletCollection = meshletCollection;
+            m_ContentHash = contentHash;
         }
 
         public Vector2Int Coordinate => m_Coordinate;
@@ -213,6 +218,8 @@ namespace VividRP.Runtime
         public Bounds LocalBounds => m_LocalBounds;
 
         public VividMeshletCollectionAsset MeshletCollection => m_MeshletCollection;
+
+        public ulong ContentHash => m_ContentHash;
 
         public bool HasGeometry => m_MeshletCollection != null;
 
@@ -241,6 +248,12 @@ namespace VividRP.Runtime
 
         [SerializeField, HideInInspector]
         private string m_SourceTerrainDataName = string.Empty;
+
+        [SerializeField, HideInInspector]
+        private string m_GeometryContentHash = string.Empty;
+
+        [SerializeField, HideInInspector]
+        private string m_SurfaceContentHash = string.Empty;
 
         [SerializeField]
         private int m_SourceHeightmapResolution;
@@ -283,6 +296,13 @@ namespace VividRP.Runtime
         public string SourceTerrainDataGUID => m_SourceTerrainDataGUID;
 
         public string SourceTerrainDataName => m_SourceTerrainDataName;
+
+        public string GeometryContentHash => m_GeometryContentHash ?? string.Empty;
+
+        public string SurfaceContentHash => m_SurfaceContentHash ?? string.Empty;
+
+        public bool HasContentHashes => !string.IsNullOrEmpty(m_GeometryContentHash)
+                                        && !string.IsNullOrEmpty(m_SurfaceContentHash);
 
         public int SourceHeightmapResolution => m_SourceHeightmapResolution;
 
@@ -522,6 +542,56 @@ namespace VividRP.Runtime
             m_CompositeVirtualTexture = null;
             m_NormalizedHeightTexture = normalizedHeightTexture;
             m_Chunks = chunks ?? Array.Empty<VividTerrainChunkData>();
+            m_GeometryContentHash = string.Empty;
+            m_SurfaceContentHash = string.Empty;
+        }
+
+        internal void SetContentHashes(string geometryContentHash, string surfaceContentHash)
+        {
+            m_GeometryContentHash = geometryContentHash ?? string.Empty;
+            m_SurfaceContentHash = surfaceContentHash ?? string.Empty;
+        }
+
+        internal void UpdateGeometryData(
+            string sourceTerrainDataGUID,
+            string sourceTerrainDataName,
+            int sourceHeightmapResolution,
+            Vector3 size,
+            Bounds localBounds,
+            Vector2Int chunkGridSize,
+            VividTerrainBakeSettings bakeSettings,
+            VividTerrainChunkData[] chunks,
+            Texture2D normalizedHeightTexture,
+            string geometryContentHash)
+        {
+            m_BakeVersion = CurrentBakeVersion;
+            m_SourceTerrainDataGUID = sourceTerrainDataGUID ?? string.Empty;
+            m_SourceTerrainDataName = sourceTerrainDataName ?? string.Empty;
+            m_SourceHeightmapResolution = sourceHeightmapResolution;
+            m_Size = size;
+            m_LocalBounds = localBounds;
+            m_ChunkGridSize = chunkGridSize;
+            m_BakeSettings = bakeSettings;
+            m_Chunks = chunks ?? Array.Empty<VividTerrainChunkData>();
+            m_NormalizedHeightTexture = normalizedHeightTexture;
+            m_GeometryContentHash = geometryContentHash ?? string.Empty;
+        }
+
+        internal void UpdateSurfaceData(
+            Material sourceMaterial,
+            VividTerrainLayerData[] layers,
+            Texture2D[] controlMaps,
+            VividVirtualTextureAsset[] layerVirtualTextures,
+            VividVirtualTextureAsset[] controlVirtualTextures,
+            VividVirtualTextureAsset compositeVirtualTexture,
+            string surfaceContentHash)
+        {
+            m_SourceMaterial = sourceMaterial;
+            m_Layers = layers ?? Array.Empty<VividTerrainLayerData>();
+            m_ControlMaps = controlMaps ?? Array.Empty<Texture2D>();
+            SetStreamedVirtualTextures(layerVirtualTextures, controlVirtualTextures);
+            m_CompositeVirtualTexture = compositeVirtualTexture;
+            m_SurfaceContentHash = surfaceContentHash ?? string.Empty;
         }
 
         internal void SetStreamedVirtualTextures(

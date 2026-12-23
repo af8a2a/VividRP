@@ -975,9 +975,14 @@ void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
 
     float cosAttack = dot(-faceNormal, windDir);
     float beachExposure = lerp(0.32, 1.0, smoothstep(-0.42, 0.62, cosAttack));
-    float rollerEnv = breakerAmp * clamp(waveScale, 0.45, 1.25) * beachExposure * saturate(coastalRefr);
-    float beachWaveY = (sin(phi1) + 0.24 * sin(2.0 * phi1 - 0.44)) * 0.78 * rollerEnv * smoothstep(0.0, 0.85, shoreDist + 0.45);
-    float swashSurge = pow(saturate(sin(phi1) * 0.5 + 0.5), 1.55) * exp(-shoreDist * 0.65) * rollerEnv * 1.15;
+    float waveScaleClamp = clamp(waveScale, 0.45, 1.25);
+    float rollerEnv = breakerAmp * waveScaleClamp * beachExposure * saturate(coastalRefr);
+    // Match VividEvaluateCoastalShoalingWaves: primary shoaling wave collapses near shoreDist=0
+    // and only the bounded run-up bore reaches the dry sand line, preventing early pre-wave wetting.
+    float collapseAtten = smoothstep(0.45, 2.85, shoreDist);
+    float beachWaveY = (sin(phi1) + 0.24 * sin(2.0 * phi1 - 0.44)) * 0.78 * rollerEnv * collapseAtten;
+    float swashSurge = pow(saturate(sin(phi1) * 0.5 + 0.5), 1.65) * exp(-shoreDist * 0.72)
+        * min(breakerAmp * waveScaleClamp * 0.55, 0.22) * beachExposure * saturate(coastalRefr);
 
     float waterY = dispY + sweH + beachWaveY + swashSurge;
     float wet = smoothstep(-0.015, 0.065, waterY - hBed);
@@ -996,8 +1001,10 @@ void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
     float halfLife = max(_SWCoastalFoamParams1.y * lerp(0.60, 1.35, hold), 0.01);
     float stranded = max(0.0, residue - 0.035 * drained) * exp2(-stepTime / halfLife);
 
-    // Returning wave lifts stranded foam into mobile backwash (G/A); settling crest deposits new lacy line (R)
-    float incoming = smoothstep(0.58, 0.89, age) + (1.0 - smoothstep(0.065, 0.115, age));
+    // Arriving wave crest washes off old stranded residue and entrains a modest fraction into
+    // mobile backwash (G/A); gate strictly on actual crest arrival so trough fluctuations never
+    // pop bright mobile foam at the sand-water boundary ahead of the incoming wave.
+    float incoming = smoothstep(0.93, 1.0, age) + (1.0 - smoothstep(0.08, 0.16, age));
     float lift = incoming * (4.5 * max(0.0, wet - old.b) + 5.0 * wet * stepTime);
     float pickup = stranded * (1.0 - exp2(-lift));
     stranded -= pickup;
@@ -1018,7 +1025,7 @@ void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
     float2 upstream = SamplePrevCoastalFoam(worldXZ - travelXZ, hasHistory).ga;
     float survive = exp2(-stepTime * lerp(1.12, 0.72, wet));
     float returning = upstream.x * survive;
-    float mobile = returning + pickup + sweBreaking * 0.25 * stepTime + sweWakeFoam * 0.35 * stepTime;
+    float mobile = returning + pickup * 0.45 + sweBreaking * 0.25 * stepTime + sweWakeFoam * 0.35 * stepTime;
     float travelMom = (upstream.y + upstream.x * distStep) * survive;
     float2 lifted = float2(saturate(mobile), travelMom / max(1.0, mobile));
 

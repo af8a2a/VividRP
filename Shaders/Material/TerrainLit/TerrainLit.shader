@@ -101,6 +101,7 @@ Shader "VividRP/Terrain/TerrainLit"
             HLSLPROGRAM
                 #pragma target 4.5
                 #pragma use_dxc
+                #pragma require randomwrite
                 #pragma multi_compile_instancing
                 #pragma instancing_options assumeuniformscaling nomatrices nolightprobe nolightmap renderinglayer
                 #pragma multi_compile _ LIGHTMAP_ON
@@ -116,6 +117,7 @@ Shader "VividRP/Terrain/TerrainLit"
                 #pragma vertex Vert
                 #pragma fragment FragGBuffer
 
+                #define VIVID_TERRAIN_PASS_GBUFFER 1
                 #include "Packages/com.vivid.render-pipelines/Shaders/Material/TerrainLit/TerrainLitPass.hlsl"
             ENDHLSL
         }
@@ -133,6 +135,7 @@ Shader "VividRP/Terrain/TerrainLit"
             HLSLPROGRAM
                 #pragma target 4.5
                 #pragma use_dxc
+                #pragma require randomwrite
                 #pragma multi_compile_instancing
                 #pragma instancing_options assumeuniformscaling nomatrices nolightprobe nolightmap renderinglayer
                 #pragma multi_compile _ LIGHTMAP_ON
@@ -148,6 +151,7 @@ Shader "VividRP/Terrain/TerrainLit"
                 #pragma vertex Vert
                 #pragma fragment FragGBuffer
 
+                #define VIVID_TERRAIN_PASS_GBUFFER 1
                 #define VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER 1
                 #include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/Bindless.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Material/TerrainLit/TerrainLitPass.hlsl"

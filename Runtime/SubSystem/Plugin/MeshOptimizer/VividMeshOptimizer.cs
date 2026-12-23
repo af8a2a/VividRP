@@ -173,11 +173,12 @@ namespace VividRP.Runtime
             // Sloppy ignores attributes. Never silently bypass an appearance constraint.
             if ((useNormals || useUV) && simplifyMode == SimplifyMode.Sloppy)
                 throw new ArgumentException("Sloppy simplification does not support attribute weights.", nameof(simplifyMode));
-            using var localVertices = new NativeList<ClusterVertex>(Allocator.Temp);
-            using var vertexRemap = new NativeHashMap<uint, uint>(128, Allocator.Temp);
-            using var localLocks = new NativeList<byte>(Allocator.Temp);
-            using var localVerticesGlobalIndices = new NativeList<uint>(Allocator.Temp);
-            using var localIndices = new NativeList<uint>(Allocator.Temp);
+            Allocator scratchAllocator = allocator == Allocator.Persistent ? Allocator.Persistent : Allocator.Temp;
+            using var localVertices = new NativeList<ClusterVertex>(scratchAllocator);
+            using var vertexRemap = new NativeHashMap<uint, uint>(128, scratchAllocator);
+            using var localLocks = new NativeList<byte>(scratchAllocator);
+            using var localVerticesGlobalIndices = new NativeList<uint>(scratchAllocator);
+            using var localIndices = new NativeList<uint>(scratchAllocator);
 
             byte* pVertexPositionsBytes = (byte*) vertexLayout.Vertices.GetUnsafeReadOnlyPtr() + vertexLayout.PositionOffset;
             byte* normals = useNormals ? (byte*) vertexLayout.Normals.GetUnsafeReadOnlyPtr() + vertexLayout.NormalOffset : null;
@@ -214,7 +215,7 @@ namespace VividRP.Runtime
             }
 
             int targetIndexCount = (localIndices.Length / 3 / 2) * 3;
-            using var simplifiedIndices = new NativeArray<uint>(localIndices.Length, Allocator.Temp);
+            using var simplifiedIndices = new NativeArray<uint>(localIndices.Length, scratchAllocator);
             float resultErrorValue = 0.0f;
 
             uint* pDestination = (uint*) simplifiedIndices.GetUnsafePtr();
@@ -271,7 +272,7 @@ namespace VividRP.Runtime
                 resultErrorValue = 0.0f;
             }
 
-            using var globalIndices = new NativeList<uint>(localIndices.Length, Allocator.Temp);
+            using var globalIndices = new NativeList<uint>(localIndices.Length, scratchAllocator);
             NativeArray<uint> resultIndices = simplifiedIndexCount > 0
                 ? simplifiedIndices.GetSubArray(0, simplifiedIndexCount)
                 : localIndices.AsArray();
@@ -307,7 +308,8 @@ namespace VividRP.Runtime
             Assert.IsTrue(items.Length == sortPositions.Length);
 
             int itemsCount = items.Length;
-            var remap = new NativeArray<uint>(itemsCount, Allocator.Temp);
+            Allocator scratchAllocator = allocator == Allocator.Persistent ? Allocator.Persistent : Allocator.Temp;
+            var remap = new NativeArray<uint>(itemsCount, scratchAllocator);
             meshopt_spatialSortRemap(
                 (uint*) remap.GetUnsafePtr(),
                 (float*) sortPositions.GetUnsafeReadOnlyPtr(),

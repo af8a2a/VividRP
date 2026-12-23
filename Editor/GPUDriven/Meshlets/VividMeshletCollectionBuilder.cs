@@ -15,6 +15,469 @@ namespace VividRP.Editor.GPUDriven.Meshlets
 {
     internal static partial class VividMeshletCollectionBuilder
     {
+        internal readonly struct RawMeshInput
+        {
+            public RawMeshInput(
+                string sourceMeshName,
+                Vector3[] positions,
+                Vector3[] normals,
+                Vector4[] tangents,
+                Vector2[] uvs,
+                uint[] indices,
+                Bounds bounds)
+            {
+                SourceMeshName = sourceMeshName ?? string.Empty;
+                Positions = positions;
+                Normals = normals;
+                Tangents = tangents;
+                UVs = uvs;
+                Indices = indices;
+                Bounds = bounds;
+            }
+
+            public string SourceMeshName { get; }
+
+            public Vector3[] Positions { get; }
+
+            public Vector3[] Normals { get; }
+
+            public Vector4[] Tangents { get; }
+
+            public Vector2[] UVs { get; }
+
+            public uint[] Indices { get; }
+
+            public Bounds Bounds { get; }
+        }
+
+        internal sealed class BuiltPayload
+        {
+            public string SourceMeshGUID;
+            public long SourceMeshLocalFileID;
+            public string SourceMeshName;
+            public int SourceSubmeshIndex;
+            public Bounds Bounds;
+            public int LeafMeshletCount;
+            public int MeshLODLevelCount;
+            public int[] MeshLODLevelNodeCounts;
+            public VividMeshLODNodePacked[] MeshLODNodes;
+            public VividMeshLODGroup[] MeshLODGroups;
+            public VividMeshlet[] Meshlets;
+            public VividMeshletVertex[] VertexBuffer;
+            public byte[] IndexBuffer;
+            public VividMeshletVertexAux[] VertexAuxBuffer;
+        }
+
+        internal static void ApplyBuiltPayload(
+            VividMeshletCollectionAsset meshletCollection,
+            BuiltPayload payload)
+        {
+            if (meshletCollection == null)
+            {
+                throw new ArgumentNullException(nameof(meshletCollection));
+            }
+
+            if (payload == null)
+            {
+                throw new ArgumentNullException(nameof(payload));
+            }
+
+            meshletCollection.SourceMeshGUID = payload.SourceMeshGUID ?? string.Empty;
+            meshletCollection.SourceMeshLocalFileID = payload.SourceMeshLocalFileID;
+            meshletCollection.SourceMeshName = payload.SourceMeshName ?? string.Empty;
+            meshletCollection.SourceSubmeshIndex = payload.SourceSubmeshIndex;
+            meshletCollection.Bounds = payload.Bounds;
+            meshletCollection.LeafMeshletCount = payload.LeafMeshletCount;
+            meshletCollection.MeshLODLevelCount = payload.MeshLODLevelCount;
+            meshletCollection.SetMeshData(
+                payload.MeshLODLevelNodeCounts,
+                payload.MeshLODNodes,
+                payload.MeshLODGroups,
+                payload.Meshlets,
+                payload.VertexBuffer,
+                payload.IndexBuffer,
+                payload.VertexAuxBuffer);
+            meshletCollection.MarkChanged();
+        }
+
+        /// <summary>
+        /// Thread-safe meshlet LOD builder operating purely on raw CPU arrays (no Unity Mesh or JobHandle.Schedule),
+        /// suitable for background worker threads.
+        /// </summary>
+        internal static unsafe BuiltPayload BuildFromRawData(
+            in RawMeshInput input,
+            in Parameters parameters)
+        {
+            if (input.Positions == null || input.Positions.Length == 0)
+            {
+                throw new ArgumentException("Raw mesh input requires at least one vertex.", nameof(input));
+            }
+
+            if (input.Indices == null || input.Indices.Length == 0)
+            {
+                throw new ArgumentException("Raw mesh input requires at least one index.", nameof(input));
+            }
+
+            if (!math.isfinite(parameters.NormalWeight) || parameters.NormalWeight < 0f
+                || !math.isfinite(parameters.UVWeight) || parameters.UVWeight < 0f)
+            {
+                throw new ArgumentOutOfRangeException(nameof(parameters), "Attribute weights must be finite and nonnegative.");
+            }
+
+            const Allocator allocator = Allocator.Persistent;
+            int vertexCount = input.Positions.Length;
+            int indexCountTotal = input.Indices.Length;
+
+            using var quantizedPositions = new NativeArray<float>(vertexCount * 3, allocator);
+            float3* quantizedPositionPtr = (float3*) quantizedPositions.GetUnsafePtr();
+            for (int i = 0; i < vertexCount; i++)
+            {
+                Vector3 pos = input.Positions[i];
+                quantizedPositionPtr[i] = VividMeshletVertexPacking.QuantizePosition(new float3(pos.x, pos.y, pos.z));
+            }
+
+            bool hasNormals = input.Normals != null && input.Normals.Length == vertexCount;
+            using var normalData = hasNormals
+                ? new NativeArray<float>(vertexCount * 3, allocator)
+                : default;
+            if (hasNormals)
+            {
+                float3* dstNormal = (float3*) normalData.GetUnsafePtr();
+                for (int i = 0; i < vertexCount; i++)
+                {
+                    Vector3 n = input.Normals[i];
+                    dstNormal[i] = new float3(n.x, n.y, n.z);
+                }
+            }
+
+            bool hasTangents = input.Tangents != null && input.Tangents.Length == vertexCount;
+            using var tangentData = hasTangents
+                ? new NativeArray<float>(vertexCount * 4, allocator)
+                : default;
+            if (hasTangents)
+            {
+                float4* dstTangent = (float4*) tangentData.GetUnsafePtr();
+                for (int i = 0; i < vertexCount; i++)
+                {
+                    Vector4 t = input.Tangents[i];
+                    dstTangent[i] = new float4(t.x, t.y, t.z, t.w);
+                }
+            }
+
+            bool hasUVs = input.UVs != null && input.UVs.Length == vertexCount;
+            using var uvData = hasUVs
+                ? new NativeArray<float>(vertexCount * 2, allocator)
+                : default;
+            if (hasUVs)
+            {
+                float2* dstUV = (float2*) uvData.GetUnsafePtr();
+                for (int i = 0; i < vertexCount; i++)
+                {
+                    Vector2 uv = input.UVs[i];
+                    dstUV[i] = new float2(uv.x, uv.y);
+                }
+            }
+
+            using var allIndexData = new NativeArray<uint>(indexCountTotal, allocator);
+            fixed (uint* srcIdx = input.Indices)
+            {
+                UnsafeUtility.MemCpy(allIndexData.GetUnsafePtr(), srcIdx, (long) indexCountTotal * sizeof(uint));
+            }
+
+            NativeArray<uint> workingIndices = allIndexData;
+            bool ownsWorkingIndices = false;
+            var meshLODLevels = new NativeList<MeshLODNodeLevel>(allocator);
+
+            try
+            {
+                if (parameters.OptimizeVertexCache)
+                {
+                    workingIndices = VividMeshOptimizer.OptimizeVertexCache(allocator, allIndexData, (uint) vertexCount);
+                    ownsWorkingIndices = true;
+                }
+
+                const uint positionOffset = 0u;
+                const uint positionStride = 12u;
+                uint normalOffset = hasNormals ? 0u : uint.MaxValue;
+                uint normalStride = hasNormals ? 12u : 0u;
+                uint tangentOffset = hasTangents ? 0u : uint.MaxValue;
+                uint tangentStride = hasTangents ? 16u : 0u;
+                uint uvOffset = hasUVs ? 0u : uint.MaxValue;
+                uint uvStride = hasUVs ? 8u : 0u;
+
+                VividMeshOptimizer.MeshletGenerationParams generationParams = VividMeshletCollectionAsset.MeshletGenerationParams;
+                VividMeshOptimizer.MeshletBuildResults mainBuildResults = VividMeshOptimizer.BuildMeshlets(
+                    allocator,
+                    quantizedPositions,
+                    positionOffset,
+                    positionStride,
+                    workingIndices,
+                    generationParams);
+
+                var topLOD = new MeshLODNodeLevel
+                {
+                    Nodes = new NativeArray<MeshLODNode>(mainBuildResults.Meshlets.Length, allocator),
+                    MeshletsNodeLists = new NativeArray<MeshLODNodeLevel.MeshletNodeList>(1, allocator)
+                    {
+                        [0] = new MeshLODNodeLevel.MeshletNodeList
+                        {
+                            MeshletBuildResults = mainBuildResults,
+                        },
+                    },
+                };
+
+                for (int meshletIndex = 0; meshletIndex < topLOD.Nodes.Length; meshletIndex++)
+                {
+                    meshopt_Meshlet meshlet = mainBuildResults.Meshlets[meshletIndex];
+                    meshopt_Bounds bounds = VividMeshOptimizer.ComputeMeshletBounds(
+                        mainBuildResults,
+                        meshletIndex,
+                        quantizedPositions,
+                        positionOffset,
+                        positionStride);
+
+                    topLOD.TriangleCount += meshlet.TriangleCount;
+                    topLOD.Nodes[meshletIndex] = new MeshLODNode
+                    {
+                        MeshletNodeListIndex = 0,
+                        MeshletIndex = meshletIndex,
+                        ChildGroupIndex = -1,
+                        Error = 0.0f,
+                        Bounds = math.float4(bounds.Center[0], bounds.Center[1], bounds.Center[2], bounds.Radius),
+                    };
+                }
+
+                meshLODLevels.Add(topLOD);
+
+                var vertexLayout = new VividMeshOptimizer.VertexLayout
+                {
+                    Vertices = quantizedPositions,
+                    PositionOffset = positionOffset,
+                    PositionStride = positionStride,
+                    UV = uvData,
+                    UVOffset = uvOffset,
+                    UVStride = uvStride,
+                    Normals = normalData,
+                    NormalOffset = normalOffset,
+                    NormalStride = normalStride,
+                    NormalWeight = parameters.NormalWeight,
+                    UVWeight = ComputeUVWeight(allIndexData, uvData, uvOffset, uvStride, parameters.UVWeight),
+                };
+
+                if (parameters.MaxMeshLODLevelCount == 1)
+                {
+                    FinalizeSingleLODLevel(meshLODLevels, allocator);
+                }
+                else
+                {
+                    BuildLodGraph(
+                        meshLODLevels,
+                        allocator,
+                        vertexLayout,
+                        generationParams,
+                        parameters,
+                        meshData: default,
+                        hasMeshData: false,
+                        allIndexData,
+                        allIndexData,
+                        subMeshIndex: 0);
+                }
+
+                int totalMeshLODNodes = 0;
+                int totalMeshlets = 0;
+                int totalVertices = 0;
+                int totalIndices = 0;
+
+                foreach (MeshLODNodeLevel level in meshLODLevels)
+                {
+                    foreach (NativeList<int> levelGroup in level.Groups)
+                    {
+                        totalMeshLODNodes += levelGroup.Length;
+                        totalMeshlets += levelGroup.Length;
+                        foreach (int nodeIndex in levelGroup)
+                        {
+                            MeshLODNode node = level.Nodes[nodeIndex];
+                            VividMeshOptimizer.MeshletBuildResults meshletBuildResults =
+                                level.MeshletsNodeLists[node.MeshletNodeListIndex].MeshletBuildResults;
+                            meshopt_Meshlet meshlet = meshletBuildResults.Meshlets[node.MeshletIndex];
+                            totalVertices += (int) meshlet.VertexCount;
+                            totalIndices += (int) (meshlet.TriangleCount * 3);
+                        }
+                    }
+                }
+
+                if (totalMeshLODNodes > VividMeshletComputeShaders.MaxMeshLODNodesPerInstance)
+                {
+                    parameters.LogErrorHandler?.Invoke(
+                        $"Mesh LOD node count exceeds the limit: {totalMeshLODNodes}/{VividMeshletComputeShaders.MaxMeshLODNodesPerInstance}.");
+                }
+
+                var meshLODLevelNodeCounts = new int[meshLODLevels.Length];
+                var lodTable = new VividMeshLODGroupTable();
+                lodTable.Nodes.Capacity = totalMeshLODNodes;
+                var meshlets = new VividMeshlet[totalMeshlets];
+                var vertexBuffer = new VividMeshletVertex[totalVertices];
+                var indexBuffer = new byte[totalIndices];
+
+                fixed (VividMeshlet* pDestinationMeshlets = meshlets)
+                fixed (VividMeshletVertex* pDestinationVertices = vertexBuffer)
+                fixed (byte* pIndexBuffer = indexBuffer)
+                {
+                    byte* pPositionData = (byte*) quantizedPositions.GetUnsafeReadOnlyPtr();
+                    byte* pNormalData = hasNormals ? (byte*) normalData.GetUnsafeReadOnlyPtr() : null;
+                    byte* pTangentData = hasTangents ? (byte*) tangentData.GetUnsafeReadOnlyPtr() : null;
+                    byte* pUVData = hasUVs ? (byte*) uvData.GetUnsafeReadOnlyPtr() : null;
+
+                    uint meshletWriteOffset = 0;
+                    uint vertexWriteOffset = 0;
+                    uint indexWriteOffset = 0;
+
+                    for (int levelIndex = 0; levelIndex < meshLODLevels.Length; levelIndex++)
+                    {
+                        MeshLODNodeLevel level = meshLODLevels[levelIndex];
+                        int levelMeshLODNodeCount = 0;
+                        foreach (NativeList<int> group in level.Groups)
+                        {
+                            levelMeshLODNodeCount += group.Length;
+                        }
+
+                        meshLODLevelNodeCounts[levelIndex] = levelMeshLODNodeCount;
+
+                        foreach (NativeList<int> group in level.Groups)
+                        {
+                            for (int index = 0; index < group.Length; index++)
+                            {
+                                int nodeIndex = group[index];
+                                MeshLODNode node = level.Nodes[nodeIndex];
+                                lodTable.Add(VividMeshletMetadataPacking.PackMeshLODNode(
+                                    node.Bounds,
+                                    node.ParentBounds,
+                                    node.ParentError,
+                                    node.Error,
+                                    meshletWriteOffset + (uint) index,
+                                    1u,
+                                    (uint) levelIndex));
+                            }
+
+                            foreach (int nodeIndex in group)
+                            {
+                                MeshLODNode node = level.Nodes[nodeIndex];
+                                MeshLODNodeLevel.MeshletNodeList meshletNodeList = level.MeshletsNodeLists[node.MeshletNodeListIndex];
+                                VividMeshOptimizer.MeshletBuildResults meshletBuildResults = meshletNodeList.MeshletBuildResults;
+                                ref readonly meshopt_Meshlet meshoptMeshlet = ref meshletBuildResults.Meshlets.ElementAtRefReadonly(node.MeshletIndex);
+                                bool hasPositionOverrides = meshletNodeList.PositionOverrides.IsCreated;
+                                meshopt_Bounds meshoptBounds = hasPositionOverrides
+                                    ? VividMeshOptimizer.ComputeMeshletBounds(
+                                        meshletBuildResults,
+                                        node.MeshletIndex,
+                                        meshletNodeList.PositionOverrides)
+                                    : VividMeshOptimizer.ComputeMeshletBounds(
+                                        meshletBuildResults,
+                                        node.MeshletIndex,
+                                        quantizedPositions,
+                                        positionOffset,
+                                        positionStride);
+
+                                pDestinationMeshlets[meshletWriteOffset++] = VividMeshletMetadataPacking.PackMeshlet(
+                                    vertexWriteOffset,
+                                    indexWriteOffset,
+                                    meshoptMeshlet.VertexCount,
+                                    meshoptMeshlet.TriangleCount,
+                                    math.float4(
+                                        meshoptBounds.Center[0],
+                                        meshoptBounds.Center[1],
+                                        meshoptBounds.Center[2],
+                                        meshoptBounds.Radius),
+                                    math.float3(
+                                        meshoptBounds.ConeAxis[0],
+                                        meshoptBounds.ConeAxis[1],
+                                        meshoptBounds.ConeAxis[2]),
+                                    meshoptBounds.ConeCutoff);
+
+                                var writeJob = new WriteVerticesJob
+                                {
+                                    PositionPtr = pPositionData,
+                                    PositionStride = positionStride,
+                                    PositionOffset = positionOffset,
+                                    PositionOverridePtr = hasPositionOverrides
+                                        ? (float3*) meshletNodeList.PositionOverrides.GetUnsafeReadOnlyPtr()
+                                        : null,
+                                    NormalPtr = pNormalData,
+                                    NormalStride = normalStride,
+                                    NormalOffset = normalOffset,
+                                    TangentPtr = pTangentData,
+                                    TangentStride = tangentStride,
+                                    TangentOffset = tangentOffset,
+                                    UVPtr = pUVData,
+                                    UVStride = uvStride,
+                                    UVOffset = uvOffset,
+                                    ColorPtr = null,
+                                    ColorStride = 0u,
+                                    ColorOffset = uint.MaxValue,
+                                    ColorFormat = VertexAttributeFormat.UNorm8,
+                                    ColorDimension = 0,
+                                    UV1Ptr = null,
+                                    UV1Stride = 0u,
+                                    UV1Offset = uint.MaxValue,
+                                    UV1Format = VertexAttributeFormat.Float32,
+                                    UV1Dimension = 0,
+                                    MeshletBuildResults = meshletBuildResults,
+                                    MeshletIndex = node.MeshletIndex,
+                                    DestinationPtr = pDestinationVertices + vertexWriteOffset,
+                                    DestinationAuxPtr = null,
+                                };
+                                int meshletVertCount = (int) meshoptMeshlet.VertexCount;
+                                for (int v = 0; v < meshletVertCount; v++)
+                                {
+                                    writeJob.Execute(v);
+                                }
+
+                                vertexWriteOffset += meshoptMeshlet.VertexCount;
+
+                                uint indexCount = meshoptMeshlet.TriangleCount * 3;
+                                UnsafeUtility.MemCpy(
+                                    pIndexBuffer + indexWriteOffset,
+                                    (byte*) meshletBuildResults.Indices.GetUnsafeReadOnlyPtr() + meshoptMeshlet.TriangleOffset,
+                                    indexCount * sizeof(byte));
+                                indexWriteOffset += indexCount;
+                            }
+                        }
+                    }
+                }
+
+                return new BuiltPayload
+                {
+                    SourceMeshGUID = parameters.SourceMeshGUID ?? string.Empty,
+                    SourceMeshLocalFileID = parameters.SourceMeshLocalFileID,
+                    SourceMeshName = input.SourceMeshName,
+                    SourceSubmeshIndex = 0,
+                    Bounds = VividMeshletVertexPacking.ExpandBoundsForQuantization(input.Bounds),
+                    LeafMeshletCount = mainBuildResults.Meshlets.Length,
+                    MeshLODLevelCount = meshLODLevels.Length,
+                    MeshLODLevelNodeCounts = meshLODLevelNodeCounts,
+                    MeshLODNodes = lodTable.Nodes.ToArray(),
+                    MeshLODGroups = lodTable.Groups.ToArray(),
+                    Meshlets = meshlets,
+                    VertexBuffer = vertexBuffer,
+                    IndexBuffer = indexBuffer,
+                    VertexAuxBuffer = Array.Empty<VividMeshletVertexAux>(),
+                };
+            }
+            finally
+            {
+                foreach (MeshLODNodeLevel level in meshLODLevels)
+                {
+                    level.Dispose();
+                }
+
+                meshLODLevels.Dispose();
+                if (ownsWorkingIndices)
+                {
+                    workingIndices.Dispose();
+                }
+            }
+        }
+
         public static unsafe void Generate(VividMeshletCollectionAsset meshletCollection, in Parameters parameters)
         {
             if (meshletCollection == null)
@@ -208,6 +671,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     generationParams,
                     parameters,
                     data,
+                    hasMeshData: true,
                     allIndexData,
                     subMeshIndices,
                     subMeshIndex);
@@ -474,14 +938,16 @@ namespace VividRP.Editor.GPUDriven.Meshlets
             VividMeshOptimizer.MeshletGenerationParams meshletGenerationParams,
             in Parameters parameters,
             Mesh.MeshData meshData,
+            bool hasMeshData,
             NativeArray<uint> allIndexData,
             NativeArray<uint> subMeshIndices,
             int subMeshIndex)
         {
-            using NativeArray<uint> positionRemap = CreatePositionRemap(vertexLayout);
-            bool lockCrossSubmesh = parameters.PreserveSubmeshSeams && meshData.subMeshCount > 1;
+            Allocator scratchAllocator = allocator == Allocator.Persistent ? Allocator.Persistent : Allocator.Temp;
+            using NativeArray<uint> positionRemap = CreatePositionRemap(vertexLayout, scratchAllocator);
+            bool lockCrossSubmesh = hasMeshData && parameters.PreserveSubmeshSeams && meshData.subMeshCount > 1;
             using NativeArray<byte> crossSubmeshLocks = lockCrossSubmesh
-                ? ComputeCrossSubmeshLocks(meshData, allIndexData, subMeshIndices, subMeshIndex, positionRemap, Allocator.Temp)
+                ? ComputeCrossSubmeshLocks(meshData, allIndexData, subMeshIndices, subMeshIndex, positionRemap, scratchAllocator)
                 : default;
             VividMeshOptimizer.SimplifyMode simplifyMode = VividMeshOptimizer.SimplifyMode.Normal;
 
@@ -493,20 +959,20 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                     break;
                 }
 
-                var newLevelNodes = new NativeList<MeshLODNode>(previousLevel.Nodes.Length / 2, Allocator.TempJob);
-                var meshletNodeLists = new NativeList<MeshLODNodeLevel.MeshletNodeList>(previousLevel.MeshletsNodeLists.Length / 2, Allocator.TempJob);
+                var newLevelNodes = new NativeList<MeshLODNode>(previousLevel.Nodes.Length / 2, allocator);
+                var meshletNodeLists = new NativeList<MeshLODNodeLevel.MeshletNodeList>(previousLevel.MeshletsNodeLists.Length / 2, allocator);
                 uint newTriangleCount = 0;
                 const int meshletsPerGroup = 4;
 
-                NativeArray<NativeList<int>> childMeshletGroups = GroupMeshlets(previousLevel, meshletsPerGroup, vertexLayout, positionRemap, Allocator.TempJob);
-                using NativeArray<byte> vertexLocks = LockGroupBoundaries(previousLevel, childMeshletGroups, positionRemap, crossSubmeshLocks);
+                NativeArray<NativeList<int>> childMeshletGroups = GroupMeshlets(previousLevel, meshletsPerGroup, vertexLayout, positionRemap, allocator);
+                using NativeArray<byte> vertexLocks = LockGroupBoundaries(previousLevel, childMeshletGroups, positionRemap, crossSubmeshLocks, scratchAllocator);
 
                 for (int childGroupIndex = 0; childGroupIndex < childMeshletGroups.Length; childGroupIndex++)
                 {
                     NativeList<int> sourceMeshletGroup = childMeshletGroups[childGroupIndex];
-                    var sourceMeshlets = new NativeList<VividMeshOptimizer.MeshletBuildResults>(sourceMeshletGroup.Length, Allocator.Temp);
+                    var sourceMeshlets = new NativeList<VividMeshOptimizer.MeshletBuildResults>(sourceMeshletGroup.Length, scratchAllocator);
                     float sourceError = 0.0f;
-                    using var sourceBoundsStorage = new NativeArray<float4>(sourceMeshletGroup.Length, Allocator.Temp);
+                    using var sourceBoundsStorage = new NativeArray<float4>(sourceMeshletGroup.Length, scratchAllocator);
                     NativeArray<float4> sourceBounds = sourceBoundsStorage;
                     int sphereIndex = 0;
 
@@ -648,8 +1114,8 @@ namespace VividRP.Editor.GPUDriven.Meshlets
                 ref MeshLODNodeLevel nodeLevel = ref levels.ElementAtRef(levelIndex);
                 if (!nodeLevel.Groups.IsCreated)
                 {
-                    nodeLevel.Groups = new NativeArray<NativeList<int>>(1, Allocator.TempJob);
-                    var group = new NativeList<int>(nodeLevel.Nodes.Length, Allocator.TempJob);
+                    nodeLevel.Groups = new NativeArray<NativeList<int>>(1, allocator);
+                    var group = new NativeList<int>(nodeLevel.Nodes.Length, allocator);
                     for (int nodeIndex = 0; nodeIndex < nodeLevel.Nodes.Length; nodeIndex++)
                     {
                         group.Add(nodeIndex);

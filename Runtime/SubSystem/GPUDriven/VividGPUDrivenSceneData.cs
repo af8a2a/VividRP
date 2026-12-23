@@ -475,10 +475,17 @@ namespace VividRP.Runtime.GPUDriven
 
             VividMaterialRuntimeHeader runtimeHeader =
                 m_MaterialRuntimeHeaders[(int) materialIndex];
-            if ((runtimeHeader.Flags & VividMaterialRuntimeFlags.Unlit) != 0
-                || runtimeHeader.ProgramID == VividMaterialProgramID.Invalid)
+            if ((runtimeHeader.Flags & VividMaterialRuntimeFlags.Unlit) != 0)
             {
                 return false;
+            }
+
+            if (runtimeHeader.ProgramID == VividMaterialProgramID.Invalid)
+            {
+                return materialIndex < (uint) m_Materials.Count
+                    && (m_Materials[(int) materialIndex].MaterialFlags
+                        & (VividMaterialFlags.Terrain
+                            | VividMaterialFlags.TerrainRuntimeVirtualTexture)) != 0;
             }
 
             uint programIndex = (uint) runtimeHeader.ProgramID;

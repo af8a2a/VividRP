@@ -150,7 +150,8 @@ float3 EncodeLinearToSRGB(float3 value)
 
 float3 DecodeNormal(float4 packedNormal, float scale)
 {
-    float2 normalXY = packedNormal.wy * 2.0 - 1.0;
+    // Match Unity's UnpackNormalmapRGorAG: DXT5nm stores X in A (R=1), BC5 stores X in R (A=1).
+    float2 normalXY = float2(packedNormal.x * packedNormal.w, packedNormal.y) * 2.0 - 1.0;
     normalXY *= scale;
     const float normalZ = sqrt(saturate(1.0 - dot(normalXY, normalXY)));
     return float3(normalXY, normalZ);
@@ -250,7 +251,8 @@ void CSFinalize(const uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const float2 encodedNormal = normalTS.xy * 0.5 + 0.5;
     _OutputBaseColor[outputPixel] = float4(EncodeLinearToSRGB(baseColor), 1.0);
-    _OutputNormal[outputPixel] = float4(0.0, encodedNormal.y, 0.0, encodedNormal.x);
+    // Keep R=1.0 (DXT5nm canonical AG layout) so ConvertNormalToCanonicalRG's r*a preserves X.
+    _OutputNormal[outputPixel] = float4(1.0, encodedNormal.y, 0.0, encodedNormal.x);
     _OutputMask[outputPixel] = float4(
         saturate(mask.r),
         saturate(mask.g),

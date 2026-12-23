@@ -2,13 +2,23 @@
 #define VIVIDRP_TERRAIN_LIT_PASS_INCLUDED
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividProbeVolume.hlsl"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GBuffer.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/BakedGI.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl"
+#if defined(VIVID_TERRAIN_PASS_GBUFFER)
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl"
+#define VIVIDRP_STANDARD_LIT_TO_OPENPBR_SUBSTRATE_ONLY 1
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl"
+#endif
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapCaster.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/MetaPass.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Material/TerrainLit/TerrainLitSampling.hlsl"
 #if defined(VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER)
 #include "Packages/com.vivid.render-pipelines/Shaders/Material/ShaderPass/GPUDrivenDecalGBuffer.hlsl"
+#endif
+#if defined(VIVID_TERRAIN_PASS_GBUFFER)
+uint _WriteSubstrateClosureBuffer;
+RWTexture2DArray<uint> _OutSubstrateClosureBuffer : register(u5);
 #endif
 float4 _ShadowBias;
 
@@ -145,19 +155,6 @@ float HasTerrainBakedGI()
 #endif
 }
 
-uint GetTerrainMaterialFeatures()
-{
-    uint materialFeatures = VIVID_MATERIALFEATURE_LIT;
-
-    if (_ReceivesSSR > 0.5)
-        materialFeatures |= VIVID_MATERIALFEATURE_SSR_RECEIVE;
-
-    if (_SupportDecals > 0.5)
-        materialFeatures |= VIVID_MATERIALFEATURE_DECAL_RECEIVE;
-
-    return materialFeatures;
-}
-
 Varyings Vert(Attributes input)
 {
     Varyings output = (Varyings)0;
@@ -196,8 +193,13 @@ Varyings Vert(Attributes input)
     return output;
 }
 
-VividGBufferSurfaceData BuildTerrainGBufferSurfaceData(Varyings input)
+#if defined(VIVID_TERRAIN_PASS_GBUFFER)
+[earlydepthstencil]
+VividSurfaceSummaryGBufferOutput FragGBuffer(Varyings input)
 {
+    UNITY_SETUP_INSTANCE_ID(input);
+    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+
     TerrainApplyHoleClip(input.terrainUV);
 
     TerrainLitSurfaceData terrainSurface;
@@ -205,37 +207,74 @@ VividGBufferSurfaceData BuildTerrainGBufferSurfaceData(Varyings input)
     TerrainLitShade(input.terrainUV, terrainSurface);
 
     float smoothness = saturate(terrainSurface.smoothness);
+    float metallic = saturate(terrainSurface.metallic);
+    float ambientOcclusion = saturate(terrainSurface.ao);
     float3 normalWS = TransformTerrainNormalToWorld(input, terrainSurface.normalTS);
+    float4 tangentWS = ConstructTerrainTangentWS(normalWS);
+    bool receiveSSR = _ReceivesSSR > 0.5;
+    bool receiveDecals = _SupportDecals > 0.5;
 
-    VividGBufferSurfaceData surfaceData;
-    surfaceData.baseColor = terrainSurface.albedo;
-    surfaceData.normalWS = normalWS;
-    surfaceData.linearRoughness = (1.0 - smoothness) * (1.0 - smoothness);
-    surfaceData.metallic = terrainSurface.metallic;
-    surfaceData.ambientOcclusion = terrainSurface.ao;
-    surfaceData.customData = 0.0;
-    surfaceData.customData1 = 0.0;
-    surfaceData.materialFeatures = GetTerrainMaterialFeatures();
-    surfaceData.emissive = 0.0;
-    surfaceData.builtinData = BuildVividBuiltinData(
-        SampleTerrainBakedGI(input.lightmapUV, normalWS, input.positionWS),
-        HasTerrainBakedGI(),
-        input.lightmapUV,
-        input.positionWS);
-    return surfaceData;
-}
+    VividStandardLitSurfaceParams params = VividCreateDefaultStandardLitSurfaceParams();
+    params.baseColor = terrainSurface.albedo;
+    params.metallic = metallic;
+    params.smoothness = smoothness;
+    params.specularIor = 1.5;
+    params.clearCoatMask = 0.0;
+    params.clearCoatSmoothness = 0.0;
+    params.normalWS = normalWS;
+    params.coatNormalWS = normalWS;
+    params.hasIndependentCoatNormal = 0u;
+    params.tangentWS = tangentWS.xyz;
+    params.tangentHandedness = tangentWS.w;
+    params.emission = 0.0;
 
-VividGBufferFragmentOutput FragGBuffer(Varyings input)
-{
-    UNITY_SETUP_INSTANCE_ID(input);
-    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
-
-    VividGBufferSurfaceData surfaceData = BuildTerrainGBufferSurfaceData(input);
+    uint2 pixelCoord = (uint2)input.positionCS.xy;
 #if defined(VIVIDRP_GPU_DRIVEN_DECAL_GBUFFER)
-    ApplyVividGPUDrivenDecalsToGBufferSurfaceData(surfaceData, input.positionWS, (uint2)input.positionCS.xy);
+    ApplyVividGPUDrivenDecalsToStandardLitParams(params, receiveDecals, input.positionWS, pixelCoord);
 #endif
-    return PackVividGBufferSurfaceData(surfaceData);
+
+    if (_WriteSubstrateClosureBuffer != 0u)
+    {
+        VividOpenPBRV2Inputs v2Inputs = VividStandardLitToOpenPBRV2Inputs(params);
+        uint headerFlags = 0u;
+        if (receiveDecals)
+            headerFlags |= VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;
+        VividWriteSubstrateOpenPBRV2Single(
+            _OutSubstrateClosureBuffer,
+            pixelCoord,
+            v2Inputs,
+            headerFlags);
+
+        VividSurfaceSummaryData summary = VividBuildStandardLitSubstrateTopLayerSummary(
+            v2Inputs,
+            ambientOcclusion,
+            receiveSSR,
+            receiveDecals);
+        return VividPackSurfaceSummaryGBuffer(summary);
+    }
+
+    bool hasBakedGI = HasTerrainBakedGI() > 0.5;
+    float3 diffuseIrradiance = hasBakedGI
+        ? SampleTerrainBakedGI(input.lightmapUV, params.normalWS, input.positionWS)
+        : 0.0;
+    float satMetallic = saturate(params.metallic);
+    VividSurfaceSummaryData fastSummary = (VividSurfaceSummaryData)0;
+    fastSummary.diffuseAlbedo = params.baseColor * (1.0 - satMetallic);
+    fastSummary.normalWS = params.normalWS;
+    fastSummary.perceptualRoughness = saturate(1.0 - saturate(params.smoothness));
+    fastSummary.specularF0 = lerp(0.04.xxx, params.baseColor, satMetallic);
+    fastSummary.ambientOcclusion = ambientOcclusion;
+    fastSummary.emissive = max(params.emission, 0.0);
+    fastSummary.diffuseIrradiance = diffuseIrradiance;
+    fastSummary.deferredExportHeader = VividBuildDeferredExportHeader(
+        VIVID_DEFERRED_EXPORT_CLASS_FAST_SLAB,
+        false,
+        hasBakedGI,
+        receiveSSR,
+        receiveDecals);
+    return VividPackSurfaceSummaryGBuffer(fastSummary);
 }
+#endif
 
 half4 FragPreDepth(Varyings input) : SV_Target
 {

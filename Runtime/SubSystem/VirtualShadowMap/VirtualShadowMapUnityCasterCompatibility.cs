@@ -443,6 +443,12 @@ namespace VividRP.Runtime.VirtualShadowMap
                 return false;
             if (!terrain.enabled)
                 return false;
+            bool drawsHeightmap = terrain.drawHeightmap;
+            bool drawsTreesOrDetails = terrain.drawTreesAndFoliage
+                && terrain.terrainData != null
+                && HasTerrainTreesOrDetails(terrain.terrainData);
+            if (!drawsHeightmap && !drawsTreesOrDetails)
+                return false;
             GameObject gameObject = terrain.gameObject;
             return gameObject != null
                 && gameObject.activeInHierarchy

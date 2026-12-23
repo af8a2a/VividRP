@@ -30,6 +30,9 @@
 #endif
 #include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl"
+#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+    #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividTerrainSurfaceResolve.hlsl"
+#endif
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividBarycentric.hlsl"
 
@@ -85,6 +88,7 @@ struct TriangleData
     VividMaterialData materialData;
     uint materialRuntimeFlags;
     uint isDualSlab;
+    uint isTerrainSurface;
     uint materialProgramFailed;
     uint materialProgramID;
     VividMaterialRuntimeHeader materialRuntimeHeader;
@@ -236,6 +240,7 @@ TriangleData LoadTriangleData(VividVisibilityBufferValue visibilityBufferValue)
     result.instanceData = PullInstanceData(visibilityBufferValue.InstanceID);
     result.materialData = (VividMaterialData)0;
     result.isDualSlab = 0u;
+    result.isTerrainSurface = 0u;
     result.materialRuntimeFlags = 0u;
     result.materialProgramID = VIVIDMATERIALPROGRAMID_INVALID;
     result.materialProgramFailed = 1u;
@@ -274,6 +279,18 @@ TriangleData LoadTriangleData(VividVisibilityBufferValue visibilityBufferValue)
         result.materialProgramFailed = loadedMaterialProgram ? 0u : 1u;
         result.materialRuntimeFlags = loadedMaterialProgram ? runtimeHeader.Flags : 0u;
     }
+#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+    else if (programStatus == VIVID_MATERIAL_PROGRAM_LEGACY_FALLBACK
+        && result.instanceData.MaterialIndex < _MaterialDataCount)
+    {
+        result.materialData = PullMaterialData(result.instanceData.MaterialIndex);
+        if (VividIsTerrainLegacyMaterial(result.materialData))
+        {
+            result.isTerrainSurface = 1u;
+            result.materialProgramFailed = 0u;
+        }
+    }
+#endif
     const VividDecodedMeshlet meshlet = PullMeshletData(visibilityBufferValue.MeshletID);
 
     const uint3 indices = uint3(
@@ -350,6 +367,67 @@ void ResolveSurfaceData(
                 * GetInstanceOddNegativeScaleSign(triangleData.instanceData)
                 * normalFlipSign);
     }
+
+#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+    if (triangleData.isTerrainSurface != 0u)
+    {
+        VividTerrainResolvedSurface terrainSurface;
+        if (VividTryEvaluateTerrainSurface(
+                triangleData.materialData,
+                visibilityUV.uv,
+                visibilityUV.ddx,
+                visibilityUV.ddy,
+                positionCS,
+                terrainSurface))
+        {
+            float3 terrainNormalWS = geometryNormalWS;
+            if (terrainSurface.HasNormal != 0u && tangentLengthSq > 1e-8f)
+            {
+                const float3x3 tangentToWorld = CreateInstanceTangentToWorld(
+                    geometryNormalWS,
+                    geometryTangentWS.xyz,
+                    geometryTangentWS.w);
+                terrainNormalWS = TransformTangentToWorld(
+                    terrainSurface.NormalTS,
+                    tangentToWorld,
+                    true);
+            }
+
+            VividStandardLitSurfaceParams stdParams = VividCreateDefaultStandardLitSurfaceParams();
+            stdParams.baseColor = terrainSurface.BaseColor;
+            stdParams.metallic = terrainSurface.Metallic;
+            stdParams.smoothness = saturate(1.0f - saturate(terrainSurface.PerceptualRoughness));
+            stdParams.specularIor = triangleData.materialData.SpecularIOR > 0.0f
+                ? triangleData.materialData.SpecularIOR
+                : 1.5f;
+            stdParams.clearCoatMask = 0.0f;
+            stdParams.clearCoatSmoothness = 0.0f;
+            stdParams.normalWS = terrainNormalWS;
+            stdParams.coatNormalWS = terrainNormalWS;
+            stdParams.hasIndependentCoatNormal = 0u;
+            stdParams.tangentWS = dot(geometryTangentWS.xyz, geometryTangentWS.xyz) > 1e-8f
+                ? geometryTangentWS.xyz
+                : float3(1.0f, 0.0f, 0.0f);
+            stdParams.tangentHandedness = geometryTangentWS.w < 0.0f ? -1.0f : 1.0f;
+            stdParams.emission = max(triangleData.materialData.Emission.rgb, 0.0f);
+
+            substrateV2Inputs = VividStandardLitToOpenPBRV2Inputs(stdParams);
+            surfaceData = VividBuildStandardLitSubstrateTopLayerSummary(
+                substrateV2Inputs,
+                terrainSurface.AmbientOcclusion,
+                true,
+                terrainSurface.ReceiveDecals != 0u);
+            substrateV2HeaderFlags = 0u;
+            if (terrainSurface.ReceiveDecals != 0u)
+                substrateV2HeaderFlags |= VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;
+            if (any(substrateV2Inputs.core.emissionLuminance * substrateV2Inputs.core.emissionColor > 0.0f))
+                substrateV2HeaderFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+            hasSubstrateV2 = true;
+            dualSlabLayerData = (VividDualSlabLayerData)0;
+            return;
+        }
+    }
+#endif
 
     VividAOTSurfaceContext aotContext;
     aotContext.UV0 = visibilityUV.uv;

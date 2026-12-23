@@ -112,6 +112,12 @@ TEXTURE2D(_Control1);
 #undef VIVID_DECLARE_TERRAIN_LAYER_TEXS
 
 SAMPLER(sampler_Splat0);
+#if defined(_NORMALMAP)
+SAMPLER(sampler_Normal0);
+#endif
+#if defined(_MASKMAP)
+SAMPLER(sampler_Mask0);
+#endif
 #endif
 
 void TerrainApplyHoleClip(float2 terrainUV)
@@ -190,7 +196,7 @@ void TerrainSplatBlend(float2 controlUV, float2 splatBaseUV, inout TerrainLitSur
 
 #if defined(_NORMALMAP)
     #define VIVID_TERRAIN_SAMPLE_NORMAL(index, uv, ddxuv, ddyuv) \
-        UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_Normal##index, sampler_Splat0, uv, ddxuv, ddyuv), _NormalScale##index)
+        UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_Normal##index, sampler_Normal0, uv, ddxuv, ddyuv), _NormalScale##index)
 #else
     #define VIVID_TERRAIN_SAMPLE_NORMAL(index, uv, ddxuv, ddyuv) float3(0.0, 0.0, 1.0)
 #endif
@@ -199,7 +205,7 @@ void TerrainSplatBlend(float2 controlUV, float2 splatBaseUV, inout TerrainLitSur
     #define VIVID_TERRAIN_SAMPLE_MASK(index, uv, ddxuv, ddyuv, blendWeight, smoothness) \
         lerp( \
             VividTerrainDefaultMask(_Metallic##index, smoothness, _MaskMapRemapOffset##index, _MaskMapRemapScale##index), \
-            VividTerrainRemapMask(SAMPLE_TEXTURE2D_GRAD(_Mask##index, sampler_Splat0, uv, ddxuv, ddyuv), blendWeight, _MaskMapRemapOffset##index, _MaskMapRemapScale##index), \
+            VividTerrainRemapMask(SAMPLE_TEXTURE2D_GRAD(_Mask##index, sampler_Mask0, uv, ddxuv, ddyuv), blendWeight, _MaskMapRemapOffset##index, _MaskMapRemapScale##index), \
             _LayerHasMask##index)
     #define VIVID_TERRAIN_NULL_MASK(index) float4(0.0, 1.0, _MaskMapRemapOffset##index.z, 0.0)
 #else

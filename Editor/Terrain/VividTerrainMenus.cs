@@ -8,10 +8,38 @@ namespace VividRP.Editor.TerrainTools
 {
     internal static class VividTerrainMenus
     {
+        private const string EnableContextMenuPath = "CONTEXT/Terrain/Enable VividTerrain (In-Place)";
+        private const string EnableGameObjectMenuPath = "GameObject/VividRP/GPUDriven/Enable VividTerrain (In-Place)";
         private const string ContextMenuPath = "CONTEXT/Terrain/Create VividTerrain Copy";
         private const string GameObjectMenuPath = "GameObject/VividRP/GPUDriven/Create VividTerrain Copy";
         private const string UpgradeCompositeMenuPath =
             "Assets/VividRP/Terrain/Build Missing Composite SVT";
+
+        [MenuItem(EnableContextMenuPath)]
+        private static void EnableContextTerrain(MenuCommand command)
+        {
+            EnableInPlace(command.context as UnityEngine.Terrain);
+        }
+
+        [MenuItem(EnableContextMenuPath, true)]
+        private static bool ValidateEnableContextTerrain(MenuCommand command)
+        {
+            return command.context is UnityEngine.Terrain terrain && terrain.terrainData != null;
+        }
+
+        [MenuItem(EnableGameObjectMenuPath, false, 21)]
+        private static void EnableSelectedTerrain(MenuCommand command)
+        {
+            UnityEngine.Terrain terrain = ResolveTerrainFromCommand(command);
+            EnableInPlace(terrain);
+        }
+
+        [MenuItem(EnableGameObjectMenuPath, true)]
+        private static bool ValidateEnableSelectedTerrain(MenuCommand command)
+        {
+            UnityEngine.Terrain terrain = ResolveTerrainFromCommand(command);
+            return terrain != null && terrain.terrainData != null;
+        }
 
         [MenuItem(ContextMenuPath)]
         private static void CreateContextTerrainCopy(MenuCommand command)
@@ -28,21 +56,15 @@ namespace VividRP.Editor.TerrainTools
         [MenuItem(GameObjectMenuPath, false, 22)]
         private static void CreateSelectedTerrainCopy(MenuCommand command)
         {
-            UnityEngine.Terrain terrain = command.context is GameObject contextObject
-                ? contextObject.GetComponent<UnityEngine.Terrain>()
-                : Selection.activeGameObject != null
-                    ? Selection.activeGameObject.GetComponent<UnityEngine.Terrain>()
-                    : null;
+            UnityEngine.Terrain terrain = ResolveTerrainFromCommand(command);
             CreateCopy(terrain);
         }
 
         [MenuItem(GameObjectMenuPath, true)]
         private static bool ValidateCreateSelectedTerrainCopy(MenuCommand command)
         {
-            GameObject target = command.context as GameObject ?? Selection.activeGameObject;
-            return target != null
-                   && target.TryGetComponent(out UnityEngine.Terrain terrain)
-                   && terrain.terrainData != null;
+            UnityEngine.Terrain terrain = ResolveTerrainFromCommand(command);
+            return terrain != null && terrain.terrainData != null;
         }
 
         [MenuItem(UpgradeCompositeMenuPath, false, 2200)]
@@ -117,6 +139,33 @@ namespace VividRP.Editor.TerrainTools
         private static bool ValidateUpgradeSelectedTerrainAssets()
         {
             return GetSelectedTerrainAssets().Count > 0;
+        }
+
+        private static void EnableInPlace(UnityEngine.Terrain terrain)
+        {
+            if (terrain == null || terrain.terrainData == null)
+            {
+                return;
+            }
+
+            VividTerrainConversionUtility.Result result = VividTerrainConversionUtility.EnableOnTerrain(
+                terrain,
+                assetPath: string.Empty,
+                VividTerrainBakeSettings.Default
+            );
+            Debug.Log(
+                $"[VividRP] Enabled VividTerrain in-place on '{result.Component.name}' and baked " +
+                $"{result.Data.GeometryChunkCount}/{result.Data.Chunks.Count} geometry chunks to '{result.AssetPath}'. " +
+                $"Built-in Unity Terrain editing remains active and will automatically fall back while editing. " +
+                $"Chunk LOD range: {result.Data.GeometryChunkLODRange.x}..{result.Data.GeometryChunkLODRange.y}.",
+                result.Component
+            );
+        }
+
+        private static UnityEngine.Terrain ResolveTerrainFromCommand(MenuCommand command)
+        {
+            GameObject target = command.context as GameObject ?? Selection.activeGameObject;
+            return target != null ? target.GetComponent<UnityEngine.Terrain>() : null;
         }
 
         private static void CreateCopy(UnityEngine.Terrain terrain)

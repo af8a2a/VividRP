@@ -40,6 +40,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
             #endif
             #include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividTerrainSurfaceResolve.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividBarycentric.hlsl"
 
@@ -87,6 +88,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                 VividMaterialData materialData;
                 uint materialRuntimeFlags;
                 uint isDualSlab;
+                uint isTerrainSurface;
                 uint materialProgramFailed;
                 uint materialProgramID;
                 VividMaterialRuntimeHeader materialRuntimeHeader;
@@ -278,6 +280,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                 result.instanceData = PullInstanceData(visibilityBufferValue.InstanceID);
                 result.materialData = (VividMaterialData) 0;
                 result.isDualSlab = 0u;
+                result.isTerrainSurface = 0u;
                 result.materialRuntimeFlags = 0u;
                 result.materialProgramID = VIVIDMATERIALPROGRAMID_INVALID;
                 result.materialProgramFailed = 1u;
@@ -319,6 +322,17 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                     result.materialRuntimeFlags = loadedMaterialProgram
                         ? runtimeHeader.Flags
                         : 0u;
+                }
+                else if (programStatus == VIVID_MATERIAL_PROGRAM_LEGACY_FALLBACK
+                    && result.instanceData.MaterialIndex < _MaterialDataCount)
+                {
+                    result.materialData = PullMaterialData(
+                        result.instanceData.MaterialIndex);
+                    if (VividIsTerrainLegacyMaterial(result.materialData))
+                    {
+                        result.isTerrainSurface = 1u;
+                        result.materialProgramFailed = 0u;
+                    }
                 }
                 const VividDecodedMeshlet meshlet = PullMeshletData(visibilityBufferValue.MeshletID);
 
@@ -391,6 +405,61 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                         tangentOS.w
                             * GetInstanceOddNegativeScaleSign(triangleData.instanceData)
                             * normalFlipSign);
+                }
+
+                if (triangleData.isTerrainSurface != 0u)
+                {
+                    VividTerrainResolvedSurface terrainSurface;
+                    if (VividTryEvaluateTerrainSurface(
+                            triangleData.materialData,
+                            visibilityUV.uv,
+                            visibilityUV.ddx,
+                            visibilityUV.ddy,
+                            positionCS,
+                            terrainSurface))
+                    {
+                        float3 terrainNormalWS = geometryNormalWS;
+                        if (terrainSurface.HasNormal != 0u && tangentLengthSq > 1e-8f)
+                        {
+                            const float3x3 tangentToWorld = CreateInstanceTangentToWorld(
+                                geometryNormalWS,
+                                geometryTangentWS.xyz,
+                                geometryTangentWS.w);
+                            terrainNormalWS = TransformTangentToWorld(
+                                terrainSurface.NormalTS,
+                                tangentToWorld,
+                                true);
+                        }
+
+                        const bool hasTerrainDiffuseIrradiance = VividHasProbeVolumeGI();
+                        const float3 terrainDiffuseIrradiance = hasTerrainDiffuseIrradiance
+                            ? SampleVividProbeVolume(
+                                positionWS,
+                                terrainNormalWS,
+                                GetWorldSpaceNormalizeViewDir(positionWS),
+                                0xFFFFFFFFu)
+                            : 0.0f;
+
+                        VividPostSurfaceSummaryInput terrainPostInput =
+                            (VividPostSurfaceSummaryInput) 0;
+                        terrainPostInput.baseColor = terrainSurface.BaseColor;
+                        terrainPostInput.normalWS = terrainNormalWS;
+                        terrainPostInput.perceptualRoughness = terrainSurface.PerceptualRoughness;
+                        terrainPostInput.metallic = terrainSurface.Metallic;
+                        terrainPostInput.ambientOcclusion = terrainSurface.AmbientOcclusion;
+                        terrainPostInput.emissive = max(triangleData.materialData.Emission.rgb, 0.0f);
+                        terrainPostInput.diffuseIrradiance = terrainDiffuseIrradiance;
+                        terrainPostInput.hasDiffuseIrradiance =
+                            hasTerrainDiffuseIrradiance ? 1u : 0u;
+                        terrainPostInput.receiveSSR = 1u;
+                        terrainPostInput.receiveDecals = terrainSurface.ReceiveDecals;
+
+                        VividPostSurfaceSummaryOutput terrainPostOutput =
+                            VividPostSurfaceSummary(terrainPostInput);
+                        surfaceData = terrainPostOutput.surfaceData;
+                        dualSlabLayerData = terrainPostOutput.dualSlabLayerData;
+                        return;
+                    }
                 }
 
                 VividAOTSurfaceContext aotContext;

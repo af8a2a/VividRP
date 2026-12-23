@@ -523,6 +523,12 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
                 }
 
                 VividMaterialData materialData = PullMaterialData(materialIndex);
+                if (_GPUDrivenDebugSwParams.w > 0.5f
+                    && (materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u)
+                {
+                    return float3(1.00, 0.18, 0.48); // Magenta: Nanite Tessellation Compute Raster (Terrain)
+                }
+
                 uint resolvedRendererListID = GetRendererListID(instanceData, materialData);
                 uint rasterBinIndex = ResolveMainRasterBin(
                     materialIndex,
@@ -560,6 +566,16 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
                 {
                     float3 clusterTint = HashColor(value.MeshletID);
                     return lerp(float3(1.0, 0.18, 0.45), float3(1.0, 0.65, 0.15), clusterTint.x);
+                }
+
+                if (materialIndex < _MaterialDataCount)
+                {
+                    VividMaterialData materialData = PullMaterialData(materialIndex);
+                    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u)
+                    {
+                        float3 clusterTint = HashColor(value.MeshletID);
+                        return lerp(float3(1.0, 0.18, 0.45), float3(1.0, 0.65, 0.15), clusterTint.x);
+                    }
                 }
 
                 if (programmableRaster)

@@ -102,6 +102,7 @@ namespace VividRP.Runtime.GPUDriven
             GPUDrivenMaterialCompiler.CreateRuntimeProgramTable());
         private readonly List<VividDynamicSlabProgramBinding> m_DynamicSlabPrograms = new();
         private int m_ProgrammableVisibilityRasterProgramCount;
+        private int m_TerrainTessellationRasterBinBase;
         private readonly List<VividSurfaceBindingData> m_SurfaceBindings = new();
         private readonly List<VividTerrainMaterialData> m_TerrainMaterials = new();
         private readonly List<VividTerrainLayerGPUData> m_TerrainLayers = new();
@@ -300,6 +301,24 @@ namespace VividRP.Runtime.GPUDriven
 
         internal int ProgrammableVisibilityRasterProgramCount => m_ProgrammableVisibilityRasterProgramCount;
 
+        internal int TerrainTessellationRasterBinBase => m_TerrainTessellationRasterBinBase;
+
+        internal bool HasTerrainNaniteTessellation =>
+            m_TerrainTessellationRasterBinBase >= (int)VividRendererListID.Count;
+
+        internal uint EnsureTerrainTessellationRasterBinBase()
+        {
+            if (m_TerrainTessellationRasterBinBase < (int)VividRendererListID.Count
+                && m_ProgrammableVisibilityRasterProgramCount < MaxProgrammableRasterPrograms)
+            {
+                m_TerrainTessellationRasterBinBase = (int)VividRendererListID.Count
+                    + m_ProgrammableVisibilityRasterProgramCount * CullSlotsPerProgrammableRasterProgram;
+                m_ProgrammableVisibilityRasterProgramCount++;
+            }
+
+            return (uint)m_TerrainTessellationRasterBinBase;
+        }
+
         internal int MainViewRasterBinCount =>
             (int)VividRendererListID.Count
             + m_ProgrammableVisibilityRasterProgramCount * CullSlotsPerProgrammableRasterProgram;
@@ -485,7 +504,8 @@ namespace VividRP.Runtime.GPUDriven
                 return materialIndex < (uint) m_Materials.Count
                     && (m_Materials[(int) materialIndex].MaterialFlags
                         & (VividMaterialFlags.Terrain
-                            | VividMaterialFlags.TerrainRuntimeVirtualTexture)) != 0;
+                            | VividMaterialFlags.TerrainRuntimeVirtualTexture
+                            | VividMaterialFlags.TerrainNaniteTessellation)) != 0;
             }
 
             uint programIndex = (uint) runtimeHeader.ProgramID;
@@ -637,6 +657,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MaterialPrograms.AddRange(runtimePrograms);
             m_DynamicSlabPrograms.Clear();
             m_ProgrammableVisibilityRasterProgramCount = 0;
+            m_TerrainTessellationRasterBinBase = 0;
             m_ActiveDirectProgramBinMask = 0ul;
             m_HasActiveOverflowProgramBin = false;
             m_ActiveMaterialBinsSyncedHeaderCount = 0;
@@ -730,6 +751,11 @@ namespace VividRP.Runtime.GPUDriven
                 throw new ArgumentException(
                     $"Material parameter address {runtimeHeader.ParameterAddress} does not match material index {materialIndex}.",
                     nameof(runtimeHeader));
+            }
+            if (rasterBinBase == 0u
+                && (materialData.MaterialFlags & VividMaterialFlags.TerrainNaniteTessellation) != 0)
+            {
+                rasterBinBase = EnsureTerrainTessellationRasterBinBase();
             }
             m_Materials.Add(materialData);
             m_MaterialRasterBinBases.Add(rasterBinBase);

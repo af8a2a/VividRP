@@ -22,8 +22,15 @@ struct VividTerrainResolvedSurface
 bool VividIsTerrainLegacyMaterial(const VividMaterialData materialData)
 {
     const uint terrainFlagsMask =
-        VIVIDMATERIALFLAGS_TERRAIN | VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE;
+        VIVIDMATERIALFLAGS_TERRAIN
+        | VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE
+        | VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION;
     return (materialData.MaterialFlags & terrainFlagsMask) != 0u;
+}
+
+bool VividIsTerrainNaniteTessellatedMaterial(const VividMaterialData materialData)
+{
+    return (materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u;
 }
 
 void VividLoadTerrainControlWeights(
@@ -243,25 +250,28 @@ bool VividTryEvaluateTerrainRVTSurface(
     bool sampledTerrainRVT = false;
     uint receiveDecals = 1u;
 #if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
-    if (materialData.Padding1 < _VividTerrainRVTRecordCount)
+    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE) != 0u)
     {
-        const uint recordFlags = _VividTerrainRVTRecords[materialData.Padding1].Padding0;
-        if ((recordFlags & VIVID_TERRAIN_RVT_RECEIVE_DECALS) == 0u)
+        if (materialData.Padding1 < _VividTerrainRVTRecordCount)
         {
-            receiveDecals = 0u;
+            const uint recordFlags = _VividTerrainRVTRecords[materialData.Padding1].Padding0;
+            if ((recordFlags & VIVID_TERRAIN_RVT_RECEIVE_DECALS) == 0u)
+            {
+                receiveDecals = 0u;
+            }
         }
-    }
 
-    sampledTerrainRVT = VividResolveTerrainRVT(
-        materialData.Padding1,
-        terrainUv,
-        terrainUvDdx,
-        terrainUvDdy,
-        positionCS,
-        baseColor,
-        normalTS,
-        maskSample);
-    hasNormal = hasNormal || sampledTerrainRVT;
+        sampledTerrainRVT = VividResolveTerrainRVT(
+            materialData.Padding1,
+            terrainUv,
+            terrainUvDdx,
+            terrainUvDdy,
+            positionCS,
+            baseColor,
+            normalTS,
+            maskSample);
+        hasNormal = hasNormal || sampledTerrainRVT;
+    }
 #endif
 
     float perceptualRoughness = materialData.Roughness;
@@ -310,7 +320,9 @@ bool VividTryEvaluateTerrainSurface(
             output);
     }
 
-    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE) != 0u)
+    if ((materialData.MaterialFlags
+            & (VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE
+                | VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION)) != 0u)
     {
         return VividTryEvaluateTerrainRVTSurface(
             materialData,
@@ -323,6 +335,151 @@ bool VividTryEvaluateTerrainSurface(
 
     output = (VividTerrainResolvedSurface)0;
     return false;
+}
+
+float VividSampleTerrainHeightLod(
+    const VividMaterialData materialData,
+    const float2 terrainUv,
+    const float mipBias)
+{
+    const float gradScale = mipBias > 0.0f
+        ? exp2(clamp(mipBias, 0.0f, 12.0f)) * (1.0f / 2048.0f)
+        : 0.0f;
+    const float2 uvDdx = float2(gradScale, 0.0f);
+    const float2 uvDdy = float2(0.0f, gradScale);
+
+    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN) != 0u)
+    {
+        if (materialData.Padding1 >= _TerrainMaterialDataCount)
+            return 0.5f;
+
+        const VividTerrainMaterialData terrainMaterialData = PullTerrainMaterialData(materialData.Padding1);
+        float weights[VIVID_MAX_TERRAIN_LAYERS];
+        [unroll]
+        for (uint wi = 0u; wi < VIVID_MAX_TERRAIN_LAYERS; ++wi)
+            weights[wi] = 0.0f;
+
+        [unroll]
+        for (uint controlMapIndex = 0u; controlMapIndex < 2u; ++controlMapIndex)
+        {
+            const uint controlBindingIndex = controlMapIndex == 0u
+                ? terrainMaterialData.ControlBindingIndex0
+                : terrainMaterialData.ControlBindingIndex1;
+            if (controlBindingIndex == 0xFFFFFFFFu || controlBindingIndex >= _SurfaceBindingDataCount)
+                continue;
+
+            const VividSurfaceBindingData controlBinding = PullSurfaceBindingData(controlBindingIndex);
+            if (!VividSurfaceHasMask(controlBinding))
+                continue;
+
+            const VividSurfaceSampleContext controlCtx = VividCreateSurfaceSampleContextGrad(
+                controlBinding,
+                terrainUv,
+                uvDdx,
+                uvDdy);
+            const float4 controlWeights = VividSampleMaskGrad(controlBinding, controlCtx);
+            const uint weightOffset = controlMapIndex * 4u;
+            weights[weightOffset + 0u] = controlWeights.r;
+            weights[weightOffset + 1u] = controlWeights.g;
+            weights[weightOffset + 2u] = controlWeights.b;
+            weights[weightOffset + 3u] = controlWeights.a;
+        }
+
+        const uint layerCount = min(terrainMaterialData.LayerCount, VIVID_MAX_TERRAIN_LAYERS);
+        float weightSum = 0.0f;
+        [unroll]
+        for (uint i = 0u; i < VIVID_MAX_TERRAIN_LAYERS; ++i)
+        {
+            weights[i] = i < layerCount ? max(weights[i], 0.0f) : 0.0f;
+            weightSum += weights[i];
+        }
+        if (weightSum > 1e-5f)
+        {
+            const float invSum = rcp(weightSum);
+            [unroll]
+            for (uint j = 0u; j < VIVID_MAX_TERRAIN_LAYERS; ++j)
+                weights[j] *= invSum;
+        }
+        else if (layerCount > 0u)
+        {
+            weights[0] = 1.0f;
+        }
+
+        float heightSum = 0.0f;
+        [unroll]
+        for (uint layerIndex = 0u; layerIndex < VIVID_MAX_TERRAIN_LAYERS; ++layerIndex)
+        {
+            const float weight = weights[layerIndex];
+            if (layerIndex >= layerCount || weight <= 0.0f)
+                continue;
+
+            const uint globalLayerIndex = terrainMaterialData.LayerStartIndex + layerIndex;
+            if (globalLayerIndex >= _TerrainLayerDataCount)
+            {
+                heightSum += 0.5f * weight;
+                continue;
+            }
+
+            const VividTerrainLayerGPUData layerData = PullTerrainLayerData(globalLayerIndex);
+            if (layerData.SurfaceBindingIndex >= _SurfaceBindingDataCount)
+            {
+                heightSum += 0.5f * weight;
+                continue;
+            }
+
+            const VividSurfaceBindingData layerBinding = PullSurfaceBindingData(layerData.SurfaceBindingIndex);
+            if (!VividSurfaceHasMask(layerBinding))
+            {
+                heightSum += 0.5f * weight;
+                continue;
+            }
+
+            const float2 layerUv = terrainUv * layerData.TextureTilingOffset.xy + layerData.TextureTilingOffset.zw;
+            const VividSurfaceSampleContext layerCtx = VividCreateSurfaceSampleContextGrad(
+                layerBinding,
+                layerUv,
+                uvDdx * layerData.TextureTilingOffset.xy,
+                uvDdy * layerData.TextureTilingOffset.xy);
+            heightSum += VividSampleMaskGrad(layerBinding, layerCtx).b * weight;
+        }
+
+        return saturate(heightSum);
+    }
+
+    float4 maskSample = float4(0.0f, 1.0f, 0.5f, 0.0f);
+    if (materialData.SurfaceBindingIndex < _SurfaceBindingDataCount)
+    {
+        const VividSurfaceBindingData surfaceBinding = PullSurfaceBindingData(materialData.SurfaceBindingIndex);
+        if (VividSurfaceHasMask(surfaceBinding))
+        {
+            const float2 uv = terrainUv * materialData.TextureTilingOffset.xy + materialData.TextureTilingOffset.zw;
+            const VividSurfaceSampleContext sampleCtx = VividCreateSurfaceSampleContextGrad(
+                surfaceBinding,
+                uv,
+                uvDdx * materialData.TextureTilingOffset.xy,
+                uvDdy * materialData.TextureTilingOffset.xy);
+            maskSample = VividSampleMaskGrad(surfaceBinding, sampleCtx);
+        }
+    }
+
+#if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE) != 0u)
+    {
+        float3 unusedBase = 0.0f.xxx;
+        float3 unusedNormal = float3(0.0f, 0.0f, 1.0f);
+        VividResolveTerrainRVT(
+            materialData.Padding1,
+            terrainUv,
+            uvDdx,
+            uvDdy,
+            float4(0.0f, 0.0f, 0.0f, 1.0f),
+            unusedBase,
+            unusedNormal,
+            maskSample);
+    }
+#endif
+
+    return saturate(maskSample.b);
 }
 
 #endif // VIVIDRP_GPU_DRIVEN_TERRAIN_SURFACE_RESOLVE_INCLUDED

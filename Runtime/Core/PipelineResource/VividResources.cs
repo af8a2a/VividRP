@@ -404,6 +404,9 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/GPUDriven/NanitePatchSplit")]
         public ComputeShader NanitePatchSplitCompute;
 
+        [VividResourcePath("Shaders/Core/Private/GPUDriven/TerrainNaniteTessRaster")]
+        public ComputeShader TerrainNaniteTessRasterCompute;
+
         [VividResourcePath("Shaders/Core/Private/GPUDriven/FixupVisibleMeshletIndirectDrawArgs")]
         public ComputeShader FixupVisibleMeshletIndirectDrawArgsCompute;
 

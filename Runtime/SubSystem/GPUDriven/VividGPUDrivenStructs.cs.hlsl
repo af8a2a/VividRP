@@ -48,6 +48,7 @@
 #define VIVIDMATERIALFLAGS_UNLIT (1)
 #define VIVIDMATERIALFLAGS_TERRAIN (2)
 #define VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE (4)
+#define VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION (8)
 
 //
 // VividRP.Runtime.GPUDriven.VividMaterialParameterLayoutID:  static fields
@@ -262,6 +263,7 @@ struct VividMaterialData
     float ClearCoatMask;
     float ClearCoatSmoothness;
     float Padding2;
+    float4 TerrainDisplacementParams;
 };
 
 // Generated from VividRP.Runtime.GPUDriven.VividMaterialProgramData

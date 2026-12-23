@@ -45,6 +45,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividBarycentric.hlsl"
 
             TYPED_TEXTURE2D(float2, _VisibilityBuffer);
+            TEXTURE2D(_VisibilityDepthTexture);
             TEXTURE2D(_VisibilityBufferAttributes0);
             TEXTURE2D(_VisibilityBufferAttributes1);
             TEXTURE2D(_VisibilityBufferBarycentrics);
@@ -56,6 +57,8 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
             float4 _VisibilityBufferAttributes0ScaleBias;
             float4 _VisibilityBufferAttributes1ScaleBias;
             float4 _VisibilityBufferBarycentricsScaleBias;
+            uint _VividResolveUseDisplacedBarycentrics;
+            float4x4 _VividResolveInvViewProjMatrix;
 
             #if defined(VIVID_DUAL_SLAB_SIDECAR_TILED)
             #define VIVID_DUAL_SLAB_SIDECAR_TILE_SIZE 8u
@@ -690,20 +693,64 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                         != VIVIDMATERIALSURFACEPROGRAMID_OPEN_PBROPAQUE)
                     return (VividDualSlabLayerSidecarOutput) 0;
                 #endif
-                const float4 clipPosition0 = TransformWorldToHClip(
-                    triangleData.positionWS0);
-                const float4 clipPosition1 = TransformWorldToHClip(
-                    triangleData.positionWS1);
-                const float4 clipPosition2 = TransformWorldToHClip(
-                    triangleData.positionWS2);
                 const float2 pixelNdc = ScreenCoordsToNDC(input.positionCS);
-                const VividBarycentricDerivatives barycentric =
-                    CalculateFullBarycentric(
+                VividBarycentricDerivatives barycentric;
+                if (_VividResolveUseDisplacedBarycentrics != 0u
+                    && VividIsTerrainNaniteTessellatedMaterial(triangleData.materialData))
+                {
+                    const float2 visibilityUv = ApplyScaleBias(input.uv, _VisibilityBufferScaleBias);
+                    const float rawPixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;
+                    const float pixelDepth = clamp(rawPixelDepth, 1e-6f, 1.0f - 1e-6f);
+                    const float ndcDxStep = _ScreenSize.z * 2.0f;
+                    #ifdef UNITY_UV_STARTS_AT_TOP
+                    const float ndcDyStep = -_ScreenSize.w * 2.0f;
+                    #else
+                    const float ndcDyStep = _ScreenSize.w * 2.0f;
+                    #endif
+                    const float4 h0 = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc, pixelDepth, 1.0f));
+                    const float4 col0 = float4(_VividResolveInvViewProjMatrix[0][0], _VividResolveInvViewProjMatrix[1][0], _VividResolveInvViewProjMatrix[2][0], _VividResolveInvViewProjMatrix[3][0]);
+                    const float4 col1 = float4(_VividResolveInvViewProjMatrix[0][1], _VividResolveInvViewProjMatrix[1][1], _VividResolveInvViewProjMatrix[2][1], _VividResolveInvViewProjMatrix[3][1]);
+                    const float4 hx = h0 + col0 * ndcDxStep;
+                    const float4 hy = h0 + col1 * ndcDyStep;
+                    const float3 displacedPixelWS = h0.xyz * (rcp(max(abs(h0.w), 1e-6f)) * (h0.w < 0.0f ? -1.0f : 1.0f));
+                    const float3 pixelWS_dx = hx.xyz * (rcp(max(abs(hx.w), 1e-6f)) * (hx.w < 0.0f ? -1.0f : 1.0f));
+                    const float3 pixelWS_dy = hy.xyz * (rcp(max(abs(hy.w), 1e-6f)) * (hy.w < 0.0f ? -1.0f : 1.0f));
+                    const float3 nWS0 = TransformInstanceObjectToWorldNormal(
+                        SafeNormalize(DecodeVividMeshletNormal(triangleData.vertex0)),
+                        triangleData.instanceData.WorldToObjectMatrix);
+                    const float3 nWS1 = TransformInstanceObjectToWorldNormal(
+                        SafeNormalize(DecodeVividMeshletNormal(triangleData.vertex1)),
+                        triangleData.instanceData.WorldToObjectMatrix);
+                    const float3 nWS2 = TransformInstanceObjectToWorldNormal(
+                        SafeNormalize(DecodeVividMeshletNormal(triangleData.vertex2)),
+                        triangleData.instanceData.WorldToObjectMatrix);
+                    barycentric = VividCalculateDisplacedTriangleBarycentrics(
+                        _WorldSpaceCameraPos,
+                        displacedPixelWS,
+                        pixelWS_dx,
+                        pixelWS_dy,
+                        triangleData.positionWS0,
+                        triangleData.positionWS1,
+                        triangleData.positionWS2,
+                        nWS0,
+                        nWS1,
+                        nWS2);
+                }
+                else
+                {
+                    const float4 clipPosition0 = TransformWorldToHClip(
+                        triangleData.positionWS0);
+                    const float4 clipPosition1 = TransformWorldToHClip(
+                        triangleData.positionWS1);
+                    const float4 clipPosition2 = TransformWorldToHClip(
+                        triangleData.positionWS2);
+                    barycentric = CalculateFullBarycentric(
                         clipPosition0,
                         clipPosition1,
                         clipPosition2,
                         pixelNdc,
                         _ScreenSize.zw);
+                }
                 const InterpolatedUV interpolatedUV = InterpolateUV(
                     barycentric,
                     triangleData.vertex0,

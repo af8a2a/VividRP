@@ -1333,6 +1333,9 @@ namespace VividRP.Runtime.GPUDriven
             Matrix4x4 worldToObjectMatrix = terrain.transform.worldToLocalMatrix;
             Bounds localBounds = ResolveTerrainLocalBounds(terrainData);
             int chunkCount = terrainData?.Chunks.Count ?? 0;
+            bool tessActive = terrain.IsNaniteTessellationActive;
+            float wpoPadding = tessActive ? terrain.DisplacementMagnitude + 0.01f : 0.0f;
+            float wpoDisableDistance = tessActive ? terrain.DisplacementFadeDistance : 0.0f;
 
             return new VividMeshletRendererRenderData
             {
@@ -1350,6 +1353,8 @@ namespace VividRP.Runtime.GPUDriven
                 flags = BuildTerrainFlags(terrain),
                 subMeshCount = chunkCount,
                 materialCount = terrainData != null ? 1 : 0,
+                worldPositionOffsetPadding = wpoPadding,
+                worldPositionOffsetDisableDistance = wpoDisableDistance,
             };
         }
 

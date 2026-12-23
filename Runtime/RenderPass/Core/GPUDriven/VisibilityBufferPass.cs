@@ -162,6 +162,11 @@ namespace VividRP.Runtime.RenderPass.Core
         private ComputeShader m_OccluderDepthPyramidCompute;
         private ComputeShader m_SoftwareRasterizerCompute;
         private ComputeShader m_NanitePatchSplitCompute;
+        private ComputeShader m_TerrainNaniteTessRasterCompute;
+        private int m_TerrainNaniteTessRasterKernel = -1;
+        private bool m_SupportsTerrainNaniteTessRaster;
+        private LocalKeyword m_TerrainTessRasterVtKeyword;
+        private LocalKeywordSpace m_TerrainTessRasterVtKeywordSpace;
         private CameraHistoryTexture m_OccluderDepthPyramidHistory;
         private RTHandle m_CurrentOccluderDepthPyramid;
         private Camera m_Camera;
@@ -329,6 +334,15 @@ namespace VividRP.Runtime.RenderPass.Core
             m_OccluderDepthPyramidCompute = resources?.OccluderDepthPyramidCompute;
             m_SoftwareRasterizerCompute = resources?.GPUSoftwareRasterizerCompute;
             m_NanitePatchSplitCompute = resources?.NanitePatchSplitCompute;
+            m_TerrainNaniteTessRasterCompute = resources?.TerrainNaniteTessRasterCompute;
+            m_TerrainNaniteTessRasterKernel = FindOptionalKernel(
+                m_TerrainNaniteTessRasterCompute,
+                VividSlabProgramDescriptor.DefaultTessRasterKernelName);
+            m_SupportsTerrainNaniteTessRaster = m_TerrainNaniteTessRasterKernel >= 0
+                && m_TerrainNaniteTessRasterCompute != null
+                && m_TerrainNaniteTessRasterCompute.IsSupported(m_TerrainNaniteTessRasterKernel);
+            m_TerrainTessRasterVtKeyword = default;
+            m_TerrainTessRasterVtKeywordSpace = default;
 
             m_CopyOccluderDepthKernel = FindOptionalKernel(m_OccluderDepthPyramidCompute, "CSCopyOccluderDepth");
             m_DownsampleOccluderDepthKernel = FindOptionalKernel(m_OccluderDepthPyramidCompute, "CSDownsampleOccluderDepth");
@@ -655,6 +669,11 @@ namespace VividRP.Runtime.RenderPass.Core
             m_OccluderDepthPyramidCompute = null;
             m_SoftwareRasterizerCompute = null;
             m_NanitePatchSplitCompute = null;
+            m_TerrainNaniteTessRasterCompute = null;
+            m_TerrainNaniteTessRasterKernel = -1;
+            m_SupportsTerrainNaniteTessRaster = false;
+            m_TerrainTessRasterVtKeyword = default;
+            m_TerrainTessRasterVtKeywordSpace = default;
             m_CopyOccluderDepthKernel = -1;
             m_DownsampleOccluderDepthKernel = -1;
             m_PrepareSwRasterKernel = -1;
@@ -1112,8 +1131,10 @@ namespace VividRP.Runtime.RenderPass.Core
             out Vector4 viewportSize)
         {
             viewportSize = Vector4.zero;
+            bool hasProgrammablePrograms = system?.SceneData?.HasProgrammableVisibilityRasterPrograms() == true;
+            bool hasTerrainTess = system?.SceneData?.HasTerrainNaniteTessellation == true;
             if (!m_NaniteTessellationEnabled
-                || system?.SceneData?.HasProgrammableVisibilityRasterPrograms() != true
+                || (!hasProgrammablePrograms && !hasTerrainTess)
                 || visibleMeshletRenderRequestsBuffer == null
                 || indirectArgsBuffer == null)
             {
@@ -1173,6 +1194,43 @@ namespace VividRP.Runtime.RenderPass.Core
                         out viewportSize))
                 {
                     anyDispatched = true;
+                }
+            }
+
+            if (hasTerrainTess
+                && TryResolveTerrainTessRasterKernel(system, out ComputeShader terrainTessCs, out int terrainTessKernel))
+            {
+                int terrainBinBase = system.SceneData.TerrainTessellationRasterBinBase;
+                if (terrainBinBase >= (int)VividRendererListID.Count
+                    && terrainBinBase + VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram
+                        <= indirectCommandCount)
+                {
+                    if (anyDispatched)
+                    {
+                        VividTessellationBuffers tessBuffers = system.GetOrCreateTessellationBuffers();
+                        BindVisibilityTargets(cmd, clearTargets: false);
+                        MergeNaniteTessellationToVisibilityBuffer(
+                            cmd,
+                            visibleMeshletRenderRequestsBuffer,
+                            tessBuffers,
+                            viewportSize);
+                        anyDispatched = false;
+                    }
+
+                    if (TryExecuteNaniteTessellationComputeForBin(
+                            cmd,
+                            visibleMeshletRenderRequestsBuffer,
+                            indirectArgsBuffer,
+                            system,
+                            terrainBinBase,
+                            terrainTessCs,
+                            terrainTessKernel,
+                            virtualTextureReady,
+                            in virtualTextureBinding,
+                            out viewportSize))
+                    {
+                        anyDispatched = true;
+                    }
                 }
             }
 
@@ -1298,22 +1356,25 @@ namespace VividRP.Runtime.RenderPass.Core
 
             VividGPUDrivenSystem system = VividGPUDrivenSystem.instance;
             IReadOnlyList<VividDynamicSlabProgramBinding> dynamicPrograms = system?.SceneData?.DynamicSlabPrograms;
-            if (dynamicPrograms == null || dynamicPrograms.Count == 0)
-                return;
-
             bool hasTessellatedProgram = false;
-            for (int i = 0; i < dynamicPrograms.Count; i++)
+            if (dynamicPrograms != null)
             {
-                VividSlabProgramDescriptor desc = dynamicPrograms[i].Descriptor;
-                if (desc?.SupportsNaniteTessellation == true
-                    && TryResolveTessRasterKernel(desc, system, out _, out _))
+                for (int i = 0; i < dynamicPrograms.Count; i++)
                 {
-                    hasTessellatedProgram = true;
-                    break;
+                    VividSlabProgramDescriptor desc = dynamicPrograms[i].Descriptor;
+                    if (desc?.SupportsNaniteTessellation == true
+                        && TryResolveTessRasterKernel(desc, system, out _, out _))
+                    {
+                        hasTessellatedProgram = true;
+                        break;
+                    }
                 }
             }
 
-            if (!hasTessellatedProgram)
+            bool hasTerrainTess = system?.SceneData?.HasTerrainNaniteTessellation == true
+                && TryResolveTerrainTessRasterKernel(system, out _, out _);
+
+            if (!hasTessellatedProgram && !hasTerrainTess)
                 return;
 
             m_TessViewportWidth = Mathf.Max(1, m_Depth.desc.Width > 0 ? m_Depth.desc.Width : fallbackWidth);
@@ -1379,8 +1440,45 @@ namespace VividRP.Runtime.RenderPass.Core
             out Vector4 viewportSize)
         {
             viewportSize = Vector4.zero;
+            if (!TryResolveTessRasterKernel(
+                    binding.Descriptor,
+                    system,
+                    out ComputeShader tessRasterCs,
+                    out int tessRasterKernel))
+            {
+                return false;
+            }
+
+            return TryExecuteNaniteTessellationComputeForBin(
+                cmd,
+                visibleMeshletRenderRequestsBuffer,
+                indirectArgsBuffer,
+                system,
+                binding.ProgrammableRasterBinBase,
+                tessRasterCs,
+                tessRasterKernel,
+                virtualTextureReady,
+                in virtualTextureBinding,
+                out viewportSize);
+        }
+
+        private bool TryExecuteNaniteTessellationComputeForBin(
+            CommandBuffer cmd,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer indirectArgsBuffer,
+            VividGPUDrivenSystem system,
+            int rasterBinBase,
+            ComputeShader tessRasterCs,
+            int tessRasterKernel,
+            bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding,
+            out Vector4 viewportSize)
+        {
+            viewportSize = Vector4.zero;
             if (!m_NaniteTessellationEnabled
                 || system == null
+                || tessRasterCs == null
+                || tessRasterKernel < 0
                 || m_NanitePatchSplitCompute == null
                 || m_SoftwareRasterizerCompute == null
                 || m_PrepareSwRaster64Kernel < 0
@@ -1411,15 +1509,6 @@ namespace VividRP.Runtime.RenderPass.Core
             if (tessBuffers == null || !tessBuffers.IsAllocated)
                 return false;
 
-            if (!TryResolveTessRasterKernel(
-                    binding.Descriptor,
-                    system,
-                    out ComputeShader tessRasterCs,
-                    out int tessRasterKernel))
-            {
-                return false;
-            }
-
             using (new ProfilingScope(cmd, s_NaniteTessellationProfilingSampler))
             {
                 float invDiceRate = 1.0f / Mathf.Max(0.5f, m_TessellationPixelsPerEdge);
@@ -1444,7 +1533,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.DispatchCompute(m_NanitePatchSplitCompute, m_ResetTessellationQueuesKernel, 1, 1, 1);
                 }
 
-                // 2. Seed triangles from each active cull slot bin belonging to this displacement Slab program.
+                // 2. Seed triangles from each active cull slot bin belonging to this tessellation raster bin.
                 using (new ProfilingScope(cmd, s_NaniteTessSeedPatchesSampler))
                 {
                     cmd.SetComputeMatrixParam(m_NanitePatchSplitCompute, VividGPUDrivenShaderIDs._TessViewMatrix, m_TessViewMatrix);
@@ -1472,7 +1561,7 @@ namespace VividRP.Runtime.RenderPass.Core
                         if (!IsMainViewCullSlotActive(system, cullSlot))
                             continue;
 
-                        int binIndex = binding.ProgrammableRasterBinBase + cullSlot;
+                        int binIndex = rasterBinBase + cullSlot;
                         cmd.SetComputeIntParam(m_NanitePatchSplitCompute, VividGPUDrivenShaderIDs._TessSourceRasterBinBase, binIndex);
                         cmd.DispatchCompute(m_NanitePatchSplitCompute, m_PrepareTessSeedArgsKernel, 1, 1, 1);
                         cmd.DispatchCompute(m_NanitePatchSplitCompute, m_SeedClusterPatchesKernel, tessBuffers.PatchSplitArgs1Buffer, 0);
@@ -1666,6 +1755,40 @@ namespace VividRP.Runtime.RenderPass.Core
                 ref cache.TessRasterVtKeyword,
                 ref cache.TessRasterVtKeywordSpace);
             kernel = cache.TessRasterKernel;
+            return true;
+        }
+
+        private bool TryResolveTerrainTessRasterKernel(
+            VividGPUDrivenSystem system,
+            out ComputeShader tessRasterCs,
+            out int kernel)
+        {
+            if (m_TerrainNaniteTessRasterCompute == null)
+            {
+                ComputeShader loaded = PipelineResourceManager.Get<VividRPCoreResources>()?.TerrainNaniteTessRasterCompute;
+                if (loaded != null)
+                {
+                    m_TerrainNaniteTessRasterCompute = loaded;
+                    m_TerrainNaniteTessRasterKernel = FindOptionalKernel(
+                        m_TerrainNaniteTessRasterCompute,
+                        VividSlabProgramDescriptor.DefaultTessRasterKernelName);
+                    m_SupportsTerrainNaniteTessRaster = m_TerrainNaniteTessRasterKernel >= 0
+                        && m_TerrainNaniteTessRasterCompute.IsSupported(m_TerrainNaniteTessRasterKernel);
+                    m_TerrainTessRasterVtKeyword = default;
+                    m_TerrainTessRasterVtKeywordSpace = default;
+                }
+            }
+
+            tessRasterCs = m_TerrainNaniteTessRasterCompute;
+            kernel = -1;
+            if (!m_SupportsTerrainNaniteTessRaster || tessRasterCs == null)
+                return false;
+
+            system?.ConfigureTextureBackendKeyword(
+                tessRasterCs,
+                ref m_TerrainTessRasterVtKeyword,
+                ref m_TerrainTessRasterVtKeywordSpace);
+            kernel = m_TerrainNaniteTessRasterKernel;
             return true;
         }
 
@@ -1959,6 +2082,42 @@ namespace VividRP.Runtime.RenderPass.Core
                     virtualTextureReady,
                     virtualTextureBinding,
                     ref meshShaderDispatchCount);
+
+                // Fallback: if terrain Nanite Tessellation is allocated a dedicated bin but global
+                // Nanite Tessellation compute is disabled/unavailable, draw the terrain bin via HW raster.
+                if (system?.SceneData?.HasTerrainNaniteTessellation == true
+                    && (!m_NaniteTessellationEnabled
+                        || !TryResolveTerrainTessRasterKernel(system, out _, out _)))
+                {
+                    int terrainBinBase = system.SceneData.TerrainTessellationRasterBinBase;
+                    int indirectCommandCount = indirectArgsBuffer.count / 4;
+                    if (terrainBinBase >= (int)VividRendererListID.Count
+                        && terrainBinBase + VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram
+                            <= indirectCommandCount)
+                    {
+                        for (int cullSlot = 0; cullSlot < VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram; cullSlot++)
+                        {
+                            if (!IsMainViewCullSlotActive(system, cullSlot))
+                                continue;
+
+                            int materialIndex = cullSlot switch
+                            {
+                                1 => (int)VividRendererListID.CullFront,
+                                2 => (int)VividRendererListID.CullOff,
+                                _ => (int)VividRendererListID.Default,
+                            };
+                            DrawRendererListLegacyForBin(
+                                cmd,
+                                visibleMeshletRenderRequestsBuffer,
+                                indirectArgsBuffer,
+                                system,
+                                materialIndex,
+                                terrainBinBase + cullSlot,
+                                virtualTextureReady,
+                                virtualTextureBinding);
+                        }
+                    }
+                }
             }
 
             if (system?.SceneData?.HasProgrammableVisibilityRasterPrograms() == true)
@@ -2310,14 +2469,35 @@ namespace VividRP.Runtime.RenderPass.Core
             bool virtualTextureReady,
             in VirtualTextureSpaceBinding virtualTextureBinding)
         {
-            Material material = m_Materials[rendererListIndex];
+            DrawRendererListLegacyForBin(
+                cmd,
+                visibleMeshletRenderRequestsBuffer,
+                indirectArgsBuffer,
+                system,
+                rendererListIndex,
+                rendererListIndex,
+                virtualTextureReady,
+                in virtualTextureBinding);
+        }
+
+        private void DrawRendererListLegacyForBin(
+            CommandBuffer cmd,
+            GraphicsBuffer visibleMeshletRenderRequestsBuffer,
+            GraphicsBuffer indirectArgsBuffer,
+            VividGPUDrivenSystem system,
+            int materialIndex,
+            int commandBinIndex,
+            bool virtualTextureReady,
+            in VirtualTextureSpaceBinding virtualTextureBinding)
+        {
+            Material material = m_Materials[materialIndex];
             if (material == null)
                 return;
 
             m_DrawProperties.Clear();
             m_DrawProperties.SetBuffer(s_VisibleMeshletRenderRequestsId, visibleMeshletRenderRequestsBuffer);
             m_DrawProperties.SetBuffer(s_UnityIndirectDrawArgsId, indirectArgsBuffer);
-            m_DrawProperties.SetInteger(s_UnityBaseCommandIdId, rendererListIndex);
+            m_DrawProperties.SetInteger(s_UnityBaseCommandIdId, commandBinIndex);
             if (system?.UsesVirtualTexture == true && virtualTextureReady)
             {
                 GPUDrivenVirtualTextureBindingUtility.BindSpaceProperties(
@@ -2336,7 +2516,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 0,
                 MeshTopology.Triangles,
                 indirectArgsBuffer,
-                rendererListIndex * IndirectDrawArgsByteStride,
+                commandBinIndex * IndirectDrawArgsByteStride,
                 m_DrawProperties);
         }
 

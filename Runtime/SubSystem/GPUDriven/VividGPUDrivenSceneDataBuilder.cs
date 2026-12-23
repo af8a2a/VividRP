@@ -1690,7 +1690,16 @@ namespace VividRP.Runtime.GPUDriven
                     out liveControl0,
                     out liveControl1,
                     out liveAlphamapRevision);
-            uint terrainRevision = ComputeTerrainMaterialRevision(terrainData, hasLiveAlphamap, liveAlphamapRevision);
+            bool enableNaniteTess = terrain != null && terrain.IsNaniteTessellationActive;
+            Vector4 terrainDisplacementParams = enableNaniteTess
+                ? terrain.TerrainDisplacementParams
+                : Vector4.zero;
+            uint terrainRevision = ComputeTerrainMaterialRevision(
+                terrainData,
+                hasLiveAlphamap,
+                liveAlphamapRevision,
+                enableNaniteTess,
+                terrainDisplacementParams);
             uint terrainRVTRecordIndex = 0u;
             bool usesTerrainRVT = !hasLiveAlphamap
                                   && terrainData != null
@@ -1700,7 +1709,7 @@ namespace VividRP.Runtime.GPUDriven
                                       terrainData,
                                       terrainRevision,
                                       out terrainRVTRecordIndex);
-            EntityId objectId = (usesTerrainRVT || hasLiveAlphamap) && terrain != null
+            EntityId objectId = (usesTerrainRVT || hasLiveAlphamap || enableNaniteTess) && terrain != null
                 ? terrain.GetEntityId()
                 : terrainData != null
                     ? terrainData.GetEntityId()
@@ -1808,9 +1817,20 @@ namespace VividRP.Runtime.GPUDriven
                 sceneData.MutableSurfaceBindings.Add(textureBackend.CreateSurfaceBinding(surfaceTextures));
             }
 
+            if (enableNaniteTess)
+            {
+                materialData.MaterialFlags |= VividMaterialFlags.TerrainNaniteTessellation;
+                materialData.TerrainDisplacementParams = new float4(
+                    terrainDisplacementParams.x,
+                    terrainDisplacementParams.y,
+                    terrainDisplacementParams.z,
+                    terrainDisplacementParams.w);
+            }
+
             bool usesSpecialTerrainResolve = (materialData.MaterialFlags
                 & (VividMaterialFlags.Terrain
-                    | VividMaterialFlags.TerrainRuntimeVirtualTexture)) != 0;
+                    | VividMaterialFlags.TerrainRuntimeVirtualTexture
+                    | VividMaterialFlags.TerrainNaniteTessellation)) != 0;
             if (!usesSpecialTerrainResolve
                 && surfaceBindingIndex < (uint) sceneData.SurfaceBindingCount)
             {
@@ -1851,7 +1871,9 @@ namespace VividRP.Runtime.GPUDriven
         private static uint ComputeTerrainMaterialRevision(
             VividTerrainData terrainData,
             bool hasLiveAlphamap = false,
-            uint liveAlphamapRevision = 0u)
+            uint liveAlphamapRevision = 0u,
+            bool enableNaniteTessellation = false,
+            Vector4 terrainDisplacementParams = default)
         {
             if (terrainData == null)
             {
@@ -1863,6 +1885,8 @@ namespace VividRP.Runtime.GPUDriven
                 uint hash = 2166136261u;
                 hash = (hash ^ (hasLiveAlphamap ? 1u : 0u)) * 16777619u;
                 hash = (hash ^ liveAlphamapRevision) * 16777619u;
+                hash = (hash ^ (enableNaniteTessellation ? 1u : 0u)) * 16777619u;
+                hash = (hash ^ (uint) terrainDisplacementParams.GetHashCode()) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Layers.Count) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Size.GetHashCode()) * 16777619u;
                 hash = (hash ^ GetObjectRevisionId(terrainData.SourceMaterial)) * 16777619u;

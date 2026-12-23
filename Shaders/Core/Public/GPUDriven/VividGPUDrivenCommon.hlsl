@@ -147,7 +147,9 @@ float VividCombineWpoDisableDistance(const float a, const float b)
 float VividResolveEffectiveWpoPaddingWS(
     const float rawWpoPadWS,
     const float sectionWpoDisableDistance,
-    const float4x4 objectToWorldMatrix)
+    const float4x4 objectToWorldMatrix,
+    const float3 localBoundsMin,
+    const float3 localBoundsMax)
 {
     const float clampedPad = max(rawWpoPadWS, 0.0f);
     if (clampedPad <= 0.0f)
@@ -161,17 +163,35 @@ float VividResolveEffectiveWpoPaddingWS(
         const float3 refCamPosWS = _VividWpoDisableCameraPos.w > 0.5f
             ? _VividWpoDisableCameraPos.xyz
             : _WorldSpaceCameraPos;
-        const float3 instanceOriginWS = float3(
-            objectToWorldMatrix[0][3],
-            objectToWorldMatrix[1][3],
-            objectToWorldMatrix[2][3]);
-        const float dist = length(instanceOriginWS - refCamPosWS);
+        const float3 localCenter = (localBoundsMin + localBoundsMax) * 0.5f;
+        const float3 localExtent = max(localBoundsMax - localBoundsMin, 0.0f.xxx) * 0.5f;
+        const float3 centerWS = mul(objectToWorldMatrix, float4(localCenter, 1.0f)).xyz;
+        const float3x3 m3 = (float3x3)objectToWorldMatrix;
+        const float3 worldExtent =
+            abs(float3(m3[0][0], m3[1][0], m3[2][0])) * localExtent.x
+            + abs(float3(m3[0][1], m3[1][1], m3[2][1])) * localExtent.y
+            + abs(float3(m3[0][2], m3[1][2], m3[2][2])) * localExtent.z;
+        const float3 delta = max(abs(refCamPosWS - centerWS) - worldExtent, 0.0f.xxx);
+        const float dist = length(delta);
         // Conservative 0.5% margin prevents bounds underestimation near the fade cutoff.
         if (dist >= disableDist * 1.005f)
             return 0.0f;
     }
 
     return clampedPad;
+}
+
+float VividResolveEffectiveWpoPaddingWS(
+    const float rawWpoPadWS,
+    const float sectionWpoDisableDistance,
+    const float4x4 objectToWorldMatrix)
+{
+    return VividResolveEffectiveWpoPaddingWS(
+        rawWpoPadWS,
+        sectionWpoDisableDistance,
+        objectToWorldMatrix,
+        0.0f.xxx,
+        0.0f.xxx);
 }
 
 uint ExtractPrimitiveInstanceFlags(const uint primitiveFlags)
@@ -220,7 +240,9 @@ VividInstanceData PullPrimitiveSceneInstanceData(const uint drawSectionIndex)
     const float effectiveWpoPadWS = VividResolveEffectiveWpoPaddingWS(
         section.LocalBoundsMax.w,
         wpoDisableDist,
-        transformData.ObjectToWorldMatrix);
+        transformData.ObjectToWorldMatrix,
+        section.LocalBoundsMin.xyz,
+        section.LocalBoundsMax.xyz);
     result.ObjectToWorldMatrix = transformData.ObjectToWorldMatrix;
     result.WorldToObjectMatrix = transformData.WorldToObjectMatrix;
     result.AABBMin = float4(section.LocalBoundsMin.xyz, wpoDisableDist);
@@ -329,7 +351,9 @@ bool TryPullInstanceCullHeader(
         header.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
             section.LocalBoundsMax.w,
             VividUnpackSectionWpoDisableDistance(section.Flags),
-            header.ObjectToWorldMatrix);
+            header.ObjectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         header.GeometryIndex = section.GeometryIndex;
         header.GeometryGeneration = section.GeometryGeneration;
         header.MaterialIndex = section.MaterialIndex;
@@ -351,7 +375,9 @@ bool TryPullInstanceCullHeader(
     header.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
         instanceData.AABBMax.w,
         instanceData.AABBMin.w,
-        instanceData.ObjectToWorldMatrix);
+        instanceData.ObjectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     header.GeometryIndex = instanceData.TopMeshLODStartIndex;
     header.GeometryGeneration = instanceData.TotalMeshLODCount;
     header.MaterialIndex = instanceData.MeshLODLevelCount;
@@ -430,7 +456,9 @@ bool TryPullInstanceLODTraversalData(
         lodData.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
             section.LocalBoundsMax.w,
             VividUnpackSectionWpoDisableDistance(section.Flags),
-            lodData.ObjectToWorldMatrix);
+            lodData.ObjectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         lodData.TopMeshLODStartIndex = geometry.LegacyTopMeshLODStartIndex;
         lodData.TotalMeshLODCount = geometry.LegacyTotalMeshLODCount;
         lodData.MeshLODLevelCount = geometry.LegacyMeshLODLevelCount;
@@ -446,7 +474,9 @@ bool TryPullInstanceLODTraversalData(
     lodData.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
         instanceData.AABBMax.w,
         instanceData.AABBMin.w,
-        instanceData.ObjectToWorldMatrix);
+        instanceData.ObjectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     lodData.TopMeshLODStartIndex = instanceData.TopMeshLODStartIndex;
     lodData.TotalMeshLODCount = instanceData.TotalMeshLODCount;
     lodData.MeshLODLevelCount = instanceData.MeshLODLevelCount;
@@ -501,7 +531,9 @@ VividInstanceLODBuildData PullInstanceLODBuildData(const uint instanceIndex)
         result.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
             section.LocalBoundsMax.w,
             VividUnpackSectionWpoDisableDistance(section.Flags),
-            result.ObjectToWorldMatrix);
+            result.ObjectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         result.TopMeshLODStartIndex = geometry.LegacyTopMeshLODStartIndex;
         result.MeshLODLevelCount = geometry.LegacyMeshLODLevelCount;
         result.BaseRendererListID = (uint) material.RendererListID;
@@ -517,7 +549,9 @@ VividInstanceLODBuildData PullInstanceLODBuildData(const uint instanceIndex)
     result.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
         instanceData.AABBMax.w,
         instanceData.AABBMin.w,
-        instanceData.ObjectToWorldMatrix);
+        instanceData.ObjectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     result.TopMeshLODStartIndex = instanceData.TopMeshLODStartIndex;
     result.MeshLODLevelCount = instanceData.MeshLODLevelCount;
     result.BaseRendererListID = (uint) materialData.RendererListID;
@@ -567,7 +601,9 @@ VividInstanceMeshletCullData PullInstanceMeshletCullData(const uint instanceInde
         result.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
             section.LocalBoundsMax.w,
             VividUnpackSectionWpoDisableDistance(section.Flags),
-            result.ObjectToWorldMatrix);
+            result.ObjectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         result.BaseRendererListID = (uint) material.RendererListID;
         result.InstanceFlags = ExtractPrimitiveInstanceFlags(primitive.Flags);
         result.TransformIndex = primitive.TransformIndex;
@@ -581,7 +617,9 @@ VividInstanceMeshletCullData PullInstanceMeshletCullData(const uint instanceInde
     result.WpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
         instanceData.AABBMax.w,
         instanceData.AABBMin.w,
-        instanceData.ObjectToWorldMatrix);
+        instanceData.ObjectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     result.BaseRendererListID = (uint) materialData.RendererListID;
     result.InstanceFlags = (uint) instanceData.Flags;
     result.TransformIndex = instanceIndex;
@@ -627,7 +665,9 @@ bool TryPullInstanceBoundsTransform(
         wpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
             section.LocalBoundsMax.w,
             VividUnpackSectionWpoDisableDistance(section.Flags),
-            objectToWorldMatrix);
+            objectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         return true;
     }
 
@@ -636,7 +676,9 @@ bool TryPullInstanceBoundsTransform(
     wpoPaddingWS = VividResolveEffectiveWpoPaddingWS(
         instanceData.AABBMax.w,
         instanceData.AABBMin.w,
-        objectToWorldMatrix);
+        objectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     return true;
 }
 
@@ -1081,7 +1123,9 @@ float VividGetInstanceWpoPaddingWS(const VividInstanceData instanceData)
     return VividResolveEffectiveWpoPaddingWS(
         instanceData.AABBMax.w,
         instanceData.AABBMin.w,
-        instanceData.ObjectToWorldMatrix);
+        instanceData.ObjectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
 }
 
 float4 ComputeInstanceBoundingSphereWS(const VividInstanceData instanceData)

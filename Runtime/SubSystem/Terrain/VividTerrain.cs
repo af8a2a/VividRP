@@ -47,6 +47,22 @@ namespace VividRP.Runtime
         [SerializeField]
         private uint m_RenderingLayerMask = 1u;
 
+        [Header("Nanite Tessellation")]
+        [SerializeField]
+        private bool m_EnableNaniteTessellation;
+
+        [SerializeField, Range(0.0f, 0.5f)]
+        private float m_DisplacementMagnitude = 0.08f;
+
+        [SerializeField, Range(0.0f, 1.0f)]
+        private float m_DisplacementMidLevel = 0.5f;
+
+        [SerializeField, Range(0.0f, 6.0f)]
+        private float m_DisplacementMipLevel = 0.5f;
+
+        [SerializeField, Min(0.0f)]
+        private float m_DisplacementFadeDistance = 48.0f;
+
         [NonSerialized]
         private VividTerrainData m_TrackedData;
 
@@ -70,6 +86,21 @@ namespace VividRP.Runtime
 
         [NonSerialized]
         private uint m_TrackedRenderingLayerMask = 1u;
+
+        [NonSerialized]
+        private bool m_TrackedEnableNaniteTessellation;
+
+        [NonSerialized]
+        private float m_TrackedDisplacementMagnitude;
+
+        [NonSerialized]
+        private float m_TrackedDisplacementMidLevel;
+
+        [NonSerialized]
+        private float m_TrackedDisplacementMipLevel;
+
+        [NonSerialized]
+        private float m_TrackedDisplacementFadeDistance;
 
         [NonSerialized]
         private bool m_IsUsingGPUDrivenRendering;
@@ -162,6 +193,86 @@ namespace VividRP.Runtime
                 return sourceTerrain != null ? sourceTerrain.renderingLayerMask : m_RenderingLayerMask;
             }
         }
+
+        public bool EnableNaniteTessellation
+        {
+            get => m_EnableNaniteTessellation;
+            set
+            {
+                if (m_EnableNaniteTessellation == value)
+                    return;
+                m_EnableNaniteTessellation = value;
+                if (m_IsUsingGPUDrivenRendering)
+                    VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+            }
+        }
+
+        public float DisplacementMagnitude
+        {
+            get => Mathf.Clamp(m_DisplacementMagnitude, 0.0f, 0.5f);
+            set
+            {
+                float clamped = Mathf.Clamp(value, 0.0f, 0.5f);
+                if (Mathf.Approximately(m_DisplacementMagnitude, clamped))
+                    return;
+                m_DisplacementMagnitude = clamped;
+                if (m_IsUsingGPUDrivenRendering)
+                    VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+            }
+        }
+
+        public float DisplacementMidLevel
+        {
+            get => Mathf.Clamp01(m_DisplacementMidLevel);
+            set
+            {
+                float clamped = Mathf.Clamp01(value);
+                if (Mathf.Approximately(m_DisplacementMidLevel, clamped))
+                    return;
+                m_DisplacementMidLevel = clamped;
+                if (m_IsUsingGPUDrivenRendering)
+                    VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+            }
+        }
+
+        public float DisplacementMipLevel
+        {
+            get => Mathf.Clamp(m_DisplacementMipLevel, 0.0f, 6.0f);
+            set
+            {
+                float clamped = Mathf.Clamp(value, 0.0f, 6.0f);
+                if (Mathf.Approximately(m_DisplacementMipLevel, clamped))
+                    return;
+                m_DisplacementMipLevel = clamped;
+                if (m_IsUsingGPUDrivenRendering)
+                    VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+            }
+        }
+
+        public float DisplacementFadeDistance
+        {
+            get => Mathf.Max(0.0f, m_DisplacementFadeDistance);
+            set
+            {
+                float clamped = Mathf.Max(0.0f, value);
+                if (Mathf.Approximately(m_DisplacementFadeDistance, clamped))
+                    return;
+                m_DisplacementFadeDistance = clamped;
+                if (m_IsUsingGPUDrivenRendering)
+                    VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+            }
+        }
+
+        public bool IsNaniteTessellationActive =>
+            m_EnableNaniteTessellation && DisplacementMagnitude > 1e-5f;
+
+        internal Vector4 TerrainDisplacementParams => IsNaniteTessellationActive
+            ? new Vector4(
+                DisplacementMagnitude,
+                DisplacementMidLevel,
+                DisplacementMipLevel,
+                DisplacementFadeDistance)
+            : Vector4.zero;
 
 #if UNITY_EDITOR
         public static bool LiveAlphamapPreviewEnabled
@@ -695,6 +806,19 @@ namespace VividRP.Runtime
 
             ShadowCastingMode currentShadowMode = ShadowCastingMode;
             uint currentRenderingLayerMask = RenderingLayerMask;
+            bool tessellationChanged =
+                m_TrackedEnableNaniteTessellation != m_EnableNaniteTessellation
+                || !Mathf.Approximately(m_TrackedDisplacementMagnitude, DisplacementMagnitude)
+                || !Mathf.Approximately(m_TrackedDisplacementMidLevel, DisplacementMidLevel)
+                || !Mathf.Approximately(m_TrackedDisplacementMipLevel, DisplacementMipLevel)
+                || !Mathf.Approximately(m_TrackedDisplacementFadeDistance, DisplacementFadeDistance);
+            if (tessellationChanged)
+            {
+                VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+                SyncTrackedState(sourceTerrain);
+                return;
+            }
+
             if (m_TrackedGameObjectLayer != gameObject.layer
                 || m_TrackedShadowCastingMode != currentShadowMode
                 || m_TrackedRenderingLayerMask != currentRenderingLayerMask)
@@ -810,6 +934,11 @@ namespace VividRP.Runtime
             m_TrackedGameObjectLayer = gameObject.layer;
             m_TrackedShadowCastingMode = sourceTerrain != null ? sourceTerrain.shadowCastingMode : m_ShadowCastingMode;
             m_TrackedRenderingLayerMask = sourceTerrain != null ? sourceTerrain.renderingLayerMask : m_RenderingLayerMask;
+            m_TrackedEnableNaniteTessellation = m_EnableNaniteTessellation;
+            m_TrackedDisplacementMagnitude = DisplacementMagnitude;
+            m_TrackedDisplacementMidLevel = DisplacementMidLevel;
+            m_TrackedDisplacementMipLevel = DisplacementMipLevel;
+            m_TrackedDisplacementFadeDistance = DisplacementFadeDistance;
             transform.hasChanged = false;
         }
 

@@ -37,6 +37,33 @@ namespace VividRP.Editor.TerrainTools
             }
 
             EditorGUILayout.PropertyField(serializedObject.FindProperty("m_ReceiveShadows"));
+
+            SerializedProperty enableTessProp = serializedObject.FindProperty("m_EnableNaniteTessellation");
+            EditorGUILayout.Space(4.0f);
+            EditorGUILayout.PropertyField(
+                enableTessProp,
+                new GUIContent(
+                    "Enable Nanite Tessellation",
+                    "Subdivide GPUDriven terrain meshlets into micro-triangles and displace along terrain normals using MaskMap.B height."));
+            if (enableTessProp.boolValue)
+            {
+                using (new EditorGUI.IndentLevelScope())
+                {
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("m_DisplacementMagnitude"),
+                        new GUIContent("Displacement Magnitude (m)"));
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("m_DisplacementMidLevel"),
+                        new GUIContent("Displacement Mid-Level"));
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("m_DisplacementMipLevel"),
+                        new GUIContent("Height Mip Bias"));
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("m_DisplacementFadeDistance"),
+                        new GUIContent("Fade Distance (m)"));
+                }
+            }
+
             serializedObject.ApplyModifiedProperties();
 
             DrawRebuildActions(terrain);

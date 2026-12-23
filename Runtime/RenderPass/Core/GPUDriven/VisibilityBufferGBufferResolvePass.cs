@@ -521,6 +521,18 @@ namespace VividRP.Runtime.RenderPass.Core
             m_DrawProperties.Clear();
             m_DrawProperties.SetTexture(VisibilityBufferId, visibilityTexture);
             m_DrawProperties.SetVector(VisibilityBufferScaleBiasId, m_VisibilityBuffer.innerHandle.GetScaleBias());
+            bool useTerrainDisplacedBaryRaster = m_NaniteTessellationEnabled
+                && system?.SceneData?.HasTerrainNaniteTessellation == true
+                && m_VisibilityDepth?.innerHandle.IsValid() == true;
+            m_DrawProperties.SetInt(
+                VividGPUDrivenShaderIDs._VividResolveUseDisplacedBarycentrics,
+                useTerrainDisplacedBaryRaster ? 1 : 0);
+            m_DrawProperties.SetMatrix(
+                VividGPUDrivenShaderIDs._VividResolveInvViewProjMatrix,
+                m_InvViewProjMatrix);
+            m_DrawProperties.SetTexture(
+                VividGPUDrivenShaderIDs._VisibilityDepthTexture,
+                useTerrainDisplacedBaryRaster ? (Texture)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
             if (attributes0Texture != null)
             {
                 m_DrawProperties.SetTexture(VisibilityBufferAttributes0Id, attributes0Texture);
@@ -735,10 +747,21 @@ namespace VividRP.Runtime.RenderPass.Core
                 1.0f / Mathf.Max(1, m_ResolveWidth),
                 1.0f / Mathf.Max(1, m_ResolveHeight));
 
+            bool useTerrainDisplacedBary = m_NaniteTessellationEnabled
+                && system?.SceneData?.HasTerrainNaniteTessellation == true
+                && m_VisibilityDepth?.innerHandle.IsValid() == true;
             cmd.SetComputeVectorParam(m_ResolveCompute, VisibilityBufferScaleBiasId, visibilityScaleBias);
             cmd.SetComputeVectorParam(m_ResolveCompute, ResolveOutputSizeId, resolveOutputSize);
             cmd.SetComputeIntParam(m_ResolveCompute, WriteDualSlabSidecarId, m_RequiresDualSlabSidecar ? 1 : 0);
             cmd.SetComputeIntParam(m_ResolveCompute, WriteSubstrateClosureBufferId, writeSubstrate ? 1 : 0);
+            cmd.SetComputeIntParam(
+                m_ResolveCompute,
+                VividGPUDrivenShaderIDs._VividResolveUseDisplacedBarycentrics,
+                useTerrainDisplacedBary ? 1 : 0);
+            cmd.SetComputeMatrixParam(
+                m_ResolveCompute,
+                VividGPUDrivenShaderIDs._VividResolveInvViewProjMatrix,
+                m_InvViewProjMatrix);
 
             RenderTargetIdentifier substrateOutputId = writeSubstrate
                 ? (RenderTargetIdentifier)m_SubstrateClosureBufferHandle
@@ -775,6 +798,11 @@ namespace VividRP.Runtime.RenderPass.Core
                 }
 
                 cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferKernel, VisibilityBufferId, visibilityTexture);
+                cmd.SetComputeTextureParam(
+                    m_ResolveCompute,
+                    m_ResolveVisibilityBufferKernel,
+                    VividGPUDrivenShaderIDs._VisibilityDepthTexture,
+                    useTerrainDisplacedBary ? (RenderTargetIdentifier)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
                 cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferKernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
                 cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferKernel, OutGBuffer1Id, m_GBuffer1.innerHandle);
                 cmd.SetComputeTextureParam(m_ResolveCompute, m_ResolveVisibilityBufferKernel, OutGBuffer2Id, m_GBuffer2.innerHandle);
@@ -1088,6 +1116,15 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, VisibilityBufferId, visibilityTexture);
+            if (kernel == m_ResolveVisibilityBufferBinnedKernel)
+            {
+                bool bindDepth = m_NaniteTessellationEnabled && m_VisibilityDepth?.innerHandle.IsValid() == true;
+                cmd.SetComputeTextureParam(
+                    m_ResolveCompute,
+                    kernel,
+                    VividGPUDrivenShaderIDs._VisibilityDepthTexture,
+                    bindDepth ? (RenderTargetIdentifier)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
+            }
             cmd.SetComputeBufferParam(m_ResolveCompute, kernel, MaterialBinTileListSRVId, m_MaterialBinTileListBuffer);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer1Id, m_GBuffer1.innerHandle);

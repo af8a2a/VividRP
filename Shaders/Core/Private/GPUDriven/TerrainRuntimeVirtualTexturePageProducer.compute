@@ -376,7 +376,7 @@ void CS(const uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 baseColor = 0.0.xxx;
     float3 normalTS = 0.0.xxx;
-    float3 mask = 0.0.xxx;
+    float4 mask = 0.0.xxxx;
     [unroll]
     for (uint subsampleY = 0u; subsampleY < kSubsampleGridSize; ++subsampleY)
     {
@@ -396,7 +396,7 @@ void CS(const uint3 dispatchThreadID : SV_DispatchThreadID)
 
             float3 subsampleBaseColor = 0.0.xxx;
             float3 subsampleNormalTS = 0.0.xxx;
-            float3 subsampleMask = 0.0.xxx;
+            float4 subsampleMask = 0.0.xxxx;
 
             [unroll]
             for (uint layerIndex = 0u; layerIndex < 8u; ++layerIndex)
@@ -420,18 +420,20 @@ void CS(const uint3 dispatchThreadID : SV_DispatchThreadID)
 
                 float sampledMetallic = materialParams.y;
                 float sampledAmbientOcclusion = 1.0;
+                float sampledHeight = 0.5;
                 float sampledSmoothness = materialParams.z;
                 if ((presence & 4u) != 0u)
                 {
                     const float4 sampledMask = SampleMask(layerIndex, layerUv, tilingOffset.xy);
                     sampledMetallic = sampledMask.r;
                     sampledAmbientOcclusion = sampledMask.g;
+                    sampledHeight = sampledMask.b;
                     sampledSmoothness = sampledMask.a;
                 }
 
                 subsampleBaseColor += sampledBaseColor * weight;
                 subsampleNormalTS += sampledNormal * weight;
-                subsampleMask += float3(sampledMetallic, sampledAmbientOcclusion, sampledSmoothness) * weight;
+                subsampleMask += float4(sampledMetallic, sampledAmbientOcclusion, sampledHeight, sampledSmoothness) * weight;
             }
 
 
@@ -439,11 +441,13 @@ void CS(const uint3 dispatchThreadID : SV_DispatchThreadID)
             subsampleNormalTS = subsampleNormalLengthSquared > 1e-8
                 ? subsampleNormalTS * rsqrt(subsampleNormalLengthSquared)
                 : float3(0.0, 0.0, 1.0);
+            float3 decalMask = float3(subsampleMask.r, subsampleMask.g, subsampleMask.a);
             ApplyTerrainDecals(
                 terrainUv,
                 subsampleBaseColor,
                 subsampleNormalTS,
-                subsampleMask);
+                decalMask);
+            subsampleMask = float4(decalMask.x, decalMask.y, subsampleMask.z, decalMask.z);
             baseColor += subsampleBaseColor * kSubsampleWeight;
             normalTS += subsampleNormalTS * kSubsampleWeight;
             mask += subsampleMask * kSubsampleWeight;
@@ -462,7 +466,7 @@ void CS(const uint3 dispatchThreadID : SV_DispatchThreadID)
     _OutputPages[uint3(outputPixel, baseSlice + 2u)] = float4(
         saturate(mask.r),
         saturate(mask.g),
-        1.0,
-        saturate(mask.b));
+        saturate(mask.b),
+        saturate(mask.a));
     _OutputPages[uint3(outputPixel, baseSlice + 3u)] = 1.0.xxxx;
 }

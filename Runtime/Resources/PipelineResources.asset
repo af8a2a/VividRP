@@ -131,6 +131,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 12e9410ea4084714e93e7a840f9fdcbd, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/PrimitiveSceneScatterUpload.compute
     ResourceObject: {fileID: 7200000, guid: d88c363b826235f4fbe67142e4ed37ea, type: 3}
+  - ResourceName: Shaders/Core/Private/GPUDriven/TerrainNaniteTessRaster
+    ResourceObject: {fileID: 7200000, guid: 8649057ba4ad86e469c8a7075b7dfed0, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/TerrainRuntimeVirtualTexturePageProducer.compute
     ResourceObject: {fileID: 7200000, guid: fa545727f7478b64fbad1eb23792ead4, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/VirtualTextureBlockCompress.compute

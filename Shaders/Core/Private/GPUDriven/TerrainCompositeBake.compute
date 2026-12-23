@@ -166,7 +166,7 @@ void CSAccumulate(const uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 layerBaseColor = 0.0.xxx;
     float3 layerNormal = 0.0.xxx;
-    float3 layerMask = 0.0.xxx;
+    float4 layerMask = 0.0.xxxx;
     [unroll]
     for (uint subsampleY = 0u; subsampleY < kSubsampleGridSize; ++subsampleY)
     {
@@ -198,6 +198,7 @@ void CSAccumulate(const uint3 dispatchThreadID : SV_DispatchThreadID)
 
             float sampledMetallic = _LayerMaterialParams.y;
             float sampledAmbientOcclusion = 1.0;
+            float sampledHeight = 0.5;
             float sampledSmoothness = _LayerMaterialParams.z;
             if ((_LayerPresence & 4) != 0)
             {
@@ -207,14 +208,16 @@ void CSAccumulate(const uint3 dispatchThreadID : SV_DispatchThreadID)
                     kSubsampleFootprintScale);
                 sampledMetallic = sampledMask.r;
                 sampledAmbientOcclusion = sampledMask.g;
+                sampledHeight = sampledMask.b;
                 sampledSmoothness = sampledMask.a;
             }
 
             layerBaseColor += sampledBaseColor * weight;
             layerNormal += sampledNormal * weight;
-            layerMask += float3(
+            layerMask += float4(
                 sampledMetallic,
                 sampledAmbientOcclusion,
+                sampledHeight,
                 sampledSmoothness) * weight;
         }
     }
@@ -226,11 +229,7 @@ void CSAccumulate(const uint3 dispatchThreadID : SV_DispatchThreadID)
     const float4 accumulatedMask = clear ? 0.0.xxxx : _AccumulatedMask[outputPixel];
     _AccumulatedBaseColor[outputPixel] = accumulatedBaseColor + float4(layerBaseColor, 0.0);
     _AccumulatedNormal[outputPixel] = accumulatedNormal + float4(layerNormal, 0.0);
-    _AccumulatedMask[outputPixel] = accumulatedMask + float4(
-        layerMask.r,
-        layerMask.g,
-        0.0,
-        layerMask.b);
+    _AccumulatedMask[outputPixel] = accumulatedMask + layerMask;
 }
 
 [numthreads(8, 8, 1)]
@@ -256,6 +255,6 @@ void CSFinalize(const uint3 dispatchThreadID : SV_DispatchThreadID)
     _OutputMask[outputPixel] = float4(
         saturate(mask.r),
         saturate(mask.g),
-        1.0,
+        saturate(mask.b),
         saturate(mask.a));
 }

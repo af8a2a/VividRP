@@ -1,0 +1,261 @@
+// Dedicated Nanite Tessellation Patch Software Rasterizer for GPUDriven VividTerrain.
+// Verbatim UE 5.7.4 NaniteRasterizer.usf PATCHES mode using single-pass 64-bit atomic SW raster.
+#pragma use_dxc
+#pragma require int64bufferatomics
+#pragma kernel CSTessRaster64
+#pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
+
+#define VIVID_SLAB_TARGET_VISIBILITY_RASTER 1
+#define VIVID_SLAB_TARGET_TESS_RASTER 1
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
+#if !defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+    #define VIVID_GPU_DRIVEN_TEXTURE_BACKEND_BINDLESS 1
+#endif
+#include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividTerrainSurfaceResolve.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividNaniteTessellation.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl"
+
+#define VIVID_TESS_RASTER_GROUP_SIZE 64u
+#define VIVID_TESS_RASTER_MAX_PATCH_VERTS 192u
+
+StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
+ByteAddressBuffer _SharedIndexBuffer;
+StructuredBuffer<VividMeshletRenderRequestPacked> _TessSourceMeshletRequests;
+StructuredBuffer<VividVisiblePatch> _VisiblePatches;
+StructuredBuffer<uint> _VisiblePatchesArgs;
+
+RWStructuredBuffer<uint64_t> _SwVisDepth64Buffer;
+
+float4 _SwRasterViewportSize;
+float4x4 _SwRasterViewProjectionMatrix;
+float _SwProjectionFlipSign;
+uint _TessMaxVisiblePatches;
+
+#ifndef VIVID_WPO_DISABLE_GLOBALS_DECLARED
+#define VIVID_WPO_DISABLE_GLOBALS_DECLARED
+float4 _VividWpoDisableCameraPos;
+float _VividGlobalWpoDisableDistance;
+#endif
+
+groupshared float3 gs_TessVertScreen[VIVID_TESS_RASTER_MAX_PATCH_VERTS];
+groupshared uint gs_TessVertValid[VIVID_TESS_RASTER_MAX_PATCH_VERTS];
+
+uint VividTerrainTessPullIndex(const VividDecodedMeshlet meshlet, const uint indexID)
+{
+    const uint absoluteIndexID = meshlet.TriangleOffset + indexID;
+    const uint packedIndices = _SharedIndexBuffer.Load((absoluteIndexID / 4u) * 4u);
+    const uint shiftAmount = (absoluteIndexID % 4u) * 8u;
+    return (packedIndices >> shiftAmount) & 0xFFu;
+}
+
+float VividTerrainComputeDisplacementFade(const float3 positionWS, const float materialDisableDistance)
+{
+    const float matD = isfinite(materialDisableDistance) && materialDisableDistance > 0.0f
+        ? materialDisableDistance
+        : 0.0f;
+    const float globalD = isfinite(_VividGlobalWpoDisableDistance) && _VividGlobalWpoDisableDistance > 0.0f
+        ? _VividGlobalWpoDisableDistance
+        : 0.0f;
+    float disableDist = 0.0f;
+    if (matD > 0.0f && globalD > 0.0f)
+        disableDist = min(matD, globalD);
+    else
+        disableDist = matD > 0.0f ? matD : globalD;
+
+    if (disableDist <= 0.0f)
+        return 1.0f;
+
+    const float3 refCamPosWS = _VividWpoDisableCameraPos.w > 0.5f
+        ? _VividWpoDisableCameraPos.xyz
+        : _WorldSpaceCameraPos;
+    const float dist = length(positionWS - refCamPosWS);
+    if (dist >= disableDist)
+        return 0.0f;
+
+    const float fadeStart = disableDist * 0.85f;
+    if (dist <= fadeStart)
+        return 1.0f;
+
+    const float t = saturate((disableDist - dist) / max(disableDist - fadeStart, 1e-4f));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float VividEvaluateTerrainDisplacementScalar(
+    const VividMaterialData materialData,
+    const float2 terrainUv,
+    const float3 positionWS)
+{
+    const float magnitude = max(materialData.TerrainDisplacementParams.x, 0.0f);
+    if (magnitude <= 1e-5f)
+        return 0.0f;
+
+    const float fadeWeight = VividTerrainComputeDisplacementFade(
+        positionWS,
+        materialData.TerrainDisplacementParams.w);
+    if (fadeWeight <= 1e-4f)
+        return 0.0f;
+
+    const float midLevel = saturate(materialData.TerrainDisplacementParams.y);
+    const float mipBias = clamp(materialData.TerrainDisplacementParams.z, 0.0f, 6.0f);
+    const float heightSample = VividSampleTerrainHeightLod(materialData, terrainUv, mipBias);
+    const float centeredHeight = clamp(heightSample - midLevel, -1.0f, 1.0f);
+    return centeredHeight * magnitude * fadeWeight;
+}
+
+[numthreads(VIVID_TESS_RASTER_GROUP_SIZE, 1, 1)]
+void CSTessRaster64(uint3 groupId : SV_GroupID, uint groupThreadId : SV_GroupIndex)
+{
+    const uint patchIndex = groupId.x;
+    const uint visiblePatchCount = min(_VisiblePatchesArgs[0], _TessMaxVisiblePatches);
+    if (patchIndex >= visiblePatchCount)
+        return;
+
+    const VividVisiblePatch visiblePatch = _VisiblePatches[patchIndex];
+    VividSplitPatch splitPatch;
+    splitPatch.Decode(visiblePatch.Encoded);
+
+    VividTessellatedPatch tessPatch;
+    tessPatch.Init(visiblePatch.Pattern, false);
+    const uint numVerts = min(tessPatch.GetNumVerts(), VIVID_TESS_RASTER_MAX_PATCH_VERTS);
+    const uint numTris = tessPatch.GetNumTris();
+    if (numVerts < 3u || numTris == 0u)
+        return;
+
+    const VividMeshletRenderRequestPacked renderRequest = _TessSourceMeshletRequests[splitPatch.VisibleRequestIndex];
+    VividInstanceResolveData instanceData;
+    if (!TryPullInstanceResolveData(renderRequest.InstanceID_LOD, instanceData))
+        return;
+
+    const uint materialIndex = PullInstanceMaterialIndex(renderRequest.InstanceID_LOD);
+    if (materialIndex >= _MaterialDataCount)
+        return;
+
+    const VividMaterialData materialData = PullMaterialData(materialIndex);
+    const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
+    if (splitPatch.TriIndex >= meshlet.TriangleCount)
+        return;
+
+    const uint baseIndex = splitPatch.TriIndex * 3u;
+    const uint sv0 = meshlet.VertexOffset + VividTerrainTessPullIndex(meshlet, baseIndex + 0u);
+    const uint sv1 = meshlet.VertexOffset + VividTerrainTessPullIndex(meshlet, baseIndex + 1u);
+    const uint sv2 = meshlet.VertexOffset + VividTerrainTessPullIndex(meshlet, baseIndex + 2u);
+    const VividMeshletVertex v0 = _SharedVertexBuffer[sv0];
+    const VividMeshletVertex v1 = _SharedVertexBuffer[sv1];
+    const VividMeshletVertex v2 = _SharedVertexBuffer[sv2];
+
+    const float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v0));
+    const float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v1));
+    const float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v2));
+    const float3 nWS0 = SafeNormalize(mul(SafeNormalize(DecodeVividMeshletNormal(v0)), (float3x3)instanceData.WorldToObjectMatrix));
+    const float3 nWS1 = SafeNormalize(mul(SafeNormalize(DecodeVividMeshletNormal(v1)), (float3x3)instanceData.WorldToObjectMatrix));
+    const float3 nWS2 = SafeNormalize(mul(SafeNormalize(DecodeVividMeshletNormal(v2)), (float3x3)instanceData.WorldToObjectMatrix));
+    const float2 uv0_0 = DecodeVividMeshletUV(v0);
+    const float2 uv0_1 = DecodeVividMeshletUV(v1);
+    const float2 uv0_2 = DecodeVividMeshletUV(v2);
+
+    // Parallel micro-vertex evaluation
+    for (uint vertIndex = groupThreadId; vertIndex < numVerts; vertIndex += VIVID_TESS_RASTER_GROUP_SIZE)
+    {
+        const float3 localBary = tessPatch.GetVert(vertIndex);
+        const float3 bary = splitPatch.TransformBarycentrics(localBary);
+
+        float3 posWS = posWS0 * bary.x + posWS1 * bary.y + posWS2 * bary.z;
+        const float3 nWS = SafeNormalize(nWS0 * bary.x + nWS1 * bary.y + nWS2 * bary.z);
+        const float2 terrainUv = uv0_0 * bary.x + uv0_1 * bary.y + uv0_2 * bary.z;
+
+        const float disp = VividEvaluateTerrainDisplacementScalar(materialData, terrainUv, posWS);
+        posWS += nWS * disp;
+
+        const float4 clip = mul(_SwRasterViewProjectionMatrix, float4(posWS, 1.0f));
+        const bool valid = clip.w > 1e-5f && clip.z > 0.0f && clip.z < clip.w;
+        const float invW = valid ? rcp(clip.w) : 0.0f;
+        float3 ndc = clip.xyz * invW;
+        #if UNITY_UV_STARTS_AT_TOP
+        ndc.y = -ndc.y;
+        #endif
+        const float2 screenPos = (ndc.xy * 0.5f + 0.5f) * _SwRasterViewportSize.xy;
+        gs_TessVertScreen[vertIndex] = float3(screenPos, saturate(ndc.z));
+        gs_TessVertValid[vertIndex] = valid ? 1u : 0u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint resolvedRendererListID = ResolveRendererListID(
+        instanceData.BaseRendererListID,
+        instanceData.InstanceFlags,
+        VIVIDINSTANCEPASSMASK_MAIN);
+    const uint cullMode = (resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u
+        ? 2u
+        : ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_FRONT) != 0u ? 1u : 0u);
+    const int2 viewportSize = int2(_SwRasterViewportSize.xy);
+    const uint viewportWidth = (uint)viewportSize.x;
+    const uint packedVis = VividPackSwVisibility32(splitPatch.VisibleRequestIndex, splitPatch.TriIndex);
+
+    // Parallel micro-triangle rasterization
+    for (uint triIndex = groupThreadId; triIndex < numTris; triIndex += VIVID_TESS_RASTER_GROUP_SIZE)
+    {
+        const uint3 idx = tessPatch.GetIndexes(triIndex);
+        if (idx.x >= numVerts || idx.y >= numVerts || idx.z >= numVerts)
+            continue;
+        if (gs_TessVertValid[idx.x] == 0u || gs_TessVertValid[idx.y] == 0u || gs_TessVertValid[idx.z] == 0u)
+            continue;
+
+        float3 tv0, tv1, tv2;
+        float invDet;
+        int2 minPx, maxPx;
+        if (!VividSwSetupTriangle(
+                gs_TessVertScreen[idx.x],
+                gs_TessVertScreen[idx.y],
+                gs_TessVertScreen[idx.z],
+                cullMode,
+                _SwProjectionFlipSign,
+                viewportSize,
+                tv0,
+                tv1,
+                tv2,
+                invDet,
+                minPx,
+                maxPx))
+        {
+            continue;
+        }
+
+        const bool topLeft12 = VividSwIsTopLeftEdge(tv1.xy, tv2.xy);
+        const bool topLeft20 = VividSwIsTopLeftEdge(tv2.xy, tv0.xy);
+        const bool topLeft01 = VividSwIsTopLeftEdge(tv0.xy, tv1.xy);
+        const float2 e12 = tv2.xy - tv1.xy;
+        const float2 e20 = tv0.xy - tv2.xy;
+        const float2 e01 = tv1.xy - tv0.xy;
+
+        [loop]
+        for (int py = minPx.y; py <= maxPx.y; ++py)
+        {
+            const float cy = (float)py + 0.5f;
+            [loop]
+            for (int px = minPx.x; px <= maxPx.x; ++px)
+            {
+                const float2 p = float2((float)px + 0.5f, cy);
+                const float w0 = e12.x * (p.y - tv1.y) - e12.y * (p.x - tv1.x);
+                const float w1 = e20.x * (p.y - tv2.y) - e20.y * (p.x - tv2.x);
+                const float w2 = e01.x * (p.y - tv0.y) - e01.y * (p.x - tv0.x);
+                const bool inside =
+                    (w0 > 0.0f || (w0 == 0.0f && topLeft12))
+                    && (w1 > 0.0f || (w1 == 0.0f && topLeft20))
+                    && (w2 > 0.0f || (w2 == 0.0f && topLeft01));
+                if (!inside)
+                    continue;
+
+                const float z = saturate((w0 * tv0.z + w1 * tv1.z + w2 * tv2.z) * invDet);
+                const uint depthBits = asuint(z);
+                const uint pixelIndex = (uint)py * viewportWidth + (uint)px;
+                const uint64_t packed64 = (uint64_t(depthBits) << 32) | uint64_t(packedVis);
+                if (packed64 > _SwVisDepth64Buffer[pixelIndex])
+                    InterlockedMax(_SwVisDepth64Buffer[pixelIndex], packed64);
+            }
+        }
+    }
+}

@@ -63,6 +63,7 @@ namespace VividRP.Runtime.GPUDriven
         Unlit = 1 << 0,
         Terrain = 1 << 1,
         TerrainRuntimeVirtualTexture = 1 << 2,
+        TerrainNaniteTessellation = 1 << 3,
     }
 
     [GenerateHLSL(PackingRules.Exact)]
@@ -227,6 +228,9 @@ namespace VividRP.Runtime.GPUDriven
         public float ClearCoatMask;
         public float ClearCoatSmoothness;
         public float Padding2;
+
+        // Terrain Nanite Tessellation parameters: x = Magnitude (m), y = MidLevel, z = MipBias, w = FadeDistance (m)
+        public float4 TerrainDisplacementParams;
     }
 
     [GenerateHLSL(PackingRules.Exact, needAccessors = false)]

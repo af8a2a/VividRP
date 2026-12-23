@@ -323,8 +323,18 @@ void CSPatchSplit(const uint3 groupID : SV_GroupID, const uint3 groupThreadID : 
                     dot(avgNormal, normalLocal[0]),
                     min(dot(avgNormal, normalLocal[1]), dot(avgNormal, normalLocal[2])));
 
-                // Expand patch AABB by Nießner & Loop (2021) displacement normal cone bounds.
-                const float dispBound = max(instanceData.WpoPaddingWS, 0.0f);
+                // Expand patch AABB by Nießner & Loop (2021) displacement normal cone bounds,
+                // converting world-space WPO padding conservatively to object space plus a small
+                // margin for TAA jitter between unjittered frustum planes and jittered rasterization.
+                const float3x3 o2w3 = (float3x3)instanceData.ObjectToWorldMatrix;
+                const float minAxisScale = max(
+                    min(
+                        length(float3(o2w3[0][0], o2w3[1][0], o2w3[2][0])),
+                        min(
+                            length(float3(o2w3[0][1], o2w3[1][1], o2w3[2][1])),
+                            length(float3(o2w3[0][2], o2w3[1][2], o2w3[2][2])))),
+                    1e-4f);
+                const float dispBound = max(instanceData.WpoPaddingWS, 0.0f) / minAxisScale + 0.02f;
                 VividDisplaceBounds(avgNormal, coneCos, -dispBound, dispBound, boundsMin, boundsMax);
 
                 if (VividTessFrustumVisible(boundsMin, boundsMax, instanceData.ObjectToWorldMatrix))

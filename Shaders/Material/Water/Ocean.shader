@@ -1015,10 +1015,35 @@ Shader "VividRP/Material/Water/Ocean"
                 return flow;
             }
 
+            // Multi-octave irrational-ratio low-strain curl warp + broad coastal density variation.
+            // Uses low spatial frequencies (0.15 & 0.36 /m) so displacement (~0.5-0.9 m) breaks periodic
+            // tiling while keeping local Jacobian shear < 12% (zero vortex streaks or bubble stretching).
+            float2 OceanFoamOrganicWarp(float2 xz, float2 seed, float strength, out float macroVar)
+            {
+                const float2x2 kRot37 = float2x2(0.7986355f, -0.6018150f, 0.6018150f, 0.7986355f);
+                const float2x2 kRot61 = float2x2(0.4848096f, -0.8746197f, 0.8746197f, 0.4848096f);
+                float2 s0 = seed * float2(13.7f, 21.3f);
+                float2 s1 = seed.yx * float2(19.1f, -11.9f);
+                float3 nBroad = VividOceanGradNoise2D(xz * 0.15f + s0 + float2(3.17f, 7.43f));
+                float3 nMid   = VividOceanGradNoise2D(mul(kRot37, xz) * 0.36f + s1 + float2(11.83f, 2.59f));
+                float  nMeso  = VividOceanGradNoise2DVal(mul(kRot61, xz) * 0.79f + s0 * 0.5f + float2(-6.13f, 14.27f));
+                float  nFine  = VividOceanGradNoise2DVal(xz * 1.63f + s1 * 0.7f + float2(5.41f, -9.83f));
+                float2 curlBroad = float2(nBroad.z, -nBroad.y);
+                float2 curlMid   = mul(float2(nMid.z, -nMid.y), kRot37);
+                float rawMacro = 0.36f * nBroad.x + 0.32f * nMid.x + 0.22f * nMeso + 0.10f * nFine;
+                macroVar = smoothstep(0.22f, 0.78f, rawMacro);
+                return (curlBroad * 1.45f + curlMid * 0.38f) * strength;
+            }
+
             float OceanDrainage(float2 worldXZ, float2 seed)
             {
-                float n = VividOceanGradNoise2DVal(worldXZ * 0.93f + seed * 17.0f);
-                return smoothstep(0.29f, 0.71f, n);
+                const float2x2 kRot37 = float2x2(0.7986355f, -0.6018150f, 0.6018150f, 0.7986355f);
+                float2 s0 = seed * float2(17.0f, 23.0f);
+                float3 n0 = VividOceanGradNoise2D(worldXZ * 0.21f + s0 + float2(2.3f, 5.7f));
+                float2 warp = float2(n0.z, -n0.y) * 1.65f;
+                float n1 = VividOceanGradNoise2DVal(mul(kRot37, worldXZ + warp) * 0.51f + seed.yx * 13.0f + float2(9.1f, -4.3f));
+                float n = 0.54f * n0.x + 0.46f * n1;
+                return smoothstep(0.26f, 0.74f, n);
             }
 
             // Horizontal surge lags elevation by about a quarter cycle. Estimate the
@@ -1195,10 +1220,16 @@ Shader "VividRP/Material/Water/Ocean"
                     return 0.0f;
 
                 float tile = max(0.015f, _ShoreFoamTileScale) * 5.4f;
+                float histMacro;
+                float2 histWarp = OceanFoamOrganicWarp(source, float2(0.31f, 0.73f), 0.95f, histMacro);
+                const float2x2 kRotPore = float2x2(0.7986355f, -0.6018150f, 0.6018150f, 0.7986355f);
+                const float2x2 kRotCluster = float2x2(0.8746197f, 0.4848096f, -0.4848096f, 0.8746197f);
                 float4 lace = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap,
-                    source * tile, dx * tile, dy * tile);
+                    (source + histWarp) * tile, dx * tile, dy * tile);
+                float poreFreq = tile * 2.23f;
+                float2 poreUV = mul(kRotPore, source - histWarp * 0.50f) * poreFreq + float2(0.37f, 0.61f);
                 float4 pores = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap,
-                    source.yx * (tile * 2.15f) + 0.37f, dx.yx * (tile * 2.15f), dy.yx * (tile * 2.15f));
+                    poreUV, mul(kRotPore, dx) * poreFreq, mul(kRotPore, dy) * poreFreq);
                 float pattern = dot(lace.gba, float3(0.21f, 0.18f, 0.20f)) + dot(pores.gba, float3(0.33f, 0.13f, 0.21f));
                 // Keep fine pores inside stretched strands. As they fall below
                 // pixel size, blend in the larger outline along the same flow.
@@ -1207,15 +1238,16 @@ Shader "VividRP/Material/Water/Ocean"
                 {
                     float coarseTile = tile * 0.48f;
                     float4 clusters = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap,
-                        source * coarseTile, dx * coarseTile, dy * coarseTile);
+                        mul(kRotCluster, source + histWarp * 0.85f) * coarseTile + float2(0.19f, 0.53f),
+                        mul(kRotCluster, dx) * coarseTile, mul(kRotCluster, dy) * coarseTile);
                     float lobes = dot(clusters.gba, float3(0.46f, 0.40f, 0.44f));
                     pattern = lerp(pattern, lobes, 0.47f * scaleWeights.x);
                 }
-                float cutoff = lerp(0.75f, 0.51f, density) + breakup * (0.22f - 0.19f * pores.a);
+                float cutoff = lerp(0.75f, 0.51f, density) + breakup * (0.22f - 0.19f * pores.a)
+                    + (0.50f - histMacro) * 0.24f;
                 // Preserve the local pore contrast of the eroding lace.
-                float frequency = tile * 2.15f;
                 float3 weights = float3(0.33f, 0.13f, 0.21f + 0.19f * breakup);
-                layer = OceanMakeFoamPatch(source.yx * frequency + 0.37f, float2x2(0.0f, frequency, frequency, 0.0f),
+                layer = OceanMakeFoamPatch(poreUV, kRotPore * poreFreq,
                     weights, pores, pattern - cutoff, density, _ShoreFoamHeight * (0.44f * density));
                 return smoothstep(cutoff, cutoff + 0.14f, pattern) * density;
             }
@@ -1461,18 +1493,22 @@ Shader "VividRP/Material/Water/Ocean"
 
                 float2 seed = OceanWashSeed(roller.breakerIndex + next);
                 float hold = 1.0f - OceanDrainage(bed.xz, seed);
+                float swashMacro;
+                float2 swashWarp = OceanFoamOrganicWarp(bed.xz, seed, 1.0f, swashMacro);
                 float tile = max(_ShoreFoamTileScale, 0.015f) * 2.15f;
+                const float2x2 kSheetRot = float2x2(0.9205049f, -0.3907311f, 0.3907311f, 0.9205049f); // 23 deg
                 float4 sheet = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap,
-                    bed.xz * tile + seed, dx.xz * tile, dy.xz * tile);
+                    mul(kSheetRot, bed.xz + swashWarp) * tile + seed,
+                    mul(kSheetRot, dx.xz) * tile, mul(kSheetRot, dy.xz) * tile);
 
                 // Advance a clear front from the live waterline. Its high-water mark
                 // stays on the bed as the free water drains back down the slope.
-                float lobe = 0.60f * hold + 0.40f * sheet.a;
-                float turnAge = 0.208f - 0.062f * lobe;
-                float advance = smoothstep(-0.028f - 0.058f * lobe, turnAge, age);
+                float lobe = saturate(0.46f * hold + 0.24f * sheet.a + 0.30f * swashMacro);
+                float turnAge = 0.208f - 0.065f * lobe;
+                float advance = smoothstep(-0.028f - 0.060f * lobe, turnAge, age);
                 float rise = min(_ShoreWetHeight * 0.30f, _CoastalBreakerAmplitude * 1.42f);
                 float crestHeight = rise * 0.64f;
-                float reach = rise * lerp(0.52f, 1.24f, lobe);
+                float reach = rise * lerp(0.44f, 1.22f, lobe);
                 float peak = lerp(max(crest, waterY), crestHeight, smoothstep(0.04f, turnAge, age));
                 float highWater = lerp(waterY, max(waterY, peak + reach), advance * smoothstep(-0.105f, 0.048f, crest));
 
@@ -1532,10 +1568,13 @@ Shader "VividRP/Material/Water/Ocean"
                 wash.returnVelocity = stream * (backwash * retreat * (4.0f - 3.0f * retreat) / (duration * period));
                 float2 transport = downhill + 0.28f * (stream - downhill);
                 float2 pos = bed.xz - (downhill * (run * (1.0f - advance)) + transport * (backwash * ebb));
+                float2 warpedPos = pos - swashWarp * 0.48f;
+                float2 warpedBed = bed.xz - swashWarp * 0.48f;
                 float fine = tile * 3.10f;
                 const float2x2 rot = float2x2(0.8f, -0.6f, 0.6f, 0.8f);
+                float2 poreUV = mul(rot, warpedPos) * fine + seed.yx;
                 float4 pores = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap,
-                    mul(rot, pos) * fine + seed.yx, mul(rot, dx.xz) * fine, mul(rot, dy.xz) * fine);
+                    poreUV, mul(rot, dx.xz) * fine, mul(rot, dy.xz) * fine);
 
                 if (!contactOnly)
                 {
@@ -1565,15 +1604,16 @@ Shader "VividRP/Material/Water/Ocean"
                 // Leave a scalloped strip of transparent water ahead of the bubbles, and wait for
                 // the arriving crest bore so fresh swash foam rides up WITH the advancing water
                 // instead of popping in prematurely at the sand-water contact line.
-                float lead = lerp(0.024f, 0.095f, sheet.a) * lerp(0.55f, 1.0f, smoothstep(0.012f, 0.34f, advance));
+                float lead = lerp(0.020f, 0.105f, saturate(sheet.a * 0.55f + swashMacro * 0.45f))
+                    * lerp(0.55f, 1.0f, smoothstep(0.012f, 0.34f, advance));
                 float foamMask = smoothstep(lead, lead + 0.058f, depth);
                 float crestArrival = smoothstep(-0.025f, 0.045f, age);
                 float drainage = smoothstep(0.115f, turnAge + duration * (0.37f + 0.43f * hold), age);
-                float field = 0.18f * sheet.a + 0.18f * sheet.g + 0.26f * pores.a
-                    + 0.41f * pores.g + 0.35f * pores.b + 0.09f * hold;
+                float field = 0.16f * sheet.a + 0.18f * sheet.g + 0.26f * pores.a
+                    + 0.41f * pores.g + 0.35f * pores.b + 0.11f * hold;
                 float gathered = wash.channel * smoothstep(0.0f, 0.38f, retreat);
                 float cutoff = 0.445f + (0.37f - 0.16f * hold - 0.10f * gathered) * drainage
-                    + 0.055f * (1.0f - foamMask);
+                    + 0.055f * (1.0f - foamMask) + (0.50f - swashMacro) * 0.24f;
                 float lace = smoothstep(cutoff, cutoff + 0.14f, field);
                 float body = saturate(_ShoreSurfIntensity * 1.24f) * strength * supply * foamMask * crestArrival;
                 float thinning = 1.0f - 0.55f * drainage;
@@ -1586,10 +1626,10 @@ Shader "VividRP/Material/Water/Ocean"
                     if (freshFoam > wash.foam || (wash.foam == 0.0f && opacity > wash.bubbles.opacity))
                     {
                         float heightM = _ShoreFoamHeight * strength * supply * foamMask * lerp(1.0f, 0.23f, drainage);
-                        wash.bubbles = OceanMakeFoamPatch(mul(rot, pos) * fine + seed.yx, rot * fine,
+                        wash.bubbles = OceanMakeFoamPatch(poreUV, rot * fine,
                             float3(0.41f, 0.35f, 0.26f), pores, field - cutoff, opacity, heightM);
                         // Pores riding the film deform less than the long, draining strands.
-                        wash.bubbles.poreUV = mul(rot, lerp(bed.xz, pos, 0.55f)) * fine + seed.yx;
+                        wash.bubbles.poreUV = mul(rot, lerp(warpedBed, warpedPos, 0.55f)) * fine + seed.yx;
                     }
                 }
                 wash.foam = max(wash.foam, freshFoam);
@@ -3028,10 +3068,13 @@ Shader "VividRP/Material/Water/Ocean"
                 float scaleNorm = clamp(_ShoreFoamTileScale * (1.0f / 0.27f), 0.45f, 2.2f);
                 float invLace = scaleNorm * (1.0f / 4.8f);
                 float invBub  = scaleNorm * (1.0f / 2.9f);
-                float4 sLace = OceanSampleWhitecapMaskGradCached(p * invLace, dx * invLace, dy * invLace, useCustomMask);
-                float4 sBub  = OceanSampleWhitecapMaskGradCached(mul(kRotBub, p) * invBub + float2(0.37f, 0.21f),
+                // Smooth low-strain curl perturbation breaks periodic repeat across straight shorelines.
+                float3 warpN = VividOceanGradNoise2D(p * 0.17f + float2(4.71f, 9.13f));
+                float2 warp = float2(warpN.z, -warpN.y) * 1.35f;
+                float4 sLace = OceanSampleWhitecapMaskGradCached((p + warp) * invLace, dx * invLace, dy * invLace, useCustomMask);
+                float4 sBub  = OceanSampleWhitecapMaskGradCached(mul(kRotBub, p - warp * 0.60f) * invBub + float2(0.37f, 0.21f),
                     mul(kRotBub, dx) * invBub, mul(kRotBub, dy) * invBub, useCustomMask);
-                return float4(sLace.r, sBub.g, sBub.b, sLace.a);
+                return float4(sLace.r, sBub.g, sBub.b, saturate(sLace.a * 0.68f + warpN.x * 0.32f));
             }
 
             // The history already sloshes with the orbital velocity. Shift the sub-texel
@@ -3156,19 +3199,21 @@ Shader "VividRP/Material/Water/Ocean"
                 float tileScale = max(_ShoreFoamTileScale, 0.015f);
                 float flowSpeed = max(_ShoreFoamFlowSpeed, 0.0f);
 
-                // 1. Two-scale organic coastal breakup (coarse bays ~20 m + rotated meso lobes ~6 m).
-                //    The generated A channel is already high-contrast (mean ~0.49, std ~0.27); the blend of two
-                //    taps loses some variance, so re-center and expand it slightly so the apron reach varies
-                //    enough to never collapse into a concentric disc around the rock.
+                // 1. Two-scale organic coastal breakup (coarse bays ~20 m + rotated meso lobes ~6 m)
+                //    coupled with non-periodic multi-octave curl warp so long straight shorelines never tile.
+                float surfMacro;
+                float2 surfWarp = OceanFoamOrganicWarp(worldXZ - windDir * (time * flowSpeed * 0.08f),
+                    float2(0.19f, 0.61f), 1.0f, surfMacro);
                 float macroScale = tileScale * 0.34f;
-                float2 macroUV = worldXZ * macroScale - windDir * (time * flowSpeed * 0.10f);
+                float2 macroUV = (worldXZ + surfWarp) * macroScale - windDir * (time * flowSpeed * 0.10f);
                 float4 macroSample = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, macroUV, dWorldXZ_dx * macroScale, dWorldXZ_dy * macroScale);
                 const float2x2 kMesoRot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
                 float mesoScale = tileScale * 0.92f;
-                float2 mesoUV = mul(kMesoRot, worldXZ) * mesoScale + float2(0.29f, 0.71f) + windDir * (time * flowSpeed * 0.06f);
+                float2 mesoUV = mul(kMesoRot, worldXZ - surfWarp * 0.65f) * mesoScale + float2(0.29f, 0.71f) + windDir * (time * flowSpeed * 0.06f);
                 float mesoA = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, mesoUV,
                     mul(kMesoRot, dWorldXZ_dx) * mesoScale, mul(kMesoRot, dWorldXZ_dy) * mesoScale).a;
-                float organicBreakup = saturate((macroSample.a * 0.62f + mesoA * 0.38f - 0.487f) * 1.3f + 0.5f);
+                float texBreakup = saturate((macroSample.a * 0.62f + mesoA * 0.38f - 0.487f) * 1.3f + 0.5f);
+                float organicBreakup = saturate(lerp(texBreakup, surfMacro, 0.42f));
 
                 // Directional windward exposure: wave-facing cliff walls build a wider foam apron;
                 // sheltered leeward flanks recede into sparse R/G drifting lace with no solid white pancake.
@@ -3317,8 +3362,10 @@ Shader "VividRP/Material/Water/Ocean"
                                + windDir * lerp(0.45f, 0.15f, nearRock);
                 float2 flowDir = rawFlow * rsqrt(max(dot(rawFlow, rawFlow), 1e-6f));
 
-                // Subtle organic UV domain distortion breaks tiling across long cliff lines
-                float2 uvWarp = (macroSample.rg - 0.5f) * (0.14f * _ShoreFoamDistortion);
+                // Multi-scale organic UV domain distortion breaks tiling across long cliff/beach lines
+                // even when material _ShoreFoamDistortion is set low.
+                float2 uvWarp = (macroSample.rg - 0.5f) * (0.14f * _ShoreFoamDistortion)
+                    + surfWarp * (tileScale * lerp(0.68f, 1.20f, saturate(_ShoreFoamDistortion * 2.0f)));
                 // Move the lace in with the crest and ease it back offshore as it drains.
                 // The crest weight is continuous across the phase wrap. Near dry sand
                 // the distance field has no reliable normal, so use the wind axis.
@@ -3375,9 +3422,11 @@ Shader "VividRP/Material/Water/Ocean"
                 float advectAmp = lerp(0.52f, 0.095f, lifecycle);
 
                 float2 uv0 = baseUV - flowDir * (phase0 * advectAmp);
-                float2 uv1 = baseUV - flowDir * (phase1 * advectAmp) + float2(0.37f, 0.61f);
+                float2 uv1 = mul(kMesoRot, baseUV) - mul(kMesoRot, flowDir) * (phase1 * advectAmp) + float2(0.37f, 0.61f);
                 float2 uvDx = dWorldXZ_dx * tileScale;
                 float2 uvDy = dWorldXZ_dy * tileScale;
+                float2 uv1Dx = mul(kMesoRot, uvDx);
+                float2 uv1Dy = mul(kMesoRot, uvDy);
 
                 // Contrast-preserving dual-phase blend: a sharpened cross-fade window (40% of the cycle) plus
                 // variance re-normalization around the layer mean, so two uncorrelated lace webs never average
@@ -3391,7 +3440,7 @@ Shader "VividRP/Material/Water/Ocean"
                 [branch] if (w0 > 0.0f)
                     mask0 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv0, uvDx, uvDy);
                 [branch] if (w1 > 0.0f)
-                    mask1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, uvDx, uvDy);
+                    mask1 = SAMPLE_TEXTURE2D_GRAD(_ShoreFoamMaskMap, sampler_ShoreFoamMaskMap, uv1, uv1Dx, uv1Dy);
 
                 // 5. Normalized AC3 Multi-Ramp pattern: ramp RGB acts as per-layer weights, so the pattern stays in
                 //    [0, 1] in every zone (R wisps outside -> G lace mid-apron -> B froth at impact).
@@ -3407,7 +3456,7 @@ Shader "VividRP/Material/Water/Ocean"
                 //    strands toward open water that break into isolated wisps instead of fading to grey.
                 float contrast = max(_ShoreFoamContrast, 0.35f);
                 // Small floor keeps a few dark bubble pores open even in the densest impact froth.
-                float erodeThreshold = 0.70f * pow(1.0f - foamAmount, 1.6f) + 0.06f;
+                float erodeThreshold = saturate(0.70f * pow(1.0f - foamAmount, 1.6f) + 0.06f + (0.50f - surfMacro) * 0.14f);
                 float softness = (0.22f / contrast) * lerp(1.0f, 2.2f, saturate(camDist / 90.0f));
                 float edge = saturate((pattern - erodeThreshold) / softness);
                 // Outer wisps are thin, wet and partly translucent; only the inner apron reaches full opacity.
@@ -3421,7 +3470,7 @@ Shader "VividRP/Material/Water/Ocean"
                     float stretch = returning * smoothstep(-0.015f, 0.19f, washAge);
                     float alongFlow = clamp(shoreHorizDist - retreat - 0.24f, -0.55f, 0.85f);
                     float pull = alongFlow * stretch * lerp(0.30f, 0.64f, organicBreakup);
-                    float2 pulledUV = baseUV - (outflow * pull + 0.25f * eddyOffset) * tileScale;
+                    float2 pulledUV = baseUV - (outflow * pull + 0.25f * eddyOffset + surfWarp * 0.55f) * tileScale;
                     float2 poreUV = mul(kMesoRot, pulledUV) * 3.65f - windDir * (time * flowSpeed * 0.17f);
                     poreUV += returning * (float2(macroSample.a, mesoA) - 0.5f) * 0.24f;
                     poreUV += 0.15f * returning * (waveSeed - 0.5f);

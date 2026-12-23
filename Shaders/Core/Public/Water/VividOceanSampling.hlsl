@@ -1371,9 +1371,12 @@ VividCoastalShoalingSample VividEvaluateCoastalShoalingWaves(
     float snellBend = saturate((1.0f - cRatio) * 1.55f * refractionStrength);
 
     // Keep the compressed beach phase as the clock for the sand and foam histories.
+    // Two-scale along-shore phase undulation (21m bay curve + 4.8m local shoaling stagger)
+    // breaks synchronized straight wave bars so adjacent beach sections surge and recede organically.
     float kEff = kDeep * kCompress;
     float obliqueWeight = lerp(0.52f, 0.12f, snellBend);
-    float organicWarp = (VividOceanGradNoise2DVal(worldXZ * 0.048f) - 0.5f) * 1.45f;
+    float organicWarp = (VividOceanGradNoise2DVal(worldXZ * 0.048f) - 0.5f) * 1.45f
+                      + (VividOceanGradNoise2DVal(worldXZ * 0.21f + float2(7.3f, 13.1f)) - 0.5f) * 0.90f;
 
     float omega1 = sqrt(9.81f * kDeep);
     float phaseCoord = shoreDist * kEff - dot(worldXZ, deepDir) * (kDeep * obliqueWeight);

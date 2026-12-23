@@ -615,7 +615,12 @@ float3 SWGradNoise2D(float2 p)
 
 float SWDrainage(float2 worldXZ)
 {
-    return smoothstep(0.29, 0.71, SWGradNoise2D(worldXZ * 0.93).x);
+    const float2x2 kRot37 = float2x2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
+    float3 n0 = SWGradNoise2D(worldXZ * 0.21 + float2(2.3, 5.7));
+    float2 warp = float2(n0.z, -n0.y) * 1.65;
+    float n1 = SWGradNoise2D(mul(kRot37, worldXZ + warp) * 0.51 + float2(9.1, -4.3)).x;
+    float n = 0.54 * n0.x + 0.46 * n1;
+    return smoothstep(0.26, 0.74, n);
 }
 
 float SWReefFoamWeight(float depth, float dist)
@@ -967,7 +972,8 @@ void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
     float kCompress = lerp(1.0, 1.48, saturate((1.0 - cRatio) * 1.35));
     float snellBend = saturate((1.0 - cRatio) * 1.55 * coastalRefr);
     float obliqueWeight = lerp(0.52, 0.12, snellBend);
-    float organicWarp = (SWGradNoise2D(worldXZ * 0.048).x - 0.5) * 1.45;
+    float organicWarp = (SWGradNoise2D(worldXZ * 0.048).x - 0.5) * 1.45
+                      + (SWGradNoise2D(worldXZ * 0.21 + float2(7.3, 13.1)).x - 0.5) * 0.90;
     float omega1 = sqrt(9.81 * kDeep);
     float phi1 = shoreDist * (kDeep * kCompress) - dot(worldXZ, windDir) * (kDeep * obliqueWeight) + omega1 * simTime + organicWarp;
     float breakerCycles = phi1 * (1.0 / 6.2831853) - 0.25;
@@ -986,7 +992,10 @@ void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
 
     float waterY = dispY + sweH + beachWaveY + swashSurge;
     float wet = smoothstep(-0.015, 0.065, waterY - hBed);
-    float hold = 1.0 - SWDrainage(worldXZ * 0.85);
+    float hold = 1.0 - SWDrainage(worldXZ);
+    float depositPatch = smoothstep(0.18, 0.82,
+        0.58 * SWGradNoise2D(worldXZ * 0.22 + float2(simTime * 0.025, -simTime * 0.017)).x
+      + 0.42 * SWGradNoise2D(worldXZ * 0.61 + float2(13.4, 7.9)).x);
 
     // Receding thin-water film (B) fills on wave run-up and drains smoothly downhill in hollows
     float film = max(wet, old.b * exp2(-stepTime / lerp(0.45, 0.92, hold)));
@@ -1011,8 +1020,8 @@ void StepCoastalFoamCS(uint3 id : SV_DispatchThreadID)
 
     float settle = smoothstep(0.10, 0.16, age) * (1.0 - smoothstep(0.27, 0.42, age));
     float swashFoamSrc = saturate(wet * (0.55 + 0.45 * saturate(swashSurge * 3.5)) * surfIntensity)
-        * settle * smoothstep(-0.14, 0.075, hBed);
-    float deposit = 1.0 - exp2(-stepTime * swashFoamSrc * lerp(2.2, 6.2, hold));
+        * settle * smoothstep(-0.14, 0.075, hBed) * lerp(0.32, 1.35, depositPatch);
+    float deposit = 1.0 - exp2(-stepTime * swashFoamSrc * lerp(1.9, 6.4, hold));
     stranded += (1.0 - stranded) * deposit;
 
     // Lifted backwash foam flows seaward along outflow vector (G/A)

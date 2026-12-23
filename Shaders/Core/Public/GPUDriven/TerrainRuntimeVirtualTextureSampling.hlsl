@@ -139,4 +139,86 @@ bool VividResolveTerrainRVT(
     return sampledAnyLevel;
 }
 
+// Read-only height sampling for Nanite Tessellation micro-vertices.
+// Samples the finest resident RVT clipmap level (Level 2 -> 1 -> 0) with smooth
+// mipBias level attenuation and clipmap window edge feathering, without rejecting
+// high-resolution RVT levels via coarse screen-space footprint heuristics.
+bool VividResolveTerrainRVTHeight(
+    const uint recordIndex,
+    const float2 terrainUv,
+    const float mipBias,
+    inout float4 mask)
+{
+    if (_VividTerrainRVTEnabled == 0u || recordIndex >= _VividTerrainRVTRecordCount)
+        return false;
+
+    const TerrainRuntimeVirtualTextureRecordGPUData recordData =
+        _VividTerrainRVTRecords[recordIndex];
+    bool sampledAnyLevel = false;
+    const float clampedBias = max(mipBias, 0.0f);
+    [unroll]
+    for (int reverseLevelIndex = 2; reverseLevelIndex >= 0; --reverseLevelIndex)
+    {
+        if ((uint)reverseLevelIndex >= recordData.LevelCount)
+            continue;
+
+        const float levelKeep = saturate((float)(reverseLevelIndex + 1) - clampedBias);
+        if (levelKeep <= 1e-4f)
+            continue;
+
+        const TerrainRuntimeVirtualTextureLevelGPUData levelData =
+            _VividTerrainRVTLevels[recordData.LevelStartIndex + (uint)reverseLevelIndex];
+        const float2 totalPageCount = max((float2)levelData.TotalPageCount, 1.0.xx);
+        float2 scaledPage = saturate(terrainUv) * totalPageCount;
+        scaledPage = min(scaledPage, totalPageCount - 1e-5);
+        const int2 logicalPage = (int2)floor(scaledPage);
+        const int2 localPage = logicalPage - levelData.WindowPageOrigin;
+        if (any(localPage < 0) || any(localPage >= 8))
+            continue;
+
+        const float2 windowPosition = scaledPage - (float2)levelData.WindowPageOrigin;
+        const float edgeDistance = min(
+            min(windowPosition.x, windowPosition.y),
+            min(8.0 - windowPosition.x, 8.0 - windowPosition.y));
+        const float levelWeight = min(levelKeep, saturate(edgeDistance));
+        if (levelWeight <= 0.0f)
+            continue;
+
+        const uint2 ringPage = (uint2)logicalPage & 7u;
+        const uint2 atlasPage = levelData.AtlasPageOrigin + ringPage;
+        const float2 virtualUv =
+            (float2(atlasPage) + frac(scaledPage)) / float2(VT_VIRTUAL_PAGE_COUNT_X, VT_VIRTUAL_PAGE_COUNT_Y);
+        const VividVTPageSample vtSample = VividVT::ResolveLevel(virtualUv, 0u, float4(0.0f, 0.0f, 0.0f, 1.0f));
+        if (!vtSample.IsResidentAtRequestedMip())
+            continue;
+
+        // 4-tap bilinear pre-filter strictly inside the baked physical page border.
+        // Smooths 1-texel height spikes before micro-vertex displacement to prevent
+        // Nyquist stair-stepping and vertical cliff stretching at grazing angles.
+        const float3 uvw = VTComputePhysicalUVWLayer(virtualUv, vtSample.lower, 2u);
+        const uint physicalGroup = VTGetLayerPhysicalGroup(2u);
+        const float invPhysSize = rcp(max((float)VT_PHYSICAL_PAGE_SIZE, 1.0f));
+        const float borderLimit = max((float)VT_BORDER_SIZE - 0.5f, 0.0f);
+        const float filterTexels = min(0.85f + clampedBias * 0.45f, borderLimit);
+        const float2 tapOffset = filterTexels * invPhysSize;
+        float4 filteredMask;
+        if (filterTexels > 1e-3f)
+        {
+            const float4 m0 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2(-tapOffset.x, -tapOffset.y), uvw.z));
+            const float4 m1 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2( tapOffset.x, -tapOffset.y), uvw.z));
+            const float4 m2 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2(-tapOffset.x,  tapOffset.y), uvw.z));
+            const float4 m3 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2( tapOffset.x,  tapOffset.y), uvw.z));
+            filteredMask = VTApplyLayerEncoding(0.25f * (m0 + m1 + m2 + m3), 2u);
+        }
+        else
+        {
+            filteredMask = vtSample.SampleLayerDirectLod0(2u);
+        }
+
+        mask = lerp(mask, filteredMask, levelWeight);
+        sampledAnyLevel = true;
+    }
+    return sampledAnyLevel;
+}
+
 #endif

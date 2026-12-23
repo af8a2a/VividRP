@@ -396,6 +396,28 @@ void ResolveSurfaceData(
                     true);
             }
 
+            float terrainAO = terrainSurface.AmbientOcclusion;
+            if (VividIsTerrainNaniteTessellatedMaterial(triangleData.materialData))
+            {
+                const VividBarycentricDerivatives baryPositionWS = InterpolateWithBarycentric(
+                    barycentric,
+                    triangleData.positionWS0,
+                    triangleData.positionWS1,
+                    triangleData.positionWS2);
+                VividApplyTerrainDisplacementShading(
+                    triangleData.materialData,
+                    visibilityUV.uv,
+                    visibilityUV.ddx,
+                    visibilityUV.ddy,
+                    positionWS,
+                    baryPositionWS.ddx,
+                    baryPositionWS.ddy,
+                    geometryNormalWS,
+                    terrainSurface.Height,
+                    terrainNormalWS,
+                    terrainAO);
+            }
+
             VividStandardLitSurfaceParams stdParams = VividCreateDefaultStandardLitSurfaceParams();
             stdParams.baseColor = terrainSurface.BaseColor;
             stdParams.metallic = terrainSurface.Metallic;
@@ -417,7 +439,7 @@ void ResolveSurfaceData(
             substrateV2Inputs = VividStandardLitToOpenPBRV2Inputs(stdParams);
             surfaceData = VividBuildStandardLitSubstrateTopLayerSummary(
                 substrateV2Inputs,
-                terrainSurface.AmbientOcclusion,
+                terrainAO,
                 true,
                 terrainSurface.ReceiveDecals != 0u);
             substrateV2HeaderFlags = 0u;

@@ -1694,12 +1694,22 @@ namespace VividRP.Runtime.GPUDriven
             Vector4 terrainDisplacementParams = enableNaniteTess
                 ? terrain.TerrainDisplacementParams
                 : Vector4.zero;
+            float tessellationDensity = enableNaniteTess ? terrain.TessellationDensity : 1.0f;
+            if (enableNaniteTess)
+            {
+                sceneData.RecordTerrainTessellationDensityScale(tessellationDensity);
+            }
+            uint terrainSurfaceRevision = ComputeTerrainMaterialRevision(
+                terrainData,
+                hasLiveAlphamap,
+                liveAlphamapRevision);
             uint terrainRevision = ComputeTerrainMaterialRevision(
                 terrainData,
                 hasLiveAlphamap,
                 liveAlphamapRevision,
                 enableNaniteTess,
-                terrainDisplacementParams);
+                terrainDisplacementParams,
+                tessellationDensity);
             uint terrainRVTRecordIndex = 0u;
             bool usesTerrainRVT = !hasLiveAlphamap
                                   && terrainData != null
@@ -1707,7 +1717,7 @@ namespace VividRP.Runtime.GPUDriven
                                   && terrainRVTBackend.TryGetOrCreateTerrainRuntimeVirtualTexture(
                                       terrain,
                                       terrainData,
-                                      terrainRevision,
+                                      terrainSurfaceRevision,
                                       out terrainRVTRecordIndex);
             EntityId objectId = (usesTerrainRVT || hasLiveAlphamap || enableNaniteTess) && terrain != null
                 ? terrain.GetEntityId()
@@ -1873,7 +1883,8 @@ namespace VividRP.Runtime.GPUDriven
             bool hasLiveAlphamap = false,
             uint liveAlphamapRevision = 0u,
             bool enableNaniteTessellation = false,
-            Vector4 terrainDisplacementParams = default)
+            Vector4 terrainDisplacementParams = default,
+            float tessellationDensity = 1.0f)
         {
             if (terrainData == null)
             {
@@ -1887,6 +1898,7 @@ namespace VividRP.Runtime.GPUDriven
                 hash = (hash ^ liveAlphamapRevision) * 16777619u;
                 hash = (hash ^ (enableNaniteTessellation ? 1u : 0u)) * 16777619u;
                 hash = (hash ^ (uint) terrainDisplacementParams.GetHashCode()) * 16777619u;
+                hash = (hash ^ (uint) tessellationDensity.GetHashCode()) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Layers.Count) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Size.GetHashCode()) * 16777619u;
                 hash = (hash ^ GetObjectRevisionId(terrainData.SourceMaterial)) * 16777619u;

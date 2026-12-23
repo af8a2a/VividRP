@@ -55,13 +55,16 @@ namespace VividRP.Runtime
         private float m_DisplacementMagnitude = 0.08f;
 
         [SerializeField, Range(0.0f, 1.0f)]
-        private float m_DisplacementMidLevel = 0.5f;
+        private float m_DisplacementMidLevel = 0.70f;
 
         [SerializeField, Range(0.0f, 6.0f)]
-        private float m_DisplacementMipLevel = 0.5f;
+        private float m_DisplacementMipLevel = 0.0f;
 
         [SerializeField, Min(0.0f)]
         private float m_DisplacementFadeDistance = 48.0f;
+
+        [SerializeField, Range(0.5f, 4.0f)]
+        private float m_TessellationDensity = 2.0f;
 
         [NonSerialized]
         private VividTerrainData m_TrackedData;
@@ -101,6 +104,9 @@ namespace VividRP.Runtime
 
         [NonSerialized]
         private float m_TrackedDisplacementFadeDistance;
+
+        [NonSerialized]
+        private float m_TrackedTessellationDensity;
 
         [NonSerialized]
         private bool m_IsUsingGPUDrivenRendering;
@@ -258,6 +264,20 @@ namespace VividRP.Runtime
                 if (Mathf.Approximately(m_DisplacementFadeDistance, clamped))
                     return;
                 m_DisplacementFadeDistance = clamped;
+                if (m_IsUsingGPUDrivenRendering)
+                    VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
+            }
+        }
+
+        public float TessellationDensity
+        {
+            get => m_TessellationDensity <= 0.0f ? 2.0f : Mathf.Clamp(m_TessellationDensity, 0.5f, 4.0f);
+            set
+            {
+                float clamped = Mathf.Clamp(value, 0.5f, 4.0f);
+                if (Mathf.Approximately(m_TessellationDensity, clamped))
+                    return;
+                m_TessellationDensity = clamped;
                 if (m_IsUsingGPUDrivenRendering)
                     VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
             }
@@ -811,7 +831,8 @@ namespace VividRP.Runtime
                 || !Mathf.Approximately(m_TrackedDisplacementMagnitude, DisplacementMagnitude)
                 || !Mathf.Approximately(m_TrackedDisplacementMidLevel, DisplacementMidLevel)
                 || !Mathf.Approximately(m_TrackedDisplacementMipLevel, DisplacementMipLevel)
-                || !Mathf.Approximately(m_TrackedDisplacementFadeDistance, DisplacementFadeDistance);
+                || !Mathf.Approximately(m_TrackedDisplacementFadeDistance, DisplacementFadeDistance)
+                || !Mathf.Approximately(m_TrackedTessellationDensity, TessellationDensity);
             if (tessellationChanged)
             {
                 VividMeshletRendererDatabase.instance.UpdateTerrainData(this);
@@ -939,6 +960,7 @@ namespace VividRP.Runtime
             m_TrackedDisplacementMidLevel = DisplacementMidLevel;
             m_TrackedDisplacementMipLevel = DisplacementMipLevel;
             m_TrackedDisplacementFadeDistance = DisplacementFadeDistance;
+            m_TrackedTessellationDensity = TessellationDensity;
             transform.hasChanged = false;
         }
 

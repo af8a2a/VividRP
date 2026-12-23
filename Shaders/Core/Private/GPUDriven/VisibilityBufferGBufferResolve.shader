@@ -434,6 +434,28 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                                 true);
                         }
 
+                        float terrainAO = terrainSurface.AmbientOcclusion;
+                        if (VividIsTerrainNaniteTessellatedMaterial(triangleData.materialData))
+                        {
+                            const VividBarycentricDerivatives baryPositionWS = InterpolateWithBarycentric(
+                                barycentric,
+                                triangleData.positionWS0,
+                                triangleData.positionWS1,
+                                triangleData.positionWS2);
+                            VividApplyTerrainDisplacementShading(
+                                triangleData.materialData,
+                                visibilityUV.uv,
+                                visibilityUV.ddx,
+                                visibilityUV.ddy,
+                                positionWS,
+                                baryPositionWS.ddx,
+                                baryPositionWS.ddy,
+                                geometryNormalWS,
+                                terrainSurface.Height,
+                                terrainNormalWS,
+                                terrainAO);
+                        }
+
                         const bool hasTerrainDiffuseIrradiance = VividHasProbeVolumeGI();
                         const float3 terrainDiffuseIrradiance = hasTerrainDiffuseIrradiance
                             ? SampleVividProbeVolume(
@@ -449,7 +471,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                         terrainPostInput.normalWS = terrainNormalWS;
                         terrainPostInput.perceptualRoughness = terrainSurface.PerceptualRoughness;
                         terrainPostInput.metallic = terrainSurface.Metallic;
-                        terrainPostInput.ambientOcclusion = terrainSurface.AmbientOcclusion;
+                        terrainPostInput.ambientOcclusion = terrainAO;
                         terrainPostInput.emissive = max(triangleData.materialData.Emission.rgb, 0.0f);
                         terrainPostInput.diffuseIrradiance = terrainDiffuseIrradiance;
                         terrainPostInput.hasDiffuseIrradiance =

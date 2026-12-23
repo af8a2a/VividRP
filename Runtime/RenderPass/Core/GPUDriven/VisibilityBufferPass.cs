@@ -1227,7 +1227,8 @@ namespace VividRP.Runtime.RenderPass.Core
                             terrainTessKernel,
                             virtualTextureReady,
                             in virtualTextureBinding,
-                            out viewportSize))
+                            out viewportSize,
+                            system.SceneData.TerrainTessellationDensityScale))
                     {
                         anyDispatched = true;
                     }
@@ -1472,7 +1473,8 @@ namespace VividRP.Runtime.RenderPass.Core
             int tessRasterKernel,
             bool virtualTextureReady,
             in VirtualTextureSpaceBinding virtualTextureBinding,
-            out Vector4 viewportSize)
+            out Vector4 viewportSize,
+            float densityScale = 1.0f)
         {
             viewportSize = Vector4.zero;
             if (!m_NaniteTessellationEnabled
@@ -1511,7 +1513,11 @@ namespace VividRP.Runtime.RenderPass.Core
 
             using (new ProfilingScope(cmd, s_NaniteTessellationProfilingSampler))
             {
-                float invDiceRate = 1.0f / Mathf.Max(0.5f, m_TessellationPixelsPerEdge);
+                float effectivePixelsPerEdge = Mathf.Clamp(
+                    m_TessellationPixelsPerEdge / Mathf.Clamp(densityScale, 0.5f, 4.0f),
+                    1.0f,
+                    32.0f);
+                float invDiceRate = 1.0f / Mathf.Max(0.5f, effectivePixelsPerEdge);
                 var tessParams = new Vector4(
                     m_TessLODScale,
                     m_TessNearPlane,

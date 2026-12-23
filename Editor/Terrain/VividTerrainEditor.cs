@@ -61,6 +61,11 @@ namespace VividRP.Editor.TerrainTools
                     EditorGUILayout.PropertyField(
                         serializedObject.FindProperty("m_DisplacementFadeDistance"),
                         new GUIContent("Fade Distance (m)"));
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("m_TessellationDensity"),
+                        new GUIContent(
+                            "Subdivision Density",
+                            "Multiplier on micro-triangle subdivision density relative to global TessellationPixelsPerEdge (higher = finer micro-triangles)."));
                 }
             }
 

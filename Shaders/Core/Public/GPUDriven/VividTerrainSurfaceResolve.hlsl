@@ -15,6 +15,7 @@ struct VividTerrainResolvedSurface
     float PerceptualRoughness;
     float Metallic;
     float AmbientOcclusion;
+    float Height;
     uint HasNormal;
     uint ReceiveDecals;
 };
@@ -110,6 +111,7 @@ bool VividTryEvaluateTerrainLayerBlendSurface(
     output.NormalTS = float3(0.0f, 0.0f, 1.0f);
     output.PerceptualRoughness = 1.0f;
     output.AmbientOcclusion = 1.0f;
+    output.Height = 0.5f;
     output.ReceiveDecals = 1u;
 
     if (materialData.Padding1 >= _TerrainMaterialDataCount)
@@ -131,6 +133,7 @@ bool VividTryEvaluateTerrainLayerBlendSurface(
     float perceptualRoughness = 0.0f;
     float metallic = 0.0f;
     float ambientOcclusion = 0.0f;
+    float blendedHeight = 0.0f;
 
     const uint layerCount = min(terrainMaterialData.LayerCount, VIVID_MAX_TERRAIN_LAYERS);
     [unroll]
@@ -174,15 +177,18 @@ bool VividTryEvaluateTerrainLayerBlendSurface(
         float layerPerceptualRoughness = layerData.Roughness;
         float layerMetallic = layerData.Metallic;
         float layerAmbientOcclusion = 1.0f;
+        float layerHeight = 0.5f;
         if (VividSurfaceHasMask(layerBinding))
         {
+            const float4 rawLayerMask = VividSampleMaskGrad(layerBinding, layerSampleContext);
+            layerHeight = rawLayerMask.b;
             VividSlabMaterialData layerSlab = (VividSlabMaterialData)0;
             layerSlab.MetallicSmoothnessRemap = float4(0.0f, 1.0f, 0.0f, 1.0f);
             layerSlab.AmbientOcclusionRemap = float4(0.0f, 1.0f, 0.0f, 0.0f);
             layerSlab.MaskMode = layerData.MaskMode;
             VividApplySlabMaskSample(
                 layerSlab,
-                VividSampleMaskGrad(layerBinding, layerSampleContext),
+                rawLayerMask,
                 layerPerceptualRoughness,
                 layerMetallic,
                 layerAmbientOcclusion);
@@ -191,6 +197,7 @@ bool VividTryEvaluateTerrainLayerBlendSurface(
         perceptualRoughness += layerPerceptualRoughness * weight;
         metallic += layerMetallic * weight;
         ambientOcclusion += layerAmbientOcclusion * weight;
+        blendedHeight += layerHeight * weight;
     }
 
     output.BaseColor = baseColor;
@@ -198,6 +205,7 @@ bool VividTryEvaluateTerrainLayerBlendSurface(
     output.PerceptualRoughness = saturate(perceptualRoughness);
     output.Metallic = saturate(metallic);
     output.AmbientOcclusion = saturate(ambientOcclusion);
+    output.Height = saturate(blendedHeight);
     output.HasNormal = hasNormal ? 1u : 0u;
     output.ReceiveDecals = 1u;
     return true;
@@ -216,6 +224,7 @@ bool VividTryEvaluateTerrainRVTSurface(
     output.PerceptualRoughness = materialData.Roughness;
     output.Metallic = materialData.Metallic;
     output.AmbientOcclusion = 1.0f;
+    output.Height = 0.5f;
     output.ReceiveDecals = 1u;
 
     if (materialData.SurfaceBindingIndex >= _SurfaceBindingDataCount)
@@ -296,6 +305,7 @@ bool VividTryEvaluateTerrainRVTSurface(
     output.PerceptualRoughness = saturate(perceptualRoughness);
     output.Metallic = saturate(metallic);
     output.AmbientOcclusion = saturate(ambientOcclusion);
+    output.Height = (VividSurfaceHasMask(surfaceBinding) || sampledTerrainRVT) ? saturate(maskSample.b) : 0.5f;
     output.HasNormal = hasNormal ? 1u : 0u;
     output.ReceiveDecals = receiveDecals;
     return true;
@@ -337,11 +347,13 @@ bool VividTryEvaluateTerrainSurface(
     return false;
 }
 
-float VividSampleTerrainHeightLod(
+float VividSampleTerrainHeightLodEx(
     const VividMaterialData materialData,
     const float2 terrainUv,
-    const float mipBias)
+    const float mipBias,
+    out bool sampledHighRes)
 {
+    sampledHighRes = false;
     const float gradScale = mipBias > 0.0f
         ? exp2(clamp(mipBias, 0.0f, 12.0f)) * (1.0f / 2048.0f)
         : 0.0f;
@@ -443,6 +455,7 @@ float VividSampleTerrainHeightLod(
             heightSum += VividSampleMaskGrad(layerBinding, layerCtx).b * weight;
         }
 
+        sampledHighRes = true;
         return saturate(heightSum);
     }
 
@@ -465,21 +478,112 @@ float VividSampleTerrainHeightLod(
 #if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
     if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE) != 0u)
     {
-        float3 unusedBase = 0.0f.xxx;
-        float3 unusedNormal = float3(0.0f, 0.0f, 1.0f);
-        VividResolveTerrainRVT(
+        sampledHighRes = VividResolveTerrainRVTHeight(
             materialData.Padding1,
             terrainUv,
-            uvDdx,
-            uvDdy,
-            float4(0.0f, 0.0f, 0.0f, 1.0f),
-            unusedBase,
-            unusedNormal,
+            mipBias,
             maskSample);
     }
 #endif
 
     return saturate(maskSample.b);
+}
+
+float VividSampleTerrainHeightLod(
+    const VividMaterialData materialData,
+    const float2 terrainUv,
+    const float mipBias)
+{
+    bool unusedHighRes;
+    return VividSampleTerrainHeightLodEx(materialData, terrainUv, mipBias, unusedHighRes);
+}
+
+// Reinforces shading normal and crevice AO from the displaced heightfield so 3D
+// Nanite micro-displacement reads clearly under direct lighting even from steep angles.
+void VividApplyTerrainDisplacementShading(
+    const VividMaterialData materialData,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float3 positionWS,
+    const float3 positionWSDdx,
+    const float3 positionWSDdy,
+    const float3 geometryNormalWS,
+    const float resolvedHeight,
+    inout float3 normalWS,
+    inout float ambientOcclusion)
+{
+    const float magnitude = max(materialData.TerrainDisplacementParams.x, 0.0f);
+    if (magnitude <= 1e-5f)
+        return;
+
+    const float fadeDist = materialData.TerrainDisplacementParams.w;
+    float fadeWeight = 1.0f;
+    if (isfinite(fadeDist) && fadeDist > 0.0f)
+    {
+        const float dist = length(positionWS - _WorldSpaceCameraPos);
+        if (dist >= fadeDist)
+            return;
+        const float fadeStart = fadeDist * 0.85f;
+        if (dist > fadeStart)
+        {
+            const float t = saturate((fadeDist - dist) / max(fadeDist - fadeStart, 1e-4f));
+            fadeWeight = t * t * (3.0f - 2.0f * t);
+        }
+    }
+
+    const float midLevel = saturate(materialData.TerrainDisplacementParams.y);
+    const float mipBias = clamp(materialData.TerrainDisplacementParams.z, 0.0f, 6.0f);
+
+    // Sample center and neighbor heights through the exact same RVT height path so
+    // finite differences never mix RVT and coarse Composite Surface levels.
+    bool highResC = false;
+    const float hCenter = VividSampleTerrainHeightLodEx(materialData, terrainUv, mipBias, highResC);
+    const float effectiveHeight = highResC ? hCenter : resolvedHeight;
+
+    // 1. Height-driven crevice cavity AO (matches DisplacedLitSlab recessed joint darkening)
+    const float creviceRange = max(midLevel, 0.15f);
+    const float creviceT = saturate(effectiveHeight / creviceRange);
+    const float cavityStrength = saturate(magnitude * 3.5f) * 0.38f * fadeWeight;
+    ambientOcclusion *= lerp(1.0f - cavityStrength, 1.0f, creviceT * creviceT);
+
+    // 2. Smooth centered finite-difference displaced height gradient normal reinforcement.
+    // Only apply when high-resolution height data (RVT or layer-blend) is resident so
+    // coarse CompositeSurface fallback texels are never amplified into blocky steps.
+    if (!highResC)
+        return;
+
+    const float uvStepLen = max(length(terrainUvDdx), length(terrainUvDdy));
+    const float wsStepLen = max(length(positionWSDdx), length(positionWSDdy));
+    if (uvStepLen <= 1e-7f || wsStepLen <= 1e-5f)
+        return;
+
+    bool highResXp = false;
+    bool highResXm = false;
+    bool highResYp = false;
+    bool highResYm = false;
+    const float hXp = VividSampleTerrainHeightLodEx(materialData, terrainUv + terrainUvDdx, mipBias, highResXp);
+    const float hXm = VividSampleTerrainHeightLodEx(materialData, terrainUv - terrainUvDdx, mipBias, highResXm);
+    const float hYp = VividSampleTerrainHeightLodEx(materialData, terrainUv + terrainUvDdy, mipBias, highResYp);
+    const float hYm = VividSampleTerrainHeightLodEx(materialData, terrainUv - terrainUvDdy, mipBias, highResYm);
+    if (!highResXp || !highResXm || !highResYp || !highResYm)
+        return;
+
+    // Project displaced height gradient onto the screen-space geometric tangent plane
+    // (Mikkelsen 2010 unparametrized surface gradient).
+    const float3 rx = cross(positionWSDdy, geometryNormalWS);
+    const float3 ry = cross(geometryNormalWS, positionWSDdx);
+    const float det = dot(positionWSDdx, rx);
+    if (abs(det) <= 1e-10f)
+        return;
+
+    const float dispScale = magnitude * fadeWeight * 0.25f;
+    const float dHx = (hXp - hXm) * (0.5f * dispScale);
+    const float dHy = (hYp - hYm) * (0.5f * dispScale);
+    const float3 surfGrad = (rx * dHx + ry * dHy) * (sign(det) * rcp(max(abs(det), 1e-6f)));
+    const float gradLen = length(surfGrad);
+    const float3 clampedGrad = gradLen > 0.75f ? surfGrad * (0.75f / gradLen) : surfGrad;
+    normalWS = SafeNormalize(normalWS - clampedGrad);
 }
 
 #endif // VIVIDRP_GPU_DRIVEN_TERRAIN_SURFACE_RESOLVE_INCLUDED

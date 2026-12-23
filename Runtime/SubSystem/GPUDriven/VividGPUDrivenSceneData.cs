@@ -103,6 +103,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<VividDynamicSlabProgramBinding> m_DynamicSlabPrograms = new();
         private int m_ProgrammableVisibilityRasterProgramCount;
         private int m_TerrainTessellationRasterBinBase;
+        private float m_TerrainTessellationDensityScale = 1.0f;
         private readonly List<VividSurfaceBindingData> m_SurfaceBindings = new();
         private readonly List<VividTerrainMaterialData> m_TerrainMaterials = new();
         private readonly List<VividTerrainLayerGPUData> m_TerrainLayers = new();
@@ -302,6 +303,15 @@ namespace VividRP.Runtime.GPUDriven
         internal int ProgrammableVisibilityRasterProgramCount => m_ProgrammableVisibilityRasterProgramCount;
 
         internal int TerrainTessellationRasterBinBase => m_TerrainTessellationRasterBinBase;
+
+        internal float TerrainTessellationDensityScale => m_TerrainTessellationDensityScale;
+
+        internal void RecordTerrainTessellationDensityScale(float densityScale)
+        {
+            float clamped = Mathf.Clamp(densityScale, 0.5f, 4.0f);
+            if (clamped > m_TerrainTessellationDensityScale)
+                m_TerrainTessellationDensityScale = clamped;
+        }
 
         internal bool HasTerrainNaniteTessellation =>
             m_TerrainTessellationRasterBinBase >= (int)VividRendererListID.Count;
@@ -658,6 +668,7 @@ namespace VividRP.Runtime.GPUDriven
             m_DynamicSlabPrograms.Clear();
             m_ProgrammableVisibilityRasterProgramCount = 0;
             m_TerrainTessellationRasterBinBase = 0;
+            m_TerrainTessellationDensityScale = 1.0f;
             m_ActiveDirectProgramBinMask = 0ul;
             m_HasActiveOverflowProgramBin = false;
             m_ActiveMaterialBinsSyncedHeaderCount = 0;

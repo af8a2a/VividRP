@@ -64,6 +64,7 @@ namespace VividRP.Runtime.GPUDriven
         Terrain = 1 << 1,
         TerrainRuntimeVirtualTexture = 1 << 2,
         TerrainNaniteTessellation = 1 << 3,
+        TerrainInvertDisplacementHeight = 1 << 4,
     }
 
     [GenerateHLSL(PackingRules.Exact)]

@@ -1691,6 +1691,7 @@ namespace VividRP.Runtime.GPUDriven
                     out liveControl1,
                     out liveAlphamapRevision);
             bool enableNaniteTess = terrain != null && terrain.IsNaniteTessellationActive;
+            bool invertDisplacementHeight = enableNaniteTess && terrain.InvertDisplacementHeight;
             Vector4 terrainDisplacementParams = enableNaniteTess
                 ? terrain.TerrainDisplacementParams
                 : Vector4.zero;
@@ -1709,7 +1710,8 @@ namespace VividRP.Runtime.GPUDriven
                 liveAlphamapRevision,
                 enableNaniteTess,
                 terrainDisplacementParams,
-                tessellationDensity);
+                tessellationDensity,
+                invertDisplacementHeight);
             uint terrainRVTRecordIndex = 0u;
             bool usesTerrainRVT = !hasLiveAlphamap
                                   && terrainData != null
@@ -1830,6 +1832,8 @@ namespace VividRP.Runtime.GPUDriven
             if (enableNaniteTess)
             {
                 materialData.MaterialFlags |= VividMaterialFlags.TerrainNaniteTessellation;
+                if (invertDisplacementHeight)
+                    materialData.MaterialFlags |= VividMaterialFlags.TerrainInvertDisplacementHeight;
                 materialData.TerrainDisplacementParams = new float4(
                     terrainDisplacementParams.x,
                     terrainDisplacementParams.y,
@@ -1884,7 +1888,8 @@ namespace VividRP.Runtime.GPUDriven
             uint liveAlphamapRevision = 0u,
             bool enableNaniteTessellation = false,
             Vector4 terrainDisplacementParams = default,
-            float tessellationDensity = 1.0f)
+            float tessellationDensity = 1.0f,
+            bool invertDisplacementHeight = false)
         {
             if (terrainData == null)
             {
@@ -1899,6 +1904,7 @@ namespace VividRP.Runtime.GPUDriven
                 hash = (hash ^ (enableNaniteTessellation ? 1u : 0u)) * 16777619u;
                 hash = (hash ^ (uint) terrainDisplacementParams.GetHashCode()) * 16777619u;
                 hash = (hash ^ (uint) tessellationDensity.GetHashCode()) * 16777619u;
+                hash = (hash ^ (invertDisplacementHeight ? 1u : 0u)) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Layers.Count) * 16777619u;
                 hash = (hash ^ (uint) terrainData.Size.GetHashCode()) * 16777619u;
                 hash = (hash ^ GetObjectRevisionId(terrainData.SourceMaterial)) * 16777619u;

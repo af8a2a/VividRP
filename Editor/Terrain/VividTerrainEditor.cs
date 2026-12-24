@@ -66,6 +66,11 @@ namespace VividRP.Editor.TerrainTools
                         new GUIContent(
                             "Subdivision Density",
                             "Multiplier on micro-triangle subdivision density relative to global TessellationPixelsPerEdge (higher = finer micro-triangles)."));
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("m_InvertDisplacementHeight"),
+                        new GUIContent(
+                            "Invert Height (1 - Mask.B)",
+                            "Invert MaskMap.B when the texture stores an inverted Detail/Cavity mask (e.g. pebbles=0, flat sand=1) instead of upward height."));
                 }
             }
 

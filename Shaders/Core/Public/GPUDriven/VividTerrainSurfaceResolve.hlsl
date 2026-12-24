@@ -456,7 +456,10 @@ float VividSampleTerrainHeightLodEx(
         }
 
         sampledHighRes = true;
-        return saturate(heightSum);
+        float resolvedHeight = saturate(heightSum);
+        if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_INVERT_DISPLACEMENT_HEIGHT) != 0u)
+            resolvedHeight = 1.0f - resolvedHeight;
+        return resolvedHeight;
     }
 
     float4 maskSample = float4(0.0f, 1.0f, 0.5f, 0.0f);
@@ -486,7 +489,10 @@ float VividSampleTerrainHeightLodEx(
     }
 #endif
 
-    return saturate(maskSample.b);
+    float resolvedHeight = saturate(maskSample.b);
+    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_INVERT_DISPLACEMENT_HEIGHT) != 0u)
+        resolvedHeight = 1.0f - resolvedHeight;
+    return resolvedHeight;
 }
 
 float VividSampleTerrainHeightLod(
@@ -539,7 +545,10 @@ void VividApplyTerrainDisplacementShading(
     // finite differences never mix RVT and coarse Composite Surface levels.
     bool highResC = false;
     const float hCenter = VividSampleTerrainHeightLodEx(materialData, terrainUv, mipBias, highResC);
-    const float effectiveHeight = highResC ? hCenter : resolvedHeight;
+    const float fallbackHeight = (materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_INVERT_DISPLACEMENT_HEIGHT) != 0u
+        ? (1.0f - resolvedHeight)
+        : resolvedHeight;
+    const float effectiveHeight = highResC ? hCenter : fallbackHeight;
 
     // 1. Height-driven crevice cavity AO (matches DisplacedLitSlab recessed joint darkening)
     const float creviceRange = max(midLevel, 0.15f);

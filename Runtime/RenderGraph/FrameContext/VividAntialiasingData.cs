@@ -82,7 +82,13 @@ namespace VividRP.Runtime
             if (data.requestedMode == VividAntialiasingMode.DLSSNeuralRendering)
                 hasRequestedPass = hasNeuralRenderingPass;
 #endif
-            data.effectiveMode = hasRequestedPass
+            bool suppressTemporalForGPUDrivenDebug =
+                camera != null
+                && camera.cameraType != CameraType.Preview
+                && camera.cameraType != CameraType.Reflection
+                && VividRenderingDebugDisplaySettings.Data != null
+                && VividRenderingDebugDisplaySettings.Data.EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.None;
+            data.effectiveMode = hasRequestedPass && !suppressTemporalForGPUDrivenDebug
                 ? ResolveEffectiveMode(additionalData)
                 : VividAntialiasingMode.None;
             data.outputSize = outputSize;

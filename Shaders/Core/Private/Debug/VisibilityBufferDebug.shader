@@ -16,6 +16,7 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
         TEXTURE2D(_OccluderDepthPyramid);
         StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
         ByteAddressBuffer _SharedIndexBuffer;
+        StructuredBuffer<uint2> _TessDebugMicroTri64Buffer;
 
         float4 _VisibilityBufferScaleBias;
         float4 _VisibilityBufferAttributes0ScaleBias;
@@ -30,6 +31,7 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
         float4x4 _GPUDrivenDebugViewProjMatrix;
         int _GPUDrivenDebugRasterBinCount;
         float4 _GPUDrivenDebugTessProgramMask; // 4 lanes x 24 exact integer bits
+        int _GPUDrivenDebugTessMicroTriEnabled;
 
         struct Attributes
         {
@@ -61,6 +63,43 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
             float3 value = float3(seedValue, seedValue + 17.0, seedValue + 37.0);
             value = frac(sin(value * float3(12.9898, 78.233, 39.425)) * 43758.5453);
             return saturate(0.25 + value * 0.75);
+        }
+
+        // Exact integer Murmur3 avalanche so all 32 bits of (patchHash, microTriIndex)
+        // produce distinct colors without float24 mantissa truncation.
+        float3 HashMicroTriColor(uint seed)
+        {
+            uint h = seed;
+            h ^= h >> 16u;
+            h *= 0x85EBCA6Bu;
+            h ^= h >> 13u;
+            h *= 0xC2B2AE35u;
+            h ^= h >> 16u;
+
+            uint h2 = h * 0x27D4EB2Du + 0x165667B1u;
+            h2 ^= h2 >> 15u;
+
+            float3 c = float3(
+                (float)(h & 0xFFu) * (1.0f / 255.0f),
+                (float)((h >> 8u) & 0xFFu) * (1.0f / 255.0f),
+                (float)((h2 >> 8u) & 0xFFu) * (1.0f / 255.0f));
+            return saturate(0.18f + c * 0.82f);
+        }
+
+        bool TryLoadTessDebugMicroTriId(float2 uv, out uint microTriId)
+        {
+            microTriId = 0u;
+            if (_GPUDrivenDebugTessMicroTriEnabled == 0)
+                return false;
+
+            const uint2 viewportSize = max(uint2(_GPUDrivenDebugViewportSize.xy), uint2(1u, 1u));
+            const uint2 pixelCoord = min(
+                uint2(floor(saturate(uv) * _GPUDrivenDebugViewportSize.xy)),
+                viewportSize - 1u);
+            const uint pixelIndex = pixelCoord.y * viewportSize.x + pixelCoord.x;
+            const uint2 debug64 = _TessDebugMicroTri64Buffer[pixelIndex];
+            microTriId = debug64.x;
+            return microTriId != 0u;
         }
 
         float3 UnavailableStripeColor(float2 pixelPos)
@@ -564,6 +603,14 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
 
                 if (programmableRaster && IsNaniteTessellatedProgram(runtimeHeader.ProgramID))
                 {
+                    uint microTriId;
+                    if (TryLoadTessDebugMicroTriId(uv, microTriId))
+                    {
+                        float3 microTint = HashMicroTriColor(microTriId);
+                        float3 warmHue = lerp(float3(1.0, 0.14, 0.48), float3(1.0, 0.72, 0.14), microTint.x);
+                        return saturate(warmHue * lerp(0.55, 1.15, microTint.y));
+                    }
+
                     float3 clusterTint = HashColor(value.MeshletID);
                     return lerp(float3(1.0, 0.18, 0.45), float3(1.0, 0.65, 0.15), clusterTint.x);
                 }
@@ -573,6 +620,14 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
                     VividMaterialData materialData = PullMaterialData(materialIndex);
                     if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u)
                     {
+                        uint microTriId;
+                        if (TryLoadTessDebugMicroTriId(uv, microTriId))
+                        {
+                            float3 microTint = HashMicroTriColor(microTriId);
+                            float3 warmHue = lerp(float3(1.0, 0.14, 0.48), float3(1.0, 0.72, 0.14), microTint.x);
+                            return saturate(warmHue * lerp(0.55, 1.15, microTint.y));
+                        }
+
                         float3 clusterTint = HashColor(value.MeshletID);
                         return lerp(float3(1.0, 0.18, 0.45), float3(1.0, 0.65, 0.15), clusterTint.x);
                     }
@@ -659,7 +714,34 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
                     return HashColor(value.InstanceID) * exposureMultiplier;
 
                 if (mode == VIVID_GPUDRIVEN_DEBUG_TRIANGLE)
+                {
+                    if (_GPUDrivenDebugSwParams.w > 0.5f && _GPUDrivenDebugTessMicroTriEnabled != 0)
+                    {
+                        VividInstanceData triInstance = PullInstanceData(value.InstanceID);
+                        uint triMatIndex = triInstance.MaterialIndex;
+                        bool isTessPixel = false;
+                        if (triMatIndex < _MaterialDataCount
+                            && (PullMaterialData(triMatIndex).MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u)
+                        {
+                            isTessPixel = true;
+                        }
+                        else
+                        {
+                            VividMaterialRuntimeHeader triHeader;
+                            VividMaterialProgramData triProg;
+                            uint triStatus = VividGetMaterialProgramStatus(triMatIndex, triHeader, triProg);
+                            isTessPixel = triStatus == VIVID_MATERIAL_PROGRAM_KNOWN
+                                && (triProg.CapabilityFlags & VIVIDMATERIALPROGRAMCAPABILITIES_PROGRAMMABLE_RASTER) != 0u
+                                && IsNaniteTessellatedProgram(triHeader.ProgramID);
+                        }
+
+                        uint microTriId;
+                        if (isTessPixel && TryLoadTessDebugMicroTriId(uv, microTriId))
+                            return HashMicroTriColor(microTriId) * exposureMultiplier;
+                    }
+
                     return HashColor(value.MeshletID * 131u + (value.IndexID / 3u)) * exposureMultiplier;
+                }
 
                 if (mode == VIVID_GPUDRIVEN_DEBUG_BARYCENTRIC)
                 {

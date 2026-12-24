@@ -81,10 +81,13 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int s_ViewProjMatrixId = Shader.PropertyToID("_GPUDrivenDebugViewProjMatrix");
         private static readonly int s_RasterBinCountId = Shader.PropertyToID("_GPUDrivenDebugRasterBinCount");
         private static readonly int s_TessProgramMaskId = Shader.PropertyToID("_GPUDrivenDebugTessProgramMask");
+        private static readonly int s_TessDebugMicroTri64BufferId = VividGPUDrivenShaderIDs._TessDebugMicroTri64Buffer;
+        private static readonly int s_TessMicroTriEnabledId = VividGPUDrivenShaderIDs._GPUDrivenDebugTessMicroTriEnabled;
 
         private readonly RenderGraphTexture m_OutputDesc = CreateTarget("GPUDriven Debug View", GraphicsFormat.R8G8B8A8_UNorm);
         private readonly MaterialPropertyBlock m_PropertyBlock = new();
         private Material m_Material;
+        private GraphicsBuffer m_DummyTessDebugMicroTri64Buffer;
 
         private static bool s_LastFrameReported;
         private static bool s_LastOcclusionActive;
@@ -96,6 +99,9 @@ namespace VividRP.Runtime.RenderPass.Core
         internal int Width => m_OutputDesc.desc.Width;
         internal int Height => m_OutputDesc.desc.Height;
         internal GPUDrivenDebugViewMode Mode { get; private set; }
+        internal bool NeedsTessMicroTriangleDebug =>
+            Mode == GPUDrivenDebugViewMode.NaniteTessellation
+            || Mode == GPUDrivenDebugViewMode.Triangle;
 
         internal static void ReportFrameCapabilities(
             bool occlusionActive,
@@ -143,7 +149,7 @@ namespace VividRP.Runtime.RenderPass.Core
             GPUDrivenDebugViewMode.Instance =>
                 "Unique hash color per GPUDriven draw instance (PrimitiveScene DrawSection).",
             GPUDrivenDebugViewMode.Triangle =>
-                "Unique hash color per rasterized meshlet triangle.",
+                "Unique hash color per rasterized triangle (shows subdivided micro-triangles for Nanite Tessellation).",
             GPUDrivenDebugViewMode.Wireframe =>
                 "Meshlet colors overlaid with screen-space triangle wireframe.",
             GPUDrivenDebugViewMode.BarycentricCoordinates =>
@@ -151,7 +157,7 @@ namespace VividRP.Runtime.RenderPass.Core
             GPUDrivenDebugViewMode.RasterizerPath =>
                 "Blue=HW Fixed Opaque, Yellow=HW AlphaTest, Teal=MeshShader, Purple=HW Programmable Slab, Green=Compute SW Raster, Magenta=Nanite Tessellation.",
             GPUDrivenDebugViewMode.NaniteTessellation =>
-                "Magenta/Orange=Nanite Tessellated pixels, Blue-Purple=Non-tessellated Programmable Slab, Gray=Fixed-Function. Stripes=Tessellation disabled.",
+                "Magenta/Orange per micro-triangle=Nanite Tessellated micro-triangles, Blue-Purple=Non-tessellated Programmable Slab, Gray=Fixed-Function. Stripes=Tessellation disabled.",
             GPUDrivenDebugViewMode.TriangleDensity =>
                 "Projected triangle screen area: Red/White<1px², Orange=1-4px², Yellow=4-16px², Green=16-64px², Blue>64px².",
             GPUDrivenDebugViewMode.MaterialId =>
@@ -241,7 +247,8 @@ namespace VividRP.Runtime.RenderPass.Core
             bool meshShaderActive,
             bool naniteTessellationEnabled,
             in Matrix4x4 visibilityViewProjectionMatrix,
-            VividGPUDrivenSystem system)
+            VividGPUDrivenSystem system,
+            GraphicsBuffer tessDebugMicroTri64Buffer = null)
         {
             if (Mode == GPUDrivenDebugViewMode.None
                 || m_Material == null
@@ -322,10 +329,29 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_PropertyBlock.SetMatrix(s_ViewProjMatrixId, visibilityViewProjectionMatrix);
                 m_PropertyBlock.SetInt(s_RasterBinCountId, rasterBinCount);
                 m_PropertyBlock.SetVector(s_TessProgramMaskId, tessProgramMask);
+                bool hasMicroTriDebug = tessDebugMicroTri64Buffer != null && tessDebugMicroTri64Buffer.IsValid();
+                GraphicsBuffer microTriBufferToBind = hasMicroTriDebug
+                    ? tessDebugMicroTri64Buffer
+                    : GetOrCreateDummyTessDebugBuffer();
+                m_PropertyBlock.SetBuffer(s_TessDebugMicroTri64BufferId, microTriBufferToBind);
+                m_PropertyBlock.SetInt(s_TessMicroTriEnabledId, hasMicroTriDebug ? 1 : 0);
 
                 CoreUtils.DrawFullScreen(cmd, m_Material, m_PropertyBlock, GPUDrivenDebugShaderPassIndex);
                 debug.Produced = true;
             }
+        }
+
+        private GraphicsBuffer GetOrCreateDummyTessDebugBuffer()
+        {
+            if (m_DummyTessDebugMicroTri64Buffer != null && m_DummyTessDebugMicroTri64Buffer.IsValid())
+                return m_DummyTessDebugMicroTri64Buffer;
+
+            m_DummyTessDebugMicroTri64Buffer?.Dispose();
+            m_DummyTessDebugMicroTri64Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(ulong))
+            {
+                name = "GPUDrivenDebug_DummyTessMicroTri64",
+            };
+            return m_DummyTessDebugMicroTri64Buffer;
         }
 
         internal void Dispose()
@@ -335,6 +361,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 CoreUtils.Destroy(m_Material);
                 m_Material = null;
             }
+
+            m_DummyTessDebugMicroTri64Buffer?.Dispose();
+            m_DummyTessDebugMicroTri64Buffer = null;
 
             Mode = GPUDrivenDebugViewMode.None;
         }

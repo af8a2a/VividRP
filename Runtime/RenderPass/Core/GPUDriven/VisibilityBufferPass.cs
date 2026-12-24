@@ -142,6 +142,8 @@ namespace VividRP.Runtime.RenderPass.Core
             public bool SupportsTessRaster;
             public LocalKeyword TessRasterVtKeyword;
             public LocalKeywordSpace TessRasterVtKeywordSpace;
+            public LocalKeyword TessRasterDebugMicroTriKeyword;
+            public LocalKeywordSpace TessRasterDebugMicroTriKeywordSpace;
         }
 
         private readonly Material[] m_Materials = new Material[(int)VividRendererListID.Count];
@@ -167,6 +169,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_SupportsTerrainNaniteTessRaster;
         private LocalKeyword m_TerrainTessRasterVtKeyword;
         private LocalKeywordSpace m_TerrainTessRasterVtKeywordSpace;
+        private LocalKeyword m_TerrainTessRasterDebugMicroTriKeyword;
+        private LocalKeywordSpace m_TerrainTessRasterDebugMicroTriKeywordSpace;
         private CameraHistoryTexture m_OccluderDepthPyramidHistory;
         private RTHandle m_CurrentOccluderDepthPyramid;
         private Camera m_Camera;
@@ -191,11 +195,14 @@ namespace VividRP.Runtime.RenderPass.Core
         private GraphicsBuffer m_SwDepthBuffer;
         private GraphicsBuffer m_SwVisPackedBuffer;
         private GraphicsBuffer m_TessSwVisDepth64Buffer;
+        private GraphicsBuffer m_TessDebugMicroTri64Buffer;
+        private bool m_TessDebugMicroTriActive;
         private GraphicsBuffer m_SpdGlobalAtomicBuffer;
         private int m_CopyOccluderDepthKernel = -1;
         private int m_DownsampleOccluderDepthKernel = -1;
         private int m_PrepareSwRasterKernel = -1;
         private int m_PrepareSwRaster64Kernel = -1;
+        private int m_ClearTessDebug64Kernel = -1;
         private int m_SwRasterDepthKernel = -1;
         private int m_SwRasterVisKernel = -1;
         private int m_ResetTessellationQueuesKernel = -1;
@@ -343,6 +350,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 && m_TerrainNaniteTessRasterCompute.IsSupported(m_TerrainNaniteTessRasterKernel);
             m_TerrainTessRasterVtKeyword = default;
             m_TerrainTessRasterVtKeywordSpace = default;
+            m_TerrainTessRasterDebugMicroTriKeyword = default;
+            m_TerrainTessRasterDebugMicroTriKeywordSpace = default;
 
             m_CopyOccluderDepthKernel = FindOptionalKernel(m_OccluderDepthPyramidCompute, "CSCopyOccluderDepth");
             m_DownsampleOccluderDepthKernel = FindOptionalKernel(m_OccluderDepthPyramidCompute, "CSDownsampleOccluderDepth");
@@ -355,6 +364,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_PrepareSwRasterKernel = FindOptionalKernel(m_SoftwareRasterizerCompute, "CSPrepareSwRaster");
             m_PrepareSwRaster64Kernel = FindOptionalKernel(m_SoftwareRasterizerCompute, "CSPrepareSwRaster64");
+            m_ClearTessDebug64Kernel = FindOptionalKernel(m_SoftwareRasterizerCompute, "CSClearTessDebug64");
             m_SwRasterDepthKernel = FindOptionalKernel(m_SoftwareRasterizerCompute, "CSSoftwareRasterDepth");
             m_SwRasterVisKernel = FindOptionalKernel(m_SoftwareRasterizerCompute, "CSSoftwareRasterVis");
 
@@ -487,6 +497,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 width,
                 height,
                 VividRenderingDebugDisplaySettings.Data.EffectiveGPUDrivenDebugMode);
+            SyncTessDebugMicroTriBuffer(width, height);
         }
 
         public override void Record(UnsafePassContext context)
@@ -562,7 +573,8 @@ namespace VividRP.Runtime.RenderPass.Core
                         meshShaderActive,
                         m_NaniteTessellationEnabled,
                         in m_VisibilityViewProjectionMatrix,
-                        system);
+                        system,
+                        m_TessDebugMicroTriActive ? m_TessDebugMicroTri64Buffer : null);
                 }
             }
         }
@@ -614,6 +626,33 @@ namespace VividRP.Runtime.RenderPass.Core
             bool virtualTextureReady,
             in VirtualTextureSpaceBinding virtualTextureBinding)
         {
+            if (m_TessDebugMicroTriActive
+                && m_TessDebugMicroTri64Buffer != null
+                && m_SoftwareRasterizerCompute != null
+                && m_ClearTessDebug64Kernel >= 0)
+            {
+                var clearViewportSize = new Vector4(
+                    m_TessViewportWidth,
+                    m_TessViewportHeight,
+                    1.0f / Mathf.Max(1, m_TessViewportWidth),
+                    1.0f / Mathf.Max(1, m_TessViewportHeight));
+                nativeCmd.SetComputeBufferParam(
+                    m_SoftwareRasterizerCompute,
+                    m_ClearTessDebug64Kernel,
+                    VividGPUDrivenShaderIDs._TessDebugMicroTri64Buffer,
+                    m_TessDebugMicroTri64Buffer);
+                nativeCmd.SetComputeVectorParam(
+                    m_SoftwareRasterizerCompute,
+                    VividGPUDrivenShaderIDs._SwRasterViewportSize,
+                    clearViewportSize);
+                nativeCmd.DispatchCompute(
+                    m_SoftwareRasterizerCompute,
+                    m_ClearTessDebug64Kernel,
+                    CoreUtils.DivRoundUp(m_TessViewportWidth, 8),
+                    CoreUtils.DivRoundUp(m_TessViewportHeight, 8),
+                    1);
+            }
+
             DrawRendererListsAndSoftwareRaster(
                 nativeCmd,
                 visibleMeshletRenderRequestsBuffer,
@@ -674,10 +713,13 @@ namespace VividRP.Runtime.RenderPass.Core
             m_SupportsTerrainNaniteTessRaster = false;
             m_TerrainTessRasterVtKeyword = default;
             m_TerrainTessRasterVtKeywordSpace = default;
+            m_TerrainTessRasterDebugMicroTriKeyword = default;
+            m_TerrainTessRasterDebugMicroTriKeywordSpace = default;
             m_CopyOccluderDepthKernel = -1;
             m_DownsampleOccluderDepthKernel = -1;
             m_PrepareSwRasterKernel = -1;
             m_PrepareSwRaster64Kernel = -1;
+            m_ClearTessDebug64Kernel = -1;
             m_SwRasterDepthKernel = -1;
             m_SwRasterVisKernel = -1;
             m_ResetTessellationQueuesKernel = -1;
@@ -689,6 +731,7 @@ namespace VividRP.Runtime.RenderPass.Core
             ReleaseSpdGlobalAtomicBuffer();
             ReleaseSwRasterPixelBuffers();
             ReleaseTessSwRasterPixelBuffers();
+            ReleaseTessDebugMicroTriBuffer();
             DisposeMeshShaderObjects();
             ResetOcclusionFrameState();
             m_FrameIndex = 0;
@@ -922,6 +965,62 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             m_TessSwVisDepth64Buffer?.Dispose();
             m_TessSwVisDepth64Buffer = null;
+        }
+
+        private void SyncTessDebugMicroTriBuffer(int fallbackWidth, int fallbackHeight)
+        {
+            bool wantsDebug = m_NaniteTessellationEnabled
+                && m_GPUDrivenDebugView.NeedsTessMicroTriangleDebug
+                && m_SoftwareRasterizerCompute != null
+                && m_ClearTessDebug64Kernel >= 0;
+            if (!wantsDebug)
+            {
+                m_TessDebugMicroTriActive = false;
+                ReleaseTessDebugMicroTriBuffer();
+                return;
+            }
+
+            int width = Mathf.Max(1, m_TessViewportWidth > 0 ? m_TessViewportWidth : fallbackWidth);
+            int height = Mathf.Max(1, m_TessViewportHeight > 0 ? m_TessViewportHeight : fallbackHeight);
+            int pixelCount = Mathf.Max(1, width * height);
+            if (m_TessDebugMicroTri64Buffer == null || m_TessDebugMicroTri64Buffer.count < pixelCount)
+            {
+                ReleaseTessDebugMicroTriBuffer();
+                m_TessDebugMicroTri64Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pixelCount, sizeof(ulong))
+                {
+                    name = "VisibilityBuffer_TessDebugMicroTri64Buffer",
+                };
+            }
+
+            PassRecorder.ImportBufferForPass(this, m_TessDebugMicroTri64Buffer, AccessFlags.ReadWrite);
+            m_TessDebugMicroTriActive = true;
+        }
+
+        private void ReleaseTessDebugMicroTriBuffer()
+        {
+            m_TessDebugMicroTri64Buffer?.Dispose();
+            m_TessDebugMicroTri64Buffer = null;
+        }
+
+        private static void ConfigureTessDebugMicroTriKeyword(
+            CommandBuffer cmd,
+            ComputeShader tessRasterCs,
+            ref LocalKeyword cachedKeyword,
+            ref LocalKeywordSpace cachedSpace,
+            bool enable)
+        {
+            if (tessRasterCs == null)
+                return;
+
+            LocalKeywordSpace space = tessRasterCs.keywordSpace;
+            if (cachedSpace != space)
+            {
+                cachedSpace = space;
+                cachedKeyword = space.FindKeyword("VIVID_TESS_DEBUG_MICRO_TRI");
+            }
+
+            if (cachedKeyword.isValid)
+                cmd.SetKeyword(tessRasterCs, cachedKeyword, enable);
         }
 
         private void MergeNaniteTessellationToVisibilityBuffer(
@@ -1217,6 +1316,12 @@ namespace VividRP.Runtime.RenderPass.Core
                         anyDispatched = false;
                     }
 
+                    ConfigureTessDebugMicroTriKeyword(
+                        cmd,
+                        terrainTessCs,
+                        ref m_TerrainTessRasterDebugMicroTriKeyword,
+                        ref m_TerrainTessRasterDebugMicroTriKeywordSpace,
+                        m_TessDebugMicroTriActive);
                     if (TryExecuteNaniteTessellationComputeForBin(
                             cmd,
                             visibleMeshletRenderRequestsBuffer,
@@ -1448,6 +1553,16 @@ namespace VividRP.Runtime.RenderPass.Core
                     out int tessRasterKernel))
             {
                 return false;
+            }
+
+            if (m_ProgrammableSlabMaterials.TryGetValue(binding.Descriptor, out ProgrammableSlabMaterialCache slabCache))
+            {
+                ConfigureTessDebugMicroTriKeyword(
+                    cmd,
+                    tessRasterCs,
+                    ref slabCache.TessRasterDebugMicroTriKeyword,
+                    ref slabCache.TessRasterDebugMicroTriKeywordSpace,
+                    m_TessDebugMicroTriActive);
             }
 
             return TryExecuteNaniteTessellationComputeForBin(
@@ -1724,6 +1839,14 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeMatrixParam(tessRasterCs, VividGPUDrivenShaderIDs._SwRasterViewProjectionMatrix, m_VisibilityViewProjectionMatrix);
             cmd.SetComputeFloatParam(tessRasterCs, VividGPUDrivenShaderIDs._SwProjectionFlipSign, m_ProjectionFlipSign);
             cmd.SetComputeIntParam(tessRasterCs, VividGPUDrivenShaderIDs._TessMaxVisiblePatches, tessBuffers.MaxVisiblePatches);
+            if (m_TessDebugMicroTriActive && m_TessDebugMicroTri64Buffer != null)
+            {
+                cmd.SetComputeBufferParam(
+                    tessRasterCs,
+                    kernel,
+                    VividGPUDrivenShaderIDs._TessDebugMicroTri64Buffer,
+                    m_TessDebugMicroTri64Buffer);
+            }
         }
 
         private bool TryResolveTessRasterKernel(
@@ -1751,6 +1874,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     && tessRasterCs.IsSupported(cache.TessRasterKernel);
                 cache.TessRasterVtKeyword = default;
                 cache.TessRasterVtKeywordSpace = default;
+                cache.TessRasterDebugMicroTriKeyword = default;
+                cache.TessRasterDebugMicroTriKeywordSpace = default;
             }
 
             if (!cache.SupportsTessRaster)
@@ -1782,6 +1907,8 @@ namespace VividRP.Runtime.RenderPass.Core
                         && m_TerrainNaniteTessRasterCompute.IsSupported(m_TerrainNaniteTessRasterKernel);
                     m_TerrainTessRasterVtKeyword = default;
                     m_TerrainTessRasterVtKeywordSpace = default;
+                    m_TerrainTessRasterDebugMicroTriKeyword = default;
+                    m_TerrainTessRasterDebugMicroTriKeywordSpace = default;
                 }
             }
 

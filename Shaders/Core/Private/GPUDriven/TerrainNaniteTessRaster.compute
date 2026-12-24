@@ -4,6 +4,7 @@
 #pragma require int64bufferatomics
 #pragma kernel CSTessRaster64
 #pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
+#pragma multi_compile_local _ VIVID_TESS_DEBUG_MICRO_TRI
 
 #define VIVID_SLAB_TARGET_VISIBILITY_RASTER 1
 #define VIVID_SLAB_TARGET_TESS_RASTER 1
@@ -29,6 +30,9 @@ StructuredBuffer<VividVisiblePatch> _VisiblePatches;
 StructuredBuffer<uint> _VisiblePatchesArgs;
 
 RWStructuredBuffer<uint64_t> _SwVisDepth64Buffer;
+#if defined(VIVID_TESS_DEBUG_MICRO_TRI)
+RWStructuredBuffer<uint64_t> _TessDebugMicroTri64Buffer;
+#endif
 
 float4 _SwRasterViewportSize;
 float4x4 _SwRasterViewProjectionMatrix;
@@ -231,6 +235,21 @@ void CSTessRaster64(uint3 groupId : SV_GroupID, uint groupThreadId : SV_GroupInd
         const float2 e20 = tv0.xy - tv2.xy;
         const float2 e01 = tv1.xy - tv0.xy;
 
+        #if defined(VIVID_TESS_DEBUG_MICRO_TRI)
+        // Temporally stable hash from geometric identity only (MeshletID, base TriIndex,
+        // quantized patch barycentrics Encoded.yzw, and micro triIndex) — never uses
+        // frame-variant atomic compaction indices (VisibleRequestIndex / patchIndex).
+        uint debugSeed = renderRequest.MeshletID * 747796405u
+            + splitPatch.TriIndex * 2891336453u
+            + 277803737u;
+        debugSeed ^= visiblePatch.Encoded.y * 0x9E3779B9u;
+        debugSeed ^= (visiblePatch.Encoded.z * 0x85EBCA6Bu) ^ (visiblePatch.Encoded.w * 0xC2B2AE35u);
+        debugSeed ^= debugSeed >> 16u;
+        debugSeed *= 0x85EBCA6Bu;
+        const uint debugPatchHash = (debugSeed >> 9u) & 0x7FFFFFu;
+        const uint packedDebugMicroTri = (debugPatchHash << 9u) | ((triIndex & 0xFFu) << 1u) | 1u;
+        #endif
+
         [loop]
         for (int py = minPx.y; py <= maxPx.y; ++py)
         {
@@ -255,6 +274,11 @@ void CSTessRaster64(uint3 groupId : SV_GroupID, uint groupThreadId : SV_GroupInd
                 const uint64_t packed64 = (uint64_t(depthBits) << 32) | uint64_t(packedVis);
                 if (packed64 > _SwVisDepth64Buffer[pixelIndex])
                     InterlockedMax(_SwVisDepth64Buffer[pixelIndex], packed64);
+                #if defined(VIVID_TESS_DEBUG_MICRO_TRI)
+                const uint64_t debug64 = (uint64_t(depthBits) << 32) | uint64_t(packedDebugMicroTri);
+                if (debug64 > _TessDebugMicroTri64Buffer[pixelIndex])
+                    InterlockedMax(_TessDebugMicroTri64Buffer[pixelIndex], debug64);
+                #endif
             }
         }
     }

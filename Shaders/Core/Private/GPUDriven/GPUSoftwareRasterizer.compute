@@ -2,6 +2,7 @@
 #pragma kernel CSSoftwareRasterDepth
 #pragma kernel CSSoftwareRasterVis
 #pragma kernel CSPrepareSwRaster64
+#pragma kernel CSClearTessDebug64
 #pragma use_dxc
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
@@ -18,6 +19,7 @@ RWStructuredBuffer<uint> _SwDepthBuffer;
 StructuredBuffer<uint> _SwDepthBufferSRV;
 RWStructuredBuffer<uint> _SwVisPackedBuffer;
 RWStructuredBuffer<uint2> _SwVisDepth64Buffer;
+RWStructuredBuffer<uint2> _TessDebugMicroTri64Buffer;
 
 float4 _SwRasterViewportSize;
 float4x4 _SwRasterViewProjectionMatrix;
@@ -56,6 +58,18 @@ void CSPrepareSwRaster64(const uint3 dispatchThreadID : SV_DispatchThreadID)
     const float hwDepth = _InputDepth.Load(int3(pixelCoord, 0));
     // Little-endian uint64_t layout: .x = low 32 bits (packedVis = 0u), .y = high 32 bits (depthBits).
     _SwVisDepth64Buffer[pixelIndex] = uint2(0u, asuint(saturate(hwDepth)));
+}
+
+[numthreads(8, 8, 1)]
+void CSClearTessDebug64(const uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    const uint2 pixelCoord = dispatchThreadID.xy;
+    const uint2 viewportSize = uint2(_SwRasterViewportSize.xy);
+    if (any(pixelCoord >= viewportSize))
+        return;
+
+    const uint pixelIndex = pixelCoord.y * viewportSize.x + pixelCoord.x;
+    _TessDebugMicroTri64Buffer[pixelIndex] = uint2(0u, 0u);
 }
 
 groupshared float3 gs_SwVertScreen[MAX_MESHLET_VERTICES];

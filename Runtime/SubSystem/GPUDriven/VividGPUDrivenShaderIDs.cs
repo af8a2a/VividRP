@@ -161,5 +161,7 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _VisibilityDepthTexture = Shader.PropertyToID(nameof(_VisibilityDepthTexture));
         public static readonly int _VividResolveInvViewProjMatrix = Shader.PropertyToID(nameof(_VividResolveInvViewProjMatrix));
         public static readonly int _VividResolveUseDisplacedBarycentrics = Shader.PropertyToID(nameof(_VividResolveUseDisplacedBarycentrics));
+        public static readonly int _TessDebugMicroTri64Buffer = Shader.PropertyToID(nameof(_TessDebugMicroTri64Buffer));
+        public static readonly int _GPUDrivenDebugTessMicroTriEnabled = Shader.PropertyToID(nameof(_GPUDrivenDebugTessMicroTriEnabled));
     }
 }

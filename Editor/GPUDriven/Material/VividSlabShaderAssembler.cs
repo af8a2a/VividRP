@@ -2214,6 +2214,7 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("#pragma require int64bufferatomics");
             sb.Append("#pragma kernel ").AppendLine(VividSlabProgramDescriptor.DefaultTessRasterKernelName);
             sb.AppendLine("#pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE");
+            sb.AppendLine("#pragma multi_compile_local _ VIVID_TESS_DEBUG_MICRO_TRI");
             sb.AppendLine();
             sb.AppendLine("#define VIVID_SLAB_TARGET_VISIBILITY_RASTER 1");
             sb.AppendLine("#define VIVID_SLAB_TARGET_TESS_RASTER 1");
@@ -2244,6 +2245,9 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("StructuredBuffer<uint> _VisiblePatchesArgs;");
             sb.AppendLine();
             sb.AppendLine("RWStructuredBuffer<uint64_t> _SwVisDepth64Buffer;");
+            sb.AppendLine("#if defined(VIVID_TESS_DEBUG_MICRO_TRI)");
+            sb.AppendLine("RWStructuredBuffer<uint64_t> _TessDebugMicroTri64Buffer;");
+            sb.AppendLine("#endif");
             sb.AppendLine();
             sb.AppendLine("float4 _SwRasterViewportSize;");
             sb.AppendLine("float4x4 _SwRasterViewProjectionMatrix;");
@@ -2423,6 +2427,18 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("        const float2 e20 = tv0.xy - tv2.xy;");
             sb.AppendLine("        const float2 e01 = tv1.xy - tv0.xy;");
             sb.AppendLine();
+            sb.AppendLine("        #if defined(VIVID_TESS_DEBUG_MICRO_TRI)");
+            sb.AppendLine("        uint debugSeed = renderRequest.MeshletID * 747796405u");
+            sb.AppendLine("            + splitPatch.TriIndex * 2891336453u");
+            sb.AppendLine("            + 277803737u;");
+            sb.AppendLine("        debugSeed ^= visiblePatch.Encoded.y * 0x9E3779B9u;");
+            sb.AppendLine("        debugSeed ^= (visiblePatch.Encoded.z * 0x85EBCA6Bu) ^ (visiblePatch.Encoded.w * 0xC2B2AE35u);");
+            sb.AppendLine("        debugSeed ^= debugSeed >> 16u;");
+            sb.AppendLine("        debugSeed *= 0x85EBCA6Bu;");
+            sb.AppendLine("        const uint debugPatchHash = (debugSeed >> 9u) & 0x7FFFFFu;");
+            sb.AppendLine("        const uint packedDebugMicroTri = (debugPatchHash << 9u) | ((triIndex & 0xFFu) << 1u) | 1u;");
+            sb.AppendLine("        #endif");
+            sb.AppendLine();
             sb.AppendLine("        [loop]");
             sb.AppendLine("        for (int py = minPx.y; py <= maxPx.y; ++py)");
             sb.AppendLine("        {");
@@ -2447,6 +2463,11 @@ namespace VividRP.Editor.GPUDriven
             sb.AppendLine("                const uint64_t packed64 = (uint64_t(depthBits) << 32) | uint64_t(packedVis);");
             sb.AppendLine("                if (packed64 > _SwVisDepth64Buffer[pixelIndex])");
             sb.AppendLine("                    InterlockedMax(_SwVisDepth64Buffer[pixelIndex], packed64);");
+            sb.AppendLine("                #if defined(VIVID_TESS_DEBUG_MICRO_TRI)");
+            sb.AppendLine("                const uint64_t debug64 = (uint64_t(depthBits) << 32) | uint64_t(packedDebugMicroTri);");
+            sb.AppendLine("                if (debug64 > _TessDebugMicroTri64Buffer[pixelIndex])");
+            sb.AppendLine("                    InterlockedMax(_TessDebugMicroTri64Buffer[pixelIndex], debug64);");
+            sb.AppendLine("                #endif");
             sb.AppendLine("            }");
             sb.AppendLine("        }");
             sb.AppendLine("    }");

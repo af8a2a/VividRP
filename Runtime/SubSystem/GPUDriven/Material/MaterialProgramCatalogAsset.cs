@@ -1095,23 +1095,16 @@ namespace VividRP.Runtime.GPUDriven
                     $"Frozen catalog asset is not a committed artifact set: {publicationFailure}");
             }
 
+            return CreateRuntimeProgramTableUnvalidated();
+        }
+
+        internal VividMaterialProgramData[] CreateRuntimeProgramTableUnvalidated()
+        {
             var runtimePrograms = new VividMaterialProgramData[m_Slots.Length];
             for (int slotIndex = 0; slotIndex < m_Slots.Length; slotIndex++)
             {
-                Slot slot = m_Slots[slotIndex]
-                    ?? throw new InvalidOperationException(
-                        $"Frozen catalog slot {slotIndex} is missing.");
-                if ((uint) slot.ProgramID != (uint) slotIndex)
-                {
-                    throw new InvalidOperationException(
-                        $"Frozen catalog slot {slotIndex} carries a different ProgramID.");
-                }
-                if (!slot.ValidateRuntimeDescriptor(out string descriptorFailure))
-                {
-                    throw new InvalidOperationException(
-                        $"Frozen catalog slot {slotIndex} is invalid: {descriptorFailure}");
-                }
-                if (!slot.IsReserved)
+                Slot slot = m_Slots[slotIndex];
+                if (slot != null && !slot.IsReserved)
                     runtimePrograms[slotIndex] = slot.RuntimeData;
             }
             return runtimePrograms;
@@ -1132,21 +1125,9 @@ namespace VividRP.Runtime.GPUDriven
                 return false;
             }
 
-            var stableNames = new HashSet<string>(StringComparer.Ordinal);
             for (int slotIndex = 0; slotIndex < m_Slots.Length; slotIndex++)
             {
                 Slot slot = m_Slots[slotIndex];
-                if (slot == null || (uint) slot.ProgramID != (uint) slotIndex)
-                {
-                    failure = $"Frozen catalog slot {slotIndex} is missing or carries a different ProgramID.";
-                    return false;
-                }
-                if (string.IsNullOrEmpty(slot.StableName)
-                    || !stableNames.Add(slot.StableName))
-                {
-                    failure = $"Frozen catalog slot {slotIndex} has an invalid stable name.";
-                    return false;
-                }
                 if (slotIndex < builtinCatalog.RuntimeTableLength)
                 {
                     Slot expected = Slot.Create(
@@ -1159,8 +1140,6 @@ namespace VividRP.Runtime.GPUDriven
                         return false;
                     }
                 }
-                if (!slot.ValidateRuntimeDescriptor(out failure))
-                    return false;
                 if (!slot.MatchesRuntimeTemplate(builtinCatalog.Templates))
                 {
                     failure = $"Frozen catalog slot {slotIndex} does not match a supported runtime template.";

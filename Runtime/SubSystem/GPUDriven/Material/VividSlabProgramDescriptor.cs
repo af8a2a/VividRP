@@ -641,12 +641,14 @@ namespace VividRP.Runtime.GPUDriven
     public static class VividSlabProgramRegistry
     {
         private static readonly Dictionary<Shader, VividSlabProgramDescriptor> s_ByShader = new();
+        private static readonly HashSet<ulong> s_NonSlabShaderIds = new();
         private static Func<Shader, VividSlabProgramDescriptor> s_EditorResolver;
 
         public static void Register(Shader shader, VividSlabProgramDescriptor descriptor)
         {
             if (shader == null)
                 return;
+            s_NonSlabShaderIds.Remove(EntityId.ToULong(shader.GetEntityId()));
             if (descriptor == null)
                 s_ByShader.Remove(shader);
             else
@@ -655,13 +657,21 @@ namespace VividRP.Runtime.GPUDriven
 
         public static void Unregister(Shader shader)
         {
-            if (shader != null)
-                s_ByShader.Remove(shader);
+            if (shader == null)
+                return;
+            s_ByShader.Remove(shader);
+            s_NonSlabShaderIds.Remove(EntityId.ToULong(shader.GetEntityId()));
         }
 
         internal static void SetEditorResolver(Func<Shader, VividSlabProgramDescriptor> resolver)
         {
             s_EditorResolver = resolver;
+            s_NonSlabShaderIds.Clear();
+        }
+
+        internal static void InvalidateNegativeCache()
+        {
+            s_NonSlabShaderIds.Clear();
         }
 
         public static bool TryGetDescriptor(Shader shader, out VividSlabProgramDescriptor descriptor)
@@ -679,12 +689,18 @@ namespace VividRP.Runtime.GPUDriven
 
             if (s_EditorResolver != null)
             {
+                ulong shaderId = EntityId.ToULong(shader.GetEntityId());
+                if (s_NonSlabShaderIds.Contains(shaderId))
+                    return false;
+
                 descriptor = s_EditorResolver(shader);
                 if (descriptor != null)
                 {
                     s_ByShader[shader] = descriptor;
                     return true;
                 }
+
+                s_NonSlabShaderIds.Add(shaderId);
             }
 
             return false;
@@ -693,6 +709,7 @@ namespace VividRP.Runtime.GPUDriven
         internal static void ClearForTests()
         {
             s_ByShader.Clear();
+            s_NonSlabShaderIds.Clear();
         }
     }
 }

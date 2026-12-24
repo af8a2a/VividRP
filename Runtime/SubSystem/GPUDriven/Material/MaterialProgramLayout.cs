@@ -95,7 +95,7 @@ namespace VividRP.Runtime.GPUDriven
             m_ParameterBindings;
         private readonly IReadOnlyList<MaterialGenericResourceBinding>
             m_ResourceBindings;
-        private readonly string m_DebugDump;
+        private string m_DebugDump;
 
         internal MaterialGenericLayout(MaterialValueRequirements requirements)
             : this(
@@ -161,7 +161,6 @@ namespace VividRP.Runtime.GPUDriven
             m_ParameterBindings = Array.AsReadOnly(parameterBindings);
             m_ResourceBindings = Array.AsReadOnly(resourceBindings);
             Fingerprint = ComputeFingerprint();
-            m_DebugDump = BuildDebugDump();
         }
 
         internal uint Version => MaterialProgramContract.GenericLayoutVersion;
@@ -258,7 +257,7 @@ namespace VividRP.Runtime.GPUDriven
 
         internal string GetDebugDump()
         {
-            return m_DebugDump;
+            return m_DebugDump ??= BuildDebugDump();
         }
 
         internal static int CompareParameterDeclarations(

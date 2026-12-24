@@ -39,6 +39,44 @@ namespace VividRP.Editor.GPUDriven
         }
     }
 
+    internal sealed class VividSlabProgramRegistryAssetPostprocessor : AssetPostprocessor
+    {
+        private static void OnPostprocessAllAssets(
+            string[] importedAssets,
+            string[] deletedAssets,
+            string[] movedAssets,
+            string[] movedFromAssetPaths)
+        {
+            if (ContainsSlabShaderPath(importedAssets)
+                || ContainsSlabShaderPath(deletedAssets)
+                || ContainsSlabShaderPath(movedAssets)
+                || ContainsSlabShaderPath(movedFromAssetPaths))
+            {
+                VividSlabProgramRegistry.InvalidateNegativeCache();
+            }
+        }
+
+        private static bool ContainsSlabShaderPath(string[] paths)
+        {
+            if (paths == null)
+                return false;
+
+            for (int i = 0; i < paths.Length; i++)
+            {
+                string path = paths[i];
+                if (!string.IsNullOrEmpty(path)
+                    && path.EndsWith(
+                        "." + VividSlabShaderImporter.Extension,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
     /// <summary>
     /// Composite-extension ScriptedImporter (<c>*.slab.shader</c>) that compiles a single
     /// Substrate material source into:

@@ -101,6 +101,11 @@ namespace VividRP.Runtime.GPUDriven
         private static readonly MaterialProgramRuntimeBinding[]
             s_BuiltinRuntimeBindings = CreateBuiltinRuntimeBindings();
 
+        [NoAutoStaticsCleanup]
+        private static readonly VividMaterialProgramData[]
+            s_BuiltinRuntimeProgramTable =
+                s_MaterialProgramCatalog.CreateRuntimeProgramTable();
+
         private static MaterialProgramCatalogAsset s_DefaultFrozenCatalog;
         private static uint s_DefaultFrozenCatalogRevision;
         private static bool s_HasDefaultFrozenCatalogValidation;
@@ -108,6 +113,8 @@ namespace VividRP.Runtime.GPUDriven
         private static string s_DefaultFrozenCatalogFailure;
         private static MaterialProgramRuntimeBinding[]
             s_DefaultFrozenRuntimeBindings;
+        private static VividMaterialProgramData[]
+            s_DefaultFrozenRuntimeProgramTable;
 
         internal static MaterialProgramCatalog ProgramCatalog =>
             s_MaterialProgramCatalog;
@@ -158,6 +165,7 @@ namespace VividRP.Runtime.GPUDriven
                 s_DefaultFrozenCatalogIsCompatible = false;
                 s_DefaultFrozenCatalogFailure = null;
                 s_DefaultFrozenRuntimeBindings = null;
+                s_DefaultFrozenRuntimeProgramTable = null;
             }
             return frozenCatalog;
         }
@@ -179,6 +187,7 @@ namespace VividRP.Runtime.GPUDriven
             {
                 s_DefaultFrozenCatalogRevision = runtimeRevision;
                 s_DefaultFrozenRuntimeBindings = null;
+                s_DefaultFrozenRuntimeProgramTable = null;
                 s_DefaultFrozenCatalogIsCompatible =
                     frozenCatalog.ExtendsBuiltinCatalog(
                         s_MaterialProgramCatalog,
@@ -281,17 +290,19 @@ namespace VividRP.Runtime.GPUDriven
             return GetFrozenRuntimeProgramBinding(frozenCatalog, slot);
         }
 
-        internal static VividMaterialProgramData[] CreateRuntimeProgramTable()
+        internal static ReadOnlySpan<VividMaterialProgramData>
+            GetRuntimeProgramTableSpan()
         {
             MaterialProgramCatalogAsset frozenCatalog =
                 GetDefaultFrozenCatalog();
             if (frozenCatalog == null)
-                return s_MaterialProgramCatalog.CreateRuntimeProgramTable();
-            return CreateRuntimeProgramTable(frozenCatalog);
+                return s_BuiltinRuntimeProgramTable;
+            return GetRuntimeProgramTableSpan(frozenCatalog);
         }
 
-        internal static VividMaterialProgramData[] CreateRuntimeProgramTable(
-            MaterialProgramCatalogAsset frozenCatalog)
+        internal static ReadOnlySpan<VividMaterialProgramData>
+            GetRuntimeProgramTableSpan(
+                MaterialProgramCatalogAsset frozenCatalog)
         {
             if (frozenCatalog == null)
                 throw new ArgumentNullException(nameof(frozenCatalog));
@@ -300,7 +311,26 @@ namespace VividRP.Runtime.GPUDriven
                 throw new InvalidOperationException(
                     $"Frozen Material Program Catalog is stale: {failure}");
             }
-            return frozenCatalog.CreateRuntimeProgramTable();
+            if (!ReferenceEquals(frozenCatalog, s_DefaultFrozenCatalog))
+                return frozenCatalog.CreateRuntimeProgramTableUnvalidated();
+
+            if (s_DefaultFrozenRuntimeProgramTable == null)
+            {
+                s_DefaultFrozenRuntimeProgramTable =
+                    frozenCatalog.CreateRuntimeProgramTableUnvalidated();
+            }
+            return s_DefaultFrozenRuntimeProgramTable;
+        }
+
+        internal static VividMaterialProgramData[] CreateRuntimeProgramTable()
+        {
+            return GetRuntimeProgramTableSpan().ToArray();
+        }
+
+        internal static VividMaterialProgramData[] CreateRuntimeProgramTable(
+            MaterialProgramCatalogAsset frozenCatalog)
+        {
+            return GetRuntimeProgramTableSpan(frozenCatalog).ToArray();
         }
 
         internal static bool TryValidateMaterialProxy(

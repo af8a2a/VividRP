@@ -98,8 +98,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<uint4> m_MaterialParameterLanes = new();
         private readonly List<VividMaterialResourceData> m_MaterialResources = new();
         private readonly List<VividMaterialRuntimeHeader> m_MaterialRuntimeHeaders = new();
-        private readonly List<VividMaterialProgramData> m_MaterialPrograms = new(
-            GPUDrivenMaterialCompiler.CreateRuntimeProgramTable());
+        private readonly List<VividMaterialProgramData> m_MaterialPrograms = new();
         private readonly List<VividDynamicSlabProgramBinding> m_DynamicSlabPrograms = new();
         private int m_ProgrammableVisibilityRasterProgramCount;
         private int m_TerrainTessellationRasterBinBase;
@@ -124,6 +123,12 @@ namespace VividRP.Runtime.GPUDriven
         private bool m_HasActiveOverflowProgramBin;
         private bool m_HasInstanceOverflowMaterial;
         private int m_ActiveMaterialBinsSyncedHeaderCount;
+
+        public VividGPUDrivenSceneData()
+        {
+            ResetMaterialPrograms(
+                GPUDrivenMaterialCompiler.GetRuntimeProgramTableSpan());
+        }
 
         public IReadOnlyList<VividInstanceData> Instances => m_Instances;
 
@@ -654,8 +659,8 @@ namespace VividRP.Runtime.GPUDriven
 
         internal void ClearMaterials()
         {
-            VividMaterialProgramData[] runtimePrograms =
-                GPUDrivenMaterialCompiler.CreateRuntimeProgramTable();
+            ReadOnlySpan<VividMaterialProgramData> runtimePrograms =
+                GPUDrivenMaterialCompiler.GetRuntimeProgramTableSpan();
             m_Materials.Clear();
             m_MaterialRasterBinBases.Clear();
             m_ShadowMaterialResourceCounts.Clear();
@@ -663,8 +668,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MaterialParameterLanes.Clear();
             m_MaterialResources.Clear();
             m_MaterialRuntimeHeaders.Clear();
-            m_MaterialPrograms.Clear();
-            m_MaterialPrograms.AddRange(runtimePrograms);
+            ResetMaterialPrograms(runtimePrograms);
             m_DynamicSlabPrograms.Clear();
             m_ProgrammableVisibilityRasterProgramCount = 0;
             m_TerrainTessellationRasterBinBase = 0;
@@ -672,6 +676,16 @@ namespace VividRP.Runtime.GPUDriven
             m_ActiveDirectProgramBinMask = 0ul;
             m_HasActiveOverflowProgramBin = false;
             m_ActiveMaterialBinsSyncedHeaderCount = 0;
+        }
+
+        private void ResetMaterialPrograms(
+            ReadOnlySpan<VividMaterialProgramData> runtimePrograms)
+        {
+            m_MaterialPrograms.Clear();
+            if (m_MaterialPrograms.Capacity < runtimePrograms.Length)
+                m_MaterialPrograms.Capacity = runtimePrograms.Length;
+            for (int i = 0; i < runtimePrograms.Length; i++)
+                m_MaterialPrograms.Add(runtimePrograms[i]);
         }
 
         internal int AddMaterial(

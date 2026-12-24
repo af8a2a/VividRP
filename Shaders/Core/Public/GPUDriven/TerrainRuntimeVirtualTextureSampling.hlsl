@@ -32,13 +32,84 @@ uint _VividTerrainRVTEnabled;
 #define VIVID_TERRAIN_RVT_RECEIVE_DECALS (1u << 0)
 #define VIVID_TERRAIN_RVT_HAS_DECAL_CACHE (1u << 1)
 
+struct VividTerrainRVTResolvedPageCache
+{
+    uint Valid;
+    uint LevelIndex;
+    float2 MaskPhysicalUv;
+    uint MaskPhysicalSlice;
+    float2 TotalPageCount;
+};
+
 float3 VividDecodeTerrainRVTNormal(float4 packedNormal)
 {
     const float2 normalXY = packedNormal.wy * 2.0 - 1.0;
     return float3(normalXY, sqrt(saturate(1.0 - dot(normalXY, normalXY))));
 }
 
-bool VividTrySampleTerrainRVTLevel(
+float4 VividSampleTerrainRVTPhysicalCache4Tap(
+    const uint physicalGroup,
+    const float2 physicalUv,
+    const uint physicalSlice,
+    const float filterTexels,
+    out float4 tap0,
+    out float4 tap1,
+    out float4 tap2,
+    out float4 tap3)
+{
+    const uint clampedGroup = min(physicalGroup, 3u);
+    const float4 cacheParams = _VTPhysicalCacheParams[clampedGroup];
+    if (cacheParams.z > 0.0f)
+    {
+        const float2 centerAtlasUv = VTComputePhysicalAtlasUvFast(physicalUv, physicalSlice, cacheParams);
+        const float2 atlasOffset = filterTexels * cacheParams.xy;
+        const float2 uv0 = centerAtlasUv + float2(-atlasOffset.x, -atlasOffset.y);
+        const float2 uv1 = centerAtlasUv + float2( atlasOffset.x, -atlasOffset.y);
+        const float2 uv2 = centerAtlasUv + float2(-atlasOffset.x,  atlasOffset.y);
+        const float2 uv3 = centerAtlasUv + float2( atlasOffset.x,  atlasOffset.y);
+        if (clampedGroup == 1u)
+        {
+            tap0 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache1, sampler_VTPhysicalCache, uv0, 0.0);
+            tap1 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache1, sampler_VTPhysicalCache, uv1, 0.0);
+            tap2 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache1, sampler_VTPhysicalCache, uv2, 0.0);
+            tap3 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache1, sampler_VTPhysicalCache, uv3, 0.0);
+        }
+        else if (clampedGroup == 2u)
+        {
+            tap0 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache2, sampler_VTPhysicalCache, uv0, 0.0);
+            tap1 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache2, sampler_VTPhysicalCache, uv1, 0.0);
+            tap2 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache2, sampler_VTPhysicalCache, uv2, 0.0);
+            tap3 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache2, sampler_VTPhysicalCache, uv3, 0.0);
+        }
+        else if (clampedGroup == 3u)
+        {
+            tap0 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache3, sampler_VTPhysicalCache, uv0, 0.0);
+            tap1 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache3, sampler_VTPhysicalCache, uv1, 0.0);
+            tap2 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache3, sampler_VTPhysicalCache, uv2, 0.0);
+            tap3 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache3, sampler_VTPhysicalCache, uv3, 0.0);
+        }
+        else
+        {
+            tap0 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache, sampler_VTPhysicalCache, uv0, 0.0);
+            tap1 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache, sampler_VTPhysicalCache, uv1, 0.0);
+            tap2 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache, sampler_VTPhysicalCache, uv2, 0.0);
+            tap3 = SAMPLE_TEXTURE2D_LOD(_VTPhysicalCache, sampler_VTPhysicalCache, uv3, 0.0);
+        }
+    }
+    else
+    {
+        const float invPhysSize = rcp(max((float)VT_PHYSICAL_PAGE_SIZE, 1.0f));
+        const float2 tapOffset = filterTexels * invPhysSize;
+        tap0 = VTSamplePhysicalCacheGroupPreparedLod0(clampedGroup, physicalUv + float2(-tapOffset.x, -tapOffset.y), physicalSlice);
+        tap1 = VTSamplePhysicalCacheGroupPreparedLod0(clampedGroup, physicalUv + float2( tapOffset.x, -tapOffset.y), physicalSlice);
+        tap2 = VTSamplePhysicalCacheGroupPreparedLod0(clampedGroup, physicalUv + float2(-tapOffset.x,  tapOffset.y), physicalSlice);
+        tap3 = VTSamplePhysicalCacheGroupPreparedLod0(clampedGroup, physicalUv + float2( tapOffset.x,  tapOffset.y), physicalSlice);
+    }
+
+    return 0.25f * (tap0 + tap1 + tap2 + tap3);
+}
+
+bool VividTrySampleTerrainRVTLevelEx(
     const TerrainRuntimeVirtualTextureLevelGPUData levelData,
     const float2 terrainUv,
     const float2 terrainUvDdx,
@@ -47,12 +118,18 @@ bool VividTrySampleTerrainRVTLevel(
     out float blendWeight,
     out float3 baseColor,
     out float3 normalTS,
-    out float4 mask)
+    out float4 mask,
+    out float2 maskPhysicalUv,
+    out uint maskPhysicalSlice,
+    out float2 resolvedTotalPageCount)
 {
     blendWeight = 0.0;
     baseColor = 0.0.xxx;
     normalTS = float3(0.0, 0.0, 1.0);
     mask = 1.0.xxxx;
+    maskPhysicalUv = 0.0.xx;
+    maskPhysicalSlice = 0u;
+    resolvedTotalPageCount = 1.0.xx;
 
     const float2 totalPageCount = max((float2)levelData.TotalPageCount, 1.0.xx);
     float2 scaledPage = saturate(terrainUv) * totalPageCount;
@@ -83,10 +160,149 @@ bool VividTrySampleTerrainRVTLevel(
     if (!vtSample.IsResidentAtRequestedMip())
         return false;
 
-    baseColor = VTApplyLayerColorSpace(vtSample.SampleLayerDirectLod0(0u).rgb, 0u);
-    normalTS = VividDecodeTerrainRVTNormal(vtSample.SampleLayerDirectLod0(1u));
-    mask = vtSample.SampleLayerDirectLod0(2u);
+    const float2 physicalUv = VTComputePageLocalPhysicalUv(virtualUv, vtSample.lower.resolvedMip);
+    const uint physicalPageId = vtSample.lower.physicalPageId;
+
+    // Layer 0: BaseColor
+    const uint group0 = VTGetLayerPhysicalGroup(0u);
+    const uint group0Count = VTGetPhysicalGroupLayerCount(group0);
+    const uint slice0 = physicalPageId * group0Count + min(VTGetLayerPhysicalLayer(0u), group0Count - 1u);
+    baseColor = VTApplyLayerColorSpace(
+        VTSamplePhysicalCacheGroupPreparedLod0(group0, physicalUv, slice0).rgb,
+        0u);
+
+    // Layer 1: Normal (skip intermediate BC5 Z sqrt since VividDecodeTerrainRVTNormal reconstructs Z)
+    const uint group1 = VTGetLayerPhysicalGroup(1u);
+    const uint group1Count = VTGetPhysicalGroupLayerCount(group1);
+    const uint slice1 = physicalPageId * group1Count + min(VTGetLayerPhysicalLayer(1u), group1Count - 1u);
+    const float4 rawNormal = VTSamplePhysicalCacheGroupPreparedLod0(group1, physicalUv, slice1);
+    const float2 normalXY = (VTGetLayerEncoding(1u) == 2u ? rawNormal.rg : rawNormal.wy) * 2.0f - 1.0f;
+    normalTS = float3(normalXY, sqrt(saturate(1.0f - dot(normalXY, normalXY))));
+
+    // Layer 2: Mask (R=Metallic, G=AO, B=Height, A=Smoothness)
+    const uint group2 = VTGetLayerPhysicalGroup(2u);
+    const uint group2Count = VTGetPhysicalGroupLayerCount(group2);
+    const uint slice2 = physicalPageId * group2Count + min(VTGetLayerPhysicalLayer(2u), group2Count - 1u);
+    mask = VTApplyLayerEncoding(
+        VTSamplePhysicalCacheGroupPreparedLod0(group2, physicalUv, slice2),
+        2u);
+
+    maskPhysicalUv = physicalUv;
+    maskPhysicalSlice = slice2;
+    resolvedTotalPageCount = totalPageCount;
     return true;
+}
+
+bool VividTrySampleTerrainRVTLevel(
+    const TerrainRuntimeVirtualTextureLevelGPUData levelData,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float4 positionCS,
+    out float blendWeight,
+    out float3 baseColor,
+    out float3 normalTS,
+    out float4 mask)
+{
+    float2 unusedMaskUv;
+    uint unusedMaskSlice;
+    float2 unusedTotalPages;
+    return VividTrySampleTerrainRVTLevelEx(
+        levelData,
+        terrainUv,
+        terrainUvDdx,
+        terrainUvDdy,
+        positionCS,
+        blendWeight,
+        baseColor,
+        normalTS,
+        mask,
+        unusedMaskUv,
+        unusedMaskSlice,
+        unusedTotalPages);
+}
+
+// Front-to-back (finest Level 0 -> 1 -> 2) Terrain RVT surface composition with early-out
+// once remainingWeight drops to zero, avoiding redundant coarser-level and Composite fetches.
+bool VividResolveTerrainRVTFrontToBack(
+    const uint recordIndex,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float4 positionCS,
+    out float3 accumBaseColor,
+    out float3 accumNormalTS,
+    out float4 accumMask,
+    out float remainingWeight,
+    out VividTerrainRVTResolvedPageCache pageCache)
+{
+    accumBaseColor = 0.0.xxx;
+    accumNormalTS = 0.0.xxx;
+    accumMask = 0.0.xxxx;
+    remainingWeight = 1.0f;
+    pageCache = (VividTerrainRVTResolvedPageCache)0;
+
+    if (_VividTerrainRVTEnabled == 0u || recordIndex >= _VividTerrainRVTRecordCount)
+        return false;
+
+    const TerrainRuntimeVirtualTextureRecordGPUData recordData =
+        _VividTerrainRVTRecords[recordIndex];
+    bool sampledAnyLevel = false;
+    [unroll]
+    for (uint levelIndex = 0u; levelIndex < 3u; ++levelIndex)
+    {
+        if (levelIndex >= recordData.LevelCount)
+            break;
+
+        const TerrainRuntimeVirtualTextureLevelGPUData levelData =
+            _VividTerrainRVTLevels[recordData.LevelStartIndex + levelIndex];
+        float levelWeight;
+        float3 levelBaseColor;
+        float3 levelNormalTS;
+        float4 levelMask;
+        float2 levelMaskUv;
+        uint levelMaskSlice;
+        float2 levelTotalPages;
+        if (!VividTrySampleTerrainRVTLevelEx(
+                levelData,
+                terrainUv,
+                terrainUvDdx,
+                terrainUvDdy,
+                positionCS,
+                levelWeight,
+                levelBaseColor,
+                levelNormalTS,
+                levelMask,
+                levelMaskUv,
+                levelMaskSlice,
+                levelTotalPages))
+        {
+            continue;
+        }
+
+        if (pageCache.Valid == 0u)
+        {
+            pageCache.Valid = 1u;
+            pageCache.LevelIndex = levelIndex;
+            pageCache.MaskPhysicalUv = levelMaskUv;
+            pageCache.MaskPhysicalSlice = levelMaskSlice;
+            pageCache.TotalPageCount = levelTotalPages;
+        }
+
+        const float contrib = remainingWeight * levelWeight;
+        accumBaseColor += levelBaseColor * contrib;
+        accumNormalTS += levelNormalTS * contrib;
+        accumMask += levelMask * contrib;
+        remainingWeight *= (1.0f - levelWeight);
+        sampledAnyLevel = true;
+
+        if (remainingWeight <= 1e-4f)
+        {
+            remainingWeight = 0.0f;
+            break;
+        }
+    }
+    return sampledAnyLevel;
 }
 
 bool VividResolveTerrainRVT(
@@ -99,56 +315,54 @@ bool VividResolveTerrainRVT(
     inout float3 normalTS,
     inout float4 mask)
 {
-    if (_VividTerrainRVTEnabled == 0u || recordIndex >= _VividTerrainRVTRecordCount)
-        return false;
-
-    const TerrainRuntimeVirtualTextureRecordGPUData recordData =
-        _VividTerrainRVTRecords[recordIndex];
-    bool sampledAnyLevel = false;
-    [unroll]
-    for (int reverseLevelIndex = 2; reverseLevelIndex >= 0; --reverseLevelIndex)
+    float3 accumBaseColor;
+    float3 accumNormalTS;
+    float4 accumMask;
+    float remainingWeight;
+    VividTerrainRVTResolvedPageCache unusedCache;
+    if (!VividResolveTerrainRVTFrontToBack(
+            recordIndex,
+            terrainUv,
+            terrainUvDdx,
+            terrainUvDdy,
+            positionCS,
+            accumBaseColor,
+            accumNormalTS,
+            accumMask,
+            remainingWeight,
+            unusedCache))
     {
-        if ((uint)reverseLevelIndex >= recordData.LevelCount)
-            continue;
-
-        const TerrainRuntimeVirtualTextureLevelGPUData levelData =
-            _VividTerrainRVTLevels[recordData.LevelStartIndex + (uint)reverseLevelIndex];
-        float levelWeight;
-        float3 levelBaseColor;
-        float3 levelNormalTS;
-        float4 levelMask;
-        if (!VividTrySampleTerrainRVTLevel(
-                levelData,
-                terrainUv,
-                terrainUvDdx,
-                terrainUvDdy,
-                positionCS,
-                levelWeight,
-                levelBaseColor,
-                levelNormalTS,
-                levelMask))
-        {
-            continue;
-        }
-
-        baseColor = lerp(baseColor, levelBaseColor, levelWeight);
-        normalTS = SafeNormalize(lerp(normalTS, levelNormalTS, levelWeight));
-        mask = lerp(mask, levelMask, levelWeight);
-        sampledAnyLevel = true;
+        return false;
     }
-    return sampledAnyLevel;
+
+    if (remainingWeight > 0.0f)
+    {
+        baseColor = accumBaseColor + baseColor * remainingWeight;
+        normalTS = SafeNormalize(accumNormalTS + normalTS * remainingWeight);
+        mask = accumMask + mask * remainingWeight;
+    }
+    else
+    {
+        baseColor = accumBaseColor;
+        normalTS = SafeNormalize(accumNormalTS);
+        mask = accumMask;
+    }
+    return true;
 }
 
 // Read-only height sampling for Nanite Tessellation micro-vertices.
-// Samples the finest resident RVT clipmap level (Level 2 -> 1 -> 0) with smooth
-// mipBias level attenuation and clipmap window edge feathering, without rejecting
-// high-resolution RVT levels via coarse screen-space footprint heuristics.
-bool VividResolveTerrainRVTHeight(
+// Walks front-to-back (finest Level 0 -> 1 -> 2) with early-out once covered,
+// using the 2-arg read-only VividVT::ResolveLevel overload (zero VT feedback writes).
+bool VividResolveTerrainRVTHeightFrontToBack(
     const uint recordIndex,
     const float2 terrainUv,
     const float mipBias,
-    inout float4 mask)
+    out float4 accumMask,
+    out float remainingWeight)
 {
+    accumMask = 0.0.xxxx;
+    remainingWeight = 1.0f;
+
     if (_VividTerrainRVTEnabled == 0u || recordIndex >= _VividTerrainRVTRecordCount)
         return false;
 
@@ -156,18 +370,24 @@ bool VividResolveTerrainRVTHeight(
         _VividTerrainRVTRecords[recordIndex];
     bool sampledAnyLevel = false;
     const float clampedBias = max(mipBias, 0.0f);
-    [unroll]
-    for (int reverseLevelIndex = 2; reverseLevelIndex >= 0; --reverseLevelIndex)
-    {
-        if ((uint)reverseLevelIndex >= recordData.LevelCount)
-            continue;
+    const uint physicalGroup = VTGetLayerPhysicalGroup(2u);
+    const uint groupLayerCount = VTGetPhysicalGroupLayerCount(physicalGroup);
+    const uint physicalLayer = min(VTGetLayerPhysicalLayer(2u), groupLayerCount - 1u);
+    const float borderLimit = max((float)VT_BORDER_SIZE - 0.5f, 0.0f);
+    const float filterTexels = min(0.85f + clampedBias * 0.45f, borderLimit);
 
-        const float levelKeep = saturate((float)(reverseLevelIndex + 1) - clampedBias);
+    [unroll]
+    for (uint levelIndex = 0u; levelIndex < 3u; ++levelIndex)
+    {
+        if (levelIndex >= recordData.LevelCount)
+            break;
+
+        const float levelKeep = saturate((float)(levelIndex + 1u) - clampedBias);
         if (levelKeep <= 1e-4f)
             continue;
 
         const TerrainRuntimeVirtualTextureLevelGPUData levelData =
-            _VividTerrainRVTLevels[recordData.LevelStartIndex + (uint)reverseLevelIndex];
+            _VividTerrainRVTLevels[recordData.LevelStartIndex + levelIndex];
         const float2 totalPageCount = max((float2)levelData.TotalPageCount, 1.0.xx);
         float2 scaledPage = saturate(terrainUv) * totalPageCount;
         scaledPage = min(scaledPage, totalPageCount - 1e-5);
@@ -188,37 +408,214 @@ bool VividResolveTerrainRVTHeight(
         const uint2 atlasPage = levelData.AtlasPageOrigin + ringPage;
         const float2 virtualUv =
             (float2(atlasPage) + frac(scaledPage)) / float2(VT_VIRTUAL_PAGE_COUNT_X, VT_VIRTUAL_PAGE_COUNT_Y);
-        const VividVTPageSample vtSample = VividVT::ResolveLevel(virtualUv, 0u, float4(0.0f, 0.0f, 0.0f, 1.0f));
+        const VividVTPageSample vtSample = VividVT::ResolveLevel(virtualUv, 0u);
         if (!vtSample.IsResidentAtRequestedMip())
             continue;
 
-        // 4-tap bilinear pre-filter strictly inside the baked physical page border.
-        // Smooths 1-texel height spikes before micro-vertex displacement to prevent
-        // Nyquist stair-stepping and vertical cliff stretching at grazing angles.
-        const float3 uvw = VTComputePhysicalUVWLayer(virtualUv, vtSample.lower, 2u);
-        const uint physicalGroup = VTGetLayerPhysicalGroup(2u);
-        const float invPhysSize = rcp(max((float)VT_PHYSICAL_PAGE_SIZE, 1.0f));
-        const float borderLimit = max((float)VT_BORDER_SIZE - 0.5f, 0.0f);
-        const float filterTexels = min(0.85f + clampedBias * 0.45f, borderLimit);
-        const float2 tapOffset = filterTexels * invPhysSize;
+        const float2 physicalUv = VTComputePageLocalPhysicalUv(virtualUv, vtSample.lower.resolvedMip);
+        const uint physicalSlice = vtSample.lower.physicalPageId * groupLayerCount + physicalLayer;
         float4 filteredMask;
         if (filterTexels > 1e-3f)
         {
-            const float4 m0 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2(-tapOffset.x, -tapOffset.y), uvw.z));
-            const float4 m1 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2( tapOffset.x, -tapOffset.y), uvw.z));
-            const float4 m2 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2(-tapOffset.x,  tapOffset.y), uvw.z));
-            const float4 m3 = VTSamplePhysicalCacheGroup(physicalGroup, float3(uvw.xy + float2( tapOffset.x,  tapOffset.y), uvw.z));
-            filteredMask = VTApplyLayerEncoding(0.25f * (m0 + m1 + m2 + m3), 2u);
+            float4 m0, m1, m2, m3;
+            filteredMask = VTApplyLayerEncoding(
+                VividSampleTerrainRVTPhysicalCache4Tap(
+                    physicalGroup,
+                    physicalUv,
+                    physicalSlice,
+                    filterTexels,
+                    m0,
+                    m1,
+                    m2,
+                    m3),
+                2u);
         }
         else
         {
-            filteredMask = vtSample.SampleLayerDirectLod0(2u);
+            filteredMask = VTApplyLayerEncoding(
+                VTSamplePhysicalCacheGroupPreparedLod0(physicalGroup, physicalUv, physicalSlice),
+                2u);
         }
 
-        mask = lerp(mask, filteredMask, levelWeight);
+        const float contrib = remainingWeight * levelWeight;
+        accumMask += filteredMask * contrib;
+        remainingWeight *= (1.0f - levelWeight);
         sampledAnyLevel = true;
+
+        if (remainingWeight <= 1e-4f)
+        {
+            remainingWeight = 0.0f;
+            break;
+        }
     }
     return sampledAnyLevel;
+}
+
+bool VividResolveTerrainRVTHeight(
+    const uint recordIndex,
+    const float2 terrainUv,
+    const float mipBias,
+    inout float4 mask)
+{
+    float4 accumMask;
+    float remainingWeight;
+    if (!VividResolveTerrainRVTHeightFrontToBack(
+            recordIndex,
+            terrainUv,
+            mipBias,
+            accumMask,
+            remainingWeight))
+    {
+        return false;
+    }
+
+    mask = remainingWeight > 0.0f
+        ? (accumMask + mask * remainingWeight)
+        : accumMask;
+    return true;
+}
+
+// Single-pass front-to-back read-only RVT height + analytic 4-tap box gradient in terrainUv space.
+// Reuses cachedPage from VividResolveTerrainRVTFrontToBack when levelIndex matches (0 extra PT loads).
+bool VividResolveTerrainRVTHeightAndGrad(
+    const uint recordIndex,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float mipBias,
+    const VividTerrainRVTResolvedPageCache cachedPage,
+    const float fallbackHeight,
+    out float height01,
+    out float2 gradTerrainUV)
+{
+    height01 = fallbackHeight;
+    gradTerrainUV = 0.0.xx;
+
+    if (_VividTerrainRVTEnabled == 0u || recordIndex >= _VividTerrainRVTRecordCount)
+        return false;
+
+    const TerrainRuntimeVirtualTextureRecordGPUData recordData =
+        _VividTerrainRVTRecords[recordIndex];
+    bool sampledAnyLevel = false;
+    float accumHeight = 0.0f;
+    float2 accumGradUV = 0.0.xx;
+    float remainingWeight = 1.0f;
+
+    const float clampedBias = max(mipBias, 0.0f);
+    const uint physicalGroup = VTGetLayerPhysicalGroup(2u);
+    const uint groupLayerCount = VTGetPhysicalGroupLayerCount(physicalGroup);
+    const uint physicalLayer = min(VTGetLayerPhysicalLayer(2u), groupLayerCount - 1u);
+    const float borderLimit = max((float)VT_BORDER_SIZE - 0.5f, 0.0f);
+    const float baseFilterTexels = 0.85f + clampedBias * 0.45f;
+
+    [unroll]
+    for (uint levelIndex = 0u; levelIndex < 3u; ++levelIndex)
+    {
+        if (levelIndex >= recordData.LevelCount)
+            break;
+
+        const float levelKeep = saturate((float)(levelIndex + 1u) - clampedBias);
+        if (levelKeep <= 1e-4f)
+            continue;
+
+        const TerrainRuntimeVirtualTextureLevelGPUData levelData =
+            _VividTerrainRVTLevels[recordData.LevelStartIndex + levelIndex];
+        const float2 totalPageCount = max((float2)levelData.TotalPageCount, 1.0.xx);
+        float2 scaledPage = saturate(terrainUv) * totalPageCount;
+        scaledPage = min(scaledPage, totalPageCount - 1e-5);
+        const int2 logicalPage = (int2)floor(scaledPage);
+        const int2 localPage = logicalPage - levelData.WindowPageOrigin;
+        if (any(localPage < 0) || any(localPage >= 8))
+            continue;
+
+        const float2 windowPosition = scaledPage - (float2)levelData.WindowPageOrigin;
+        const float edgeDistance = min(
+            min(windowPosition.x, windowPosition.y),
+            min(8.0 - windowPosition.x, 8.0 - windowPosition.y));
+        const float levelWeight = min(levelKeep, saturate(edgeDistance));
+        if (levelWeight <= 0.0f)
+            continue;
+
+        float2 physicalUv;
+        uint physicalSlice;
+        if (cachedPage.Valid != 0u && cachedPage.LevelIndex == levelIndex)
+        {
+            physicalUv = cachedPage.MaskPhysicalUv;
+            physicalSlice = cachedPage.MaskPhysicalSlice;
+        }
+        else
+        {
+            const uint2 ringPage = (uint2)logicalPage & 7u;
+            const uint2 atlasPage = levelData.AtlasPageOrigin + ringPage;
+            const float2 virtualUv =
+                (float2(atlasPage) + frac(scaledPage)) / float2(VT_VIRTUAL_PAGE_COUNT_X, VT_VIRTUAL_PAGE_COUNT_Y);
+            const VividVTPageSample vtSample = VividVT::ResolveLevel(virtualUv, 0u);
+            if (!vtSample.IsResidentAtRequestedMip())
+                continue;
+
+            physicalUv = VTComputePageLocalPhysicalUv(virtualUv, vtSample.lower.resolvedMip);
+            physicalSlice = vtSample.lower.physicalPageId * groupLayerCount + physicalLayer;
+        }
+
+        const float2 totalTexelCount = totalPageCount * (float)VT_PAGE_SIZE;
+        const float texelFootprint = max(
+            length(terrainUvDdx * totalTexelCount),
+            length(terrainUvDdy * totalTexelCount));
+        const float filterTexels = min(max(baseFilterTexels, 0.5f * texelFootprint), borderLimit);
+
+        float levelHeight;
+        float2 levelGradUV = 0.0.xx;
+        if (filterTexels > 1e-3f)
+        {
+            float4 m0, m1, m2, m3;
+            const float4 avgMask = VividSampleTerrainRVTPhysicalCache4Tap(
+                physicalGroup,
+                physicalUv,
+                physicalSlice,
+                filterTexels,
+                m0,
+                m1,
+                m2,
+                m3);
+            levelHeight = saturate(avgMask.b);
+
+            const float h0 = saturate(m0.b);
+            const float h1 = saturate(m1.b);
+            const float h2 = saturate(m2.b);
+            const float h3 = saturate(m3.b);
+            const float invSpan = rcp(max(4.0f * filterTexels, 1e-4f));
+            const float2 dH_dTexel = float2(
+                ((h1 + h3) - (h0 + h2)) * invSpan,
+                ((h2 + h3) - (h0 + h1)) * invSpan);
+            levelGradUV = dH_dTexel * totalTexelCount;
+        }
+        else
+        {
+            levelHeight = saturate(
+                VTSamplePhysicalCacheGroupPreparedLod0(physicalGroup, physicalUv, physicalSlice).b);
+        }
+
+        const float contrib = remainingWeight * levelWeight;
+        accumHeight += levelHeight * contrib;
+        accumGradUV += levelGradUV * contrib;
+        remainingWeight *= (1.0f - levelWeight);
+        sampledAnyLevel = true;
+
+        if (remainingWeight <= 1e-4f)
+        {
+            remainingWeight = 0.0f;
+            break;
+        }
+    }
+
+    if (!sampledAnyLevel)
+        return false;
+
+    height01 = remainingWeight > 0.0f
+        ? saturate(accumHeight + fallbackHeight * remainingWeight)
+        : saturate(accumHeight);
+    gradTerrainUV = accumGradUV;
+    return true;
 }
 
 #endif

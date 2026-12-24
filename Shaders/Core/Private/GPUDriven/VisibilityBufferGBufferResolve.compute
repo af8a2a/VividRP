@@ -5,13 +5,28 @@
 #pragma kernel BinVisibilityTilesByProgram
 #pragma kernel ResolveVisibilityBufferBinned
 #pragma kernel ResolveVisibilityBufferBinEmpty VIVID_RESOLVE_BIN_EMPTY
+#pragma kernel ResolveVisibilityBufferBinProgram0 VIVID_RESOLVE_FIXED_PROGRAM_ID=0
 #pragma kernel ResolveVisibilityBufferBinProgram1 VIVID_RESOLVE_FIXED_PROGRAM_ID=1
 #pragma kernel ResolveVisibilityBufferBinProgram2 VIVID_RESOLVE_FIXED_PROGRAM_ID=2
 #pragma kernel ResolveVisibilityBufferBinProgram3 VIVID_RESOLVE_FIXED_PROGRAM_ID=3
 #pragma kernel ResolveVisibilityBufferBinProgram4 VIVID_RESOLVE_FIXED_PROGRAM_ID=4
 #pragma kernel ResolveVisibilityBufferBinProgram5 VIVID_RESOLVE_FIXED_PROGRAM_ID=5
+#pragma kernel ResolveVisibilityBufferBinTerrainRVT VIVID_RESOLVE_TERRAIN_RVT
+#pragma kernel ResolveVisibilityBufferBinTerrainLayerBlend VIVID_RESOLVE_TERRAIN_LAYER_BLEND
 #pragma multi_compile _ PROBE_VOLUMES_L1 PROBE_VOLUMES_L2
 #pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
+#pragma multi_compile_local _ VIVID_RESOLVE_DISPLACED_BARYCENTRICS
+
+#if defined(VIVID_RESOLVE_TERRAIN_RVT) || defined(VIVID_RESOLVE_TERRAIN_LAYER_BLEND)
+    #define VIVID_RESOLVE_SPECIALIZED_TERRAIN 1
+    #define VIVID_SLAB_NO_AOT_SURFACE_DISPATCH 1
+#endif
+#if defined(VIVID_RESOLVE_BIN_EMPTY)
+    #define VIVID_SLAB_NO_AOT_SURFACE_DISPATCH 1
+#endif
+#if defined(VIVID_RESOLVE_FIXED_PROGRAM_ID) && (VIVID_RESOLVE_FIXED_PROGRAM_ID == 0)
+    #define VIVID_RESOLVE_SPECIALIZED_PROGRAM0 1
+#endif
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl"
@@ -19,8 +34,10 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSubstrateBuffer.hlsl"
 #define VIVIDRP_STANDARD_LIT_TO_OPENPBR_SUBSTRATE_ONLY 1
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividStandardLitToOpenPBR.hlsl"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividPostSurfaceSummary.hlsl"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividProbeVolume.hlsl"
+#if !defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN) && !defined(VIVID_RESOLVE_BIN_EMPTY) && !defined(VIVID_RESOLVE_SPECIALIZED_PROGRAM0)
+    #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividPostSurfaceSummary.hlsl"
+    #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividProbeVolume.hlsl"
+#endif
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
 #if defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
     #define VIVID_VT_ENABLE_FEEDBACK_RW_COMPUTE 1
@@ -30,7 +47,7 @@
 #endif
 #include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMaterialSurface.hlsl"
-#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID) && !defined(VIVID_RESOLVE_BIN_EMPTY)
     #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividTerrainSurfaceResolve.hlsl"
 #endif
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividVisibilityBuffer.hlsl"
@@ -42,8 +59,11 @@
 #define VIVID_MATERIAL_BIN_EMPTY 0u
 #define VIVID_MATERIAL_BIN_FIRST_PROGRAM 1u
 #define VIVID_MATERIAL_BIN_MAX_DIRECT_PROGRAMS 64u
-#define VIVID_MATERIAL_BIN_OVERFLOW 65u
-#define VIVID_MATERIAL_BIN_TOTAL_COUNT 66u
+#define VIVID_MATERIAL_BIN_PROGRAM0 65u
+#define VIVID_MATERIAL_BIN_TERRAIN_RVT 66u
+#define VIVID_MATERIAL_BIN_TERRAIN_LAYER_BLEND 67u
+#define VIVID_MATERIAL_BIN_OVERFLOW 68u
+#define VIVID_MATERIAL_BIN_TOTAL_COUNT 69u
 #define VIVID_MATERIAL_BIN_INDIRECT_ARGS_STRIDE 3u
 
 uint _MaterialBinTileStride;
@@ -57,7 +77,9 @@ groupshared uint s_TileBinMask1;
 groupshared uint s_TileBinMask2;
 
 TYPED_TEXTURE2D(float2, _VisibilityBuffer);
+#if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS) || (!defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN) && !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID) && !defined(VIVID_RESOLVE_BIN_EMPTY))
 TEXTURE2D(_VisibilityDepthTexture);
+#endif
 
 StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
 ByteAddressBuffer _SharedIndexBuffer;
@@ -73,9 +95,11 @@ RWTexture2D<float4> _OutGBuffer0;
 RWTexture2D<float4> _OutGBuffer1;
 RWTexture2D<float4> _OutGBuffer2;
 RWTexture2D<float4> _OutGBuffer3;
+#if !defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN) && !defined(VIVID_RESOLVE_SPECIALIZED_PROGRAM0)
 RWTexture2D<float4> _OutGBuffer4;
 RWTexture2D<float4> _OutLayerAux0;
 RWTexture2D<float4> _OutLayerAux1;
+#endif
 RWTexture2DArray<uint> _OutSubstrateClosureBuffer;
 
 struct InterpolatedUV
@@ -85,28 +109,26 @@ struct InterpolatedUV
     float2 ddy;
 };
 
-struct TriangleData
-{
-    VividInstanceData instanceData;
-    VividMaterialData materialData;
-    uint materialRuntimeFlags;
-    uint isDualSlab;
-    uint isTerrainSurface;
-    uint materialProgramFailed;
-    uint materialProgramID;
-    VividMaterialRuntimeHeader materialRuntimeHeader;
-    VividMaterialProgramData materialProgramData;
-    VividMeshletVertex vertex0;
-    VividMeshletVertex vertex1;
-    VividMeshletVertex vertex2;
-    float3 positionWS0;
-    float3 positionWS1;
-    float3 positionWS2;
-};
-
 float2 ApplyScaleBias(float2 uv, float4 scaleBias)
 {
     return uv * scaleBias.xy + scaleBias.zw;
+}
+
+uint3 PullIndex3(const VividDecodedMeshlet meshlet, const uint indexID)
+{
+    const uint baseByte = meshlet.TriangleOffset + indexID;
+    const uint alignedAddr = baseByte & ~3u;
+    const uint byteOffset = baseByte & 3u;
+    const uint word0 = _SharedIndexBuffer.Load(alignedAddr);
+    if (byteOffset <= 1u)
+    {
+        const uint shifted = word0 >> (byteOffset * 8u);
+        return uint3(shifted & 0xFFu, (shifted >> 8u) & 0xFFu, (shifted >> 16u) & 0xFFu);
+    }
+    const uint word1 = _SharedIndexBuffer.Load(alignedAddr + 4u);
+    const uint shift0 = byteOffset * 8u;
+    const uint combined = (word0 >> shift0) | (word1 << (32u - shift0));
+    return uint3(combined & 0xFFu, (combined >> 8u) & 0xFFu, (combined >> 16u) & 0xFFu);
 }
 
 uint PullIndex(const VividDecodedMeshlet meshlet, const uint indexID)
@@ -174,6 +196,23 @@ float3x3 CreateInstanceTangentToWorld(float3 normalWS, float3 tangentWS, float t
     return float3x3(tangentWS, bitangentWS, normalWS);
 }
 
+bool TryLoadVisibilityValue(
+    float2 screenUV,
+    out VividVisibilityBufferValue visibilityBufferValue)
+{
+    float2 visibilityUv = ApplyScaleBias(screenUV, _VisibilityBufferScaleBias);
+    uint2 packedValue = asuint(SAMPLE_TEXTURE2D_LOD(_VisibilityBuffer, sampler_PointClamp, visibilityUv, 0).xy);
+    if (!IsPackedVisibilityBufferValueValid(packedValue))
+    {
+        visibilityBufferValue = (VividVisibilityBufferValue)0;
+        return false;
+    }
+
+    visibilityBufferValue = UnpackVisibilityBufferValue(packedValue);
+    return true;
+}
+
+#if !defined(VIVID_SLAB_NO_AOT_SURFACE_DISPATCH)
 float3 EvaluateAOTSlabNormalWS(
     const VividAOTSurfaceSlabValues slab,
     const float3 fallbackNormalWS)
@@ -196,6 +235,27 @@ float3 EvaluateAOTSlabNormalWS(
         slab.TangentWS.w);
     return TransformTangentToWorld(slab.NormalTS, tangentToWorld, true);
 }
+#endif
+
+#if !defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN) && !defined(VIVID_RESOLVE_SPECIALIZED_PROGRAM0) && !defined(VIVID_RESOLVE_BIN_EMPTY)
+struct TriangleData
+{
+    VividInstanceData instanceData;
+    VividMaterialData materialData;
+    uint materialRuntimeFlags;
+    uint isDualSlab;
+    uint isTerrainSurface;
+    uint materialProgramFailed;
+    uint materialProgramID;
+    VividMaterialRuntimeHeader materialRuntimeHeader;
+    VividMaterialProgramData materialProgramData;
+    VividMeshletVertex vertex0;
+    VividMeshletVertex vertex1;
+    VividMeshletVertex vertex2;
+    float3 positionWS0;
+    float3 positionWS1;
+    float3 positionWS2;
+};
 
 float ComputeDoubleSidedNormalFlipSign(const TriangleData triangleData)
 {
@@ -219,22 +279,6 @@ float ComputeDoubleSidedNormalFlipSign(const TriangleData triangleData)
     }
 
     return dot(autoNormalWS, viewRayDirectionWS) < 0.0f ? -1.0f : 1.0f;
-}
-
-bool TryLoadVisibilityValue(
-    float2 screenUV,
-    out VividVisibilityBufferValue visibilityBufferValue)
-{
-    float2 visibilityUv = ApplyScaleBias(screenUV, _VisibilityBufferScaleBias);
-    uint2 packedValue = asuint(SAMPLE_TEXTURE2D_LOD(_VisibilityBuffer, sampler_PointClamp, visibilityUv, 0).xy);
-    if (!IsPackedVisibilityBufferValueValid(packedValue))
-    {
-        visibilityBufferValue = (VividVisibilityBufferValue)0;
-        return false;
-    }
-
-    visibilityBufferValue = UnpackVisibilityBufferValue(packedValue);
-    return true;
 }
 
 TriangleData LoadTriangleData(VividVisibilityBufferValue visibilityBufferValue)
@@ -413,7 +457,7 @@ void ResolveSurfaceData(
                     baryPositionWS.ddx,
                     baryPositionWS.ddy,
                     geometryNormalWS,
-                    terrainSurface.Height,
+                    terrainSurface,
                     terrainNormalWS,
                     terrainAO);
             }
@@ -669,7 +713,9 @@ void ResolveSurfaceData(
     surfaceData = postSurfaceOutput.surfaceData;
     dualSlabLayerData = postSurfaceOutput.dualSlabLayerData;
 }
+#endif // !VIVID_RESOLVE_SPECIALIZED_TERRAIN && !VIVID_RESOLVE_SPECIALIZED_PROGRAM0 && !VIVID_RESOLVE_BIN_EMPTY
 
+#if !defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN) && !defined(VIVID_RESOLVE_SPECIALIZED_PROGRAM0)
 void WriteEmptyPixel(uint2 pixelCoord)
 {
     _OutGBuffer0[pixelCoord] = 0.0f;
@@ -687,7 +733,9 @@ void WriteEmptyPixel(uint2 pixelCoord)
         VividWriteSubstrateEmpty(_OutSubstrateClosureBuffer, pixelCoord);
     }
 }
+#endif
 
+#if !defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN) && !defined(VIVID_RESOLVE_SPECIALIZED_PROGRAM0) && !defined(VIVID_RESOLVE_BIN_EMPTY)
 void ResolvePixelVisibility(uint2 pixelCoord, VividVisibilityBufferValue visibilityBufferValue)
 {
     TriangleData triangleData = LoadTriangleData(visibilityBufferValue);
@@ -697,7 +745,7 @@ void ResolvePixelVisibility(uint2 pixelCoord, VividVisibilityBufferValue visibil
     pixelNdc.y *= -1.0f;
     #endif
     VividBarycentricDerivatives barycentric;
-#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+#if !defined(VIVID_RESOLVE_FIXED_PROGRAM_ID) && defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
     if (_VividResolveUseDisplacedBarycentrics != 0u
         && VividIsTerrainNaniteTessellatedMaterial(triangleData.materialData))
     {
@@ -870,17 +918,31 @@ uint ClassifyVisibilityPixelMaterialBin(uint2 pixelCoord, out VividVisibilityBuf
         return VIVID_MATERIAL_BIN_EMPTY;
 
     const uint materialIndex = PullInstanceMaterialIndex(visibilityBufferValue.InstanceID);
-    VividMaterialRuntimeHeader runtimeHeader;
-    VividMaterialProgramData programData;
-    const uint programStatus = VividGetMaterialProgramStatus(
-        materialIndex,
-        runtimeHeader,
-        programData);
-    if (programStatus != VIVID_MATERIAL_PROGRAM_KNOWN || runtimeHeader.ProgramID == VIVIDMATERIALPROGRAMID_INVALID)
+    if (materialIndex >= _MaterialRuntimeHeaderCount)
         return VIVID_MATERIAL_BIN_OVERFLOW;
 
-    if (runtimeHeader.ProgramID >= VIVID_MATERIAL_BIN_FIRST_PROGRAM
-        && runtimeHeader.ProgramID <= VIVID_MATERIAL_BIN_MAX_DIRECT_PROGRAMS)
+    const VividMaterialRuntimeHeader runtimeHeader = PullMaterialRuntimeHeader(materialIndex);
+    if (runtimeHeader.ProgramID == VIVIDMATERIALPROGRAMID_INVALID)
+    {
+        if (materialIndex < _MaterialDataCount)
+        {
+            const uint matFlags = _MaterialData[materialIndex].MaterialFlags;
+            if ((matFlags & VIVIDMATERIALFLAGS_TERRAIN) != 0u)
+                return VIVID_MATERIAL_BIN_TERRAIN_LAYER_BLEND;
+            if ((matFlags & (VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE
+                             | VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION)) != 0u)
+                return VIVID_MATERIAL_BIN_TERRAIN_RVT;
+        }
+        return VIVID_MATERIAL_BIN_OVERFLOW;
+    }
+
+    if (runtimeHeader.ProgramID >= _MaterialProgramCount)
+        return VIVID_MATERIAL_BIN_OVERFLOW;
+
+    if (runtimeHeader.ProgramID == 0u)
+        return VIVID_MATERIAL_BIN_PROGRAM0;
+
+    if (runtimeHeader.ProgramID <= VIVID_MATERIAL_BIN_MAX_DIRECT_PROGRAMS)
         return runtimeHeader.ProgramID;
 
     return VIVID_MATERIAL_BIN_OVERFLOW;
@@ -949,7 +1011,7 @@ void BinVisibilityTilesByProgram(
     GroupMemoryBarrierWithGroupSync();
 
     uint packedTile = (groupId.y << 16u) | (groupId.x & 0xFFFFu);
-    // Threads 0..63 test bins 0..63; threads 0..1 also test bins 64..65 (overflow).
+    // Threads 0..63 test bins 0..63; threads 0..4 also test bins 64..68 (Program64, Program0, TerrainRVT, TerrainLayerBlend, Overflow).
     if (groupIndex < 32u)
     {
         if ((s_TileBinMask0 & (1u << groupIndex)) != 0u)
@@ -1007,6 +1069,7 @@ void ResolveVisibilityBufferBinned(
 
     ResolvePixelVisibility(pixelCoord, visValue);
 }
+#endif // !VIVID_RESOLVE_SPECIALIZED_TERRAIN && !VIVID_RESOLVE_SPECIALIZED_PROGRAM0 && !VIVID_RESOLVE_BIN_EMPTY
 
 #if defined(VIVID_RESOLVE_BIN_EMPTY)
 [numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
@@ -1029,7 +1092,528 @@ void ResolveVisibilityBufferBinEmpty(
 }
 #endif
 
-#if defined(VIVID_RESOLVE_FIXED_PROGRAM_ID)
+#if defined(VIVID_RESOLVE_SPECIALIZED_PROGRAM0)
+// Dedicated low-VGPR specialized kernel for built-in AOT Program 0 (StandardSingleSlab).
+// Eliminates Terrain, DualSlab, OpenPBR-native, APV, and unused GBuffer4/LayerAux UAVs (<= 8 UAVs total).
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinProgram0(
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID)
+{
+    const uint packedTile = _MaterialBinTileListSRV[VIVID_MATERIAL_BIN_PROGRAM0 * _MaterialBinTileStride + groupId.x];
+    const uint2 tileCoord = uint2(packedTile & 0xFFFFu, packedTile >> 16u);
+    const uint2 pixelCoord = tileCoord * VIVID_RESOLVE_GROUP_SIZE + groupThreadId.xy;
+    if (pixelCoord.x >= (uint)_ResolveOutputSize.x || pixelCoord.y >= (uint)_ResolveOutputSize.y)
+        return;
+
+    const float2 screenUV = (float2(pixelCoord) + 0.5f) * _ResolveOutputSize.zw;
+    VividVisibilityBufferValue visValue;
+    if (!TryLoadVisibilityValue(screenUV, visValue))
+        return;
+
+    VividInstanceResolveData instanceData;
+    uint materialIndex;
+    if (!TryPullInstanceResolveDataWithMaterial(visValue.InstanceID, instanceData, materialIndex))
+        return;
+
+    VividMaterialRuntimeHeader runtimeHeader;
+    if (!VividTryPullMaterialRuntimeHeader(materialIndex, runtimeHeader) || runtimeHeader.ProgramID != 0u)
+        return;
+
+    const VividMaterialProgramData programData = PullMaterialProgramData(0u);
+    const VividDecodedMeshlet meshlet = PullMeshletData(visValue.MeshletID);
+    const uint3 indices = PullIndex3(meshlet, visValue.IndexID);
+    const VividMeshletVertex v0 = _SharedVertexBuffer[meshlet.VertexOffset + indices.x];
+    const VividMeshletVertex v1 = _SharedVertexBuffer[meshlet.VertexOffset + indices.y];
+    const VividMeshletVertex v2 = _SharedVertexBuffer[meshlet.VertexOffset + indices.z];
+
+    const float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v0));
+    const float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v1));
+    const float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v2));
+
+    const float4 positionCS = float4(float2(pixelCoord) + 0.5f, 0.0f, 1.0f);
+    float2 pixelNdc = screenUV * 2.0f - 1.0f;
+    #ifdef UNITY_UV_STARTS_AT_TOP
+    pixelNdc.y *= -1.0f;
+    #endif
+    const VividBarycentricDerivatives barycentric = CalculateFullBarycentric(
+        TransformWorldToHClip(posWS0),
+        TransformWorldToHClip(posWS1),
+        TransformWorldToHClip(posWS2),
+        pixelNdc,
+        _ResolveOutputSize.zw);
+
+    const InterpolatedUV visibilityUV = InterpolateUV(barycentric, v0, v1, v2);
+
+    float normalFlipSign = 1.0f;
+    const uint resolvedRendererListID = ResolveRendererListID(
+        instanceData.BaseRendererListID,
+        instanceData.InstanceFlags,
+        VIVIDINSTANCEPASSMASK_MAIN);
+    if ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u)
+    {
+        const float3 autoNormalWS = cross(posWS0 - posWS1, posWS2 - posWS0);
+        float3 viewDirWS = GetViewForwardDir(UNITY_MATRIX_V);
+        if (unity_OrthoParams.w == 0.0f)
+        {
+            const float3 triCenterWS = (posWS0 + posWS1 + posWS2) * (1.0f / 3.0f);
+            const float3 camToTriWS = triCenterWS - _WorldSpaceCameraPos;
+            if (dot(camToTriWS, camToTriWS) > 1e-8f)
+                viewDirWS = camToTriWS;
+        }
+        normalFlipSign = dot(autoNormalWS, viewDirWS) < 0.0f ? -1.0f : 1.0f;
+    }
+
+    const float3 nOS0 = DecodeVividMeshletNormal(v0);
+    const float3 nOS1 = DecodeVividMeshletNormal(v1);
+    const float3 nOS2 = DecodeVividMeshletNormal(v2);
+    const float3 nWS0 = TransformInstanceObjectToWorldNormal(nOS0, instanceData.WorldToObjectMatrix);
+    const float3 nWS1 = TransformInstanceObjectToWorldNormal(nOS1, instanceData.WorldToObjectMatrix);
+    const float3 nWS2 = TransformInstanceObjectToWorldNormal(nOS2, instanceData.WorldToObjectMatrix);
+    const float3 geometryNormalWS = SafeNormalize(
+        InterpolateWithBarycentricNoDerivatives(barycentric, nWS0, nWS1, nWS2) * normalFlipSign);
+
+    const float4 tangentOS = InterpolateWithBarycentricNoDerivatives(
+        barycentric,
+        DecodeVividMeshletTangentWithNormal(v0, nOS0),
+        DecodeVividMeshletTangentWithNormal(v1, nOS1),
+        DecodeVividMeshletTangentWithNormal(v2, nOS2));
+    float3 tangentWS = TransformInstanceObjectToWorldDir(
+        tangentOS.xyz,
+        instanceData.ObjectToWorldMatrix,
+        false);
+    const float tangentLengthSq = dot(tangentWS, tangentWS);
+    const float flipWindingSign = (instanceData.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -1.0f : 1.0f;
+    float4 geometryTangentWS = 0.0f;
+    if (tangentLengthSq > 1e-8f)
+    {
+        tangentWS *= rsqrt(tangentLengthSq);
+        geometryTangentWS = float4(tangentWS, tangentOS.w * flipWindingSign * normalFlipSign);
+    }
+
+    VividAOTSurfaceContext aotContext;
+    aotContext.UV0 = visibilityUV.uv;
+    aotContext.UV0Ddx = visibilityUV.ddx;
+    aotContext.UV0Ddy = visibilityUV.ddy;
+    aotContext.GeometryNormalWS = geometryNormalWS;
+    aotContext.GeometryTangentWS = geometryTangentWS;
+    aotContext.PositionCS = positionCS;
+
+    VividAOTDeferredExportContract deferredExportContract = (VividAOTDeferredExportContract)0;
+    VividAOTSurfaceProgramOutput aotSurfaceOutput = (VividAOTSurfaceProgramOutput)0;
+    VividMaterialRuntimeHeader evalRuntimeHeader = runtimeHeader;
+    evalRuntimeHeader.ProgramID = 0u;
+    const bool dispatched = VividTryEvaluateAOTSurfaceProgram(
+        evalRuntimeHeader,
+        programData,
+        aotContext,
+        deferredExportContract,
+        aotSurfaceOutput);
+
+    if (!dispatched)
+    {
+        VividSurfaceSummaryData errData = (VividSurfaceSummaryData)0;
+        errData.diffuseAlbedo = float3(1.0f, 0.0f, 1.0f);
+        errData.normalWS = geometryNormalWS;
+        errData.perceptualRoughness = 1.0f;
+        errData.specularF0 = 0.04f.xxx;
+        errData.ambientOcclusion = 1.0f;
+        errData.deferredExportHeader = VividBuildDeferredExportHeader(
+            VIVID_DEFERRED_EXPORT_CLASS_ERROR, false, false, false, false);
+        VividSurfaceSummaryGBufferOutput errPacked = VividPackSurfaceSummaryGBuffer(errData);
+        _OutGBuffer0[pixelCoord] = errPacked.rt0;
+        _OutGBuffer1[pixelCoord] = errPacked.rt1;
+        _OutGBuffer2[pixelCoord] = errPacked.rt2;
+        _OutGBuffer3[pixelCoord] = errPacked.rt3;
+        if (_WriteSubstrateClosureBuffer != 0u)
+            VividWriteSubstrateEmpty(_OutSubstrateClosureBuffer, pixelCoord);
+        return;
+    }
+
+    const float3 baseColor = aotSurfaceOutput.BaseSlab.BaseColor.rgb;
+    const float3 normalWS = EvaluateAOTSlabNormalWS(aotSurfaceOutput.BaseSlab, geometryNormalWS);
+    const bool receiveSSR = VividAOTDeferredExportHasPolicy(
+        deferredExportContract,
+        VIVID_AOT_DEFERRED_EXPORT_POLICY_RECEIVE_SSR_ON_FAST_SLAB);
+    const bool receiveDecals = VividAOTDeferredExportHasPolicy(
+        deferredExportContract,
+        VIVID_AOT_DEFERRED_EXPORT_POLICY_RECEIVE_DECALS);
+    const bool isUnlit = (runtimeHeader.Flags & VIVIDMATERIALRUNTIMEFLAGS_UNLIT) != 0u;
+
+    if (isUnlit)
+    {
+        VividSurfaceSummaryData unlitData = (VividSurfaceSummaryData)0;
+        unlitData.diffuseAlbedo = 0.0f.xxx;
+        unlitData.normalWS = normalWS;
+        unlitData.perceptualRoughness = 1.0f;
+        unlitData.specularF0 = 0.0f.xxx;
+        unlitData.ambientOcclusion = 1.0f;
+        unlitData.emissive = max(baseColor + aotSurfaceOutput.Emission, 0.0f);
+        unlitData.deferredExportHeader = VividBuildDeferredExportHeader(
+            VIVID_DEFERRED_EXPORT_CLASS_UNLIT, false, false, false, receiveDecals);
+        VividSurfaceSummaryGBufferOutput unlitPacked = VividPackSurfaceSummaryGBuffer(unlitData);
+        _OutGBuffer0[pixelCoord] = unlitPacked.rt0;
+        _OutGBuffer1[pixelCoord] = unlitPacked.rt1;
+        _OutGBuffer2[pixelCoord] = unlitPacked.rt2;
+        _OutGBuffer3[pixelCoord] = unlitPacked.rt3;
+        if (_WriteSubstrateClosureBuffer != 0u)
+            VividWriteSubstrateEmpty(_OutSubstrateClosureBuffer, pixelCoord);
+        return;
+    }
+
+    float specularIor = 1.5f;
+    float clearCoatMask = 0.0f;
+    float clearCoatSmoothness = 0.0f;
+    if (materialIndex < _MaterialDataCount)
+    {
+        const VividMaterialData materialData = PullMaterialData(materialIndex);
+        if (materialData.SpecularIOR > 0.0f)
+            specularIor = materialData.SpecularIOR;
+        clearCoatMask = saturate(materialData.ClearCoatMask);
+        clearCoatSmoothness = saturate(materialData.ClearCoatSmoothness);
+    }
+
+    VividStandardLitSurfaceParams stdParams = VividCreateDefaultStandardLitSurfaceParams();
+    stdParams.baseColor = baseColor;
+    stdParams.metallic = aotSurfaceOutput.BaseSlab.Metallic;
+    stdParams.smoothness = saturate(1.0f - saturate(aotSurfaceOutput.BaseSlab.PerceptualRoughness));
+    stdParams.specularIor = specularIor;
+    stdParams.clearCoatMask = clearCoatMask;
+    stdParams.clearCoatSmoothness = clearCoatSmoothness;
+    stdParams.normalWS = normalWS;
+    stdParams.coatNormalWS = normalWS;
+    stdParams.hasIndependentCoatNormal = 0u;
+    stdParams.tangentWS = tangentLengthSq > 1e-8f ? geometryTangentWS.xyz : float3(1.0f, 0.0f, 0.0f);
+    stdParams.tangentHandedness = geometryTangentWS.w < 0.0f ? -1.0f : 1.0f;
+    stdParams.emission = max(aotSurfaceOutput.Emission, 0.0f);
+
+    VividOpenPBRV2Inputs substrateV2Inputs = VividStandardLitToOpenPBRV2Inputs(stdParams);
+    VividSurfaceSummaryData surfaceData = VividBuildStandardLitSubstrateTopLayerSummary(
+        substrateV2Inputs,
+        aotSurfaceOutput.BaseSlab.AmbientOcclusion,
+        receiveSSR,
+        receiveDecals);
+    VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(surfaceData);
+    _OutGBuffer0[pixelCoord] = packedSummary.rt0;
+    _OutGBuffer1[pixelCoord] = packedSummary.rt1;
+    _OutGBuffer2[pixelCoord] = packedSummary.rt2;
+    _OutGBuffer3[pixelCoord] = packedSummary.rt3;
+
+    if (_WriteSubstrateClosureBuffer != 0u)
+    {
+        uint headerFlags = 0u;
+        if (receiveDecals)
+            headerFlags |= VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;
+        if (any(substrateV2Inputs.core.emissionLuminance * substrateV2Inputs.core.emissionColor > 0.0f))
+            headerFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+        const float3 preSrgbBase = (substrateV2Inputs.core.baseMetalness <= 0.0f && substrateV2Inputs.core.baseWeight >= 1.0f)
+            ? packedSummary.rt0.rgb
+            : LinearToSRGB(saturate(substrateV2Inputs.core.baseColor));
+        VividWriteSubstrateOpenPBRV2Single(
+            _OutSubstrateClosureBuffer,
+            pixelCoord,
+            substrateV2Inputs,
+            headerFlags,
+            preSrgbBase,
+            packedSummary.rt1.xy);
+    }
+}
+#endif
+
+#if defined(VIVID_RESOLVE_SPECIALIZED_TERRAIN)
+// Dedicated low-VGPR specialized kernel for Terrain RVT (Bin 66) and Terrain LayerBlend (Bin 67).
+// Eliminates all AOT material switch programs, DualSlab, APV, and unused GBuffer4/LayerAux UAVs (<= 8 UAVs total),
+// and compiles out displaced barycentrics & displacement shading when VIVID_RESOLVE_DISPLACED_BARYCENTRICS is off.
+void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
+{
+#if defined(VIVID_RESOLVE_TERRAIN_RVT)
+    const uint targetBin = VIVID_MATERIAL_BIN_TERRAIN_RVT;
+#else
+    const uint targetBin = VIVID_MATERIAL_BIN_TERRAIN_LAYER_BLEND;
+#endif
+    const uint packedTile = _MaterialBinTileListSRV[targetBin * _MaterialBinTileStride + groupId.x];
+    const uint2 tileCoord = uint2(packedTile & 0xFFFFu, packedTile >> 16u);
+    const uint2 pixelCoord = tileCoord * VIVID_RESOLVE_GROUP_SIZE + groupThreadId.xy;
+    if (pixelCoord.x >= (uint)_ResolveOutputSize.x || pixelCoord.y >= (uint)_ResolveOutputSize.y)
+        return;
+
+    const float2 screenUV = (float2(pixelCoord) + 0.5f) * _ResolveOutputSize.zw;
+    VividVisibilityBufferValue visValue;
+    if (!TryLoadVisibilityValue(screenUV, visValue))
+        return;
+
+    VividInstanceResolveData instanceData;
+    uint materialIndex;
+    if (!TryPullInstanceResolveDataWithMaterial(visValue.InstanceID, instanceData, materialIndex))
+        return;
+
+    if (materialIndex >= _MaterialRuntimeHeaderCount || materialIndex >= _MaterialDataCount)
+        return;
+
+    const VividMaterialRuntimeHeader runtimeHeader = PullMaterialRuntimeHeader(materialIndex);
+    if (runtimeHeader.ProgramID != VIVIDMATERIALPROGRAMID_INVALID)
+        return;
+
+    const VividMaterialData materialData = PullMaterialData(materialIndex);
+#if defined(VIVID_RESOLVE_TERRAIN_RVT)
+    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN) != 0u
+        || (materialData.MaterialFlags & (VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE
+                                          | VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION)) == 0u)
+    {
+        return;
+    }
+#else
+    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN) == 0u)
+        return;
+#endif
+
+    const VividDecodedMeshlet meshlet = PullMeshletData(visValue.MeshletID);
+    const uint3 indices = PullIndex3(meshlet, visValue.IndexID);
+    const VividMeshletVertex v0 = _SharedVertexBuffer[meshlet.VertexOffset + indices.x];
+    const VividMeshletVertex v1 = _SharedVertexBuffer[meshlet.VertexOffset + indices.y];
+    const VividMeshletVertex v2 = _SharedVertexBuffer[meshlet.VertexOffset + indices.z];
+
+    const float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v0));
+    const float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v1));
+    const float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v2));
+
+    const float3 nOS0 = DecodeVividMeshletNormal(v0);
+    const float3 nOS1 = DecodeVividMeshletNormal(v1);
+    const float3 nOS2 = DecodeVividMeshletNormal(v2);
+    const float3 nWS0 = TransformInstanceObjectToWorldNormal(nOS0, instanceData.WorldToObjectMatrix);
+    const float3 nWS1 = TransformInstanceObjectToWorldNormal(nOS1, instanceData.WorldToObjectMatrix);
+    const float3 nWS2 = TransformInstanceObjectToWorldNormal(nOS2, instanceData.WorldToObjectMatrix);
+
+    const float4 positionCS = float4(float2(pixelCoord) + 0.5f, 0.0f, 1.0f);
+    float2 pixelNdc = screenUV * 2.0f - 1.0f;
+    #ifdef UNITY_UV_STARTS_AT_TOP
+    pixelNdc.y *= -1.0f;
+    #endif
+
+    VividBarycentricDerivatives barycentric;
+#if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+    const bool isNaniteTess = VividIsTerrainNaniteTessellatedMaterial(materialData);
+    if (_VividResolveUseDisplacedBarycentrics != 0u && isNaniteTess)
+    {
+        const float2 visibilityUv = ApplyScaleBias(screenUV, _VisibilityBufferScaleBias);
+        const float rawPixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;
+        const float pixelDepth = clamp(rawPixelDepth, 1e-6f, 1.0f - 1e-6f);
+        const float ndcDxStep = _ResolveOutputSize.z * 2.0f;
+        #ifdef UNITY_UV_STARTS_AT_TOP
+        const float ndcDyStep = -_ResolveOutputSize.w * 2.0f;
+        #else
+        const float ndcDyStep = _ResolveOutputSize.w * 2.0f;
+        #endif
+        const float4 h0 = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc, pixelDepth, 1.0f));
+        const float4 col0 = float4(_VividResolveInvViewProjMatrix[0][0], _VividResolveInvViewProjMatrix[1][0], _VividResolveInvViewProjMatrix[2][0], _VividResolveInvViewProjMatrix[3][0]);
+        const float4 col1 = float4(_VividResolveInvViewProjMatrix[0][1], _VividResolveInvViewProjMatrix[1][1], _VividResolveInvViewProjMatrix[2][1], _VividResolveInvViewProjMatrix[3][1]);
+        const float4 hx = h0 + col0 * ndcDxStep;
+        const float4 hy = h0 + col1 * ndcDyStep;
+        const float3 displacedPixelWS = h0.xyz * (rcp(max(abs(h0.w), 1e-6f)) * (h0.w < 0.0f ? -1.0f : 1.0f));
+        const float3 pixelWS_dx = hx.xyz * (rcp(max(abs(hx.w), 1e-6f)) * (hx.w < 0.0f ? -1.0f : 1.0f));
+        const float3 pixelWS_dy = hy.xyz * (rcp(max(abs(hy.w), 1e-6f)) * (hy.w < 0.0f ? -1.0f : 1.0f));
+        barycentric = VividCalculateDisplacedTriangleBarycentrics(
+            _WorldSpaceCameraPos,
+            displacedPixelWS,
+            pixelWS_dx,
+            pixelWS_dy,
+            posWS0,
+            posWS1,
+            posWS2,
+            nWS0,
+            nWS1,
+            nWS2);
+    }
+    else
+#endif
+    {
+        barycentric = CalculateFullBarycentric(
+            TransformWorldToHClip(posWS0),
+            TransformWorldToHClip(posWS1),
+            TransformWorldToHClip(posWS2),
+            pixelNdc,
+            _ResolveOutputSize.zw);
+    }
+
+    const InterpolatedUV visibilityUV = InterpolateUV(barycentric, v0, v1, v2);
+
+    float normalFlipSign = 1.0f;
+    const uint resolvedRendererListID = ResolveRendererListID(
+        instanceData.BaseRendererListID,
+        instanceData.InstanceFlags,
+        VIVIDINSTANCEPASSMASK_MAIN);
+    if ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u)
+    {
+        const float3 autoNormalWS = cross(posWS0 - posWS1, posWS2 - posWS0);
+        float3 viewDirWS = GetViewForwardDir(UNITY_MATRIX_V);
+        if (unity_OrthoParams.w == 0.0f)
+        {
+            const float3 triCenterWS = (posWS0 + posWS1 + posWS2) * (1.0f / 3.0f);
+            const float3 camToTriWS = triCenterWS - _WorldSpaceCameraPos;
+            if (dot(camToTriWS, camToTriWS) > 1e-8f)
+                viewDirWS = camToTriWS;
+        }
+        normalFlipSign = dot(autoNormalWS, viewDirWS) < 0.0f ? -1.0f : 1.0f;
+    }
+
+    const float3 geometryNormalWS = SafeNormalize(
+        InterpolateWithBarycentricNoDerivatives(barycentric, nWS0, nWS1, nWS2) * normalFlipSign);
+
+    const float4 tangentOS = InterpolateWithBarycentricNoDerivatives(
+        barycentric,
+        DecodeVividMeshletTangentWithNormal(v0, nOS0),
+        DecodeVividMeshletTangentWithNormal(v1, nOS1),
+        DecodeVividMeshletTangentWithNormal(v2, nOS2));
+    float3 tangentWS = TransformInstanceObjectToWorldDir(
+        tangentOS.xyz,
+        instanceData.ObjectToWorldMatrix,
+        false);
+    const float tangentLengthSq = dot(tangentWS, tangentWS);
+    const float flipWindingSign = (instanceData.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -1.0f : 1.0f;
+    float4 geometryTangentWS = 0.0f;
+    if (tangentLengthSq > 1e-8f)
+    {
+        tangentWS *= rsqrt(tangentLengthSq);
+        geometryTangentWS = float4(tangentWS, tangentOS.w * flipWindingSign * normalFlipSign);
+    }
+
+    VividTerrainResolvedSurface terrainSurface;
+#if defined(VIVID_RESOLVE_TERRAIN_RVT)
+    const bool evaluated = VividTryEvaluateTerrainRVTSurface(
+        materialData,
+        visibilityUV.uv,
+        visibilityUV.ddx,
+        visibilityUV.ddy,
+        positionCS,
+        terrainSurface);
+#else
+    const bool evaluated = VividTryEvaluateTerrainLayerBlendSurface(
+        materialData,
+        visibilityUV.uv,
+        visibilityUV.ddx,
+        visibilityUV.ddy,
+        positionCS,
+        terrainSurface);
+#endif
+    if (!evaluated)
+    {
+        VividSurfaceSummaryData errData = (VividSurfaceSummaryData)0;
+        errData.diffuseAlbedo = float3(1.0f, 0.0f, 1.0f);
+        errData.normalWS = geometryNormalWS;
+        errData.perceptualRoughness = 1.0f;
+        errData.specularF0 = 0.04f.xxx;
+        errData.ambientOcclusion = 1.0f;
+        errData.deferredExportHeader = VividBuildDeferredExportHeader(
+            VIVID_DEFERRED_EXPORT_CLASS_ERROR, false, false, false, false);
+        VividSurfaceSummaryGBufferOutput errPacked = VividPackSurfaceSummaryGBuffer(errData);
+        _OutGBuffer0[pixelCoord] = errPacked.rt0;
+        _OutGBuffer1[pixelCoord] = errPacked.rt1;
+        _OutGBuffer2[pixelCoord] = errPacked.rt2;
+        _OutGBuffer3[pixelCoord] = errPacked.rt3;
+        if (_WriteSubstrateClosureBuffer != 0u)
+            VividWriteSubstrateEmpty(_OutSubstrateClosureBuffer, pixelCoord);
+        return;
+    }
+
+    float3 terrainNormalWS = geometryNormalWS;
+    if (terrainSurface.HasNormal != 0u && tangentLengthSq > 1e-8f)
+    {
+        const float3x3 tangentToWorld = CreateInstanceTangentToWorld(
+            geometryNormalWS,
+            geometryTangentWS.xyz,
+            geometryTangentWS.w);
+        terrainNormalWS = TransformTangentToWorld(
+            terrainSurface.NormalTS,
+            tangentToWorld,
+            true);
+    }
+
+    float terrainAO = terrainSurface.AmbientOcclusion;
+#if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+    if (isNaniteTess)
+    {
+        const VividBarycentricDerivatives baryPositionWS = InterpolateWithBarycentric(
+            barycentric,
+            posWS0,
+            posWS1,
+            posWS2);
+        VividApplyTerrainDisplacementShading(
+            materialData,
+            visibilityUV.uv,
+            visibilityUV.ddx,
+            visibilityUV.ddy,
+            baryPositionWS.lambda,
+            baryPositionWS.ddx,
+            baryPositionWS.ddy,
+            geometryNormalWS,
+            terrainSurface,
+            terrainNormalWS,
+            terrainAO);
+    }
+#endif
+
+    VividStandardLitSurfaceParams stdParams = VividCreateDefaultStandardLitSurfaceParams();
+    stdParams.baseColor = terrainSurface.BaseColor;
+    stdParams.metallic = terrainSurface.Metallic;
+    stdParams.smoothness = saturate(1.0f - saturate(terrainSurface.PerceptualRoughness));
+    stdParams.specularIor = materialData.SpecularIOR > 0.0f ? materialData.SpecularIOR : 1.5f;
+    stdParams.clearCoatMask = 0.0f;
+    stdParams.clearCoatSmoothness = 0.0f;
+    stdParams.normalWS = terrainNormalWS;
+    stdParams.coatNormalWS = terrainNormalWS;
+    stdParams.hasIndependentCoatNormal = 0u;
+    stdParams.tangentWS = tangentLengthSq > 1e-8f ? geometryTangentWS.xyz : float3(1.0f, 0.0f, 0.0f);
+    stdParams.tangentHandedness = geometryTangentWS.w < 0.0f ? -1.0f : 1.0f;
+    stdParams.emission = max(materialData.Emission.rgb, 0.0f);
+
+    VividOpenPBRV2Inputs substrateV2Inputs = VividStandardLitToOpenPBRV2Inputs(stdParams);
+    VividSurfaceSummaryData surfaceData = VividBuildStandardLitSubstrateTopLayerSummary(
+        substrateV2Inputs,
+        terrainAO,
+        true,
+        terrainSurface.ReceiveDecals != 0u);
+    VividSurfaceSummaryGBufferOutput packedSummary = VividPackSurfaceSummaryGBuffer(surfaceData);
+    _OutGBuffer0[pixelCoord] = packedSummary.rt0;
+    _OutGBuffer1[pixelCoord] = packedSummary.rt1;
+    _OutGBuffer2[pixelCoord] = packedSummary.rt2;
+    _OutGBuffer3[pixelCoord] = packedSummary.rt3;
+
+    if (_WriteSubstrateClosureBuffer != 0u)
+    {
+        uint headerFlags = 0u;
+        if (terrainSurface.ReceiveDecals != 0u)
+            headerFlags |= VIVID_SUBSTRATE_FLAG_RECEIVE_DECALS;
+        if (any(substrateV2Inputs.core.emissionLuminance * substrateV2Inputs.core.emissionColor > 0.0f))
+            headerFlags |= VIVID_SUBSTRATE_FLAG_HAS_EMISSION;
+        const float3 preSrgbBase = (substrateV2Inputs.core.baseMetalness <= 0.0f && substrateV2Inputs.core.baseWeight >= 1.0f)
+            ? packedSummary.rt0.rgb
+            : LinearToSRGB(saturate(substrateV2Inputs.core.baseColor));
+        VividWriteSubstrateOpenPBRV2Single(
+            _OutSubstrateClosureBuffer,
+            pixelCoord,
+            substrateV2Inputs,
+            headerFlags,
+            preSrgbBase,
+            packedSummary.rt1.xy);
+    }
+}
+
+#if defined(VIVID_RESOLVE_TERRAIN_RVT)
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinTerrainRVT(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveSpecializedTerrain(groupId, groupThreadId);
+}
+#else
+[numthreads(VIVID_RESOLVE_GROUP_SIZE, VIVID_RESOLVE_GROUP_SIZE, 1)]
+void ResolveVisibilityBufferBinTerrainLayerBlend(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    ResolveSpecializedTerrain(groupId, groupThreadId);
+}
+#endif
+#endif
+
+#if defined(VIVID_RESOLVE_FIXED_PROGRAM_ID) && (VIVID_RESOLVE_FIXED_PROGRAM_ID != 0)
 void ResolveVisibilityBufferFixedProgram(uint3 groupId, uint3 groupThreadId)
 {
     const uint fixedBin = (uint)VIVID_RESOLVE_FIXED_PROGRAM_ID;

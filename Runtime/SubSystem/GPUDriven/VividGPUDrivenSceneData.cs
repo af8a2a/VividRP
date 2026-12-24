@@ -120,6 +120,9 @@ namespace VividRP.Runtime.GPUDriven
         private uint m_MainViewRendererBatchMask;
         private uint m_ShadowRendererBatchMask;
         private ulong m_ActiveDirectProgramBinMask;
+        private bool m_HasActiveProgram0Bin;
+        private bool m_HasActiveTerrainRvtBin;
+        private bool m_HasActiveTerrainLayerBlendBin;
         private bool m_HasActiveOverflowProgramBin;
         private bool m_HasInstanceOverflowMaterial;
         private int m_ActiveMaterialBinsSyncedHeaderCount;
@@ -417,14 +420,41 @@ namespace VividRP.Runtime.GPUDriven
             }
         }
 
+        internal bool HasActiveProgram0Bin
+        {
+            get
+            {
+                EnsureActiveMaterialBinsSynced();
+                return m_HasActiveProgram0Bin;
+            }
+        }
+
+        internal bool HasActiveTerrainRvtBin
+        {
+            get
+            {
+                EnsureActiveMaterialBinsSynced();
+                return m_HasActiveTerrainRvtBin;
+            }
+        }
+
+        internal bool HasActiveTerrainLayerBlendBin
+        {
+            get
+            {
+                EnsureActiveMaterialBinsSynced();
+                return m_HasActiveTerrainLayerBlendBin
+                    || m_TerrainMaterials.Count > 0;
+            }
+        }
+
         internal bool HasActiveOverflowProgramBin
         {
             get
             {
                 EnsureActiveMaterialBinsSynced();
                 return m_HasActiveOverflowProgramBin
-                    || m_HasInstanceOverflowMaterial
-                    || m_TerrainMaterials.Count > 0;
+                    || m_HasInstanceOverflowMaterial;
             }
         }
 
@@ -433,11 +463,15 @@ namespace VividRP.Runtime.GPUDriven
             get
             {
                 EnsureActiveMaterialBinsSynced();
-                bool hasOverflow = m_HasActiveOverflowProgramBin
-                    || m_HasInstanceOverflowMaterial
+                bool hasTerrainLayerBlend = m_HasActiveTerrainLayerBlendBin
                     || m_TerrainMaterials.Count > 0;
+                bool hasOverflow = m_HasActiveOverflowProgramBin
+                    || m_HasInstanceOverflowMaterial;
                 return 1
                     + math.countbits(m_ActiveDirectProgramBinMask)
+                    + (m_HasActiveProgram0Bin ? 1 : 0)
+                    + (m_HasActiveTerrainRvtBin ? 1 : 0)
+                    + (hasTerrainLayerBlend ? 1 : 0)
                     + (hasOverflow ? 1 : 0);
             }
         }
@@ -445,11 +479,18 @@ namespace VividRP.Runtime.GPUDriven
         internal void RefreshActiveMaterialBins()
         {
             m_ActiveDirectProgramBinMask = 0ul;
+            m_HasActiveProgram0Bin = false;
+            m_HasActiveTerrainRvtBin = false;
+            m_HasActiveTerrainLayerBlendBin = false;
             m_HasActiveOverflowProgramBin = false;
             int headerCount = m_MaterialRuntimeHeaders.Count;
+            int materialCount = m_Materials.Count;
             for (int i = 0; i < headerCount; i++)
             {
-                RecordActiveMaterialBin(m_MaterialRuntimeHeaders[i].ProgramID);
+                VividMaterialFlags matFlags = i < materialCount
+                    ? m_Materials[i].MaterialFlags
+                    : VividMaterialFlags.None;
+                RecordActiveMaterialBin(m_MaterialRuntimeHeaders[i].ProgramID, matFlags);
             }
 
             m_ActiveMaterialBinsSyncedHeaderCount = headerCount;
@@ -461,14 +502,29 @@ namespace VividRP.Runtime.GPUDriven
                 RefreshActiveMaterialBins();
         }
 
-        private void RecordActiveMaterialBin(VividMaterialProgramID programID)
+        private void RecordActiveMaterialBin(
+            VividMaterialProgramID programID,
+            VividMaterialFlags materialFlags)
         {
             bool validProgram = programID != VividMaterialProgramID.Invalid
                 && (uint)programID < (uint)m_MaterialPrograms.Count;
-            int binIndex = VividMaterialBinningContract.MapProgramIdToBinIndex(
+            int binIndex = VividMaterialBinningContract.MapMaterialToBinIndex(
                 (uint)programID,
-                validProgram);
-            if (binIndex == VividMaterialBinningContract.OverflowBinIndex)
+                validProgram,
+                materialFlags);
+            if (binIndex == VividMaterialBinningContract.Program0BinIndex)
+            {
+                m_HasActiveProgram0Bin = true;
+            }
+            else if (binIndex == VividMaterialBinningContract.TerrainRvtBinIndex)
+            {
+                m_HasActiveTerrainRvtBin = true;
+            }
+            else if (binIndex == VividMaterialBinningContract.TerrainLayerBlendBinIndex)
+            {
+                m_HasActiveTerrainLayerBlendBin = true;
+            }
+            else if (binIndex == VividMaterialBinningContract.OverflowBinIndex)
             {
                 m_HasActiveOverflowProgramBin = true;
             }
@@ -674,6 +730,9 @@ namespace VividRP.Runtime.GPUDriven
             m_TerrainTessellationRasterBinBase = 0;
             m_TerrainTessellationDensityScale = 1.0f;
             m_ActiveDirectProgramBinMask = 0ul;
+            m_HasActiveProgram0Bin = false;
+            m_HasActiveTerrainRvtBin = false;
+            m_HasActiveTerrainLayerBlendBin = false;
             m_HasActiveOverflowProgramBin = false;
             m_ActiveMaterialBinsSyncedHeaderCount = 0;
         }
@@ -786,7 +845,7 @@ namespace VividRP.Runtime.GPUDriven
             m_MaterialRasterBinBases.Add(rasterBinBase);
             m_MaterialRuntimeHeaders.Add(runtimeHeader);
             m_ShadowMaterialResourceCounts.Add(shadowResourceCount);
-            RecordActiveMaterialBin(runtimeHeader.ProgramID);
+            RecordActiveMaterialBin(runtimeHeader.ProgramID, materialData.MaterialFlags);
             m_ActiveMaterialBinsSyncedHeaderCount = m_MaterialRuntimeHeaders.Count;
             return materialIndex;
         }

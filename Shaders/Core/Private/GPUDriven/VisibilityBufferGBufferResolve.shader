@@ -451,7 +451,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferGBufferResolve"
                                 baryPositionWS.ddx,
                                 baryPositionWS.ddy,
                                 geometryNormalWS,
-                                terrainSurface.Height,
+                                terrainSurface,
                                 terrainNormalWS,
                                 terrainAO);
                         }

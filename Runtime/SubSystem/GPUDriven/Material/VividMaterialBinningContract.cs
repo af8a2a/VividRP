@@ -11,18 +11,24 @@ namespace VividRP.Runtime.GPUDriven
         internal const int TileSize = 8;
 
         // Bin 0: Empty/Sky clear tiles
-        // Bins [1 .. MaxDirectProgramBins]: Direct ProgramID bins (1-indexed)
-        // Bin [MaxDirectProgramBins + 1]: Overflow catch-all for ProgramID > MaxDirectProgramBins or invalid/error pixels
+        // Bins [1 .. MaxDirectProgramBins]: Direct ProgramID bins (1-indexed; matches dynamic .slab.shader _TargetMaterialBin)
+        // Bin 65: Specialized StandardSingleSlab (ProgramID == 0)
+        // Bin 66: Specialized Terrain RVT / Composite Terrain (legacy terrain without layer-blend flag)
+        // Bin 67: Specialized Terrain LayerBlend (legacy terrain with VIVIDMATERIALFLAGS_TERRAIN)
+        // Bin 68: Overflow catch-all for ProgramID > MaxDirectProgramBins or invalid/error pixels
         internal const int EmptyBinIndex = 0;
         internal const int FirstDirectProgramBinIndex = 1;
         internal const int MaxDirectProgramBins = 64;
-        internal const int OverflowBinIndex = FirstDirectProgramBinIndex + MaxDirectProgramBins; // 65
-        internal const int TotalBinCount = OverflowBinIndex + 1; // 66
+        internal const int Program0BinIndex = FirstDirectProgramBinIndex + MaxDirectProgramBins; // 65
+        internal const int TerrainRvtBinIndex = Program0BinIndex + 1; // 66
+        internal const int TerrainLayerBlendBinIndex = TerrainRvtBinIndex + 1; // 67
+        internal const int OverflowBinIndex = TerrainLayerBlendBinIndex + 1; // 68
+        internal const int TotalBinCount = OverflowBinIndex + 1; // 69
 
         // Each bin gets 3 uints of DispatchIndirect arguments: (tileCount, 1, 1)
         internal const int IndirectArgsUintsPerBin = 3;
         internal const int IndirectArgsByteStride = IndirectArgsUintsPerBin * sizeof(uint); // 12 bytes
-        internal const int TotalIndirectArgsUints = TotalBinCount * IndirectArgsUintsPerBin; // 198 uints
+        internal const int TotalIndirectArgsUints = TotalBinCount * IndirectArgsUintsPerBin; // 207 uints
 
         internal static int ComputeTileCountX(int width)
         {
@@ -46,11 +52,37 @@ namespace VividRP.Runtime.GPUDriven
 
         internal static int MapProgramIdToBinIndex(uint programId, bool validProgram)
         {
-            if (!validProgram || programId == 0u)
+            if (!validProgram)
                 return OverflowBinIndex;
+
+            if (programId == 0u)
+                return Program0BinIndex;
 
             if (programId <= (uint)MaxDirectProgramBins)
                 return (int)programId;
+
+            return OverflowBinIndex;
+        }
+
+        internal static int MapMaterialToBinIndex(
+            uint programId,
+            bool validProgram,
+            VividMaterialFlags materialFlags)
+        {
+            if (validProgram)
+                return MapProgramIdToBinIndex(programId, true);
+
+            if (programId == (uint)VividMaterialProgramID.Invalid)
+            {
+                if ((materialFlags & VividMaterialFlags.Terrain) != 0)
+                    return TerrainLayerBlendBinIndex;
+                if ((materialFlags
+                        & (VividMaterialFlags.TerrainRuntimeVirtualTexture
+                            | VividMaterialFlags.TerrainNaniteTessellation)) != 0)
+                {
+                    return TerrainRvtBinIndex;
+                }
+            }
 
             return OverflowBinIndex;
         }

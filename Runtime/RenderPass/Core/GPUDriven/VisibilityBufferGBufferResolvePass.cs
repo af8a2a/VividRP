@@ -15,8 +15,12 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly ProfilingSampler s_ClearBinArgsSampler = new("VBufferResolve.ClearBinArgs");
         private static readonly ProfilingSampler s_BinTilesSampler = new("VBufferResolve.BinTiles");
         private static readonly ProfilingSampler s_BinEmptySampler = new("VBufferResolve.Empty");
+        private static readonly ProfilingSampler s_BinProgram0Sampler = new("VBufferResolve.Program0");
         private static readonly ProfilingSampler s_BinAotSpecializedSampler = new("VBufferResolve.AotSpecialized");
         private static readonly ProfilingSampler s_BinGenericSampler = new("VBufferResolve.GenericBinned");
+        private static readonly ProfilingSampler s_BinTerrainRvtSampler = new("VBufferResolve.TerrainRVT");
+        private static readonly ProfilingSampler s_BinTerrainLayerBlendSampler = new("VBufferResolve.TerrainLayerBlend");
+        private static readonly ProfilingSampler s_BinOverflowSampler = new("VBufferResolve.Overflow");
         private static readonly ProfilingSampler s_UnbinnedResolveSampler = new("VBufferResolve.Unbinned");
         private const string ResolveDisplacedBarycentricsKeywordName = "VIVID_RESOLVE_DISPLACED_BARYCENTRICS";
         private readonly List<(ComputeShader shader, ProfilingSampler sampler)> m_DynamicSlabSamplers = new();
@@ -30,6 +34,9 @@ namespace VividRP.Runtime.RenderPass.Core
         internal const string BinVisibilityTilesByProgramKernelName = "BinVisibilityTilesByProgram";
         internal const string ResolveVisibilityBufferBinnedKernelName = "ResolveVisibilityBufferBinned";
         internal const string ResolveVisibilityBufferBinEmptyKernelName = "ResolveVisibilityBufferBinEmpty";
+        internal const string ResolveVisibilityBufferBinProgram0KernelName = "ResolveVisibilityBufferBinProgram0";
+        internal const string ResolveVisibilityBufferBinTerrainRvtKernelName = "ResolveVisibilityBufferBinTerrainRVT";
+        internal const string ResolveVisibilityBufferBinTerrainLayerBlendKernelName = "ResolveVisibilityBufferBinTerrainLayerBlend";
         internal const int SpecializedAotProgramCount = 5;
         private static readonly string[] s_SpecializedAotProgramKernelNames =
         {
@@ -181,11 +188,16 @@ namespace VividRP.Runtime.RenderPass.Core
         private ComputeShader m_ResolveCompute;
         private LocalKeyword m_ResolveComputeVtKeyword;
         private LocalKeywordSpace m_ResolveComputeVtKeywordSpace;
+        private LocalKeyword m_ResolveComputeDisplacedKeyword;
+        private LocalKeywordSpace m_ResolveComputeDisplacedKeywordSpace;
         private int m_ResolveVisibilityBufferKernel = -1;
         private int m_ClearMaterialBinningArgsKernel = -1;
         private int m_BinVisibilityTilesByProgramKernel = -1;
         private int m_ResolveVisibilityBufferBinnedKernel = -1;
         private int m_ResolveVisibilityBufferBinEmptyKernel = -1;
+        private int m_ResolveVisibilityBufferBinProgram0Kernel = -1;
+        private int m_ResolveVisibilityBufferBinTerrainRvtKernel = -1;
+        private int m_ResolveVisibilityBufferBinTerrainLayerBlendKernel = -1;
         private readonly int[] m_SpecializedAotProgramKernels = new int[SpecializedAotProgramCount];
         private GraphicsBuffer m_MaterialBinTileListBuffer;
         private GraphicsBuffer m_MaterialBinIndirectArgsBuffer;
@@ -283,6 +295,10 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ResolveCompute = coreResources?.VisibilityBufferGBufferResolveCompute;
             m_ResolveComputeVtKeyword = VividGPUDrivenSystem.ResolveTextureBackendKeyword(m_ResolveCompute);
             m_ResolveComputeVtKeywordSpace = m_ResolveCompute != null ? m_ResolveCompute.keywordSpace : default;
+            m_ResolveComputeDisplacedKeywordSpace = m_ResolveComputeVtKeywordSpace;
+            m_ResolveComputeDisplacedKeyword = m_ResolveCompute != null
+                ? m_ResolveComputeDisplacedKeywordSpace.FindKeyword(ResolveDisplacedBarycentricsKeywordName)
+                : default;
             m_ResolveVisibilityBufferKernel = TryFindKernel(
                 m_ResolveCompute,
                 ResolveVisibilityBufferKernelName);
@@ -298,6 +314,15 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ResolveVisibilityBufferBinEmptyKernel = TryFindKernel(
                 m_ResolveCompute,
                 ResolveVisibilityBufferBinEmptyKernelName);
+            m_ResolveVisibilityBufferBinProgram0Kernel = TryFindKernel(
+                m_ResolveCompute,
+                ResolveVisibilityBufferBinProgram0KernelName);
+            m_ResolveVisibilityBufferBinTerrainRvtKernel = TryFindKernel(
+                m_ResolveCompute,
+                ResolveVisibilityBufferBinTerrainRvtKernelName);
+            m_ResolveVisibilityBufferBinTerrainLayerBlendKernel = TryFindKernel(
+                m_ResolveCompute,
+                ResolveVisibilityBufferBinTerrainLayerBlendKernelName);
             for (int i = 0; i < m_SpecializedAotProgramKernels.Length; i++)
             {
                 m_SpecializedAotProgramKernels[i] = TryFindKernel(
@@ -603,11 +628,16 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Dispose()
         {
             m_ResolveCompute = null;
+            m_ResolveComputeDisplacedKeyword = default;
+            m_ResolveComputeDisplacedKeywordSpace = default;
             m_ResolveVisibilityBufferKernel = -1;
             m_ClearMaterialBinningArgsKernel = -1;
             m_BinVisibilityTilesByProgramKernel = -1;
             m_ResolveVisibilityBufferBinnedKernel = -1;
             m_ResolveVisibilityBufferBinEmptyKernel = -1;
+            m_ResolveVisibilityBufferBinProgram0Kernel = -1;
+            m_ResolveVisibilityBufferBinTerrainRvtKernel = -1;
+            m_ResolveVisibilityBufferBinTerrainLayerBlendKernel = -1;
             System.Array.Fill(m_SpecializedAotProgramKernels, -1);
             if (m_MaterialBinTileListBuffer != null)
             {
@@ -750,6 +780,7 @@ namespace VividRP.Runtime.RenderPass.Core
             bool useTerrainDisplacedBary = m_NaniteTessellationEnabled
                 && system?.SceneData?.HasTerrainNaniteTessellation == true
                 && m_VisibilityDepth?.innerHandle.IsValid() == true;
+            ConfigureResolveComputeDisplacedKeyword(cmd, useTerrainDisplacedBary);
             cmd.SetComputeVectorParam(m_ResolveCompute, VisibilityBufferScaleBiasId, visibilityScaleBias);
             cmd.SetComputeVectorParam(m_ResolveCompute, ResolveOutputSizeId, resolveOutputSize);
             cmd.SetComputeIntParam(m_ResolveCompute, WriteDualSlabSidecarId, m_RequiresDualSlabSidecar ? 1 : 0);
@@ -780,6 +811,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     visibilityScaleBias,
                     resolveOutputSize,
                     writeSubstrate,
+                    useTerrainDisplacedBary,
                     hasVtBinding,
                     in vtBinding,
                     dispatchX,
@@ -867,6 +899,7 @@ namespace VividRP.Runtime.RenderPass.Core
             Vector4 visibilityScaleBias,
             Vector4 resolveOutputSize,
             bool writeSubstrate,
+            bool useTerrainDisplacedBary,
             bool hasVtBinding,
             in VirtualTextureSpaceBinding vtBinding,
             int tileCountX,
@@ -874,7 +907,7 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             EnsureMaterialBinningBuffers(m_ResolveWidth, m_ResolveHeight);
 
-            // 1. Reset indirect dispatch args for all 66 bins (Empty + 64 direct ProgramIDs + Overflow)
+            // 1. Reset indirect dispatch args for all 69 bins (Empty + 64 direct ProgramIDs + Program0 + TerrainRVT + TerrainLayerBlend + Overflow)
             using (new ProfilingScope(cmd, s_ClearBinArgsSampler))
             {
                 cmd.SetComputeBufferParam(
@@ -886,7 +919,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.DispatchCompute(m_ResolveCompute, m_ClearMaterialBinningArgsKernel, clearGroups, 1, 1);
             }
 
-            // 2. Classify 8x8 tiles by ProgramID into compact per-program tile lists
+            // 2. Classify 8x8 tiles by ProgramID / Terrain kind into compact per-bin tile lists
             using (new ProfilingScope(cmd, s_BinTilesSampler))
             {
                 cmd.SetComputeIntParam(m_ResolveCompute, MaterialBinTileStrideId, m_MaterialBinTileStride);
@@ -896,11 +929,14 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.DispatchCompute(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, tileCountX, tileCountY, 1);
             }
 
-            // 3. DispatchIndirect only for active bins, using specialized low-VGPR kernels for Bin 0 and built-in AOT Programs 1..5.
+            // 3. DispatchIndirect only for active bins, using specialized low-VGPR kernels for Empty, Program0, Programs 1..5, and Terrain bins.
             VividGPUDrivenSceneData sceneData = system?.SceneData;
             ulong activeDirectMask = sceneData != null
                 ? sceneData.ActiveDirectProgramBinMask
                 : ulong.MaxValue;
+            bool hasProgram0Bin = sceneData == null || sceneData.HasActiveProgram0Bin;
+            bool hasTerrainRvtBin = sceneData == null || sceneData.HasActiveTerrainRvtBin;
+            bool hasTerrainLayerBlendBin = sceneData == null || sceneData.HasActiveTerrainLayerBlendBin;
             bool hasOverflowBin = sceneData == null || sceneData.HasActiveOverflowProgramBin;
 
             bool baseBinnedOutputsBound = false;
@@ -921,7 +957,9 @@ namespace VividRP.Runtime.RenderPass.Core
                             visibilityTexture,
                             substrateOutputId,
                             hasVtBinding: false,
-                            in vtBinding);
+                            in vtBinding,
+                            bindDepthTexture: false,
+                            bindLegacyAuxOutputs: true);
                         cmd.DispatchCompute(
                             m_ResolveCompute,
                             m_ResolveVisibilityBufferBinEmptyKernel,
@@ -935,9 +973,48 @@ namespace VividRP.Runtime.RenderPass.Core
                             ref baseBinnedOutputsBound,
                             visibilityTexture,
                             substrateOutputId,
+                            useTerrainDisplacedBary,
                             hasVtBinding,
                             in vtBinding);
                         RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.EmptyBinIndex);
+                    }
+                }
+                dispatchedBins++;
+            }
+
+            // Bin 65: Built-in AOT Program 0 (StandardSingleSlab) dedicated low-VGPR kernel.
+            if (hasProgram0Bin)
+            {
+                using (new ProfilingScope(cmd, s_BinProgram0Sampler))
+                {
+                    if (m_ResolveVisibilityBufferBinProgram0Kernel >= 0)
+                    {
+                        BindResolveComputeOutputs(
+                            cmd,
+                            m_ResolveVisibilityBufferBinProgram0Kernel,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding,
+                            in vtBinding,
+                            bindDepthTexture: false,
+                            bindLegacyAuxOutputs: false);
+                        cmd.DispatchCompute(
+                            m_ResolveCompute,
+                            m_ResolveVisibilityBufferBinProgram0Kernel,
+                            m_MaterialBinIndirectArgsBuffer,
+                            (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.Program0BinIndex));
+                    }
+                    else
+                    {
+                        EnsureBaseBinnedOutputsBound(
+                            cmd,
+                            ref baseBinnedOutputsBound,
+                            visibilityTexture,
+                            substrateOutputId,
+                            useTerrainDisplacedBary,
+                            hasVtBinding,
+                            in vtBinding);
+                        RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.Program0BinIndex);
                     }
                 }
                 dispatchedBins++;
@@ -984,7 +1061,9 @@ namespace VividRP.Runtime.RenderPass.Core
                             visibilityTexture,
                             substrateOutputId,
                             hasVtBinding,
-                            in vtBinding);
+                            in vtBinding,
+                            bindDepthTexture: false,
+                            bindLegacyAuxOutputs: true);
                         cmd.DispatchCompute(
                             m_ResolveCompute,
                             specializedKernel,
@@ -1001,6 +1080,7 @@ namespace VividRP.Runtime.RenderPass.Core
                             ref baseBinnedOutputsBound,
                             visibilityTexture,
                             substrateOutputId,
+                            useTerrainDisplacedBary,
                             hasVtBinding,
                             in vtBinding);
                         RecordBaseBinnedResolveDispatch(cmd, binIndex);
@@ -1010,21 +1090,117 @@ namespace VividRP.Runtime.RenderPass.Core
                 dispatchedBins++;
             }
 
-            // Bin 65: Overflow catch-all (ProgramID == 0, > MaxDirectProgramBins, Invalid, terrain, or missing material).
+            // Bin 66: Specialized Terrain RVT / Composite Terrain kernel (8 UAVs, keyword-specialized displacement).
+            if (hasTerrainRvtBin)
+            {
+                using (new ProfilingScope(cmd, s_BinTerrainRvtSampler))
+                {
+                    if (m_ResolveVisibilityBufferBinTerrainRvtKernel >= 0)
+                    {
+                        BindResolveComputeOutputs(
+                            cmd,
+                            m_ResolveVisibilityBufferBinTerrainRvtKernel,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding,
+                            in vtBinding,
+                            bindDepthTexture: useTerrainDisplacedBary,
+                            bindLegacyAuxOutputs: false);
+                        cmd.DispatchCompute(
+                            m_ResolveCompute,
+                            m_ResolveVisibilityBufferBinTerrainRvtKernel,
+                            m_MaterialBinIndirectArgsBuffer,
+                            (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.TerrainRvtBinIndex));
+                    }
+                    else
+                    {
+                        EnsureBaseBinnedOutputsBound(
+                            cmd,
+                            ref baseBinnedOutputsBound,
+                            visibilityTexture,
+                            substrateOutputId,
+                            useTerrainDisplacedBary,
+                            hasVtBinding,
+                            in vtBinding);
+                        RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.TerrainRvtBinIndex);
+                    }
+                }
+                dispatchedBins++;
+            }
+
+            // Bin 67: Specialized Terrain LayerBlend kernel (8 UAVs, keyword-specialized displacement).
+            if (hasTerrainLayerBlendBin)
+            {
+                using (new ProfilingScope(cmd, s_BinTerrainLayerBlendSampler))
+                {
+                    if (m_ResolveVisibilityBufferBinTerrainLayerBlendKernel >= 0)
+                    {
+                        BindResolveComputeOutputs(
+                            cmd,
+                            m_ResolveVisibilityBufferBinTerrainLayerBlendKernel,
+                            visibilityTexture,
+                            substrateOutputId,
+                            hasVtBinding,
+                            in vtBinding,
+                            bindDepthTexture: useTerrainDisplacedBary,
+                            bindLegacyAuxOutputs: false);
+                        cmd.DispatchCompute(
+                            m_ResolveCompute,
+                            m_ResolveVisibilityBufferBinTerrainLayerBlendKernel,
+                            m_MaterialBinIndirectArgsBuffer,
+                            (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.TerrainLayerBlendBinIndex));
+                    }
+                    else
+                    {
+                        EnsureBaseBinnedOutputsBound(
+                            cmd,
+                            ref baseBinnedOutputsBound,
+                            visibilityTexture,
+                            substrateOutputId,
+                            useTerrainDisplacedBary,
+                            hasVtBinding,
+                            in vtBinding);
+                        RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.TerrainLayerBlendBinIndex);
+                    }
+                }
+                dispatchedBins++;
+            }
+
+            // Bin 68: Overflow catch-all (ProgramID > MaxDirectProgramBins, non-terrain Invalid, or missing material).
             if (hasOverflowBin)
             {
-                EnsureBaseBinnedOutputsBound(
-                    cmd,
-                    ref baseBinnedOutputsBound,
-                    visibilityTexture,
-                    substrateOutputId,
-                    hasVtBinding,
-                    in vtBinding);
-                RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.OverflowBinIndex);
+                using (new ProfilingScope(cmd, s_BinOverflowSampler))
+                {
+                    EnsureBaseBinnedOutputsBound(
+                        cmd,
+                        ref baseBinnedOutputsBound,
+                        visibilityTexture,
+                        substrateOutputId,
+                        useTerrainDisplacedBary,
+                        hasVtBinding,
+                        in vtBinding);
+                    RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.OverflowBinIndex);
+                }
                 dispatchedBins++;
             }
 
             m_LastRecordedBinnedDispatchCount = dispatchedBins;
+        }
+
+        private void ConfigureResolveComputeDisplacedKeyword(CommandBuffer cmd, bool enabled)
+        {
+            if (m_ResolveCompute == null)
+                return;
+
+            LocalKeywordSpace space = m_ResolveCompute.keywordSpace;
+            if (m_ResolveComputeDisplacedKeywordSpace != space || !m_ResolveComputeDisplacedKeyword.isValid)
+            {
+                m_ResolveComputeDisplacedKeyword = space.FindKeyword(ResolveDisplacedBarycentricsKeywordName);
+                m_ResolveComputeDisplacedKeywordSpace = space;
+            }
+
+            if (m_ResolveComputeDisplacedKeyword.isValid)
+                cmd.SetKeyword(m_ResolveCompute, in m_ResolveComputeDisplacedKeyword, enabled);
         }
 
         private ProfilingSampler GetDynamicSlabSampler(ComputeShader shader)
@@ -1082,6 +1258,7 @@ namespace VividRP.Runtime.RenderPass.Core
             ref bool alreadyBound,
             Texture visibilityTexture,
             RenderTargetIdentifier substrateOutputId,
+            bool bindDepthTexture,
             bool hasVtBinding,
             in VirtualTextureSpaceBinding vtBinding)
         {
@@ -1094,7 +1271,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 visibilityTexture,
                 substrateOutputId,
                 hasVtBinding,
-                in vtBinding);
+                in vtBinding,
+                bindDepthTexture,
+                bindLegacyAuxOutputs: true);
             alreadyBound = true;
         }
 
@@ -1104,7 +1283,9 @@ namespace VividRP.Runtime.RenderPass.Core
             Texture visibilityTexture,
             RenderTargetIdentifier substrateOutputId,
             bool hasVtBinding,
-            in VirtualTextureSpaceBinding vtBinding)
+            in VirtualTextureSpaceBinding vtBinding,
+            bool bindDepthTexture,
+            bool bindLegacyAuxOutputs)
         {
             if (hasVtBinding)
             {
@@ -1116,23 +1297,26 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, VisibilityBufferId, visibilityTexture);
-            if (kernel == m_ResolveVisibilityBufferBinnedKernel)
+            if (bindDepthTexture)
             {
-                bool bindDepth = m_NaniteTessellationEnabled && m_VisibilityDepth?.innerHandle.IsValid() == true;
+                bool hasDepth = m_VisibilityDepth?.innerHandle.IsValid() == true;
                 cmd.SetComputeTextureParam(
                     m_ResolveCompute,
                     kernel,
                     VividGPUDrivenShaderIDs._VisibilityDepthTexture,
-                    bindDepth ? (RenderTargetIdentifier)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
+                    hasDepth ? (RenderTargetIdentifier)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
             }
             cmd.SetComputeBufferParam(m_ResolveCompute, kernel, MaterialBinTileListSRVId, m_MaterialBinTileListBuffer);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer0Id, m_GBuffer0.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer1Id, m_GBuffer1.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer2Id, m_GBuffer2.innerHandle);
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer3Id, m_GBuffer3.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer4Id, m_GBuffer4.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutLayerAux0Id, m_LayerAux0.innerHandle);
-            cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutLayerAux1Id, m_LayerAux1.innerHandle);
+            if (bindLegacyAuxOutputs)
+            {
+                cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutGBuffer4Id, m_GBuffer4.innerHandle);
+                cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutLayerAux0Id, m_LayerAux0.innerHandle);
+                cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutLayerAux1Id, m_LayerAux1.innerHandle);
+            }
             cmd.SetComputeTextureParam(m_ResolveCompute, kernel, OutSubstrateClosureBufferId, substrateOutputId);
         }
 

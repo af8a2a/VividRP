@@ -884,24 +884,35 @@ namespace VividRP.Editor.Tests
                 Assert.That(scene.HasActiveOverflowProgramBin, Is.False);
                 Assert.That(scene.ActiveBinnedDispatchCount, Is.EqualTo(1));
 
-                // StandardSingleSlab (ProgramID == 0) maps to OverflowBinIndex in both C# and HLSL.
+                // StandardSingleSlab (ProgramID == 0) maps to dedicated Program0BinIndex (65) in both C# and HLSL.
                 Assert.That(
                     VividMaterialBinningContract.MapProgramIdToBinIndex((uint)VividMaterialProgramID.StandardSingleSlab, true),
-                    Is.EqualTo(VividMaterialBinningContract.OverflowBinIndex));
+                    Is.EqualTo(VividMaterialBinningContract.Program0BinIndex));
                 scene.MutableMaterialRuntimeHeaders.Add(new VividMaterialRuntimeHeader
                 {
                     ProgramID = VividMaterialProgramID.StandardSingleSlab,
                 });
                 Assert.That(scene.ActiveDirectProgramBinMask, Is.EqualTo(0ul));
-                Assert.That(scene.HasActiveOverflowProgramBin, Is.True);
+                Assert.That(scene.HasActiveProgram0Bin, Is.True);
+                Assert.That(scene.HasActiveOverflowProgramBin, Is.False);
                 Assert.That(scene.ActiveBinnedDispatchCount, Is.EqualTo(2));
 
-                // Terrain materials and out-of-range instance MaterialIndex also keep OverflowBin active.
+                // Terrain materials route to specialized Terrain bins (RVT / LayerBlend) rather than Overflow.
+                scene.ClearMaterials();
+                scene.AddLegacyMaterial(new VividMaterialData
+                {
+                    MaterialFlags = VividMaterialFlags.TerrainRuntimeVirtualTexture,
+                });
+                Assert.That(scene.HasActiveTerrainRvtBin, Is.True);
+                Assert.That(scene.HasActiveTerrainLayerBlendBin, Is.False);
+                Assert.That(scene.HasActiveOverflowProgramBin, Is.False);
+
                 scene.ClearMaterials();
                 scene.MutableTerrainMaterials.Add(default(VividTerrainMaterialData));
-                Assert.That(scene.HasActiveOverflowProgramBin, Is.True);
-                scene.ClearTerrainMaterials();
+                Assert.That(scene.HasActiveTerrainLayerBlendBin, Is.True);
                 Assert.That(scene.HasActiveOverflowProgramBin, Is.False);
+                scene.ClearTerrainMaterials();
+                Assert.That(scene.HasActiveTerrainLayerBlendBin, Is.False);
 
                 scene.AddInstance(
                     new VividInstanceData

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Jobs;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace VividRP.Runtime
@@ -1002,14 +1003,33 @@ namespace VividRP.Runtime
 
             for (int layerIndex = 0; layerIndex < output.Length; layerIndex++)
             {
-                Color32 fallbackColor = layerIndex < desc.StackDesc.LayerCount
+                bool hasLayer = layerIndex < desc.StackDesc.LayerCount;
+                Color32 fallbackColor = hasLayer
                     ? desc.StackDesc.GetLayer(layerIndex).FallbackColor
                     : new Color32(0, 0, 0, 255);
-                output[layerIndex] = new Vector4(
-                    fallbackColor.r / 255f,
-                    fallbackColor.g / 255f,
-                    fallbackColor.b / 255f,
-                    fallbackColor.a / 255f);
+                VTStackDesc stackDesc = desc.StackDesc;
+                bool hardwareSrgb = hasLayer
+                    && stackDesc.GetLayer(layerIndex).SRGB
+                    && GraphicsFormatUtility.IsSRGBFormat(
+                        VTPhysicalPoolDesc.ResolveGroupStorageFormat(
+                            in stackDesc,
+                            stackDesc.GetLayer(layerIndex).PhysicalGroup));
+                if (hardwareSrgb)
+                {
+                    output[layerIndex] = new Vector4(
+                        Mathf.GammaToLinearSpace(fallbackColor.r / 255f),
+                        Mathf.GammaToLinearSpace(fallbackColor.g / 255f),
+                        Mathf.GammaToLinearSpace(fallbackColor.b / 255f),
+                        fallbackColor.a / 255f);
+                }
+                else
+                {
+                    output[layerIndex] = new Vector4(
+                        fallbackColor.r / 255f,
+                        fallbackColor.g / 255f,
+                        fallbackColor.b / 255f,
+                        fallbackColor.a / 255f);
+                }
             }
         }
 

@@ -401,6 +401,7 @@ namespace VividRP.Runtime
                     GraphicsFormat.R_BC4_UNorm => GraphicsFormat.R32G32_UInt,
                     GraphicsFormat.RG_BC5_UNorm => GraphicsFormat.R32G32B32A32_UInt,
                     GraphicsFormat.RGBA_BC7_UNorm => GraphicsFormat.R32G32B32A32_UInt,
+                    GraphicsFormat.RGBA_BC7_SRGB => GraphicsFormat.R32G32B32A32_UInt,
                     _ => throw new InvalidOperationException(
                         $"[VividRP] GPU block compression does not support {storageFormat}."),
                 };

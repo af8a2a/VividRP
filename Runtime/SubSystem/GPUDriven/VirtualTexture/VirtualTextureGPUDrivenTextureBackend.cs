@@ -1835,6 +1835,7 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             GraphicsFormat[] compressedStorageFormats =
             {
+                GraphicsFormat.RGBA_BC7_SRGB,
                 GraphicsFormat.RGBA_BC7_UNorm,
                 GraphicsFormat.RG_BC5_UNorm,
                 GraphicsFormat.R_BC4_UNorm,

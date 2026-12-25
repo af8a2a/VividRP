@@ -85,31 +85,17 @@ namespace VividRP.Runtime
             int maxPhysicalGroup = 0;
             for (int layerIndex = 0; layerIndex < LayerCount; layerIndex++)
             {
-                m_Layers[layerIndex] = VTPhysicalPoolLayerDesc.FromLayer(layers[layerIndex]);
-                if (m_Layers[layerIndex].PhysicalGroup >= VTStackDesc.MaxLayerCount)
+                int physicalGroup = Mathf.Max(0, layers[layerIndex].PhysicalGroup);
+                if (physicalGroup >= VTStackDesc.MaxLayerCount)
                     throw new ArgumentOutOfRangeException(
                         nameof(layers),
                         $"Physical group index must be smaller than {VTStackDesc.MaxLayerCount}.");
 
-                maxPhysicalGroup = Mathf.Max(maxPhysicalGroup, m_Layers[layerIndex].PhysicalGroup);
-                GraphicsFormat groupFormat = m_GroupStorageFormats[m_Layers[layerIndex].PhysicalGroup];
-                if (groupFormat == GraphicsFormat.None)
-                {
-                    m_GroupStorageFormats[m_Layers[layerIndex].PhysicalGroup] = m_Layers[layerIndex].StorageFormat;
-                }
-                else if (groupFormat != m_Layers[layerIndex].StorageFormat)
-                {
-                    throw new ArgumentException(
-                        $"Physical group {m_Layers[layerIndex].PhysicalGroup} mixes layer storage formats. " +
-                        "Use a separate physical group for layers with different formats.",
-                        nameof(layers));
-                }
-
-                m_LayerPhysicalLayerIndices[layerIndex] = m_GroupLayerCounts[m_Layers[layerIndex].PhysicalGroup];
-                m_GroupLayerCounts[m_Layers[layerIndex].PhysicalGroup] += 1;
+                maxPhysicalGroup = Mathf.Max(maxPhysicalGroup, physicalGroup);
+                m_LayerPhysicalLayerIndices[layerIndex] = m_GroupLayerCounts[physicalGroup];
+                m_GroupLayerCounts[physicalGroup] += 1;
             }
 
-            GraphicsFormat = m_Layers[0].StorageFormat;
             PhysicalGroupCount = maxPhysicalGroup + 1;
             for (int groupIndex = 0; groupIndex < PhysicalGroupCount; groupIndex++)
             {
@@ -119,7 +105,16 @@ namespace VividRP.Runtime
                         "Physical group indices must be compact and start at zero.",
                         nameof(layers));
                 }
+
+                m_GroupStorageFormats[groupIndex] = ResolveGroupStorageFormat(layers, groupIndex);
             }
+
+            for (int layerIndex = 0; layerIndex < LayerCount; layerIndex++)
+            {
+                m_Layers[layerIndex] = VTPhysicalPoolLayerDesc.FromLayer(layers[layerIndex]);
+            }
+
+            GraphicsFormat = m_GroupStorageFormats[m_Layers[0].PhysicalGroup];
 
             LayerGroup = BuildLayerGroupKey(m_Layers);
         }
@@ -194,9 +189,75 @@ namespace VividRP.Runtime
 
         internal static GraphicsFormat ResolveStorageFormat(GraphicsFormat graphicsFormat)
         {
-            return GraphicsFormatUtility.IsSRGBFormat(graphicsFormat)
-                ? GraphicsFormatUtility.GetLinearFormat(graphicsFormat)
-                : graphicsFormat;
+            // Keep block-compressed sRGB formats (e.g. RGBA_BC7_SRGB) as hardware sRGB so GPU texture
+            // samplers decode sRGB->Linear before bilinear filtering with zero shader pow() cost.
+            // Uncompressed sRGB formats (e.g. R8G8B8A8_SRGB) remain linear UNorm for UAV LoadStore support.
+            if (GraphicsFormatUtility.IsSRGBFormat(graphicsFormat)
+                && !GraphicsFormatUtility.IsCompressedFormat(graphicsFormat))
+            {
+                return GraphicsFormatUtility.GetLinearFormat(graphicsFormat);
+            }
+
+            return graphicsFormat;
+        }
+
+        internal static GraphicsFormat ResolveGroupStorageFormat(
+            IReadOnlyList<VTLayerDesc> layers,
+            int physicalGroup)
+        {
+            if (layers == null || layers.Count == 0)
+                return GraphicsFormat.None;
+
+            GraphicsFormat baseLinearFormat = GraphicsFormat.None;
+            GraphicsFormat hardwareSrgbFormat = GraphicsFormat.None;
+            bool allCompressedHardwareSrgb = true;
+
+            for (int layerIndex = 0; layerIndex < layers.Count; layerIndex++)
+            {
+                VTLayerDesc layer = layers[layerIndex];
+                if (Mathf.Max(0, layer.PhysicalGroup) != physicalGroup)
+                    continue;
+
+                GraphicsFormat layerLinear = GraphicsFormatUtility.GetLinearFormat(layer.GraphicsFormat);
+                if (baseLinearFormat == GraphicsFormat.None)
+                {
+                    baseLinearFormat = layerLinear;
+                }
+                else if (baseLinearFormat != layerLinear)
+                {
+                    throw new ArgumentException(
+                        $"Physical group {physicalGroup} mixes layer storage formats. " +
+                        "Use a separate physical group for layers with different formats.",
+                        nameof(layers));
+                }
+
+                GraphicsFormat layerStorage = ResolveStorageFormat(layer.GraphicsFormat);
+                if (layer.SRGB && GraphicsFormatUtility.IsSRGBFormat(layerStorage))
+                {
+                    if (hardwareSrgbFormat == GraphicsFormat.None)
+                        hardwareSrgbFormat = layerStorage;
+                    else if (hardwareSrgbFormat != layerStorage)
+                        allCompressedHardwareSrgb = false;
+                }
+                else
+                {
+                    allCompressedHardwareSrgb = false;
+                }
+            }
+
+            if (baseLinearFormat == GraphicsFormat.None)
+                return GraphicsFormat.None;
+
+            return allCompressedHardwareSrgb && hardwareSrgbFormat != GraphicsFormat.None
+                ? hardwareSrgbFormat
+                : baseLinearFormat;
+        }
+
+        internal static GraphicsFormat ResolveGroupStorageFormat(
+            in VTStackDesc stackDesc,
+            int physicalGroup)
+        {
+            return ResolveGroupStorageFormat(stackDesc.Layers, physicalGroup);
         }
 
         public bool Equals(VTPhysicalPoolDesc other)

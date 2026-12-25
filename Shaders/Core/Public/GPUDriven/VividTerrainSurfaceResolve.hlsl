@@ -214,6 +214,307 @@ bool VividTryEvaluateTerrainLayerBlendSurface(
     return true;
 }
 
+#if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+// Ultra-lean single-mip Lod0 Composite Surface VT fallback for specialized Terrain RVT kernels.
+// Uses anisotropic VTComputeRequestedMipLevelGrad (floor) + single VTResolveAddress/feedback
+// while reusing VividSampleTerrainRVTPhysicalAtlasLod0 instead of pulling dual-mip SampleGrad
+// (24 ops), ancestor transition loops, and 14-VGPR VividSurfaceSampleContext into the kernel.
+void VividSampleTerrainCompositeVTFallbackLod0Core(
+    const uint surfaceBindingIndex,
+    const float4 tilingOffset,
+    const float3 albedoColor,
+    const float normalsStrength,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float4 positionCS,
+    out float3 compBaseColor,
+    out float3 compNormalTS,
+    out float4 compMask,
+    out bool hasCompositeNormal,
+    out bool hasCompositeMask)
+{
+    compBaseColor = albedoColor;
+    compNormalTS = float3(0.0f, 0.0f, 1.0f);
+    compMask = 1.0f.xxxx;
+    hasCompositeNormal = false;
+    hasCompositeMask = false;
+
+    const VividSurfaceBindingData surfaceBinding = PullSurfaceBindingData(surfaceBindingIndex);
+    if (surfaceBinding.Flags == 0u)
+        return;
+
+    const float2 uv = terrainUv * tilingOffset.xy + tilingOffset.zw;
+    const float2 uvDdx = terrainUvDdx * tilingOffset.xy;
+    const float2 uvDdy = terrainUvDdy * tilingOffset.xy;
+
+    const float2 virtualUv = VividApplySurfaceBindingUV(surfaceBinding, uv);
+    const float2 bindingScale = VividGetSurfaceBindingUVScale(surfaceBinding);
+    const float requestedMipLevel = VTComputeRequestedMipLevelGrad(
+        uvDdx * bindingScale,
+        uvDdy * bindingScale,
+        VividGetSurfaceVirtualTextureMaxMip(surfaceBinding));
+    const uint reqMip = min((uint)floor(requestedMipLevel), (uint)max(VT_MIP_COUNT - 1, 0));
+
+    const VTResolvedAddress resolved = VTResolveAddress(virtualUv, reqMip);
+#if defined(VIVID_VT_ENABLE_FEEDBACK_RW)
+    UNITY_BRANCH
+    if (_VTFeedbackEnabled != 0 && VTShouldWriteFeedback(positionCS, virtualUv, reqMip))
+    {
+        VTWriteFeedbackRequest(virtualUv, reqMip, resolved.resident);
+        VTWriteResolvedSampleStatusWeighted((uint)max(_VTFeedbackSampleRate, 1), resolved);
+    }
+#endif
+
+    const float2 physicalUv = resolved.valid
+        ? VTComputePageLocalPhysicalUv(virtualUv, resolved.resolvedMip)
+        : 0.0f.xx;
+
+    if (VividSurfaceHasBaseColor(surfaceBinding))
+    {
+        const uint layer0 = VividGetVirtualTextureResourceLayer(surfaceBinding.BaseColorResource);
+        float3 sampledRgb;
+        if (resolved.valid)
+        {
+            const uint g0 = VTGetLayerPhysicalGroup(layer0);
+            const uint g0Count = VTGetPhysicalGroupLayerCount(g0);
+            const uint s0 = resolved.physicalPageId * g0Count + min(VTGetLayerPhysicalLayer(layer0), g0Count - 1u);
+            sampledRgb = VividSampleTerrainRVTPhysicalAtlasLod0(g0, physicalUv, s0).rgb;
+        }
+        else
+        {
+            sampledRgb = VTGetLayerFallback(layer0).rgb;
+        }
+        compBaseColor = VTApplyLayerColorSpace(sampledRgb, layer0) * albedoColor;
+    }
+
+    hasCompositeNormal = VividSurfaceHasNormal(surfaceBinding);
+    if (hasCompositeNormal)
+    {
+        const uint layer1 = VividGetVirtualTextureResourceLayer(surfaceBinding.NormalResource);
+        float4 rawN = float4(0.5f, 0.5f, 1.0f, 0.5f);
+        if (resolved.valid)
+        {
+            const uint g1 = VTGetLayerPhysicalGroup(layer1);
+            const uint g1Count = VTGetPhysicalGroupLayerCount(g1);
+            const uint s1 = resolved.physicalPageId * g1Count + min(VTGetLayerPhysicalLayer(layer1), g1Count - 1u);
+            rawN = VividSampleTerrainRVTPhysicalAtlasLod0(g1, physicalUv, s1);
+        }
+        const float2 nXY = (rawN.rg * 2.0f - 1.0f) * normalsStrength;
+        compNormalTS = float3(nXY, sqrt(saturate(1.0f - dot(nXY, nXY))));
+    }
+
+    hasCompositeMask = VividSurfaceHasMask(surfaceBinding);
+    if (hasCompositeMask)
+    {
+        const uint layer2 = VividGetVirtualTextureResourceLayer(surfaceBinding.MaskResource);
+        if (resolved.valid)
+        {
+            const uint g2 = VTGetLayerPhysicalGroup(layer2);
+            const uint g2Count = VTGetPhysicalGroupLayerCount(g2);
+            const uint s2 = resolved.physicalPageId * g2Count + min(VTGetLayerPhysicalLayer(layer2), g2Count - 1u);
+            compMask = VividSampleTerrainRVTPhysicalAtlasLod0(g2, physicalUv, s2);
+        }
+        else
+        {
+            compMask = VTGetLayerFallback(layer2);
+        }
+    }
+}
+
+void VividSampleTerrainCompositeVTFallbackLod0ByIndex(
+    const uint materialIndex,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float4 positionCS,
+    out float3 compBaseColor,
+    out float3 compNormalTS,
+    out float4 compMask,
+    out bool hasCompositeNormal,
+    out bool hasCompositeMask)
+{
+    VividSampleTerrainCompositeVTFallbackLod0Core(
+        _MaterialData[materialIndex].SurfaceBindingIndex,
+        _MaterialData[materialIndex].TextureTilingOffset,
+        _MaterialData[materialIndex].AlbedoColor.rgb,
+        _MaterialData[materialIndex].NormalsStrength,
+        terrainUv,
+        terrainUvDdx,
+        terrainUvDdy,
+        positionCS,
+        compBaseColor,
+        compNormalTS,
+        compMask,
+        hasCompositeNormal,
+        hasCompositeMask);
+}
+
+// Single-pass zero-VividMaterialData Terrain RVT + optional fused analytic displacement height/grad evaluator.
+bool VividTryEvaluateTerrainRVTSurfaceFused(
+    const uint materialIndex,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float4 positionCS,
+    const bool computeDispGrad,
+    const float dispMipBias,
+    out float3 outBaseColor,
+    out float3 outNormalTS,
+    out float outPerceptualRoughness,
+    out float outMetallic,
+    out float outAmbientOcclusion,
+    out float outHeight,
+    out uint outHasNormal,
+    out uint outReceiveDecals,
+    out float2 outDispGradUV,
+    out bool outHasDispGrad)
+{
+    outBaseColor = 0.0f.xxx;
+    outNormalTS = float3(0.0f, 0.0f, 1.0f);
+    outPerceptualRoughness = _MaterialData[materialIndex].Roughness;
+    outMetallic = _MaterialData[materialIndex].Metallic;
+    outAmbientOcclusion = 1.0f;
+    outHeight = 0.5f;
+    outHasNormal = 0u;
+    outReceiveDecals = 1u;
+    outDispGradUV = 0.0f.xx;
+    outHasDispGrad = false;
+
+    if (_MaterialData[materialIndex].SurfaceBindingIndex >= _SurfaceBindingDataCount)
+        return false;
+
+    const uint matFlags = _MaterialData[materialIndex].MaterialFlags;
+    const uint rvtRecordIndex = _MaterialData[materialIndex].Padding1;
+
+    float3 baseColor = 0.0f.xxx;
+    float3 normalTS = 0.0f.xxx;
+    float4 maskSample = 0.0f.xxxx;
+    float rvtRemainingWeight = 1.0f;
+    float2 dispGradUV = 0.0f.xx;
+    bool sampledTerrainRVT = false;
+    uint receiveDecals = 1u;
+
+    if ((matFlags & VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE) != 0u)
+    {
+        if (rvtRecordIndex < _VividTerrainRVTRecordCount)
+        {
+            const uint recordFlags = _VividTerrainRVTRecords[rvtRecordIndex].Padding0;
+            if ((recordFlags & VIVID_TERRAIN_RVT_RECEIVE_DECALS) == 0u)
+                receiveDecals = 0u;
+        }
+
+        sampledTerrainRVT = VividResolveTerrainRVTFrontToBackFused(
+            rvtRecordIndex,
+            terrainUv,
+            terrainUvDdx,
+            terrainUvDdy,
+            positionCS,
+            computeDispGrad,
+            dispMipBias,
+            baseColor,
+            normalTS,
+            maskSample,
+            rvtRemainingWeight,
+            dispGradUV);
+    }
+
+    bool hasCompositeNormal = false;
+    bool hasCompositeMask = false;
+    UNITY_BRANCH
+    if (rvtRemainingWeight > 1e-4f)
+    {
+        float3 compBaseColor;
+        float3 compNormalTS;
+        float4 compMask;
+        VividSampleTerrainCompositeVTFallbackLod0ByIndex(
+            materialIndex,
+            terrainUv,
+            terrainUvDdx,
+            terrainUvDdy,
+            positionCS,
+            compBaseColor,
+            compNormalTS,
+            compMask,
+            hasCompositeNormal,
+            hasCompositeMask);
+
+        if (sampledTerrainRVT)
+        {
+            baseColor += compBaseColor * rvtRemainingWeight;
+            normalTS += compNormalTS * rvtRemainingWeight;
+            maskSample += compMask * rvtRemainingWeight;
+        }
+        else
+        {
+            baseColor = compBaseColor;
+            normalTS = compNormalTS;
+            maskSample = compMask;
+        }
+    }
+
+    const bool hasNormal = hasCompositeNormal || sampledTerrainRVT;
+    const bool hasMask = hasCompositeMask || sampledTerrainRVT;
+
+    float perceptualRoughness = _MaterialData[materialIndex].Roughness;
+    float metallic = _MaterialData[materialIndex].Metallic;
+    float ambientOcclusion = 1.0f;
+    if (hasMask)
+    {
+        VividSlabMaterialData slabData = (VividSlabMaterialData)0;
+        slabData.MetallicSmoothnessRemap = _MaterialData[materialIndex].MetallicSmoothnessRemap;
+        slabData.AmbientOcclusionRemap = _MaterialData[materialIndex].AmbientOcclusionRemap;
+        slabData.MaskMode = _MaterialData[materialIndex].Padding0;
+        VividApplySlabMaskSample(
+            slabData,
+            maskSample,
+            perceptualRoughness,
+            metallic,
+            ambientOcclusion);
+    }
+
+    outBaseColor = baseColor;
+    outNormalTS = hasNormal ? SafeNormalize(normalTS) : float3(0.0f, 0.0f, 1.0f);
+    outPerceptualRoughness = saturate(perceptualRoughness);
+    outMetallic = saturate(metallic);
+    outAmbientOcclusion = saturate(ambientOcclusion);
+    outHeight = hasMask ? saturate(maskSample.b) : 0.5f;
+    outHasNormal = hasNormal ? 1u : 0u;
+    outReceiveDecals = receiveDecals;
+    outDispGradUV = dispGradUV;
+    outHasDispGrad = sampledTerrainRVT && computeDispGrad;
+    return true;
+}
+
+void VividSampleTerrainCompositeVTFallbackLod0(
+    const VividMaterialData materialData,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float4 positionCS,
+    out float3 compBaseColor,
+    out float3 compNormalTS,
+    out float4 compMask,
+    out bool hasCompositeNormal,
+    out bool hasCompositeMask)
+{
+    VividSampleTerrainCompositeVTFallbackLod0Core(
+        materialData.SurfaceBindingIndex,
+        materialData.TextureTilingOffset,
+        materialData.AlbedoColor.rgb,
+        materialData.NormalsStrength,
+        terrainUv,
+        terrainUvDdx,
+        terrainUvDdy,
+        positionCS,
+        compBaseColor,
+        compNormalTS,
+        compMask,
+        hasCompositeNormal,
+        hasCompositeMask);
+}
+#endif
+
 bool VividTryEvaluateTerrainRVTSurface(
     const VividMaterialData materialData,
     const float2 terrainUv,
@@ -272,6 +573,22 @@ bool VividTryEvaluateTerrainRVTSurface(
     UNITY_BRANCH
     if (rvtRemainingWeight > 1e-4f)
     {
+        float3 compBaseColor;
+        float3 compNormalTS;
+        float4 compMask;
+#if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+        VividSampleTerrainCompositeVTFallbackLod0(
+            materialData,
+            terrainUv,
+            terrainUvDdx,
+            terrainUvDdy,
+            positionCS,
+            compBaseColor,
+            compNormalTS,
+            compMask,
+            hasCompositeNormal,
+            hasCompositeMask);
+#else
         const VividSurfaceBindingData surfaceBinding = PullSurfaceBindingData(materialData.SurfaceBindingIndex);
         const float2 uv = terrainUv * materialData.TextureTilingOffset.xy + materialData.TextureTilingOffset.zw;
         const float2 uvDdx = terrainUvDdx * materialData.TextureTilingOffset.xy;
@@ -283,8 +600,8 @@ bool VividTryEvaluateTerrainRVTSurface(
             uvDdy,
             positionCS);
 
-        const float3 compBaseColor = VividSampleBaseColorGrad(surfaceBinding, sampleContext).rgb * materialData.AlbedoColor.rgb;
-        float3 compNormalTS = float3(0.0f, 0.0f, 1.0f);
+        compBaseColor = VividSampleBaseColorGrad(surfaceBinding, sampleContext).rgb * materialData.AlbedoColor.rgb;
+        compNormalTS = float3(0.0f, 0.0f, 1.0f);
         hasCompositeNormal = VividSurfaceHasNormal(surfaceBinding);
         if (hasCompositeNormal)
         {
@@ -294,9 +611,10 @@ bool VividTryEvaluateTerrainRVTSurface(
         }
 
         hasCompositeMask = VividSurfaceHasMask(surfaceBinding);
-        const float4 compMask = hasCompositeMask
+        compMask = hasCompositeMask
             ? VividSampleMaskGrad(surfaceBinding, sampleContext)
             : 1.0f.xxxx;
+#endif
 
         if (sampledTerrainRVT)
         {
@@ -555,6 +873,81 @@ float VividSampleTerrainHeightLod(
 
 // Reinforces shading normal and crevice AO from the displaced heightfield so 3D
 // Nanite micro-displacement reads clearly under direct lighting even from steep angles.
+#if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+// Low-VGPR displacement shading for specialized Terrain RVT using precomputed fadeWeight
+// and Mikkelsen UV-to-world gradient basis (dispGradU/dispGradV) collapsed before RVT sampling.
+void VividApplyTerrainDisplacementShadingPrecomputed(
+    const uint materialIndex,
+    const float2 terrainUv,
+    const float2 terrainUvDdx,
+    const float2 terrainUvDdy,
+    const float fadeWeight,
+    const float3 dispGradU,
+    const float3 dispGradV,
+    const VividTerrainResolvedSurface terrainSurface,
+    inout float3 normalWS,
+    inout float ambientOcclusion)
+{
+    if (fadeWeight <= 0.0f)
+        return;
+
+    const float4 dispParams = _MaterialData[materialIndex].TerrainDisplacementParams;
+    const float magnitude = max(dispParams.x, 0.0f);
+    if (magnitude <= 1e-5f)
+        return;
+
+    const uint matFlags = _MaterialData[materialIndex].MaterialFlags;
+    const float midLevel = saturate(dispParams.y);
+    const float mipBias = clamp(dispParams.z, 0.0f, 6.0f);
+    const bool invertHeight = (matFlags & VIVIDMATERIALFLAGS_TERRAIN_INVERT_DISPLACEMENT_HEIGHT) != 0u;
+    const float resolvedHeight = terrainSurface.Height;
+
+    if ((matFlags & VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE) != 0u
+        && (matFlags & VIVIDMATERIALFLAGS_TERRAIN) == 0u)
+    {
+        float rawHeight = resolvedHeight;
+        float2 gradTerrainUV = 0.0f.xx;
+        const bool highResC = VividResolveTerrainRVTHeightAndGrad(
+            _MaterialData[materialIndex].Padding1,
+            terrainUv,
+            terrainUvDdx,
+            terrainUvDdy,
+            mipBias,
+            terrainSurface.RVTPageCache,
+            resolvedHeight,
+            rawHeight,
+            gradTerrainUV);
+
+        const float effectiveHeight = invertHeight ? (1.0f - rawHeight) : rawHeight;
+        if (invertHeight)
+            gradTerrainUV = -gradTerrainUV;
+
+        const float creviceRange = max(midLevel, 0.15f);
+        const float creviceT = saturate(effectiveHeight / creviceRange);
+        const float cavityStrength = saturate(magnitude * 3.5f) * 0.38f * fadeWeight;
+        ambientOcclusion *= lerp(1.0f - cavityStrength, 1.0f, creviceT * creviceT);
+
+        if (!highResC)
+            return;
+
+        const float3 surfGrad = dispGradU * gradTerrainUV.x + dispGradV * gradTerrainUV.y;
+        const float gradLen = length(surfGrad);
+        if (gradLen > 0.0f)
+        {
+            const float3 clampedGrad = gradLen > 0.75f ? surfGrad * (0.75f / gradLen) : surfGrad;
+            normalWS = SafeNormalize(normalWS - clampedGrad);
+        }
+        return;
+    }
+
+    const float fallbackHeight = invertHeight ? (1.0f - resolvedHeight) : resolvedHeight;
+    const float creviceRange = max(midLevel, 0.15f);
+    const float creviceT = saturate(fallbackHeight / creviceRange);
+    const float cavityStrength = saturate(magnitude * 3.5f) * 0.38f * fadeWeight;
+    ambientOcclusion *= lerp(1.0f - cavityStrength, 1.0f, creviceT * creviceT);
+}
+#endif
+
 void VividApplyTerrainDisplacementShading(
     const VividMaterialData materialData,
     const float2 terrainUv,

@@ -1381,11 +1381,10 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
     if (!TryLoadVisibilityValue(screenUV, visValue))
         return;
 
-    VividInstanceResolveData instanceData;
-    uint materialIndex;
-    if (!TryPullInstanceResolveDataWithMaterial(visValue.InstanceID, instanceData, materialIndex))
+    if (_VividPrimitiveSceneDirectEnabled == 0u && visValue.InstanceID >= _InstanceDataCount)
         return;
 
+    const uint materialIndex = PullInstanceMaterialIndex(visValue.InstanceID);
     if (materialIndex >= _MaterialRuntimeHeaderCount || materialIndex >= _MaterialDataCount)
         return;
 
@@ -1393,52 +1392,324 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
     if (runtimeHeader.ProgramID != VIVIDMATERIALPROGRAMID_INVALID)
         return;
 
-    const VividMaterialData materialData = PullMaterialData(materialIndex);
+    const uint matFlags = _MaterialData[materialIndex].MaterialFlags;
 #if defined(VIVID_RESOLVE_TERRAIN_RVT)
-    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN) != 0u
-        || (materialData.MaterialFlags & (VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE
-                                          | VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION)) == 0u)
+    if ((matFlags & VIVIDMATERIALFLAGS_TERRAIN) != 0u
+        || (matFlags & (VIVIDMATERIALFLAGS_TERRAIN_RUNTIME_VIRTUAL_TEXTURE
+                        | VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION)) == 0u)
     {
         return;
     }
 #else
-    if ((materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN) == 0u)
+    if ((matFlags & VIVIDMATERIALFLAGS_TERRAIN) == 0u)
         return;
 #endif
 
-    // Geometry decode + barycentrics + interpolated attributes are scoped so vertex, position,
-    // normal, barycentric, and instance transform registers (~60+ VGPRs) die before RVT sampling.
-    const float4 positionCS = float4(float2(pixelCoord) + 0.5f, 0.0f, 1.0f);
+    // Geometry decode + barycentrics + attribute interpolation are tightly scoped so neither
+    // VividMaterialData (~32 floats) nor instanceData (24 floats) / v0..2 (12 floats) / nOS0..2 (9 floats)
+    // remain live across the Newton solve or RVT texture sampling.
     InterpolatedUV visibilityUV;
+#if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+    // Pack geometryNormalWS (3), geometryTangentWS (4), dispFadeWeight (1), and tangent-plane
+    // Mikkelsen basis dispGradTB (4) into 6 uint VGPRs across the RVT sampling loop (vs 14 float VGPRs).
+    uint4 packedGeomNT_Fade = 0u;
+    uint2 packedDispGradTB = 0u;
+#else
     float3 geometryNormalWS;
     float4 geometryTangentWS = 0.0f;
-    float tangentLengthSq;
-#if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
-    const bool isNaniteTess = VividIsTerrainNaniteTessellatedMaterial(materialData);
-    float3 interpPosWS = 0.0f.xxx;
-    float3 interpPosWSDdx = 0.0f.xxx;
-    float3 interpPosWSDdy = 0.0f.xxx;
+    #if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+        const bool isNaniteTess = (matFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u;
+        float3 interpPosWS = 0.0f.xxx;
+        float3 interpPosWSDdx = 0.0f.xxx;
+        float3 interpPosWSDdy = 0.0f.xxx;
+    #endif
 #endif
     {
         const VividDecodedMeshlet meshlet = PullMeshletData(visValue.MeshletID);
+        const uint vertexOffset = meshlet.VertexOffset;
         const uint3 indices = PullIndex3(meshlet, visValue.IndexID);
-        const VividMeshletVertex v0 = _SharedVertexBuffer[meshlet.VertexOffset + indices.x];
-        const VividMeshletVertex v1 = _SharedVertexBuffer[meshlet.VertexOffset + indices.y];
-        const VividMeshletVertex v2 = _SharedVertexBuffer[meshlet.VertexOffset + indices.z];
-
-        const float3 posWS0 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v0));
-        const float3 posWS1 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v1));
-        const float3 posWS2 = TransformPosition(instanceData.ObjectToWorldMatrix, DecodeVividMeshletPosition(v2));
+        const uint packedIdx = indices.x | (indices.y << 8u) | (indices.z << 16u);
 
         float2 pixelNdc = screenUV * 2.0f - 1.0f;
         #ifdef UNITY_UV_STARTS_AT_TOP
         pixelNdc.y *= -1.0f;
         #endif
 
+        float3 posWS0, posWS1, posWS2;
+#if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+        float3 nWS0, nWS1, nWS2;
+        uint cachedTransformIndex = 0u;
+        float tangentHandednessSign = 1.0f;
+        {
+            uint baseRendererListID;
+            uint instanceFlags;
+            if (_VividPrimitiveSceneDirectEnabled != 0u)
+            {
+                if (visValue.InstanceID >= _VividPrimitiveDrawSectionCount)
+                    return;
+                const VividPrimitiveDrawSectionData section = _VividPrimitiveDrawSectionData[visValue.InstanceID];
+                if ((section.Flags & VIVIDPRIMITIVEDRAWSECTIONFLAGS_VALID) == 0u
+                    || section.PrimitiveIndex >= _VividPrimitiveCount
+                    || section.MaterialIndex >= _VividPrimitiveMaterialCount)
+                {
+                    return;
+                }
+                const VividPrimitiveData primitive = _VividPrimitiveData[section.PrimitiveIndex];
+                const VividPrimitiveMaterialData primMat = _VividPrimitiveMaterialData[section.MaterialIndex];
+                if (primitive.Generation != section.PrimitiveGeneration
+                    || primMat.Generation != section.MaterialGeneration
+                    || (primitive.Flags & VIVIDPRIMITIVEFLAGS_VALID) == 0u
+                    || primMat.LegacyMaterialIndex == 0xffffffffu)
+                {
+                    return;
+                }
+                cachedTransformIndex = primitive.TransformIndex;
+                baseRendererListID = (uint)primMat.RendererListID;
+                instanceFlags = ExtractPrimitiveInstanceFlags(primitive.Flags);
+            }
+            else
+            {
+                baseRendererListID = (uint)_MaterialData[materialIndex].RendererListID;
+                instanceFlags = (uint)_InstanceData[visValue.InstanceID].Flags;
+            }
+            const float flipWindingSign = (instanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -1.0f : 1.0f;
+
+            const VividMeshletVertex v0 = _SharedVertexBuffer[vertexOffset + (packedIdx & 0xFFu)];
+            const VividMeshletVertex v1 = _SharedVertexBuffer[vertexOffset + ((packedIdx >> 8u) & 0xFFu)];
+            const VividMeshletVertex v2 = _SharedVertexBuffer[vertexOffset + ((packedIdx >> 16u) & 0xFFu)];
+
+            // Transform positions with o2w first, then release o2w before loading w2o for normals.
+            {
+                const float4x4 o2w = (_VividPrimitiveSceneDirectEnabled != 0u)
+                    ? _VividPrimitiveTransformData[cachedTransformIndex].ObjectToWorldMatrix
+                    : _InstanceData[visValue.InstanceID].ObjectToWorldMatrix;
+                posWS0 = TransformPosition(o2w, DecodeVividMeshletPosition(v0));
+                posWS1 = TransformPosition(o2w, DecodeVividMeshletPosition(v1));
+                posWS2 = TransformPosition(o2w, DecodeVividMeshletPosition(v2));
+            }
+
+            float normalFlipSign = 1.0f;
+            const uint resolvedRendererListID = ResolveRendererListID(
+                baseRendererListID,
+                instanceFlags,
+                VIVIDINSTANCEPASSMASK_MAIN);
+            if ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u)
+            {
+                const float3 autoNormalWS = cross(posWS0 - posWS1, posWS2 - posWS0);
+                float3 viewDirWS = GetViewForwardDir(UNITY_MATRIX_V);
+                if (unity_OrthoParams.w == 0.0f)
+                {
+                    const float3 triCenterWS = (posWS0 + posWS1 + posWS2) * (1.0f / 3.0f);
+                    const float3 camToTriWS = triCenterWS - _WorldSpaceCameraPos;
+                    if (dot(camToTriWS, camToTriWS) > 1e-8f)
+                        viewDirWS = camToTriWS;
+                }
+                normalFlipSign = dot(autoNormalWS, viewDirWS) < 0.0f ? -1.0f : 1.0f;
+            }
+            tangentHandednessSign = flipWindingSign * normalFlipSign;
+
+            {
+                const float4x4 w2o = (_VividPrimitiveSceneDirectEnabled != 0u)
+                    ? _VividPrimitiveTransformData[cachedTransformIndex].WorldToObjectMatrix
+                    : _InstanceData[visValue.InstanceID].WorldToObjectMatrix;
+                // Folding normalFlipSign into nWS0..2 keeps Newton invariant ((-N)*(-d) == N*d)
+                // and drops 1 live VGPR across the solve.
+                nWS0 = TransformInstanceObjectToWorldNormal(DecodeVividMeshletNormal(v0), w2o) * normalFlipSign;
+                nWS1 = TransformInstanceObjectToWorldNormal(DecodeVividMeshletNormal(v1), w2o) * normalFlipSign;
+                nWS2 = TransformInstanceObjectToWorldNormal(DecodeVividMeshletNormal(v2), w2o) * normalFlipSign;
+            }
+        }
+        // o2w/w2o never overlap and are dead before Newton; posWS0..2 die inside Newton.
+
+        float3 solvedPosWS;
+        float3 solvedPosWSDdx;
+        float3 solvedPosWSDdy;
+        VividBarycentricDerivatives barycentric;
+    #if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+        // Bin 67 (TerrainRVTDisplaced) is only routed by BinTiles when _VividResolveUseDisplacedBarycentrics != 0
+        // and the material has Nanite Tessellation enabled; run 1-iter Newton directly without dead else-path bloat.
+        {
+            const float2 visibilityUv = ApplyScaleBias(screenUV, _VisibilityBufferScaleBias);
+            const float rawPixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;
+            const float pixelDepth = clamp(rawPixelDepth, 1e-6f, 1.0f - 1e-6f);
+            const float ndcDxStep = _ResolveOutputSize.z * 2.0f;
+            #ifdef UNITY_UV_STARTS_AT_TOP
+            const float ndcDyStep = -_ResolveOutputSize.w * 2.0f;
+            #else
+            const float ndcDyStep = _ResolveOutputSize.w * 2.0f;
+            #endif
+            barycentric = VividCalculateDisplacedTriangleBarycentrics1Iter(
+                _WorldSpaceCameraPos,
+                _VividResolveInvViewProjMatrix,
+                pixelNdc,
+                pixelDepth,
+                ndcDxStep,
+                ndcDyStep,
+                posWS0,
+                posWS1,
+                posWS2,
+                nWS0,
+                nWS1,
+                nWS2,
+                solvedPosWS,
+                solvedPosWSDdx,
+                solvedPosWSDdy);
+        }
+    #else
+        if (_VividResolveUseDisplacedBarycentrics != 0u && isNaniteTess)
+        {
+            const float2 visibilityUv = ApplyScaleBias(screenUV, _VisibilityBufferScaleBias);
+            const float rawPixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;
+            const float pixelDepth = clamp(rawPixelDepth, 1e-6f, 1.0f - 1e-6f);
+            const float ndcDxStep = _ResolveOutputSize.z * 2.0f;
+            #ifdef UNITY_UV_STARTS_AT_TOP
+            const float ndcDyStep = -_ResolveOutputSize.w * 2.0f;
+            #else
+            const float ndcDyStep = _ResolveOutputSize.w * 2.0f;
+            #endif
+            barycentric = VividCalculateDisplacedTriangleBarycentrics1Iter(
+                _WorldSpaceCameraPos,
+                _VividResolveInvViewProjMatrix,
+                pixelNdc,
+                pixelDepth,
+                ndcDxStep,
+                ndcDyStep,
+                posWS0,
+                posWS1,
+                posWS2,
+                nWS0,
+                nWS1,
+                nWS2,
+                solvedPosWS,
+                solvedPosWSDdx,
+                solvedPosWSDdy);
+        }
+        else
+        {
+            barycentric = CalculateFullBarycentric(
+                TransformWorldToHClip(posWS0),
+                TransformWorldToHClip(posWS1),
+                TransformWorldToHClip(posWS2),
+                pixelNdc,
+                _ResolveOutputSize.zw);
+            const VividBarycentricDerivatives bp = InterpolateWithBarycentric(barycentric, posWS0, posWS1, posWS2);
+            solvedPosWS = bp.lambda;
+            solvedPosWSDdx = bp.ddx;
+            solvedPosWSDdy = bp.ddy;
+        }
+    #endif
+
+        const float3 localGeomNormalWS = SafeNormalize(
+            InterpolateWithBarycentricNoDerivatives(barycentric, nWS0, nWS1, nWS2));
+        float4 localGeomTangentWS = 0.0f;
+
+        // Re-pull hot L1 vertices + single direct O2W load (using cachedTransformIndex) after Newton.
+        {
+            const VividMeshletVertex v0 = _SharedVertexBuffer[vertexOffset + (packedIdx & 0xFFu)];
+            const VividMeshletVertex v1 = _SharedVertexBuffer[vertexOffset + ((packedIdx >> 8u) & 0xFFu)];
+            const VividMeshletVertex v2 = _SharedVertexBuffer[vertexOffset + ((packedIdx >> 16u) & 0xFFu)];
+            visibilityUV = InterpolateUV(barycentric, v0, v1, v2);
+
+            const float4 tangentOS = InterpolateWithBarycentricNoDerivatives(
+                barycentric,
+                DecodeVividMeshletTangent(v0),
+                DecodeVividMeshletTangent(v1),
+                DecodeVividMeshletTangent(v2));
+            const float4x4 o2w = (_VividPrimitiveSceneDirectEnabled != 0u)
+                ? _VividPrimitiveTransformData[cachedTransformIndex].ObjectToWorldMatrix
+                : _InstanceData[visValue.InstanceID].ObjectToWorldMatrix;
+            float3 tangentWS = TransformInstanceObjectToWorldDir(
+                tangentOS.xyz,
+                o2w,
+                false);
+            const float tanLenSq = dot(tangentWS, tangentWS);
+            if (tanLenSq > 1e-8f)
+            {
+                tangentWS *= rsqrt(tanLenSq);
+                localGeomTangentWS = float4(tangentWS, tangentOS.w * tangentHandednessSign);
+            }
+        }
+
+    #if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+        float dispFadeWeight = 0.0f;
+        if ((matFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u)
+        {
+            const float4 dispParams = _MaterialData[materialIndex].TerrainDisplacementParams;
+            const float magnitude = max(dispParams.x, 0.0f);
+            if (magnitude > 1e-5f)
+            {
+                const float fadeDist = dispParams.w;
+                float fw = 1.0f;
+                if (isfinite(fadeDist) && fadeDist > 0.0f)
+                {
+                    const float dist = length(solvedPosWS - _WorldSpaceCameraPos);
+                    if (dist >= fadeDist)
+                    {
+                        fw = 0.0f;
+                    }
+                    else
+                    {
+                        const float fadeStart = fadeDist * 0.85f;
+                        if (dist > fadeStart)
+                        {
+                            const float t = saturate((fadeDist - dist) / max(fadeDist - fadeStart, 1e-4f));
+                            fw = t * t * (3.0f - 2.0f * t);
+                        }
+                    }
+                }
+                dispFadeWeight = fw;
+                if (fw > 0.0f && localGeomTangentWS.w != 0.0f)
+                {
+                    const float uvStepLen = max(length(visibilityUV.ddx), length(visibilityUV.ddy));
+                    const float wsStepLen = max(length(solvedPosWSDdx), length(solvedPosWSDdy));
+                    const float3 rx = cross(solvedPosWSDdy, localGeomNormalWS);
+                    const float3 ry = cross(localGeomNormalWS, solvedPosWSDdx);
+                    const float det = dot(solvedPosWSDdx, rx);
+                    if (uvStepLen > 1e-7f && wsStepLen > 1e-5f && abs(det) > 1e-10f)
+                    {
+                        // Project dispGradU/V onto Gram-Schmidt orthonormal tangent plane (T_ortho, B_ortho)
+                        // and scale x4096 into fp16 normal range so sloped non-orthogonal mesh tangents remain exact.
+                        const float invDetScale = (sign(det) * rcp(max(abs(det), 1e-6f))) * (magnitude * fw * (0.25f * 4096.0f));
+                        const float3 dGU = (rx * visibilityUV.ddx.x + ry * visibilityUV.ddy.x) * invDetScale;
+                        const float3 dGV = (rx * visibilityUV.ddx.y + ry * visibilityUV.ddy.y) * invDetScale;
+                        const float3 tOrtho = SafeNormalize(localGeomTangentWS.xyz - localGeomNormalWS * dot(localGeomTangentWS.xyz, localGeomNormalWS));
+                        const float3 bOrtho = cross(localGeomNormalWS, tOrtho);
+                        packedDispGradTB.x = f32tof16(dot(dGU, tOrtho)) | (f32tof16(dot(dGU, bOrtho)) << 16u);
+                        packedDispGradTB.y = f32tof16(dot(dGV, tOrtho)) | (f32tof16(dot(dGV, bOrtho)) << 16u);
+                    }
+                }
+            }
+        }
+        packedGeomNT_Fade.x = f32tof16(localGeomNormalWS.x) | (f32tof16(localGeomNormalWS.y) << 16u);
+        packedGeomNT_Fade.y = f32tof16(localGeomNormalWS.z) | (f32tof16(localGeomTangentWS.w) << 16u);
+        packedGeomNT_Fade.z = f32tof16(localGeomTangentWS.x) | (f32tof16(localGeomTangentWS.y) << 16u);
+        packedGeomNT_Fade.w = f32tof16(localGeomTangentWS.z) | (f32tof16(dispFadeWeight) << 16u);
+    #else
+        geometryNormalWS = localGeomNormalWS;
+        geometryTangentWS = localGeomTangentWS;
+        if (isNaniteTess)
+        {
+            interpPosWS = solvedPosWS;
+            interpPosWSDdx = solvedPosWSDdx;
+            interpPosWSDdy = solvedPosWSDdy;
+        }
+    #endif
+#else
         float normalFlipSign = 1.0f;
+        VividInstanceResolveData inst;
+        if (!TryPullInstanceResolveData(visValue.InstanceID, inst))
+            return;
+        const VividMeshletVertex v0 = _SharedVertexBuffer[vertexOffset + (packedIdx & 0xFFu)];
+        const VividMeshletVertex v1 = _SharedVertexBuffer[vertexOffset + ((packedIdx >> 8u) & 0xFFu)];
+        const VividMeshletVertex v2 = _SharedVertexBuffer[vertexOffset + ((packedIdx >> 16u) & 0xFFu)];
+
+        posWS0 = TransformPosition(inst.ObjectToWorldMatrix, DecodeVividMeshletPosition(v0));
+        posWS1 = TransformPosition(inst.ObjectToWorldMatrix, DecodeVividMeshletPosition(v1));
+        posWS2 = TransformPosition(inst.ObjectToWorldMatrix, DecodeVividMeshletPosition(v2));
+
         const uint resolvedRendererListID = ResolveRendererListID(
-            instanceData.BaseRendererListID,
-            instanceData.InstanceFlags,
+            inst.BaseRendererListID,
+            inst.InstanceFlags,
             VIVIDINSTANCEPASSMASK_MAIN);
         if ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u)
         {
@@ -1454,69 +1725,7 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
             normalFlipSign = dot(autoNormalWS, viewDirWS) < 0.0f ? -1.0f : 1.0f;
         }
 
-        VividBarycentricDerivatives barycentric;
-#if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
-        const float3 nOS0 = DecodeVividMeshletNormal(v0);
-        const float3 nOS1 = DecodeVividMeshletNormal(v1);
-        const float3 nOS2 = DecodeVividMeshletNormal(v2);
-        const float3 nWS0 = TransformInstanceObjectToWorldNormal(nOS0, instanceData.WorldToObjectMatrix);
-        const float3 nWS1 = TransformInstanceObjectToWorldNormal(nOS1, instanceData.WorldToObjectMatrix);
-        const float3 nWS2 = TransformInstanceObjectToWorldNormal(nOS2, instanceData.WorldToObjectMatrix);
-
-        if (_VividResolveUseDisplacedBarycentrics != 0u && isNaniteTess)
-        {
-            const float2 visibilityUv = ApplyScaleBias(screenUV, _VisibilityBufferScaleBias);
-            const float rawPixelDepth = SAMPLE_TEXTURE2D_LOD(_VisibilityDepthTexture, sampler_PointClamp, visibilityUv, 0).r;
-            const float pixelDepth = clamp(rawPixelDepth, 1e-6f, 1.0f - 1e-6f);
-            const float ndcDxStep = _ResolveOutputSize.z * 2.0f;
-            #ifdef UNITY_UV_STARTS_AT_TOP
-            const float ndcDyStep = -_ResolveOutputSize.w * 2.0f;
-            #else
-            const float ndcDyStep = _ResolveOutputSize.w * 2.0f;
-            #endif
-            const float4 h0 = mul(_VividResolveInvViewProjMatrix, float4(pixelNdc, pixelDepth, 1.0f));
-            const float4 col0 = float4(_VividResolveInvViewProjMatrix[0][0], _VividResolveInvViewProjMatrix[1][0], _VividResolveInvViewProjMatrix[2][0], _VividResolveInvViewProjMatrix[3][0]);
-            const float4 col1 = float4(_VividResolveInvViewProjMatrix[0][1], _VividResolveInvViewProjMatrix[1][1], _VividResolveInvViewProjMatrix[2][1], _VividResolveInvViewProjMatrix[3][1]);
-            const float4 hx = h0 + col0 * ndcDxStep;
-            const float4 hy = h0 + col1 * ndcDyStep;
-            const float3 displacedPixelWS = h0.xyz * (rcp(max(abs(h0.w), 1e-6f)) * (h0.w < 0.0f ? -1.0f : 1.0f));
-            const float3 pixelWS_dx = hx.xyz * (rcp(max(abs(hx.w), 1e-6f)) * (hx.w < 0.0f ? -1.0f : 1.0f));
-            const float3 pixelWS_dy = hy.xyz * (rcp(max(abs(hy.w), 1e-6f)) * (hy.w < 0.0f ? -1.0f : 1.0f));
-            barycentric = VividCalculateDisplacedTriangleBarycentrics(
-                _WorldSpaceCameraPos,
-                displacedPixelWS,
-                pixelWS_dx,
-                pixelWS_dy,
-                posWS0,
-                posWS1,
-                posWS2,
-                nWS0,
-                nWS1,
-                nWS2);
-        }
-        else
-        {
-            barycentric = CalculateFullBarycentric(
-                TransformWorldToHClip(posWS0),
-                TransformWorldToHClip(posWS1),
-                TransformWorldToHClip(posWS2),
-                pixelNdc,
-                _ResolveOutputSize.zw);
-        }
-
-        if (isNaniteTess)
-        {
-            const VividBarycentricDerivatives baryPositionWS = InterpolateWithBarycentric(
-                barycentric,
-                posWS0,
-                posWS1,
-                posWS2);
-            interpPosWS = baryPositionWS.lambda;
-            interpPosWSDdx = baryPositionWS.ddx;
-            interpPosWSDdy = baryPositionWS.ddy;
-        }
-#else
-        barycentric = CalculateFullBarycentric(
+        const VividBarycentricDerivatives barycentric = CalculateFullBarycentric(
             TransformWorldToHClip(posWS0),
             TransformWorldToHClip(posWS1),
             TransformWorldToHClip(posWS2),
@@ -1526,10 +1735,9 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
         const float3 nOS0 = DecodeVividMeshletNormal(v0);
         const float3 nOS1 = DecodeVividMeshletNormal(v1);
         const float3 nOS2 = DecodeVividMeshletNormal(v2);
-        const float3 nWS0 = TransformInstanceObjectToWorldNormal(nOS0, instanceData.WorldToObjectMatrix);
-        const float3 nWS1 = TransformInstanceObjectToWorldNormal(nOS1, instanceData.WorldToObjectMatrix);
-        const float3 nWS2 = TransformInstanceObjectToWorldNormal(nOS2, instanceData.WorldToObjectMatrix);
-#endif
+        const float3 nWS0 = TransformInstanceObjectToWorldNormal(nOS0, inst.WorldToObjectMatrix);
+        const float3 nWS1 = TransformInstanceObjectToWorldNormal(nOS1, inst.WorldToObjectMatrix);
+        const float3 nWS2 = TransformInstanceObjectToWorldNormal(nOS2, inst.WorldToObjectMatrix);
 
         visibilityUV = InterpolateUV(barycentric, v0, v1, v2);
         geometryNormalWS = SafeNormalize(
@@ -1542,21 +1750,149 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
             DecodeVividMeshletTangentWithNormal(v2, nOS2));
         float3 tangentWS = TransformInstanceObjectToWorldDir(
             tangentOS.xyz,
-            instanceData.ObjectToWorldMatrix,
+            inst.ObjectToWorldMatrix,
             false);
-        tangentLengthSq = dot(tangentWS, tangentWS);
-        const float flipWindingSign = (instanceData.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -1.0f : 1.0f;
-        if (tangentLengthSq > 1e-8f)
+        const float tanLenSq = dot(tangentWS, tangentWS);
+        const float flipWindingSign = (inst.InstanceFlags & VIVIDINSTANCEFLAGS_FLIP_WINDING_ORDER) != 0u ? -1.0f : 1.0f;
+        if (tanLenSq > 1e-8f)
         {
-            tangentWS *= rsqrt(tangentLengthSq);
+            tangentWS *= rsqrt(tanLenSq);
             geometryTangentWS = float4(tangentWS, tangentOS.w * flipWindingSign * normalFlipSign);
+        }
+#endif
+    }
+
+#if defined(VIVID_RESOLVE_TERRAIN_RVT) && defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+    float3 surfBaseColor;
+    float3 surfNormalTS;
+    float surfRoughness;
+    float surfMetallic;
+    float surfAO;
+    float surfHeight;
+    uint surfHasNormal;
+    uint surfReceiveDecals;
+    float2 fusedDispGradUV;
+    bool fusedHasDispGrad;
+    #if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+        const bool wantDispGrad = f16tof32(packedGeomNT_Fade.w >> 16u) > 0.0f;
+        const float dispMipBias = clamp(_MaterialData[materialIndex].TerrainDisplacementParams.z, 0.0f, 6.0f);
+    #else
+        const bool wantDispGrad = false;
+        const float dispMipBias = 0.0f;
+    #endif
+    const bool evaluated = VividTryEvaluateTerrainRVTSurfaceFused(
+        materialIndex,
+        visibilityUV.uv,
+        visibilityUV.ddx,
+        visibilityUV.ddy,
+        float4(float2(pixelCoord) + 0.5f, 0.0f, 1.0f),
+        wantDispGrad,
+        dispMipBias,
+        surfBaseColor,
+        surfNormalTS,
+        surfRoughness,
+        surfMetallic,
+        surfAO,
+        surfHeight,
+        surfHasNormal,
+        surfReceiveDecals,
+        fusedDispGradUV,
+        fusedHasDispGrad);
+
+    #if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+    const float3 geometryNormalWS = float3(
+        f16tof32(packedGeomNT_Fade.x),
+        f16tof32(packedGeomNT_Fade.x >> 16u),
+        f16tof32(packedGeomNT_Fade.y));
+    const float4 geometryTangentWS = float4(
+        f16tof32(packedGeomNT_Fade.z),
+        f16tof32(packedGeomNT_Fade.z >> 16u),
+        f16tof32(packedGeomNT_Fade.w),
+        f16tof32(packedGeomNT_Fade.y >> 16u));
+    const float dispFadeWeight = f16tof32(packedGeomNT_Fade.w >> 16u);
+    #endif
+
+    if (!evaluated)
+    {
+        VividSurfaceSummaryData errData = (VividSurfaceSummaryData)0;
+        errData.diffuseAlbedo = float3(1.0f, 0.0f, 1.0f);
+        errData.normalWS = geometryNormalWS;
+        errData.perceptualRoughness = 1.0f;
+        errData.specularF0 = 0.04f.xxx;
+        errData.ambientOcclusion = 1.0f;
+        errData.deferredExportHeader = VividBuildDeferredExportHeader(
+            VIVID_DEFERRED_EXPORT_CLASS_ERROR, false, false, false, false);
+        VividSurfaceSummaryGBufferOutput errPacked = VividPackSurfaceSummaryGBuffer(errData);
+        _OutGBuffer0[pixelCoord] = errPacked.rt0;
+        _OutGBuffer1[pixelCoord] = errPacked.rt1;
+        _OutGBuffer2[pixelCoord] = errPacked.rt2;
+        _OutGBuffer3[pixelCoord] = errPacked.rt3;
+        if (_WriteSubstrateClosureBuffer != 0u)
+            VividWriteSubstrateEmpty(_OutSubstrateClosureBuffer, pixelCoord);
+        return;
+    }
+
+    float3 terrainNormalWS = geometryNormalWS;
+    float3x3 tangentToWorld = (float3x3)0;
+    const bool hasValidTangent = geometryTangentWS.w != 0.0f;
+    if (hasValidTangent)
+    {
+        tangentToWorld = CreateInstanceTangentToWorld(
+            geometryNormalWS,
+            geometryTangentWS.xyz,
+            geometryTangentWS.w);
+        if (surfHasNormal != 0u)
+        {
+            terrainNormalWS = TransformTangentToWorld(
+                surfNormalTS,
+                tangentToWorld,
+                true);
         }
     }
 
+    float terrainAO = surfAO;
+    #if defined(VIVID_RESOLVE_DISPLACED_BARYCENTRICS)
+    if (dispFadeWeight > 0.0f)
+    {
+        const float4 dispParams = _MaterialData[materialIndex].TerrainDisplacementParams;
+        const float magnitude = max(dispParams.x, 0.0f);
+        const float midLevel = saturate(dispParams.y);
+        const bool invertHeight = (_MaterialData[materialIndex].MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_INVERT_DISPLACEMENT_HEIGHT) != 0u;
+        const float effectiveHeight = invertHeight ? (1.0f - surfHeight) : surfHeight;
+        const float creviceRange = max(midLevel, 0.15f);
+        const float creviceT = saturate(effectiveHeight / creviceRange);
+        const float cavityStrength = saturate(magnitude * 3.5f) * 0.38f * dispFadeWeight;
+        terrainAO *= lerp(1.0f - cavityStrength, 1.0f, creviceT * creviceT);
+
+        if (fusedHasDispGrad && hasValidTangent)
+        {
+            const float2 scaledGrad = (invertHeight ? -fusedDispGradUV : fusedDispGradUV) * (1.0f / 4096.0f);
+            const float2 gU = float2(f16tof32(packedDispGradTB.x), f16tof32(packedDispGradTB.x >> 16u));
+            const float2 gV = float2(f16tof32(packedDispGradTB.y), f16tof32(packedDispGradTB.y >> 16u));
+            const float2 gTB = gU * scaledGrad.x + gV * scaledGrad.y;
+            const float3 tOrtho = SafeNormalize(geometryTangentWS.xyz - geometryNormalWS * dot(geometryTangentWS.xyz, geometryNormalWS));
+            const float3 bOrtho = cross(geometryNormalWS, tOrtho);
+            const float3 surfGrad = tOrtho * gTB.x + bOrtho * gTB.y;
+            const float gradLen = length(surfGrad);
+            if (gradLen > 0.0f)
+            {
+                const float3 clampedGrad = gradLen > 0.75f ? surfGrad * (0.75f / gradLen) : surfGrad;
+                terrainNormalWS = SafeNormalize(terrainNormalWS - clampedGrad);
+            }
+        }
+    }
+    #endif
+
+    const float3 clampedBase = saturate(surfBaseColor);
+    const float metalness = saturate(surfMetallic);
+    const float roughness = saturate(surfRoughness);
+    const bool receiveDecals = surfReceiveDecals != 0u;
+#else
+    const float4 positionCS = float4(float2(pixelCoord) + 0.5f, 0.0f, 1.0f);
     VividTerrainResolvedSurface terrainSurface;
 #if defined(VIVID_RESOLVE_TERRAIN_RVT)
     const bool evaluated = VividTryEvaluateTerrainRVTSurface(
-        materialData,
+        PullMaterialData(materialIndex),
         visibilityUV.uv,
         visibilityUV.ddx,
         visibilityUV.ddy,
@@ -1564,7 +1900,7 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
         terrainSurface);
 #else
     const bool evaluated = VividTryEvaluateTerrainLayerBlendSurface(
-        materialData,
+        PullMaterialData(materialIndex),
         visibilityUV.uv,
         visibilityUV.ddx,
         visibilityUV.ddy,
@@ -1592,7 +1928,7 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
     }
 
     float3 terrainNormalWS = geometryNormalWS;
-    if (terrainSurface.HasNormal != 0u && tangentLengthSq > 1e-8f)
+    if (terrainSurface.HasNormal != 0u && geometryTangentWS.w != 0.0f)
     {
         const float3x3 tangentToWorld = CreateInstanceTangentToWorld(
             geometryNormalWS,
@@ -1609,7 +1945,7 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
     if (isNaniteTess)
     {
         VividApplyTerrainDisplacementShading(
-            materialData,
+            PullMaterialData(materialIndex),
             visibilityUV.uv,
             visibilityUV.ddx,
             visibilityUV.ddy,
@@ -1628,12 +1964,13 @@ void ResolveSpecializedTerrain(uint3 groupId, uint3 groupThreadId)
     const float3 clampedBase = saturate(terrainSurface.BaseColor);
     const float metalness = saturate(terrainSurface.Metallic);
     const float roughness = saturate(terrainSurface.PerceptualRoughness);
-    const float specRoughness = max(roughness, VIVID_STANDARD_LIT_MIN_ROUGHNESS);
-    const float specIor = VividSanitizeStandardLitSpecularIor(
-        materialData.SpecularIOR > 0.0f ? materialData.SpecularIOR : 1.5f);
-    const float f0Scalar = (specIor - 1.0f) / (specIor + 1.0f);
-    const float3 cleanEmission = max(materialData.Emission.rgb, 0.0f);
     const bool receiveDecals = terrainSurface.ReceiveDecals != 0u;
+#endif
+    const float specRoughness = max(roughness, VIVID_STANDARD_LIT_MIN_ROUGHNESS);
+    const float rawSpecIor = _MaterialData[materialIndex].SpecularIOR;
+    const float specIor = VividSanitizeStandardLitSpecularIor(rawSpecIor > 0.0f ? rawSpecIor : 1.5f);
+    const float f0Scalar = (specIor - 1.0f) / (specIor + 1.0f);
+    const float3 cleanEmission = max(_MaterialData[materialIndex].Emission.rgb, 0.0f);
 
     VividSurfaceSummaryData surfaceData = (VividSurfaceSummaryData)0;
     surfaceData.normalWS = VividSanitizeSurfaceSummaryNormal(terrainNormalWS);

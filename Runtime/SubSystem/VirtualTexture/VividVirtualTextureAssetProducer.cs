@@ -1072,7 +1072,7 @@ namespace VividRP.Runtime
 
             for (int layerIndex = 0; layerIndex < builtData.LayerCount; layerIndex++)
             {
-                GraphicsFormat storageFormat = GraphicsFormatUtility.GetLinearFormat(builtData.Layers[layerIndex].Format);
+                GraphicsFormat storageFormat = VTPhysicalPoolDesc.ResolveStorageFormat(builtData.Layers[layerIndex].Format);
                 if (!SystemInfo.IsFormatSupported(storageFormat, GraphicsFormatUsage.Sample))
                 {
                     unsupportedReason = $"physical layer {layerIndex} uses unsupported sample format {storageFormat}";

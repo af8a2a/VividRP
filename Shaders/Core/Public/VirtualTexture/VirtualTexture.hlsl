@@ -518,7 +518,10 @@ float3 VTSRGBToLinear(float3 value)
 
 float3 VTApplyLayerColorSpace(float3 value, uint layerIndex)
 {
-    return VTGetLayerSRGB(layerIndex) != 0 ? VTSRGBToLinear(saturate(value)) : value;
+    UNITY_BRANCH
+    if (VTGetLayerSRGB(layerIndex) != 0)
+        return VTSRGBToLinear(saturate(value));
+    return value;
 }
 
 float4 VTSamplePhysicalCacheLayer(float2 virtualUv, VTResolvedAddress resolved, uint layerIndex)

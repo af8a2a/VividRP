@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace VividRP.Runtime
@@ -510,9 +511,19 @@ namespace VividRP.Runtime
 
         private static int GetLayerSRGBFlag(in VTStackDesc stackDesc, int layerIndex)
         {
-            return layerIndex >= 0 && layerIndex < stackDesc.LayerCount && stackDesc.GetLayer(layerIndex).SRGB
-                ? 1
-                : 0;
+            if (layerIndex < 0 || layerIndex >= stackDesc.LayerCount)
+                return 0;
+
+            VTLayerDesc layer = stackDesc.GetLayer(layerIndex);
+            if (!layer.SRGB)
+                return 0;
+
+            // When the layer's physical atlas uses a hardware sRGB format (e.g. RGBA_BC7_SRGB),
+            // the texture unit decodes sRGB->Linear automatically; suppress shader-side VTSRGBToLinear.
+            GraphicsFormat groupStorageFormat = VTPhysicalPoolDesc.ResolveGroupStorageFormat(
+                in stackDesc,
+                layer.PhysicalGroup);
+            return GraphicsFormatUtility.IsSRGBFormat(groupStorageFormat) ? 0 : 1;
         }
 
         private static int GetPhysicalGroupLayerCount(in VTStackDesc stackDesc, int physicalGroup)

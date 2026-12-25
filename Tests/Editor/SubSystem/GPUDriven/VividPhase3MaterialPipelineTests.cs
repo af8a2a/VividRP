@@ -16,16 +16,17 @@ namespace VividRP.Editor.Tests
             Assert.That(VividMaterialBinningContract.MaxDirectProgramBins, Is.EqualTo(64));
             Assert.That(VividMaterialBinningContract.Program0BinIndex, Is.EqualTo(65));
             Assert.That(VividMaterialBinningContract.TerrainRvtBinIndex, Is.EqualTo(66));
-            Assert.That(VividMaterialBinningContract.TerrainLayerBlendBinIndex, Is.EqualTo(67));
-            Assert.That(VividMaterialBinningContract.OverflowBinIndex, Is.EqualTo(68));
-            Assert.That(VividMaterialBinningContract.TotalBinCount, Is.EqualTo(69));
-            Assert.That(VividMaterialBinningContract.TotalIndirectArgsUints, Is.EqualTo(207));
+            Assert.That(VividMaterialBinningContract.TerrainRvtDisplacedBinIndex, Is.EqualTo(67));
+            Assert.That(VividMaterialBinningContract.TerrainLayerBlendBinIndex, Is.EqualTo(68));
+            Assert.That(VividMaterialBinningContract.OverflowBinIndex, Is.EqualTo(69));
+            Assert.That(VividMaterialBinningContract.TotalBinCount, Is.EqualTo(70));
+            Assert.That(VividMaterialBinningContract.TotalIndirectArgsUints, Is.EqualTo(210));
 
-            Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(0u, false), Is.EqualTo(68));
+            Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(0u, false), Is.EqualTo(69));
             Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(0u, true), Is.EqualTo(65));
             Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(1u, true), Is.EqualTo(1));
             Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(64u, true), Is.EqualTo(64));
-            Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(65u, true), Is.EqualTo(68));
+            Assert.That(VividMaterialBinningContract.MapProgramIdToBinIndex(65u, true), Is.EqualTo(69));
 
             Assert.That(
                 VividMaterialBinningContract.MapMaterialToBinIndex(
@@ -38,20 +39,20 @@ namespace VividRP.Editor.Tests
                     (uint)VividMaterialProgramID.Invalid,
                     false,
                     VividMaterialFlags.Terrain),
-                Is.EqualTo(67));
+                Is.EqualTo(68));
             Assert.That(
                 VividMaterialBinningContract.MapMaterialToBinIndex(
                     (uint)VividMaterialProgramID.Invalid,
                     false,
                     VividMaterialFlags.None),
-                Is.EqualTo(68));
+                Is.EqualTo(69));
 
             Assert.That(VividMaterialBinningContract.GetIndirectArgsByteOffset(0), Is.EqualTo(0));
             Assert.That(VividMaterialBinningContract.GetIndirectArgsByteOffset(7), Is.EqualTo(84));
             Assert.That(VividMaterialBinningContract.ComputeTileStride(1920, 1080), Is.EqualTo(240 * 135));
             Assert.That(
                 VividMaterialBinningContract.ComputeTileListElementCount(1920, 1080),
-                Is.EqualTo(69 * 240 * 135));
+                Is.EqualTo(70 * 240 * 135));
         }
 
         [Test]

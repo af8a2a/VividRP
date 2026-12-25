@@ -471,6 +471,7 @@ namespace VividRP.Runtime.GPUDriven
                     + math.countbits(m_ActiveDirectProgramBinMask)
                     + (m_HasActiveProgram0Bin ? 1 : 0)
                     + (m_HasActiveTerrainRvtBin ? 1 : 0)
+                    + (m_HasActiveTerrainRvtBin && HasTerrainNaniteTessellation ? 1 : 0)
                     + (hasTerrainLayerBlend ? 1 : 0)
                     + (hasOverflow ? 1 : 0);
             }
@@ -516,7 +517,8 @@ namespace VividRP.Runtime.GPUDriven
             {
                 m_HasActiveProgram0Bin = true;
             }
-            else if (binIndex == VividMaterialBinningContract.TerrainRvtBinIndex)
+            else if (binIndex == VividMaterialBinningContract.TerrainRvtBinIndex
+                || binIndex == VividMaterialBinningContract.TerrainRvtDisplacedBinIndex)
             {
                 m_HasActiveTerrainRvtBin = true;
             }

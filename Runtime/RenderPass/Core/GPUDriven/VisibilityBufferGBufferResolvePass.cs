@@ -19,6 +19,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly ProfilingSampler s_BinAotSpecializedSampler = new("VBufferResolve.AotSpecialized");
         private static readonly ProfilingSampler s_BinGenericSampler = new("VBufferResolve.GenericBinned");
         private static readonly ProfilingSampler s_BinTerrainRvtSampler = new("VBufferResolve.TerrainRVT");
+        private static readonly ProfilingSampler s_BinTerrainRvtDisplacedSampler = new("VBufferResolve.TerrainRVTDisplaced");
         private static readonly ProfilingSampler s_BinTerrainLayerBlendSampler = new("VBufferResolve.TerrainLayerBlend");
         private static readonly ProfilingSampler s_BinOverflowSampler = new("VBufferResolve.Overflow");
         private static readonly ProfilingSampler s_UnbinnedResolveSampler = new("VBufferResolve.Unbinned");
@@ -907,7 +908,7 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             EnsureMaterialBinningBuffers(m_ResolveWidth, m_ResolveHeight);
 
-            // 1. Reset indirect dispatch args for all 69 bins (Empty + 64 direct ProgramIDs + Program0 + TerrainRVT + TerrainLayerBlend + Overflow)
+            // 1. Reset indirect dispatch args for all 70 bins (Empty + 64 direct ProgramIDs + Program0 + TerrainRVT + TerrainRVTDisplaced + TerrainLayerBlend + Overflow)
             using (new ProfilingScope(cmd, s_ClearBinArgsSampler))
             {
                 cmd.SetComputeBufferParam(
@@ -919,11 +920,16 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.DispatchCompute(m_ResolveCompute, m_ClearMaterialBinningArgsKernel, clearGroups, 1, 1);
             }
 
-            // 2. Classify 8x8 tiles by ProgramID / Terrain kind into compact per-bin tile lists
+            // 2. Classify 8x8 tiles by ProgramID / Terrain kind (and fadeDist depth split for displaced Terrain RVT) into compact per-bin tile lists
             using (new ProfilingScope(cmd, s_BinTilesSampler))
             {
                 cmd.SetComputeIntParam(m_ResolveCompute, MaterialBinTileStrideId, m_MaterialBinTileStride);
                 cmd.SetComputeTextureParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, VisibilityBufferId, visibilityTexture);
+                cmd.SetComputeTextureParam(
+                    m_ResolveCompute,
+                    m_BinVisibilityTilesByProgramKernel,
+                    VividGPUDrivenShaderIDs._VisibilityDepthTexture,
+                    useTerrainDisplacedBary ? (RenderTargetIdentifier)m_VisibilityDepth.innerHandle : Texture2D.blackTexture);
                 cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinTileListId, m_MaterialBinTileListBuffer);
                 cmd.SetComputeBufferParam(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, MaterialBinIndirectArgsId, m_MaterialBinIndirectArgsBuffer);
                 cmd.DispatchCompute(m_ResolveCompute, m_BinVisibilityTilesByProgramKernel, tileCountX, tileCountY, 1);
@@ -1090,13 +1096,16 @@ namespace VividRP.Runtime.RenderPass.Core
                 dispatchedBins++;
             }
 
-            // Bin 66: Specialized Terrain RVT / Composite Terrain kernel (8 UAVs, keyword-specialized displacement).
+            // Bin 66: Specialized Terrain RVT / Composite Terrain kernel (undisplaced / far beyond fadeDist).
+            // Always dispatches with VIVID_RESOLVE_DISPLACED_BARYCENTRICS disabled (zero depth/Newton/4-tap code).
             if (hasTerrainRvtBin)
             {
                 using (new ProfilingScope(cmd, s_BinTerrainRvtSampler))
                 {
                     if (m_ResolveVisibilityBufferBinTerrainRvtKernel >= 0)
                     {
+                        if (useTerrainDisplacedBary)
+                            ConfigureResolveComputeDisplacedKeyword(cmd, false);
                         BindResolveComputeOutputs(
                             cmd,
                             m_ResolveVisibilityBufferBinTerrainRvtKernel,
@@ -1104,7 +1113,7 @@ namespace VividRP.Runtime.RenderPass.Core
                             substrateOutputId,
                             hasVtBinding,
                             in vtBinding,
-                            bindDepthTexture: useTerrainDisplacedBary,
+                            bindDepthTexture: false,
                             bindLegacyAuxOutputs: false);
                         cmd.DispatchCompute(
                             m_ResolveCompute,
@@ -1126,9 +1135,49 @@ namespace VividRP.Runtime.RenderPass.Core
                     }
                 }
                 dispatchedBins++;
+
+                // Bin 67: Specialized Terrain RVT Displaced kernel (near tiles within fadeDist).
+                // Dispatches with VIVID_RESOLVE_DISPLACED_BARYCENTRICS enabled only when Nanite Tessellation is active.
+                if (useTerrainDisplacedBary)
+                {
+                    using (new ProfilingScope(cmd, s_BinTerrainRvtDisplacedSampler))
+                    {
+                        if (m_ResolveVisibilityBufferBinTerrainRvtKernel >= 0)
+                        {
+                            ConfigureResolveComputeDisplacedKeyword(cmd, true);
+                            BindResolveComputeOutputs(
+                                cmd,
+                                m_ResolveVisibilityBufferBinTerrainRvtKernel,
+                                visibilityTexture,
+                                substrateOutputId,
+                                hasVtBinding,
+                                in vtBinding,
+                                bindDepthTexture: true,
+                                bindLegacyAuxOutputs: false);
+                            cmd.DispatchCompute(
+                                m_ResolveCompute,
+                                m_ResolveVisibilityBufferBinTerrainRvtKernel,
+                                m_MaterialBinIndirectArgsBuffer,
+                                (uint)VividMaterialBinningContract.GetIndirectArgsByteOffset(VividMaterialBinningContract.TerrainRvtDisplacedBinIndex));
+                        }
+                        else
+                        {
+                            EnsureBaseBinnedOutputsBound(
+                                cmd,
+                                ref baseBinnedOutputsBound,
+                                visibilityTexture,
+                                substrateOutputId,
+                                useTerrainDisplacedBary,
+                                hasVtBinding,
+                                in vtBinding);
+                            RecordBaseBinnedResolveDispatch(cmd, VividMaterialBinningContract.TerrainRvtDisplacedBinIndex);
+                        }
+                    }
+                    dispatchedBins++;
+                }
             }
 
-            // Bin 67: Specialized Terrain LayerBlend kernel (8 UAVs, keyword-specialized displacement).
+            // Bin 68: Specialized Terrain LayerBlend kernel (8 UAVs, keyword-specialized displacement).
             if (hasTerrainLayerBlendBin)
             {
                 using (new ProfilingScope(cmd, s_BinTerrainLayerBlendSampler))
@@ -1166,7 +1215,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 dispatchedBins++;
             }
 
-            // Bin 68: Overflow catch-all (ProgramID > MaxDirectProgramBins, non-terrain Invalid, or missing material).
+            // Bin 69: Overflow catch-all (ProgramID > MaxDirectProgramBins, non-terrain Invalid, or missing material).
             if (hasOverflowBin)
             {
                 using (new ProfilingScope(cmd, s_BinOverflowSampler))

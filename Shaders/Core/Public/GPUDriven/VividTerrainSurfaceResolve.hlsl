@@ -269,6 +269,7 @@ bool VividTryEvaluateTerrainRVTSurface(
     // Only sample the coarse Composite Surface VT when RVT did not fully cover this pixel.
     bool hasCompositeNormal = false;
     bool hasCompositeMask = false;
+    UNITY_BRANCH
     if (rvtRemainingWeight > 1e-4f)
     {
         const VividSurfaceBindingData surfaceBinding = PullSurfaceBindingData(materialData.SurfaceBindingIndex);
@@ -300,7 +301,7 @@ bool VividTryEvaluateTerrainRVTSurface(
         if (sampledTerrainRVT)
         {
             baseColor += compBaseColor * rvtRemainingWeight;
-            normalTS = SafeNormalize(normalTS + compNormalTS * rvtRemainingWeight);
+            normalTS += compNormalTS * rvtRemainingWeight;
             maskSample += compMask * rvtRemainingWeight;
         }
         else
@@ -309,10 +310,6 @@ bool VividTryEvaluateTerrainRVTSurface(
             normalTS = compNormalTS;
             maskSample = compMask;
         }
-    }
-    else
-    {
-        normalTS = SafeNormalize(normalTS);
     }
 
     const bool hasNormal = hasCompositeNormal || sampledTerrainRVT;

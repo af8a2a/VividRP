@@ -13,22 +13,24 @@ namespace VividRP.Runtime.GPUDriven
         // Bin 0: Empty/Sky clear tiles
         // Bins [1 .. MaxDirectProgramBins]: Direct ProgramID bins (1-indexed; matches dynamic .slab.shader _TargetMaterialBin)
         // Bin 65: Specialized StandardSingleSlab (ProgramID == 0)
-        // Bin 66: Specialized Terrain RVT / Composite Terrain (legacy terrain without layer-blend flag)
-        // Bin 67: Specialized Terrain LayerBlend (legacy terrain with VIVIDMATERIALFLAGS_TERRAIN)
-        // Bin 68: Overflow catch-all for ProgramID > MaxDirectProgramBins or invalid/error pixels
+        // Bin 66: Specialized Terrain RVT / Composite Terrain (undisplaced / far beyond fadeDist)
+        // Bin 67: Specialized Terrain RVT Displaced (near within fadeDist; VIVID_RESOLVE_DISPLACED_BARYCENTRICS enabled)
+        // Bin 68: Specialized Terrain LayerBlend (legacy terrain with VIVIDMATERIALFLAGS_TERRAIN)
+        // Bin 69: Overflow catch-all for ProgramID > MaxDirectProgramBins or invalid/error pixels
         internal const int EmptyBinIndex = 0;
         internal const int FirstDirectProgramBinIndex = 1;
         internal const int MaxDirectProgramBins = 64;
         internal const int Program0BinIndex = FirstDirectProgramBinIndex + MaxDirectProgramBins; // 65
         internal const int TerrainRvtBinIndex = Program0BinIndex + 1; // 66
-        internal const int TerrainLayerBlendBinIndex = TerrainRvtBinIndex + 1; // 67
-        internal const int OverflowBinIndex = TerrainLayerBlendBinIndex + 1; // 68
-        internal const int TotalBinCount = OverflowBinIndex + 1; // 69
+        internal const int TerrainRvtDisplacedBinIndex = TerrainRvtBinIndex + 1; // 67
+        internal const int TerrainLayerBlendBinIndex = TerrainRvtDisplacedBinIndex + 1; // 68
+        internal const int OverflowBinIndex = TerrainLayerBlendBinIndex + 1; // 69
+        internal const int TotalBinCount = OverflowBinIndex + 1; // 70
 
         // Each bin gets 3 uints of DispatchIndirect arguments: (tileCount, 1, 1)
         internal const int IndirectArgsUintsPerBin = 3;
         internal const int IndirectArgsByteStride = IndirectArgsUintsPerBin * sizeof(uint); // 12 bytes
-        internal const int TotalIndirectArgsUints = TotalBinCount * IndirectArgsUintsPerBin; // 207 uints
+        internal const int TotalIndirectArgsUints = TotalBinCount * IndirectArgsUintsPerBin; // 210 uints
 
         internal static int ComputeTileCountX(int width)
         {

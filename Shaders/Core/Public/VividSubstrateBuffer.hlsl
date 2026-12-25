@@ -607,6 +607,57 @@ void VividPackSubstrateOpenPBRCoreWordsPreEncoded(
     word4 = nx | (ny << 16u);
 }
 
+// Branchless single-closure OpenPBR V2 writer for simple slabs without Coat/Fuzz/Aniso/SSS
+// (e.g., Terrain RVT / Terrain LayerBlend). Bit-identical to VividWriteSubstrateOpenPBRV2Single
+// when extension features are zero, eliminating complex-branch code footprint and VGPR pressure.
+void VividWriteSubstrateSimpleSlabPreEncoded(
+    RWTexture2DArray<uint> closureBuffer,
+    uint2 pixelCoord,
+    float baseDiffuseRoughness,
+    float specularRoughness,
+    float baseMetalness,
+    float specularIor,
+    uint headerFlags,
+    float3 preEncodedSrgbBaseColor,
+    float2 preEncodedOctNormal01)
+{
+    VividSubstratePixelHeader header;
+    header.mode = VIVID_SUBSTRATE_MODE_SINGLE_SIMPLE;
+    header.closureCount = 1u;
+    header.topologyOp = VIVID_SUBSTRATE_TOPOLOGY_NONE;
+    header.featureMask = VIVID_SUBSTRATE_FEATURE_OPENPBR_OPAQUE;
+    header.payloadUintCount = VIVID_SUBSTRATE_OPENPBR_CORE_UINT_COUNT;
+    header.flags = headerFlags;
+    header.abiVersion = VIVID_SUBSTRATE_ABI_VERSION;
+
+    const uint word0 =
+        ((VIVID_SUBSTRATE_CLOSURE_TYPE_OPENPBR_SLAB & VIVID_SUBSTRATE_CLOSURE_TYPE_MASK) << VIVID_SUBSTRATE_CLOSURE_TYPE_SHIFT)
+        | ((VIVID_SUBSTRATE_FEATURE_OPENPBR_OPAQUE & VIVID_SUBSTRATE_CLOSURE_FEATURES_MASK) << VIVID_SUBSTRATE_CLOSURE_FEATURES_SHIFT)
+        | (VIVID_SUBSTRATE_CLOSURE_WEIGHT_MASK << VIVID_SUBSTRATE_CLOSURE_WEIGHT_SHIFT)
+        | (VIVID_SUBSTRATE_CLOSURE_BASE_WEIGHT_MASK << VIVID_SUBSTRATE_CLOSURE_BASE_WEIGHT_SHIFT);
+
+    const uint word1 = VividSubstratePackRGBA8(float4(preEncodedSrgbBaseColor, saturate(baseDiffuseRoughness)));
+    const uint word2 = 0xFFFFFFFFu;
+
+    const uint roughnessBits = VividSubstratePackUNorm(specularRoughness, VIVID_SUBSTRATE_ROUGHNESS_MASK);
+    const uint metalnessBits = VividSubstratePackUNorm(baseMetalness, VIVID_SUBSTRATE_METALNESS_MASK);
+    const uint iorBits = VividSubstratePackSpecularIor(specularIor);
+    const uint word3 = (roughnessBits << VIVID_SUBSTRATE_ROUGHNESS_SHIFT)
+        | (metalnessBits << VIVID_SUBSTRATE_METALNESS_SHIFT)
+        | (iorBits << VIVID_SUBSTRATE_IOR_SHIFT);
+
+    const uint nx = VividSubstratePackUNorm(preEncodedOctNormal01.x, 0xFFFFu);
+    const uint ny = VividSubstratePackUNorm(preEncodedOctNormal01.y, 0xFFFFu);
+    const uint word4 = nx | (ny << 16u);
+
+    closureBuffer[uint3(pixelCoord, 0u)] = VividPackSubstratePixelHeader(header);
+    closureBuffer[uint3(pixelCoord, 1u)] = word0;
+    closureBuffer[uint3(pixelCoord, 2u)] = word1;
+    closureBuffer[uint3(pixelCoord, 3u)] = word2;
+    closureBuffer[uint3(pixelCoord, 4u)] = word3;
+    closureBuffer[uint3(pixelCoord, 5u)] = word4;
+}
+
 void VividWriteSubstrateOpenPBRV2Single(
     RWTexture2DArray<uint> closureBuffer,
     uint2 pixelCoord,

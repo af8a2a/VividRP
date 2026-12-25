@@ -1899,6 +1899,24 @@ Shader "VividRP/Material/Water/Ocean"
                 float3 water = lerp(transmitted, sky, reflection) + glint * (sheen * transmittance);
                 return lerp(sand, water, wash.water);
             }
+
+            bool TryDecodeRefractionGBufferNormal(float2 uv, float3 V, out float3 normalWS)
+            {
+                normalWS = 0.0f.xxx;
+                if (_RefractionHasGBuffer1 == 0)
+                    return false;
+                float4 gb1 = _RefractionGBuffer1.SampleLevel(sampler_PointClamp, uv, 0);
+                // Cleared/sky/black fallback is (0,0,0,0); valid encoded normals sit around [0..1] with non-zero payload.
+                if (dot(gb1.xy, gb1.xy) <= 1e-5f && gb1.z <= 1e-4f && gb1.a <= 1e-4f)
+                    return false;
+                float3 n = DecodeVividNormalOct(gb1.xy);
+                if (!all(isfinite(n)) || dot(n, n) < 0.25f)
+                    return false;
+                if (dot(n, V) < -0.25f)
+                    n = -n;
+                normalWS = SafeNormalize(n);
+                return true;
+            }
         ENDHLSL
 
         // =====================================================================
@@ -2010,24 +2028,6 @@ Shader "VividRP/Material/Water/Ocean"
 
                 o.positionCS = TransformWorldToHClip(posWS);
                 return o;
-            }
-
-            bool TryDecodeRefractionGBufferNormal(float2 uv, float3 V, out float3 normalWS)
-            {
-                normalWS = 0.0f.xxx;
-                if (_RefractionHasGBuffer1 == 0)
-                    return false;
-                float4 gb1 = _RefractionGBuffer1.SampleLevel(sampler_PointClamp, uv, 0);
-                // Cleared/sky/black fallback is (0,0,0,0); valid encoded normals sit around [0..1] with non-zero payload.
-                if (dot(gb1.xy, gb1.xy) <= 1e-5f && gb1.z <= 1e-4f && gb1.a <= 1e-4f)
-                    return false;
-                float3 n = DecodeVividNormalOct(gb1.xy);
-                if (!all(isfinite(n)) || dot(n, n) < 0.25f)
-                    return false;
-                if (dot(n, V) < -0.25f)
-                    n = -n;
-                normalWS = SafeNormalize(n);
-                return true;
             }
 
             void SampleRockSurfaceGeometry(
@@ -3831,10 +3831,12 @@ Shader "VividRP/Material/Water/Ocean"
                 float effShoalNormalDamp = _ShoalingNormalDamp * lerp(1.0f, 0.42f, depthAttenBlend);
                 float shoalingSlopeDamp = lerp(1.0f - saturate(effShoalNormalDamp), 1.0f, smoothstep(0.0f, 1.0f, shoalingT));
                 float coastalDamp = lerp(0.28f, 1.0f, shoreFade) * shoalingSlopeDamp;
-                // Breaking against a cliff should not inherit the flat beach normal.
-                coastalDamp = lerp(coastalDamp, 1.0f, coastalShoal.reefContact.x);
+                // Breaking against a cliff should not inherit the flat beach normal,
+                // but fade smoothly away from the rock face so open-cove waves never show a slope contour seam.
+                float cliffNormalKeep = coastalShoal.reefContact.x * (1.0f - smoothstep(1.2f, 4.5f, shoreHorizDist));
+                coastalDamp = lerp(coastalDamp, 1.0f, cliffNormalKeep);
                 float2 totalSlope = (wave.slopeXZ * coastalShoal.openSeaAttenY + capSlope + detailSlope) * coastalDamp
-                                  + coastalShoal.slopeXZ * lerp(0.35f, 1.0f, max(shoreFade, coastalShoal.reefContact.x))
+                                  + coastalShoal.slopeXZ * lerp(0.35f, 1.0f, max(shoreFade, cliffNormalKeep))
                                   + localWakeSlope;
                 float3 N = SafeNormalize(float3(-totalSlope.x, 1.0f, -totalSlope.y));
                 float3 T = SafeNormalize(float3(1.0f, 0.0f, 0.0f) - N * N.x);
@@ -4255,13 +4257,27 @@ Shader "VividRP/Material/Water/Ocean"
                     float3 refractedBg = max(_OpaqueColorPyramid.SampleLevel(sampler_LinearClamp, colorUV, colorMip).rgb, 0.0f.xxx);
 
                     // Match submerged porous rock darkening & saturation smoothly to Pass 1 (VividOceanShoreWetness)
-                    // so submerged boulders stay rich dark wet stone across the waterline instead of jumping pale tan.
+                    // strictly on steep submerged rock faces near the waterline so flat cove seabed & pier sand
+                    // never inherit a 2D JFA contour dark band.
                     float wetRimFloor = saturate(_ShoreWetHeight * 4.0f);
                     float wetFactor = lerp(smoothstep(0.0f, max(_EdgeFadeDepth * 0.5f, 0.01f), verticalDepth), 1.0f, wetRimFloor);
-                    float rockSubmergeScale = lerp(1.18f, 2.08f, smoothstep(0.12f, 0.72f, coastalShoal.reefContact.x));
+                    float nearRockBand = smoothstep(0.12f, 0.72f, coastalShoal.reefContact.x)
+                                       * (1.0f - smoothstep(0.8f, 2.8f, shoreHorizDist))
+                                       * (1.0f - smoothstep(0.8f, 2.8f, refractedDepth));
+                    float submergedRockMask = 0.0f;
+                    [branch]
+                    if (nearRockBand > 1e-3f)
+                    {
+                        float3 bedNormalWS;
+                        if (TryDecodeRefractionGBufferNormal(colorUV, V, bedNormalWS))
+                            submergedRockMask = nearRockBand * smoothstep(0.22f, 0.62f, length(bedNormalWS.xz));
+                        else
+                            submergedRockMask = nearRockBand * (1.0f - smoothstep(0.35f, 1.45f, shoreHorizDist));
+                    }
+                    float rockSubmergeScale = lerp(1.18f, 2.08f, submergedRockMask);
                     float wetDarken = lerp(1.0f, max(1.0f - _WetShoreDarkening * rockSubmergeScale, 0.22f), wetFactor);
                     float subLuma = dot(refractedBg, float3(0.2126f, 0.7152f, 0.0722f));
-                    float subSatBoost = lerp(1.0f, lerp(1.10f, 1.40f, smoothstep(0.12f, 0.72f, coastalShoal.reefContact.x)), wetFactor);
+                    float subSatBoost = lerp(1.0f, lerp(1.10f, 1.40f, submergedRockMask), wetFactor);
                     float3 wetRefractedBg = max(lerp(subLuma.xxx, refractedBg, subSatBoost), 0.0f.xxx) * wetDarken;
 
                     float effectivePath = refractedDepth / max(abs(refractDir.y), 0.22f);

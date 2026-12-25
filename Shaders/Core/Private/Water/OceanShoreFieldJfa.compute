@@ -371,4 +371,20 @@ void SmoothDepthVertCS(uint3 id : SV_DispatchThreadID)
     // within 4m of deep water completely continuous with the surrounding seabed depth.
     float smoothDepth = normDepth * smoothstep(0.0f, 0.008f, totalWeight);
     _ShoreSmoothDepthOut[id.xy] = smoothDepth;
+
+    // Backfill surrounding real seabed depth into _ShoreFieldOut.y for vessel / passive-float
+    // exclusion boxes so hulls, buoys and driftwood never leave a 40m false-depth spike in
+    // _VividOceanShoreFieldMap.y (which otherwise triggers steep-wall darkening & shoaling jumps).
+    int exclCount = clamp((int)round(_ShoreFieldOriginAndStep.w), 0, 8);
+    if (exclCount > 0 && totalWeight > 1e-4f)
+    {
+        float2 worldXZ = _ShoreFieldOriginAndStep.xy + (float2(id.xy) + 0.5f) * _ShoreFieldGrid.w;
+        if (IsInsideVesselExclusion(worldXZ, exclCount))
+        {
+            float4 field = _ShoreFieldOut[id.xy];
+            field.y = normDepth;
+            _ShoreFieldOut[id.xy] = field;
+            _ShoreSmoothDepthOut[id.xy] = normDepth;
+        }
+    }
 }

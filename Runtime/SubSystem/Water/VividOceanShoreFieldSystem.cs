@@ -934,6 +934,7 @@ namespace VividRP.Runtime
 
                     cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthVertKernel, ShoreJfaReadId, readId);
                     cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthVertKernel, ShoreSmoothDepthOutId, s_SmoothDepthRT);
+                    cmd.SetComputeTextureParam(s_JfaCompute, s_SmoothDepthVertKernel, ShoreFieldOutId, s_ShoreFieldRT);
                     cmd.DispatchCompute(s_JfaCompute, s_SmoothDepthVertKernel, groups, groups, 1);
                 }
 

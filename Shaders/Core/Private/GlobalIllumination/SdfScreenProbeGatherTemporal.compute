@@ -558,11 +558,10 @@ bool ReadPixelHistory(uint2 pixel, float3 position, float3 normal, bool openPbr,
     if (previousClip.w <= 0.0 || previousClip.z > previousClip.w || previousClip.z <= 0.0)
         return false;
 
-    float4 packedMotion = _SdfScreenMotion.Load(int3(pixel, 0));
-    if (PixelSetAsNoMotionVectors(packedMotion) || !all(isfinite(packedMotion.xy)))
+    float motionDepth = _SdfScreenObjectMotionDepth.Load(int3(pixel, 0));
+    float2 motion = _SdfScreenMotion.Load(int3(pixel, 0));
+    if (VividIsNoMotionDepth(motionDepth) || !all(isfinite(motion)))
         return false;
-    float2 motion;
-    DecodeMotionVector(packedMotion, motion);
     float2 previousPixel = float2(pixel) + (_SdfScreenJitterDelta - motion) * _SdfDiffuseScreenSize.xy;
     float2 previousUv = (previousPixel + 0.5) * _SdfDiffuseScreenSize.zw;
     if (any(previousUv < 0.0) || any(previousUv >= 1.0))
@@ -571,7 +570,7 @@ bool ReadPixelHistory(uint2 pixel, float3 position, float3 normal, bool openPbr,
     int2 low = int2(floor(previousPixel));
     float2 fraction = frac(previousPixel);
     int2 screenSize = int2(_SdfDiffuseScreenSize.xy);
-    float expectedDepth = VividPreviousDeviceZ(packedMotion, _SdfDiffuseDepth.Load(int3(pixel, 0)), previousClip.z / previousClip.w);
+    float expectedDepth = VividPreviousDeviceZ(motionDepth, _SdfDiffuseDepth.Load(int3(pixel, 0)), previousClip.z / previousClip.w);
     float eyeDepth = dot(float4(position, 1.0), _SdfProbeCameraForward);
     float3 expectedReceiver = ComputeWorldSpacePosition(previousUv, expectedDepth, _SdfScreenPreviousInverseVP);
     float thickness = clamp(0.008 * eyeDepth, 0.025, 0.12);
@@ -1262,15 +1261,13 @@ struct ScreenProbeTemporalHistory
 };
 
 bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 position, float3 normal,
-    float historyExposureScale, float invCurrentPreExposure, float4 packedMotion, bool needRoughSpec,
+    float historyExposureScale, float invCurrentPreExposure, float2 motion, float motionDepth, bool needRoughSpec,
     out ScreenProbeTemporalHistory history)
 {
     history = (ScreenProbeTemporalHistory)0;
-    if (PixelSetAsNoMotionVectors(packedMotion) || !all(isfinite(packedMotion.xy)))
+    if (VividIsNoMotionDepth(motionDepth) || !all(isfinite(motion)))
         return false;
 
-    float2 motion;
-    DecodeMotionVector(packedMotion, motion);
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
     const bool fullSphere = true;
 #else
@@ -1395,7 +1392,7 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
         // <= 0.0104 < 0.015 (minimum lumenDisocclusionThreshold) for every 3D surface normal, skipping both 4x4 matrix
         // multiplies & 16-VGPR plane-stepping completely (including exact 1-tap static pixels when activeCount == 1).
         bool fastDepthAccept = false;
-        if (staticSubpixelOnly && !VividHasObjectVelocity(packedMotion))
+        if (staticSubpixelOnly && !VividHasObjectVelocity(motionDepth))
         {
             if (useGather)
             {
@@ -1433,7 +1430,7 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
             float4 wsDz = float4(_SdfScreenPreviousInverseVP[0][2], _SdfScreenPreviousInverseVP[1][2],
                                  _SdfScreenPreviousInverseVP[2][2], _SdfScreenPreviousInverseVP[3][2]);
 
-            float expectedDepth = VividPreviousDeviceZ(packedMotion, currentDepth, previousClip.z / previousClip.w);
+            float expectedDepth = VividPreviousDeviceZ(motionDepth, currentDepth, previousClip.z / previousClip.w);
             float2 prevDeltaPx = previousPixel - float2(lower);
             float4 hExpected = wsBase + prevDeltaPx.x * wsDx + prevDeltaPx.y * wsDy + expectedDepth * wsDz;
             float3 expectedReceiver = hExpected.xyz * rcp(hExpected.w);
@@ -1730,7 +1727,7 @@ bool ReadScreenProbeTemporalHistory(uint2 pixel, float currentDepth, float3 posi
                              _SdfScreenPreviousInverseVP[2][1], _SdfScreenPreviousInverseVP[3][1]) * (cs01.y - cs00.y);
         float4 wsDz = float4(_SdfScreenPreviousInverseVP[0][2], _SdfScreenPreviousInverseVP[1][2],
                              _SdfScreenPreviousInverseVP[2][2], _SdfScreenPreviousInverseVP[3][2]);
-        float expectedDepth = VividPreviousDeviceZ(packedMotion, currentDepth, previousClip.z / previousClip.w);
+        float expectedDepth = VividPreviousDeviceZ(motionDepth, currentDepth, previousClip.z / previousClip.w);
         float2 prevDeltaPx = previousPixel - float2(lower);
         float4 hExpected = wsBase + prevDeltaPx.x * wsDx + prevDeltaPx.y * wsDy + expectedDepth * wsDz;
         float3 expectedReceiver = hExpected.xyz * rcp(hExpected.w);
@@ -1926,7 +1923,8 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     bool receiver = false;
     float4 preloadedResolved = 0.0f;
     float4 preloadedRoughSpec = 0.0f;
-    float4 preloadedMotion = 0.0f;
+    float2 preloadedMotion = 0.0f;
+    float preloadedMotionDepth = 0.0f;
     bool needRoughSpec = false;
     if (tileHasReceiver)
     {
@@ -1953,7 +1951,10 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
                 if (needRoughSpec)
                     preloadedRoughSpec = _SdfCurrentRoughSpecular.Load(int3(id.xy, 0));
                 if (_SdfDiffuseHasHistory != 0u)
+                {
                     preloadedMotion = _SdfScreenMotion.Load(int3(id.xy, 0));
+                    preloadedMotionDepth = _SdfScreenObjectMotionDepth.Load(int3(id.xy, 0));
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -2041,7 +2042,8 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     }
 #else
     bool needRoughSpec = (_SdfRoughSpecularEnabled != 0u) && (roughness > _SdfRoughSpecMinRoughness);
-    float4 preloadedMotion = (_SdfDiffuseHasHistory != 0u) ? _SdfScreenMotion.Load(int3(id.xy, 0)) : 0.0f;
+    float2 preloadedMotion = (_SdfDiffuseHasHistory != 0u) ? _SdfScreenMotion.Load(int3(id.xy, 0)) : 0.0f;
+    float preloadedMotionDepth = (_SdfDiffuseHasHistory != 0u) ? _SdfScreenObjectMotionDepth.Load(int3(id.xy, 0)) : 0.0f;
     if (kCompactDiffuseFormat != 0u)
     {
         bool unusedValid;
@@ -2075,7 +2077,7 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
     bool bLightingIsValid = hasLighting && (!fullSphere || moving > 0.0);
     bool readHistory = receiver && (fullSphere || hasLighting);
     bool historyRead = readHistory && _SdfDiffuseHasHistory != 0u
-        && ReadScreenProbeTemporalHistory(id.xy, depth, position, normal, historyExposureScale, invCurrentPreExposure, preloadedMotion, needRoughSpec, history);
+        && ReadScreenProbeTemporalHistory(id.xy, depth, position, normal, historyExposureScale, invCurrentPreExposure, preloadedMotion, preloadedMotionDepth, needRoughSpec, history);
     bool historyAccepted = false;
     float fastUpdate = 0.0;
     float ageConfidence = 1.0;
@@ -2400,10 +2402,10 @@ void InspectScreenProbeTemporalHistoryCS(uint3 id : SV_DispatchThreadID)
     float inspectDepth = _SdfDiffuseDepth.Load(int3(pixel, 0));
     bool receiver = LoadReceiver(pixel, position, normal);
     ScreenProbeTemporalHistory history = (ScreenProbeTemporalHistory)0;
-    float4 encodedMotion = _SdfScreenMotion.Load(int3(pixel, 0));
-    bool valid = receiver && ReadScreenProbeTemporalHistory(pixel, inspectDepth, position, normal, 1.0f, 1.0f, encodedMotion, false, history);
+    float2 motion = _SdfScreenMotion.Load(int3(pixel, 0));
+    float motionDepth = _SdfScreenObjectMotionDepth.Load(int3(pixel, 0));
+    bool valid = receiver && ReadScreenProbeTemporalHistory(pixel, inspectDepth, position, normal, 1.0f, 1.0f, motion, motionDepth, false, history);
     float4 clip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
-    float2 motion = VividDecodeMotionUV(encodedMotion);
     float2 previousPixel = float2(pixel) + (_SdfScreenJitterDelta - motion) * _SdfDiffuseScreenSize.xy;
     float eyeDepth = dot(float4(position, 1.0), _SdfProbeCameraForward);
     _SdfPixelHistoryInspection[address] = float4(valid ? 1.0 : 0.0, history.footprint,
@@ -2414,8 +2416,8 @@ void InspectScreenProbeTemporalHistoryCS(uint3 id : SV_DispatchThreadID)
     _SdfPixelHistoryInspection[address + 3u] = float4(position, eyeDepth);
     _SdfPixelHistoryInspection[address + 4u] = float4(normal, _SdfDiffuseDepth.Load(int3(pixel, 0)));
     _SdfPixelHistoryInspection[address + 5u] = float4(previousPixel,
-        VividPreviousDeviceZ(encodedMotion, _SdfDiffuseDepth.Load(int3(pixel, 0)), clip.w != 0.0 ? clip.z / clip.w : 0.0),
-        PixelSetAsNoMotionVectors(encodedMotion) ? 1.0 : 0.0);
+        VividPreviousDeviceZ(motionDepth, _SdfDiffuseDepth.Load(int3(pixel, 0)), clip.w != 0.0 ? clip.z / clip.w : 0.0),
+        VividIsNoMotionDepth(motionDepth) ? 1.0 : 0.0);
 }
 #endif
 

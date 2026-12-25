@@ -447,13 +447,14 @@ void ReflectionTraceScreenTexturesCS(
 
                 float4 PrevClip = mul(_SdfDiffusePreviousVP, float4(HitWorldPos, 1.0f));
                 float3 PrevNdc = PrevClip.w > 0.0f ? PrevClip.xyz / PrevClip.w : float3(2.0f, 2.0f, 0.0f);
-                float4 EncodedVelocity = _SdfScreenMotion.SampleLevel(sampler_PointClamp, HitScreenUV, 0);
+                float HitMotionDepth = _SdfScreenObjectMotionDepth.SampleLevel(sampler_PointClamp, HitScreenUV, 0);
                 float2 PrevUV = PrevNdc.xy * LumenNdcToUvScale() + 0.5f;
-                if (VividHasObjectVelocity(EncodedVelocity))
+                if (VividHasObjectVelocity(HitMotionDepth))
                 {
-                    PrevUV = HitScreenUV - VividDecodeMotionUV(EncodedVelocity) + _SdfScreenJitterDelta;
+                    float2 HitMotionUV = _SdfScreenMotion.SampleLevel(sampler_PointClamp, HitScreenUV, 0);
+                    PrevUV = HitScreenUV - HitMotionUV + _SdfScreenJitterDelta;
                     PrevNdc.xy = (PrevUV - 0.5f) / LumenNdcToUvScale();
-                    PrevNdc.z = HitTileZ - VividDecodeMotionDeviceZ(EncodedVelocity);
+                    PrevNdc.z = HitTileZ * HitMotionDepth;
                 }
 
                 float Vignette = min(LumenComputeHitVignetteFromScreenPos(HitScreenPosition),

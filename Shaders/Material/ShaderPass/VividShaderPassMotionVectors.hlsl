@@ -13,7 +13,7 @@ VividPackedVaryingsMesh Vert(VividAttributesMesh input)
     return PackVividVaryingsMesh(VividVertMesh(input));
 }
 
-float4 Frag(VividPackedVaryingsMesh packedInput) : SV_Target
+VividMotionVectorOutput Frag(VividPackedVaryingsMesh packedInput)
 {
     UNITY_SETUP_INSTANCE_ID(packedInput);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(packedInput);

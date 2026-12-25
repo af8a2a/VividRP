@@ -138,12 +138,14 @@ Shader "Hidden/VividRP/Tests/PerObjectBuffer"
             #pragma instancing_options renderinglayer
             #pragma vertex PerObjectTestVertex
             #pragma fragment PerObjectTestMotionFragment
-            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorEncoding.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
 
-            float4 PerObjectTestMotionFragment(Varyings input) : SV_Target
+            VividMotionVectorOutput PerObjectTestMotionFragment(Varyings input)
             {
-                float2 testUV = PerObjectTestDepthFragment(input).xy;
-                return VividEncodeVelocity(float3(testUV * 2.0, 0.0), 1u);
+                VividMotionVectorOutput output;
+                output.motionUV = PerObjectTestDepthFragment(input).xy;
+                output.objectMotionDepth = 1.0;
+                return output;
             }
             ENDHLSL
         }

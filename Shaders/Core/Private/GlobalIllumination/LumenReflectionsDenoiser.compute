@@ -466,7 +466,8 @@ FLightingHistory GetReflectionLightingHistory(
     float DeviceZ,
     float SceneDepth,
     float ReflectionHitDistance,
-    float4 EncodedVelocity,
+    float2 MotionUV,
+    float MotionDepth,
     bool bFromReflectHit,
     float3 WorldPosition,
     float3 SceneWorldNormal,
@@ -508,10 +509,10 @@ FLightingHistory GetReflectionLightingHistory(
     float ReprojectedDeviceZ = PrevNdc.z;
 
     // Account for dynamic object motion (UE5 LumenPosition.ush lines 75-79)
-    if (VividHasObjectVelocity(EncodedVelocity))
+    if (VividHasObjectVelocity(MotionDepth))
     {
-        float2 DynamicSurfacePrevUV = ScreenUV - VividDecodeMotionUV(EncodedVelocity) + _SdfScreenJitterDelta;
-        float DynamicSurfacePrevZ = DeviceZ - VividDecodeMotionDeviceZ(EncodedVelocity);
+        float2 DynamicSurfacePrevUV = ScreenUV - MotionUV + _SdfScreenJitterDelta;
+        float DynamicSurfacePrevZ = DeviceZ * MotionDepth;
         if (bFromReflectHit)
         {
             float4 RefPrevClip = mul(_SdfDiffusePreviousVP, float4(WorldPosition, 1.0f));
@@ -672,7 +673,10 @@ void LumenReflectionDenoiserTemporalCS(
 #if defined(PERMUTATION_VALID_HISTORY)
         if (IsLightingValid(SpecularLighting))
         {
-            float4 EncodedVelocity = _SdfScreenMotion.Load(int3(ScreenCoord, 0));
+            float MotionDepth = _SdfScreenObjectMotionDepth.Load(int3(ScreenCoord, 0));
+            float2 MotionUV = VividHasObjectVelocity(MotionDepth)
+                ? _SdfScreenMotion.Load(int3(ScreenCoord, 0))
+                : 0.0f;
             float ReflectionHitDistance = _ResolvedReflectionsDepth.Load(int3(ScreenCoord, 0)).x;
             float3 WorldPosition = LumenWorldPositionFromScreenUV(ScreenUV, Material.DeviceZ);
             const float Noise = LumenInterleavedGradientNoise(float2(ScreenCoord), (float)_LumenReflectionStateFrameIndexMod8);
@@ -695,7 +699,7 @@ void LumenReflectionDenoiserTemporalCS(
             {
                 LightingHistory = GetReflectionLightingHistory(
                     ScreenUV, Material.DeviceZ, Material.SceneDepth, ReflectionHitDistance,
-                    EncodedVelocity, true, WorldPosition, Material.WorldNormal, Noise, PrevPreExposureCorrection);
+                    MotionUV, MotionDepth, true, WorldPosition, Material.WorldNormal, Noise, PrevPreExposureCorrection);
 
                 if (!LightingHistory.bValid)
                 {
@@ -707,7 +711,7 @@ void LumenReflectionDenoiserTemporalCS(
             {
                 LightingHistory = GetReflectionLightingHistory(
                     ScreenUV, Material.DeviceZ, Material.SceneDepth, 0.0f,
-                    EncodedVelocity, false, WorldPosition, Material.WorldNormal, Noise, PrevPreExposureCorrection);
+                    MotionUV, MotionDepth, false, WorldPosition, Material.WorldNormal, Noise, PrevPreExposureCorrection);
             }
 
             // Speedup accumulation for full screen mirror reflections (UE5)

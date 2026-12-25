@@ -5,14 +5,23 @@
 #define VIVIDRP_MOTION_VECTOR_NO_MOTION_SENTINEL 0.0
 #define VIVIDRP_MOTION_VECTOR_MICRO_MOVEMENT_THRESHOLD (0.01 * _ScreenSize.zw)
 
-void EncodeMotionVector(float2 motionVector, out float4 outBuffer)
+struct VividMotionVectorOutput
 {
-    outBuffer = VividEncodeVelocity(float3(2.0 * motionVector, 0.0), 0u);
+    float2 motionUV : SV_Target0;
+    float objectMotionDepth : SV_Target1;
+};
+
+void EncodeMotionVector(float2 motionVector, out float2 outBuffer)
+{
+    outBuffer = motionVector;
 }
 
-float4 EncodeNoMotionVector()
+VividMotionVectorOutput EncodeNoMotionVector()
 {
-    return 0.0;
+    VividMotionVectorOutput output;
+    output.motionUV = float2(0.0, 0.0);
+    output.objectMotionDepth = VIVIDRP_OBJECT_MOTION_DEPTH_NO_MOTION;
+    return output;
 }
 
 bool ForceNoMotionVector()
@@ -57,28 +66,44 @@ float2 CalcCameraNdcMotionVectorFromCsPositions(float4 positionCS, float4 previo
     return CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS, 1.0);
 }
 
-float4 EncodeMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+float2 EncodeMotionUVFromCsPositions(float4 positionCS, float4 previousPositionCS)
 {
-    if (ForceNoMotionVector())
-        return EncodeNoMotionVector();
+    if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
+        return float2(0.0, 0.0);
 
-    if (positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
-        return EncodeNoMotionVector();
-    float2 motionUV = CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
-    float deltaZ = positionCS.z / positionCS.w - previousPositionCS.z / previousPositionCS.w;
-    return VividEncodeVelocity(float3(motionUV * 2.0, deltaZ), 1u);
+    return CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
 }
 
-float4 EncodeCameraMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+float2 EncodeCameraMotionUVFromCsPositions(float4 positionCS, float4 previousPositionCS)
 {
-    if (ForceNoMotionVector())
+    if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
+        return float2(0.0, 0.0);
+
+    return CalcCameraNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+}
+
+VividMotionVectorOutput EncodeMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+{
+    if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
         return EncodeNoMotionVector();
 
-    if (positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
+    VividMotionVectorOutput output;
+    output.motionUV = CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+    output.objectMotionDepth = VividEncodeObjectMotionDepthRatio(
+        positionCS.z * rcp(positionCS.w),
+        previousPositionCS.z * rcp(previousPositionCS.w));
+    return output;
+}
+
+VividMotionVectorOutput EncodeCameraMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+{
+    if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
         return EncodeNoMotionVector();
-    float2 motionUV = CalcCameraNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
-    float deltaZ = positionCS.z / positionCS.w - previousPositionCS.z / previousPositionCS.w;
-    return VividEncodeVelocity(float3(motionUV * 2.0, deltaZ), 0u);
+
+    VividMotionVectorOutput output;
+    output.motionUV = CalcCameraNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+    output.objectMotionDepth = VIVIDRP_OBJECT_MOTION_DEPTH_NONE;
+    return output;
 }
 
 #endif

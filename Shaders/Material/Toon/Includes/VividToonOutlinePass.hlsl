@@ -237,7 +237,7 @@ VividToonOutlineVaryings VertToonOutline(VividToonOutlineAttributes input)
 struct VividToonOutlineFragOutput
 {
     float4 color        : SV_Target0;
-    float4 motionVector : SV_Target1;
+    float2 motionVector : SV_Target1;
 };
 
 VividToonOutlineFragOutput FragToonOutline(VividToonOutlineVaryings input)
@@ -287,8 +287,8 @@ float4 FragToonOutline(VividToonOutlineVaryings input) : SV_Target0
     VividToonOutlineFragOutput fragOut;
     fragOut.color = float4(preExposed, 1.0f);
     fragOut.motionVector = input.objectMoved > 0.0f
-        ? EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter)
-        : EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+        ? EncodeMotionUVFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter)
+        : EncodeCameraMotionUVFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
     return fragOut;
 #else
     return float4(preExposed, 1.0f);

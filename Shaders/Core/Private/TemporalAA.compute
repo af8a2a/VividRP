@@ -10,7 +10,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/AutoExposure.hlsl"
 
 Texture2D<float4> _InputColor;
-Texture2D<float4> _MotionVectors;
+Texture2D<float2> _MotionVectors;
 Texture2D<float> _DepthTexture;
 Texture2D<float4> _HistoryColor;
 
@@ -129,8 +129,7 @@ void TemporalAA(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
-    float2 motionVector;
-    DecodeMotionVector(_MotionVectors[closestCoord], motionVector);
+    float2 motionVector = _MotionVectors[closestCoord];
     // _Jitter stores unflipped camera projection offsets (m03, m13), where +Y already matches RT +V after GPU Y-flip.
     float2 jitterDelta = (_Jitter.zw - _Jitter.xy) * 0.5;
     float2 historyUV = uv - motionVector + jitterDelta;

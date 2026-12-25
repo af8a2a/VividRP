@@ -91,11 +91,10 @@ bool GetDirectionalHistoryUV(uint2 tile, float3 position, out float2 uv)
         uint2 pixel;
         if (LoadProbeReceiverPixel(tile, uint2(_SdfDiffuseScreenSize.xy), pixel))
         {
-            float4 packed = _SdfScreenMotion.Load(int3(pixel, 0));
-            if (!PixelSetAsNoMotionVectors(packed) && all(isfinite(packed.xy)))
+            float motionDepth = _SdfScreenObjectMotionDepth.Load(int3(pixel, 0));
+            float2 motion = _SdfScreenMotion.Load(int3(pixel, 0));
+            if (!VividIsNoMotionDepth(motionDepth) && all(isfinite(motion)))
             {
-                float2 motion;
-                DecodeMotionVector(packed, motion);
                 uv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw + _SdfScreenJitterDelta - motion;
                 return all(uv >= 0.0) && all(uv < 1.0);
             }

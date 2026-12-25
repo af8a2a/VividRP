@@ -169,7 +169,7 @@ float4 FragSceneSelection(Varyings input) : SV_Target
     return float4(_ObjectId, _PassValue, 1.0, 1.0);
 }
 
-float4 FragMotionVectors(Varyings input) : SV_Target
+VividMotionVectorOutput FragMotionVectors(Varyings input)
 {
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
@@ -178,11 +178,15 @@ float4 FragMotionVectors(Varyings input) : SV_Target
     float4 color = SampleParticleLitAlbedo(input.uv) * input.instanceColor;
     ApplyParticleLitAlphaClip(color.a);
     if (input.motionMode > 1.5)
-        return 0.0;
+        return EncodeNoMotionVector();
 
-    return EncodeMotionVectorFromCsPositions(
-        input.positionCSNoJitter,
-        input.previousPositionCSNoJitter);
+    return input.motionMode > 0.5
+        ? EncodeMotionVectorFromCsPositions(
+            input.positionCSNoJitter,
+            input.previousPositionCSNoJitter)
+        : EncodeCameraMotionVectorFromCsPositions(
+            input.positionCSNoJitter,
+            input.previousPositionCSNoJitter);
 }
 
 #endif // VIVIDRP_PARTICLE_LIT_PASS_INCLUDED

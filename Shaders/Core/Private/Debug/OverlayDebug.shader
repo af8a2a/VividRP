@@ -159,9 +159,7 @@ Shader "Hidden/VividRP/OverlayDebug"
 
             float2 SampleMotionVectors(float2 overlayUv)
             {
-                float2 motionVectorNdc;
-                DecodeMotionVector(SampleDebugTextureRawPoint(saturate(overlayUv)), motionVectorNdc);
-                return motionVectorNdc;
+                return SampleDebugTextureRawPoint(saturate(overlayUv)).xy;
             }
 
             float DistanceToLine(float2 p, float2 start, float2 end)

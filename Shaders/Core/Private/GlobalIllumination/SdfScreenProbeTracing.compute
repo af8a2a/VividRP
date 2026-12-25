@@ -141,17 +141,17 @@ static const uint ScreenMovingBit = 0x10000000u;
 
 float ScreenObjectSpeed(uint2 pixel, float3 position)
 {
-    float4 packed = _SdfScreenMotion.Load(int3(pixel, 0));
-    if (PixelSetAsNoMotionVectors(packed) || !all(isfinite(packed.xy))
-        || (!VividHasLegacyMotionUV(packed) && !VividHasObjectVelocity(packed)))
+    float motionDepth = _SdfScreenObjectMotionDepth.Load(int3(pixel, 0));
+    if (!VividHasObjectVelocity(motionDepth))
+        return 0.0;
+    float2 motion = _SdfScreenMotion.Load(int3(pixel, 0));
+    if (!all(isfinite(motion)))
         return 0.0;
     float4 clip = mul(_SdfDiffusePreviousVP, float4(position, 1.0));
     if (clip.w <= 0.0)
         return 0.0;
-    float2 motion;
-    DecodeMotionVector(packed, motion);
     float2 uv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw - motion + _SdfScreenJitterDelta;
-    float depth = VividPreviousDeviceZ(packed, _SdfDiffuseDepth.Load(int3(pixel, 0)), clip.z / clip.w);
+    float depth = VividPreviousDeviceZ(motionDepth, _SdfDiffuseDepth.Load(int3(pixel, 0)), clip.z / clip.w);
     return length(ComputeWorldSpacePosition(uv, depth, _SdfScreenPreviousInverseVP) - position);
 }
 
@@ -2123,14 +2123,15 @@ void TraceLumenScreenRays(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadI
         // prevUV / prevNdc.z match _SdfScreenPreviousGeometry and _SdfScreenPreviousRadiance without jitter mismatch.
         float4 prevClip = mul(_SdfDiffusePreviousVP, float4(hitPosition, 1.0));
         float3 prevNdc = prevClip.w > 0.0 ? prevClip.xyz / prevClip.w : float3(2.0, 2.0, 0.0);
-        float4 encoded = _SdfScreenMotion.SampleLevel(sampler_PointClamp, hitUVz.xy, 0);
-        bool hitHasObjectVelocity = VividHasObjectVelocity(encoded);
+        float hitMotionDepth = _SdfScreenObjectMotionDepth.SampleLevel(sampler_PointClamp, hitUVz.xy, 0);
+        bool hitHasObjectVelocity = VividHasObjectVelocity(hitMotionDepth);
         float2 prevUV = prevNdc.xy * ScreenNdcToUvScale() + 0.5;
         if (hitHasObjectVelocity)
         {
-            prevUV = hitUVz.xy - VividDecodeMotionUV(encoded) + _SdfScreenJitterDelta;
+            float2 hitMotion = _SdfScreenMotion.SampleLevel(sampler_PointClamp, hitUVz.xy, 0);
+            prevUV = hitUVz.xy - hitMotion + _SdfScreenJitterDelta;
             prevNdc.xy = (prevUV - 0.5) / ScreenNdcToUvScale();
-            prevNdc.z = hitUVz.z - VividDecodeMotionDeviceZ(encoded);
+            prevNdc.z = hitUVz.z * hitMotionDepth;
         }
         float vignette = min(HitVignette(ndc), HitVignette(prevNdc.xy));
         float2 noiseUV = texelCoord + 0.5f + (_SdfDiffuseFrame & 63u) * (float2(47, 17) * 0.695f);

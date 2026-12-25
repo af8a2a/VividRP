@@ -12,7 +12,7 @@
 Texture2D<float2> _DilatedMotion;
 Texture2D<float> _DilatedDepth;
 Texture2D<float> _DepthError;
-Texture2D<float4> _InputMotionVectors;
+Texture2D<float2> _InputMotionVectors;
 Texture2D<float2> _ReprojectionValidity;
 RWTexture2D<uint> _PreviousClosestOccluder;
 RWTexture2D<float2> _OutputReprojectionValidity;
@@ -210,7 +210,7 @@ void CSResolveOcclusion(uint3 id : SV_DispatchThreadID)
     int2 p=id.xy, size=int2(_RenderSize.xy);
     if (any(p >= size)) return;
     float2 motion = _DilatedMotion[p], pixelMotion=motion*_RenderSize.xy;
-    float2 originalMotion; DecodeMotionVector(_InputMotionVectors[p], originalMotion);
+    float2 originalMotion = _InputMotionVectors[p];
     float preliminary = saturate(1.1 - 1.1 * dot(abs((motion-originalMotion)*_RenderSize.xy), 1.0.xx));
     float edge = 1.0;
     // UE's plus-neighborhood velocity overlap, independent of wave layout.

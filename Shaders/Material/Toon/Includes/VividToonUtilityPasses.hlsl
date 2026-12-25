@@ -92,7 +92,7 @@ VividToonMotionVaryings VertToonMotionVectors(VividToonMotionAttributes input)
     return output;
 }
 
-float4 FragToonMotionVectors(VividToonMotionVaryings input) : SV_Target
+VividMotionVectorOutput FragToonMotionVectors(VividToonMotionVaryings input)
 {
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);

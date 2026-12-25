@@ -2,20 +2,23 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
-using UnityEngine.Rendering.RenderGraphModule.Util;
 using UnityEngine.Serialization;
+using VividRP.Runtime.GPUDriven;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    [FrameResourceSlot(FrameResourceSlots.ObjectMotionDepthName, AccessFlags.Write)]
     public class MotionVectorPass : RasterPass, IRenderGraphPreparePass
     {
-        internal const GraphicsFormat MotionVectorFormat = GraphicsFormat.R16G16B16A16_UNorm;
+        internal const GraphicsFormat MotionVectorFormat = GraphicsFormat.R16G16_SFloat;
+        internal const GraphicsFormat ObjectMotionDepthFormat = GraphicsFormat.R16_SFloat;
         internal const string CameraMotionVectorsShaderName = "Hidden/VividRP/CameraMotionVectors";
         internal const string ObjectMotionVectorFallbackShaderName = "Hidden/VividRP/ObjectMotionVectorFallback";
         internal const string MotionVectorsShaderTagName = "MotionVectors";
         internal const string ObjectMotionVectorFallbackShaderTagName = "ObjectMotionVectorFallback";
         internal const int ObjectMotionVectorStencilBit = 1 << 5;
         private const int CameraMotionVectorsPassIndex = 0;
+        private const int CameraAndMeshletMotionVectorsPassIndex = 1;
 
         private static readonly string[] s_FallbackShaderTagNames =
         {
@@ -47,33 +50,24 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Name = "MotionVectors", Access = AccessFlags.Write, AttachmentIndex = 0)]
         private RenderGraphTexture m_MotionVectorTexture;
 
+        [RenderGraphResource(
+            Name = "ObjectMotionDepth",
+            Access = AccessFlags.Write,
+            AttachmentIndex = 1,
+            BindingMode = RenderGraphResourceBindingMode.PassOwnedOverrideable)]
+        private RenderGraphTexture m_ObjectMotionDepthTexture;
+
+        internal RenderGraphTexture ObjectMotionDepthTexture => m_ObjectMotionDepthTexture;
+
         private static readonly int MotionVisibilityId = Shader.PropertyToID("_MotionVisibility");
         private Material m_CameraMotionMaterial;
-        private Material m_MeshletMotionMaterial;
         private readonly MaterialPropertyBlock m_CameraInputs = new();
         private TextureHandle m_Visibility;
+        private bool m_UseMeshletMotion;
         private Material m_ObjectMotionVectorFallbackMaterial;
         private Camera m_Camera;
         private readonly string[] m_MotionVectorShaderTagNames;
         private readonly string[] m_FallbackShaderTagNames;
-
-        internal static Material CreateMotionDecodeMaterial()
-        {
-            var shader = PipelineResourceManager.Get<VividRPCoreResources>()?.CameraMotionVectorsShader;
-            return CoreUtils.CreateEngineMaterial(shader != null ? shader : Shader.Find(CameraMotionVectorsShaderName));
-        }
-
-        internal static TextureHandle DecodeMotionUV(RenderGraph graph, TextureHandle source, Material material)
-        {
-            var descriptor = graph.GetTextureDesc(source);
-            if (descriptor.format != MotionVectorFormat)
-                return source;
-            descriptor.format = GraphicsFormat.R16G16_SFloat;
-            descriptor.name = "Decoded Motion UV";
-            var output = graph.CreateTexture(descriptor);
-            graph.AddBlitPass(new RenderGraphUtils.BlitMaterialParameters(source, output, material, 1), descriptor.name);
-            return output;
-        }
 
         public MotionVectorPass()
         {
@@ -107,6 +101,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_MotionVectorTexture = RenderGraphTexture.CreateColorTarget("MotionVectors", MotionVectorPass.MotionVectorFormat);
             m_MotionVectorTexture.desc.ClearBuffer = true;
             m_MotionVectorTexture.desc.ClearColor = Color.clear;
+            m_ObjectMotionDepthTexture = RenderGraphTexture.CreateColorTarget("ObjectMotionDepth", MotionVectorPass.ObjectMotionDepthFormat);
+            m_ObjectMotionDepthTexture.desc.ClearBuffer = true;
+            m_ObjectMotionDepthTexture.desc.ClearColor = Color.clear;
         }
 
         public override void Create()
@@ -129,14 +126,25 @@ namespace VividRP.Runtime.RenderPass.Core
         public void PrepareRenderGraph(ContextContainer frameData)
         {
             m_Visibility = default;
+            m_UseMeshletMotion = false;
             if (!frameData.Contains<VividSdfReceiverFrameData>())
                 return;
             var receiver = frameData.Get<VividSdfReceiverFrameData>();
             if (!ReferenceEquals(receiver.Depth, m_CameraDepthStencilTexture) || receiver.Visibility == null)
                 return;
+
+            var primitiveScene = VividGPUDrivenSystem.HasInstance
+                ? VividGPUDrivenSystem.instance.PrimitiveScene
+                : null;
+            if (primitiveScene != null && !primitiveScene.HasMeshletMotionThisFrame)
+                return;
+
             m_Visibility = receiver.Visibility.innerHandle;
             if (m_Visibility.IsValid())
+            {
                 PassRecorder.RegisterImportedTextureForPass(this, m_Visibility, AccessFlags.Read);
+                m_UseMeshletMotion = true;
+            }
         }
 
         public override void Record(RasterPassContext context)
@@ -145,7 +153,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             if (!m_CameraDepthStencilTexture.innerHandle.IsValid()
-                || !m_MotionVectorTexture.innerHandle.IsValid())
+                || !m_MotionVectorTexture.innerHandle.IsValid()
+                || !m_ObjectMotionDepthTexture.innerHandle.IsValid())
             {
                 return;
             }
@@ -168,14 +177,13 @@ namespace VividRP.Runtime.RenderPass.Core
 
                 m_CameraInputs.Clear();
                 m_CameraInputs.SetTexture(CameraDepthTextureId, cameraDepthTexture.innerHandle);
-                bool hasVisibility = m_Visibility.IsValid();
-                if (hasVisibility)
+                bool useMeshletPass = m_UseMeshletMotion && m_Visibility.IsValid();
+                if (useMeshletPass)
                     m_CameraInputs.SetTexture(MotionVisibilityId, m_Visibility);
-                var material = hasVisibility ? m_MeshletMotionMaterial : m_CameraMotionMaterial;
                 context.cmd.DrawProcedural(
                     Matrix4x4.identity,
-                    material,
-                    CameraMotionVectorsPassIndex,
+                    m_CameraMotionMaterial,
+                    useMeshletPass ? CameraAndMeshletMotionVectorsPassIndex : CameraMotionVectorsPassIndex,
                     MeshTopology.Triangles,
                     3,
                     1,
@@ -187,8 +195,6 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             if (m_CameraMotionMaterial != null)
             {
-                CoreUtils.Destroy(m_MeshletMotionMaterial);
-                m_MeshletMotionMaterial = null;
                 CoreUtils.Destroy(m_CameraMotionMaterial);
                 m_CameraMotionMaterial = null;
             }
@@ -215,10 +221,6 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_CameraMotionMaterial = CoreUtils.CreateEngineMaterial(cameraShader);
                     m_CameraMotionMaterial.SetInt(StencilRefId, ObjectMotionVectorStencilBit);
                     m_CameraMotionMaterial.SetInt(StencilMaskId, ObjectMotionVectorStencilBit);
-                    m_MeshletMotionMaterial = CoreUtils.CreateEngineMaterial(cameraShader);
-                    m_MeshletMotionMaterial.SetInt(StencilRefId, ObjectMotionVectorStencilBit);
-                    m_MeshletMotionMaterial.SetInt(StencilMaskId, ObjectMotionVectorStencilBit);
-                    m_MeshletMotionMaterial.EnableKeyword("VIVID_MESHLET_MOTION");
                 }
             }
 
@@ -267,36 +269,65 @@ namespace VividRP.Runtime.RenderPass.Core
                 : CameraDimensionUtility.ResolveCameraDimension(cameraData.actualHeight, cameraData.pixelHeight, Screen.height);
 
             ConfigureMotionVectorTexture(width, height, sourceDescriptor);
+            ConfigureObjectMotionDepthTexture(width, height, sourceDescriptor);
         }
 
         private void ConfigureMotionVectorTexture(int width, int height, RenderGraphTextureDesc sourceDescriptor)
         {
-            if (m_MotionVectorTexture?.desc == null)
+            ConfigureMotionOutputTexture(
+                m_MotionVectorTexture,
+                "MotionVectors",
+                MotionVectorPass.MotionVectorFormat,
+                width,
+                height,
+                sourceDescriptor);
+        }
+
+        private void ConfigureObjectMotionDepthTexture(int width, int height, RenderGraphTextureDesc sourceDescriptor)
+        {
+            ConfigureMotionOutputTexture(
+                m_ObjectMotionDepthTexture,
+                "ObjectMotionDepth",
+                MotionVectorPass.ObjectMotionDepthFormat,
+                width,
+                height,
+                sourceDescriptor);
+        }
+
+        private static void ConfigureMotionOutputTexture(
+            RenderGraphTexture target,
+            string name,
+            GraphicsFormat format,
+            int width,
+            int height,
+            RenderGraphTextureDesc sourceDescriptor)
+        {
+            if (target?.desc == null)
                 return;
 
-            m_MotionVectorTexture.Resize(width, height);
-            m_MotionVectorTexture.desc.ColorFormat = MotionVectorPass.MotionVectorFormat;
-            m_MotionVectorTexture.desc.DepthBufferBits = DepthBits.None;
-            m_MotionVectorTexture.desc.MsaaSamples = MSAASamples.None;
-            m_MotionVectorTexture.desc.FilterMode = FilterMode.Point;
-            m_MotionVectorTexture.desc.WrapMode = TextureWrapMode.Clamp;
-            m_MotionVectorTexture.desc.ClearBuffer = true;
-            m_MotionVectorTexture.desc.ClearColor = Color.clear;
-            m_MotionVectorTexture.desc.UseMipMap = false;
-            m_MotionVectorTexture.desc.AutoGenerateMips = false;
-            m_MotionVectorTexture.desc.MipCount = 1;
-            m_MotionVectorTexture.desc.EnableRandomWrite = false;
-            m_MotionVectorTexture.desc.BindTextureMS = false;
-            m_MotionVectorTexture.desc.Name = "MotionVectors";
+            target.Resize(width, height);
+            target.desc.ColorFormat = format;
+            target.desc.DepthBufferBits = DepthBits.None;
+            target.desc.MsaaSamples = MSAASamples.None;
+            target.desc.FilterMode = FilterMode.Point;
+            target.desc.WrapMode = TextureWrapMode.Clamp;
+            target.desc.ClearBuffer = true;
+            target.desc.ClearColor = Color.clear;
+            target.desc.UseMipMap = false;
+            target.desc.AutoGenerateMips = false;
+            target.desc.MipCount = 1;
+            target.desc.EnableRandomWrite = false;
+            target.desc.BindTextureMS = false;
+            target.desc.Name = name;
 
             if (sourceDescriptor == null)
                 return;
 
-            m_MotionVectorTexture.desc.Dimension = sourceDescriptor.Dimension;
-            m_MotionVectorTexture.desc.Slices = Mathf.Max(1, sourceDescriptor.Slices);
-            m_MotionVectorTexture.desc.UseDynamicScale = sourceDescriptor.UseDynamicScale;
-            m_MotionVectorTexture.desc.UseDynamicScaleExplicit = sourceDescriptor.UseDynamicScaleExplicit;
-            m_MotionVectorTexture.desc.ScaleFactor = sourceDescriptor.ScaleFactor;
+            target.desc.Dimension = sourceDescriptor.Dimension;
+            target.desc.Slices = Mathf.Max(1, sourceDescriptor.Slices);
+            target.desc.UseDynamicScale = sourceDescriptor.UseDynamicScale;
+            target.desc.UseDynamicScaleExplicit = sourceDescriptor.UseDynamicScaleExplicit;
+            target.desc.ScaleFactor = sourceDescriptor.ScaleFactor;
         }
 
         private RenderGraphTexture ResolveCameraDepthTextureForSampling()

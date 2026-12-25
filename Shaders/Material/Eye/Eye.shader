@@ -705,6 +705,7 @@ Shader "VividRP/Material/Eye/SubstrateEye"
             #pragma fragment FragMotion
 
             #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
 
             VIVIDRP_EYE_DECLARE_UNITY_PER_MATERIAL_CBUFFER
 
@@ -720,6 +721,7 @@ Shader "VividRP/Material/Eye/SubstrateEye"
                 float4 positionCS : SV_POSITION;
                 float4 currClipPos : TEXCOORD0;
                 float4 prevClipPos : TEXCOORD1;
+                float moved : TEXCOORD2;
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -734,18 +736,16 @@ Shader "VividRP/Material/Eye/SubstrateEye"
                 o.positionCS = TransformWorldToHClip(currWS);
                 o.currClipPos = mul(_NonJitteredViewProjMatrix, float4(currWS, 1.0f));
                 o.prevClipPos = mul(_PrevViewProjMatrix, float4(prevWS, 1.0f));
+                o.moved = any(abs(currWS - prevWS) > 1e-5f) ? 1.0f : 0.0f;
                 return o;
             }
 
-            float4 FragMotion(Varyings input) : SV_Target
+            VividMotionVectorOutput FragMotion(Varyings input)
             {
-                float2 currNDC = input.currClipPos.xy / max(abs(input.currClipPos.w), 1e-6f);
-                float2 prevNDC = input.prevClipPos.xy / max(abs(input.prevClipPos.w), 1e-6f);
-                float2 velocity = (currNDC - prevNDC) * 0.5f;
-                #if UNITY_UV_STARTS_AT_TOP
-                    velocity.y = -velocity.y;
-                #endif
-                return float4(velocity, 0.0f, 0.0f);
+                UNITY_SETUP_INSTANCE_ID(input);
+                return input.moved > 0.0f
+                    ? EncodeMotionVectorFromCsPositions(input.currClipPos, input.prevClipPos)
+                    : EncodeCameraMotionVectorFromCsPositions(input.currClipPos, input.prevClipPos);
             }
             ENDHLSL
         }

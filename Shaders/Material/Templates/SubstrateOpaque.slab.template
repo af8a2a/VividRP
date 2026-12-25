@@ -1174,7 +1174,7 @@ SubShader
         #if !defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE) || defined(VIVID_SLAB_GBUFFER_PREDEPTH_EARLY_Z)
         VIVID_SLAB_EARLY_DEPTH_ATTR
         #endif
-        float4 FragSlabMotion(Varyings input) : SV_Target
+        VividMotionVectorOutput FragSlabMotion(Varyings input)
         {
             UNITY_SETUP_INSTANCE_ID(input);
             #if defined(VIVID_SLAB_HAS_CUSTOM_COVERAGE) && !defined(VIVID_SLAB_GBUFFER_PREDEPTH_EARLY_Z)

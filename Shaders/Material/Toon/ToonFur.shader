@@ -588,7 +588,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 }
 
                 [earlydepthstencil]
-                float4 FragToonFurMotion(ToonFurMotionVaryings input) : SV_Target
+                VividMotionVectorOutput FragToonFurMotion(ToonFurMotionVaryings input)
                 {
                     UNITY_SETUP_INSTANCE_ID(input);
                     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);

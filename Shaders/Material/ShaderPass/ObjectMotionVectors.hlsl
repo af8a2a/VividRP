@@ -70,7 +70,7 @@ Varyings Vert(Attributes input)
     return output;
 }
 
-float4 Frag(Varyings input) : SV_Target
+VividMotionVectorOutput Frag(Varyings input)
 {
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);

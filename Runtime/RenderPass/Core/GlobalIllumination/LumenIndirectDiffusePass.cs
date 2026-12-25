@@ -56,6 +56,7 @@ namespace VividRP.Runtime.RenderPass.Core
     }
 
     [FrameResourceSlot(FrameResourceSlots.SubstrateClosureBufferName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.ObjectMotionDepthName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenBentNormalName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenRoughSpecularName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenSpecularReflectionName, AccessFlags.Write, Optional = true)]
@@ -450,6 +451,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int BentWriteGeometryId = Shader.PropertyToID("_SdfBentWriteGeometry");
         private static readonly int HzbId = Shader.PropertyToID("_SdfScreenHzb");
         private static readonly int MotionId = Shader.PropertyToID("_SdfScreenMotion");
+        private static readonly int ObjectMotionDepthId = Shader.PropertyToID("_SdfScreenObjectMotionDepth");
         private static readonly CameraHistoryId SceneColorHistoryId = CameraHistoryId.Create("SdfResolvedSceneColor");
         private static readonly CameraHistoryId SceneDepthExposureId = CameraHistoryId.Create("SdfSceneDepthExposure");
         private static readonly int LumenTraceId = Shader.PropertyToID("_SdfLumenScreenTrace");
@@ -1093,6 +1095,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_OpenPbrResolveKernel = -1;
         private TextureHandle m_SubstrateClosureBufferHandle;
         private bool m_HasSubstrateClosureBuffer;
+        private TextureHandle m_ObjectMotionDepthHandle;
         private int m_FarKernel = -1, m_NearOcclusionKernel = -1;
         private HistoryState m_State;
         private Matrix4x4 m_ViewProjection, m_InverseViewProjection;
@@ -1621,6 +1624,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RestirOpenPbrDiffuse = false;
             m_SubstrateClosureBufferHandle = default;
             m_HasSubstrateClosureBuffer = false;
+            m_ObjectMotionDepthHandle = default;
             m_SkyTexture = default;
             m_SkyTraceDistance = 0f;
             m_SkyContentHash = 0;
@@ -2333,8 +2337,12 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public void PrepareRenderGraph(ContextContainer frameData)
         {
+            m_ObjectMotionDepthHandle = default;
             if (!IsActive(frameData))
                 return;
+
+            if (FrameResourceTable.TryGet(frameData, out var frameResources))
+                frameResources.UseTextureSlotForPass(this, FrameResourceSlots.ObjectMotionDepth, AccessFlags.Read, out m_ObjectMotionDepthHandle);
 
             if (m_ReceiverVisibilitySource != null)
             {
@@ -4335,6 +4343,8 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeIntParam(shader, HasHistoryId, m_BentNormalHistoryValid && m_ScreenMotion.innerHandle.IsValid() ? 1 : 0);
             cmd.SetComputeIntParam(shader, BentWriteGeometryId, geometryWritten ? 0 : 1);
             cmd.SetComputeTextureParam(shader, m_BentTemporalKernel, MotionId, m_ScreenMotion.innerHandle.IsValid() ? m_ScreenMotion.innerHandle : black);
+            cmd.SetComputeTextureParam(shader, m_BentTemporalKernel, ObjectMotionDepthId,
+                m_ScreenMotion.innerHandle.IsValid() ? ObjectMotionDepthTextureOrFallback(black) : black);
             cmd.SetComputeTextureParam(shader, m_BentTemporalKernel, PreviousPixelGeometryId, m_PreviousPixelGeometry.innerHandle);
             cmd.SetComputeTextureParam(shader, m_BentTemporalKernel, PixelGeometryOutputId, m_CurrentPixelGeometry.innerHandle);
             cmd.SetComputeTextureParam(shader, m_BentTemporalKernel, BentSamplesId, m_BentSamples.innerHandle);
@@ -4850,6 +4860,7 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeMatrixParam(m_GatherTemporalCompute, PreviousInverseVpId, m_State.ViewProjection.inverse);
             cmd.SetComputeVectorParam(m_GatherTemporalCompute, JitterDeltaId, new Vector4(m_ScreenJitterDelta.x, m_ScreenJitterDelta.y, 0f, 0f));
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, MotionId, m_ScreenMotion.innerHandle);
+            cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, ObjectMotionDepthId, ObjectMotionDepthTextureOrFallback(black));
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, CurrentResolvedId, m_RawResolved.innerHandle);
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PreviousPixelLightingId, m_PreviousPixelLighting.innerHandle);
             cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, PixelLightingOutputId, m_CurrentPixelLighting.innerHandle);
@@ -4952,6 +4963,7 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             cmd.SetComputeTextureParam(shader, kernel, HzbId, available && !m_LumenScreenTrace ? m_ScreenHzb.innerHandle : black);
             cmd.SetComputeTextureParam(shader, kernel, MotionId, available ? m_ScreenMotion.innerHandle : black);
+            cmd.SetComputeTextureParam(shader, kernel, ObjectMotionDepthId, available ? ObjectMotionDepthTextureOrFallback(black) : black);
             cmd.SetComputeTextureParam(shader, kernel, ScreenRadianceId, available ? m_PreviousScreenRadiance : black);
             cmd.SetComputeTextureParam(shader, kernel, ScreenGeometryId, available ? m_PreviousScreenGeometry : black);
             if (!available)
@@ -5084,6 +5096,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 bool motion = hasHistory && m_ScreenMotion != null && !ReferenceEquals(m_ScreenMotion, m_LocalMotion) && m_ScreenMotion.innerHandle.IsValid();
                 cmd.SetComputeIntParam(m_ImportanceSamplingCompute, DirectionalHasMotionId, motion ? 1 : 0);
                 cmd.SetComputeTextureParam(m_ImportanceSamplingCompute, kernel, MotionId, motion ? m_ScreenMotion.innerHandle : black);
+                cmd.SetComputeTextureParam(m_ImportanceSamplingCompute, kernel, ObjectMotionDepthId, motion ? ObjectMotionDepthTextureOrFallback(black) : black);
                 cmd.SetComputeVectorParam(m_ImportanceSamplingCompute, JitterDeltaId, new Vector4(m_ScreenJitterDelta.x, m_ScreenJitterDelta.y, 0f, 0f));
                 cmd.SetComputeIntParam(m_ImportanceSamplingCompute, ImportanceAdaptiveBudgetId, m_AdaptiveRayBudget ? 1 : 0);
                 cmd.SetComputeIntParam(m_ImportanceSamplingCompute, ImportanceMaxLevelId, m_ImportanceMaxLevel);
@@ -5172,6 +5185,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     && m_ScreenMotion.innerHandle.IsValid();
                 cmd.SetComputeIntParam(shader, DirectionalHasMotionId, hasMotion ? 1 : 0);
                 cmd.SetComputeTextureParam(shader, kernel, MotionId, hasMotion ? m_ScreenMotion.innerHandle : black);
+                cmd.SetComputeTextureParam(shader, kernel, ObjectMotionDepthId, hasMotion ? ObjectMotionDepthTextureOrFallback(black) : black);
                 cmd.SetComputeTextureParam(shader, kernel, PlacementId, m_AdaptiveProbes ? m_AdaptivePlacement.innerHandle : black);
                 cmd.SetComputeVectorParam(shader, JitterDeltaId, new Vector4(m_ScreenJitterDelta.x, m_ScreenJitterDelta.y, 0f, 0f));
                 cmd.SetComputeMatrixParam(shader, PreviousViewProjectionId, m_State.ViewProjection);
@@ -5412,6 +5426,7 @@ namespace VividRP.Runtime.RenderPass.Core
             UseReadTexture(builder, m_OpenPbrAux0);
             UseReadTexture(builder, m_OpenPbrAux1);
             UseReadTexture(builder, m_ScreenMotion);
+            UseReadTexture(builder, m_ObjectMotionDepthHandle);
             UseReadTexture(builder, m_ScreenHzb);
             UseReadTexture(builder, m_GlobalFallback);
             UseReadTexture(builder, m_SurfaceCacheArrayFallback);
@@ -5546,6 +5561,9 @@ namespace VividRP.Runtime.RenderPass.Core
 
         internal TextureHandle MotionTextureOrFallback(TextureHandle black) =>
             m_ScreenMotion != null && m_ScreenMotion.innerHandle.IsValid() ? m_ScreenMotion.innerHandle : black;
+
+        internal TextureHandle ObjectMotionDepthTextureOrFallback(TextureHandle black) =>
+            m_ObjectMotionDepthHandle.IsValid() ? m_ObjectMotionDepthHandle : black;
 
         internal void BindFrameConstantsForReflections(ComputeCommandBuffer cmd, ComputeShader shader)
         {

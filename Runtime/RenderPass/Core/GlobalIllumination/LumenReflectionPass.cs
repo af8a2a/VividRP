@@ -163,6 +163,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int FarWindowId = Shader.PropertyToID("_SdfFarWindow");
         private static readonly int FarDistanceId = Shader.PropertyToID("_SdfFarTraceDistance");
         private static readonly int MotionId = Shader.PropertyToID("_SdfScreenMotion");
+        private static readonly int ObjectMotionDepthId = Shader.PropertyToID("_SdfScreenObjectMotionDepth");
 
         // Pre-allocated texture descriptors (zero managed allocations per frame)
         private readonly RenderGraphTexture m_TileBitmaskDesc = CreateTarget("Lumen Reflection Tile Bitmask", GraphicsFormat.R32_UInt);
@@ -900,6 +901,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.SetComputeTextureParam(m_DenoiserCompute, temporalKernel, SceneDepthHistoryReadId, m_PreviousSceneDepthHistory);
                     cmd.SetComputeBufferParam(m_DenoiserCompute, temporalKernel, PrevPreExposureHistoryReadId, m_PreviousPreExposureHistory);
                     cmd.SetComputeTextureParam(m_DenoiserCompute, temporalKernel, MotionId, owner.MotionTextureOrFallback(black));
+                    cmd.SetComputeTextureParam(m_DenoiserCompute, temporalKernel, ObjectMotionDepthId, owner.ObjectMotionDepthTextureOrFallback(black));
                 }
 
                 cmd.DispatchCompute(m_DenoiserCompute, temporalKernel, m_ResolveTileArgs, 0);

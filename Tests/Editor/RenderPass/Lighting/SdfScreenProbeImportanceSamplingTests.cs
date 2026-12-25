@@ -415,6 +415,7 @@ namespace VividRP.Editor.Tests
                 shader.SetTexture(kernel, "_SdfDirectionalPrevious", prevDirTex);
                 shader.SetTexture(kernel, "_SdfFarRadiance", blackTex);
                 shader.SetTexture(kernel, "_SdfScreenMotion", blackTex);
+                shader.SetTexture(kernel, "_SdfScreenObjectMotionDepth", blackTex);
                 shader.SetTexture(kernel, "_SdfDirectionalGuideOutput", guideOut);
 
                 shader.Dispatch(kernel, GridWidth, GridHeight, 1);

@@ -7,7 +7,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
 
 Texture2D<float> _InputDepth;
-Texture2D<float4> _InputMotionVectors;
+Texture2D<float2> _InputMotionVectors;
 Texture2D<float4> _InputColor;
 Texture2D<float4> _HistoryColor;
 
@@ -26,9 +26,7 @@ float4 _TSRParams;
 
 float2 LoadDecodedInputMotionVector(int2 coord)
 {
-    float2 motionVector;
-    DecodeMotionVector(_InputMotionVectors[coord], motionVector);
-    return motionVector;
+    return _InputMotionVectors[coord];
 }
 
 [numthreads(8, 8, 1)]

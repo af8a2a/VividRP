@@ -783,6 +783,53 @@ namespace VividRP.Editor.Tests
                 "Rejected pixel must adopt current-frame lighting immediately.");
         }
 
+        [Test]
+        public void SignedObjectMotionDepth_ReconstructsDynamicDepthAndRejectsNoMotionSentinel()
+        {
+            RequireComputeAndReversedZ();
+            using var fixture = new TemporalFixture(16, 16, useMoments: false, compactMode: true);
+            Vector3 normal = new Vector3(0f, 0f, -1f);
+            int center = 8 * 16 + 8;
+
+            // Warm up history on a surface at worldZ = 12.0 with lighting = 0.25.
+            fixture.WarmupSteadyHistory(
+                (_, _) => 12f,
+                (_, _) => normal,
+                (_, _) => new Color(0.25f, 0.25f, 0.25f, 1f),
+                frames: 4);
+
+            // Move the dynamic object closer to worldZ = 10.0 (depth change >> disocclusion threshold).
+            // Encode signed R16_SFloat ratio = prevDeviceZ / currDeviceZ so Lumen reconstructs exact prevDeviceZ.
+            float prevDeviceZ = fixture.WorldZToDeviceZPublic(12f);
+            float currDeviceZ = fixture.WorldZToDeviceZPublic(10f);
+            float depthRatio = Mathf.Clamp(prevDeviceZ / Mathf.Max(currDeviceZ, 1e-6f), 1e-4f, 65504f);
+
+            fixture.SetCurrentFrame(
+                (_, _) => 10f,
+                (_, _) => normal,
+                (_, _) => new Color(0.85f, 0.85f, 0.85f, 1f),
+                moving: 0.004f,
+                objectMotionDepthAtPixel: (_, _) => depthRatio);
+            var accepted = fixture.Step(hasHistory: true, jitterDeltaUv: Vector2.zero, clampEnabled: false);
+            Assert.That(accepted.NumFrames[center], Is.GreaterThan(1f),
+                "Positive R16_SFloat ObjectMotionDepth ratio must reconstruct dynamic previous depth and accept history.");
+            Assert.That(accepted.HistoryLightingRgba[center * 4 + 0], Is.LessThan(0.55f),
+                "Accepted dynamic history must blend with previous lighting instead of resetting to current.");
+
+            // Signed negative sentinel (-1.0) must reject temporal history cleanly while RT0 motionUV remains (0, 0).
+            fixture.SetCurrentFrame(
+                (_, _) => 10f,
+                (_, _) => normal,
+                (_, _) => new Color(0.9f, 0.9f, 0.9f, 1f),
+                moving: 0.004f,
+                objectMotionDepthAtPixel: (_, _) => -1f);
+            var rejected = fixture.Step(hasHistory: true, jitterDeltaUv: Vector2.zero, clampEnabled: false);
+            Assert.That(rejected.NumFrames[center], Is.EqualTo(0f).Within(0.01f),
+                "Negative ObjectMotionDepth sentinel (-1.0) must reject temporal history.");
+            Assert.That(rejected.HistoryLightingRgba[center * 4 + 0], Is.EqualTo(0.9f).Within(0.03f),
+                "NoMotion pixel must adopt current-frame lighting immediately.");
+        }
+
         private static void RequireComputeAndReversedZ()
         {
             Assume.That(
@@ -802,7 +849,7 @@ namespace VividRP.Editor.Tests
             private readonly int kernel;
             private readonly Matrix4x4 proj, view, vp, invVp;
 
-            private readonly Texture2D depthTex, gbuffer0, gbuffer1, motionTex, resolvedTex, roughSpecTex, movingTex, scalarNoise;
+            private readonly Texture2D depthTex, gbuffer0, gbuffer1, motionTex, objectMotionDepthTex, resolvedTex, roughSpecTex, movingTex, scalarNoise;
             private readonly RenderTexture compactResolvedRt, compactRoughSpecRt;
             private RenderTexture prevFast, outFast, prevLighting, outLighting, prevGeom, outGeom, prevNormal, outNormal, prevDepth, outDepth, prevMoments, outMoments;
             private RenderTexture prevRoughSpec, outRoughSpec;
@@ -847,7 +894,8 @@ namespace VividRP.Editor.Tests
                 depthTex = CreateTex2D(GraphicsFormat.R32_SFloat);
                 gbuffer0 = CreateTex2D(GraphicsFormat.R8G8B8A8_UNorm);
                 gbuffer1 = CreateTex2D(GraphicsFormat.R8G8B8A8_UNorm);
-                motionTex = CreateTex2D(GraphicsFormat.R32G32B32A32_SFloat);
+                motionTex = CreateTex2D(GraphicsFormat.R16G16_SFloat);
+                objectMotionDepthTex = CreateTex2D(GraphicsFormat.R16_SFloat);
                 resolvedTex = CreateTex2D(GraphicsFormat.R32G32B32A32_SFloat);
                 roughSpecTex = CreateTex2D(GraphicsFormat.R32G32B32A32_SFloat);
                 compactResolvedRt = compactMode ? CreateRT(GraphicsFormat.B10G11R11_UFloatPack32) : null;
@@ -939,6 +987,8 @@ namespace VividRP.Editor.Tests
                 return rayDir.z * t;
             }
 
+            internal float WorldZToDeviceZPublic(float worldZ) => WorldZToDeviceZ(worldZ);
+
             private float WorldZToDeviceZ(float worldZ)
             {
                 Vector4 clip = vp * new Vector4(0f, 0f, worldZ, 1f);
@@ -978,12 +1028,15 @@ namespace VividRP.Editor.Tests
                 Func<int, int, Color> resolvedAtPixel,
                 float moving,
                 Vector2 currentJitterUv = default,
-                Func<int, int, Color> roughSpecularAtPixel = null)
+                Func<int, int, Color> roughSpecularAtPixel = null,
+                Func<int, int, Vector2> motionUvAtPixel = null,
+                Func<int, int, float> objectMotionDepthAtPixel = null)
             {
                 var depths = new float[width * height];
                 var gb0 = new byte[width * height * 4];
                 var gb1 = new byte[width * height * 4];
-                var motions = new float[width * height * 4];
+                var motions = new ushort[width * height * 2];
+                var motionDepths = new ushort[width * height];
                 var cRes = new float[width * height * 4];
                 var cSpec = new float[width * height * 4];
                 var cMov = compactMode ? null : new float[width * height];
@@ -1010,7 +1063,11 @@ namespace VividRP.Editor.Tests
                         gb1[i * 4 + 2] = 128;
                         gb1[i * 4 + 3] = 255; // ABI tag 3/3 == 1.0
 
-                        motions[i * 4 + 3] = 1f;
+                        Vector2 mv = motionUvAtPixel != null ? motionUvAtPixel(x, y) : Vector2.zero;
+                        motions[i * 2 + 0] = Mathf.FloatToHalf(mv.x);
+                        motions[i * 2 + 1] = Mathf.FloatToHalf(mv.y);
+                        float md = objectMotionDepthAtPixel != null ? objectMotionDepthAtPixel(x, y) : 0f;
+                        motionDepths[i] = Mathf.FloatToHalf(md);
 
                         Color c = resolvedAtPixel(x, y);
                         Color s = roughSpecularAtPixel != null ? roughSpecularAtPixel(x, y) : Color.clear;
@@ -1039,6 +1096,7 @@ namespace VividRP.Editor.Tests
                 gbuffer0.SetPixelData(gb0, 0); gbuffer0.Apply(false, false);
                 gbuffer1.SetPixelData(gb1, 0); gbuffer1.Apply(false, false);
                 motionTex.SetPixelData(motions, 0); motionTex.Apply(false, false);
+                objectMotionDepthTex.SetPixelData(motionDepths, 0); objectMotionDepthTex.Apply(false, false);
                 resolvedTex.SetPixelData(cRes, 0); resolvedTex.Apply(false, false);
                 roughSpecTex.SetPixelData(cSpec, 0); roughSpecTex.Apply(false, false);
                 if (compactMode)
@@ -1116,6 +1174,7 @@ namespace VividRP.Editor.Tests
                 shader.SetTexture(kernel, "_SdfDiffuseGBuffer0", gbuffer0);
                 shader.SetTexture(kernel, "_SdfDiffuseGBuffer1", gbuffer1);
                 shader.SetTexture(kernel, "_SdfScreenMotion", motionTex);
+                shader.SetTexture(kernel, "_SdfScreenObjectMotionDepth", objectMotionDepthTex);
                 shader.SetTexture(kernel, "_SdfDiffuseCurrentResolved", compactMode ? (Texture)compactResolvedRt : resolvedTex);
                 shader.SetTexture(kernel, "_SdfCurrentRoughSpecular", compactMode ? (Texture)compactRoughSpecRt : roughSpecTex);
                 shader.SetTexture(kernel, "_SdfPreviousRoughSpecular", prevRoughSpec);

@@ -48,6 +48,7 @@ namespace VividRP.Runtime.PrimitiveScene
 
         private int m_PreparedFrameIndex = int.MinValue;
         private int m_ActiveDrawSectionCount;
+        private int m_ForceNoMotionPrimitiveCount;
         private int m_ChangedPrimitiveCount;
         private int m_FullResyncCount;
         private int m_LastUploadDirtyPageCount;
@@ -62,6 +63,9 @@ namespace VividRP.Runtime.PrimitiveScene
         private uint m_ShadowRendererBatchMask;
         private bool m_RendererBatchMasksDirty = true;
         private bool m_IsDisposed;
+
+        internal bool HasMeshletMotionThisFrame =>
+            m_MovedPrimitiveSlots.Count > 0 || m_ForceNoMotionPrimitiveCount > 0;
 
         internal VividPrimitiveScene()
         {
@@ -495,6 +499,8 @@ namespace VividRP.Runtime.PrimitiveScene
             m_ActiveDrawSectionCount -= record.DrawSectionCount;
             m_PrimitivesByEntityId.Remove(sourceEntityId);
             m_MovedPrimitiveSlots.Remove(handle.Index);
+            if ((removedData.Flags & VividPrimitiveFlags.ForceNoMotion) != 0)
+                m_ForceNoMotionPrimitiveCount = Math.Max(0, m_ForceNoMotionPrimitiveCount - 1);
             RemoveCullRecord(handle);
 
             if (!m_PrimitiveSlots.Free(handle.Index, handle.Generation, out uint nextGeneration))
@@ -965,6 +971,8 @@ namespace VividRP.Runtime.PrimitiveScene
             m_PendingShadowCacheInvalidation[primitiveSlot] = false;
             var initialData = CreatePrimitiveData(descriptor, handle, sectionOffset, sectionCount);
             if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !hasWpo) initialData.Flags |= ShadowCacheStaticFlag;
+            if ((initialData.Flags & VividPrimitiveFlags.ForceNoMotion) != 0)
+                m_ForceNoMotionPrimitiveCount++;
             PrimitiveTable.Set(primitiveSlot, initialData);
             TransformTable.Set(primitiveSlot, new VividPrimitiveTransformData
             {
@@ -1033,6 +1041,10 @@ namespace VividRP.Runtime.PrimitiveScene
 
             var nextData = CreatePrimitiveData(descriptor, handle, record.DrawSectionOffset, record.DrawSectionCount);
             VividPrimitiveData currentData = PrimitiveTable[handle.Index];
+            bool hadForceNoMotion = (currentData.Flags & VividPrimitiveFlags.ForceNoMotion) != 0;
+            bool hasForceNoMotion = (nextData.Flags & VividPrimitiveFlags.ForceNoMotion) != 0;
+            if (hadForceNoMotion != hasForceNoMotion)
+                m_ForceNoMotionPrimitiveCount = Math.Max(0, m_ForceNoMotionPrimitiveCount + (hasForceNoMotion ? 1 : -1));
             if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !record.HasWorldPositionOffset)
                 nextData.Flags |= currentData.Flags & ShadowCacheStaticFlag;
             bool batchRelevantChanged = sectionsChanged

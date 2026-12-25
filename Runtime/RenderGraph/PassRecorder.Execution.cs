@@ -2315,6 +2315,15 @@ namespace VividRP.Runtime
                             bufferCache,
                             renderListCache,
                             accelerationStructureCache);
+
+                        if (frameResources != null
+                            && rasterPass is RenderPass.Core.MotionVectorPass motionVectorPass
+                            && motionVectorPass.ObjectMotionDepthTexture != null
+                            && textureCache.TryGetValue(motionVectorPass.ObjectMotionDepthTexture, out var objectMotionDepthHandle)
+                            && objectMotionDepthHandle.IsValid())
+                        {
+                            frameResources.PublishTexture(FrameResourceSlots.ObjectMotionDepth, objectMotionDepthHandle);
+                        }
                     }
                     else if (pass is UnsafePass unsafePass)
                     {

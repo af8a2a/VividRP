@@ -53,11 +53,10 @@ bool ReadScreenRadiance(uint2 pixel, float3 position, float3 normal, float3 rayD
     if (previousClip.w <= 0.0 || previousClip.z > previousClip.w || previousClip.z <= 0.0)
         return false;
 
-    float4 packedMotion = _SdfScreenMotion.Load(int3(pixel, 0));
-    if (PixelSetAsNoMotionVectors(packedMotion) || !all(isfinite(packedMotion.xy)))
+    float motionDepth = _SdfScreenObjectMotionDepth.Load(int3(pixel, 0));
+    float2 motion = _SdfScreenMotion.Load(int3(pixel, 0));
+    if (VividIsNoMotionDepth(motionDepth) || !all(isfinite(motion)))
         return false;
-    float2 motion;
-    DecodeMotionVector(packedMotion, motion);
     float2 previousUv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw - motion + _SdfScreenJitterDelta;
     if (any(previousUv < 0.0) || any(previousUv >= 1.0))
         return false;
@@ -73,7 +72,7 @@ bool ReadScreenRadiance(uint2 pixel, float3 position, float3 normal, float3 rayD
 
     float2 sampleUv = (float2(previousPixel) + 0.5) * _SdfDiffuseScreenSize.zw;
     float3 previousPosition = ComputeWorldSpacePosition(sampleUv, geometry.x, _SdfScreenPreviousInverseVP);
-    float expectedDeviceZ = VividPreviousDeviceZ(packedMotion, _SdfDiffuseDepth.Load(int3(pixel, 0)), previousClip.z / previousClip.w);
+    float expectedDeviceZ = VividPreviousDeviceZ(motionDepth, _SdfDiffuseDepth.Load(int3(pixel, 0)), previousClip.z / previousClip.w);
     float3 expectedDepthPosition = ComputeWorldSpacePosition(sampleUv, expectedDeviceZ,
         _SdfScreenPreviousInverseVP);
     if (distance(previousPosition, expectedDepthPosition) > thickness)

@@ -322,13 +322,13 @@ float4 FragMeta(Varyings input) : SV_Target
     return UnityMetaFragment(metaInput);
 }
 
-float4 FragMotionVectors(Varyings input) : SV_Target
+VividMotionVectorOutput FragMotionVectors(Varyings input)
 {
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
     TerrainApplyHoleClip(input.terrainUV);
-    return EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+    return EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
 }
 
 #endif

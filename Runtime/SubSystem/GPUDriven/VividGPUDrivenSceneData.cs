@@ -84,6 +84,9 @@ namespace VividRP.Runtime.GPUDriven
     {
         internal const int MaxProgrammableRasterPrograms = 16;
         internal const int CullSlotsPerProgrammableRasterProgram = 3;
+        internal const uint MaterialRasterBinIndexMask = 0x00FFFFFFu;
+        internal const uint MaterialRasterBinAllowStaticOpaqueFallbackFlag = 0x80000000u;
+        internal const uint MaterialRasterBinAllowStaticMaskedSwFallbackFlag = 0x40000000u;
         internal const int MaxMainViewRasterBins =
             (int)VividRendererListID.Count
             + MaxProgrammableRasterPrograms * CullSlotsPerProgrammableRasterProgram;
@@ -799,6 +802,14 @@ namespace VividRP.Runtime.GPUDriven
                     if (dynamicBinding.ProgrammableRasterBinBase >= (int)VividRendererListID.Count)
                     {
                         rasterBinBase = (uint)dynamicBinding.ProgrammableRasterBinBase;
+                        bool singleShell = dynamicBinding.Descriptor == null
+                            || dynamicBinding.Descriptor.ShellLayerCount <= 1;
+                        bool isAlphaClip = (runtimeHeader.Flags & VividMaterialRuntimeFlags.AlphaClip) != 0
+                            || (materialData.RendererListID & VividRendererListID.AlphaTest) != 0;
+                        if (singleShell && !isAlphaClip)
+                            rasterBinBase |= MaterialRasterBinAllowStaticOpaqueFallbackFlag;
+                        else if (singleShell && isAlphaClip)
+                            rasterBinBase |= MaterialRasterBinAllowStaticMaskedSwFallbackFlag;
                     }
                 }
                 else

@@ -1,20 +1,32 @@
 #pragma kernel CSPrepareSwRaster
 #pragma kernel CSSoftwareRasterDepth
 #pragma kernel CSSoftwareRasterVis
+#pragma kernel CSSoftwareRasterMaskedDepth
+#pragma kernel CSSoftwareRasterMaskedVis
 #pragma kernel CSPrepareSwRaster64
 #pragma kernel CSClearTessDebug64
 #pragma use_dxc
+#pragma multi_compile_local _ VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE
 
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividGPUDrivenCommon.hlsl"
+#if !defined(VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE)
+    #define VIVID_GPU_DRIVEN_TEXTURE_BACKEND_BINDLESS 1
+#endif
+#include_with_pragmas "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSurfaceSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividMaterialCoverage.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/GPUDriven/VividSoftwareRaster.hlsl"
 
 Texture2D<float> _InputDepth;
 StructuredBuffer<uint2> _SharedVertexPositionBuffer;
 StructuredBuffer<VividMeshletPositionQuant> _SharedMeshletPositionQuantBuffer;
+StructuredBuffer<VividMeshletVertex> _SharedVertexBuffer;
 ByteAddressBuffer _SharedIndexBuffer;
 
 StructuredBuffer<VividMeshletRenderRequestPacked> _SwVisibleMeshletRenderRequests;
 StructuredBuffer<uint> _SwVisibleMeshletCounter;
+StructuredBuffer<VividMeshletRenderRequestPacked> _SwMaskedVisibleMeshletRenderRequests;
+StructuredBuffer<uint> _SwMaskedVisibleMeshletCounter;
 RWStructuredBuffer<uint> _SwDepthBuffer;
 StructuredBuffer<uint> _SwDepthBufferSRV;
 RWStructuredBuffer<uint> _SwVisPackedBuffer;
@@ -29,7 +41,7 @@ uint _SwVisibleMeshletCapacity;
 [numthreads(8, 8, 1)]
 void CSPrepareSwRaster(const uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    if (_SwVisibleMeshletCounter[0] == 0u)
+    if (_SwVisibleMeshletCounter[0] == 0u && _SwMaskedVisibleMeshletCounter[0] == 0u)
         return;
 
     const uint2 pixelCoord = dispatchThreadID.xy;
@@ -73,6 +85,8 @@ void CSClearTessDebug64(const uint3 dispatchThreadID : SV_DispatchThreadID)
 }
 
 groupshared float3 gs_SwVertScreen[MAX_MESHLET_VERTICES];
+groupshared float4 gs_SwMaskedVertScreen[MAX_MESHLET_VERTICES]; // xy: screen px, z: ndcZ, w: invClipW
+groupshared float2 gs_SwMaskedVertUV[MAX_MESHLET_VERTICES];
 
 uint PullSwMeshletIndex(const VividDecodedMeshlet meshlet, const uint indexID)
 {
@@ -160,7 +174,7 @@ void RunSoftwareRasterMeshlet(const uint requestIndex, const uint groupThreadID,
     const float2 e12 = v2.xy - v1.xy;
     const float2 e20 = v0.xy - v2.xy;
     const float2 e01 = v1.xy - v0.xy;
-    const uint packedVis = writeVisibility ? VividPackSwVisibility32(requestIndex, groupThreadID) : 0u;
+    const uint packedVis = writeVisibility ? VividPackSwVisibility32(requestIndex, groupThreadID, false) : 0u;
     const uint viewportWidth = (uint)viewportSize.x;
 
     [loop]
@@ -201,6 +215,212 @@ void RunSoftwareRasterMeshlet(const uint requestIndex, const uint groupThreadID,
     }
 }
 
+void RunSoftwareRasterMaskedMeshlet(const uint requestIndex, const uint groupThreadID, const bool writeVisibility)
+{
+    const uint swCount = min(_SwMaskedVisibleMeshletCounter[0], _SwVisibleMeshletCapacity);
+    if (requestIndex >= swCount)
+        return;
+
+    const VividMeshletRenderRequestPacked renderRequest = _SwMaskedVisibleMeshletRenderRequests[requestIndex];
+    if (renderRequest.MeshletID >= _MeshletCount)
+        return;
+
+    const VividInstanceMeshletCullData instanceData = PullInstanceMeshletCullData(renderRequest.InstanceID_LOD);
+    const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
+    const VividMeshletPositionQuant posQuant = _SharedMeshletPositionQuantBuffer[renderRequest.MeshletID];
+    const uint vertexCount = min(meshlet.VertexCount, (uint)MAX_MESHLET_VERTICES);
+    const uint triangleCount = min(meshlet.TriangleCount, (uint)MAX_MESHLET_TRIANGLES);
+
+    if (groupThreadID < vertexCount)
+    {
+        const uint sharedVertexIndex = meshlet.VertexOffset + groupThreadID;
+        const float3 posOS = DecodeVividMeshletQuantizedPosition(
+            _SharedVertexPositionBuffer[sharedVertexIndex],
+            posQuant);
+        const float3 posWS = TransformPosition(instanceData.ObjectToWorldMatrix, posOS);
+        const float4 clip = mul(_SwRasterViewProjectionMatrix, float4(posWS, 1.0f));
+        const float invW = clip.w > 1e-6f ? rcp(clip.w) : 0.0f;
+        float3 ndc = clip.xyz * invW;
+        #if UNITY_UV_STARTS_AT_TOP
+        ndc.y = -ndc.y;
+        #endif
+        const float2 screenPos = (ndc.xy * 0.5f + 0.5f) * _SwRasterViewportSize.xy;
+        gs_SwMaskedVertScreen[groupThreadID] = float4(screenPos, saturate(ndc.z), invW);
+        gs_SwMaskedVertUV[groupThreadID] = DecodeVividMeshletUV(_SharedVertexBuffer[sharedVertexIndex]);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (groupThreadID >= triangleCount)
+        return;
+
+    const uint firstIndex = groupThreadID * 3u;
+    const uint i0 = PullSwMeshletIndex(meshlet, firstIndex + 0u);
+    const uint i1 = PullSwMeshletIndex(meshlet, firstIndex + 1u);
+    const uint i2 = PullSwMeshletIndex(meshlet, firstIndex + 2u);
+    if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount)
+        return;
+
+    const uint resolvedRendererListID = ResolveRendererListID(
+        instanceData.BaseRendererListID,
+        instanceData.InstanceFlags,
+        VIVIDINSTANCEPASSMASK_MAIN);
+    const uint cullMode = (resolvedRendererListID & VIVIDRENDERERLISTID_CULL_OFF) != 0u
+        ? 2u
+        : ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_FRONT) != 0u ? 1u : 0u);
+
+    const float4 sv0 = gs_SwMaskedVertScreen[i0];
+    const float4 sv1 = gs_SwMaskedVertScreen[i1];
+    const float4 sv2 = gs_SwMaskedVertScreen[i2];
+    const int2 viewportSize = int2(_SwRasterViewportSize.xy);
+    float3 v0, v1, v2;
+    float invDet;
+    int2 minPx, maxPx;
+    bool swappedV1V2;
+    if (!VividSwSetupTriangle(
+            sv0.xyz,
+            sv1.xyz,
+            sv2.xyz,
+            cullMode,
+            _SwProjectionFlipSign,
+            viewportSize,
+            v0,
+            v1,
+            v2,
+            invDet,
+            minPx,
+            maxPx,
+            swappedV1V2))
+    {
+        return;
+    }
+
+    const float invW0 = sv0.w;
+    const float invW1 = swappedV1V2 ? sv2.w : sv1.w;
+    const float invW2 = swappedV1V2 ? sv1.w : sv2.w;
+    const float2 uv0 = gs_SwMaskedVertUV[i0];
+    const float2 uv1 = swappedV1V2 ? gs_SwMaskedVertUV[i2] : gs_SwMaskedVertUV[i1];
+    const float2 uv2 = swappedV1V2 ? gs_SwMaskedVertUV[i1] : gs_SwMaskedVertUV[i2];
+
+    const bool topLeft12 = VividSwIsTopLeftEdge(v1.xy, v2.xy);
+    const bool topLeft20 = VividSwIsTopLeftEdge(v2.xy, v0.xy);
+    const bool topLeft01 = VividSwIsTopLeftEdge(v0.xy, v1.xy);
+    const float2 e12 = v2.xy - v1.xy;
+    const float2 e20 = v0.xy - v2.xy;
+    const float2 e01 = v1.xy - v0.xy;
+
+    // Analytical screen-space barycentric derivatives for exact perspective-correct UV gradients.
+    const float db0dx = -e12.y * invDet;
+    const float db1dx = -e20.y * invDet;
+    const float db2dx = -e01.y * invDet;
+    const float db0dy = e12.x * invDet;
+    const float db1dy = e20.x * invDet;
+    const float db2dy = e01.x * invDet;
+
+    const float2 q0 = uv0 * invW0;
+    const float2 q1 = uv1 * invW1;
+    const float2 q2 = uv2 * invW2;
+    const float dDdx = db0dx * invW0 + db1dx * invW1 + db2dx * invW2;
+    const float dDdy = db0dy * invW0 + db1dy * invW1 + db2dy * invW2;
+    const float2 dNdx = db0dx * q0 + db1dx * q1 + db2dx * q2;
+    const float2 dNdy = db0dy * q0 + db1dy * q1 + db2dy * q2;
+
+    const uint materialIndex = instanceData.LegacyMaterialIndex;
+    const VividMaterialData materialData = PullMaterialData(materialIndex);
+    const VividSurfaceBindingData surfaceBindingData = PullSurfaceBindingData(materialData.SurfaceBindingIndex);
+    const bool preserveMipAlphaCoverage = VividMaterialAllowsStaticMaskedSwFallback(materialIndex, 0.0f);
+    const uint packedVis = writeVisibility ? VividPackSwVisibility32(requestIndex, groupThreadID, true) : 0u;
+    const uint viewportWidth = (uint)viewportSize.x;
+
+    [loop]
+    for (int py = minPx.y; py <= maxPx.y; ++py)
+    {
+        const float cy = (float)py + 0.5f;
+        [loop]
+        for (int px = minPx.x; px <= maxPx.x; ++px)
+        {
+            const float2 p = float2((float)px + 0.5f, cy);
+            const float w0 = e12.x * (p.y - v1.y) - e12.y * (p.x - v1.x);
+            const float w1 = e20.x * (p.y - v2.y) - e20.y * (p.x - v2.x);
+            const float w2 = e01.x * (p.y - v0.y) - e01.y * (p.x - v0.x);
+
+            const bool inside =
+                (w0 > 0.0f || (w0 == 0.0f && topLeft12))
+                && (w1 > 0.0f || (w1 == 0.0f && topLeft20))
+                && (w2 > 0.0f || (w2 == 0.0f && topLeft01));
+            if (!inside)
+                continue;
+
+            const float b0 = w0 * invDet;
+            const float b1 = w1 * invDet;
+            const float b2 = w2 * invDet;
+            const float z = saturate(b0 * v0.z + b1 * v1.z + b2 * v2.z);
+            const uint depthBits = asuint(z);
+            const uint pixelIndex = (uint)py * viewportWidth + (uint)px;
+
+            // Software Early-Z rejection before any texture/VT lookup.
+            if (!writeVisibility)
+            {
+                if (depthBits <= _SwDepthBuffer[pixelIndex])
+                    continue;
+            }
+            else
+            {
+                if (depthBits != _SwDepthBufferSRV[pixelIndex])
+                    continue;
+            }
+
+            const float denom = b0 * invW0 + b1 * invW1 + b2 * invW2;
+            const float invDenom = rcp(max(denom, 1e-12f));
+            const float2 numer = b0 * q0 + b1 * q1 + b2 * q2;
+            const float2 uv = numer * invDenom;
+            const float2 uvDdx = (dNdx - uv * dDdx) * invDenom;
+            const float2 uvDdy = (dNdy - uv * dDdy) * invDenom;
+
+            VividMaterialCoverageEvaluation coverage;
+            const uint coverageStatus = VividEvaluateCoverageProgram(
+                materialIndex,
+                uv,
+                uvDdx,
+                uvDdy,
+                coverage);
+            if (coverageStatus == VIVID_MATERIAL_COVERAGE_LEGACY_FALLBACK)
+            {
+                coverage = VividEvaluateBaseColorAlphaCoverage(
+                    materialData,
+                    surfaceBindingData,
+                    uv,
+                    uvDdx,
+                    uvDdy);
+            }
+            if (coverageStatus == VIVID_MATERIAL_COVERAGE_KNOWN_FAILURE)
+                continue;
+
+            float effectiveCutoff = coverage.AlphaClipThreshold;
+            if (preserveMipAlphaCoverage && effectiveCutoff > 0.0f)
+            {
+                const float2 tiledDdx = uvDdx * materialData.TextureTilingOffset.xy;
+                const float2 tiledDdy = uvDdy * materialData.TextureTilingOffset.xy;
+                const float uvFootprint = sqrt(max(dot(tiledDdx, tiledDdx), dot(tiledDdy, tiledDdy)));
+                const float approxMip = max(0.0f, log2(max(uvFootprint * 1024.0f, 1.0f)));
+                const float mipRelax = min(0.55f * approxMip * 0.065f, 0.55f);
+                effectiveCutoff = max(0.05f, effectiveCutoff * (1.0f - mipRelax));
+            }
+            if (coverage.Coverage < effectiveCutoff)
+                continue;
+
+            if (!writeVisibility)
+            {
+                InterlockedMax(_SwDepthBuffer[pixelIndex], depthBits);
+            }
+            else
+            {
+                InterlockedMax(_SwVisPackedBuffer[pixelIndex], packedVis);
+            }
+        }
+    }
+}
+
 [numthreads(128, 1, 1)]
 void CSSoftwareRasterDepth(uint3 groupID : SV_GroupID, uint groupThreadID : SV_GroupIndex)
 {
@@ -211,4 +431,16 @@ void CSSoftwareRasterDepth(uint3 groupID : SV_GroupID, uint groupThreadID : SV_G
 void CSSoftwareRasterVis(uint3 groupID : SV_GroupID, uint groupThreadID : SV_GroupIndex)
 {
     RunSoftwareRasterMeshlet(groupID.x, groupThreadID, true);
+}
+
+[numthreads(128, 1, 1)]
+void CSSoftwareRasterMaskedDepth(uint3 groupID : SV_GroupID, uint groupThreadID : SV_GroupIndex)
+{
+    RunSoftwareRasterMaskedMeshlet(groupID.x, groupThreadID, false);
+}
+
+[numthreads(128, 1, 1)]
+void CSSoftwareRasterMaskedVis(uint3 groupID : SV_GroupID, uint groupThreadID : SV_GroupIndex)
+{
+    RunSoftwareRasterMaskedMeshlet(groupID.x, groupThreadID, true);
 }

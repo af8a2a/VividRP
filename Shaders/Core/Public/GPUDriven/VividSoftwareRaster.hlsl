@@ -7,33 +7,46 @@
 
 static const uint VIVID_SW_RASTER_TRI_BITS = 7u;
 static const uint VIVID_SW_RASTER_TRI_MASK = (1u << VIVID_SW_RASTER_TRI_BITS) - 1u;
+static const uint VIVID_SW_RASTER_MASKED_QUEUE_BIT = 0x80000000u;
 static const int VIVID_SW_RASTER_MAX_TRI_EXTENT = 128;
+
+uint VividPackSwVisibility32(const uint requestIndex, const uint triangleIndex, const bool isMaskedQueue)
+{
+    const uint packed = ((requestIndex + 1u) << VIVID_SW_RASTER_TRI_BITS) | (triangleIndex & VIVID_SW_RASTER_TRI_MASK);
+    return isMaskedQueue ? (packed | VIVID_SW_RASTER_MASKED_QUEUE_BIT) : packed;
+}
 
 uint VividPackSwVisibility32(const uint requestIndex, const uint triangleIndex)
 {
-    return ((requestIndex + 1u) << VIVID_SW_RASTER_TRI_BITS) | (triangleIndex & VIVID_SW_RASTER_TRI_MASK);
+    return VividPackSwVisibility32(requestIndex, triangleIndex, false);
+}
+
+void VividUnpackSwVisibility32(
+    const uint packedVis,
+    out bool isMaskedQueue,
+    out uint requestIndex,
+    out uint triangleIndex)
+{
+    isMaskedQueue = (packedVis & VIVID_SW_RASTER_MASKED_QUEUE_BIT) != 0u;
+    const uint unmasked = packedVis & ~VIVID_SW_RASTER_MASKED_QUEUE_BIT;
+    requestIndex = (unmasked >> VIVID_SW_RASTER_TRI_BITS) - 1u;
+    triangleIndex = unmasked & VIVID_SW_RASTER_TRI_MASK;
 }
 
 void VividUnpackSwVisibility32(const uint packedVis, out uint requestIndex, out uint triangleIndex)
 {
-    requestIndex = (packedVis >> VIVID_SW_RASTER_TRI_BITS) - 1u;
-    triangleIndex = packedVis & VIVID_SW_RASTER_TRI_MASK;
+    bool unusedIsMasked;
+    VividUnpackSwVisibility32(packedVis, unusedIsMasked, requestIndex, triangleIndex);
 }
 
 #if defined(VIVID_INSTANCE_FRUSTUM_CULL_INCLUDED)
-bool VividIsSwRasterEligible(
+bool VividIsSwRasterClusterSmallEnough(
     const VividInstanceCullBounds bounds,
-    const uint rasterBinIndex,
-    const float wpoPadWS,
     const float4x4 viewProjection,
     const float2 viewportSize,
     const float maxClusterPixels)
 {
-    // Only route opaque fixed-function bins (Default, CullFront, CullOff, CullFront|CullOff)
-    // without WPO displacement padding.
     if (maxClusterPixels <= 0.0f
-        || wpoPadWS > 0.0f
-        || rasterBinIndex >= VIVIDRENDERERLISTID_ALPHA_TEST
         || !bounds.Valid
         || !all(isfinite(viewportSize))
         || any(viewportSize < 1.0f))
@@ -74,6 +87,56 @@ bool VividIsSwRasterEligible(
     const float2 span = maxPx - minPx;
     return max(span.x, span.y) <= maxClusterPixels;
 }
+
+bool VividIsSwRasterEligible(
+    const VividInstanceCullBounds bounds,
+    const uint rasterBinIndex,
+    const float wpoPadWS,
+    const float4x4 viewProjection,
+    const float2 viewportSize,
+    const float maxClusterPixels)
+{
+    // Route opaque fixed-function bins (Default, CullFront, CullOff, CullFront|CullOff)
+    // without active WPO displacement padding.
+    if (wpoPadWS > 0.0f || rasterBinIndex >= VIVIDRENDERERLISTID_ALPHA_TEST)
+        return false;
+
+    return VividIsSwRasterClusterSmallEnough(
+        bounds,
+        viewProjection,
+        viewportSize,
+        maxClusterPixels);
+}
+
+bool VividIsSwMaskedRasterEligible(
+    const VividInstanceCullBounds bounds,
+    const uint materialIndex,
+    const uint rasterBinIndex,
+    const float wpoPadWS,
+    const float4x4 viewProjection,
+    const float2 viewportSize,
+    const float maxClusterPixels)
+{
+    // Route masked (AlphaClip) micro-polygon clusters without active WPO displacement:
+    //   1) Fixed-function AlphaTest bins (4..7), or
+    //   2) Single-shell AlphaClip programmable Slabs (e.g. FoliageSlab beyond WpoDisableDistance).
+    if (wpoPadWS > 0.0f)
+        return false;
+
+    const bool fixedFunctionAlphaTest =
+        rasterBinIndex >= VIVIDRENDERERLISTID_ALPHA_TEST
+        && rasterBinIndex < VIVIDRENDERERLISTID_COUNT;
+    const bool slabStaticMaskedFallback =
+        VividMaterialAllowsStaticMaskedSwFallback(materialIndex, wpoPadWS);
+    if (!fixedFunctionAlphaTest && !slabStaticMaskedFallback)
+        return false;
+
+    return VividIsSwRasterClusterSmallEnough(
+        bounds,
+        viewProjection,
+        viewportSize,
+        maxClusterPixels);
+}
 #endif
 
 bool VividSwIsTopLeftEdge(const float2 a, const float2 b)
@@ -95,7 +158,8 @@ bool VividSwSetupTriangle(
     out float3 outV2,
     out float outInvDet,
     out int2 outMinPx,
-    out int2 outMaxPx)
+    out int2 outMaxPx,
+    out bool outSwappedV1V2)
 {
     outV0 = v0;
     outV1 = v1;
@@ -103,6 +167,7 @@ bool VividSwSetupTriangle(
     outInvDet = 0.0f;
     outMinPx = int2(0, 0);
     outMaxPx = int2(-1, -1);
+    outSwappedV1V2 = false;
 
     float det = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
     if (!isfinite(det) || abs(det) <= 1e-6f)
@@ -121,6 +186,7 @@ bool VividSwSetupTriangle(
         v1 = v2;
         v2 = tmp;
         det = -det;
+        outSwappedV1V2 = true;
     }
 
     const float2 minF = min(v0.xy, min(v1.xy, v2.xy));
@@ -144,6 +210,37 @@ bool VividSwSetupTriangle(
     outMinPx = minPx;
     outMaxPx = maxPx;
     return true;
+}
+
+bool VividSwSetupTriangle(
+    float3 v0,
+    float3 v1,
+    float3 v2,
+    const uint cullMode,
+    const float projectionFlipSign,
+    const int2 viewportSize,
+    out float3 outV0,
+    out float3 outV1,
+    out float3 outV2,
+    out float outInvDet,
+    out int2 outMinPx,
+    out int2 outMaxPx)
+{
+    bool unusedSwapped;
+    return VividSwSetupTriangle(
+        v0,
+        v1,
+        v2,
+        cullMode,
+        projectionFlipSign,
+        viewportSize,
+        outV0,
+        outV1,
+        outV2,
+        outInvDet,
+        outMinPx,
+        outMaxPx,
+        unusedSwapped);
 }
 
 #endif

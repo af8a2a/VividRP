@@ -685,10 +685,12 @@ bool TryPullInstanceBoundsTransform(
 bool TryPullInstanceShadowRasterData(
     const uint instanceIndex,
     out float4x4 objectToWorldMatrix,
-    out uint materialIndex)
+    out uint materialIndex,
+    out float effectiveWpoPadWS)
 {
     objectToWorldMatrix = (float4x4) 0;
     materialIndex = 0xffffffffu;
+    effectiveWpoPadWS = 0.0f;
     if (_VividPrimitiveSceneDirectEnabled != 0u)
     {
         if (instanceIndex >= _VividPrimitiveDrawSectionCount)
@@ -714,24 +716,51 @@ bool TryPullInstanceShadowRasterData(
 
         objectToWorldMatrix = _VividPrimitiveTransformData[primitive.TransformIndex].ObjectToWorldMatrix;
         materialIndex = material.LegacyMaterialIndex;
+        effectiveWpoPadWS = VividResolveEffectiveWpoPaddingWS(
+            section.LocalBoundsMax.w,
+            VividUnpackSectionWpoDisableDistance(section.Flags),
+            objectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         return true;
     }
 
     const VividInstanceData instanceData = _InstanceData[instanceIndex];
     objectToWorldMatrix = instanceData.ObjectToWorldMatrix;
     materialIndex = instanceData.MaterialIndex;
+    effectiveWpoPadWS = VividResolveEffectiveWpoPaddingWS(
+        instanceData.AABBMax.w,
+        instanceData.AABBMin.w,
+        objectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     return true;
+}
+
+bool TryPullInstanceShadowRasterData(
+    const uint instanceIndex,
+    out float4x4 objectToWorldMatrix,
+    out uint materialIndex)
+{
+    float unusedWpoPadWS;
+    return TryPullInstanceShadowRasterData(
+        instanceIndex,
+        objectToWorldMatrix,
+        materialIndex,
+        unusedWpoPadWS);
 }
 
 bool TryPullInstanceMainRasterData(
     const uint instanceIndex,
     out float4x4 objectToWorldMatrix,
     out float4x4 worldToObjectMatrix,
-    out uint materialIndex)
+    out uint materialIndex,
+    out float effectiveWpoPadWS)
 {
     objectToWorldMatrix = (float4x4) 0;
     worldToObjectMatrix = (float4x4) 0;
     materialIndex = 0xffffffffu;
+    effectiveWpoPadWS = 0.0f;
     if (_VividPrimitiveSceneDirectEnabled != 0u)
     {
         if (instanceIndex >= _VividPrimitiveDrawSectionCount)
@@ -759,6 +788,12 @@ bool TryPullInstanceMainRasterData(
         objectToWorldMatrix = transformData.ObjectToWorldMatrix;
         worldToObjectMatrix = transformData.WorldToObjectMatrix;
         materialIndex = material.LegacyMaterialIndex;
+        effectiveWpoPadWS = VividResolveEffectiveWpoPaddingWS(
+            section.LocalBoundsMax.w,
+            VividUnpackSectionWpoDisableDistance(section.Flags),
+            objectToWorldMatrix,
+            section.LocalBoundsMin.xyz,
+            section.LocalBoundsMax.xyz);
         return true;
     }
 
@@ -766,7 +801,28 @@ bool TryPullInstanceMainRasterData(
     objectToWorldMatrix = instanceData.ObjectToWorldMatrix;
     worldToObjectMatrix = instanceData.WorldToObjectMatrix;
     materialIndex = instanceData.MaterialIndex;
+    effectiveWpoPadWS = VividResolveEffectiveWpoPaddingWS(
+        instanceData.AABBMax.w,
+        instanceData.AABBMin.w,
+        objectToWorldMatrix,
+        instanceData.AABBMin.xyz,
+        instanceData.AABBMax.xyz);
     return true;
+}
+
+bool TryPullInstanceMainRasterData(
+    const uint instanceIndex,
+    out float4x4 objectToWorldMatrix,
+    out float4x4 worldToObjectMatrix,
+    out uint materialIndex)
+{
+    float unusedWpoPadWS;
+    return TryPullInstanceMainRasterData(
+        instanceIndex,
+        objectToWorldMatrix,
+        worldToObjectMatrix,
+        materialIndex,
+        unusedWpoPadWS);
 }
 
 struct VividInstanceResolveData
@@ -1243,10 +1299,35 @@ uint GetRendererListID(const VividInstanceData instanceData, const VividMaterial
     return GetRendererListID(instanceData, materialData, VIVIDINSTANCEPASSMASK_MAIN);
 }
 
+static const uint VIVID_MATERIAL_RASTER_BIN_INDEX_MASK = 0x00FFFFFFu;
+static const uint VIVID_MATERIAL_RASTER_BIN_ALLOW_STATIC_OPAQUE_FALLBACK = 0x80000000u;
+static const uint VIVID_MATERIAL_RASTER_BIN_ALLOW_STATIC_MASKED_SW_FALLBACK = 0x40000000u;
+
+bool VividMaterialAllowsStaticOpaqueFallback(
+    const uint materialIndex,
+    const float effectiveWpoPadWS)
+{
+    return effectiveWpoPadWS <= 0.0f
+        && materialIndex < _MaterialRasterBinBaseCount
+        && (_MaterialRasterBinBase[materialIndex]
+            & VIVID_MATERIAL_RASTER_BIN_ALLOW_STATIC_OPAQUE_FALLBACK) != 0u;
+}
+
+bool VividMaterialAllowsStaticMaskedSwFallback(
+    const uint materialIndex,
+    const float effectiveWpoPadWS)
+{
+    return effectiveWpoPadWS <= 0.0f
+        && materialIndex < _MaterialRasterBinBaseCount
+        && (_MaterialRasterBinBase[materialIndex]
+            & VIVID_MATERIAL_RASTER_BIN_ALLOW_STATIC_MASKED_SW_FALLBACK) != 0u;
+}
+
 uint ResolveMainRasterBin(
     const uint materialIndex,
     const uint resolvedRendererListID,
-    const uint rasterBinCount)
+    const uint rasterBinCount,
+    const float effectiveWpoPadWS)
 {
     const uint clampedBase = min(resolvedRendererListID, VIVIDRENDERERLISTID_COUNT - 1u);
     if (rasterBinCount <= VIVIDRENDERERLISTID_COUNT
@@ -1255,7 +1336,15 @@ uint ResolveMainRasterBin(
         return clampedBase;
     }
 
-    const uint binBase = _MaterialRasterBinBase[materialIndex];
+    const uint packedBinBase = _MaterialRasterBinBase[materialIndex];
+    if (effectiveWpoPadWS <= 0.0f
+        && (resolvedRendererListID & VIVIDRENDERERLISTID_ALPHA_TEST) == 0u
+        && (packedBinBase & VIVID_MATERIAL_RASTER_BIN_ALLOW_STATIC_OPAQUE_FALLBACK) != 0u)
+    {
+        return clampedBase;
+    }
+
+    const uint binBase = packedBinBase & VIVID_MATERIAL_RASTER_BIN_INDEX_MASK;
     if (binBase < VIVIDRENDERERLISTID_COUNT)
     {
         return clampedBase;
@@ -1266,6 +1355,18 @@ uint ResolveMainRasterBin(
         : ((resolvedRendererListID & VIVIDRENDERERLISTID_CULL_FRONT) != 0u ? 1u : 0u);
     const uint binIndex = binBase + cullSlot;
     return binIndex < rasterBinCount ? binIndex : clampedBase;
+}
+
+uint ResolveMainRasterBin(
+    const uint materialIndex,
+    const uint resolvedRendererListID,
+    const uint rasterBinCount)
+{
+    return ResolveMainRasterBin(
+        materialIndex,
+        resolvedRendererListID,
+        rasterBinCount,
+        1.0f);
 }
 
 float3 GetViewForwardDir(const float4x4 viewMatrix)

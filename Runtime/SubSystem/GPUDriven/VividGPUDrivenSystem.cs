@@ -69,6 +69,8 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<Rect> m_ShadowVirtualTextureChanges = new(VTSamplingChangeJournal.Capacity);
         private readonly List<bool> m_ShadowVirtualTextureMaterials = new(64);
         private int m_ShadowCullingContextCount;
+        private ComputeShader m_CachedSwRasterCompute;
+        private bool m_CachedSupportsMaskedSwRaster;
         private bool m_IsDisposed;
 
 #if UNITY_INCLUDE_TESTS
@@ -659,6 +661,7 @@ namespace VividRP.Runtime.GPUDriven
                     return false;
 
                 int resolvedFrameIndex = ResolveFrameIndex(frameIndex);
+                gpuDrivenSystem.UpdateWpoDisableReferenceCamera(camera);
                 PrepareFrameIfNeeded(
                     gpuDrivenSystem,
                     resolvedFrameIndex,
@@ -1009,8 +1012,7 @@ namespace VividRP.Runtime.GPUDriven
             {
                 if (passMask == VividInstancePassMask.Main && camera != null)
                 {
-                    m_LastWpoReferenceCameraPosWS = camera.transform.position;
-                    m_HasWpoReferenceCameraPosWS = true;
+                    UpdateWpoDisableReferenceCamera(camera);
                 }
                 BindWpoDisableGlobals(cmd);
                 m_PrimitiveSceneBufferSet.UploadIfNeeded(PrimitiveScene, cmd);
@@ -1169,6 +1171,20 @@ namespace VividRP.Runtime.GPUDriven
                 terrainRVTBackend.BindTerrainRuntimeVirtualTextureGlobals(cmd);
         }
 
+        private void UpdateWpoDisableReferenceCamera(Camera camera)
+        {
+            if (camera != null && camera.cameraType != CameraType.Preview)
+            {
+                m_LastWpoReferenceCameraPosWS = camera.transform.position;
+                m_HasWpoReferenceCameraPosWS = true;
+            }
+
+            PrimitiveScene.SetWpoDisableReference(
+                m_HasWpoReferenceCameraPosWS,
+                m_LastWpoReferenceCameraPosWS,
+                GlobalWpoDisableDistance);
+        }
+
         private void BindWpoDisableGlobals(CommandBuffer cmd)
         {
             if (cmd == null)
@@ -1302,6 +1318,7 @@ namespace VividRP.Runtime.GPUDriven
                 out VividPrimitiveDrawSet scheduledDrawSet);
             if (!hasScheduledDrawSet)
             {
+                gpuDrivenSystem.UpdateWpoDisableReferenceCamera(camera);
                 PrepareFrameIfNeeded(
                     gpuDrivenSystem,
                     cameraData.frameIndex,
@@ -1414,6 +1431,8 @@ namespace VividRP.Runtime.GPUDriven
                 && !cullingCamera.stereoEnabled
                 && !PassRecorder.UsesExperimentalMeshShaderRasterization
                 && !occlusionObservationMode;
+            bool maskedSoftwareRasterEnabled = softwareRasterEnabled
+                && gpuDrivenSystem.SupportsMaskedSoftwareRasterization(resources.GPUSoftwareRasterizerCompute);
             var softwareRasterParameters = softwareRasterEnabled
                 ? new VividGPUDrivenSoftwareRasterParameters(
                     true,
@@ -1421,7 +1440,8 @@ namespace VividRP.Runtime.GPUDriven
                     cameraData.mainViewConstants.viewProjMatrix,
                     occlusionWidth,
                     occlusionHeight,
-                    cameraData.mainViewConstants.projectionFlipSign)
+                    cameraData.mainViewConstants.projectionFlipSign,
+                    maskedSoftwareRasterEnabled)
                 : default;
 
             gpuDrivenSystem.CullMainView(
@@ -1522,6 +1542,10 @@ namespace VividRP.Runtime.GPUDriven
             gpuDrivenSystem.GeometryStreamingBudgetMB = settings.geometryStreamingBudgetMB;
             gpuDrivenSystem.GeometryStreamingEvictionFrames = settings.geometryStreamingEvictionFrames;
             gpuDrivenSystem.GlobalWpoDisableDistance = settings.defaultWpoDisableDistance;
+            gpuDrivenSystem.PrimitiveScene.SetWpoDisableReference(
+                gpuDrivenSystem.m_HasWpoReferenceCameraPosWS,
+                gpuDrivenSystem.m_LastWpoReferenceCameraPosWS,
+                gpuDrivenSystem.GlobalWpoDisableDistance);
             gpuDrivenSystem.EnableNaniteTessellation = settings.enableNaniteTessellation;
             gpuDrivenSystem.TessellationPixelsPerEdge = settings.tessellationPixelsPerEdge;
             gpuDrivenSystem.MaxPatchSplitLevels = settings.maxPatchSplitLevels;
@@ -1542,6 +1566,24 @@ namespace VividRP.Runtime.GPUDriven
 
             Camera fallbackCamera = UnityEngine.Object.FindFirstObjectByType<Camera>(FindObjectsInactive.Exclude);
             return fallbackCamera != null ? fallbackCamera : renderingCamera;
+        }
+
+        private bool SupportsMaskedSoftwareRasterization(ComputeShader swRasterCompute)
+        {
+            if (swRasterCompute == null)
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(m_CachedSwRasterCompute, swRasterCompute))
+            {
+                m_CachedSwRasterCompute = swRasterCompute;
+                m_CachedSupportsMaskedSwRaster =
+                    swRasterCompute.HasKernel("CSSoftwareRasterMaskedDepth")
+                    && swRasterCompute.HasKernel("CSSoftwareRasterMaskedVis");
+            }
+
+            return m_CachedSupportsMaskedSwRaster;
         }
 
         private void ThrowIfDisposed()

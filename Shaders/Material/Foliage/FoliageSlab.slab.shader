@@ -74,6 +74,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         [Sub(FoliageWind)] _WindFlutterSpatialScale("Leaf Flutter Scale (1/m)", Range(0.5, 16.0)) = 5.5
         [Sub(FoliageWind)] _WindHeightAttenuation("Base Anchor Height (m)", Range(0.0, 2.0)) = 0.25
         [Sub(FoliageWind)] _WpoDisableDistance("WPO Disable Distance (m, 0=Off)", Float) = 0.0
+        [SubToggle(FoliageWind, _)] _PerInstanceWindSampling("Per-Instance Wind Field Sampling", Float) = 1.0
+        [Sub(FoliageWind)] _WindClipmapDetailDistance("3D Wind Clipmap Distance (m, 0=Always)", Float) = 35.0
         [SubToggle(FoliageWind, _)] _UseVertexColorWindMask("Use VertexColor.R Wind Mask", Float) = 0.0
 
         [HideInInspector] _MainTex("MainTex Alias", 2D) = "white" {}
@@ -130,6 +132,8 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     float _WindFlutterSpatialScale;
     float _WindHeightAttenuation;
     float _WpoDisableDistance;
+    float _PerInstanceWindSampling;
+    float _WindClipmapDetailDistance;
     float _UseVertexColorWindMask;
     // @vivid-cbuffer-end
         CBUFFER_END
@@ -150,6 +154,33 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
     #define VIVID_SLAB_HAS_VERTEX_OFFSET 1
     #define VIVID_SLAB_HAS_PREV_VERTEX_OFFSET 1
 
+    float3 VividSampleFoliageWorldWindWS(const VividSlabVertexContext ctx)
+    {
+        const bool perInstance = VIVID_SLAB_PARAM(ctx, _PerInstanceWindSampling) > 0.5f;
+        const float3 samplePosWS = perInstance ? ctx.instancePositionWS : ctx.positionWS;
+        const float detailDist = max(VIVID_SLAB_PARAM(ctx, _WindClipmapDetailDistance), 0.0f);
+        if (detailDist <= 0.0f)
+            return VividSampleWindVelocityWS(samplePosWS);
+
+        const float3 refCamPosWS = _VividWpoDisableCameraPos.w > 0.5f
+            ? _VividWpoDisableCameraPos.xyz
+            : _WorldSpaceCameraPos;
+        const float dist = length(samplePosWS - refCamPosWS);
+        if (dist >= detailDist)
+            return VividEvaluateGlobalWindWS(samplePosWS);
+
+        const float fadeStart = detailDist * 0.85f;
+        if (dist <= fadeStart)
+            return VividSampleWindVelocityWS(samplePosWS);
+
+        const float t = saturate((dist - fadeStart) / max(detailDist - fadeStart, 1e-4f));
+        const float blend = t * t * (3.0f - 2.0f * t);
+        return lerp(
+            VividSampleWindVelocityWS(samplePosWS),
+            VividEvaluateGlobalWindWS(samplePosWS),
+            blend);
+    }
+
     float3 VividEvaluateFoliageWindOffset(const VividSlabVertexContext ctx, float timeSeconds)
     {
         float windStrength = max(VIVID_SLAB_PARAM(ctx, _WindStrength), 0.0f);
@@ -165,9 +196,9 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         if (wpoFade <= 1e-4f)
             return 0.0f.xxx;
 
-        // Sample unified scene-wide VividWindSystem (L0 Analytic + L1 2-Cascade 3D Clipmap with GlobalSDF deflection)
+        // Sample unified scene-wide VividWindSystem (per-instance wave-uniform + distance-gated 3D Clipmap -> L0 Analytic)
         float3 worldWindVel = worldWindInfluence > 1e-4f
-            ? VividSampleWindVelocityWS(ctx.positionWS)
+            ? VividSampleFoliageWorldWindWS(ctx)
             : 0.0f.xxx;
         float worldWindSpeed = length(worldWindVel);
         bool hasWorldWind = worldWindInfluence > 1e-4f && worldWindSpeed > 1e-4f;

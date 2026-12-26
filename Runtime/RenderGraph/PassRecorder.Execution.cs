@@ -329,9 +329,15 @@ namespace VividRP.Runtime
             gpuDrivenFrameData.swVisibleMeshletRenderRequestsBuffer = enabled ? buffers?.SwVisibleMeshletRenderRequestsBuffer : null;
             gpuDrivenFrameData.swVisibleMeshletCounterBuffer = enabled ? buffers?.SwVisibleMeshletCounterBuffer : null;
             gpuDrivenFrameData.swVisibleMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwVisibleMeshletIndirectDispatchArgsBuffer : null;
+            gpuDrivenFrameData.swMaskedVisibleMeshletRenderRequestsBuffer = enabled ? buffers?.SwMaskedVisibleMeshletRenderRequestsBuffer : null;
+            gpuDrivenFrameData.swMaskedVisibleMeshletCounterBuffer = enabled ? buffers?.SwMaskedVisibleMeshletCounterBuffer : null;
+            gpuDrivenFrameData.swMaskedVisibleMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwMaskedVisibleMeshletIndirectDispatchArgsBuffer : null;
             gpuDrivenFrameData.swRecoveredMeshletRenderRequestsBuffer = enabled ? buffers?.SwRecoveredMeshletRenderRequestsBuffer : null;
             gpuDrivenFrameData.swRecoveredMeshletCounterBuffer = enabled ? buffers?.SwRecoveredMeshletCounterBuffer : null;
             gpuDrivenFrameData.swRecoveredMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwRecoveredMeshletIndirectDispatchArgsBuffer : null;
+            gpuDrivenFrameData.swMaskedRecoveredMeshletRenderRequestsBuffer = enabled ? buffers?.SwMaskedRecoveredMeshletRenderRequestsBuffer : null;
+            gpuDrivenFrameData.swMaskedRecoveredMeshletCounterBuffer = enabled ? buffers?.SwMaskedRecoveredMeshletCounterBuffer : null;
+            gpuDrivenFrameData.swMaskedRecoveredMeshletIndirectDispatchArgsBuffer = enabled ? buffers?.SwMaskedRecoveredMeshletIndirectDispatchArgsBuffer : null;
         }
 
         internal static void SetGPUDrivenTessellationFrameData(

@@ -234,16 +234,25 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferShadowCasterPass"
 #endif
                 float4x4 objectToWorldMatrix;
                 uint materialIndex;
+                float effectiveWpoPadWS;
                 if (!TryPullInstanceShadowRasterData(
                         renderRequest.InstanceID_LOD,
                         objectToWorldMatrix,
-                        materialIndex))
+                        materialIndex,
+                        effectiveWpoPadWS))
                 {
                     return output;
                 }
+                bool allowStaticOpaqueFallback = false;
+                #ifndef _ALPHATEST_ON
+                allowStaticOpaqueFallback = VividMaterialAllowsStaticOpaqueFallback(
+                    materialIndex,
+                    effectiveWpoPadWS);
+                #endif
                 VividMaterialRuntimeHeader runtimeHeader;
                 VividMaterialProgramData programData;
-                if (VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData) == VIVID_MATERIAL_PROGRAM_KNOWN
+                if (!allowStaticOpaqueFallback
+                    && VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData) == VIVID_MATERIAL_PROGRAM_KNOWN
                     && (programData.CapabilityFlags & VIVIDMATERIALPROGRAMCAPABILITIES_PROGRAMMABLE_RASTER) != 0u)
                 {
                     return output;

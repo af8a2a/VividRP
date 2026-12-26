@@ -14,9 +14,11 @@ namespace VividRP.Runtime.GPUDriven
             Matrix4x4 viewProjectionMatrix,
             int viewportWidth,
             int viewportHeight,
-            float projectionFlipSign)
+            float projectionFlipSign,
+            bool maskedEnabled = false)
         {
             Enabled = enabled && maxClusterPixels > 0.0f && viewportWidth > 0 && viewportHeight > 0;
+            MaskedEnabled = Enabled && maskedEnabled;
             MaxClusterPixels = Enabled ? maxClusterPixels : 0.0f;
             ViewProjectionMatrix = viewProjectionMatrix;
             ViewportWidth = Mathf.Max(1, viewportWidth);
@@ -25,6 +27,8 @@ namespace VividRP.Runtime.GPUDriven
         }
 
         public bool Enabled { get; }
+
+        public bool MaskedEnabled { get; }
 
         public float MaxClusterPixels { get; }
 
@@ -1213,6 +1217,8 @@ namespace VividRP.Runtime.GPUDriven
                     softwareRasterParameters,
                     BufferSet.SwVisibleMeshletRenderRequestsBuffer,
                     BufferSet.SwVisibleMeshletCounterBuffer,
+                    BufferSet.SwMaskedVisibleMeshletRenderRequestsBuffer,
+                    BufferSet.SwMaskedVisibleMeshletCounterBuffer,
                     BufferSet.MaxVisibleMeshletRenderRequestCount);
             }
 
@@ -1260,6 +1266,17 @@ namespace VividRP.Runtime.GPUDriven
                         BufferSet.SwVisibleMeshletCounterBuffer,
                         BufferSet.SwVisibleMeshletIndirectDispatchArgsBuffer,
                         BufferSet.MaxVisibleMeshletRenderRequestCount);
+                    if (softwareRasterParameters.MaskedEnabled
+                        && BufferSet.SwMaskedVisibleMeshletCounterBuffer != null
+                        && BufferSet.SwMaskedVisibleMeshletIndirectDispatchArgsBuffer != null)
+                    {
+                        DispatchFixupSwRasterIndirectArgs(
+                            cmd,
+                            m_GPUMeshletCullingCompute,
+                            BufferSet.SwMaskedVisibleMeshletCounterBuffer,
+                            BufferSet.SwMaskedVisibleMeshletIndirectDispatchArgsBuffer,
+                            BufferSet.MaxVisibleMeshletRenderRequestCount);
+                    }
                 }
             }
 
@@ -1409,6 +1426,17 @@ namespace VividRP.Runtime.GPUDriven
                             BufferSet.SwRecoveredMeshletCounterBuffer,
                             BufferSet.SwRecoveredMeshletIndirectDispatchArgsBuffer,
                             BufferSet.MaxVisibleMeshletRenderRequestCount);
+                        if (softwareRasterParameters.MaskedEnabled
+                            && BufferSet.SwMaskedRecoveredMeshletCounterBuffer != null
+                            && BufferSet.SwMaskedRecoveredMeshletIndirectDispatchArgsBuffer != null)
+                        {
+                            DispatchFixupSwRasterIndirectArgs(
+                                cmd,
+                                gpuMeshletCullingCompute,
+                                BufferSet.SwMaskedRecoveredMeshletCounterBuffer,
+                                BufferSet.SwMaskedRecoveredMeshletIndirectDispatchArgsBuffer,
+                                BufferSet.MaxVisibleMeshletRenderRequestCount);
+                        }
                     }
                 }
             }
@@ -1754,6 +1782,8 @@ namespace VividRP.Runtime.GPUDriven
                     softwareRasterParameters,
                     BufferSet.SwRecoveredMeshletRenderRequestsBuffer,
                     BufferSet.SwRecoveredMeshletCounterBuffer,
+                    BufferSet.SwMaskedRecoveredMeshletRenderRequestsBuffer,
+                    BufferSet.SwMaskedRecoveredMeshletCounterBuffer,
                     BufferSet.MaxVisibleMeshletRenderRequestCount);
                 cmd.SetComputeBufferParam(
                     gpuMeshletCullingCompute,
@@ -1880,6 +1910,8 @@ namespace VividRP.Runtime.GPUDriven
                 softwareRasterParameters,
                 BufferSet.SwRecoveredMeshletRenderRequestsBuffer,
                 BufferSet.SwRecoveredMeshletCounterBuffer,
+                BufferSet.SwMaskedRecoveredMeshletRenderRequestsBuffer,
+                BufferSet.SwMaskedRecoveredMeshletCounterBuffer,
                 BufferSet.MaxVisibleMeshletRenderRequestCount);
             cmd.SetComputeBufferParam(
                 gpuMeshletCullingCompute,
@@ -1976,12 +2008,21 @@ namespace VividRP.Runtime.GPUDriven
             in VividGPUDrivenSoftwareRasterParameters parameters,
             GraphicsBuffer swRequestsBuffer,
             GraphicsBuffer swCounterBuffer,
+            GraphicsBuffer swMaskedRequestsBuffer,
+            GraphicsBuffer swMaskedCounterBuffer,
             int swCapacity)
         {
+            bool maskedEnabled = parameters.MaskedEnabled
+                && swMaskedRequestsBuffer != null
+                && swMaskedCounterBuffer != null;
             cmd.SetComputeIntParam(
                 computeShader,
                 VividGPUDrivenShaderIDs._SwRasterEnabled,
                 parameters.Enabled ? 1 : 0);
+            cmd.SetComputeIntParam(
+                computeShader,
+                VividGPUDrivenShaderIDs._SwMaskedRasterEnabled,
+                maskedEnabled ? 1 : 0);
             cmd.SetComputeFloatParam(
                 computeShader,
                 VividGPUDrivenShaderIDs._SwRasterMaxClusterPixels,
@@ -2012,6 +2053,16 @@ namespace VividRP.Runtime.GPUDriven
                 kernel,
                 VividGPUDrivenShaderIDs._SwVisibleMeshletCounter,
                 swCounterBuffer);
+            cmd.SetComputeBufferParam(
+                computeShader,
+                kernel,
+                VividGPUDrivenShaderIDs._SwMaskedVisibleMeshletRenderRequests,
+                swMaskedRequestsBuffer ?? swRequestsBuffer);
+            cmd.SetComputeBufferParam(
+                computeShader,
+                kernel,
+                VividGPUDrivenShaderIDs._SwMaskedVisibleMeshletCounter,
+                swMaskedCounterBuffer ?? swCounterBuffer);
             cmd.SetComputeIntParam(
                 computeShader,
                 VividGPUDrivenShaderIDs._SwVisibleMeshletCapacity,

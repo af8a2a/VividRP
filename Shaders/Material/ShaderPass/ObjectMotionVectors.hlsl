@@ -78,9 +78,9 @@ VividMotionVectorOutput Frag(Varyings input)
     if (_AlphaClip > 0.5)
         clip(SampleMotionVectorAlpha(input.uv.xy) - _Cutoff);
 
-    return input.uv.z > 0.0
-        ? EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter)
-        : EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+    if (input.uv.z > 0.0)
+        return EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+    return EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
 }
 
 #endif

@@ -62,7 +62,25 @@ namespace VividRP.Runtime.PrimitiveScene
         private uint m_MainViewRendererBatchMask;
         private uint m_ShadowRendererBatchMask;
         private bool m_RendererBatchMasksDirty = true;
+        private float3 m_WpoReferenceCameraPosWS;
+        private bool m_HasWpoReferenceCameraPosWS;
+        private float m_GlobalWpoDisableDistance;
         private bool m_IsDisposed;
+
+        internal void SetWpoDisableReference(
+            bool hasReferenceCameraPos,
+            Vector3 referenceCameraPosWS,
+            float globalWpoDisableDistance)
+        {
+            m_HasWpoReferenceCameraPosWS = hasReferenceCameraPos;
+            m_WpoReferenceCameraPosWS = new float3(
+                referenceCameraPosWS.x,
+                referenceCameraPosWS.y,
+                referenceCameraPosWS.z);
+            m_GlobalWpoDisableDistance = float.IsFinite(globalWpoDisableDistance)
+                ? Mathf.Max(0.0f, globalWpoDisableDistance)
+                : 0.0f;
+        }
 
         internal bool HasMeshletMotionThisFrame =>
             m_MovedPrimitiveSlots.Count > 0 || m_ForceNoMotionPrimitiveCount > 0;
@@ -951,14 +969,20 @@ namespace VividRP.Runtime.PrimitiveScene
 
             int sectionCount = descriptor.DrawSections.Count;
             int sectionOffset = AllocateSections(handle, descriptor.DrawSections);
-            bool hasWpo = HasWorldPositionOffset(descriptor.DrawSections);
+            ResolvePrimitiveWpoInfo(descriptor.DrawSections, out bool hasWpo, out float wpoDisableDistance);
+            bool activeWpo = hasWpo && IsWorldPositionOffsetActiveForBounds(
+                descriptor.WorldBounds.min,
+                descriptor.WorldBounds.max,
+                wpoDisableDistance,
+                currentlyStatic: false);
             m_ActiveDrawSectionCount += sectionCount;
             m_PrimitiveRecords[primitiveSlot] = new PrimitiveRecord(
                 descriptor.SourceEntityId,
                 handle,
                 sectionOffset,
                 sectionCount,
-                hasWpo);
+                hasWpo,
+                wpoDisableDistance);
             m_PrimitivesByEntityId.Add(descriptor.SourceEntityId, handle);
 
             float4x4 objectToWorld = ToFloat4x4(descriptor.ObjectToWorldMatrix);
@@ -970,7 +994,7 @@ namespace VividRP.Runtime.PrimitiveScene
             m_LastShadowInvalidatedFrame[primitiveSlot] = uint.MaxValue;
             m_PendingShadowCacheInvalidation[primitiveSlot] = false;
             var initialData = CreatePrimitiveData(descriptor, handle, sectionOffset, sectionCount);
-            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !hasWpo) initialData.Flags |= ShadowCacheStaticFlag;
+            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !activeWpo) initialData.Flags |= ShadowCacheStaticFlag;
             if ((initialData.Flags & VividPrimitiveFlags.ForceNoMotion) != 0)
                 m_ForceNoMotionPrimitiveCount++;
             PrimitiveTable.Set(primitiveSlot, initialData);
@@ -1007,12 +1031,14 @@ namespace VividRP.Runtime.PrimitiveScene
                     ReleaseSections(record.DrawSectionOffset, record.DrawSectionCount);
                 }
                 m_ActiveDrawSectionCount += newSectionCount - record.DrawSectionCount;
+                ResolvePrimitiveWpoInfo(descriptor.DrawSections, out bool hasWpo, out float wpoDisableDistance);
                 record = new PrimitiveRecord(
                     descriptor.SourceEntityId,
                     handle,
                     newSectionOffset,
                     newSectionCount,
-                    HasWorldPositionOffset(descriptor.DrawSections));
+                    hasWpo,
+                    wpoDisableDistance);
                 m_PrimitiveRecords[handle.Index] = record;
                 IncrementSceneRevision();
             }
@@ -1045,7 +1071,13 @@ namespace VividRP.Runtime.PrimitiveScene
             bool hasForceNoMotion = (nextData.Flags & VividPrimitiveFlags.ForceNoMotion) != 0;
             if (hadForceNoMotion != hasForceNoMotion)
                 m_ForceNoMotionPrimitiveCount = Math.Max(0, m_ForceNoMotionPrimitiveCount + (hasForceNoMotion ? 1 : -1));
-            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && !record.HasWorldPositionOffset)
+            bool preserveStaticWpo = !record.HasWorldPositionOffset
+                || !IsWorldPositionOffsetActiveForBounds(
+                    descriptor.WorldBounds.min,
+                    descriptor.WorldBounds.max,
+                    record.WpoDisableDistance,
+                    (currentData.Flags & ShadowCacheStaticFlag) != 0);
+            if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && preserveStaticWpo)
                 nextData.Flags |= currentData.Flags & ShadowCacheStaticFlag;
             bool batchRelevantChanged = sectionsChanged
                 || currentData.PassMask != nextData.PassMask
@@ -1628,7 +1660,7 @@ namespace VividRP.Runtime.PrimitiveScene
             // conservative animated envelope. Do not silently trust it for skinning.
             if ((primitive.Flags & VividPrimitiveFlags.Skinned) != 0)
                 flags |= VirtualShadowMapInvalidationSource.Deformable | VirtualShadowMapInvalidationSource.Unbounded;
-            else if (m_PrimitiveRecords[slot].HasWorldPositionOffset)
+            else if (IsWorldPositionOffsetActive(slot, cull, (primitive.Flags & ShadowCacheStaticFlag) != 0))
                 flags |= VirtualShadowMapInvalidationSource.Deformable;
             ShadowInvalidationTable.Set(slot, new VirtualShadowMapInvalidationSource
             {
@@ -1668,10 +1700,10 @@ namespace VividRP.Runtime.PrimitiveScene
                 uint last = m_LastShadowInvalidatedFrame[slot];
                 bool pending = m_PendingShadowCacheInvalidation[slot];
                 uint age = frame >= last ? frame - last : uint.MaxValue;
-                bool isDeformable = (cull.Flags & VividPrimitiveFlags.Skinned) != 0
-                    || m_PrimitiveRecords[slot].HasWorldPositionOffset;
-                bool wantStatic = !pending && !isDeformable && age > FramesStaticThreshold;
                 bool wasStatic = (cull.Flags & ShadowCacheStaticFlag) != 0;
+                bool isDeformable = (cull.Flags & VividPrimitiveFlags.Skinned) != 0
+                    || IsWorldPositionOffsetActive(slot, cull, wasStatic);
+                bool wantStatic = !pending && !isDeformable && age > FramesStaticThreshold;
                 m_PendingShadowCacheInvalidation[slot] = false;
                 if (wantStatic == wasStatic) continue;
                 SetShadowCacheStatic(slot, wantStatic);
@@ -1750,16 +1782,71 @@ namespace VividRP.Runtime.PrimitiveScene
                 records.Add(default);
         }
 
-        private static bool HasWorldPositionOffset(IReadOnlyList<VividPrimitiveDrawSectionDescriptor> descriptors)
+        private static void ResolvePrimitiveWpoInfo(
+            IReadOnlyList<VividPrimitiveDrawSectionDescriptor> descriptors,
+            out bool hasWorldPositionOffset,
+            out float wpoDisableDistance)
         {
+            hasWorldPositionOffset = false;
+            wpoDisableDistance = 0.0f;
             if (descriptors == null)
-                return false;
+                return;
+
+            bool hasUnboundedSection = false;
+            float maxSectionDisableDistance = 0.0f;
             for (int i = 0; i < descriptors.Count; i++)
             {
-                if (descriptors[i].WorldPositionOffsetPadding > 0.0f)
-                    return true;
+                if (descriptors[i].WorldPositionOffsetPadding <= 0.0f)
+                    continue;
+
+                hasWorldPositionOffset = true;
+                float sectionDist = descriptors[i].WorldPositionOffsetDisableDistance;
+                if (!float.IsFinite(sectionDist) || sectionDist <= 0.0f)
+                    hasUnboundedSection = true;
+                else if (sectionDist > maxSectionDisableDistance)
+                    maxSectionDisableDistance = sectionDist;
             }
-            return false;
+
+            if (hasWorldPositionOffset && !hasUnboundedSection)
+                wpoDisableDistance = maxSectionDisableDistance;
+        }
+
+        private bool IsWorldPositionOffsetActive(
+            int slot,
+            in VividPrimitiveCullRecord cull,
+            bool currentlyStatic)
+        {
+            PrimitiveRecord record = m_PrimitiveRecords[slot];
+            if (!record.HasWorldPositionOffset)
+                return false;
+
+            return IsWorldPositionOffsetActiveForBounds(
+                cull.BoundsMin,
+                cull.BoundsMax,
+                record.WpoDisableDistance,
+                currentlyStatic);
+        }
+
+        private bool IsWorldPositionOffsetActiveForBounds(
+            float3 boundsMin,
+            float3 boundsMax,
+            float sectionWpoDisableDistance,
+            bool currentlyStatic)
+        {
+            float effectiveDisableDist =
+                VividSlabProgramDescriptor.CombineWorldPositionOffsetDisableDistance(
+                    sectionWpoDisableDistance,
+                    m_GlobalWpoDisableDistance);
+            if (effectiveDisableDist <= 0.0f || !m_HasWpoReferenceCameraPosWS)
+                return true;
+
+            float3 center = (boundsMin + boundsMax) * 0.5f;
+            float3 extent = math.max(boundsMax - boundsMin, float3.zero) * 0.5f;
+            float3 delta = math.max(math.abs(m_WpoReferenceCameraPosWS - center) - extent, float3.zero);
+            // Match GPU VividResolveEffectiveWpoPaddingWS 1.005x cutoff when demoting back to dynamic,
+            // and require a 1.05x hysteresis margin before promoting to static cache to prevent thrashing.
+            float threshold = effectiveDisableDist * (currentlyStatic ? 1.005f : 1.05f);
+            return math.lengthsq(delta) < threshold * threshold;
         }
 
         private readonly struct PrimitiveRecord
@@ -1769,13 +1856,15 @@ namespace VividRP.Runtime.PrimitiveScene
                 VividPrimitiveHandle handle,
                 int drawSectionOffset,
                 int drawSectionCount,
-                bool hasWorldPositionOffset)
+                bool hasWorldPositionOffset,
+                float wpoDisableDistance)
             {
                 SourceEntityId = sourceEntityId;
                 Handle = handle;
                 DrawSectionOffset = drawSectionOffset;
                 DrawSectionCount = drawSectionCount;
                 HasWorldPositionOffset = hasWorldPositionOffset;
+                WpoDisableDistance = wpoDisableDistance;
             }
 
             internal EntityId SourceEntityId { get; }
@@ -1783,6 +1872,7 @@ namespace VividRP.Runtime.PrimitiveScene
             internal int DrawSectionOffset { get; }
             internal int DrawSectionCount { get; }
             internal bool HasWorldPositionOffset { get; }
+            internal float WpoDisableDistance { get; }
         }
 
         private struct GeometryRecord

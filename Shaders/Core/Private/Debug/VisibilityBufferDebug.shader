@@ -231,17 +231,12 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
             return (laneMask & bit) != 0u;
         }
 
-        bool EvaluateSwRasterEligible(
+        bool EvaluateSwRasterClusterSmallEnough(
             const VividInstanceData instanceData,
-            const VividDecodedMeshlet meshlet,
-            const uint rasterBinIndex)
+            const VividDecodedMeshlet meshlet)
         {
             const float maxClusterPixels = _GPUDrivenDebugSwParams.y;
             if (_GPUDrivenDebugSwParams.x < 0.5f || maxClusterPixels <= 0.0f)
-                return false;
-
-            const float wpoPadWS = VividGetInstanceWpoPaddingWS(instanceData);
-            if (wpoPadWS > 0.0f || rasterBinIndex >= VIVIDRENDERERLISTID_ALPHA_TEST)
                 return false;
 
             const float2 viewportSize = _GPUDrivenDebugViewportSize.xy;
@@ -286,6 +281,39 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
 
             const float2 span = maxPx - minPx;
             return max(span.x, span.y) <= maxClusterPixels;
+        }
+
+        bool EvaluateSwRasterEligible(
+            const VividInstanceData instanceData,
+            const VividDecodedMeshlet meshlet,
+            const uint rasterBinIndex)
+        {
+            const float wpoPadWS = VividGetInstanceWpoPaddingWS(instanceData);
+            if (wpoPadWS > 0.0f || rasterBinIndex >= VIVIDRENDERERLISTID_ALPHA_TEST)
+                return false;
+
+            return EvaluateSwRasterClusterSmallEnough(instanceData, meshlet);
+        }
+
+        bool EvaluateSwMaskedRasterEligible(
+            const VividInstanceData instanceData,
+            const VividDecodedMeshlet meshlet,
+            const uint materialIndex,
+            const uint rasterBinIndex)
+        {
+            const float wpoPadWS = VividGetInstanceWpoPaddingWS(instanceData);
+            if (wpoPadWS > 0.0f)
+                return false;
+
+            const bool fixedFunctionAlphaTest =
+                rasterBinIndex >= VIVIDRENDERERLISTID_ALPHA_TEST
+                && rasterBinIndex < VIVIDRENDERERLISTID_COUNT;
+            const bool slabStaticMaskedFallback =
+                VividMaterialAllowsStaticMaskedSwFallback(materialIndex, wpoPadWS);
+            if (!fixedFunctionAlphaTest && !slabStaticMaskedFallback)
+                return false;
+
+            return EvaluateSwRasterClusterSmallEnough(instanceData, meshlet);
         }
 
         float RemapDepthPerceptual(float deviceDepth)
@@ -550,8 +578,22 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
                 VividMaterialRuntimeHeader runtimeHeader;
                 VividMaterialProgramData programData;
                 uint programStatus = VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData);
+                float effectiveWpoPadWS = VividGetInstanceWpoPaddingWS(instanceData);
+                VividMaterialData materialData = PullMaterialData(materialIndex);
+                uint resolvedRendererListID = GetRendererListID(instanceData, materialData);
+                uint rasterBinIndex = ResolveMainRasterBin(
+                    materialIndex,
+                    resolvedRendererListID,
+                    (uint)max(_GPUDrivenDebugRasterBinCount, VIVIDRENDERERLISTID_COUNT),
+                    effectiveWpoPadWS);
+                VividDecodedMeshlet meshlet = PullMeshletData(value.MeshletID);
+
+                if (EvaluateSwMaskedRasterEligible(instanceData, meshlet, materialIndex, rasterBinIndex))
+                    return float3(0.10, 0.86, 0.72);     // Teal: Compute SW Masked Raster (Micro-polygon Foliage/AlphaClip)
+
                 bool programmableRaster = programStatus == VIVID_MATERIAL_PROGRAM_KNOWN
-                    && (programData.CapabilityFlags & VIVIDMATERIALPROGRAMCAPABILITIES_PROGRAMMABLE_RASTER) != 0u;
+                    && (programData.CapabilityFlags & VIVIDMATERIALPROGRAMCAPABILITIES_PROGRAMMABLE_RASTER) != 0u
+                    && !VividMaterialAllowsStaticOpaqueFallback(materialIndex, effectiveWpoPadWS);
 
                 if (programmableRaster)
                 {
@@ -561,24 +603,16 @@ Shader "Hidden/VividRP/VisibilityBufferDebug"
                     return float3(0.74, 0.26, 0.98);     // Purple: HW Programmable Slab Raster
                 }
 
-                VividMaterialData materialData = PullMaterialData(materialIndex);
                 if (_GPUDrivenDebugSwParams.w > 0.5f
                     && (materialData.MaterialFlags & VIVIDMATERIALFLAGS_TERRAIN_NANITE_TESSELLATION) != 0u)
                 {
                     return float3(1.00, 0.18, 0.48); // Magenta: Nanite Tessellation Compute Raster (Terrain)
                 }
 
-                uint resolvedRendererListID = GetRendererListID(instanceData, materialData);
-                uint rasterBinIndex = ResolveMainRasterBin(
-                    materialIndex,
-                    resolvedRendererListID,
-                    (uint)max(_GPUDrivenDebugRasterBinCount, VIVIDRENDERERLISTID_COUNT));
-
                 bool alphaTest = (resolvedRendererListID & VIVIDRENDERERLISTID_ALPHA_TEST) != 0u;
                 if (alphaTest)
                     return float3(0.98, 0.82, 0.16);     // Yellow: HW Fixed-Function AlphaTest
 
-                VividDecodedMeshlet meshlet = PullMeshletData(value.MeshletID);
                 if (EvaluateSwRasterEligible(instanceData, meshlet, rasterBinIndex))
                     return float3(0.14, 0.88, 0.36);     // Green: Compute SW Raster (Micro-polygon)
 

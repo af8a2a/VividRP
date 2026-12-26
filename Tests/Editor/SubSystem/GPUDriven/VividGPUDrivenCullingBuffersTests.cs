@@ -536,9 +536,13 @@ namespace VividRP.Editor.Tests
                     + VividGPUDrivenSceneData.CullSlotsPerProgrammableRasterProgram;
                 Assert.That(sceneData.ProgrammableVisibilityRasterProgramCount, Is.EqualTo(1));
                 Assert.That(sceneData.MainViewRasterBinCount, Is.EqualTo(expectedMainBins));
+                uint packedProgBinBase = sceneData.MutableMaterialRasterBinBases[progMaterialIndex];
                 Assert.That(
-                    sceneData.MutableMaterialRasterBinBases[progMaterialIndex],
+                    packedProgBinBase & VividGPUDrivenSceneData.MaterialRasterBinIndexMask,
                     Is.EqualTo((uint)VividRendererListID.Count));
+                Assert.That(
+                    (packedProgBinBase & VividGPUDrivenSceneData.MaterialRasterBinAllowStaticOpaqueFallbackFlag) != 0u,
+                    Is.True);
                 Assert.That(sceneData.MutableMaterialRasterBinBases[standardMaterialIndex], Is.EqualTo(0u));
 
                 using var mainBuffers = new VividGPUDrivenCullingBuffers(supportsOcclusion: true);

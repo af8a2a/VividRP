@@ -52,7 +52,10 @@ RWByteAddressBuffer _RecoveredMeshletIndirectDrawArgs;
 RWStructuredBuffer<VividMeshletRenderRequestPacked> _SwVisibleMeshletRenderRequests;
 RWStructuredBuffer<uint> _SwVisibleMeshletCounter;
 RWStructuredBuffer<uint> _SwVisibleMeshletIndirectDispatchArgs;
+RWStructuredBuffer<VividMeshletRenderRequestPacked> _SwMaskedVisibleMeshletRenderRequests;
+RWStructuredBuffer<uint> _SwMaskedVisibleMeshletCounter;
 uint _SwRasterEnabled;
+uint _SwMaskedRasterEnabled;
 float _SwRasterMaxClusterPixels;
 float4 _SwRasterViewportSize;
 float4x4 _SwRasterViewProjectionMatrix;
@@ -122,6 +125,7 @@ void AppendVisibleMeshlet(
 
 bool TryAppendSwMeshlet(
     const VividMeshletRenderRequestPacked renderRequest,
+    const uint materialIndex,
     const uint rendererListIndex,
     const VividInstanceCullBounds cullBounds,
     const float wpoPadWS)
@@ -132,7 +136,7 @@ bool TryAppendSwMeshlet(
     if (_SwRasterEnabled == 0u || _SwVisibleMeshletCapacity == 0u)
         return false;
 
-    if (!VividIsSwRasterEligible(
+    if (VividIsSwRasterEligible(
             cullBounds,
             rendererListIndex,
             wpoPadWS,
@@ -140,16 +144,35 @@ bool TryAppendSwMeshlet(
             _SwRasterViewportSize.xy,
             _SwRasterMaxClusterPixels))
     {
-        return false;
+        uint swIndex;
+        InterlockedAdd(_SwVisibleMeshletCounter[0], 1u, swIndex);
+        if (swIndex >= _SwVisibleMeshletCapacity)
+            return false;
+
+        _SwVisibleMeshletRenderRequests[swIndex] = renderRequest;
+        return true;
     }
 
-    uint swIndex;
-    InterlockedAdd(_SwVisibleMeshletCounter[0], 1u, swIndex);
-    if (swIndex >= _SwVisibleMeshletCapacity)
-        return false;
+    if (_SwMaskedRasterEnabled != 0u
+        && VividIsSwMaskedRasterEligible(
+            cullBounds,
+            materialIndex,
+            rendererListIndex,
+            wpoPadWS,
+            _SwRasterViewProjectionMatrix,
+            _SwRasterViewportSize.xy,
+            _SwRasterMaxClusterPixels))
+    {
+        uint swMaskedIndex;
+        InterlockedAdd(_SwMaskedVisibleMeshletCounter[0], 1u, swMaskedIndex);
+        if (swMaskedIndex >= _SwVisibleMeshletCapacity)
+            return false;
 
-    _SwVisibleMeshletRenderRequests[swIndex] = renderRequest;
-    return true;
+        _SwMaskedVisibleMeshletRenderRequests[swMaskedIndex] = renderRequest;
+        return true;
+    }
+
+    return false;
 #endif
 }
 
@@ -173,10 +196,12 @@ bool TryResolveCulledMeshlet(
     const uint candidateIndex,
     const uint cullingContextIndex,
     out VividMeshletRenderRequestPacked renderRequest,
+    out uint materialIndex,
     out uint rendererListIndex,
     out VividInstanceCullBounds cullBounds,
     out float outWpoPadWS)
 {
+    materialIndex = 0xffffffffu;
     outWpoPadWS = 0.0f;
     if (candidateIndex >= _VisibleMeshletRenderRequestCounter[cullingContextIndex])
     {
@@ -198,21 +223,23 @@ bool TryResolveCulledMeshlet(
     }
 
     const VividInstanceMeshletCullData instanceData = PullInstanceMeshletCullData(renderRequest.InstanceID_LOD);
+    materialIndex = instanceData.LegacyMaterialIndex;
     const uint resolvedRendererListID = ResolveRendererListID(
         instanceData.BaseRendererListID,
         instanceData.InstanceFlags,
         (uint) cullingContext.PassMask);
+    const float wpoPadWS = instanceData.WpoPaddingWS;
+    outWpoPadWS = wpoPadWS;
 #if defined(VIVID_VSM_EARLY_CULL)
     rendererListIndex = min(resolvedRendererListID, VIVIDRENDERERLISTID_COUNT - 1u);
 #else
     rendererListIndex = ResolveMainRasterBin(
         instanceData.LegacyMaterialIndex,
         resolvedRendererListID,
-        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT));
+        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT),
+        wpoPadWS);
 #endif
     const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
-    const float wpoPadWS = instanceData.WpoPaddingWS;
-    outWpoPadWS = wpoPadWS;
 
 #if defined(VIVID_VSM_AFFINE_BOUNDS)
     VividVSMLocalBounds bounds = VividVSMLoadMeshletBounds(renderRequest.MeshletID, meshlet.BoundingSphere);
@@ -272,6 +299,7 @@ void RunCulling(const uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     VividMeshletRenderRequestPacked renderRequest;
+    uint materialIndex;
     uint rendererListIndex;
     VividInstanceCullBounds cullBounds;
     float wpoPadWS;
@@ -279,6 +307,7 @@ void RunCulling(const uint3 dispatchThreadID : SV_DispatchThreadID)
             dispatchThreadID.x,
             cullingContextIndex,
             renderRequest,
+            materialIndex,
             rendererListIndex,
             cullBounds,
             wpoPadWS))
@@ -294,7 +323,7 @@ void RunCulling(const uint3 dispatchThreadID : SV_DispatchThreadID)
 #endif
 
 #if defined(VIVID_SW_RASTER_SPLIT)
-    if (TryAppendSwMeshlet(renderRequest, rendererListIndex, cullBounds, wpoPadWS))
+    if (TryAppendSwMeshlet(renderRequest, materialIndex, rendererListIndex, cullBounds, wpoPadWS))
         return;
 #endif
 
@@ -311,6 +340,7 @@ void CSOcclusionTestAll(const uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     VividMeshletRenderRequestPacked renderRequest;
+    uint materialIndex;
     uint rendererListIndex;
     VividInstanceCullBounds cullBounds;
     float wpoPadWS;
@@ -318,6 +348,7 @@ void CSOcclusionTestAll(const uint3 dispatchThreadID : SV_DispatchThreadID)
             dispatchThreadID.x,
             cullingContextIndex,
             renderRequest,
+            materialIndex,
             rendererListIndex,
             cullBounds,
             wpoPadWS))
@@ -337,7 +368,7 @@ void CSOcclusionTestAll(const uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
 #if defined(VIVID_SW_RASTER_SPLIT)
-    if (TryAppendSwMeshlet(renderRequest, rendererListIndex, cullBounds, wpoPadWS))
+    if (TryAppendSwMeshlet(renderRequest, materialIndex, rendererListIndex, cullBounds, wpoPadWS))
         return;
 #endif
 
@@ -396,7 +427,8 @@ void ExecuteOcclusionTestCulled(const uint3 dispatchThreadID)
     const uint rendererListIndex = ResolveMainRasterBin(
         instanceData.LegacyMaterialIndex,
         resolvedRendererListID,
-        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT));
+        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT),
+        instanceData.WpoPaddingWS);
     const VividDecodedMeshlet meshlet = PullMeshletData(renderRequest.MeshletID);
     VividInstanceCullBounds cullBounds = VividExpandCullBoundsWS(
         VividBuildMeshletCullBounds(meshlet.BoundingSphere, instanceData.ObjectToWorldMatrix),
@@ -404,7 +436,12 @@ void ExecuteOcclusionTestCulled(const uint3 dispatchThreadID)
     if (!IsMeshletVisibleAfterOcclusion(cullBounds))
         return;
 
-    if (TryAppendSwMeshlet(renderRequest, rendererListIndex, cullBounds, instanceData.WpoPaddingWS))
+    if (TryAppendSwMeshlet(
+            renderRequest,
+            instanceData.LegacyMaterialIndex,
+            rendererListIndex,
+            cullBounds,
+            instanceData.WpoPaddingWS))
         return;
 
     AppendRecoveredMeshlet(renderRequest, rendererListIndex);
@@ -430,7 +467,8 @@ void CSCountOccludedMeshletsByBin(const uint3 dispatchThreadID : SV_DispatchThre
     const uint rendererListIndex = ResolveMainRasterBin(
         instanceData.LegacyMaterialIndex,
         resolvedRendererListID,
-        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT));
+        max(_RasterBinCount, VIVIDRENDERERLISTID_COUNT),
+        instanceData.WpoPaddingWS);
     InterlockedAdd(_VisibleRendererListMeshletCounts[rendererListIndex], 1u);
 }
 
@@ -439,6 +477,7 @@ void CSOcclusionTestRecoveredCandidates(const uint3 dispatchThreadID : SV_Dispat
 {
     const uint cullingContextIndex = 0u;
     VividMeshletRenderRequestPacked renderRequest;
+    uint materialIndex;
     uint rendererListIndex;
     VividInstanceCullBounds cullBounds;
     float wpoPadWS;
@@ -446,6 +485,7 @@ void CSOcclusionTestRecoveredCandidates(const uint3 dispatchThreadID : SV_Dispat
             dispatchThreadID.x,
             cullingContextIndex,
             renderRequest,
+            materialIndex,
             rendererListIndex,
             cullBounds,
             wpoPadWS))
@@ -456,7 +496,7 @@ void CSOcclusionTestRecoveredCandidates(const uint3 dispatchThreadID : SV_Dispat
     if (!IsMeshletVisibleAfterOcclusion(cullBounds))
         return;
 
-    if (TryAppendSwMeshlet(renderRequest, rendererListIndex, cullBounds, wpoPadWS))
+    if (TryAppendSwMeshlet(renderRequest, materialIndex, rendererListIndex, cullBounds, wpoPadWS))
         return;
 
     AppendRecoveredMeshlet(renderRequest, rendererListIndex);

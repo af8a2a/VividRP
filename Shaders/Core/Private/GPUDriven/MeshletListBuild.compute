@@ -163,7 +163,8 @@ void RunCulling(const uint3 groupThreadID : SV_GroupThreadID, const uint3 groupI
         const uint rendererListIndex = ResolveMainRasterBin(
             instanceData.LegacyMaterialIndex,
             resolvedRendererListID,
-            effectiveRasterBinCount);
+            effectiveRasterBinCount,
+            wpoPadWS);
 #endif
 
 #if defined(VIVID_VSM_BATCH)

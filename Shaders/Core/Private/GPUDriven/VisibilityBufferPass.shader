@@ -89,17 +89,26 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 float4x4 objectToWorldMatrix;
                 float4x4 worldToObjectMatrix;
                 uint materialIndex;
+                float effectiveWpoPadWS;
                 if (!TryPullInstanceMainRasterData(
                         renderRequest.InstanceID_LOD,
                         objectToWorldMatrix,
                         worldToObjectMatrix,
-                        materialIndex))
+                        materialIndex,
+                        effectiveWpoPadWS))
                 {
                     return output;
                 }
+                bool allowStaticOpaqueFallback = false;
+                #ifndef _ALPHATEST_ON
+                allowStaticOpaqueFallback = VividMaterialAllowsStaticOpaqueFallback(
+                    materialIndex,
+                    effectiveWpoPadWS);
+                #endif
                 VividMaterialRuntimeHeader runtimeHeader;
                 VividMaterialProgramData programData;
-                if (VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData) == VIVID_MATERIAL_PROGRAM_KNOWN
+                if (!allowStaticOpaqueFallback
+                    && VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData) == VIVID_MATERIAL_PROGRAM_KNOWN
                     && (programData.CapabilityFlags & VIVIDMATERIALPROGRAMCAPABILITIES_PROGRAMMABLE_RASTER) != 0u)
                 {
                     return output;
@@ -194,6 +203,8 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             StructuredBuffer<uint> _SwVisPackedBuffer;
             StructuredBuffer<VividMeshletRenderRequestPacked> _SwVisibleMeshletRenderRequests;
             StructuredBuffer<uint> _SwVisibleMeshletCounter;
+            StructuredBuffer<VividMeshletRenderRequestPacked> _SwMaskedVisibleMeshletRenderRequests;
+            StructuredBuffer<uint> _SwMaskedVisibleMeshletCounter;
             float4 _SwRasterViewportSize;
 
             struct MergeVaryings
@@ -210,7 +221,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             MergeVaryings VertMerge(uint vertexID : SV_VertexID)
             {
                 MergeVaryings output;
-                if (_SwVisibleMeshletCounter[0] == 0u)
+                if (_SwVisibleMeshletCounter[0] == 0u && _SwMaskedVisibleMeshletCounter[0] == 0u)
                 {
                     output.positionCS = float4(0.0f, 0.0f, 0.0f, 0.0f);
                     return output;
@@ -231,9 +242,18 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 if (packedVis == 0u)
                     discard;
 
+                bool isMaskedQueue;
                 uint requestIndex, triangleIndex;
-                VividUnpackSwVisibility32(packedVis, requestIndex, triangleIndex);
-                const VividMeshletRenderRequestPacked request = _SwVisibleMeshletRenderRequests[requestIndex];
+                VividUnpackSwVisibility32(packedVis, isMaskedQueue, requestIndex, triangleIndex);
+                VividMeshletRenderRequestPacked request;
+                if (isMaskedQueue)
+                {
+                    request = _SwMaskedVisibleMeshletRenderRequests[requestIndex];
+                }
+                else
+                {
+                    request = _SwVisibleMeshletRenderRequests[requestIndex];
+                }
 
                 VividVisibilityBufferValue value;
                 value.InstanceID = request.InstanceID_LOD;

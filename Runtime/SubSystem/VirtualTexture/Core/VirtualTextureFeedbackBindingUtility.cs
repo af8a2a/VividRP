@@ -159,8 +159,14 @@ namespace VividRP.Runtime
                 VirtualTextureShaderIDs._VTPageTable,
                 binding.PageTableBuffer);
             BindPhysicalCachesToCompute(cmd, computeShader, kernelIndex, binding);
-            cmd.SetComputeFloatParams(computeShader, VirtualTextureShaderIDs._VTSpaceParams, spaceParams);
-            cmd.SetComputeFloatParams(computeShader, VirtualTextureShaderIDs._VTMipOffsets, mipOffsets);
+            // HLSL `float _VTSpaceParams[N]` / `float _VTMipOffsets[M]` place each element in
+            // its own 16-byte cbuffer slot (.x). Unity's CommandBuffer.SetComputeFloatParams
+            // packs 4 floats per float4 slot, which shifts every element after index 0;
+            // upload via Vector4[] + SetComputeVectorArrayParam to match HLSL array layout.
+            PackFloatArrayToVectors(spaceParams, ref s_SpaceParamsVectors);
+            PackFloatArrayToVectors(mipOffsets, ref s_MipOffsetsVectors);
+            cmd.SetComputeVectorArrayParam(computeShader, VirtualTextureShaderIDs._VTSpaceParams, s_SpaceParamsVectors);
+            cmd.SetComputeVectorArrayParam(computeShader, VirtualTextureShaderIDs._VTMipOffsets, s_MipOffsetsVectors);
             cmd.SetComputeVectorArrayParam(computeShader, VirtualTextureShaderIDs._VTLayerFallbacks, layerFallbacks);
             cmd.SetComputeIntParam(computeShader, VirtualTextureShaderIDs._VTFeedbackEnabled, 0);
             cmd.SetComputeVectorParam(computeShader, VirtualTextureShaderIDs._VTFeedbackViewParams, Vector4.zero);
@@ -206,6 +212,24 @@ namespace VividRP.Runtime
         private static ComputeBuffer s_DummyFeedbackHash;
         private static bool s_DummyCleanupRegistered;
         private static readonly Vector4[] s_PhysicalCacheParams = new Vector4[4];
+        private static Vector4[] s_SpaceParamsVectors = new Vector4[VirtualTextureSpaceShaderParams.IntCount];
+        private static Vector4[] s_MipOffsetsVectors = new Vector4[VirtualTextureFeedbackProcessor.MaxMipCount];
+
+        private static void PackFloatArrayToVectors(float[] source, ref Vector4[] destination)
+        {
+            if (source == null)
+            {
+                if (destination != null)
+                    Array.Clear(destination, 0, destination.Length);
+                return;
+            }
+
+            if (destination == null || destination.Length != source.Length)
+                destination = new Vector4[source.Length];
+
+            for (int i = 0; i < source.Length; i++)
+                destination[i] = new Vector4(source[i], 0.0f, 0.0f, 0.0f);
+        }
 
         private static void ReleaseDummyFeedbackBuffers()
         {

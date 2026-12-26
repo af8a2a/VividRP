@@ -1208,9 +1208,9 @@ SubShader
             }
             #endif
 
-            return input.objectMotion > 0.0f
-                ? EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter)
-                : EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+            if (input.objectMotion > 0.0f)
+                return EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+            return EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
         }
         ENDHLSL
     }
@@ -1312,7 +1312,8 @@ SubShader
                 runtimeHeader,
                 programData);
             if (programStatus != VIVID_MATERIAL_PROGRAM_KNOWN
-                || runtimeHeader.ProgramID != _TargetSlabProgramID)
+                || runtimeHeader.ProgramID != _TargetSlabProgramID
+                || VividMaterialAllowsStaticOpaqueFallback(instanceData.MaterialIndex, instanceData.AABBMax.w))
             {
                 return output;
             }
@@ -1655,7 +1656,8 @@ SubShader
                 runtimeHeader,
                 programData);
             if (programStatus != VIVID_MATERIAL_PROGRAM_KNOWN
-                || runtimeHeader.ProgramID != _TargetSlabProgramID)
+                || runtimeHeader.ProgramID != _TargetSlabProgramID
+                || VividMaterialAllowsStaticOpaqueFallback(instanceData.MaterialIndex, instanceData.AABBMax.w))
             {
                 return output;
             }

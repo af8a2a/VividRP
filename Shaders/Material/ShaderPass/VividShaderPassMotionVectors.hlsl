@@ -20,9 +20,9 @@ VividMotionVectorOutput Frag(VividPackedVaryingsMesh packedInput)
 
     FragInputs input = UnpackVividVaryingsMeshToFragInputs(packedInput);
     VividApplyAlphaClip(input);
-    return packedInput.objectMotion > 0.0
-        ? EncodeMotionVectorFromCsPositions(packedInput.positionCSNoJitter, packedInput.previousPositionCSNoJitter)
-        : EncodeCameraMotionVectorFromCsPositions(packedInput.positionCSNoJitter, packedInput.previousPositionCSNoJitter);
+    if (packedInput.objectMotion > 0.0)
+        return EncodeMotionVectorFromCsPositions(packedInput.positionCSNoJitter, packedInput.previousPositionCSNoJitter);
+    return EncodeCameraMotionVectorFromCsPositions(packedInput.positionCSNoJitter, packedInput.previousPositionCSNoJitter);
 }
 
 #endif

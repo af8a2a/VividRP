@@ -117,6 +117,7 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _OccludedHierarchyNodeArgs = Shader.PropertyToID(nameof(_OccludedHierarchyNodeArgs));
         public static readonly int _OccludedHierarchyNodeCapacity = Shader.PropertyToID(nameof(_OccludedHierarchyNodeCapacity));
         public static readonly int _SwRasterEnabled = Shader.PropertyToID(nameof(_SwRasterEnabled));
+        public static readonly int _SwMaskedRasterEnabled = Shader.PropertyToID(nameof(_SwMaskedRasterEnabled));
         public static readonly int _SwRasterMaxClusterPixels = Shader.PropertyToID(nameof(_SwRasterMaxClusterPixels));
         public static readonly int _SwRasterViewportSize = Shader.PropertyToID(nameof(_SwRasterViewportSize));
         public static readonly int _SwRasterViewProjectionMatrix = Shader.PropertyToID(nameof(_SwRasterViewProjectionMatrix));
@@ -124,6 +125,9 @@ namespace VividRP.Runtime.GPUDriven
         public static readonly int _SwVisibleMeshletRenderRequests = Shader.PropertyToID(nameof(_SwVisibleMeshletRenderRequests));
         public static readonly int _SwVisibleMeshletCounter = Shader.PropertyToID(nameof(_SwVisibleMeshletCounter));
         public static readonly int _SwVisibleMeshletIndirectDispatchArgs = Shader.PropertyToID(nameof(_SwVisibleMeshletIndirectDispatchArgs));
+        public static readonly int _SwMaskedVisibleMeshletRenderRequests = Shader.PropertyToID(nameof(_SwMaskedVisibleMeshletRenderRequests));
+        public static readonly int _SwMaskedVisibleMeshletCounter = Shader.PropertyToID(nameof(_SwMaskedVisibleMeshletCounter));
+        public static readonly int _SwMaskedVisibleMeshletIndirectDispatchArgs = Shader.PropertyToID(nameof(_SwMaskedVisibleMeshletIndirectDispatchArgs));
         public static readonly int _SwVisibleMeshletCapacity = Shader.PropertyToID(nameof(_SwVisibleMeshletCapacity));
         public static readonly int _SwDepthBuffer = Shader.PropertyToID(nameof(_SwDepthBuffer));
         public static readonly int _SwDepthBufferSRV = Shader.PropertyToID(nameof(_SwDepthBufferSRV));

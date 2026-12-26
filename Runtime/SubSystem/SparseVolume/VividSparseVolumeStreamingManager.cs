@@ -29,8 +29,25 @@ namespace VividRP.Runtime
         public const int UsablePoolBricks = TotalPoolBricks - 1; // 2047 (index 0 = Null Tile)
         public const int MaxUploadBricksPerDispatch = 512;
 
-        private const int AsyncWorkerSlots = 2;
+        public const int MinAsyncWorkerSlots = 2;
+        public const int MaxAsyncWorkerSlots = 8;
+        private const int DefaultMinScaledWorkerSlots = 4;
+        private const int DefaultMaxScaledWorkerSlots = 6;
+        private const int PendingQueueCapacity = 32;
         private const int PrefetchLookaheadFrames = 2;
+
+        private const int SlotStateIdle = 0;
+        private const int SlotStateReading = 1;
+        private const int SlotStateReady = 2;
+        private const int SlotStateFailed = 3;
+
+        internal enum AsyncReadPriority : byte
+        {
+            UrgentFrameA = 0,
+            UrgentFrameB = 1,
+            UpgradeMip = 2,
+            Lookahead = 3
+        }
 
         /// <summary>
         /// Number of frames a resident frame must remain at a coarser camera Mip demand
@@ -182,9 +199,33 @@ namespace VividRP.Runtime
             }
         }
 
+        private struct CachedWorkerStream
+        {
+            public string FilePath;
+            public FileStream Stream;
+        }
+
+        private struct PendingAsyncReadRequest
+        {
+            public FrameCacheKey Key;
+            public string FilePath;
+            public VividSparseVolumeFormat.FileHeader Header;
+            public VividSparseVolumeFormat.FrameDirectoryEntry Entry;
+            public VividSparseVolumeFormat.MipSliceEntry[] MipSlices;
+            public int MipLevelCount;
+            public int RequestedMinMip;
+            public int RequestedMaxMip;
+            public AsyncReadPriority Priority;
+            public byte LookaheadDistance;
+            public long Sequence;
+        }
+
         private sealed class AsyncReadSlot
         {
-            public volatile int State; // 0 = Idle, 1 = Reading, 2 = Ready, 3 = Failed
+            public int State; // SlotStateIdle..SlotStateFailed (accessed via Volatile/Interlocked)
+            public int CancelFlag; // 0 = active, 1 = cancelled/invalidated (accessed via Volatile)
+            public readonly object StreamLock = new();
+            public readonly Dictionary<EntityId, CachedWorkerStream> StreamCache = new(8);
             public FrameCacheKey Key;
             public string FilePath;
             public VividSparseVolumeFormat.FileHeader Header;
@@ -207,7 +248,11 @@ namespace VividRP.Runtime
         private static readonly Dictionary<EntityId, ComponentPageTableState> s_ComponentStates = new(16);
         private static readonly List<EntityId> s_StaleCompIds = new(16);
         private static readonly Stack<int> s_FreePoolIndices = new(TotalPoolBricks);
-        private static readonly AsyncReadSlot[] s_AsyncSlots = new AsyncReadSlot[AsyncWorkerSlots];
+        private static int s_ConfiguredAsyncWorkerSlotCount = ComputeDefaultAsyncWorkerSlotCount(Environment.ProcessorCount);
+        private static AsyncReadSlot[] s_AsyncSlots = Array.Empty<AsyncReadSlot>();
+        private static readonly PendingAsyncReadRequest[] s_PendingQueue = new PendingAsyncReadRequest[PendingQueueCapacity];
+        private static int s_PendingCount;
+        private static long s_PendingSequence;
         private static readonly WaitCallback s_AsyncReadWorkerDelegate = AsyncReadWorker;
 
         private static byte[] s_SyncCompressedScratch;
@@ -224,6 +269,8 @@ namespace VividRP.Runtime
         private static long s_TotalAsyncUpgradesCompleted;
         private static long s_TotalBricksUploaded;
         private static long s_TotalMipTrims;
+        private static long s_TotalDroppedPrefetches;
+        private static long s_TotalCacheMissFallbackFrames;
 
         private static ComputeShader s_UploadCompute;
         private static int s_ClearPageTableKernel = -1;
@@ -294,6 +341,25 @@ namespace VividRP.Runtime
         public static long TotalAsyncUpgradesCompleted => s_TotalAsyncUpgradesCompleted;
         public static long TotalBricksUploaded => s_TotalBricksUploaded;
         public static long TotalMipTrims => s_TotalMipTrims;
+        public static long TotalDroppedPrefetches => s_TotalDroppedPrefetches;
+        public static int PendingAsyncRequestCount => s_PendingCount;
+        public static long TotalCacheMissFallbackFrames => s_TotalCacheMissFallbackFrames;
+
+        /// <summary>
+        /// Bounded configurable async worker slot count (<see cref="MinAsyncWorkerSlots"/> .. <see cref="MaxAsyncWorkerSlots"/>).
+        /// Defaults to 4..6 slots scaled by CPU core count; applied on <see cref="Initialize"/>.
+        /// </summary>
+        public static int AsyncWorkerSlotCount
+        {
+            get => s_AsyncSlots != null && s_AsyncSlots.Length > 0 ? s_AsyncSlots.Length : s_ConfiguredAsyncWorkerSlotCount;
+            set => s_ConfiguredAsyncWorkerSlotCount = Mathf.Clamp(value, MinAsyncWorkerSlots, MaxAsyncWorkerSlots);
+        }
+
+        internal static int ComputeDefaultAsyncWorkerSlotCount(int processorCount)
+        {
+            int scaled = Mathf.Max(processorCount / 2, DefaultMinScaledWorkerSlots);
+            return Mathf.Clamp(scaled, DefaultMinScaledWorkerSlots, DefaultMaxScaledWorkerSlots);
+        }
 
         public static void ResetTelemetry()
         {
@@ -302,6 +368,8 @@ namespace VividRP.Runtime
             s_TotalAsyncUpgradesCompleted = 0;
             s_TotalBricksUploaded = 0;
             s_TotalMipTrims = 0;
+            s_TotalDroppedPrefetches = 0;
+            s_TotalCacheMissFallbackFrames = 0;
         }
 
         /// <summary>
@@ -397,19 +465,48 @@ namespace VividRP.Runtime
 
         public static void Deinitialize()
         {
-            // Wait briefly for any active background I/O worker before closing files/buffers
-            for (int i = 0; i < s_AsyncSlots.Length; i++)
+            ClearPendingQueue();
+
+            // Signal cancellation and wait for any active background I/O worker before closing files/buffers
+            if (s_AsyncSlots != null)
             {
-                var slot = s_AsyncSlots[i];
-                if (slot == null)
-                    continue;
-                int spin = 0;
-                while (slot.State == 1 && spin < 200)
+                for (int i = 0; i < s_AsyncSlots.Length; i++)
                 {
-                    Thread.Sleep(2);
-                    spin++;
+                    var slot = s_AsyncSlots[i];
+                    if (slot == null)
+                        continue;
+                    Volatile.Write(ref slot.CancelFlag, 1);
                 }
-                slot.State = 0;
+
+                for (int i = 0; i < s_AsyncSlots.Length; i++)
+                {
+                    var slot = s_AsyncSlots[i];
+                    if (slot == null)
+                        continue;
+                    int spin = 0;
+                    while (Volatile.Read(ref slot.State) == SlotStateReading && spin < 1000)
+                    {
+                        Thread.Sleep(2);
+                        spin++;
+                    }
+
+                    lock (slot.StreamLock)
+                    {
+                        DisposeAllSlotStreamsLocked(slot);
+                        slot.FilePath = null;
+                        slot.MipSlices = null;
+                        if (Volatile.Read(ref slot.State) != SlotStateReading)
+                        {
+                            Volatile.Write(ref slot.State, SlotStateIdle);
+                            Volatile.Write(ref slot.CancelFlag, 0);
+                        }
+                        else
+                        {
+                            // Orphan timed-out slot with CancelFlag=1 so late worker exits safely without opening files
+                            s_AsyncSlots[i] = new AsyncReadSlot();
+                        }
+                    }
+                }
             }
 
             foreach (var kvp in s_OpenStreams)
@@ -450,7 +547,43 @@ namespace VividRP.Runtime
             if (asset == null)
                 return;
 
-            var assetId = asset.GetEntityId();
+            InvalidateAssetInternal(asset.GetEntityId());
+        }
+
+        internal static void InvalidateAssetInternal(EntityId assetId)
+        {
+            PurgePendingQueueForAsset(assetId);
+
+            if (s_AsyncSlots != null)
+            {
+                for (int i = 0; i < s_AsyncSlots.Length; i++)
+                {
+                    var slot = s_AsyncSlots[i];
+                    if (slot == null)
+                        continue;
+
+                    if (Volatile.Read(ref slot.State) != SlotStateIdle && slot.Key.AssetId == assetId)
+                        Volatile.Write(ref slot.CancelFlag, 1);
+
+                    lock (slot.StreamLock)
+                    {
+                        if (slot.StreamCache.TryGetValue(assetId, out var cached))
+                        {
+                            cached.Stream?.Dispose();
+                            slot.StreamCache.Remove(assetId);
+                        }
+
+                        if (slot.Key.AssetId == assetId)
+                        {
+                            if (Interlocked.CompareExchange(ref slot.State, SlotStateIdle, SlotStateReady) == SlotStateReady)
+                                Volatile.Write(ref slot.CancelFlag, 0);
+                            else if (Interlocked.CompareExchange(ref slot.State, SlotStateIdle, SlotStateFailed) == SlotStateFailed)
+                                Volatile.Write(ref slot.CancelFlag, 0);
+                        }
+                    }
+                }
+            }
+
             if (s_OpenStreams.TryGetValue(assetId, out var streamState))
             {
                 streamState.Dispose();
@@ -539,33 +672,107 @@ namespace VividRP.Runtime
             int highestMipLevel = Mathf.Max(mipLevelCount - 1, 0);
             int clampedTargetMip = Mathf.Clamp(requestedMinMip, 0, highestMipLevel);
 
-            component.ResolveFrameIndices(out int frameA, out int frameB, out float blendAlpha);
-            frameA = Mathf.Clamp(frameA, 0, streamState.Header.FrameCount - 1);
-            frameB = Mathf.Clamp(frameB, 0, streamState.Header.FrameCount - 1);
-            bool needFrameB = frameB != frameA && blendAlpha > 1e-4f;
+            component.ResolveFrameIndices(out int requestedFrameA, out int requestedFrameB, out float blendAlpha);
+            requestedFrameA = Mathf.Clamp(requestedFrameA, 0, streamState.Header.FrameCount - 1);
+            requestedFrameB = Mathf.Clamp(requestedFrameB, 0, streamState.Header.FrameCount - 1);
+            bool originalNeedFrameB = requestedFrameB != requestedFrameA && blendAlpha > 1e-4f;
+            bool needFrameB = originalNeedFrameB;
+            int boundFrameA = requestedFrameA;
+            int boundFrameB = requestedFrameB;
+
+            var compId = component.GetEntityId();
 
             // 2. Ensure Frame A is resident at [clampedTargetMip .. highestMipLevel]
-            var entryA = EnsureFrameResident(cmd, assetId, streamState, frameA, clampedTargetMip, currentFrame, allowSyncLoad, allowSyncUpgrade);
+            var entryA = EnsureFrameResident(
+                cmd,
+                assetId,
+                streamState,
+                requestedFrameA,
+                clampedTargetMip,
+                currentFrame,
+                allowSyncLoad,
+                allowSyncUpgrade,
+                AsyncReadPriority.UrgentFrameA);
+
+            bool usedFallbackFrame = false;
             if (entryA == null)
-                return false;
+            {
+                if (s_ComponentStates.TryGetValue(compId, out var existingCompState)
+                    && existingCompState.BoundAssetId == assetId
+                    && existingCompState.BoundFrameA >= 0)
+                {
+                    var fallbackKey = new FrameCacheKey(assetId, existingCompState.BoundFrameA);
+                    if (s_ResidentFrames.TryGetValue(fallbackKey, out var fallbackEntry) && fallbackEntry != null)
+                    {
+                        UpdateFrameDemandTracking(fallbackEntry, clampedTargetMip, currentFrame);
+                        entryA = fallbackEntry;
+                        boundFrameA = existingCompState.BoundFrameA;
+                        needFrameB = false;
+                        blendAlpha = 0.0f;
+                        usedFallbackFrame = true;
+                        s_TotalCacheMissFallbackFrames++;
+                    }
+                }
+
+                if (entryA == null)
+                {
+                    if (originalNeedFrameB)
+                    {
+                        EnsureFrameResident(
+                            cmd,
+                            assetId,
+                            streamState,
+                            requestedFrameB,
+                            clampedTargetMip,
+                            currentFrame,
+                            allowSyncLoad: false,
+                            allowSyncUpgrade: false,
+                            AsyncReadPriority.UrgentFrameB);
+                    }
+                    return false;
+                }
+            }
 
             // 3. Ensure Frame B is resident if temporal blending is active
             ResidentFrameEntry entryB = null;
             if (needFrameB)
             {
-                entryB = EnsureFrameResident(cmd, assetId, streamState, frameB, clampedTargetMip, currentFrame, allowSyncLoad, allowSyncUpgrade);
+                entryB = EnsureFrameResident(
+                    cmd,
+                    assetId,
+                    streamState,
+                    requestedFrameB,
+                    clampedTargetMip,
+                    currentFrame,
+                    allowSyncLoad,
+                    allowSyncUpgrade,
+                    AsyncReadPriority.UrgentFrameB);
                 if (entryB == null)
                 {
                     needFrameB = false;
                     blendAlpha = 0.0f;
                 }
             }
+            else if (usedFallbackFrame && originalNeedFrameB)
+            {
+                // Keep Frame B queued urgently alongside Frame A so temporal blending resumes promptly
+                EnsureFrameResident(
+                    cmd,
+                    assetId,
+                    streamState,
+                    requestedFrameB,
+                    clampedTargetMip,
+                    currentFrame,
+                    allowSyncLoad: false,
+                    allowSyncUpgrade: false,
+                    AsyncReadPriority.UrgentFrameB);
+            }
 
             // 4. Schedule async prefetch for upcoming frames (N+1, N+2) at the current camera Mip demand
             if (component.isPlaying && streamState.Header.FrameCount > 1)
             {
                 int dir = component.playbackSpeed >= 0.0f ? 1 : -1;
-                int baseFrame = needFrameB ? frameB : frameA;
+                int baseFrame = originalNeedFrameB ? requestedFrameB : requestedFrameA;
                 for (int look = 1; look <= PrefetchLookaheadFrames; look++)
                 {
                     int nextF = baseFrame + dir * look;
@@ -578,12 +785,11 @@ namespace VividRP.Runtime
                     {
                         continue;
                     }
-                    QueueAsyncPrefetch(assetId, streamState, nextF, clampedTargetMip);
+                    QueueAsyncPrefetch(assetId, streamState, nextF, clampedTargetMip, (byte)look);
                 }
             }
 
             // 5. Ensure per-component PageTableA / PageTableB match bound resident frames & residency versions
-            var compId = component.GetEntityId();
             if (!s_ComponentStates.TryGetValue(compId, out var compState))
             {
                 compState = new ComponentPageTableState();
@@ -597,20 +803,20 @@ namespace VividRP.Runtime
             compState.EnsureTextures(pageRes, mipLevelCount);
             compState.LastTouchedFrame = currentFrame;
 
-            if (compState.BoundAssetId != assetId || compState.BoundFrameA != frameA || compState.BoundVersionA != entryA.Version)
+            if (compState.BoundAssetId != assetId || compState.BoundFrameA != boundFrameA || compState.BoundVersionA != entryA.Version)
             {
                 UpdatePageTableTexture(cmd, compState.PageTableA, compState.TexturePageDims, mipLevelCount, entryA);
                 compState.BoundAssetId = assetId;
-                compState.BoundFrameA = frameA;
+                compState.BoundFrameA = boundFrameA;
                 compState.BoundVersionA = entryA.Version;
             }
 
             if (needFrameB && entryB != null)
             {
-                if (compState.BoundAssetId != assetId || compState.BoundFrameB != frameB || compState.BoundVersionB != entryB.Version)
+                if (compState.BoundAssetId != assetId || compState.BoundFrameB != boundFrameB || compState.BoundVersionB != entryB.Version)
                 {
                     UpdatePageTableTexture(cmd, compState.PageTableB, compState.TexturePageDims, mipLevelCount, entryB);
-                    compState.BoundFrameB = frameB;
+                    compState.BoundFrameB = boundFrameB;
                     compState.BoundVersionB = entryB.Version;
                 }
             }
@@ -628,12 +834,12 @@ namespace VividRP.Runtime
                 ConstantBuffer = VividSparseVolumeCB.Create(
                     pageRes,
                     PhysicalAtlasTexelSize,
-                    frameA,
+                    boundFrameA,
                     needFrameB,
                     blendAlpha,
                     highestMipLevel: highestMipLevel),
-                FrameA = frameA,
-                FrameB = needFrameB ? frameB : frameA,
+                FrameA = boundFrameA,
+                FrameB = needFrameB ? boundFrameB : boundFrameA,
                 ActiveBricksA = entryA.TotalResidentBricks,
                 ActiveBricksB = needFrameB && entryB != null ? entryB.TotalResidentBricks : entryA.TotalResidentBricks,
                 MipLevelCount = mipLevelCount,
@@ -654,7 +860,8 @@ namespace VividRP.Runtime
             int requestedMinMip,
             int currentFrame,
             bool allowSyncLoad,
-            bool allowSyncUpgrade)
+            bool allowSyncUpgrade,
+            AsyncReadPriority missPriority = AsyncReadPriority.UrgentFrameA)
         {
             var key = new FrameCacheKey(assetId, frameIndex);
             int mipLevelCount = Mathf.Clamp(streamState.MipLevelCount, 1, VividSparseVolumeFormat.MaxMipLevels);
@@ -683,7 +890,7 @@ namespace VividRP.Runtime
                 int upgradeMaxMip = existing.ResidentMinMip - 1;
                 if (!allowSyncUpgrade)
                 {
-                    QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, upgradeMaxMip);
+                    QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, upgradeMaxMip, AsyncReadPriority.UpgradeMip, lookaheadDistance: 0);
                     return existing; // Safe: caller clamps sampling to ResidentMinMipLevel until upgrade finishes
                 }
 
@@ -721,7 +928,7 @@ namespace VividRP.Runtime
 
             if (!allowSyncLoad)
             {
-                QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, highestMip);
+                QueueAsyncMipRangeRead(assetId, streamState, frameIndex, requestedMinMip, highestMip, missPriority, lookaheadDistance: 0);
                 return null;
             }
 
@@ -1055,7 +1262,12 @@ namespace VividRP.Runtime
             }
         }
 
-        private static void QueueAsyncPrefetch(EntityId assetId, StreamFileState streamState, int frameIndex, int requestedMinMip)
+        private static void QueueAsyncPrefetch(
+            EntityId assetId,
+            StreamFileState streamState,
+            int frameIndex,
+            int requestedMinMip,
+            byte lookaheadDistance)
         {
             var key = new FrameCacheKey(assetId, frameIndex);
             int highestMip = Mathf.Max(streamState.MipLevelCount - 1, 0);
@@ -1070,7 +1282,7 @@ namespace VividRP.Runtime
                 maxMip = existing.ResidentMinMip - 1;
             }
 
-            QueueAsyncMipRangeRead(assetId, streamState, frameIndex, targetMin, maxMip);
+            QueueAsyncMipRangeRead(assetId, streamState, frameIndex, targetMin, maxMip, AsyncReadPriority.Lookahead, lookaheadDistance);
         }
 
         private static void QueueAsyncMipRangeRead(
@@ -1078,77 +1290,311 @@ namespace VividRP.Runtime
             StreamFileState streamState,
             int frameIndex,
             int minMip,
-            int maxMip)
+            int maxMip,
+            AsyncReadPriority priority,
+            byte lookaheadDistance)
         {
+            if (s_AsyncSlots == null || s_AsyncSlots.Length == 0)
+                EnsureAsyncSlots();
+
             var key = new FrameCacheKey(assetId, frameIndex);
 
-            // Check if already queued/reading
-            AsyncReadSlot idleSlot = null;
+            // 1. Deduplicate against active worker slots (already reading/ready for this key)
             for (int i = 0; i < s_AsyncSlots.Length; i++)
             {
                 var s = s_AsyncSlots[i];
-                if (s.State != 0 && s.Key.Equals(key))
+                if (s != null && Volatile.Read(ref s.State) != SlotStateIdle && s.Key.Equals(key))
                     return;
-                if (s.State == 0 && idleSlot == null)
-                    idleSlot = s;
             }
 
-            if (idleSlot == null)
+            var req = new PendingAsyncReadRequest
+            {
+                Key = key,
+                FilePath = streamState.FilePath,
+                Header = streamState.Header,
+                Entry = streamState.Directory[frameIndex],
+                MipSlices = streamState.MipSlices,
+                MipLevelCount = streamState.MipLevelCount,
+                RequestedMinMip = minMip,
+                RequestedMaxMip = maxMip,
+                Priority = priority,
+                LookaheadDistance = lookaheadDistance,
+                Sequence = ++s_PendingSequence
+            };
+
+            EnqueuePendingRequest(in req);
+            PumpPendingAsyncReads();
+        }
+
+        private static bool IsHigherPriority(in PendingAsyncReadRequest a, in PendingAsyncReadRequest b)
+        {
+            if (a.Priority != b.Priority)
+                return a.Priority < b.Priority;
+            if (a.LookaheadDistance != b.LookaheadDistance)
+                return a.LookaheadDistance < b.LookaheadDistance;
+            return a.Sequence < b.Sequence;
+        }
+
+        private static bool IsLowerPriorityForEviction(in PendingAsyncReadRequest candidate, in PendingAsyncReadRequest currentWorst)
+        {
+            if (candidate.Priority != currentWorst.Priority)
+                return candidate.Priority > currentWorst.Priority;
+            if (candidate.LookaheadDistance != currentWorst.LookaheadDistance)
+                return candidate.LookaheadDistance > currentWorst.LookaheadDistance;
+            // Among equal priority & lookahead distance, evict the newest entry
+            return candidate.Sequence > currentWorst.Sequence;
+        }
+
+        private static bool EnqueuePendingRequest(in PendingAsyncReadRequest req)
+        {
+            // Deduplicate in pending queue: promote priority & widen mip range if already queued
+            for (int i = 0; i < s_PendingCount; i++)
+            {
+                if (!s_PendingQueue[i].Key.Equals(req.Key))
+                    continue;
+
+                if (req.Priority < s_PendingQueue[i].Priority
+                    || (req.Priority == s_PendingQueue[i].Priority && req.LookaheadDistance < s_PendingQueue[i].LookaheadDistance))
+                {
+                    s_PendingQueue[i].Priority = req.Priority;
+                    s_PendingQueue[i].LookaheadDistance = req.LookaheadDistance;
+                }
+
+                if (req.RequestedMinMip < s_PendingQueue[i].RequestedMinMip)
+                    s_PendingQueue[i].RequestedMinMip = req.RequestedMinMip;
+                if (req.RequestedMaxMip > s_PendingQueue[i].RequestedMaxMip)
+                    s_PendingQueue[i].RequestedMaxMip = req.RequestedMaxMip;
+
+                s_PendingQueue[i].FilePath = req.FilePath;
+                s_PendingQueue[i].Header = req.Header;
+                s_PendingQueue[i].Entry = req.Entry;
+                s_PendingQueue[i].MipSlices = req.MipSlices;
+                s_PendingQueue[i].MipLevelCount = req.MipLevelCount;
+                return true;
+            }
+
+            if (s_PendingCount < PendingQueueCapacity)
+            {
+                s_PendingQueue[s_PendingCount++] = req;
+                return true;
+            }
+
+            // Queue is full: locate lowest-priority / farthest-lookahead entry to evict
+            int worstIdx = 0;
+            for (int i = 1; i < s_PendingCount; i++)
+            {
+                if (IsLowerPriorityForEviction(in s_PendingQueue[i], in s_PendingQueue[worstIdx]))
+                    worstIdx = i;
+            }
+
+            // Only evict if incoming request strictly outranks the worst queued entry
+            bool incomingOutranksWorst = req.Priority < s_PendingQueue[worstIdx].Priority
+                || (req.Priority == s_PendingQueue[worstIdx].Priority && req.LookaheadDistance < s_PendingQueue[worstIdx].LookaheadDistance);
+
+            if (incomingOutranksWorst)
+            {
+                if (s_PendingQueue[worstIdx].Priority == AsyncReadPriority.Lookahead)
+                    s_TotalDroppedPrefetches++;
+                s_PendingQueue[worstIdx] = req;
+                return true;
+            }
+
+            if (req.Priority == AsyncReadPriority.Lookahead)
+                s_TotalDroppedPrefetches++;
+            return false;
+        }
+
+        private static bool TryDequeueHighestPriorityPending(out PendingAsyncReadRequest best)
+        {
+            if (s_PendingCount <= 0)
+            {
+                best = default;
+                return false;
+            }
+
+            int bestIdx = 0;
+            for (int i = 1; i < s_PendingCount; i++)
+            {
+                if (IsHigherPriority(in s_PendingQueue[i], in s_PendingQueue[bestIdx]))
+                    bestIdx = i;
+            }
+
+            best = s_PendingQueue[bestIdx];
+            int lastIdx = --s_PendingCount;
+            if (bestIdx != lastIdx)
+                s_PendingQueue[bestIdx] = s_PendingQueue[lastIdx];
+            s_PendingQueue[lastIdx] = default;
+            return true;
+        }
+
+        private static void PumpPendingAsyncReads()
+        {
+            if (s_PendingCount <= 0 || s_AsyncSlots == null)
                 return;
 
-            idleSlot.Key = key;
-            idleSlot.FilePath = streamState.FilePath;
-            idleSlot.Header = streamState.Header;
-            idleSlot.Entry = streamState.Directory[frameIndex];
-            idleSlot.MipSlices = streamState.MipSlices;
-            idleSlot.MipLevelCount = streamState.MipLevelCount;
-            idleSlot.RequestedMinMip = minMip;
-            idleSlot.RequestedMaxMip = maxMip;
-            idleSlot.ActiveBrickCount = 0;
-            idleSlot.DiskBytesRead = 0;
-            idleSlot.State = 1; // Reading
-            ThreadPool.QueueUserWorkItem(s_AsyncReadWorkerDelegate, idleSlot);
+            for (int i = 0; i < s_AsyncSlots.Length && s_PendingCount > 0; i++)
+            {
+                var slot = s_AsyncSlots[i];
+                if (slot == null || Volatile.Read(ref slot.State) != SlotStateIdle)
+                    continue;
+
+                if (!TryDequeueHighestPriorityPending(out var req))
+                    break;
+
+                DispatchToIdleSlot(slot, in req);
+            }
+        }
+
+        private static void DispatchToIdleSlot(AsyncReadSlot slot, in PendingAsyncReadRequest req)
+        {
+            slot.Key = req.Key;
+            slot.FilePath = req.FilePath;
+            slot.Header = req.Header;
+            slot.Entry = req.Entry;
+            slot.MipSlices = req.MipSlices;
+            slot.MipLevelCount = req.MipLevelCount;
+            slot.RequestedMinMip = req.RequestedMinMip;
+            slot.RequestedMaxMip = req.RequestedMaxMip;
+            slot.ActiveBrickCount = 0;
+            slot.DiskBytesRead = 0;
+            Volatile.Write(ref slot.CancelFlag, 0);
+
+            if (Interlocked.CompareExchange(ref slot.State, SlotStateReading, SlotStateIdle) == SlotStateIdle)
+                ThreadPool.QueueUserWorkItem(s_AsyncReadWorkerDelegate, slot);
+        }
+
+        private static void ClearPendingQueue()
+        {
+            for (int i = 0; i < s_PendingCount; i++)
+                s_PendingQueue[i] = default;
+            s_PendingCount = 0;
+        }
+
+        private static void PurgePendingQueueForAsset(EntityId assetId)
+        {
+            int i = 0;
+            while (i < s_PendingCount)
+            {
+                if (s_PendingQueue[i].Key.AssetId == assetId)
+                {
+                    int lastIdx = --s_PendingCount;
+                    if (i != lastIdx)
+                        s_PendingQueue[i] = s_PendingQueue[lastIdx];
+                    s_PendingQueue[lastIdx] = default;
+                }
+                else
+                {
+                    i++;
+                }
+            }
+        }
+
+        private static FileStream GetOrOpenSlotStreamLocked(AsyncReadSlot slot, EntityId assetId, string filePath)
+        {
+            if (slot.StreamCache.TryGetValue(assetId, out var cached))
+            {
+                if (cached.Stream != null && cached.Stream.CanRead && string.Equals(cached.FilePath, filePath, StringComparison.Ordinal))
+                    return cached.Stream;
+
+                cached.Stream?.Dispose();
+                slot.StreamCache.Remove(assetId);
+            }
+
+            var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            slot.StreamCache[assetId] = new CachedWorkerStream
+            {
+                FilePath = filePath,
+                Stream = fs
+            };
+            return fs;
+        }
+
+        private static void DisposeAllSlotStreamsLocked(AsyncReadSlot slot)
+        {
+            if (slot.StreamCache.Count == 0)
+                return;
+
+            foreach (var kvp in slot.StreamCache)
+                kvp.Value.Stream?.Dispose();
+            slot.StreamCache.Clear();
+        }
+
+        private static void DisposeAllAsyncSlotStreams()
+        {
+            if (s_AsyncSlots == null)
+                return;
+
+            for (int i = 0; i < s_AsyncSlots.Length; i++)
+            {
+                var slot = s_AsyncSlots[i];
+                if (slot == null)
+                    continue;
+                lock (slot.StreamLock)
+                {
+                    DisposeAllSlotStreamsLocked(slot);
+                }
+            }
         }
 
         private static void AsyncReadWorker(object stateObj)
         {
             var slot = (AsyncReadSlot)stateObj;
-            try
+            lock (slot.StreamLock)
             {
-                using var fs = new FileStream(slot.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                bool ok = VividSparseVolumeFormat.ReadFrameMipRangeIntoBuffers(
-                    fs,
-                    slot.Header,
-                    slot.Entry,
-                    slot.MipSlices,
-                    slot.Key.FrameIndex,
-                    slot.RequestedMinMip,
-                    slot.RequestedMaxMip,
-                    ref slot.CompressedScratch,
-                    ref slot.UncompressedScratch,
-                    ref slot.PageCoords,
-                    ref slot.BrickVoxels,
-                    out int count,
-                    out int diskBytes);
-                slot.ActiveBrickCount = count;
-                slot.DiskBytesRead = diskBytes;
-                slot.State = ok ? 2 : 3;
-            }
-            catch
-            {
-                slot.State = 3;
+                if (Volatile.Read(ref slot.CancelFlag) != 0)
+                {
+                    Interlocked.CompareExchange(ref slot.State, SlotStateFailed, SlotStateReading);
+                    return;
+                }
+
+                try
+                {
+                    var fs = GetOrOpenSlotStreamLocked(slot, slot.Key.AssetId, slot.FilePath);
+                    bool ok = VividSparseVolumeFormat.ReadFrameMipRangeIntoBuffers(
+                        fs,
+                        slot.Header,
+                        slot.Entry,
+                        slot.MipSlices,
+                        slot.Key.FrameIndex,
+                        slot.RequestedMinMip,
+                        slot.RequestedMaxMip,
+                        ref slot.CompressedScratch,
+                        ref slot.UncompressedScratch,
+                        ref slot.PageCoords,
+                        ref slot.BrickVoxels,
+                        out int count,
+                        out int diskBytes);
+                    slot.ActiveBrickCount = count;
+                    slot.DiskBytesRead = diskBytes;
+                    int nextState = (ok && Volatile.Read(ref slot.CancelFlag) == 0) ? SlotStateReady : SlotStateFailed;
+                    Interlocked.CompareExchange(ref slot.State, nextState, SlotStateReading);
+                }
+                catch
+                {
+                    if (slot.StreamCache.TryGetValue(slot.Key.AssetId, out var broken))
+                    {
+                        broken.Stream?.Dispose();
+                        slot.StreamCache.Remove(slot.Key.AssetId);
+                    }
+                    Interlocked.CompareExchange(ref slot.State, SlotStateFailed, SlotStateReading);
+                }
             }
         }
 
         private static void DrainCompletedAsyncReads(CommandBuffer cmd, int currentFrame)
         {
+            if (s_AsyncSlots == null)
+                return;
+
+            bool freedAnySlot = false;
             for (int i = 0; i < s_AsyncSlots.Length; i++)
             {
                 var slot = s_AsyncSlots[i];
                 if (slot == null)
                     continue;
 
-                if (slot.State == 2)
+                int state = Volatile.Read(ref slot.State);
+                if (state == SlotStateReady)
                 {
                     bool wasUpgrade = s_ResidentFrames.ContainsKey(slot.Key);
                     s_TotalAsyncDiskBytesRead += slot.DiskBytesRead;
@@ -1164,13 +1610,18 @@ namespace VividRP.Runtime
                         currentFrame);
                     if (wasUpgrade)
                         s_TotalAsyncUpgradesCompleted++;
-                    slot.State = 0;
+                    if (Interlocked.CompareExchange(ref slot.State, SlotStateIdle, SlotStateReady) == SlotStateReady)
+                        freedAnySlot = true;
                 }
-                else if (slot.State == 3)
+                else if (state == SlotStateFailed)
                 {
-                    slot.State = 0;
+                    if (Interlocked.CompareExchange(ref slot.State, SlotStateIdle, SlotStateFailed) == SlotStateFailed)
+                        freedAnySlot = true;
                 }
             }
+
+            if (freedAnySlot && s_PendingCount > 0)
+                PumpPendingAsyncReads();
         }
 
         private static void EnsureFreePoolCapacity(int neededBricks, int currentFrame, FrameCacheKey protectedKey)
@@ -1283,8 +1734,182 @@ namespace VividRP.Runtime
 
         private static void EnsureAsyncSlots()
         {
+            int targetCount = Mathf.Clamp(s_ConfiguredAsyncWorkerSlotCount, MinAsyncWorkerSlots, MaxAsyncWorkerSlots);
+            if (s_AsyncSlots != null && s_AsyncSlots.Length == targetCount)
+            {
+                for (int i = 0; i < s_AsyncSlots.Length; i++)
+                    s_AsyncSlots[i] ??= new AsyncReadSlot();
+                return;
+            }
+
+            DisposeAllAsyncSlotStreams();
+            s_AsyncSlots = new AsyncReadSlot[targetCount];
+            for (int i = 0; i < targetCount; i++)
+                s_AsyncSlots[i] = new AsyncReadSlot();
+        }
+
+        internal static int ActiveCachedWorkerStreamCount
+        {
+            get
+            {
+                if (s_AsyncSlots == null)
+                    return 0;
+                int total = 0;
+                for (int i = 0; i < s_AsyncSlots.Length; i++)
+                {
+                    var slot = s_AsyncSlots[i];
+                    if (slot == null)
+                        continue;
+                    lock (slot.StreamLock)
+                    {
+                        total += slot.StreamCache.Count;
+                    }
+                }
+                return total;
+            }
+        }
+
+        internal static bool EnqueuePendingForTesting(
+            EntityId assetId,
+            int frameIndex,
+            int minMip,
+            int maxMip,
+            AsyncReadPriority priority,
+            byte lookaheadDistance)
+        {
+            var req = new PendingAsyncReadRequest
+            {
+                Key = new FrameCacheKey(assetId, frameIndex),
+                RequestedMinMip = minMip,
+                RequestedMaxMip = maxMip,
+                Priority = priority,
+                LookaheadDistance = lookaheadDistance,
+                Sequence = ++s_PendingSequence
+            };
+            return EnqueuePendingRequest(in req);
+        }
+
+        internal static bool TryDequeueHighestPriorityPendingForTesting(
+            out EntityId assetId,
+            out int frameIndex,
+            out int minMip,
+            out int maxMip,
+            out AsyncReadPriority priority,
+            out byte lookaheadDistance)
+        {
+            if (TryDequeueHighestPriorityPending(out var req))
+            {
+                assetId = req.Key.AssetId;
+                frameIndex = req.Key.FrameIndex;
+                minMip = req.RequestedMinMip;
+                maxMip = req.RequestedMaxMip;
+                priority = req.Priority;
+                lookaheadDistance = req.LookaheadDistance;
+                return true;
+            }
+
+            assetId = default;
+            frameIndex = -1;
+            minMip = 0;
+            maxMip = 0;
+            priority = AsyncReadPriority.Lookahead;
+            lookaheadDistance = 0;
+            return false;
+        }
+
+        internal static void ClearPendingQueueForTesting()
+        {
+            ClearPendingQueue();
+        }
+
+        internal static bool QueueFileReadForTesting(
+            EntityId assetId,
+            string filePath,
+            int frameIndex,
+            AsyncReadPriority priority = AsyncReadPriority.UrgentFrameA,
+            byte lookaheadDistance = 0)
+        {
+            if (!VividSparseVolumeFormat.TryReadHeaderAndDirectory(filePath, out var header, out var directory, out var mipSlices))
+                return false;
+            if (frameIndex < 0 || frameIndex >= directory.Length)
+                return false;
+
+            EnsureAsyncSlots();
+            int mipCount = VividSparseVolumeFormat.GetMipLevelCount(header);
+            var key = new FrameCacheKey(assetId, frameIndex);
             for (int i = 0; i < s_AsyncSlots.Length; i++)
-                s_AsyncSlots[i] ??= new AsyncReadSlot();
+            {
+                var s = s_AsyncSlots[i];
+                if (s != null && Volatile.Read(ref s.State) != SlotStateIdle && s.Key.Equals(key))
+                    return true;
+            }
+
+            var req = new PendingAsyncReadRequest
+            {
+                Key = key,
+                FilePath = filePath,
+                Header = header,
+                Entry = directory[frameIndex],
+                MipSlices = mipSlices,
+                MipLevelCount = mipCount,
+                RequestedMinMip = 0,
+                RequestedMaxMip = Mathf.Max(mipCount - 1, 0),
+                Priority = priority,
+                LookaheadDistance = lookaheadDistance,
+                Sequence = ++s_PendingSequence
+            };
+            EnqueuePendingRequest(in req);
+            PumpPendingAsyncReads();
+            return true;
+        }
+
+        internal static bool WaitAndRecycleCompletedWorkersForTesting(int timeoutMs, out int completedReads)
+        {
+            completedReads = 0;
+            if (s_AsyncSlots == null)
+                return true;
+
+            int waited = 0;
+            while (waited < timeoutMs)
+            {
+                bool anyReading = false;
+                for (int i = 0; i < s_AsyncSlots.Length; i++)
+                {
+                    var slot = s_AsyncSlots[i];
+                    if (slot == null)
+                        continue;
+
+                    int state = Volatile.Read(ref slot.State);
+                    if (state == SlotStateReading)
+                    {
+                        anyReading = true;
+                    }
+                    else if (state == SlotStateReady)
+                    {
+                        s_TotalAsyncDiskBytesRead += slot.DiskBytesRead;
+                        completedReads++;
+                        Interlocked.CompareExchange(ref slot.State, SlotStateIdle, SlotStateReady);
+                    }
+                    else if (state == SlotStateFailed)
+                    {
+                        Interlocked.CompareExchange(ref slot.State, SlotStateIdle, SlotStateFailed);
+                    }
+                }
+
+                if (s_PendingCount > 0)
+                {
+                    PumpPendingAsyncReads();
+                    anyReading = true;
+                }
+
+                if (!anyReading && s_PendingCount == 0)
+                    return true;
+
+                Thread.Sleep(2);
+                waited += 2;
+            }
+
+            return false;
         }
 
         private static void EnsureFreePoolInitialized()

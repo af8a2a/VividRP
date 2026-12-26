@@ -11,8 +11,8 @@ namespace VividRP.Runtime.RenderPass.Core
     /// Route A dedicated forward shading pass for stylized / anime characters
     /// (LightMode = "VividToonForward"). Renders with ZTest Equal + ZWrite Off against
     /// VividRP's PreDepth buffer. Bits 6 and 7 together identify visible skin (64),
-    /// other character surfaces (128) and bangs (192). In stencil mode the two P10
-    /// draws reuse the bound forward targets and lighting. Screen-space mode uses ToonBangDepth.
+    /// other character surfaces (128) and bangs (192). In stencil mode the
+    /// VividCharHairShadow / VividCharFaceShadow draws reuse the bound forward targets and lighting. Screen-space mode uses ToonBangDepth.
     /// </summary>
     [FrameResourceSlot(FrameResourceSlots.ClusteredLightGridName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.OpaqueDepthTextureName, AccessFlags.Read, Optional = true)]
@@ -90,6 +90,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_LumenDiffuseCoverageHandle;
         private bool m_UseStencilBangShadow;
         private bool m_DrawStencilBangShadow;
+        private static readonly ProfilingSampler s_BasePassSampler = new("VividCharBasePass");
+
         private readonly ToonBangProjection m_BangProjection = new();
         private Vector4 m_GlobalParams0;
         private Vector4 m_GlobalParams1;
@@ -346,7 +348,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
                 if (m_RenderList != null && m_RenderList.IsValid)
                 {
-                    nativeCmd.DrawRendererList(m_RenderList);
+                    using (new ProfilingScope(nativeCmd, s_BasePassSampler))
+                        nativeCmd.DrawRendererList(m_RenderList);
                     if (m_DrawStencilBangShadow)
                         m_BangProjection.Draw(nativeCmd);
                 }

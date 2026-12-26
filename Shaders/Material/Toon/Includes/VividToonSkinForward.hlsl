@@ -183,7 +183,7 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
 #endif
 
 #if defined(CHAR_FACE_SHADOW_PASS)
-    // P10's shadowAttenuation is the face ramp input in the receiver pass.
+    // VividCharFaceShadow forces shadowAttenuation to 0 as the face ramp input in the receiver pass.
     customMainShadow = 0.0f;
 #if defined(_FACE_SDF_OMNI)
     if (needFaceDiffuseNormal)

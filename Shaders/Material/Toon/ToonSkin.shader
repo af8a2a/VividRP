@@ -1,5 +1,5 @@
 // VividRP Route A Stylized Character Skin Material (Face SDF + Bang Shadow & Body Skin)
-//   - Face Mode: Head-space Face SDF Shadow + screen-space or P10 stencil bang shadow
+//   - Face Mode: Head-space Face SDF Shadow + screen-space or stencil bang shadow
 //                + Cheek Blush + Lip Specular + Warm Terminator SSS Band (zero noisy self-shadow / GTAO).
 //   - Body Mode: Smooth normal + Warm Peach/Red Terminator SSS Band + Soft Specular + Depth Rim.
 Shader "VividRP/Material/Toon/ToonSkin"
@@ -378,12 +378,12 @@ Shader "VividRP/Material/Toon/ToonSkin"
             ENDHLSL
         }
 
-        // The two Toon stencil bits encode the P10 pair without touching bits 0..5.
+        // The two Toon stencil bits encode the VividCharHairShadow/VividCharFaceShadow pair without touching bits 0..5.
         // Re-shade the hit face with the forward lighting and return 128 to 64.
         Pass
         {
-            Name "P10CharFaceShadow"
-            Tags { "LightMode" = "P10CharFaceShadow" }
+            Name "VividCharFaceShadow"
+            Tags { "LightMode" = "VividCharFaceShadow" }
 
             ZWrite Off
             ZTest LEqual

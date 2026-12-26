@@ -5,7 +5,7 @@
 //   - VIVID_TOON_PASS_PREDEPTH        : Early-Z opaque depth prepass
 //   - VIVID_TOON_PASS_SHADOW_CASTER   : CSM + VirtualShadowMap (VSM) shadow caster
 //   - VIVID_TOON_PASS_BANG_DEPTH      : Dedicated high-precision bang depth map (ToonBang only)
-//   - VIVID_TOON_PASS_HAIR_SHADOW     : P10 world-space offset caster into camera stencil
+//   - VIVID_TOON_PASS_HAIR_SHADOW     : VividCharHairShadow world-space offset caster into camera stencil
 //   - VIVID_TOON_PASS_GBUFFER_UNLIT   : Lightweight UNLIT SurfaceSummary stub (0 Substrate UAV writes,
 //                                       valid ABI tag + world normal for VSM/CSM receiver resolve)
 //   - VIVID_TOON_PASS_MOTION_VECTORS  : SkinnedMeshRenderer / Rigid object motion vectors (TEXCOORD4)

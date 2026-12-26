@@ -70,7 +70,7 @@ namespace VividRP.Runtime.ToonCharacter
         [Tooltip("Global multiplier applied to toon rim light intensity.")]
         public ClampedFloatParameter rimGlobalScale = new(1.0f, 0.0f, 3.0f);
 
-        [Tooltip("Strength multiplier for screen-space bang shadows. In stencil mode, zero disables both P10 passes and any positive value enables full shadow.")]
+        [Tooltip("Strength multiplier for screen-space bang shadows. In stencil mode, zero disables both stencil bang shadow passes and any positive value enables full shadow.")]
         public ClampedFloatParameter bangShadowGlobalStrength = new(1.0f, 0.0f, 1.5f);
 
         [Tooltip("Global opacity multiplier for hair-over-eye overlay rendering.")]

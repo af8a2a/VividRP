@@ -12,8 +12,8 @@ namespace VividRP.Runtime.ToonCharacter
         public const string ForwardShaderTagName = "VividToonForward";
         public const string OutlineShaderTagName = "VividToonOutline";
         public const string BangDepthShaderTagName = "VividToonBangDepth";
-        public const string HairShadowShaderTagName = "P10CharHairShadow";
-        public const string FaceShadowShaderTagName = "P10CharFaceShadow";
+        public const string HairShadowShaderTagName = "VividCharHairShadow";
+        public const string FaceShadowShaderTagName = "VividCharFaceShadow";
         public const string EyeOverlayShaderTagName = "VividToonEyeOverlay";
 
         // Stencil Allocation:

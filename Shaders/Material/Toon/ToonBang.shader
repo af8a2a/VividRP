@@ -1,7 +1,7 @@
 // VividRP Route A Stylized Character Front Bangs Material
 //   - Shares 100% of shading logic with ToonHair.shader via VividToonHairCore.hlsl.
 //   - Includes VividToonBangDepth pass for pixel-sharp screen-space bang shadows on faces/sclera.
-//   - Writes stencil 192 for visible bangs. P10CharHairShadow draws offset geometry only into skin stencil.
+//   - Writes stencil 192 for visible bangs. VividCharHairShadow draws offset geometry only into skin stencil.
 Shader "VividRP/Material/Toon/ToonBang"
 {
     Properties
@@ -368,12 +368,12 @@ Shader "VividRP/Material/Toon/ToonBang"
             ENDHLSL
         }
 
-        // P10CharHairShadow writes no color or depth. Exchange only the two Toon
+        // VividCharHairShadow writes no color or depth. Exchange only the two Toon
         // bits (64 -> 128) so overlapping strands consume each receiver once.
         Pass
         {
-            Name "P10CharHairShadow"
-            Tags { "LightMode" = "P10CharHairShadow" }
+            Name "VividCharHairShadow"
+            Tags { "LightMode" = "VividCharHairShadow" }
 
             Stencil
             {

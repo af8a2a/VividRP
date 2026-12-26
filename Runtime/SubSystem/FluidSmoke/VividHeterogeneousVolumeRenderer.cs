@@ -292,6 +292,18 @@ namespace VividRP.Runtime
             s_LastPruneFrame = -1;
         }
 
+        // 0 = auto (use Application.isPlaying), 1 = force playing (non-blocking), -1 = force edit mode (sync load)
+        internal static int s_OverridePlayModeForTesting;
+
+        internal static bool ResolveRecordComputeAllowSyncLoad()
+        {
+            if (s_OverridePlayModeForTesting > 0)
+                return false;
+            if (s_OverridePlayModeForTesting < 0)
+                return true;
+            return !Application.isPlaying;
+        }
+
         /// <summary>
         /// Executes only the compute stages of UE 5.7.4 HeterogeneousVolumes (Clear -> ExistenceMask
         /// -> LightingCache -> SingleScattering -> Upsample -> Filter) and stores the resulting
@@ -361,6 +373,7 @@ namespace VividRP.Runtime
 
             bool hasVsm = shadowData != null && shadowData.virtualShadowMapRendered;
             bool applyFog = fogData != null && fogData.isActive;
+            bool allowSyncLoad = ResolveRecordComputeAllowSyncLoad();
 
             ExecutePipeline(
                 cmd,
@@ -390,7 +403,8 @@ namespace VividRP.Runtime
                 preExposureBuf,
                 applyFog,
                 bindFallbackAmbientProbe: false,
-                smokeData);
+                smokeData,
+                allowSyncLoad: allowSyncLoad);
 
             smokeData.renderedThisFrame = true;
             PruneStaleRenderStatesIfNeeded(Time.frameCount);

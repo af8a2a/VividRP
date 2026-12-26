@@ -1657,7 +1657,8 @@ SubShader
                 programData);
             if (programStatus != VIVID_MATERIAL_PROGRAM_KNOWN
                 || runtimeHeader.ProgramID != _TargetSlabProgramID
-                || VividMaterialAllowsStaticOpaqueFallback(instanceData.MaterialIndex, instanceData.AABBMax.w))
+                || VividMaterialAllowsStaticOpaqueFallback(instanceData.MaterialIndex, instanceData.AABBMax.w)
+                || VividMaterialAllowsStaticMaskedSwFallback(instanceData.MaterialIndex, instanceData.AABBMax.w))
             {
                 return output;
             }

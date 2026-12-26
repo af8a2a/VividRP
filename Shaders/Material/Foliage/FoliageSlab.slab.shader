@@ -181,7 +181,7 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
             blend);
     }
 
-    float3 VividEvaluateFoliageWindOffset(const VividSlabVertexContext ctx, float timeSeconds)
+    float3 VividEvaluateFoliageWindOffset(const VividSlabVertexContext ctx, float timeSeconds, bool usePrevFrame)
     {
         float windStrength = max(VIVID_SLAB_PARAM(ctx, _WindStrength), 0.0f);
         float worldWindInfluence = max(VIVID_SLAB_PARAM(ctx, _WorldWindInfluence), 0.0f);
@@ -190,7 +190,9 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
         if ((windStrength <= 1e-4f && worldWindInfluence <= 1e-4f) || (primaryAmp <= 1e-5f && flutterAmp <= 1e-5f))
             return 0.0f.xxx;
 
-        float wpoFade = VividComputeWpoDistanceFade(ctx.instancePositionWS, VIVID_SLAB_PARAM(ctx, _WpoDisableDistance));
+        float wpoFade = usePrevFrame
+            ? VividComputePrevWpoDistanceFade(ctx.instancePositionWS, VIVID_SLAB_PARAM(ctx, _WpoDisableDistance))
+            : VividComputeWpoDistanceFade(ctx.instancePositionWS, VIVID_SLAB_PARAM(ctx, _WpoDisableDistance));
         if (VIVID_SLAB_PARAM(ctx, _UseVertexColorWindMask) > 0.5f)
             wpoFade *= saturate(ctx.vertexColor.r);
         if (wpoFade <= 1e-4f)
@@ -282,13 +284,13 @@ Shader "VividRP/Material/Foliage/FoliageSlab"
 
     float3 VividSlabEvaluateVertexOffset(const VividSlabVertexContext ctx)
     {
-        return VividEvaluateFoliageWindOffset(ctx, _TimeParameters.x);
+        return VividEvaluateFoliageWindOffset(ctx, _TimeParameters.x, false);
     }
 
     float3 VividSlabEvaluatePreviousVertexOffset(const VividSlabVertexContext ctx)
     {
         #if defined(VIVID_SLAB_TARGET_RASTER)
-            return VividEvaluateFoliageWindOffset(ctx, _LastTimeParameters.x);
+            return VividEvaluateFoliageWindOffset(ctx, _LastTimeParameters.x, true);
         #else
             return VividSlabEvaluateVertexOffset(ctx);
         #endif

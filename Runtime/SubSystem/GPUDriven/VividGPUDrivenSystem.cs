@@ -70,6 +70,7 @@ namespace VividRP.Runtime.GPUDriven
         private readonly List<bool> m_ShadowVirtualTextureMaterials = new(64);
         private int m_ShadowCullingContextCount;
         private ComputeShader m_CachedSwRasterCompute;
+        private ComputeShader m_CachedSwRaster64Compute;
         private bool m_CachedSupportsMaskedSwRaster;
         private bool m_IsDisposed;
 
@@ -480,7 +481,11 @@ namespace VividRP.Runtime.GPUDriven
         }
 
         private Vector3 m_LastWpoReferenceCameraPosWS;
+        private Vector3 m_PrevWpoReferenceCameraPosWS;
         private bool m_HasWpoReferenceCameraPosWS;
+        private bool m_HasPrevWpoReferenceCameraPosWS;
+        private int m_LastWpoReferenceCameraFrameIndex = -1;
+        private EntityId m_LastWpoReferenceCameraId = EntityId.None;
 
         public GraphicsBuffer VisibleMeshletRenderRequestsBuffer => m_CullingDispatcher.BufferSet.VisibleMeshletRenderRequestsBuffer;
 
@@ -661,7 +666,7 @@ namespace VividRP.Runtime.GPUDriven
                     return false;
 
                 int resolvedFrameIndex = ResolveFrameIndex(frameIndex);
-                gpuDrivenSystem.UpdateWpoDisableReferenceCamera(camera);
+                gpuDrivenSystem.UpdateWpoDisableReferenceCamera(camera, resolvedFrameIndex);
                 PrepareFrameIfNeeded(
                     gpuDrivenSystem,
                     resolvedFrameIndex,
@@ -1012,7 +1017,7 @@ namespace VividRP.Runtime.GPUDriven
             {
                 if (passMask == VividInstancePassMask.Main && camera != null)
                 {
-                    UpdateWpoDisableReferenceCamera(camera);
+                    UpdateWpoDisableReferenceCamera(camera, Time.frameCount);
                 }
                 BindWpoDisableGlobals(cmd);
                 m_PrimitiveSceneBufferSet.UploadIfNeeded(PrimitiveScene, cmd);
@@ -1171,11 +1176,27 @@ namespace VividRP.Runtime.GPUDriven
                 terrainRVTBackend.BindTerrainRuntimeVirtualTextureGlobals(cmd);
         }
 
-        private void UpdateWpoDisableReferenceCamera(Camera camera)
+        private void UpdateWpoDisableReferenceCamera(Camera camera, int frameIndex)
         {
             if (camera != null && camera.cameraType != CameraType.Preview)
             {
-                m_LastWpoReferenceCameraPosWS = camera.transform.position;
+                Vector3 currentPos = camera.transform.position;
+                EntityId camId = camera.GetEntityId();
+                if (!m_HasWpoReferenceCameraPosWS || m_LastWpoReferenceCameraId != camId)
+                {
+                    m_PrevWpoReferenceCameraPosWS = currentPos;
+                    m_HasPrevWpoReferenceCameraPosWS = true;
+                    m_LastWpoReferenceCameraId = camId;
+                    m_LastWpoReferenceCameraFrameIndex = frameIndex;
+                }
+                else if (frameIndex != m_LastWpoReferenceCameraFrameIndex)
+                {
+                    m_PrevWpoReferenceCameraPosWS = m_LastWpoReferenceCameraPosWS;
+                    m_HasPrevWpoReferenceCameraPosWS = true;
+                    m_LastWpoReferenceCameraFrameIndex = frameIndex;
+                }
+
+                m_LastWpoReferenceCameraPosWS = currentPos;
                 m_HasWpoReferenceCameraPosWS = true;
             }
 
@@ -1197,7 +1218,18 @@ namespace VividRP.Runtime.GPUDriven
                     m_LastWpoReferenceCameraPosWS.z,
                     1.0f)
                 : Vector4.zero;
+            Vector3 prevPosSource = m_HasPrevWpoReferenceCameraPosWS
+                ? m_PrevWpoReferenceCameraPosWS
+                : m_LastWpoReferenceCameraPosWS;
+            Vector4 prevCamPos = m_HasWpoReferenceCameraPosWS
+                ? new Vector4(
+                    prevPosSource.x,
+                    prevPosSource.y,
+                    prevPosSource.z,
+                    1.0f)
+                : Vector4.zero;
             cmd.SetGlobalVector(VividGPUDrivenShaderIDs._VividWpoDisableCameraPos, camPos);
+            cmd.SetGlobalVector(VividGPUDrivenShaderIDs._VividPrevWpoDisableCameraPos, prevCamPos);
             float globalDisable = float.IsFinite(GlobalWpoDisableDistance)
                 ? Mathf.Max(0.0f, GlobalWpoDisableDistance)
                 : 0.0f;
@@ -1318,7 +1350,7 @@ namespace VividRP.Runtime.GPUDriven
                 out VividPrimitiveDrawSet scheduledDrawSet);
             if (!hasScheduledDrawSet)
             {
-                gpuDrivenSystem.UpdateWpoDisableReferenceCamera(camera);
+                gpuDrivenSystem.UpdateWpoDisableReferenceCamera(camera, ResolveFrameIndex(cameraData.frameIndex));
                 PrepareFrameIfNeeded(
                     gpuDrivenSystem,
                     cameraData.frameIndex,
@@ -1432,7 +1464,9 @@ namespace VividRP.Runtime.GPUDriven
                 && !PassRecorder.UsesExperimentalMeshShaderRasterization
                 && !occlusionObservationMode;
             bool maskedSoftwareRasterEnabled = softwareRasterEnabled
-                && gpuDrivenSystem.SupportsMaskedSoftwareRasterization(resources.GPUSoftwareRasterizerCompute);
+                && gpuDrivenSystem.SupportsMaskedSoftwareRasterization(
+                    resources.GPUSoftwareRasterizerCompute,
+                    resources.GPUSoftwareRasterizer64Compute);
             var softwareRasterParameters = softwareRasterEnabled
                 ? new VividGPUDrivenSoftwareRasterParameters(
                     true,
@@ -1568,19 +1602,29 @@ namespace VividRP.Runtime.GPUDriven
             return fallbackCamera != null ? fallbackCamera : renderingCamera;
         }
 
-        private bool SupportsMaskedSoftwareRasterization(ComputeShader swRasterCompute)
+        private bool SupportsMaskedSoftwareRasterization(
+            ComputeShader swRasterCompute,
+            ComputeShader swRaster64Compute)
         {
             if (swRasterCompute == null)
             {
                 return false;
             }
 
-            if (!ReferenceEquals(m_CachedSwRasterCompute, swRasterCompute))
+            if (!ReferenceEquals(m_CachedSwRasterCompute, swRasterCompute)
+                || !ReferenceEquals(m_CachedSwRaster64Compute, swRaster64Compute))
             {
                 m_CachedSwRasterCompute = swRasterCompute;
-                m_CachedSupportsMaskedSwRaster =
-                    swRasterCompute.HasKernel("CSSoftwareRasterMaskedDepth")
+                m_CachedSwRaster64Compute = swRaster64Compute;
+                bool supports64 = swRaster64Compute != null
+                    && swRasterCompute.HasKernel("CSPrepareSwRaster64")
+                    && swRaster64Compute.HasKernel("CSSoftwareRasterOpaque64")
+                    && swRaster64Compute.HasKernel("CSSoftwareRasterMasked64")
+                    && swRaster64Compute.IsSupported(swRaster64Compute.FindKernel("CSSoftwareRasterOpaque64"))
+                    && swRaster64Compute.IsSupported(swRaster64Compute.FindKernel("CSSoftwareRasterMasked64"));
+                bool supports32 = swRasterCompute.HasKernel("CSSoftwareRasterMaskedDepth")
                     && swRasterCompute.HasKernel("CSSoftwareRasterMaskedVis");
+                m_CachedSupportsMaskedSwRaster = supports64 || supports32;
             }
 
             return m_CachedSupportsMaskedSwRaster;

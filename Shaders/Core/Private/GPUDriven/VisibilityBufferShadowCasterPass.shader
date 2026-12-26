@@ -243,15 +243,19 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferShadowCasterPass"
                 {
                     return output;
                 }
-                bool allowStaticOpaqueFallback = false;
-                #ifndef _ALPHATEST_ON
-                allowStaticOpaqueFallback = VividMaterialAllowsStaticOpaqueFallback(
+                bool allowStaticFallback = false;
+                #ifdef _ALPHATEST_ON
+                allowStaticFallback = VividMaterialAllowsStaticMaskedSwFallback(
+                    materialIndex,
+                    effectiveWpoPadWS);
+                #else
+                allowStaticFallback = VividMaterialAllowsStaticOpaqueFallback(
                     materialIndex,
                     effectiveWpoPadWS);
                 #endif
                 VividMaterialRuntimeHeader runtimeHeader;
                 VividMaterialProgramData programData;
-                if (!allowStaticOpaqueFallback
+                if (!allowStaticFallback
                     && VividGetMaterialProgramStatus(materialIndex, runtimeHeader, programData) == VIVID_MATERIAL_PROGRAM_KNOWN
                     && (programData.CapabilityFlags & VIVIDMATERIALPROGRAMCAPABILITIES_PROGRAMMABLE_RASTER) != 0u)
                 {
@@ -376,6 +380,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferShadowCasterPass"
 #endif
                 #ifdef _ALPHATEST_ON
                 const uint materialIndex = PullInstanceMaterialIndex(input.instanceIndex);
+                const VividMaterialData materialData = PullMaterialData(materialIndex);
                 VividMaterialCoverageEvaluation coverage;
                 const uint coverageStatus = VividEvaluateCoverageProgram(
                     materialIndex,
@@ -385,8 +390,6 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferShadowCasterPass"
                     coverage);
                 if (coverageStatus == VIVID_MATERIAL_COVERAGE_LEGACY_FALLBACK)
                 {
-                    const VividMaterialData materialData =
-                        PullMaterialData(materialIndex);
                     const VividSurfaceBindingData surfaceBindingData =
                         PullSurfaceBindingData(materialData.SurfaceBindingIndex);
                     coverage = VividEvaluateBaseColorAlphaCoverage(
@@ -398,7 +401,17 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferShadowCasterPass"
                 }
                 if (coverageStatus == VIVID_MATERIAL_COVERAGE_KNOWN_FAILURE)
                     clip(-1.0f);
-                clip(coverage.Coverage - coverage.AlphaClipThreshold);
+                float effectiveCutoff = coverage.AlphaClipThreshold;
+                if (VividMaterialAllowsStaticMaskedSwFallback(materialIndex, 0.0f) && effectiveCutoff > 0.0f)
+                {
+                    const float2 tiledDdx = uv0Ddx * materialData.TextureTilingOffset.xy;
+                    const float2 tiledDdy = uv0Ddy * materialData.TextureTilingOffset.xy;
+                    const float uvFootprint = sqrt(max(dot(tiledDdx, tiledDdx), dot(tiledDdy, tiledDdy)));
+                    const float approxMip = max(0.0f, log2(max(uvFootprint * 1024.0f, 1.0f)));
+                    const float mipRelax = min(0.55f * approxMip * 0.065f, 0.55f);
+                    effectiveCutoff = max(0.05f, effectiveCutoff * (1.0f - mipRelax));
+                }
+                clip(coverage.Coverage - effectiveCutoff);
                 #endif
 
 #if defined(VIVID_VSM_PAGE_CASTER)

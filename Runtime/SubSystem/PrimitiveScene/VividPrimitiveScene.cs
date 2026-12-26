@@ -970,9 +970,11 @@ namespace VividRP.Runtime.PrimitiveScene
             int sectionCount = descriptor.DrawSections.Count;
             int sectionOffset = AllocateSections(handle, descriptor.DrawSections);
             ResolvePrimitiveWpoInfo(descriptor.DrawSections, out bool hasWpo, out float wpoDisableDistance);
+            float4x4 objectToWorld = ToFloat4x4(descriptor.ObjectToWorldMatrix);
             bool activeWpo = hasWpo && IsWorldPositionOffsetActiveForBounds(
                 descriptor.WorldBounds.min,
                 descriptor.WorldBounds.max,
+                objectToWorld.c3.xyz,
                 wpoDisableDistance,
                 currentlyStatic: false);
             m_ActiveDrawSectionCount += sectionCount;
@@ -985,7 +987,6 @@ namespace VividRP.Runtime.PrimitiveScene
                 wpoDisableDistance);
             m_PrimitivesByEntityId.Add(descriptor.SourceEntityId, handle);
 
-            float4x4 objectToWorld = ToFloat4x4(descriptor.ObjectToWorldMatrix);
             while (m_LastShadowInvalidatedFrame.Count <= primitiveSlot)
             {
                 m_LastShadowInvalidatedFrame.Add(uint.MaxValue);
@@ -1075,6 +1076,7 @@ namespace VividRP.Runtime.PrimitiveScene
                 || !IsWorldPositionOffsetActiveForBounds(
                     descriptor.WorldBounds.min,
                     descriptor.WorldBounds.max,
+                    objectToWorld.c3.xyz,
                     record.WpoDisableDistance,
                     (currentData.Flags & ShadowCacheStaticFlag) != 0);
             if ((descriptor.Flags & VividPrimitiveFlags.Skinned) == 0 && preserveStaticWpo)
@@ -1820,9 +1822,11 @@ namespace VividRP.Runtime.PrimitiveScene
             if (!record.HasWorldPositionOffset)
                 return false;
 
+            float3 pivotWS = TransformTable[slot].ObjectToWorldMatrix.c3.xyz;
             return IsWorldPositionOffsetActiveForBounds(
                 cull.BoundsMin,
                 cull.BoundsMax,
+                pivotWS,
                 record.WpoDisableDistance,
                 currentlyStatic);
         }
@@ -1830,6 +1834,7 @@ namespace VividRP.Runtime.PrimitiveScene
         private bool IsWorldPositionOffsetActiveForBounds(
             float3 boundsMin,
             float3 boundsMax,
+            float3 pivotWS,
             float sectionWpoDisableDistance,
             bool currentlyStatic)
         {
@@ -1843,10 +1848,13 @@ namespace VividRP.Runtime.PrimitiveScene
             float3 center = (boundsMin + boundsMax) * 0.5f;
             float3 extent = math.max(boundsMax - boundsMin, float3.zero) * 0.5f;
             float3 delta = math.max(math.abs(m_WpoReferenceCameraPosWS - center) - extent, float3.zero);
-            // Match GPU VividResolveEffectiveWpoPaddingWS 1.005x cutoff when demoting back to dynamic,
-            // and require a 1.05x hysteresis margin before promoting to static cache to prevent thrashing.
+            float aabbDistSq = math.lengthsq(delta);
+            float pivotDistSq = math.lengthsq(m_WpoReferenceCameraPosWS - pivotWS);
+            // Match GPU VividResolveEffectiveWpoPaddingWS min(aabbDist, pivotDist) 1.005x cutoff
+            // when demoting back to dynamic, and require a 1.05x hysteresis margin before promoting
+            // to static cache to prevent thrashing.
             float threshold = effectiveDisableDist * (currentlyStatic ? 1.005f : 1.05f);
-            return math.lengthsq(delta) < threshold * threshold;
+            return math.min(aabbDistSq, pivotDistSq) < threshold * threshold;
         }
 
         private readonly struct PrimitiveRecord

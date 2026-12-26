@@ -127,6 +127,7 @@ void PullMeshletVertexAux(const uint sharedVertexIndex, out float4 vertexColor, 
 #ifndef VIVID_WPO_DISABLE_GLOBALS_DECLARED
 #define VIVID_WPO_DISABLE_GLOBALS_DECLARED
 float4 _VividWpoDisableCameraPos;
+float4 _VividPrevWpoDisableCameraPos;
 float _VividGlobalWpoDisableDistance;
 #endif
 
@@ -172,7 +173,15 @@ float VividResolveEffectiveWpoPaddingWS(
             + abs(float3(m3[0][1], m3[1][1], m3[2][1])) * localExtent.y
             + abs(float3(m3[0][2], m3[1][2], m3[2][2])) * localExtent.z;
         const float3 delta = max(abs(refCamPosWS - centerWS) - worldExtent, 0.0f.xxx);
-        const float dist = length(delta);
+        const float aabbDist = length(delta);
+        const float3 pivotWS = float3(
+            objectToWorldMatrix[0][3],
+            objectToWorldMatrix[1][3],
+            objectToWorldMatrix[2][3]);
+        const float pivotDist = length(refCamPosWS - pivotWS);
+        // Take min(aabbDist, pivotDist) so off-center pivots never disable GPU WPO padding
+        // while VividComputeWpoDistanceFade(instancePositionWS) is still non-zero.
+        const float dist = min(aabbDist, pivotDist);
         // Conservative 0.5% margin prevents bounds underestimation near the fade cutoff.
         if (dist >= disableDist * 1.005f)
             return 0.0f;

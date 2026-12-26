@@ -288,6 +288,8 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             StructuredBuffer<uint2> _SwVisDepth64Buffer;
             StructuredBuffer<VividMeshletRenderRequestPacked> _SwVisibleMeshletRenderRequests;
             StructuredBuffer<uint> _SwVisibleMeshletCounter;
+            StructuredBuffer<VividMeshletRenderRequestPacked> _SwMaskedVisibleMeshletRenderRequests;
+            StructuredBuffer<uint> _SwMaskedVisibleMeshletCounter;
             float4 _SwRasterViewportSize;
 
             struct Merge64Varyings
@@ -304,7 +306,7 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
             Merge64Varyings VertMerge64(uint vertexID : SV_VertexID)
             {
                 Merge64Varyings output;
-                if (_SwVisibleMeshletCounter[0] == 0u)
+                if (_SwVisibleMeshletCounter[0] == 0u && _SwMaskedVisibleMeshletCounter[0] == 0u)
                 {
                     output.positionCS = float4(0.0f, 0.0f, 0.0f, 0.0f);
                     return output;
@@ -326,9 +328,18 @@ Shader "Hidden/VividRP/GPUDriven/VisibilityBufferPass"
                 if (packedVis == 0u)
                     discard;
 
+                bool isMaskedQueue;
                 uint requestIndex, triangleIndex;
-                VividUnpackSwVisibility32(packedVis, requestIndex, triangleIndex);
-                const VividMeshletRenderRequestPacked request = _SwVisibleMeshletRenderRequests[requestIndex];
+                VividUnpackSwVisibility32(packedVis, isMaskedQueue, requestIndex, triangleIndex);
+                VividMeshletRenderRequestPacked request;
+                if (isMaskedQueue)
+                {
+                    request = _SwMaskedVisibleMeshletRenderRequests[requestIndex];
+                }
+                else
+                {
+                    request = _SwVisibleMeshletRenderRequests[requestIndex];
+                }
 
                 VividVisibilityBufferValue value;
                 value.InstanceID = request.InstanceID_LOD;

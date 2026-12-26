@@ -401,6 +401,9 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/GPUDriven/GPUSoftwareRasterizer")]
         public ComputeShader GPUSoftwareRasterizerCompute;
 
+        [VividResourcePath("Shaders/Core/Private/GPUDriven/GPUSoftwareRasterizer64")]
+        public ComputeShader GPUSoftwareRasterizer64Compute;
+
         [VividResourcePath("Shaders/Core/Private/GPUDriven/NanitePatchSplit")]
         public ComputeShader NanitePatchSplitCompute;
 

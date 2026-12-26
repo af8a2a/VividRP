@@ -58,7 +58,7 @@ void CSPrepareSwRaster(const uint3 dispatchThreadID : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void CSPrepareSwRaster64(const uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    if (_SwVisibleMeshletCounter[0] == 0u)
+    if (_SwVisibleMeshletCounter[0] == 0u && _SwMaskedVisibleMeshletCounter[0] == 0u)
         return;
 
     const uint2 pixelCoord = dispatchThreadID.xy;

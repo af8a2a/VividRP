@@ -123,6 +123,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: d04bf75b8b000564fa609d6f99f8d981, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/GPUSoftwareRasterizer
     ResourceObject: {fileID: 7200000, guid: 444d02a5dffac584a87862a846128cdd, type: 3}
+  - ResourceName: Shaders/Core/Private/GPUDriven/GPUSoftwareRasterizer64
+    ResourceObject: {fileID: 7200000, guid: f23b7f8be16eb8c4185e092a1c6c6e5b, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/MeshletListBuild
     ResourceObject: {fileID: 7200000, guid: 946e513ca242c63479056f13e12cadf9, type: 3}
   - ResourceName: Shaders/Core/Private/GPUDriven/NanitePatchSplit

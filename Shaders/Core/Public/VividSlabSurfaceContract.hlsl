@@ -6,12 +6,17 @@
 #ifndef VIVID_WPO_DISABLE_GLOBALS_DECLARED
 #define VIVID_WPO_DISABLE_GLOBALS_DECLARED
 float4 _VividWpoDisableCameraPos;
+float4 _VividPrevWpoDisableCameraPos;
 float _VividGlobalWpoDisableDistance;
 #endif
 
-// Smoothly fades World Position Offset from 1 -> 0 over [0.85 * d, d] based on per-instance origin
-// distance to the main camera (matching GPU culling VividResolveEffectiveWpoPaddingWS).
-float VividComputeWpoDistanceFade(const float3 instancePositionWS, const float materialDisableDistance)
+// Smoothly fades World Position Offset from 1 -> 0 over [0.80 * d, 0.98 * d] based on per-instance origin
+// distance to the reference camera. Reaching exact 0 at 0.98 * d guarantees zero popping before GPU culling
+// (VividResolveEffectiveWpoPaddingWS) and VSM static cache promotion cut off WPO at 1.005 * d.
+float VividComputeWpoDistanceFadeWithCamera(
+    const float3 instancePositionWS,
+    const float materialDisableDistance,
+    const float4 referenceCameraPosParam)
 {
     const float matD = isfinite(materialDisableDistance) && materialDisableDistance > 0.0f
         ? materialDisableDistance
@@ -28,19 +33,39 @@ float VividComputeWpoDistanceFade(const float3 instancePositionWS, const float m
     if (disableDist <= 0.0f)
         return 1.0f;
 
-    const float3 refCamPosWS = _VividWpoDisableCameraPos.w > 0.5f
-        ? _VividWpoDisableCameraPos.xyz
+    const float3 refCamPosWS = referenceCameraPosParam.w > 0.5f
+        ? referenceCameraPosParam.xyz
         : _WorldSpaceCameraPos;
     const float dist = length(instancePositionWS - refCamPosWS);
-    if (dist >= disableDist)
+    const float fadeEnd = disableDist * 0.98f;
+    if (dist >= fadeEnd)
         return 0.0f;
 
-    const float fadeStart = disableDist * 0.85f;
+    const float fadeStart = disableDist * 0.80f;
     if (dist <= fadeStart)
         return 1.0f;
 
-    const float t = saturate((disableDist - dist) / max(disableDist - fadeStart, 1e-4f));
+    const float t = saturate((fadeEnd - dist) / max(fadeEnd - fadeStart, 1e-4f));
     return t * t * (3.0f - 2.0f * t);
+}
+
+float VividComputeWpoDistanceFade(const float3 instancePositionWS, const float materialDisableDistance)
+{
+    return VividComputeWpoDistanceFadeWithCamera(
+        instancePositionWS,
+        materialDisableDistance,
+        _VividWpoDisableCameraPos);
+}
+
+float VividComputePrevWpoDistanceFade(const float3 instancePositionWS, const float materialDisableDistance)
+{
+    const float4 prevCam = _VividPrevWpoDisableCameraPos.w > 0.5f
+        ? _VividPrevWpoDisableCameraPos
+        : _VividWpoDisableCameraPos;
+    return VividComputeWpoDistanceFadeWithCamera(
+        instancePositionWS,
+        materialDisableDistance,
+        prevCam);
 }
 
 // Signed scalar heightfield displacement (in meters along vertex normal) shared across

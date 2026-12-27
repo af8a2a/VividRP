@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 using VividRP.Runtime.ToonCharacter;
 
 namespace VividRP.Editor.Toon
@@ -217,6 +218,23 @@ namespace VividRP.Editor.Toon
                         continue;
 
                     uniqueMaterials.Add(mat);
+                    bool usesInk = mat.HasProperty("_SurfaceInk") && mat.GetFloat("_SurfaceInk") > .5f;
+                    if (usesInk &&
+                        (!mesh || !mesh.HasVertexAttribute(VertexAttribute.TexCoord5)
+                            || mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord5) != 4))
+                    {
+                        report.Add(ToonAssetAuditSeverity.Error, "SurfaceInk",
+                            $"{r.name} uses {mat.name} with surface ink enabled but has no four-component UV5 strip data.");
+                    }
+
+                    if (usesInk && mat.HasProperty("_InkCurveFit") && mat.GetFloat("_InkCurveFit") > .5f &&
+                        (!mesh || !mesh.HasVertexAttribute(VertexAttribute.TexCoord6)
+                            || mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord6) < 3))
+                    {
+                        report.Add(ToonAssetAuditSeverity.Error, "SurfaceInk",
+                            $"{r.name} uses {mat.name} with curved strips enabled but lacks UV6 curve data.");
+                    }
+
                     string shaderName = mat.shader.name;
                     if (shaderName == "VividRP/Material/Toon/ToonBang")
                         report.HasToonBang = true;
@@ -227,6 +245,7 @@ namespace VividRP.Editor.Toon
                     else if (shaderName == "VividRP/Material/Toon/ToonSkin")
                     {
                         if (mat.IsKeywordEnabled("_TOONSKINMODE_BODY")
+                            || mat.IsKeywordEnabled("_TOONSKINMODE_STOCKING")
                             || (mat.HasProperty("_ToonSkinMode") && mat.GetFloat("_ToonSkinMode") > 0.5f))
                             report.HasToonSkinBody = true;
                         else

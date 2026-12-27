@@ -92,9 +92,18 @@ namespace VividRP.Runtime
         public Vector4 hdrOutputParameters2;
         public Vector4 aces2Params;
 
-        public bool RequiresLut => hdrOutputActive || enableColorGrading || tonemappingMode != ColorGradingTonemappingShaderMode.None;
+        // Khronos PBR Neutral has a non-separable min(R,G,B) dark-toe crease in [0, 0.08] linear that causes
+        // diagonal-slice ringing in a 32^3 LogC LUT; evaluate it analytically per-pixel in UberPost instead.
+        public bool UseAnalyticKhronosPbrTonemapping =>
+            !hdrOutputActive && tonemappingMode == ColorGradingTonemappingShaderMode.KhronosPBR;
 
-        public bool RequiresPostProcessing => RequiresLut || !Mathf.Approximately(postExposureLinear, 1f);
+        public bool RequiresLut =>
+            hdrOutputActive
+            || enableColorGrading
+            || (tonemappingMode != ColorGradingTonemappingShaderMode.None && !UseAnalyticKhronosPbrTonemapping);
+
+        public bool RequiresPostProcessing =>
+            RequiresLut || UseAnalyticKhronosPbrTonemapping || !Mathf.Approximately(postExposureLinear, 1f);
 
         public static ColorGradingSettingsData CreateDefault()
         {
@@ -770,7 +779,10 @@ namespace VividRP.Runtime
                 return;
 
             var colorGradingSpace = ColorGradingSpaceUtility.ResolveColorGradingSpace(VividRenderPipelineAsset.GetActiveAsset());
-            SetKeywords(cmd, settings.tonemappingMode, colorGradingSpace, settings.hdrOutputActive);
+            var lutTonemappingMode = settings.UseAnalyticKhronosPbrTonemapping
+                ? ColorGradingTonemappingShaderMode.None
+                : settings.tonemappingMode;
+            SetKeywords(cmd, lutTonemappingMode, colorGradingSpace, settings.hdrOutputActive);
             if (settings.hdrOutputActive)
             {
                 HDROutputUtils.ConfigureHDROutput(

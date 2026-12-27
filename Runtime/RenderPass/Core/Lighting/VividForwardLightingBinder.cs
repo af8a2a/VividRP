@@ -93,6 +93,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private Color m_SkyTextureTint = Color.white;
         private Vector4 m_SkyTextureParams;
+        private TextureHandle m_ImportedSkyHandle;
 
         internal static RenderGraphTexture CreateSkyCubemapTexture(string name)
         {
@@ -191,8 +192,11 @@ namespace VividRP.Runtime.RenderPass.Core
             float skyIntensity = hasActiveSky ? skyData.exposure : 1.0f;
             float skyRotation = hasActiveSky ? skyData.rotation : 0.0f;
             m_SkyTextureTint = hasActiveSky ? skyData.tint : Color.white;
+            m_ImportedSkyHandle = default;
             if (skyIBLCubemap != null)
                 SkyManager.ImportSpecularCubemap(skyIBLCubemap, skyData);
+            else if (pass != null)
+                m_ImportedSkyHandle = SkyManager.ImportSpecularCubemapForPass(pass, skyData);
             m_SkyTextureParams = DeferredLightingPass.BuildSkyTextureParams(skyMaxMip, skyIntensity, skyRotation, hasActiveSky);
 
             // 2. Reset Clustered LightGrid defaults
@@ -311,6 +315,8 @@ namespace VividRP.Runtime.RenderPass.Core
             // Sky IBL
             if (skyIBLCubemap != null && skyIBLCubemap.innerHandle.IsValid())
                 cmd.SetGlobalTexture(SkyTextureId, skyIBLCubemap.innerHandle);
+            else if (m_ImportedSkyHandle.IsValid())
+                cmd.SetGlobalTexture(SkyTextureId, m_ImportedSkyHandle);
             cmd.SetGlobalColor(SkyTextureTintId, m_SkyTextureTint);
             cmd.SetGlobalVector(SkyTextureParamsId, m_SkyTextureParams);
 
@@ -380,6 +386,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LocalLightShadingBuffer = null;
             m_NumCulledProbesGridBuffer = null;
             m_CulledProbeDataGridBuffer = null;
+            m_ImportedSkyHandle = default;
         }
 
         private static RenderGraphBuffer ResolveBuffer(

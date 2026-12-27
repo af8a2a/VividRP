@@ -1,0 +1,6 @@
+{
+    "name": "VividRP.Samples.ToonLookDev",
+    "rootNamespace": "VividRP.Samples.ToonLookDev",
+    "references": [],
+    "autoReferenced": true
+}

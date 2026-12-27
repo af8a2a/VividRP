@@ -1013,6 +1013,7 @@ namespace VividRP.Samples.ToonLookDev.Editor
             mat.SetFloat("_ToonSkinMode", isFace ? 0.0f : 1.0f);
             mat.DisableKeyword("_TOONSKINMODE_FACE");
             mat.DisableKeyword("_TOONSKINMODE_BODY");
+            mat.DisableKeyword("_TOONSKINMODE_STOCKING");
             mat.EnableKeyword(isFace ? "_TOONSKINMODE_FACE" : "_TOONSKINMODE_BODY");
 
             mat.SetColor("_BaseColor", new Color(1.0f, 0.90f, 0.85f, 1.0f));

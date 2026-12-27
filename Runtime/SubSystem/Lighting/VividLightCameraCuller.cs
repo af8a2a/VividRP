@@ -582,6 +582,18 @@ namespace VividRP.Runtime.Lighting
             return m_CameraStates.TryGetValue(EntityId.ToULong(camera.GetEntityId()), out state);
         }
 
+        // Short-lived views must retire their native arrays and both index buffers with the camera.
+        internal void ReleaseCameraState(EntityId cameraId)
+        {
+            ulong key = EntityId.ToULong(cameraId);
+            if (!m_CameraStates.TryGetValue(key, out var state))
+                return;
+
+            state.Dispose();
+            m_CameraStates.Remove(key);
+            m_AllStates.Remove(state);
+        }
+
         /// <summary>
         /// Global mutation barrier: completes and invalidates all active per-camera cull jobs
         /// before VividLightScene modifies any NativeContainer.

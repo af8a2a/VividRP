@@ -16,6 +16,7 @@ namespace VividRP.Runtime
         public int pixelHeight;
         public Rect pixelRect;
         internal int frameIndex = -1;
+        internal ToonOutlineTsrComparison toonOutlineComparison;
         internal string cameraName;
         internal EntityId cameraEntityId = EntityId.None;
         internal ShaderVariablesGlobal shaderVariablesGlobal;
@@ -227,6 +228,7 @@ namespace VividRP.Runtime
             pixelHeight = 0;
             pixelRect = default;
             frameIndex = -1;
+            toonOutlineComparison = null;
             cameraName = null;
             cameraEntityId = EntityId.None;
             shaderVariablesGlobal = default;

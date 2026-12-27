@@ -13,6 +13,15 @@ float3 VividSampleAmbientProbe(float3 normalWS)
     return SampleSH9(_VividAmbientProbeData, normalizedNormalWS);
 }
 
+// Exact isotropic spherical average (DC irradiance) of Unity's 7-float4 L2 SH buffer:
+// (1 / 4*PI) * integral_{S^2} SampleSH9(N) dOmega = shA.w + shB.z * (1/3).
+float3 VividSampleAmbientProbeDC()
+{
+    float3 l0 = float3(_VividAmbientProbeData[0].w, _VividAmbientProbeData[1].w, _VividAmbientProbeData[2].w);
+    float3 l2z = float3(_VividAmbientProbeData[3].z, _VividAmbientProbeData[4].z, _VividAmbientProbeData[5].z);
+    return max(l0 + l2z * (1.0f / 3.0f), 0.0f.xxx);
+}
+
 float2 TransformVividLightmapUV(float2 lightmapUV)
 {
 #if defined(DOTS_INSTANCING_ON)

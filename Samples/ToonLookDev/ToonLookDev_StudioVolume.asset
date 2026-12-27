@@ -12,7 +12,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 452f34d5875993f44b92bd735581e084, type: 3}
   m_Name: Bloom
   m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.Bloom
-  active: 0
+  active: 1
   mode:
     m_OverrideState: 1
     m_Value: 0
@@ -272,7 +272,7 @@ MonoBehaviour:
   active: 1
   mode:
     m_OverrideState: 1
-    m_Value: 7
+    m_Value: 9
   useFullACES:
     m_OverrideState: 1
     m_Value: 0
@@ -519,8 +519,6 @@ MonoBehaviour:
   - {fileID: -4341666718126414706}
   - {fileID: -6128590615900228507}
   - {fileID: -4539339629037896246}
-  - {fileID: 0}
-  - {fileID: 0}
 --- !u!114 &7558158383664289380
 MonoBehaviour:
   m_ObjectHideFlags: 3
@@ -533,7 +531,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: f66a548095611934784ad9db2df1078d, type: 3}
   m_Name: VividToonRenderingVolume
   m_EditorClassIdentifier: VividRP.Runtime::VividRP.Runtime.ToonCharacter.VividToonRenderingVolume
-  active: 1
+  active: 0
   enableToonRendering:
     m_OverrideState: 1
     m_Value: 1
@@ -561,6 +559,30 @@ MonoBehaviour:
   outlineGlobalScale:
     m_OverrideState: 1
     m_Value: 1
+  outlineNearDistance:
+    m_OverrideState: 0
+    m_Value: 0.4
+  outlineMidDistance:
+    m_OverrideState: 0
+    m_Value: 2.2
+  outlineFarDistance:
+    m_OverrideState: 0
+    m_Value: 8.5
+  outlineNearScale:
+    m_OverrideState: 0
+    m_Value: 1.35
+  outlineFarScale:
+    m_OverrideState: 0
+    m_Value: 0.22
+  outlineReferenceHeight:
+    m_OverrideState: 0
+    m_Value: 1080
+  outlineMinRasterWidthPx:
+    m_OverrideState: 0
+    m_Value: 0.72
+  outlineFarSoftenStrength:
+    m_OverrideState: 0
+    m_Value: 0.85
   rimGlobalScale:
     m_OverrideState: 1
     m_Value: 0.82

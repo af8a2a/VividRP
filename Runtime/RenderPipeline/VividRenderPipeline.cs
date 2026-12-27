@@ -79,6 +79,7 @@ namespace VividRP.Runtime
         private bool m_EnableHdrOnce = true;
         private DebugDisplaySettingsUI m_DebugDisplaySettingsUI;
         private RenderGraph m_RenderGraph;
+        private CameraRelativeSystem<ToonOutlineTsrComparison> m_OutlineComparisons;
         private bool m_RuntimeResourcesInitialized;
         private bool m_RequiredResourcesWarningLogged;
         private int m_EditModePipelineFrameIndex;
@@ -121,6 +122,16 @@ namespace VividRP.Runtime
 #endif
             using var renderScope = s_RenderMarker.Auto();
             RenderPassGpuProfiler.Collect();
+            if (ToonOutlineTsrComparison.IsRequested)
+            {
+                m_OutlineComparisons ??= new CameraRelativeSystem<ToonOutlineTsrComparison>();
+                m_OutlineComparisons.PurgeDestroyedCameras();
+            }
+            else if (m_OutlineComparisons != null)
+            {
+                m_OutlineComparisons.Dispose();
+                m_OutlineComparisons = null;
+            }
             using (s_ApplySRPBatcherMarker.Auto())
             {
                 ApplySRPBatcherSetting(m_Asset);
@@ -278,7 +289,47 @@ namespace VividRP.Runtime
             using (s_BeginCameraRenderingMarker.Auto())
             {
                 DispatchBeginCameraRendering(context, camera);
+            }
 
+            // External callbacks animate the character and camera once. Both graphs use that pose
+            // and the same pipeline frame token, with separate camera histories and submissions.
+            try
+            {
+                ToonOutlineTsrComparison comparison = null;
+                if (m_OutlineComparisons != null)
+                {
+                    if (ToonOutlineTsrComparison.CanCompare(camera, out var data)
+                        && PassRecorder.HasAntialiasingPass(m_Asset.RenderGraphAsset))
+                    {
+                        comparison = m_OutlineComparisons.GetOrCreateBase(camera);
+                        comparison.Prepare(camera, data);
+                        if (RenderCameraGraph(context, comparison.Reference, frameIndex, comparison)
+                                != VividCaptureOutcome.Submitted || !comparison.HasReference)
+                            comparison = null;
+                    }
+                    else
+                    {
+                        m_OutlineComparisons.CleanupCamera(camera);
+                    }
+                }
+
+                return RenderCameraGraph(context, camera, frameIndex, comparison);
+            }
+            finally
+            {
+                using (s_EndCameraRenderingMarker.Auto())
+                {
+                    EndCameraRendering(context, camera);
+                }
+            }
+        }
+
+        private VividCaptureOutcome RenderCameraGraph(ScriptableRenderContext context, Camera camera, int frameIndex,
+            ToonOutlineTsrComparison comparison)
+        {
+            bool isReference = comparison != null && comparison.Reference == camera;
+            using (s_BeginCameraRenderingMarker.Auto())
+            {
                 // Schedule after beginCameraRendering callbacks so their final camera
                 // state is captured while Unity culling overlaps the PrimitiveScene Burst jobs below.
                 // SceneWorld ingestion already ran once at PostLateUpdate / Render() entry.
@@ -310,7 +361,8 @@ namespace VividRP.Runtime
 
                 using (s_HDRStateMarker.Auto())
                 {
-                    VividHDROutputUtility.SetHDRState(camera, ref m_EnableHdrOnce);
+                    if (!isReference)
+                        VividHDROutputUtility.SetHDRState(camera, ref m_EnableHdrOnce);
                 }
 
                 using (s_VolumeUpdateMarker.Auto())
@@ -379,6 +431,7 @@ namespace VividRP.Runtime
                     frameIndex,
                     cullingParameters.shadowDistance);
                 var cameraData = PassRecorder.GetFrameData().Get<VividCameraData>();
+                cameraData.toonOutlineComparison = comparison;
                 cameraHistory.SetReferenceSize(
                     cameraData?.actualWidth ?? camera.pixelWidth,
                     cameraData?.actualHeight ?? camera.pixelHeight);
@@ -424,7 +477,7 @@ namespace VividRP.Runtime
                         commandBuffer = cmdBuffer,
                         currentFrameIndex = PassRecorder.GetFrameData().Get<VividCameraData>()?.frameIndex ?? Time.frameCount,
                         executionId = camera.GetEntityId(),
-                        generateDebugData = camera.cameraType != CameraType.Preview && !camera.isProcessingRenderRequest,
+                        generateDebugData = !isReference && camera.cameraType != CameraType.Preview && !camera.isProcessingRenderRequest,
                     };
                 }
 
@@ -460,7 +513,8 @@ namespace VividRP.Runtime
 
                 using (s_RequestEditorTemporalRepaintMarker.Auto())
                 {
-                    RequestEditorTemporalRepaint();
+                    if (!isReference)
+                        RequestEditorTemporalRepaint();
                 }
 
                 using (s_ExecutePostGraphCommandsMarker.Auto())
@@ -471,7 +525,8 @@ namespace VividRP.Runtime
                 cmdBuffer.Clear();
                 using (s_RenderSubmittedGizmosMarker.Auto())
                 {
-                    RenderSubmittedGizmos(context, camera, graphAsset);
+                    if (!isReference)
+                        RenderSubmittedGizmos(context, camera, graphAsset);
                 }
 
                 cameraHistory.CommitFrame();
@@ -523,11 +578,6 @@ namespace VividRP.Runtime
                     {
                         camera.RestoreProjectionState(projectionState);
                     }
-                }
-
-                using (s_EndCameraRenderingMarker.Auto())
-                {
-                    EndCameraRendering(context, camera);
                 }
             }
         }
@@ -1027,6 +1077,7 @@ namespace VividRP.Runtime
                 return;
             }
 #endif
+            m_OutlineComparisons?.Dispose();
             PassRecorder.Dispose();
             CameraHistorySystem.Dispose();
             VirtualTextureSystem.Deinitialize();

@@ -90,12 +90,15 @@ AGENT_DOC_GLOBS = (
     "Shaders/AGENTS.md",
     ".agents/skills/vivid-pix-workflow/SKILL.md",
     ".agents/skills/vivid-render-comparison/SKILL.md",
+    ".agents/skills/vivid-toon-character-craft/SKILL.md",
+    ".agents/skills/vivid-toon-character-craft/references/*.md",
     "Documentation~/README.md",
     "Documentation~/StartupMemoryIsolation.md",
     "Documentation~/Guides/*.md",
     "Editor/AgenticDebugger/*.md",
     "Tools~/PIX/README.md",
     "Tools~/Diagnostics/README.md",
+    "Tools~/ToonCharacter/README.md",
     "SourceGenerators~/README.md",
 )
 

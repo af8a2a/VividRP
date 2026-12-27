@@ -4,6 +4,7 @@
     "references": [
         "VividRP.Runtime.Plugin",
         "Unity.RenderPipelines.Core.Runtime",
+        "GUID:75469ad4d38634e559750d17036d5f7c",
         "Unity.RenderPipelines.Core.Runtime.Shared",
         "Unity.Mathematics",
         "Unity.Profiling.Core",
@@ -16,6 +17,11 @@
     "excludePlatforms": [],
     "allowUnsafeCode": true,
     "versionDefines": [
+        {
+            "name": "com.unity.inputsystem",
+            "expression": "1.0.0",
+            "define": "VIVIDRP_HAS_INPUT_SYSTEM"
+        },
         {
             "name": "com.unity.rendering.denoising",
             "expression": "1.0.0",

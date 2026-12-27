@@ -12,6 +12,9 @@
 
 struct VividToonSurfaceData
 {
+#if defined(_TOON_SURFACE_INK)
+    float4 surfaceInk;
+#endif
     float3 baseColor;
     float3 shadowTint;          // Shadow color tint (multiplied with baseColor in shadow zone)
     float3 normalWS;
@@ -29,12 +32,20 @@ struct VividToonSurfaceData
     float  pbrDiffuseWrap;          // [0..1]: wrap factor for smooth anime form curvature in PBR diffuse
     float  pbrSpecularIntensity;    // > 0 enables built-in Cook-Torrance Stylized GGX direct specular
     float  specularStylize;         // 0 = smooth physical GGX, 1 = focused stylized anime specular
+    float  specularAnisotropy;      // [-0.9..0.9]: 0 = isotropic GGX; >0 stretches along bitangentWS, <0 along tangentWS
+    float3 specularTint;            // Direct GGX specular color tint (default 1.0 = neutral)
+    float3 tangentWS;               // Optional world tangent for anisotropic GGX (0 -> isotropic fallback)
+    float3 bitangentWS;             // Optional world bitangent for anisotropic GGX (0 -> isotropic fallback)
     float3 sheenColor;              // Fabric / stocking micro-fuzz tint (Charlie sheen)
     float  sheenWeight;             // > 0 enables Charlie fabric sheen lobe
     float  envSpecIntensity;        // Sky IBL + Clustered ReflectionProbe specular intensity
     float  gtaoWeight;              // Per-part GTAO strength (Face~0.05, Body~0.35, Hair~0.45, Cloth/Metal~0.75)
     float  lumenGiWeight;           // Per-part Lumen real-time indirect diffuse GI weight
     float  indirectChromaPreserve;  // Preserves anime palette saturation in real-time GI/Sky ambient
+    float  ambientShDcLock;         // [0..1]: Hue-preserving SH luminance lock to isotropic DC (eliminates dark ground-hemisphere spots on double-sided cards)
+    float  litGrazingIblIntensity;  // >= 0: Stylized lit-side directional grazing IBL rim (fur/hair cards)
+    float  alphaSpecPreserve;       // [0..1]: Premultiplied-diffuse transparent specular retention for soft-alpha tips
+    float  alphaCoverage;           // (0..1]: Effective output alpha of current pass (1.0 in opaque Core)
     float3 envNormalWS;             // Optional dedicated reflection normal (e.g. convex eye cornea); 0 -> normalWS
     float3 diffuseNormalWS;         // Optional smoothed diffuse normal (e.g. anime face ellipsoid proxy); 0 -> normalWS
 
@@ -81,12 +92,20 @@ VividToonSurfaceData VividCreateDefaultToonSurfaceData()
     s.pbrDiffuseWrap = 0.35f;
     s.pbrSpecularIntensity = 0.0f;
     s.specularStylize = 0.35f;
+    s.specularAnisotropy = 0.0f;
+    s.specularTint = 1.0f.xxx;
+    s.tangentWS = 0.0f.xxx;
+    s.bitangentWS = 0.0f.xxx;
     s.sheenColor = 1.0f.xxx;
     s.sheenWeight = 0.0f;
     s.envSpecIntensity = 0.35f;
     s.gtaoWeight = 0.45f;
     s.lumenGiWeight = 0.85f;
     s.indirectChromaPreserve = 0.65f;
+    s.ambientShDcLock = 0.0f;
+    s.litGrazingIblIntensity = 0.0f;
+    s.alphaSpecPreserve = 0.0f;
+    s.alphaCoverage = 1.0f;
     s.envNormalWS = 0.0f.xxx;
     s.diffuseNormalWS = 0.0f.xxx;
     s.useRampAtlas = 0.0f;
@@ -157,14 +176,19 @@ float3 VividToonSampleRampColor(
     return lerp(shadowTint, 1.0f.xxx, toonStep);
 }
 
-// Karis / UE4 analytic split-sum EnvBRDF approximation for real-time Sky IBL & Reflection Probes.
-float3 VividToonEnvBRDFApprox(float3 f0, float perceptualRoughness, float ndotv)
+// Karis / UE4 analytic split-sum EnvBRDF (scale, bias) factors for Sky IBL & Reflection Probes.
+float2 VividToonEnvBRDFApproxAB(float perceptualRoughness, float ndotv)
 {
     const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
     const float4 c1 = float4( 1.0f,  0.0425f,  1.04f, -0.04f);
     float4 r = perceptualRoughness * c0 + c1;
     float a004 = min(r.x * r.x, exp2(-9.28f * ndotv)) * r.x + r.y;
-    float2 ab = float2(-1.04f, 1.04f) * a004 + r.zw;
+    return float2(-1.04f, 1.04f) * a004 + r.zw;
+}
+
+float3 VividToonEnvBRDFApprox(float3 f0, float perceptualRoughness, float ndotv)
+{
+    float2 ab = VividToonEnvBRDFApproxAB(perceptualRoughness, ndotv);
     float f90 = saturate(50.0f * f0.g);
     return f0 * ab.x + f90 * ab.y;
 }
@@ -175,14 +199,17 @@ float VividToonComputeSpecularOcclusion(float ndotv, float ao, float roughness)
     return saturate(pow(max(ndotv + ao, 1e-4f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
 }
 
-// Energy-conserving Cook-Torrance GGX direct specular with controllable anime stylization.
+// Energy-conserving Cook-Torrance GGX direct specular with optional Burley/GFL2 anisotropy & anime stylization.
 float3 VividToonEvalStylizedGGX(
     float3 N,
     float3 V,
     float3 L,
     float3 f0,
     float roughness,
-    float stylize)
+    float stylize,
+    float3 T = float3(0.0f, 0.0f, 0.0f),
+    float3 B = float3(0.0f, 0.0f, 0.0f),
+    float anisotropy = 0.0f)
 {
     float ndotl = saturate(dot(N, L));
     float ndotv = max(dot(N, V), 1e-4f);
@@ -193,14 +220,44 @@ float3 VividToonEvalStylizedGGX(
     float ndoth = saturate(dot(N, H));
     float ldoth = saturate(dot(L, H));
 
-    float a2 = max(roughness * roughness, 1e-4f);
-    float dDenom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
-    float D = a2 * rcp(PI * max(dDenom * dDenom, 1e-6f));
+    float D;
+    float peakD;
+    float aniso = clamp(anisotropy, -0.9f, 0.9f);
+    float tLenSq = dot(T, T);
+    float bLenSq = dot(B, B);
+    if (abs(aniso) > 1e-3f && tLenSq > 0.25f && bLenSq > 0.25f)
+    {
+        // Orthonormalize T/B around shading normal N so normal-mapped leather/satin creases remain artifact-free.
+        float3 tN = T - N * dot(T, N);
+        float tNLenSq = dot(tN, tN);
+        tN = tNLenSq > 1e-5f ? tN * rsqrt(tNLenSq) : (T * rsqrt(tLenSq));
+        float3 bN = SafeNormalize(cross(N, tN));
+        if (dot(bN, B) < 0.0f)
+            bN = -bN;
+
+        // aniso > 0 widens roughness along bitangent (e.g. vertical boot/leg shaft) while keeping circumferential highlight sleek.
+        float at = max(roughness * (1.0f - aniso), 0.015f);
+        float ab = max(roughness * (1.0f + aniso), 0.015f);
+        float aProd = at * ab;
+        float tDotH = dot(tN, H);
+        float bDotH = dot(bN, H);
+        float3 hScaled = float3(tDotH * ab, bDotH * at, ndoth * aProd);
+        float denom = max(dot(hScaled, hScaled), 1e-6f);
+        float dRatio = aProd * rcp(denom);
+        D = min(dRatio * dRatio * aProd * INV_PI, 2048.0f);
+        peakD = min(rcp(PI * max(aProd, 1e-5f)), 2048.0f);
+    }
+    else
+    {
+        float a2 = max(roughness * roughness, 1e-4f);
+        float dDenom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+        D = a2 * rcp(PI * max(dDenom * dDenom, 1e-6f));
+        peakD = rcp(PI * a2);
+    }
 
     // Optional anime focus shaping: tightens lobe tail cleanly while keeping physical roughness/angle response.
     if (stylize > 1e-4f)
     {
-        float peakD = rcp(PI * a2);
         float normD = saturate(D * rcp(max(peakD, 1e-4f)));
         float shapedD = smoothstep(0.18f, 0.62f, normD) * peakD * 0.72f;
         D = lerp(D, shapedD, saturate(stylize));
@@ -344,8 +401,8 @@ float3 VividToonEvaluateLighting(
             extraDirDiffuse += clampedCol * (lerp(wrapL, celL, saturate(s.celDiffuseBlend)) * 0.55f);
             if (s.pbrSpecularIntensity > 1e-4f)
             {
-                extraDirSpec += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize)
-                    * (clampedCol * s.pbrSpecularIntensity * 0.65f);
+                extraDirSpec += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize, s.tangentWS, s.bitangentWS, s.specularAnisotropy)
+                    * (clampedCol * s.specularTint * s.pbrSpecularIntensity * 0.65f);
             }
         }
     }
@@ -421,8 +478,8 @@ float3 VividToonEvaluateLighting(
     float specVis = lerp(0.25f, 1.0f, castShadowMix);
     if (s.pbrSpecularIntensity > 1e-4f && foundMainLight)
     {
-        pbrDirectSpec += VividToonEvalStylizedGGX(N, V, mainLightDirWS, F0, roughness, s.specularStylize)
-            * (mainLightColor * s.pbrSpecularIntensity * specVis);
+        pbrDirectSpec += VividToonEvalStylizedGGX(N, V, mainLightDirWS, F0, roughness, s.specularStylize, s.tangentWS, s.bitangentWS, s.specularAnisotropy)
+            * (mainLightColor * s.specularTint * s.pbrSpecularIntensity * specVis);
     }
     if (s.sheenWeight > 1e-4f && foundMainLight)
     {
@@ -455,7 +512,7 @@ float3 VividToonEvaluateLighting(
         localDiffuseAccum += pCol * lerp(wrapLocal, celLocal, saturate(s.celDiffuseBlend));
 
         if (s.pbrSpecularIntensity > 1e-4f)
-            localSpecAccum += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize) * (pCol * s.pbrSpecularIntensity);
+            localSpecAccum += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize, s.tangentWS, s.bitangentWS, s.specularAnisotropy) * (pCol * s.specularTint * s.pbrSpecularIntensity);
     }
 
     VividLocalLightRange areas = cluster.Areas();
@@ -480,13 +537,13 @@ float3 VividToonEvaluateLighting(
             localDiffuseAccum += aCol * lerp(wrapArea, celArea, saturate(s.celDiffuseBlend));
 
             if (s.pbrSpecularIntensity > 1e-4f)
-                localSpecAccum += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize) * (aCol * s.pbrSpecularIntensity);
+                localSpecAccum += VividToonEvalStylizedGGX(N, V, L, F0, roughness, s.specularStylize, s.tangentWS, s.bitangentWS, s.specularAnisotropy) * (aCol * s.specularTint * s.pbrSpecularIntensity);
         }
     }
 
     localDiffuseAccum = VividToonSoftClampRadiance(localDiffuseAccum, maxLocalLum);
     localSpecAccum = VividToonSoftClampRadiance(localSpecAccum, maxLocalLum * 1.25f);
-    float3 localLightColor = diffuseAlbedo * kD * localDiffuseAccum * diffuseEnergyScale + localSpecAccum;
+    float3 localDiffuseColor = diffuseAlbedo * kD * localDiffuseAccum * diffuseEnergyScale;
 
     // 3. Indirect Lighting: Material AO + Lumen Real-Time Diffuse GI + APV / Sky SH + Real Sky/Probe Specular IBL
     float effectiveAO = saturate(s.occlusion);
@@ -496,9 +553,28 @@ float3 VividToonEvaluateLighting(
         ? SampleVividProbeVolume(s.positionWS, diffuseN, V, 0xFFFFFFFFu, true)
         : max(VividSampleAmbientProbe(diffuseN), 0.0f.xxx);
 
-    float4 lumenGI = VividToonSampleRealtimeDiffuseGI(s.screenUV);
-    float lumenBlend = saturate(lumenGI.a * saturate(s.lumenGiWeight));
-    float3 diffuseIrradiance = lerp(fallbackIrradiance, lumenGI.rgb, lumenBlend);
+    // Hue-preserving SH luminance lock to isotropic DC:
+    // Keeps subtle directional SH chromaticity while preventing flipped double-sided cards
+    // from collapsing into the dark ground hemisphere.
+    if (s.ambientShDcLock > 1e-4f)
+    {
+        float3 shSafe = max(fallbackIrradiance, 0.001f.xxx);
+        float shLum = dot(shSafe, float3(0.212673f, 0.715152f, 0.072175f));
+        float3 shDC = VividHasProbeVolumeGI()
+            ? 0.5f * (max(fallbackIrradiance, 0.0f.xxx) + max(SampleVividProbeVolume(s.positionWS, -diffuseN, V, 0xFFFFFFFFu, true), 0.0f.xxx))
+            : VividSampleAmbientProbeDC();
+        float dcLum = max(dot(shDC, float3(0.212673f, 0.715152f, 0.072175f)), 0.001f);
+        float3 shLocked = shSafe * (dcLum * rcp(max(shLum, 1e-4f)));
+        fallbackIrradiance = lerp(fallbackIrradiance, shLocked, saturate(s.ambientShDcLock));
+    }
+
+    float3 diffuseIrradiance = fallbackIrradiance;
+    if (s.lumenGiWeight > 1e-4f)
+    {
+        float4 lumenGI = VividToonSampleRealtimeDiffuseGI(s.screenUV);
+        float lumenBlend = saturate(lumenGI.a * saturate(s.lumenGiWeight));
+        diffuseIrradiance = lerp(fallbackIrradiance, lumenGI.rgb, lumenBlend);
+    }
     diffuseIrradiance = VividToonSoftClampRadiance(diffuseIrradiance, max(maxDirectLum * 0.65f, 1.0f));
     diffuseIrradiance = VividToonStylizeIndirectIrradiance(diffuseIrradiance, effectiveShadowTint, s.indirectChromaPreserve);
 
@@ -510,7 +586,8 @@ float3 VividToonEvaluateLighting(
 
     // 3b. Indirect Specular (Pre-Filtered Sky IBL + Clustered Reflection Probes via Split-Sum EnvBRDF!)
     float3 indirectSpecularColor = 0.0f.xxx;
-    if (s.envSpecIntensity > 1e-4f)
+    float3 litGrazingIblColor = 0.0f.xxx;
+    if (s.envSpecIntensity > 1e-4f || s.litGrazingIblIntensity > 1e-4f)
     {
         float3 reflN = dot(s.envNormalWS, s.envNormalWS) > 0.25f ? SafeNormalize(s.envNormalWS) : N;
         float reflNdotV = saturate(dot(reflN, V));
@@ -534,10 +611,45 @@ float3 VividToonEvaluateLighting(
         envRadiance = VividToonSoftClampRadiance(envRadiance, max(maxDirectLum * 1.15f, 1.5f));
         float rawSpecAO = VividToonComputeSpecularOcclusion(reflNdotV, effectiveAO, roughness);
         float specAO = lerp(0.45f, 1.0f, rawSpecAO);
-        float3 reflBRDF = dot(s.envNormalWS, s.envNormalWS) > 0.25f
-            ? VividToonEnvBRDFApprox(F0, perceptualRoughness, reflNdotV)
-            : envBRDF;
-        indirectSpecularColor = envRadiance * reflBRDF * (specAO * saturate(s.envSpecIntensity));
+
+        if (s.envSpecIntensity > 1e-4f)
+        {
+            float3 reflBRDF = dot(s.envNormalWS, s.envNormalWS) > 0.25f
+                ? VividToonEnvBRDFApprox(F0, perceptualRoughness, reflNdotV)
+                : envBRDF;
+            indirectSpecularColor = envRadiance * reflBRDF * (specAO * saturate(s.envSpecIntensity));
+        }
+
+        if (s.litGrazingIblIntensity > 1e-4f)
+        {
+            // Stylized lit-side grazing IBL rim (calibrated to GFL2 Ramp row v=0.625):
+            // Evaluates EnvBRDF.y near true surface roughness so smooth fiber ridges catch a silky
+            // directional rim while matte card interiors stay in the powdery toe (zero plastic patches).
+            float3 camRightWS = SafeNormalize(UNITY_MATRIX_V[0].xyz);
+            float3 camUpWS = SafeNormalize(UNITY_MATRIX_V[1].xyz);
+            float2 lightProjScreen = float2(dot(mainLightDirWS, camRightWS), dot(mainLightDirWS, camUpWS) * 0.30f);
+            float lightProjLenSq = dot(lightProjScreen, lightProjScreen);
+            float3 litSideDirWS = lightProjLenSq > 1e-5f
+                ? (camRightWS * lightProjScreen.x + camUpWS * lightProjScreen.y) * rsqrt(lightProjLenSq)
+                : camRightWS;
+
+            float litSideMask = saturate(dot(reflN, litSideDirWS));
+            float keyHemisphereGuard = smoothstep(-0.25f, 0.35f, smoothNdotL);
+            float rimRoughness = lerp(perceptualRoughness, min(perceptualRoughness, 0.62f), 0.20f);
+            float2 rimAB = VividToonEnvBRDFApproxAB(rimRoughness, reflNdotV);
+            float edgeGuard = smoothstep(0.06f, 0.25f, reflNdotV);
+
+            // Piece-wise smooth match to GFL2 Ramp v=0.625: gentle ~1.65x velvety toe for rough fur
+            // (grazingInput < 0.10), transitioning smoothly up toward 0.95 on smoother lit-side edges.
+            float grazingInput = rimAB.y * litSideMask;
+            float grazingRamp = saturate(grazingInput * 1.65f + smoothstep(0.10f, 0.26f, grazingInput) * 0.75f);
+            grazingRamp *= edgeGuard * keyHemisphereGuard;
+
+            float3 rimTint = lerp(1.0f.xxx, s.sheenColor, 0.75f);
+            float rimShadowVis = lerp(0.25f, 1.0f, castShadowMix);
+            float rimPocketAO = specAO * lerp(0.32f, 1.0f, effectiveAO);
+            litGrazingIblColor = envRadiance * rimTint * (grazingRamp * rimPocketAO * rimShadowVis * s.litGrazingIblIntensity);
+        }
     }
 
     // 4. Stylized Rim Light (Screen-Space Depth Offset + Fresnel Blend)
@@ -574,14 +686,31 @@ float3 VividToonEvaluateLighting(
     float directSpecShadowVis = lerp(1.0f, castShadowMix, directSpecShadowW);
     float directSpecAO = lerp(lerp(0.55f, 1.0f, effectiveAO), effectiveAO * effectiveAO, directSpecShadowW);
 
-    float3 finalLinear = directColor
-        + localLightColor
-        + indirectDiffuseColor
-        + indirectSpecularColor
+    // Premultiplied-diffuse transparent specular preservation for soft-alpha hair/fur tips:
+    // Under Blend SrcAlpha OneMinusSrcAlpha, effective specular coverage becomes lerp(alpha, sqrt(alpha), w),
+    // preserving exact 1.0 C0 continuity at alpha == 1.0 while vanishing cleanly to 0 as alpha -> 0.
+    float specPreserveGain = 1.0f;
+    if (s.alphaSpecPreserve > 1e-4f && s.alphaCoverage < 0.999f)
+    {
+        float safeSqrtAlpha = max(sqrt(max(s.alphaCoverage, 1e-4f)), 0.42f);
+        specPreserveGain = lerp(1.0f, rcp(safeSqrtAlpha), saturate(s.alphaSpecPreserve));
+    }
+
+    float3 totalSpecular = (indirectSpecularColor
+        + litGrazingIblColor
         + pbrDirectSpec
-        + s.directSpecular * (INV_PI * 1.15f * directSpecAO * directSpecShadowVis)
+        + localSpecAccum
+        + s.directSpecular * (INV_PI * 1.15f * directSpecAO * directSpecShadowVis)) * specPreserveGain;
+
+    float3 finalLinear = directColor
+        + localDiffuseColor
+        + indirectDiffuseColor
+        + totalSpecular
         + rimResult * (INV_PI * 1.35f)
         + s.emission;
+#if defined(_TOON_SURFACE_INK)
+    finalLinear = lerp(finalLinear, s.surfaceInk.rgb, s.surfaceInk.a);
+#endif
     finalLinear *= VividToonGetOverrideTint().rgb;
     finalLinear = VividToonApplyHitFlash(finalLinear, VividToonGetDynamicParams().z);
 

@@ -61,6 +61,7 @@ Shader "VividRP/Material/Toon/ToonHair"
         [Sub(StylizedPBR)] _GTAOWeight("GTAO Strand Depth Weight", Range(0.0, 1.0)) = 0.48
         [Sub(StylizedPBR)] _LumenGIWeight("Lumen Real-Time GI Weight", Range(0.0, 1.0)) = 0.85
         [Sub(StylizedPBR)] _IndirectChromaPreserve("GI Shadow Chroma Preserve", Range(0.0, 1.0)) = 0.70
+        [Sub(StylizedPBR)] _AmbientShDcLock("SH-DC Ambient Luminance Lock (GFL2)", Range(0.0, 1.0)) = 0.0
 
         [Main(AngelRing, _, on, off)] _AngelRingGroup("Angel Ring Dual-Lobe Specular", Float) = 1
         [SubEnum(AngelRing, UV_Y_Bitangent, 0, UV_X_Tangent, 1, HeadUp_Projected, 2)] _HairStrandAxis("Strand Direction Axis", Float) = 0
@@ -100,9 +101,25 @@ Shader "VividRP/Material/Toon/ToonHair"
         [Sub(RimLight)] _FresnelRimPower("Fresnel Rim Power", Range(1.0, 10.0)) = 4.0
         [Sub(RimLight)] _FresnelRimWeight("Fresnel Rim Blend", Range(0.0, 1.0)) = 0.25
 
+        [Main(SurfaceInk, _, off, off)] _InkGroup("Surface Ink (UV5)", Float) = 0
+        [SubToggle(SurfaceInk, _TOON_SURFACE_INK)] _SurfaceInk("Enable Surface Ink", Float) = 0
+        [Sub(SurfaceInk)] _InkColor("Ink Tint and Opacity", Color) = (0.14, 0.10, 0.18, 0.93)
+        [Sub(SurfaceInk)] _InkWidth("Ink Width (px)", Range(0, 6)) = 1.6
+        [Sub(SurfaceInk)] _InkVertexWidth("Vertex R Width Influence", Range(0, 1)) = 0
+        [Sub(SurfaceInk)] _InkDistanceFalloff("Distance Falloff", Range(0, 1.5)) = 0
+        [Sub(SurfaceInk)] _InkMotionStability("Close-up Pan Stability", Range(0, 1)) = 0
+        [SubToggle(SurfaceInk, _)] _InkCurveFit("Curved Strips (UV6)", Float) = 0
+        [Sub(SurfaceInk)] _InkTaperStart("Start Taper", Range(0, 1)) = 0.16
+        [Sub(SurfaceInk)] _InkTaperEnd("End Taper", Range(0, 1)) = 0.32
+        [Tex(SurfaceInk)] [NoScaleOffset] _InkProfile("Stroke Profile (R Width G Flow B Dry Mask)", 2D) = "white" {}
+        [Sub(SurfaceInk)] _InkDryness("Dry Brush", Range(0, 1)) = 0
+
         [Main(Outline, _, on, off)] _OutlineGroup("Inverted Hull Outline", Float) = 1
-        [Sub(Outline)] _OutlineColor("Outline Tint", Color) = (0.18, 0.14, 0.22, 1.0)
-        [Sub(Outline)] _OutlineWidth("Outline Width (px)", Range(0.0, 6.0)) = 1.65
+        [Sub(Outline)] _OutlineColor("Outline Tint (Shadow Side)", Color) = (0.18, 0.14, 0.22, 1.0)
+        [Sub(Outline)] _OutlineLitColor("Lit-Side Outline Tint", Color) = (0.68, 0.56, 0.62, 1.0)
+        [Sub(Outline)] _OutlineLightInfluence("Main Light Dual-Tint Influence", Range(0.0, 1.0)) = 0.0
+        [Sub(Outline)] _OutlineWidth("Outline Width at Vertex R = 1 (px)", Range(0.0, 6.0)) = 1.65
+        [Sub(Outline)] _OutlineThinLineWidth("Thin Line Raster Width (px)", Range(0.0, 1.5)) = 1.08
         [Sub(Outline)] _OutlineZOffset("Outline Z-Offset", Range(0.0, 10.0)) = 0.5
         [Sub(Outline)] _OutlineColorBlend("Base Color Darken Blend", Range(0.0, 1.0)) = 0.80
         [Sub(Outline)] _OutlineDistanceScale("Distance Attenuation", Range(0.0, 1.0)) = 0.70
@@ -163,6 +180,7 @@ Shader "VividRP/Material/Toon/ToonHair"
                 float _GTAOWeight;
                 float _LumenGIWeight;
                 float _IndirectChromaPreserve;
+                float _AmbientShDcLock;
                 float _HairStrandAxis;
                 float4 _HairSpecularColor;
                 float _HairPrimaryIntensity;
@@ -195,11 +213,23 @@ Shader "VividRP/Material/Toon/ToonHair"
                 float _RimLightDirMask;
                 float _FresnelRimPower;
                 float _FresnelRimWeight;
+                float4 _InkColor;
+                float _InkWidth;
+                float _InkTaperStart;
+                float _InkTaperEnd;
+                float _InkDryness;
+                float _InkDistanceFalloff;
+                float _InkCurveFit;
+                float _InkMotionStability;
+                float _InkVertexWidth;
                 float4 _OutlineColor;
+                float4 _OutlineLitColor;
+                float _OutlineLightInfluence;
                 float _OutlineWidth;
                 float _OutlineZOffset;
                 float _OutlineColorBlend;
                 float _OutlineDistanceScale;
+                float _OutlineThinLineWidth;
             CBUFFER_END
 
             TEXTURE2D(_BaseMap);       SAMPLER(sampler_BaseMap);
@@ -223,6 +253,7 @@ Shader "VividRP/Material/Toon/ToonHair"
 
             HLSLPROGRAM
                 #pragma target 4.5
+                #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonDepth
@@ -268,6 +299,7 @@ Shader "VividRP/Material/Toon/ToonHair"
 
             HLSLPROGRAM
                 #pragma target 4.5
+                #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonGBufferUnlit
@@ -297,6 +329,7 @@ Shader "VividRP/Material/Toon/ToonHair"
 
             HLSLPROGRAM
                 #pragma target 4.5
+                #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonMotionVectors
@@ -330,6 +363,7 @@ Shader "VividRP/Material/Toon/ToonHair"
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma shader_feature_local_fragment _RMOMAP
+                #pragma shader_feature_local _TOON_SURFACE_INK
                 #pragma vertex VertToonHair
                 #pragma fragment FragToonHair
 
@@ -342,7 +376,9 @@ Shader "VividRP/Material/Toon/ToonHair"
             Name "VividToonOutline"
             Tags { "LightMode" = "VividToonOutline" }
 
-            Blend One Zero
+            // Only scene color is coverage blended. The motion target still stores a full vector.
+            Blend 0 SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha
+            Blend 1 One Zero
             ZWrite On
             ZTest LEqual
             Cull Front
@@ -358,11 +394,57 @@ Shader "VividRP/Material/Toon/ToonHair"
                 #pragma target 4.5
                 #pragma use_dxc
                 #pragma multi_compile_instancing
-                #pragma multi_compile_fragment _ VIVID_TOON_OUTLINE_MOTION_VECTORS
+                #pragma multi_compile _ VIVID_TOON_OUTLINE_MOTION_VECTORS
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonOutline
                 #pragma fragment FragToonOutline
 
+                #define VIVID_TOON_THIN_OUTLINE
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonOutlinePass.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VividToonSurfaceInkDebug"
+            Tags { "LightMode" = "VividToonSurfaceInkDebug" }
+            ZWrite Off
+            ZTest Equal
+            Cull [_Cull]
+            ColorMask G
+
+            HLSLPROGRAM
+                #pragma target 4.5
+                #pragma use_dxc
+                #pragma multi_compile_instancing
+                #pragma shader_feature_local_fragment _ALPHATEST_ON
+                #pragma shader_feature_local _TOON_SURFACE_INK
+                #pragma vertex VertToonHair
+                #pragma fragment FragToonHair
+                #define VIVID_TOON_SURFACE_INK_DEBUG
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonHairCore.hlsl"
+            ENDHLSL
+        }
+
+        // Only submitted by the outline debugger. Test the depth actually written by the hull.
+        Pass
+        {
+            Name "VividToonOutlineDebug"
+            Tags { "LightMode" = "VividToonOutlineDebug" }
+            ZWrite Off
+            ZTest Equal
+            Cull Front
+            ColorMask RG
+
+            HLSLPROGRAM
+                #pragma target 4.5
+                #pragma use_dxc
+                #pragma multi_compile_instancing
+                #pragma shader_feature_local_fragment _ALPHATEST_ON
+                #pragma vertex VertToonOutline
+                #pragma fragment FragToonOutline
+                #define VIVID_TOON_OUTLINE_DEBUG
+                #define VIVID_TOON_THIN_OUTLINE
                 #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonOutlinePass.hlsl"
             ENDHLSL
         }

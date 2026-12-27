@@ -58,7 +58,7 @@ namespace VividRP.Runtime
         [Tooltip("When enabled in CapturedScene mode, automatically recaptures and convolves the sky cubemap when atmosphere/sun parameters change.")]
         public bool realTimeCapture = true;
 
-        [Tooltip("Resolution per face of the captured sky cubemap (power of two, clamped to 32..512).")]
+        [Tooltip("Resolution per face of the sky cubemap (power of two, clamped to 32..1024).")]
         public int cubemapResolution = 128;
 
         [Tooltip("Quality tier for GPU GGX specular cubemap convolution.")]
@@ -91,7 +91,7 @@ namespace VividRP.Runtime
 
         public int GetClampedCubemapResolution()
         {
-            return Mathf.Clamp(Mathf.ClosestPowerOfTwo(Mathf.Max(32, cubemapResolution)), 32, 512);
+            return Mathf.Clamp(Mathf.ClosestPowerOfTwo(Mathf.Max(32, cubemapResolution)), 32, 1024);
         }
 
         public Color GetEffectiveColorMultiplier()

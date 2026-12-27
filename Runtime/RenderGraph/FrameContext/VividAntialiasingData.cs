@@ -46,6 +46,8 @@ namespace VividRP.Runtime
         private static bool s_CachedDlssNeuralRenderingSupport;
 #endif
 
+        internal static void ReleaseHistoryKey(EntityId cameraId) => s_PreviousHistoryKeys.Remove(cameraId);
+
         internal static void Clear()
         {
             s_PreviousHistoryKeys.Clear();

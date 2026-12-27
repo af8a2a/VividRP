@@ -99,6 +99,7 @@ Shader "Hidden/VividRP/FinalBlit"
             float4 _DebugCompositeParams; // x: mode, y: sliderSplit01, z: opacity, w: channelMode
             float4 _DebugOverlayRect;     // xy: min visualUV, zw: max visualUV
             float4 _DebugViewportParams;  // xy: viewport size, z: visualFlipY, w: unused
+            float4 _ToonOutlineDebugParams; // x: ToonOutlineDebugMode, y: split, zw: jitter in visual UV
             float4 _HDROutputParams;
 
             struct CompositeAttributes
@@ -131,9 +132,69 @@ Shader "Hidden/VividRP/FinalBlit"
 
             float3 SampleDebugVisual(float2 visualUV, int channelMode)
             {
-                float2 debugUV = DynamicScalingApplyScaleBias(saturate(visualUV), _DebugScaleBias);
+                // Both sides reference the same coverage texture. In side-by-side mode
+                // fit the whole frame in each half at its original aspect ratio.
+                int outlineMode = (int)_ToonOutlineDebugParams.x;
+                float split = _ToonOutlineDebugParams.y;
+                float2 uv = visualUV;
+                if (outlineMode == 2 && channelMode == 0)
+                {
+                    split = 0.5;
+                    uv = float2(frac(visualUV.x * 2.0), visualUV.y * 2.0 - 0.5);
+                    if (uv.y < 0.0 || uv.y > 1.0)
+                        return float3(0.065, 0.075, 0.095);
+                }
+
+                if (outlineMode != 0)
+                    uv += _ToonOutlineDebugParams.zw;
+                float2 debugUV = DynamicScalingApplyScaleBias(saturate(uv), _DebugScaleBias);
                 float4 rawDebug = SAMPLE_TEXTURE2D_LOD(_DebugTexture, sampler_LinearClamp, debugUV, 0);
-                return ApplyDebugChannelMode(rawDebug, channelMode);
+                if (outlineMode == 0)
+                    return ApplyDebugChannelMode(rawDebug, channelMode);
+
+                // The visible hull replaces the surface stroke at the same pixel.
+                // The translucent ribbon can overlap either, so composite it last.
+                float hull = rawDebug.r;
+                float surface = rawDebug.g;
+                float ribbon = rawDebug.b;
+                float total = lerp(saturate(hull + surface), 1.0, ribbon);
+                if (channelMode != 0)
+                    return ApplyDebugChannelMode(float4(rawDebug.rgb, total), channelMode);
+
+                if (outlineMode == 7) // Added Ink on Scene, also inside the PiP rectangle
+                {
+                    float2 sceneUV = float2(visualUV.x,
+                        _DebugViewportParams.z > 0.5 ? 1.0 - visualUV.y : visualUV.y);
+                    sceneUV = DynamicScalingApplyScaleBias(sceneUV, _SourceScaleBias);
+                    float3 scene = SAMPLE_TEXTURE2D_LOD(_SourceTexture, sampler_LinearClamp, sceneUV, 0).rgb;
+                    scene = lerp(scene, float3(0.0, 0.86, 1.0), surface);
+                    return lerp(scene, float3(1.0, 0.145, 0.0), ribbon);
+                }
+
+                // Map coverage to perceptual contrast on white. Keep the raw channel views linear.
+                if (outlineMode == 6) // Stroke Sources
+                {
+                    float3 graphite = float3(0.20, 0.23, 0.28);
+                    float3 blue = float3(0.04, 0.31, 0.85);
+                    float3 vermilion = float3(0.91, 0.14, 0.06);
+                    float3 paper = 1.0 - hull * (1.0 - graphite) - surface * (1.0 - blue);
+                    paper = lerp(paper, vermilion, ribbon);
+                    return paper * paper;
+                }
+
+                float coverage = total;
+                if (outlineMode == 1 || outlineMode == 2) // Wipe or side by side
+                {
+                    if (split > 0.0 && split < 1.0 && abs(visualUV.x - split) * _DebugViewportParams.x < 0.8)
+                        return float3(0.055, 0.385, 0.430);
+                    coverage = visualUV.x < split ? hull : total;
+                }
+                else if (outlineMode == 3)
+                    coverage = hull;
+                else if (outlineMode == 5)
+                    coverage = saturate(total - hull);
+                float paper = 1.0 - coverage;
+                return (paper * paper).xxx;
             }
 
             float4 FragComposite(CompositeVaryings input) : SV_Target
@@ -145,6 +206,18 @@ Shader "Hidden/VividRP/FinalBlit"
                 float2 visualUV = float2(
                     input.screenUV.x,
                     _DebugViewportParams.z > 0.5 ? (1.0 - input.screenUV.y) : input.screenUV.y);
+
+                // Both sides are complete post-TSR images. The split never enters a temporal history.
+                if ((int)_ToonOutlineDebugParams.x == 8)
+                {
+                    float split = saturate(_ToonOutlineDebugParams.y);
+                    float2 hullUV = DynamicScalingApplyScaleBias(visualUV, _DebugScaleBias);
+                    float4 hull = SAMPLE_TEXTURE2D_LOD(_DebugTexture, sampler_LinearClamp, hullUV, 0);
+                    float4 result = visualUV.x < split ? hull : sceneColor;
+                    if (split > 0.0 && split < 1.0 && abs(visualUV.x - split) * _DebugViewportParams.x < 0.8)
+                        result.rgb = float3(0.055, 0.385, 0.430);
+                    return result;
+                }
 
                 int mode = (int)round(_DebugCompositeParams.x);
                 float sliderSplit = saturate(_DebugCompositeParams.y);

@@ -407,6 +407,27 @@ namespace VividRP.Runtime
                 PassRecorder.ImportTexture(texture, handle);
         }
 
+        internal static TextureHandle ImportSpecularCubemapForPass(IRenderPass pass, VividSkyData skyData = null)
+        {
+            if (pass == null || !PassRecorder.IsPassTextureImportActive)
+                return default;
+
+            RTHandle handle;
+            if (skyData != null && HasValidSkyTexture(skyData.specularCubemap))
+            {
+                UpdateSpecularCubemap(skyData);
+                handle = GetSpecularCubemapHandle();
+            }
+            else
+            {
+                handle = s_SpecularCache.FallbackCubemap;
+            }
+
+            return handle != null
+                ? PassRecorder.ImportTextureForPass(pass, handle, AccessFlags.Read)
+                : default;
+        }
+
         internal static void ImportSkySourceCubemap(
             RenderGraphTexture texture,
             VividSkyData skyData = null)
@@ -604,11 +625,15 @@ namespace VividRP.Runtime
         private static void UpdateSpecularCubemap(CommandBuffer cmd, VividSkyData skyData, bool forceRebuild = false, VividSkyLight skyLight = null)
         {
             var source = skyData?.specularCubemap;
+            var resolvedResolution = ResolveSkyReflectionResolution(source, skyLight);
+            if (skyData != null)
+                skyData.specularCubemapResolution = resolvedResolution;
+
             s_SpecularCache.Update(
                 cmd,
                 source,
                 ResolveSkyContentHash(skyData),
-                ResolveSkyReflectionResolution(source, skyLight),
+                resolvedResolution,
                 forceRebuild || (skyData?.specularCubemapDirty == true));
             if (skyData != null)
                 skyData.specularCubemapDirty = false;
@@ -617,10 +642,15 @@ namespace VividRP.Runtime
         private static void UpdateSpecularCubemap(VividSkyData skyData)
         {
             var source = skyData?.specularCubemap;
+            var resolvedResolution = skyData != null && skyData.specularCubemapResolution > 0
+                ? (source != null
+                    ? Mathf.Clamp(skyData.specularCubemapResolution, 1, Mathf.Max(1, source.width))
+                    : skyData.specularCubemapResolution)
+                : ResolveSkyReflectionResolution(source, null);
             s_SpecularCache.Update(
                 source,
                 ResolveSkyContentHash(skyData),
-                ResolveSkyReflectionResolution(source, null));
+                resolvedResolution);
         }
 
         private static void UpdateDiffuseAmbientProbe(CommandBuffer cmd, VividSkyData skyData, bool forceRebuild, Camera camera = null, VividSkyLight skyLight = null)

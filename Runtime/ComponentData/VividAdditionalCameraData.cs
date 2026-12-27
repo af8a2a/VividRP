@@ -209,6 +209,8 @@ namespace VividRP.Runtime
             m_ResetPostProcessingHistoryRequested = true;
         }
 
+        internal bool postProcessingHistoryResetRequested => m_ResetPostProcessingHistoryRequested;
+
         internal bool ConsumePostProcessingHistoryResetRequest()
         {
             var requested = m_ResetPostProcessingHistoryRequested;

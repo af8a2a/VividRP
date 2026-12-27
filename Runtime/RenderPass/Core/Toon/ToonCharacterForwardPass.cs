@@ -95,6 +95,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly ToonBangProjection m_BangProjection = new();
         private Vector4 m_GlobalParams0;
         private Vector4 m_GlobalParams1;
+        private Vector4 m_OutlineDistanceParams0;
+        private Vector4 m_OutlineDistanceParams1;
         private VividClusteredDecalData m_ClusteredDecalData;
         private VividShadowData m_ShadowData;
         private VividLumenIndirectDiffuseFrameData m_LumenDiffuseData;
@@ -110,7 +112,8 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 desc = RenderGraphRenderListDesc.CreateOpaque(VividToonConstants.ForwardShaderTagName)
             };
-            m_RenderList.desc.RendererConfiguration = PerObjectData.LightProbe;
+            // Surface Ink needs the same previous transform and skin stream as the motion pass.
+            m_RenderList.desc.RendererConfiguration = PerObjectData.LightProbe | PerObjectData.MotionVectors;
 
             m_ColorTexture = RenderGraphTexture.CreateColorTarget("Color", GraphicsFormat.R16G16B16A16_SFloat);
             m_DepthTexture = RenderGraphTexture.CreateDepthTarget("Depth", DepthBits.Depth32);
@@ -170,6 +173,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
             VividToonRenderingVolume.ResolveGlobalParameters(
                 out _, out bool bangEnabled, out _, out _, out m_GlobalParams0, out m_GlobalParams1);
+            VividToonRenderingVolume.ResolveOutlineDistanceParameters(
+                out m_OutlineDistanceParams0, out m_OutlineDistanceParams1);
             m_UseStencilBangShadow = VividToonRenderingVolume.GetActive()?.useStencilBangShadow.value == true;
             m_DrawStencilBangShadow = m_UseStencilBangShadow && bangEnabled
                 && ToonBangDepthPass.EnableBangDepth && m_GlobalParams1.x > 0.0f;
@@ -296,6 +301,9 @@ namespace VividRP.Runtime.RenderPass.Core
                     new Vector4(m_Width, m_Height, 1.0f / Mathf.Max(1, m_Width), 1.0f / Mathf.Max(1, m_Height)));
                 nativeCmd.SetGlobalVector(VividToonConstants.ToonGlobalParams0Id, m_GlobalParams0);
                 nativeCmd.SetGlobalVector(VividToonConstants.ToonGlobalParams1Id, m_GlobalParams1);
+                // Surface ink runs before the outline pass, including cameras where hulls are disabled.
+                nativeCmd.SetGlobalVector(VividToonConstants.ToonOutlineDistanceParams0Id, m_OutlineDistanceParams0);
+                nativeCmd.SetGlobalVector(VividToonConstants.ToonOutlineDistanceParams1Id, m_OutlineDistanceParams1);
 
                 nativeCmd.SetGlobalTexture(
                     VividToonConstants.DirectionalShadowTextureId,
@@ -349,7 +357,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 if (m_RenderList != null && m_RenderList.IsValid)
                 {
                     using (new ProfilingScope(nativeCmd, s_BasePassSampler))
-                        nativeCmd.DrawRendererList(m_RenderList);
+                        ToonOutlineTsrComparison.DrawToonList(context, nativeCmd, m_RenderList);
                     if (m_DrawStencilBangShadow)
                         m_BangProjection.Draw(nativeCmd);
                 }

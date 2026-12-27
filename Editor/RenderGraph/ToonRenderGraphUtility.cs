@@ -181,34 +181,16 @@ namespace VividRP.Editor.RenderGraph
             changed |= ConnectIfMissing(lightingScope, fwdDepthOut, outDepthIn);
             changed |= ConnectIfMissing(lightingScope, outDepthOut, eyeDepthIn);
 
-            // Wire optional MotionVectors into ToonOutlinePass for ghost-free outlines under TAA/TSR/DLSS
-            if (motionVectorNode != null)
+            // The outline updates the existing velocity attachment in place. Earlier readers
+            // (e.g. Lumen feeding Deferred) must not acquire a dependency on the outline.
+            IPort outlineMvIn = toonOutlineNode.GetInputPortByName("m_MotionVectorTexture_In")
+                ?? toonOutlineNode.GetInputPortByName("m_MotionVectorTexture");
+            if (outlineMvIn != null && !outlineMvIn.IsConnected)
             {
-                IPort mvOut = motionVectorNode.GetOutputPortByName("m_MotionVectorTexture_Out")
-                    ?? motionVectorNode.GetOutputPortByName("m_MotionVectorTexture");
-                IPort outlineMvIn = toonOutlineNode.GetInputPortByName("m_MotionVectorTexture_In")
-                    ?? toonOutlineNode.GetInputPortByName("m_MotionVectorTexture");
-                IPort outlineMvOut = toonOutlineNode.GetOutputPortByName("m_MotionVectorTexture_Out")
-                    ?? toonOutlineNode.GetOutputPortByName("m_MotionVectorTexture");
-
-                if (mvOut != null && outlineMvIn != null && outlineMvOut != null)
-                {
-                    var mvConsumers = new List<IPort>();
-                    mvOut.GetConnectedPorts(mvConsumers);
-                    bool mvSpliced = mvConsumers.Any(p => ReferenceEquals(p.GetNode(), toonOutlineNode));
-                    if (!mvSpliced)
-                    {
-                        foreach (var consumer in mvConsumers)
-                        {
-                            if (ReferenceEquals(consumer.GetNode(), toonOutlineNode))
-                                continue;
-                            lightingScope.Disconnect(mvOut, consumer);
-                            lightingScope.Connect(outlineMvOut, consumer);
-                        }
-                        lightingScope.Connect(mvOut, outlineMvIn);
-                        changed = true;
-                    }
-                }
+                IPort source = motionVectorNode?.GetOutputPortByName("m_MotionVectorTexture_Out")
+                    ?? motionVectorNode?.GetOutputPortByName("m_MotionVectorTexture")
+                    ?? FindMotionVectorInput(graph, lightingScope, toonOutlineNode);
+                changed |= ConnectIfMissing(lightingScope, source, outlineMvIn);
             }
 
             // Connect DirectionalShadow, Lumen RealtimeDiffuseGI, and Clustered LightGrid ports to ToonCharacterForwardPass
@@ -234,6 +216,27 @@ namespace VividRP.Editor.RenderGraph
             }
 
             return changed;
+        }
+
+        // Lighting may be a subgraph. Resolve the actual upstream pass and field instead
+        // of relying on display names or confusing velocity with object motion depth.
+        private static IPort FindMotionVectorInput(
+            RenderGraphEditorGraph graph, RenderGraphEditorGraph scope, RenderPassNodeData outline)
+        {
+            var flattened = RenderGraphSubSystemCompilationUtility.Flatten(graph);
+            foreach (var variable in scope.GetNodes().OfType<IVariableNode>())
+            {
+                if (variable.Variable?.VariableKind != VariableKind.Input || variable.OutputPortCount == 0)
+                    continue;
+
+                IPort port = variable.GetOutputPort(0);
+                IPort source = RenderGraphSubSystemCompilationUtility.ResolveInputConnection(flattened, outline, port);
+                if (source?.GetNode() is RenderPassNodeData pass && pass.GetPassType() == typeof(MotionVectorPass)
+                    && (source.Name == "m_MotionVectorTexture" || source.Name == "m_MotionVectorTexture_Out"))
+                    return port;
+            }
+
+            return null;
         }
 
         private static RenderPassNodeData ResolveColorAnchor(

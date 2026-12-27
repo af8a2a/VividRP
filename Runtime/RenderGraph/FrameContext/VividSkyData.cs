@@ -17,6 +17,7 @@ namespace VividRP.Runtime
         public int skyHash;
         public int skyContentHash;
         public int ambientProbeHash;
+        internal int specularCubemapResolution;
         internal bool specularCubemapDirty;
 
         public override void Reset()
@@ -33,6 +34,7 @@ namespace VividRP.Runtime
             skyHash = 0;
             skyContentHash = 0;
             ambientProbeHash = 0;
+            specularCubemapResolution = 0;
             specularCubemapDirty = false;
         }
 
@@ -56,6 +58,7 @@ namespace VividRP.Runtime
             skyHash = other.skyHash;
             skyContentHash = other.skyContentHash;
             ambientProbeHash = other.ambientProbeHash;
+            specularCubemapResolution = other.specularCubemapResolution;
             specularCubemapDirty = other.specularCubemapDirty;
         }
     }

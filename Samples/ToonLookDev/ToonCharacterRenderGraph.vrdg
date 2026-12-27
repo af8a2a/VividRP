@@ -11218,6 +11218,38 @@ MonoBehaviour:
             UseDynamicScaleExplicit: 0
             ScaleFactor: {x: 1, y: 1}
             Name: Texture
+    - rid: 6823191550120689664
+      type: {class: WireModel, ns: Unity.GraphToolkit.Editor, asm: UnityEditor.GraphToolkitModule}
+      data:
+        m_Guid:
+          m_Value0: 10067649156267606039
+          m_Value1: 3003789634419254016
+        m_HashGuid:
+          serializedVersion: 2
+          Hash: 178097229179b78b00638ffbc19aaf29
+        m_Version: 2
+        m_FromPortReference:
+          m_NodeModelGuid:
+            m_Value0: 2398516905892104747
+            m_Value1: 831251010379533868
+          m_NodeModelHashGuid:
+            serializedVersion: 2
+            Hash: 2bca77036b3e49212c4edbc86332890b
+          m_UniqueId: MainPortName
+          m_PortDirection: 2
+          m_PortOrientation: 0
+          m_Title: MainPortName
+        m_ToPortReference:
+          m_NodeModelGuid:
+            m_Value0: 16728897534832836815
+            m_Value1: 7038964600853973078
+          m_NodeModelHashGuid:
+            serializedVersion: 2
+            Hash: cf809ea7acfb28e8564873ac026daf61
+          m_UniqueId: m_MotionVectorTexture_In
+          m_PortDirection: 1
+          m_PortOrientation: 0
+          m_Title: MotionVectors (R, A1)
     - rid: 8515051663678505028
       type: {class: GraphModelImp, ns: Unity.GraphToolkit.Editor.Implementation, asm: UnityEditor.GraphToolkitModule}
       data:
@@ -13181,6 +13213,7 @@ MonoBehaviour:
         - rid: 6823191188996882527
         - rid: -2
         - rid: 6823191201081983045
+        - rid: 6823191550120689664
         m_GraphStickyNoteModels: []
         m_GraphPlacematModels: []
         m_GraphVariableModels:
@@ -14562,6 +14595,14 @@ MonoBehaviour:
             Hash: ffca28eb1dadb6e745fabf9ee96d8b6c
           m_Category: 2
           m_Index: 88
+        - m_Guid:
+            m_Value0: 10067649156267606039
+            m_Value1: 3003789634419254016
+          m_HashGuid:
+            serializedVersion: 2
+            Hash: 178097229179b78b00638ffbc19aaf29
+          m_Category: 2
+          m_Index: 89
         m_Graph:
           rid: 8515051663678505591
     - rid: 8515051663678505426

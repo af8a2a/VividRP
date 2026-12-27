@@ -555,6 +555,7 @@ namespace VividRP.Runtime.RenderPass.Core
             outputTexture.innerHandle = outputHandle;
             if (textureCache != null)
                 textureCache[outputTexture] = outputHandle;
+            cameraData.toonOutlineComparison?.RecordTsr(cameraData.camera, this, renderSize, outputSize, currentJitter);
             return true;
         }
 
@@ -569,6 +570,15 @@ namespace VividRP.Runtime.RenderPass.Core
                 m_ExpiredCameraIds.Clear();
                 m_ShaderKeywords.Clear();
                 m_KeywordShaders = default;
+            }
+        }
+
+        internal void ReleaseCameraState(EntityId cameraId)
+        {
+            if (m_CameraStates.TryGetValue(cameraId, out var state))
+            {
+                state.Dispose();
+                m_CameraStates.Remove(cameraId);
             }
         }
 
@@ -596,12 +606,7 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             foreach (var cameraId in m_ExpiredCameraIds)
-            {
-                if (m_CameraStates.TryGetValue(cameraId, out var state))
-                    state.Dispose();
-
-                m_CameraStates.Remove(cameraId);
-            }
+                ReleaseCameraState(cameraId);
         }
 
         private static bool TryResolveShaderSet(VividRPCoreResources resources, out ShaderSet shaders)

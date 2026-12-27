@@ -12,7 +12,7 @@ Shader "VividRP/Material/Toon/ToonEye"
     {
         [Main(SurfaceOptions, _, on, off)] _SurfaceOptions("Surface Options", Float) = 1
         [SubKeywordEnum(SurfaceOptions, Iris, Sclera, BrowLash, CorneaBlend, EyeShadow)] _ToonEyePart("Eye Component", Float) = 0
-        [SubEnum(SurfaceOptions, AlphaBlend, 0, Additive, 1)] _EyeBlendMode("Overlay Blend Mode (CorneaBlend/EyeShadow)", Float) = 0
+        [SubEnum(SurfaceOptions, AlphaBlend, 0, Additive, 1, Multiply, 2)] _EyeBlendMode("Overlay Blend Mode (CorneaBlend/EyeShadow)", Float) = 0
         [Sub(SurfaceOptions)] _EyeBlendOpacity("Overlay Opacity (CorneaBlend/EyeShadow)", Range(0.0, 2.0)) = 1.0
         [SubEnum(SurfaceOptions, Back, 2, Front, 1, Off, 0)] _Cull("Cull Mode", Float) = 2
         [SubToggle(SurfaceOptions, _ALPHATEST_ON)] _AlphaClip("Alpha Clipping", Float) = 0
@@ -21,7 +21,7 @@ Shader "VividRP/Material/Toon/ToonEye"
         [HideInInspector] _SrcBlend("Src Blend", Float) = 1
         [HideInInspector] _DstBlend("Dst Blend", Float) = 0
         [HideInInspector] _ZTest("ZTest Mode", Float) = 3
-        [HideInInspector] _StencilWriteMask("Stencil Write Mask", Float) = 192
+        [HideInInspector] _StencilWriteMask("Stencil Write Mask", Float) = 208
 
         [Main(BaseInputs, _, on, off)] _BaseInputs("Eye Albedo & Masks", Float) = 1
         [MainTexture] [Tex(BaseInputs, _BaseColor)] _BaseMap("Eye Base Map (sRGB)", 2D) = "white" {}
@@ -48,6 +48,7 @@ Shader "VividRP/Material/Toon/ToonEye"
         [Sub(IrisAndSclera)] _CatchlightPrimary("Primary Catchlight (XY:UV, Z:Radius, W:Soft)", Vector) = (0.64, 0.66, 0.075, 0.018)
         [Sub(IrisAndSclera)] _CatchlightSecondary("Secondary Catchlight (XY:UV, Z:Radius, W:Soft)", Vector) = (0.36, 0.36, 0.038, 0.014)
         [Sub(IrisAndSclera)] _CatchlightParallax("Catchlight View Shift", Range(0.0, 0.25)) = 0.055
+        [Sub(IrisAndSclera)] _EyeHighlightShadowWeight("Catchlight Shadow Attenuation (0.8*sh+0.2)", Range(0.0, 1.0)) = 1.0
         [Sub(IrisAndSclera)] _IrisMinBrightness("Iris Minimum Emissive Floor", Range(0.0, 1.0)) = 0.24
         [Sub(IrisAndSclera)] _EyelidShadowStrength("Sclera Upper Lid Gradient AO", Range(0.0, 1.0)) = 0.35
         [Sub(IrisAndSclera)] _EyelidShadowColor("Sclera Lid Shadow Tint", Color) = (0.68, 0.66, 0.78, 1.0)
@@ -151,6 +152,7 @@ Shader "VividRP/Material/Toon/ToonEye"
                 float4 _CatchlightPrimary;
                 float4 _CatchlightSecondary;
                 float _CatchlightParallax;
+                float _EyeHighlightShadowWeight;
                 float _IrisMinBrightness;
                 float _EyelidShadowStrength;
                 float4 _EyelidShadowColor;
@@ -273,6 +275,7 @@ Shader "VividRP/Material/Toon/ToonEye"
 
             HLSLPROGRAM
                 #pragma target 4.5
+                #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonDepth
@@ -294,6 +297,7 @@ Shader "VividRP/Material/Toon/ToonEye"
 
             HLSLPROGRAM
                 #pragma target 4.5
+                #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonGBufferUnlit
@@ -323,6 +327,7 @@ Shader "VividRP/Material/Toon/ToonEye"
 
             HLSLPROGRAM
                 #pragma target 4.5
+                #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonMotionVectors
@@ -345,7 +350,7 @@ Shader "VividRP/Material/Toon/ToonEye"
             Stencil
             {
                 WriteMask [_StencilWriteMask]
-                Ref 128
+                Ref 144
                 Comp Always
                 Pass Replace
             }
@@ -433,7 +438,7 @@ Shader "VividRP/Material/Toon/ToonEye"
 
                 #if defined(_TOONEYEPART_CORNEABLEND) || defined(_TOONEYEPART_EYESHADOW)
                     // GFL2 transparent eye overlay layers (Eyes+ corneal catchlight / EyeShadow translucent lid shadow).
-                    // Renders at queue 2490 with ZTest LEqual + ZWrite Off + Stencil WriteMask 0 right after opaque eyes.
+                    // Renders at queue 2488/2490 with ZTest LEqual + ZWrite Off + Stencil WriteMask 0 right after opaque eyes.
                     float2 overlayUV = uv0;
                 #if defined(_TOONEYEPART_CORNEABLEND)
                     overlayUV += viewTS.xy * (_CatchlightParallax * 0.5f);
@@ -442,6 +447,22 @@ Shader "VividRP/Material/Toon/ToonEye"
                     float overlayAlpha = saturate(overlaySample.a * max(_EyeBlendOpacity, 0.0f));
                     if (overlayAlpha <= 1e-4f)
                         discard;
+
+                #if defined(_TOONEYEPART_EYESHADOW)
+                    if (_EyeBlendMode > 1.5f)
+                    {
+                        // Pure hardware Multiply (Blend DstColor Zero, matching GFL2 EID 3203 BrowsOverlay):
+                        // Output dimensionless [0..1] tint multiplier (pre-exposure factors out algebraically).
+                        // Tint strictly scales authored shadow darkness so pure-white fade rims stay 1.0 (zero quad seam).
+                        float shadowMask = saturate(1.0f - min(overlaySample.r, min(overlaySample.g, overlaySample.b)));
+                        float3 tintedMul = lerp(overlaySample.rgb, overlaySample.rgb * _EyelidShadowColor.rgb, saturate(shadowMask * 2.5f));
+                        float3 mulFactor = lerp(1.0f.xxx, saturate(tintedMul), overlayAlpha);
+                        return float4(mulFactor, 1.0f);
+                    }
+                #endif
+
+                    float2 ovScreenUV = VividToonComputeScreenUV(input.positionCS.xy);
+                    float ovLinearEyeZ = max(-TransformWorldToView(input.positionWS).z, 1e-4f);
 
                     float3 ovMainL, ovMainLCol;
                     float ovUnusedShadow;
@@ -481,11 +502,22 @@ Shader "VividRP/Material/Toon/ToonEye"
                 #if defined(_TOONEYEPART_EYESHADOW)
                     float3 overlayLinear = saturate(overlaySample.rgb) * _EyelidShadowColor.rgb * ovLighting;
                 #else
+                    // GFL2 EID 3180 EyesPlus directional shadow attenuation: saturate(NdotL) * dirShadow * 0.8 + 0.2
+                    // Keeps corneal catchlights sparkling in direct light while dimming smoothly to 20% in shadow.
+                    float ovDirShadow = smoothstep(0.18f, 0.82f, VividToonSampleFilteredDirShadow(ovScreenUV, ovLinearEyeZ, 1.0f));
+                    float ovBangVis = lerp(1.0f, VividToonEvaluateScreenSpaceBangShadow(
+                        ovScreenUV, ovLinearEyeZ, ovMainL, ovHeadU,
+                        _BangShadowOffset, _BangShadowDepthBias, _BangShadowMaxThickness,
+                        _BangShadowFilterRadius, _BangShadowMaxElevation), saturate(_BangShadowStrength * 0.65f));
+                    float ovFrontLit = saturate(dot(ovHeadF, ovMainL) * 1.15f + 0.15f);
+                    float ovShadowAtten = lerp(1.0f, saturate(ovFrontLit * ovDirShadow * ovBangVis) * 0.80f + 0.20f, saturate(_EyeHighlightShadowWeight));
+
                     float3 corneaOverlayNVS = TransformWorldToViewDir(N, true);
                     float2 corneaMatCapUV = clamp(corneaOverlayNVS.xy * 0.48f + 0.5f, 0.01f.xx, 0.99f.xx);
                     float3 corneaMatCap = SAMPLE_TEXTURE2D(_MatCapMap, sampler_MatCapMap, corneaMatCapUV).rgb * _MatCapIntensity;
-                    float3 overlayLinear = saturate(overlaySample.rgb) * lerp(ovLighting, max(ovClampedLCol * 0.85f, 0.85f.xxx), 0.65f)
-                        + corneaMatCap * ovClampedLCol * INV_PI;
+                    float3 catchlightLight = lerp(ovLighting, max(ovClampedLCol * INV_PI, 0.65f.xxx), 0.55f);
+                    float3 overlayLinear = (saturate(overlaySample.rgb) * catchlightLight
+                        + corneaMatCap * ovClampedLCol * INV_PI) * ovShadowAtten;
                 #endif
 
                     overlayLinear *= VividToonGetOverrideTint().rgb;
@@ -590,8 +622,12 @@ Shader "VividRP/Material/Toon/ToonEye"
                     float c2 = VividToonEvalCatchlightDot(catchUV, _CatchlightSecondary);
                     float3 catchlights = _CatchlightColor.rgb * (saturate(c1 + c2 * 0.75f) * _CatchlightIntensity);
 
+                    float irisDirShadow = smoothstep(0.18f, 0.82f, VividToonSampleFilteredDirShadow(screenUV, linearEyeZ, 1.0f));
+                    float irisFrontLit = saturate(dot(headF, mainL) * 1.15f + 0.15f);
+                    float irisCatchAtten = lerp(1.0f, saturate(irisFrontLit * irisDirShadow * bangVis) * 0.80f + 0.20f, saturate(_EyeHighlightShadowWeight));
+
                     eyeSpecular = (causticGlow + matCap + corneaSheen) * clampedMainLCol;
-                    eyeEmission = catchlights + albedo * _IrisMinBrightness;
+                    eyeEmission = catchlights * irisCatchAtten + albedo * _IrisMinBrightness;
                 #endif
 
                     float eyeRoughness = clamp(_CorneaRoughness, 0.06f, 0.55f);

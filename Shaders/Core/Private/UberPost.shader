@@ -39,6 +39,7 @@ Shader "Hidden/VividRP/UberPost"
             SAMPLER(sampler_VividColorGradingLut);
             float4 _BlitScaleBias;
             float4 _VividColorGradingParams;
+            float4 _VividTonemappingParams; // x: analytic Khronos PBR neutral tonemapping enabled
             StructuredBuffer<float4> _VividAutoExposureBuffer;
             StructuredBuffer<float4> _VividAutoExposurePreExposureBuffer;
             float4 _VividAutoExposureParams;
@@ -121,6 +122,27 @@ Shader "Hidden/VividRP/UberPost"
                 float2 screenUV   : TEXCOORD1;
             };
 
+            float3 KhronosPbrNeutralTonemap(float3 color)
+            {
+                const float startCompression = 0.8 - 0.04;
+                const float desaturation = 0.15;
+
+                float x = min(color.r, min(color.g, color.b));
+                float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+                color -= offset;
+
+                float peak = max(color.r, max(color.g, color.b));
+                if (peak < startCompression)
+                    return color;
+
+                const float d = 1.0 - startCompression;
+                float newPeak = 1.0 - d * d / (peak + d - startCompression);
+                color *= newPeak / peak;
+
+                float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+                return lerp(color, newPeak.xxx, g);
+            }
+
             Varyings Vert(Attributes input)
             {
                 Varyings output;
@@ -153,6 +175,11 @@ Shader "Hidden/VividRP/UberPost"
                         TEXTURE3D_ARGS(_VividColorGradingLut, sampler_VividColorGradingLut),
                         lutSpace,
                         _VividColorGradingParams.xy);
+                }
+
+                if (_VividTonemappingParams.x > 0.5)
+                {
+                    postProcessed = max(KhronosPbrNeutralTonemap(max(postProcessed, 0.0)), 0.0);
                 }
 
                 #if defined(_BLOOM)

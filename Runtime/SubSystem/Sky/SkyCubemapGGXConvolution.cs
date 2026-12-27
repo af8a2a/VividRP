@@ -17,6 +17,7 @@ namespace VividRP.Runtime
         private static readonly int GgxIblSamplesId = Shader.PropertyToID("_GgxIblSamples");
         private static readonly int LevelId = Shader.PropertyToID("_Level");
         private static readonly int InvOmegaPId = Shader.PropertyToID("_InvOmegaP");
+        private static readonly int CopySupersampleOffsetId = Shader.PropertyToID("_CopySupersampleOffset");
         private static readonly int PixelCoordToViewDirWSId = Shader.PropertyToID("_PixelCoordToViewDirWS");
         private static readonly ProfilingSampler s_CopyMipZeroSampler = new("SkyCubemapGGXConvolution.CopyMipZero");
         private static readonly ProfilingSampler s_RenderCubemapGGXConvolutionSampler = new("SkyCubemapGGXConvolution.RenderCubemapGGXConvolution");
@@ -73,6 +74,7 @@ namespace VividRP.Runtime
             m_PropertyBlock.SetTexture(MainTexId, source);
             m_PropertyBlock.SetTexture(GgxIblSamplesId, m_GgxIblSampleData);
             m_PropertyBlock.SetFloat(InvOmegaPId, GetInverseTexelSolidAngle(source.width));
+            m_PropertyBlock.SetFloat(CopySupersampleOffsetId, source.width > target.width ? 0.25f : 0.0f);
 
             using (new ProfilingScope(cmd, s_CopyMipZeroSampler))
             {

@@ -23,6 +23,8 @@ namespace VividRP.Runtime.RenderPass.Core
         ReflectionProbes = 7,
         [InspectorName("ReGIR")]
         ReGIR = 8,
+        [InspectorName("Toon Outlines")]
+        ToonOutline = 9,
     }
 
     public enum DebugViewPresentationMode
@@ -88,6 +90,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int s_CompositeParamsId = Shader.PropertyToID("_DebugCompositeParams");
         private static readonly int s_OverlayRectId = Shader.PropertyToID("_DebugOverlayRect");
         private static readonly int s_ViewportParamsId = Shader.PropertyToID("_DebugViewportParams");
+        private static readonly int s_ToonOutlineParamsId = Shader.PropertyToID("_ToonOutlineDebugParams");
 
         private readonly MaterialPropertyBlock m_PropertyBlock = new();
 
@@ -145,7 +148,10 @@ namespace VividRP.Runtime.RenderPass.Core
             // Always map debug texture to visual TopLeft coordinates (0,0 = top-left, 1,1 = bottom-right)
             // so Overlay corners, Slider split, and Overview bottom strip orient identically across
             // GameView backbuffer (TopLeft), SceneView (BottomLeft), targetTextures, and screenshots.
-            var debugOrigin = context.GetTextureUVOrigin(debugFrame.Output);
+            // The reference was written by a camera FinalBlit into a target texture.
+            bool resolvedPair = debugFrame.Category == DebugViewCategory.ToonOutline
+                && settings?.EffectiveToonOutlineDebugMode == ToonOutlineDebugMode.TsrCompare;
+            var debugOrigin = resolvedPair ? TextureUVOrigin.BottomLeft : context.GetTextureUVOrigin(debugFrame.Output);
             var debugVisualScaleBias = debugHandle.GetScaleBias(debugOrigin, TextureUVOrigin.TopLeft);
             float visualFlipY = targetOrigin == TextureUVOrigin.BottomLeft ? 1f : 0f;
 
@@ -161,6 +167,15 @@ namespace VividRP.Runtime.RenderPass.Core
                 s_CompositeParamsId,
                 new Vector4(shaderMode, sliderSplit01, opacity, channelMode));
             m_PropertyBlock.SetVector(s_OverlayRectId, overlayRect);
+            if (debugFrame.Category == DebugViewCategory.ToonOutline && settings != null)
+            {
+                // Align pre-upscale coverage with the resolved image in visual top-left UV.
+                Vector2 jitterNdc = !resolvedPair && context.TryGet<VividCameraData>(out var camera)
+                    ? camera.GetJitter() : Vector2.zero;
+                m_PropertyBlock.SetVector(s_ToonOutlineParamsId, new Vector4(
+                    (int)settings.EffectiveToonOutlineDebugMode, settings.toonOutlineSplit * 0.01f,
+                    0.5f * jitterNdc.x, -0.5f * jitterNdc.y));
+            }
             m_PropertyBlock.SetVector(
                 s_ViewportParamsId,
                 new Vector4(width, height, visualFlipY, 0f));

@@ -42,11 +42,16 @@ float4 VividToonSampleBaseMap(float2 uv)
 
 void VividToonApplyAlphaClip(float alpha)
 {
+#if defined(VIVID_TOON_PASS_SHADOW_CASTER) && defined(VIVID_TOON_HAS_SHADOW_CUTOFF)
+    float activeCutoff = (_SoftAlphaFringe > 0.5f) ? _ShadowCutoff : _Cutoff;
+#else
+    float activeCutoff = _Cutoff;
+#endif
 #if defined(_ALPHATEST_ON)
-    clip(alpha - _Cutoff);
+    clip(alpha - activeCutoff);
 #else
     if (_AlphaClip > 0.5f)
-        clip(alpha - _Cutoff);
+        clip(alpha - activeCutoff);
 #endif
 }
 
@@ -99,9 +104,9 @@ VividMotionVectorOutput FragToonMotionVectors(VividToonMotionVaryings input)
 
     VividToonApplyAlphaClip(VividToonSampleBaseMap(input.uvAndMoved.xy).a);
 
-    return input.uvAndMoved.z > 0.0f
-        ? EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter)
-        : EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+    if (input.uvAndMoved.z > 0.0f)
+        return EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+    return EncodeCameraMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
 }
 
 #elif defined(VIVID_TOON_PASS_GBUFFER_UNLIT)

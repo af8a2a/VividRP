@@ -99,6 +99,28 @@ namespace VividRP.Runtime.RenderPass.Core
             int debugWidth = Mathf.Max(1, Mathf.RoundToInt(m_Viewport.width));
             int debugHeight = Mathf.Max(1, Mathf.RoundToInt(m_Viewport.height));
             m_ReflectionProbeDebugView.Prepare(this, frameData, cameraData, debugWidth, debugHeight);
+
+            var comparison = cameraData?.toonOutlineComparison;
+            if (comparison == null)
+                return;
+
+            if (comparison.Reference == camera)
+            {
+                // Preserve the source's projection conventions, even for a real backbuffer.
+                m_CameraBackBufferTarget = new RenderTargetIdentifier(comparison.Target.rt);
+                m_CameraBackBufferTextureUVOrigin = TextureUVOrigin.BottomLeft;
+                m_ShouldSetViewport = true;
+                m_Viewport = new Rect(0f, 0f, comparison.Target.rt.width, comparison.Target.rt.height);
+            }
+            else if (comparison.HasReference && PassRecorder.HasActiveRenderGraph)
+            {
+                var debug = frameData.GetOrCreate<VividDebugViewFrameData>();
+                debug.Category = DebugViewCategory.ToonOutline;
+                debug.Output = PassRecorder.ImportTextureHandle(comparison.Target);
+                debug.IsOverview = false;
+                debug.Produced = false;
+                FrameResourceTable.GetOrCreate(frameData).PublishTexture(FrameResourceSlots.DebugViewOutput, debug.Output);
+            }
         }
 
         public override void Create()
@@ -149,6 +171,15 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var sourceTextureUVOrigin = context.GetTextureUVOrigin(source.innerHandle);
             var scaleBias = sourceHandle.GetScaleBias(sourceTextureUVOrigin, m_CameraBackBufferTextureUVOrigin);
+            var cameraData = context.Get<VividCameraData>();
+            var comparison = cameraData.toonOutlineComparison;
+            if (comparison != null && comparison.CanPresent && context.TryGet<VividDebugViewFrameData>(out var resolved))
+            {
+                resolved.Produced = resolved.Output.IsValid();
+                if (resolved.Produced)
+                    comparison.UpdatePointer(cameraData.camera);
+            }
+
             var debugFrame = context.TryGet<VividDebugViewFrameData>(out var activeDebug)
                 && activeDebug.Produced
                 && activeDebug.Output.IsValid()
@@ -158,9 +189,11 @@ namespace VividRP.Runtime.RenderPass.Core
             if (m_ShouldSetViewport)
                 cmd.SetViewport(m_Viewport);
             BlitDisplay(context, unsafeCmd, sourceHandle, scaleBias, m_Viewport, m_CameraBackBufferTextureUVOrigin, debugFrame);
+            if (comparison != null && comparison.Reference == cameraData.camera)
+                comparison.MarkReferenceWritten();
 
 #if UNITY_EDITOR
-            var camera = context.Get<VividCameraData>()?.camera;
+            var camera = cameraData.camera;
             if (VividAdditionalCameraData.TryGetFinalFrameScreenshotCaptureTarget(camera, out var screenshotTarget))
             {
                 var screenshotScaleBias = sourceHandle.GetScaleBias(sourceTextureUVOrigin, TextureUVOrigin.BottomLeft);

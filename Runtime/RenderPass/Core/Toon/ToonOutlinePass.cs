@@ -3,21 +3,29 @@ using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using VividRP.Runtime.ToonCharacter;
+using VividRP.Runtime.VirtualShadowMap;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
     /// <summary>
-    /// Inverted-hull toon outline pass (LightMode = "VividToonOutline").
-    /// Runs after <see cref="ToonCharacterForwardPass"/> so extruded outline depth never
-    /// interferes with screen-space depth-offset Rim Light. When the optional MotionVectors
-    /// attachment is wired, emits synchronized per-pixel outline motion vectors in a single
-    /// MRT draw (preserving Stencil Bit 6/7 while updating Bit 5 ObjectMotionVector) to keep
-    /// outlines ghost-free under TAA, TSR, FSR3, and DLSS.
+    /// Inverted-hull toon outline pass (LightMode = "VividToonOutline") followed by the
+    /// post-outline soft-alpha fringe pass (LightMode = "VividToonAlphaFringe").
+    /// Running outlines first ensures extruded outline depth never interferes with
+    /// screen-space depth-offset Rim Light in <see cref="ToonCharacterForwardPass"/>,
+    /// while drawing soft-alpha fur/hair/lace fringes strictly AFTER outlines ensures
+    /// foreground translucent tips blend cleanly over rear character outlines (matching
+    /// GFL2's post-outline transparent pass) yet remain depth-occluded by closer foreground
+    /// outlines. When the optional MotionVectors attachment is wired, outlines emit
+    /// synchronized per-pixel motion vectors in MRT before switching back to single-target
+    /// Color + Depth for the fringe draw.
     /// </summary>
-    public sealed class ToonOutlinePass : UnsafePass, IAllowGlobalStateModificationPass
+    [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
+    public sealed class ToonOutlinePass : UnsafePass, IAllowGlobalStateModificationPass, IRenderGraphRecordingPass
     {
         private static GlobalKeyword s_WriteMotionVectorsKeyword;
         private static bool s_KeywordInitialized;
+        private static readonly ProfilingSampler s_AlphaFringeBackSampler = new("VividCharAlphaFringeBack");
+        private static readonly ProfilingSampler s_AlphaFringeSampler = new("VividCharAlphaFringe");
 
         public static bool EnableOutline { get; set; } = true;
 
@@ -36,15 +44,29 @@ namespace VividRP.Runtime.RenderPass.Core
         [RenderGraphResource(Name = "Depth", Access = AccessFlags.ReadWrite, IsDepthAttachment = true)]
         private RenderGraphTexture m_DepthTexture;
 
+        private readonly ToonOutlineDebugViewPass m_OutlineDebug = new();
         private readonly RenderGraphTexture m_LocalMotionVectorSentinel;
         private readonly RenderTargetIdentifier[] m_MrtTargets = new RenderTargetIdentifier[2];
+        private readonly VividForwardLightingBinder m_LightingBinder = new();
+        private readonly RenderGraphBuffer m_LocalDirectionalLightBuffer;
+        private readonly RenderGraphBuffer m_LocalReflectionProbeBuffer;
+        private readonly RenderGraphBuffer m_LocalLayeredOffsetBuffer;
+        private readonly RenderGraphBuffer m_LocalLayeredLightListBuffer;
+        private readonly PassResourceEntry m_AlphaFringeBackEntry = CreateAlphaFringeList(VividToonConstants.AlphaFringeBackShaderTagName);
+        private readonly PassResourceEntry m_AlphaFringeEntry = CreateAlphaFringeList(VividToonConstants.AlphaFringeShaderTagName);
+        private readonly PassResource m_WithAlphaFringeResources = new();
 
         private int m_Width = 1;
         private int m_Height = 1;
+        private bool m_OutlineEnabled;
+        private bool m_AlphaFringeEnabled;
         private Vector4 m_GlobalParams0;
         private Vector4 m_GlobalParams1;
         private Vector4 m_OutlineDistanceParams0;
         private Vector4 m_OutlineDistanceParams1;
+        private VividShadowData m_ShadowData;
+        private bool m_VsmWorldShadowPrepared;
+        private TextureHandle m_VsmWorldPoolHandle;
 
         public ToonOutlinePass()
         {
@@ -62,21 +84,26 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LocalMotionVectorSentinel.desc.ClearBuffer = false;
             m_MotionVectorTexture = m_LocalMotionVectorSentinel;
             m_DepthTexture = RenderGraphTexture.CreateDepthTarget("Depth", DepthBits.Depth32);
+
+            m_LocalDirectionalLightBuffer = RenderGraphBuffer.CreateStructured("DirectionalLights", VividLightData.DirectionalLightData.Stride);
+            m_LocalReflectionProbeBuffer = RenderGraphBuffer.CreateStructured("ReflectionProbes", VividLightData.ReflectionProbeData.Stride);
+            m_LocalLayeredOffsetBuffer = RenderGraphBuffer.CreateStructured("LayeredOffset", sizeof(uint) * 2);
+            m_LocalLayeredLightListBuffer = RenderGraphBuffer.CreateStructured("LayeredLightList", sizeof(uint));
         }
 
         public override void Create()
         {
             EnsureKeywordInitialized();
+            m_LightingBinder.EnsureDummyBuffers();
         }
 
         public override bool IsActive(ContextContainer frameData)
         {
-            if (!EnableOutline)
-                return false;
-
             VividToonRenderingVolume.ResolveGlobalParameters(
-                out _, out _, out bool outlineEnabled, out _, out _, out _);
-            return outlineEnabled;
+                out bool toonEnabled, out _, out bool outlineEnabled, out _, out _, out _);
+            bool runOutline = EnableOutline && outlineEnabled;
+            bool runAlphaFringe = ToonCharacterForwardPass.EnableToonForward && toonEnabled;
+            return runOutline || runAlphaFringe;
         }
 
         public override void Prepare(ContextContainer frameData)
@@ -84,15 +111,79 @@ namespace VividRP.Runtime.RenderPass.Core
             EnsureKeywordInitialized();
 
             var cameraData = frameData.Get<VividCameraData>();
+            var camera = cameraData?.camera;
             m_Width = CameraDimensionUtility.ResolveCameraDimension(
                 cameraData?.actualWidth ?? 0, cameraData?.pixelWidth ?? 0, Screen.width);
             m_Height = CameraDimensionUtility.ResolveCameraDimension(
                 cameraData?.actualHeight ?? 0, cameraData?.pixelHeight ?? 0, Screen.height);
 
             VividToonRenderingVolume.ResolveGlobalParameters(
-                out _, out _, out _, out _, out m_GlobalParams0, out m_GlobalParams1);
+                out bool toonEnabled, out _, out bool outlineEnabled, out _, out m_GlobalParams0, out m_GlobalParams1);
             VividToonRenderingVolume.ResolveOutlineDistanceParameters(
                 out m_OutlineDistanceParams0, out m_OutlineDistanceParams1);
+
+            m_OutlineEnabled = EnableOutline && outlineEnabled;
+            m_AlphaFringeEnabled = ToonCharacterForwardPass.EnableToonForward && toonEnabled;
+
+            if (m_OutlineEnabled)
+                m_OutlineDebug.Prepare(this, frameData, cameraData, m_Width, m_Height);
+
+            if (m_OutlineEnabled || m_AlphaFringeEnabled)
+            {
+                m_LightingBinder.Prepare(
+                    this,
+                    frameData,
+                    camera,
+                    m_Width,
+                    m_Height,
+                    null,
+                    m_LocalDirectionalLightBuffer,
+                    m_LocalDirectionalLightBuffer,
+                    m_LocalReflectionProbeBuffer,
+                    m_LocalReflectionProbeBuffer,
+                    m_LocalLayeredOffsetBuffer,
+                    m_LocalLayeredOffsetBuffer,
+                    m_LocalLayeredLightListBuffer,
+                    m_LocalLayeredLightListBuffer);
+            }
+
+            if (m_AlphaFringeEnabled)
+            {
+                m_ShadowData = frameData.Contains<VividShadowData>() ? frameData.Get<VividShadowData>() : null;
+                m_VsmWorldShadowPrepared = VirtualShadowMapWorldSampleBinding.PrepareForPass(
+                    this,
+                    m_ShadowData,
+                    out m_VsmWorldPoolHandle);
+            }
+            else
+            {
+                m_ShadowData = null;
+                m_VsmWorldShadowPrepared = false;
+                m_VsmWorldPoolHandle = default;
+            }
+        }
+
+        public void RecordGraph(RenderGraphRecordingContext context)
+        {
+            if (context.PassResources == null)
+            {
+                context.RecordDefaultUnsafePass(this);
+                return;
+            }
+
+            PassResource resources = context.PassResources;
+            if (m_OutlineEnabled && m_OutlineDebug.IsPrepared && m_RenderList?.desc != null)
+                resources = m_OutlineDebug.WithLists(resources, m_RenderList);
+            if (m_AlphaFringeEnabled)
+                resources = WithAlphaFringeList(resources);
+
+            if (ReferenceEquals(resources, context.PassResources))
+            {
+                context.RecordDefaultUnsafePass(this);
+                return;
+            }
+
+            context.RecordUnsafePass(this, resources, context.PassDefinition, context.PassName);
         }
 
         public override void Record(UnsafePassContext context)
@@ -107,6 +198,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             EnsureKeywordInitialized();
             var nativeCmd = context.GetNativeCommandBuffer();
+            var defaultRes = context.renderGraphContext.defaultResources;
 
             using (new ProfilingScope(nativeCmd, profilingSampler))
             {
@@ -118,37 +210,135 @@ namespace VividRP.Runtime.RenderPass.Core
                 nativeCmd.SetGlobalVector(VividToonConstants.ToonOutlineDistanceParams0Id, m_OutlineDistanceParams0);
                 nativeCmd.SetGlobalVector(VividToonConstants.ToonOutlineDistanceParams1Id, m_OutlineDistanceParams1);
 
-                bool writeMotionVectors = !ReferenceEquals(m_MotionVectorTexture, m_LocalMotionVectorSentinel)
-                    && m_MotionVectorTexture != null
-                    && m_MotionVectorTexture.innerHandle.IsValid();
-
-                nativeCmd.SetKeyword(in s_WriteMotionVectorsKeyword, writeMotionVectors);
-
-                if (writeMotionVectors)
+                if (m_OutlineEnabled || m_AlphaFringeEnabled)
                 {
-                    m_MrtTargets[0] = m_ColorTexture.innerHandle;
-                    m_MrtTargets[1] = m_MotionVectorTexture.innerHandle;
-                    nativeCmd.SetRenderTarget(m_MrtTargets, m_DepthTexture.innerHandle);
+                    m_LightingBinder.BindGlobal(
+                        nativeCmd,
+                        null,
+                        m_LocalDirectionalLightBuffer,
+                        m_LocalReflectionProbeBuffer,
+                        m_LocalLayeredOffsetBuffer,
+                        m_LocalLayeredLightListBuffer);
                 }
-                else
+
+                if (m_OutlineEnabled)
                 {
+                    bool writeMotionVectors = !ReferenceEquals(m_MotionVectorTexture, m_LocalMotionVectorSentinel)
+                        && m_MotionVectorTexture != null
+                        && m_MotionVectorTexture.innerHandle.IsValid();
+
+                    nativeCmd.SetKeyword(in s_WriteMotionVectorsKeyword, writeMotionVectors);
+
+                    if (writeMotionVectors)
+                    {
+                        m_MrtTargets[0] = m_ColorTexture.innerHandle;
+                        m_MrtTargets[1] = m_MotionVectorTexture.innerHandle;
+                        nativeCmd.SetRenderTarget(m_MrtTargets, m_DepthTexture.innerHandle);
+                    }
+                    else
+                    {
+                        CoreUtils.SetRenderTarget(
+                            nativeCmd,
+                            m_ColorTexture.innerHandle,
+                            m_DepthTexture.innerHandle,
+                            ClearFlag.None);
+                    }
+
+                    if (m_RenderList != null && m_RenderList.IsValid)
+                        ToonOutlineTsrComparison.DrawToonList(context, nativeCmd, m_RenderList);
+
+                    if (writeMotionVectors)
+                        nativeCmd.SetKeyword(in s_WriteMotionVectorsKeyword, false);
+
+                    if (m_OutlineDebug.IsPrepared)
+                        m_OutlineDebug.Record(nativeCmd, context, m_DepthTexture.innerHandle);
+                }
+
+                bool hasAlphaFringeBack = m_AlphaFringeEnabled
+                    && m_AlphaFringeBackEntry.RenderList != null
+                    && m_AlphaFringeBackEntry.RenderList.IsValid;
+                bool hasAlphaFringeFront = m_AlphaFringeEnabled
+                    && m_AlphaFringeEntry.RenderList != null
+                    && m_AlphaFringeEntry.RenderList.IsValid;
+
+                if (hasAlphaFringeBack || hasAlphaFringeFront)
+                {
+                    // Re-bind single Color + Depth (never MRT MotionVectors; also recovers from OutlineDebug RT).
                     CoreUtils.SetRenderTarget(
                         nativeCmd,
                         m_ColorTexture.innerHandle,
                         m_DepthTexture.innerHandle,
                         ClearFlag.None);
+
+                    // Bind safe defaults for screen-space passes intentionally bypassed by 3D Soft-Alpha Fringe / Translucent Overlays.
+                    nativeCmd.SetGlobalTexture(VividToonConstants.DirectionalShadowTextureId, defaultRes.whiteTexture);
+                    nativeCmd.SetGlobalTexture(VividToonConstants.ToonRealtimeDiffuseGIId, defaultRes.blackTexture);
+                    nativeCmd.SetGlobalTexture(VividToonConstants.ToonRealtimeDiffuseGICoverageId, defaultRes.blackTexture);
+                    nativeCmd.SetGlobalInt(VividToonConstants.ToonHasRealtimeDiffuseGIId, 0);
+                    nativeCmd.SetGlobalTexture(VividToonConstants.OpaqueDepthTextureId, defaultRes.blackTexture);
+                    nativeCmd.SetGlobalInt(VividToonConstants.ToonHasOpaqueDepthId, 0);
+                    nativeCmd.SetGlobalTexture(VividToonConstants.ToonBangDepthTextureId, defaultRes.blackTexture);
+                    nativeCmd.SetGlobalInt(VividToonConstants.ToonHasBangDepthId, 0);
+
+                    VirtualShadowMapWorldSampleBinding.BindGlobal(
+                        nativeCmd,
+                        m_ShadowData,
+                        m_VsmWorldShadowPrepared,
+                        m_VsmWorldPoolHandle);
+
+                    if (hasAlphaFringeBack)
+                    {
+                        using (new ProfilingScope(nativeCmd, s_AlphaFringeBackSampler))
+                            nativeCmd.DrawRendererList(m_AlphaFringeBackEntry.RenderList);
+                    }
+
+                    if (hasAlphaFringeFront)
+                    {
+                        using (new ProfilingScope(nativeCmd, s_AlphaFringeSampler))
+                            nativeCmd.DrawRendererList(m_AlphaFringeEntry.RenderList);
+                    }
                 }
-
-                if (m_RenderList != null && m_RenderList.IsValid)
-                    nativeCmd.DrawRendererList(m_RenderList);
-
-                if (writeMotionVectors)
-                    nativeCmd.SetKeyword(in s_WriteMotionVectorsKeyword, false);
             }
+        }
+
+        private static PassResourceEntry CreateAlphaFringeList(string shaderTagName)
+        {
+            var desc = RenderGraphRenderListDesc.CreateOpaque(shaderTagName);
+            desc.SortingCriteria = SortingCriteria.CommonTransparent;
+            desc.RendererConfiguration = PerObjectData.LightProbe;
+            return new PassResourceEntry
+            {
+                Name = shaderTagName,
+                ResourceType = PassResourceType.RenderList,
+                Access = AccessFlags.Read,
+                Descriptor = new RenderGraphRenderList { desc = desc },
+            };
+        }
+
+        private PassResource WithAlphaFringeList(PassResource source)
+        {
+            int count = source.RenderLists.Length;
+            if (m_WithAlphaFringeResources.RenderLists.Length != count + 2)
+                m_WithAlphaFringeResources.RenderLists = new PassResourceEntry[count + 2];
+
+            System.Array.Copy(source.RenderLists, m_WithAlphaFringeResources.RenderLists, count);
+            m_WithAlphaFringeResources.RenderLists[count] = m_AlphaFringeBackEntry;
+            m_WithAlphaFringeResources.RenderLists[count + 1] = m_AlphaFringeEntry;
+            m_WithAlphaFringeResources.Textures = source.Textures;
+            m_WithAlphaFringeResources.Buffers = source.Buffers;
+            m_WithAlphaFringeResources.AccelerationStructures = source.AccelerationStructures;
+            m_WithAlphaFringeResources.BypassRules = source.BypassRules;
+            return m_WithAlphaFringeResources;
         }
 
         public override void Dispose()
         {
+            m_LightingBinder.Dispose();
+            m_ShadowData = null;
+            m_VsmWorldShadowPrepared = false;
+            m_VsmWorldPoolHandle = default;
+            m_OutlineEnabled = false;
+            m_AlphaFringeEnabled = false;
         }
 
         private static void EnsureKeywordInitialized()

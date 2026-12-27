@@ -117,12 +117,12 @@ namespace VividRP.Editor
                 }
 
                 EditorGUILayout.PropertyField(m_RealTimeCapture);
-                EditorGUILayout.PropertyField(m_CubemapResolution);
                 EditorGUILayout.PropertyField(m_LowerHemisphereIsSolidColor);
                 if (m_LowerHemisphereIsSolidColor.boolValue)
                     EditorGUILayout.PropertyField(m_LowerHemisphereColor);
             }
 
+            EditorGUILayout.PropertyField(m_CubemapResolution);
             EditorGUILayout.PropertyField(m_Intensity);
             EditorGUILayout.PropertyField(m_LightColor);
             EditorGUILayout.PropertyField(m_VolumetricScatteringIntensity);

@@ -128,6 +128,12 @@ namespace VividRP.Runtime
         private DebugViewCategory m_DebugViewCategory = DebugViewCategory.None;
 
         [SerializeField]
+        private ToonOutlineDebugMode m_ToonOutlineDebugMode;
+
+        [SerializeField]
+        private float m_ToonOutlineSplit = DefaultDebugViewSliderSplit;
+
+        [SerializeField]
         private DebugViewPresentationMode m_DebugViewPresentationMode = DebugViewPresentationMode.Fullscreen;
 
         [SerializeField]
@@ -548,12 +554,35 @@ namespace VividRP.Runtime
                         if (m_ReflectionProbeAtlasDebugMode == ReflectionProbeAtlasDebugMode.None)
                             m_ReflectionProbeAtlasDebugMode = ReflectionProbeAtlasDebugMode.Atlas;
                         break;
+                    case DebugViewCategory.ToonOutline:
+                        if (toonOutlineDebugMode == ToonOutlineDebugMode.None)
+                            m_ToonOutlineDebugMode = ToonOutlineDebugMode.Compare;
+                        break;
                     case DebugViewCategory.ReGIR:
                         if (m_ReGIRDebugMode == ReGIRDebugVisualizationMode.None)
                             m_ReGIRDebugMode = ReGIRDebugVisualizationMode.Cells;
                         break;
                 }
             }
+        }
+
+        internal ToonOutlineDebugMode toonOutlineDebugMode
+        {
+            get => ToonOutlineDebugViewPass.Normalize(m_ToonOutlineDebugMode);
+            set
+            {
+                m_ToonOutlineDebugMode = ToonOutlineDebugViewPass.Normalize(value);
+                if (m_ToonOutlineDebugMode != ToonOutlineDebugMode.None)
+                    m_DebugViewCategory = DebugViewCategory.ToonOutline;
+                else if (m_DebugViewCategory == DebugViewCategory.ToonOutline)
+                    m_DebugViewCategory = DebugViewCategory.None;
+            }
+        }
+
+        internal float toonOutlineSplit
+        {
+            get => Mathf.Clamp(m_ToonOutlineSplit, 0f, 100f);
+            set => m_ToonOutlineSplit = Mathf.Clamp(value, 0f, 100f);
         }
 
         internal DebugViewPresentationMode debugViewPresentationMode
@@ -662,6 +691,11 @@ namespace VividRP.Runtime
                 ? reGIRDebugMode
                 : ReGIRDebugVisualizationMode.None;
 
+        internal ToonOutlineDebugMode EffectiveToonOutlineDebugMode =>
+            debugViewCategory == DebugViewCategory.ToonOutline
+                ? toonOutlineDebugMode
+                : ToonOutlineDebugMode.None;
+
         internal bool HasActiveUnifiedDebugView =>
             EffectiveGPUDrivenDebugMode != GPUDrivenDebugViewMode.None
             || EffectiveLumenDebugMode != LumenDebugViewMode.None
@@ -671,7 +705,8 @@ namespace VividRP.Runtime
             || EffectiveVirtualTextureVisualizationMode != VirtualTextureVisualizationMode.None
             || EffectiveTerrainRVTDebugMode != TerrainRuntimeVirtualTextureDebugMode.None
             || EffectiveReflectionProbeAtlasDebugMode != ReflectionProbeAtlasDebugMode.None
-            || EffectiveReGIRDebugMode != ReGIRDebugVisualizationMode.None;
+            || EffectiveReGIRDebugMode != ReGIRDebugVisualizationMode.None
+            || EffectiveToonOutlineDebugMode != ToonOutlineDebugMode.None;
 
         internal bool IsActiveUnifiedDebugViewOverview =>
             GPUDrivenDebugViewPass.IsOverview(EffectiveGPUDrivenDebugMode)
@@ -924,6 +959,8 @@ namespace VividRP.Runtime
             || !Mathf.Approximately(m_ClusterDebugDistance, 1f)
             || reGIRDebugMode != DefaultReGIRDebugMode
             || m_DebugViewCategory != DebugViewCategory.None
+            || toonOutlineDebugMode != ToonOutlineDebugMode.None
+            || !Mathf.Approximately(m_ToonOutlineSplit, DefaultDebugViewSliderSplit)
             || m_DebugViewPresentationMode != DebugViewPresentationMode.Fullscreen
             || !Mathf.Approximately(m_DebugViewSliderSplit, DefaultDebugViewSliderSplit)
             || !Mathf.Approximately(m_DebugViewOverlaySize, DefaultDebugViewOverlaySize)
@@ -998,6 +1035,8 @@ namespace VividRP.Runtime
             m_ReGIRDebugOpacity = DefaultReGIRDebugOpacity;
             m_DebugViewCategory = DebugViewCategory.None;
             m_DebugViewPresentationMode = DebugViewPresentationMode.Fullscreen;
+            m_ToonOutlineDebugMode = ToonOutlineDebugMode.None;
+            m_ToonOutlineSplit = DefaultDebugViewSliderSplit;
             m_DebugViewSliderSplit = DefaultDebugViewSliderSplit;
             m_DebugViewOverlaySize = DefaultDebugViewOverlaySize;
             m_DebugViewOverlayCorner = DebugViewOverlayCorner.TopRight;
@@ -1085,7 +1124,7 @@ namespace VividRP.Runtime
 
         private static DebugViewCategory NormalizeDebugViewCategory(DebugViewCategory value)
         {
-            return value is >= DebugViewCategory.None and <= DebugViewCategory.ReGIR
+            return value is >= DebugViewCategory.None and <= DebugViewCategory.ToonOutline
                 ? value
                 : DebugViewCategory.None;
         }
@@ -1410,6 +1449,12 @@ namespace VividRP.Runtime
                 tooltip = "Select which subsystem produces the active zero-graph-edit debug view (mutually exclusive)."
             };
 
+            public static readonly NameAndTooltip ToonOutlineMode = new()
+            {
+                name = "Outline View",
+                tooltip = "Compare the inverted hull and hand-drawn strokes on white paper or in two independently resolved TSR frames."
+            };
+
             public static readonly NameAndTooltip DebugViewPresentationModeLabel = new()
             {
                 name = "Display Mode",
@@ -1709,6 +1754,25 @@ namespace VividRP.Runtime
                 regirViewField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ReGIR;
                 foldout.children.Add(regirViewField);
 
+                var toonOutlineField = CreateEnumField(
+                    Strings.ToonOutlineMode,
+                    () => data.toonOutlineDebugMode,
+                    value => data.toonOutlineDebugMode = value);
+                toonOutlineField.isHiddenCallback = () => data.debugViewCategory != DebugViewCategory.ToonOutline;
+                foldout.children.Add(toonOutlineField);
+                foldout.children.Add(new DebugUI.FloatField
+                {
+                    displayName = "Hull / Ink Split (%)",
+                    tooltip = "Drag across the same pose. 0% shows all hand-drawn strokes and 100% shows only the hull.",
+                    getter = () => data.toonOutlineSplit,
+                    setter = value => data.toonOutlineSplit = value,
+                    min = () => 0f,
+                    max = () => 100f,
+                    isHiddenCallback = () => data.EffectiveToonOutlineDebugMode != ToonOutlineDebugMode.TsrCompare
+                        && (data.EffectiveToonOutlineDebugMode != ToonOutlineDebugMode.Compare
+                            || data.debugViewChannelMode != OverlayDebugChannelMode.RGB),
+                });
+
                 foldout.children.Add(new DebugUI.Value
                 {
                     displayName = "Legend",
@@ -1716,12 +1780,16 @@ namespace VividRP.Runtime
                     isHiddenCallback = () => !data.HasActiveUnifiedDebugView,
                 });
 
+                // TSR comparison already has a full-frame wipe. Leave the other views' controls intact.
+                bool HideCompositeControls() => !data.HasActiveUnifiedDebugView
+                    || data.EffectiveToonOutlineDebugMode == ToonOutlineDebugMode.TsrCompare;
+
                 var presentationField = CreateEnumField(
                     Strings.DebugViewPresentationModeLabel,
                     () => data.debugViewPresentationMode,
                     value => data.debugViewPresentationMode = value);
                 presentationField.isHiddenCallback = () =>
-                    !data.HasActiveUnifiedDebugView || data.IsActiveUnifiedDebugViewOverview;
+                    HideCompositeControls() || data.IsActiveUnifiedDebugViewOverview;
                 foldout.children.Add(presentationField);
 
                 foldout.children.Add(new DebugUI.FloatField
@@ -1732,7 +1800,7 @@ namespace VividRP.Runtime
                     min = () => 0f,
                     max = () => 100f,
                     isHiddenCallback = () =>
-                        !data.HasActiveUnifiedDebugView
+                        HideCompositeControls()
                         || data.IsActiveUnifiedDebugViewOverview
                         || data.debugViewPresentationMode != DebugViewPresentationMode.Slider,
                 });
@@ -1742,7 +1810,7 @@ namespace VividRP.Runtime
                     () => data.debugViewOverlayCorner,
                     value => data.debugViewOverlayCorner = value);
                 overlayCornerField.isHiddenCallback = () =>
-                    !data.HasActiveUnifiedDebugView
+                    HideCompositeControls()
                     || data.IsActiveUnifiedDebugViewOverview
                     || data.debugViewPresentationMode != DebugViewPresentationMode.Overlay;
                 foldout.children.Add(overlayCornerField);
@@ -1755,7 +1823,7 @@ namespace VividRP.Runtime
                     min = () => 0.15f,
                     max = () => 0.75f,
                     isHiddenCallback = () =>
-                        !data.HasActiveUnifiedDebugView
+                        HideCompositeControls()
                         || data.IsActiveUnifiedDebugViewOverview
                         || data.debugViewPresentationMode != DebugViewPresentationMode.Overlay,
                 });
@@ -1767,14 +1835,14 @@ namespace VividRP.Runtime
                     setter = value => data.debugViewOpacity = value,
                     min = () => 0f,
                     max = () => 1f,
-                    isHiddenCallback = () => !data.HasActiveUnifiedDebugView,
+                    isHiddenCallback = HideCompositeControls,
                 });
 
                 var channelField = CreateEnumField(
                     Strings.DebugViewChannelModeLabel,
                     () => data.debugViewChannelMode,
                     value => data.debugViewChannelMode = value);
-                channelField.isHiddenCallback = () => !data.HasActiveUnifiedDebugView;
+                channelField.isHiddenCallback = HideCompositeControls;
                 foldout.children.Add(channelField);
 
                 foldout.children.Add(new DebugUI.FloatField
@@ -1784,7 +1852,7 @@ namespace VividRP.Runtime
                     setter = value => data.debugViewExposure = value,
                     min = () => -16f,
                     max = () => 16f,
-                    isHiddenCallback = () => !data.HasActiveUnifiedDebugView,
+                    isHiddenCallback = HideCompositeControls,
                 });
 
                 // Category-specific parameters
@@ -1959,6 +2027,8 @@ namespace VividRP.Runtime
                     DebugViewCategory.Material or DebugViewCategory.Cluster or DebugViewCategory.VirtualTexture or DebugViewCategory.ReGIR =>
                         DeferredDebugViewPass.ModeDescription(data),
                     DebugViewCategory.Exposure => ExposureDebugViewPass.ModeDescription(data.EffectiveExposureDebugMode),
+                    DebugViewCategory.ToonOutline => ToonOutlineDebugViewPass.ModeDescription(
+                        data.EffectiveToonOutlineDebugMode, data.debugViewChannelMode),
                     DebugViewCategory.ReflectionProbes => ReflectionProbeAtlasDebugViewPass.ModeDescription(data.EffectiveReflectionProbeAtlasDebugMode),
                     _ => string.Empty,
                 };

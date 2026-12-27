@@ -16,6 +16,7 @@
 //   4. 4-Tap Screen-Space Hair Lock Contact Shadows + High-Chroma Strand Crevice Lines.
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonLighting.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonSurfaceInk.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Texture.hlsl"
 
 struct VividToonHairAttributes
@@ -25,6 +26,11 @@ struct VividToonHairAttributes
     float4 tangentOS  : TANGENT;
     float2 uv0        : TEXCOORD0;
     float2 uv1        : TEXCOORD1; // Optional dedicated Angel-Ring Spec Map / Bang Mask UV1
+#if defined(_TOON_SURFACE_INK)
+    float3 positionOld : TEXCOORD4; // Previous skinned position when supplied by Unity
+    float4 ink        : TEXCOORD5;
+    float3 inkCurve   : TEXCOORD6;
+#endif
     float4 color      : COLOR;     // R: Outline width, G: Outline Z-offset, B: Hair AO, A: Tip blend weight
     UNITY_VERTEX_INPUT_INSTANCE_ID
 };
@@ -36,6 +42,11 @@ struct VividToonHairVaryings
     float3 normalWS   : TEXCOORD1;
     float4 tangentWS  : TEXCOORD2;
     float4 uv01       : TEXCOORD3; // xy = UV0 (Base/Mask/RMO/Bump), zw = UV1 (GFL2 HairSpecMap)
+#if defined(_TOON_SURFACE_INK)
+    float4 ink        : TEXCOORD7;
+    float4 inkCurve   : TEXCOORD8; // xyz: curve fit, w: slow rigid motion under upscaling
+    float4 inkMotion  : TEXCOORD9; // xy: lead in render pixels, z: tent weight, w: inverse tent radius
+#endif
     float4 color      : TEXCOORD4;
     float3 positionOS : TEXCOORD5;
 #if defined(VIVID_BANG_MASK_UV1)
@@ -44,6 +55,71 @@ struct VividToonHairVaryings
     UNITY_VERTEX_INPUT_INSTANCE_ID
     UNITY_VERTEX_OUTPUT_STEREO
 };
+
+#if defined(_TOON_SURFACE_INK)
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
+
+float4 VividToonHairInkMotion(VividToonHairAttributes input, float3 positionWS, float effDist,
+    out float slide)
+{
+    slide = 0.0f;
+    float strength = saturate(_InkMotionStability) * VividToonInkCloseupWeight(effDist);
+    if (strength <= 0.0f || !any(_JitterParams.xy != 0.0f) || ForceNoMotionVector())
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    // Project the same material point through both poses. Camera and object motion
+    // cancel during tracking. Rigid meshes only need the previous object transform.
+    float3 prevOS = unity_MotionVectorsParams.x == 1.0f ? input.positionOld : input.positionOS;
+    float4 now = mul(_NonJitteredViewProjMatrix, float4(positionWS, 1.0f));
+    float4 prev = mul(_PrevViewProjMatrix, float4(TransformPreviousObjectToWorld(prevOS), 1.0f));
+    if (min(now.w, prev.w) <= 1e-5f)
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float2 velocity = (now.xy / now.w - prev.xy / prev.w) * (0.5f * VividToonGetScreenDimensions());
+#if UNITY_UV_STARTS_AT_TOP
+    velocity.y = -velocity.y;
+#endif
+    // Scale the slow-pan lead with the output/render ratio. Attenuate it sooner
+    // when upscaling so a swinging tip cannot carry the lead into fast motion.
+    float upscale = VividToonInkUpscaleWeight();
+    float speedSq = dot(velocity, velocity);
+    float fade = saturate(1.0f - lerp(9.0f, 24.0f, upscale) * speedSq);
+    float2 offset = velocity * (lerp(2.5f, 3.25f, upscale) * strength * fade * fade);
+
+    // Keep the tent active as the lead falls off. When upscaling, taper its
+    // radius instead of switching back to box coverage at every reversal.
+    // Ignore tracking round-off below 0.002 render px, reach full weight by 0.045 px.
+    float moving = smoothstep(0.000004f, 0.002f, speedSq);
+    float leadWeight = smoothstep(0.0f, 1.0f / 32.0f, dot(offset, offset));
+    float weight = max(leadWeight, strength * lerp(0.8f * moving, 1.0f, upscale));
+
+    // Widen the footprint again as the slow-motion lead fades on fast swings.
+    float fast = smoothstep(0.002f, 0.04f, speedSq);
+    float taper = moving * (1.0f - fast);
+    float invRadius = lerp(1.0f, lerp(1.0f / 0.84f, 1.0f / 0.75f, taper), upscale);
+
+    // Ramp in speed so the lead stays monotonic during tiny translations.
+    // Return to the usual response before sustained motion.
+    const float fullLeadSq = 0.0009f; // (0.03 render pixels per frame)^2
+    slide = strength * upscale * smoothstep(0.002f, 0.006f, sqrt(speedSq))
+                               * (1.0f - smoothstep(fullLeadSq, 0.002f, speedSq));
+
+    // Exclude local deformation, even when a swinging tip reverses direction.
+    if (unity_MotionVectorsParams.x == 1.0f)
+    {
+        float3 deltaWS = mul((float3x3)UNITY_PREV_MATRIX_M, input.positionOS - prevOS);
+        float pxPerUnit = 0.5f * VividToonGetScreenDimensions().y * _ProjMatrix[1][1] / now.w;
+        float deformSq = dot(deltaWS, deltaWS) * (pxPerUnit * pxPerUnit);
+        const float tolerance = 0.000125f; // 1/16 of the tracking dead zone, in render pixels
+        slide *= 1.0f - smoothstep(0.0625f, 1.0f, deformSq / (tolerance * tolerance));
+    }
+
+    // Reach the usual slow-motion radius before applying the full lead.
+    invRadius = lerp(invRadius, 1.0f / 0.75f, slide);
+    float leadScale = lerp(0.625f, 1.0f, smoothstep(0.000144f, fullLeadSq, speedSq));
+    offset *= lerp(1.0f, leadScale, slide);
+    return float4(offset, weight, invRadius);
+}
+#endif
 
 VividToonHairVaryings VertToonHair(VividToonHairAttributes input)
 {
@@ -64,6 +140,12 @@ VividToonHairVaryings VertToonHair(VividToonHairAttributes input)
 #if defined(VIVID_BANG_MASK_UV1)
     // The strand atlas is packed independently from the tiled base maps.
     o.hairMaskUV = _HairMaskUseUV1 > 0.5f ? input.uv1 : uv0;
+#endif
+#if defined(_TOON_SURFACE_INK)
+    float effDist;
+    o.ink = VividToonPrepareInk(input.ink, o.positionCS.w, effDist);
+    o.inkCurve.xyz = _InkCurveFit > 0.5f ? input.inkCurve : 0.0f;
+    o.inkMotion = VividToonHairInkMotion(input, o.positionWS, effDist, o.inkCurve.w);
 #endif
     o.color = input.color;
     return o;
@@ -372,6 +454,7 @@ float4 FragToonHair(VividToonHairVaryings input, FRONT_FACE_TYPE frontFace : FRO
     s.gtaoWeight = _GTAOWeight;
     s.lumenGiWeight = _LumenGIWeight;
     s.indirectChromaPreserve = _IndirectChromaPreserve;
+    s.ambientShDcLock = saturate(_AmbientShDcLock);
     s.useRampAtlas = _UseRampAtlas;
     s.rampRowUV = _RampRowIndex;
     s.rampOffset = _RampOffset + (rmoAO - 1.0f) * 0.20f + (hairMask.g - 0.5f) * 0.35f + (input.color.b - 1.0f) * 0.28f;
@@ -393,8 +476,24 @@ float4 FragToonHair(VividToonHairVaryings input, FRONT_FACE_TYPE frontFace : FRO
     s.ambientWeight = _AmbientWeight;
     s.fogWeight = _FogWeight;
 
+#if defined(_TOON_SURFACE_INK)
+    // For a quadratic f, interpolating f(u) alone gives a chord. The covariance
+    // of u and f'(u) cancels that chord error before the pixel derivatives.
+    float3 curve = input.inkCurve.xyz;
+    float4 ink = input.ink;
+    ink.y += 0.5f * (curve.z - curve.x * curve.y);
+    s.surfaceInk = VividToonEvaluateInk(ink, input.color.r, input.inkMotion, input.inkCurve.w);
+#endif
+#if defined(VIVID_TOON_SURFACE_INK_DEBUG)
+    #if defined(_TOON_SURFACE_INK)
+        return float4(0.0f, s.surfaceInk.a, 0.0f, 0.0f);
+    #else
+        return 0.0f;
+    #endif
+#else
     float3 finalColor = VividToonEvaluateLighting(s, TEXTURE2D_ARGS(_RampAtlas, sampler_RampAtlas));
     return float4(finalColor, 1.0f);
+#endif
 }
 
 #endif // VIVIDRP_TOON_HAIR_CORE_INCLUDED

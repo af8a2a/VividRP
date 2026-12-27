@@ -12,6 +12,7 @@ namespace VividRP.Runtime.RenderPass.Core
     {
         private static readonly int ColorGradingLutId = Shader.PropertyToID("_VividColorGradingLut");
         private static readonly int ColorGradingParamsId = Shader.PropertyToID("_VividColorGradingParams");
+        private static readonly int TonemappingParamsId = Shader.PropertyToID("_VividTonemappingParams");
         private static readonly int AutoExposureBufferId = Shader.PropertyToID("_VividAutoExposureBuffer");
         private static readonly int AutoExposureMaterialParamsId = Shader.PropertyToID("_VividAutoExposureParams");
         private static readonly int HDROutputParamsId = Shader.PropertyToID("_HDROutputParams");
@@ -270,6 +271,12 @@ namespace VividRP.Runtime.RenderPass.Core
                     ColorGradingLutBuilder.LutSize - 1f,
                     useColorGradingLut ? 1f : 0f,
                     m_ColorGradingSettings.postExposureLinear));
+
+            var useAnalyticKhronosPbr = m_PostProcessingAllowed
+                && m_ColorGradingSettings.UseAnalyticKhronosPbrTonemapping;
+            m_Material.SetVector(
+                TonemappingParamsId,
+                new Vector4(useAnalyticKhronosPbr ? 1f : 0f, 0f, 0f, 0f));
 
             if (useColorGradingLut)
                 cmd.SetGlobalTexture(ColorGradingLutId, colorGradingLut.innerHandle);

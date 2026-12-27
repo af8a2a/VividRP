@@ -1,0 +1,155 @@
+#pragma kernel TraceJaw
+#pragma target 5.0
+#pragma use_dxc
+
+// One group per rigid jaw. Only valid for a single-valued radial envelope in this view.
+#define SAMPLE_COUNT 128
+StructuredBuffer<float4> _JawEdges; // A, B, C, D for triangles ABC and BAD, all in object space.
+RWStructuredBuffer<float4> _JawCurve;
+float4x4 _JawObjectToView;
+float4x4 _JawViewToObject;
+float4 _JawSmoothing; // strength, inverse squared displacement limit in projection space
+float4 _JawProbe; // object-space centre and angular half-span in radians
+uint _JawEdgeCount;
+uint _JawOrtho;
+
+groupshared uint candidateCount;
+groupshared uint candidates[SAMPLE_COUNT];
+groupshared float3 startPoint[SAMPLE_COUNT];
+groupshared float3 endPoint[SAMPLE_COUNT];
+groupshared float2 projected[SAMPLE_COUNT];
+groupshared float arc[SAMPLE_COUNT];
+groupshared uint failed;
+
+float3 ToView(float3 p)
+{
+    return mul(_JawObjectToView, float4(p, 1.0f)).xyz;
+}
+
+float3 Project(float3 p)
+{
+    float w = _JawOrtho != 0 ? 1.0f : max(-p.z, 1e-5f);
+    return float3(p.xy / w, w);
+}
+
+// Adjacent samples have persistent angular identities even when their source edges change.
+// Use a short symmetric filter in the view plane. Keep the ends pinned and bound the
+// correction by the local sample spacing so the chin and sharp turns cannot drift far.
+float2 SmoothJaw(uint i)
+{
+    // Shrink the stencil symmetrically at either end. This pins the two open tips
+    // without flattening the last tangent by repeatedly sampling the end point.
+    uint reach = min(i, SAMPLE_COUNT - 1u - i);
+    uint r1 = min(reach, 1u), r2 = min(reach, 2u);
+    float2 p = projected[i];
+    float2 a = projected[i - r1], b = projected[i + r1];
+    float2 c = projected[i - r2], d = projected[i + r2];
+    float2 diff = ((a - p) + (b - p) + (c - p) + (d - p)) * 0.2f;
+    // Approach both limits smoothly. The local limit protects small features.
+    // The screen limit keeps the stroke in contact with the hull under magnification.
+    float limitSq = (0.08f * 0.08f) * dot(b - a, b - a);
+    float inverseLimitSq = rcp(max(limitSq, 1e-16f)) + _JawSmoothing.y;
+    return diff * rsqrt(1.0f + dot(diff, diff) * inverseLimitSq);
+}
+
+[numthreads(SAMPLE_COUNT, 1, 1)]
+void TraceJaw(uint i : SV_GroupIndex)
+{
+    if (i == 0)
+    {
+        candidateCount = 0;
+        failed = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float2 centre = Project(ToView(_JawProbe.xyz)).xy;
+    for (uint edge = i; edge < _JawEdgeCount; edge += SAMPLE_COUNT)
+    {
+        float3 a = ToView(_JawEdges[edge * 4].xyz);
+        float3 b = ToView(_JawEdges[edge * 4 + 1].xyz);
+        float3 c = ToView(_JawEdges[edge * 4 + 2].xyz);
+        float3 d = ToView(_JawEdges[edge * 4 + 3].xyz);
+        float3 view = _JawOrtho != 0 ? float3(0, 0, 1) : -a;
+        bool front = dot(cross(b - a, c - a), view) > 0;
+        bool adjacentFront = dot(cross(d - a, b - a), view) > 0;
+        if (front != adjacentFront && max(a.z, b.z) < -1e-5f)
+        {
+            uint slot;
+            InterlockedAdd(candidateCount, 1, slot);
+            if (slot < SAMPLE_COUNT)
+            {
+                candidates[slot] = edge;
+                startPoint[slot] = Project(a) - float3(centre, 0);
+                endPoint[slot] = Project(b) - float3(centre, 0);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Each angular sample selects the outermost crossing. Break ties by source edge,
+    // independent of the order in which neighbouring threads reserved their slots.
+    float angle = (2.0f * i / (SAMPLE_COUNT - 1) - 1.0f) * _JawProbe.w;
+    float2 ray = float2(sin(angle), -cos(angle));
+    float2 normal = float2(-ray.y, ray.x);
+    float bestRadius = 0.0f, edgeT = 0.0f;
+    uint bestEdge = 0xffffffffu;
+    for (uint k = 0; k < min(candidateCount, (uint)SAMPLE_COUNT); ++k)
+    {
+        float3 a = startPoint[k], b = endPoint[k];
+        float da = dot(normal, a.xy), db = dot(normal, b.xy);
+        if (da * db > 0.0f || abs(da - db) < 1e-9f)
+            continue;
+        float t = da / (da - db);
+        float radius = dot(lerp(a.xy, b.xy, t), ray);
+        if (radius > bestRadius || (radius == bestRadius && candidates[k] < bestEdge))
+        {
+            bestRadius = radius;
+            bestEdge = candidates[k];
+            edgeT = t * a.z / lerp(b.z, a.z, t);
+        }
+    }
+    if (bestRadius <= 0.0f || candidateCount > SAMPLE_COUNT)
+        InterlockedOr(failed, 1u);
+    projected[i] = ray * bestRadius;
+    GroupMemoryBarrierWithGroupSync();
+
+    float2 correction = 0;
+    // This branch is uniform across the group. Finish reading every neighbour before
+    // replacing any projected samples. No previous frame or camera history is needed.
+    if (_JawSmoothing.x > 0.0f)
+    {
+        correction = _JawSmoothing.x * SmoothJaw(i);
+        GroupMemoryBarrierWithGroupSync();
+        projected[i] += correction;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Prefix sum of projected segment lengths before depth testing. Covering the jaw
+    // with a lock of hair must not restart the brush on either side of the occluder.
+    arc[i] = length(projected[i] - projected[max(1u, i) - 1]);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 1; stride < SAMPLE_COUNT; stride <<= 1)
+    {
+        float addend = i >= stride ? arc[max(i, stride) - stride] : 0.0f;
+        GroupMemoryBarrierWithGroupSync();
+        arc[i] += addend;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float4 result = float4(0, 0, 0, -1);
+    if (failed == 0)
+    {
+        result.xyz = lerp(_JawEdges[bestEdge * 4].xyz, _JawEdges[bestEdge * 4 + 1].xyz, edgeT);
+        result.w = saturate(arc[i] / max(arc[SAMPLE_COUNT - 1], 1e-6f));
+        if (_JawSmoothing.x > 0.0f)
+        {
+            // Retain the perspective-correct depth of the selected edge. An edge change
+            // should not drag the pen's pressure extrema by the entire arc-length change.
+            float depth = _JawOrtho != 0 ? 1.0f : -ToView(result.xyz).z;
+            result.xyz += mul((float3x3)_JawViewToObject, float3(correction * depth, 0));
+            result.w = lerp(result.w, (float)i / (SAMPLE_COUNT - 1), _JawSmoothing.x);
+        }
+    }
+    _JawCurve[i] = result;
+    _JawCurve[i + SAMPLE_COUNT] = float4(bestEdge, candidateCount, bestRadius, edgeT);
+}

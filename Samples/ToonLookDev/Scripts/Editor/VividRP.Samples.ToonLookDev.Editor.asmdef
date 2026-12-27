@@ -4,6 +4,7 @@
     "references": [
         "VividRP.Runtime",
         "VividRP.Editor",
+        "VividRP.Samples.ToonLookDev",
         "Unity.RenderPipelines.Core.Runtime"
     ],
     "includePlatforms": [

@@ -3471,7 +3471,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     ? m_FeedbackCompactResolveKernels
                     : m_CompactResolveGlobalKernels)[receiverVariant];
             int finalize = m_CompactFinalizeKernel;
-            var screenRays = useScreenRays ? m_ScreenRays.innerHandle : black;
+            var compactScreenRays = useScreenRays ? m_ScreenRays.innerHandle : m_CompactScreenRaysDummy.innerHandle;
             var directionNoise = m_ProbeDirectionNoise.IsValid() ? m_ProbeDirectionNoise : black;
             var guide = m_DirectionalGuide
                 ? (m_FrozenGuideActive ? m_CurrentProposal.innerHandle : m_DirectionalGuideTexture.innerHandle) : black;
@@ -3488,7 +3488,7 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(shader, classify, ProbeDirectionNoiseId, directionNoise);
             cmd.SetComputeTextureParam(shader, classify, DirectionalGuideId, guide);
             cmd.SetComputeTextureParam(shader, classify, FarRadianceId, far);
-            cmd.SetComputeTextureParam(shader, classify, ScreenRaysCompactId, useScreenRays ? m_ScreenRays.innerHandle : m_CompactScreenRaysDummy.innerHandle);
+            cmd.SetComputeTextureParam(shader, classify, ScreenRaysCompactId, compactScreenRays);
             if (m_PreExposure != null)
                 cmd.SetComputeBufferParam(shader, classify, VividAutoExposureSystem.PreExposureBufferId, m_PreExposure);
             cmd.SetComputeBufferParam(shader, classify, CompactMeshRaysId, m_CompactMeshRays.innerHandle);
@@ -3532,7 +3532,7 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(shader, global, ProbeDirectionNoiseId, directionNoise);
             cmd.SetComputeTextureParam(shader, global, DirectionalGuideId, guide);
             cmd.SetComputeTextureParam(shader, global, FarRadianceId, far);
-            cmd.SetComputeTextureParam(shader, global, ScreenRaysId, screenRays);
+            cmd.SetComputeTextureParam(shader, global, ScreenRaysCompactId, compactScreenRays);
             cmd.SetComputeBufferParam(shader, global, CompactInputId, m_CompactGlobalRays.innerHandle);
 
             BindCompactRayOutput(cmd, resolveGlobal);

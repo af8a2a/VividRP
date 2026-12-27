@@ -50,6 +50,7 @@ Before handoff: inspect `git diff --check` and scope, respond in the user's lang
 | Performance benchmarks or A/B experiments | [Performance & A/B Protocol](Documentation~/Guides/PerformanceAndABProtocol.md) |
 | Startup memory / directory-link diagnostics | [Startup Memory Isolation](Documentation~/StartupMemoryIsolation.md) |
 | Motion/shimmer A/B comparison video | [vivid-render-comparison skill](.agents/skills/vivid-render-comparison/SKILL.md) · [RenderRecorder](Editor/AgenticDebugger/RenderRecorder.md) |
+| Stylized toon character craft & audit | [vivid-toon-character-craft skill](.agents/skills/vivid-toon-character-craft/SKILL.md) · [Validate-ToonCharacter.py](Tools~/ToonCharacter/Validate-ToonCharacter.py) · [Validator Docs](Tools~/ToonCharacter/README.md) |
 | PIX GPU capture & analysis | [vivid-pix-workflow skill](.agents/skills/vivid-pix-workflow/SKILL.md) · [PIX spec](Editor/AgenticDebugger/PIX.md) |
 | Frame Debugger, GC Profiler & Diagnostics | [AgenticDebugger](Editor/AgenticDebugger/README.md) · [GCProfiler](Editor/AgenticDebugger/GCProfiler.md) · [Diagnostics CLI](Tools~/Diagnostics/README.md) |
 | Unity Editor CLI commands | [unity-cli skill](.agents/skills/unity-cli/SKILL.md) |

@@ -31,6 +31,7 @@ Shader "Hidden/VividRP/Sky/GGXConvolve"
 
             float _Level;
             float _InvOmegaP;
+            float _CopySupersampleOffset;
             float4x4 _PixelCoordToViewDirWS;
 
             struct Attributes
@@ -99,6 +100,7 @@ Shader "Hidden/VividRP/Sky/GGXConvolve"
 
             float _Level;
             float _InvOmegaP;
+            float _CopySupersampleOffset;
             float4x4 _PixelCoordToViewDirWS;
 
             struct Attributes
@@ -120,6 +122,21 @@ Shader "Hidden/VividRP/Sky/GGXConvolve"
 
             float4 Frag(Varyings input) : SV_Target
             {
+                if (_CopySupersampleOffset > 1e-4)
+                {
+                    float2 baseCoord = input.positionCS.xy;
+                    float o = _CopySupersampleOffset;
+                    float3 dir0 = -normalize(mul(float3(baseCoord + float2(-o, -o), 1.0), (float3x3)_PixelCoordToViewDirWS));
+                    float3 dir1 = -normalize(mul(float3(baseCoord + float2( o, -o), 1.0), (float3x3)_PixelCoordToViewDirWS));
+                    float3 dir2 = -normalize(mul(float3(baseCoord + float2(-o,  o), 1.0), (float3x3)_PixelCoordToViewDirWS));
+                    float3 dir3 = -normalize(mul(float3(baseCoord + float2( o,  o), 1.0), (float3x3)_PixelCoordToViewDirWS));
+                    float4 sum = SAMPLE_TEXTURECUBE_LOD(_MainTex, s_trilinear_clamp_sampler, dir0, 0.0)
+                               + SAMPLE_TEXTURECUBE_LOD(_MainTex, s_trilinear_clamp_sampler, dir1, 0.0)
+                               + SAMPLE_TEXTURECUBE_LOD(_MainTex, s_trilinear_clamp_sampler, dir2, 0.0)
+                               + SAMPLE_TEXTURECUBE_LOD(_MainTex, s_trilinear_clamp_sampler, dir3, 0.0);
+                    return sum * 0.25;
+                }
+
                 float3 viewDirWS = normalize(mul(float3(input.positionCS.xy, 1.0), (float3x3)_PixelCoordToViewDirWS));
                 float3 directionWS = -viewDirWS;
                 return SAMPLE_TEXTURECUBE_LOD(_MainTex, s_trilinear_clamp_sampler, directionWS, 0.0);

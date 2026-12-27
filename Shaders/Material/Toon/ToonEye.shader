@@ -842,7 +842,9 @@ Shader "VividRP/Material/Toon/ToonEye"
             Blend SrcAlpha OneMinusSrcAlpha
             ZWrite Off
             ZTest Greater
-            Cull [_Cull]
+            // Always backface-cull eye/brow/lash overlays so double-sided eye materials never ghost through
+            // bangs from behind the head (matching GFL2 D3D11_CULL_BACK on Eyes/Brows/Lashes/Bangs).
+            Cull Back
             // Only visible bangs have both Toon bits. Skin also uses bit 6.
             Stencil
             {
@@ -915,12 +917,27 @@ Shader "VividRP/Material/Toon/ToonEye"
                     if (overlayAlphaBase <= 1e-4f)
                         discard;
 
+                    float3 headF, headR, headU;
+                    VividToonGetHeadBasisWS(headF, headR, headU);
+                    float3 V = SafeNormalize(GetWorldSpaceCameraViewDir(input.positionWS));
+                    float3 N = SafeNormalize(input.normalWS);
+
+                    // Gate hair-over-eye overlay to the front/3-4 viewing cone (full <= ~53 deg, smoothly zero by ~73 deg)
+                    // so eyes/brows never ghost through temple side-locks, behind-the-head views, or steep overhead angles.
+                    float headFrontFade = smoothstep(0.30f, 0.60f, dot(headF, V));
+                #if !defined(_TOONEYEPART_BROWLASH)
+                    // Non-lash parts (Iris/CorneaBlend/Sclera) also fade smoothly as their surface turns edge-on.
+                    float viewAngleGate = headFrontFade * smoothstep(0.18f, 0.45f, dot(N, V));
+                #else
+                    float viewAngleGate = headFrontFade;
+                #endif
+                    if (viewAngleGate <= 1e-4f)
+                        discard;
+
                     float2 sampleUV = input.uv0;
                 #if !defined(_TOONEYEPART_SCLERA) && !defined(_TOONEYEPART_BROWLASH) && !defined(_TOONEYEPART_CORNEABLEND) && !defined(_TOONEYEPART_EYESHADOW)
-                    float3 N = SafeNormalize(input.normalWS);
                     float3 T = SafeNormalize(input.tangentWS.xyz);
                     float3 B = SafeNormalize(cross(N, T) * input.tangentWS.w);
-                    float3 V = SafeNormalize(GetWorldSpaceCameraViewDir(input.positionWS));
                     float3 viewTS = SafeNormalize(float3(dot(V, T), dot(V, B), max(dot(V, N), 0.15f)));
                     float2 unusedPupilUV;
                     float3 unusedCorneaN;
@@ -949,12 +966,10 @@ Shader "VividRP/Material/Toon/ToonEye"
                         depthWindow = step(-0.002f, depthGap) * (1.0f - smoothstep(maxGap * 0.65f, maxGap, depthGap));
                     }
 
-                    float alpha = saturate(overlayAlphaBase * depthWindow * baseSample.a);
+                    float alpha = saturate(overlayAlphaBase * viewAngleGate * depthWindow * baseSample.a);
                     if (alpha <= 1e-4f)
                         discard;
 
-                    float3 headF, headR, headU;
-                    VividToonGetHeadBasisWS(headF, headR, headU);
                     float3 sceneLight = VividToonSoftClampRadiance(_ToonOverlayLightColor.rgb, _ToonGlobalParams0.x);
                     float3 skyAmbient = VividToonSoftClampRadiance(
                         max(VividSampleAmbientProbe(headF), 0.0f.xxx) * INV_PI,

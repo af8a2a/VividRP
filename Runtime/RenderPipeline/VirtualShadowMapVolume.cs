@@ -20,9 +20,14 @@ namespace VividRP.Runtime
         public const float DefaultNormalBias = 1.0f;
         public const float DefaultCascadeBorder = 0.2f;
 
+        [Tooltip("Enable directional Virtual Shadow Maps for the main directional light. (Serialized as legacy field enableCSM.)")]
         public BoolParameter enableCSM = new(false);
-        // Legacy serialized field kept for VolumeProfile asset compatibility.
-        // VividRP now uses Virtual Shadow Maps as the sole default shadow path.
+        /// <summary>
+        /// Preferred code alias for <see cref="enableCSM"/> (directional Virtual Shadow Maps master toggle).
+        /// </summary>
+        public BoolParameter enableDirectionalShadows => enableCSM;
+        // Legacy serialized no-op field kept strictly for VolumeProfile asset compatibility.
+        // Does NOT activate directional shadows on its own; use enableDirectionalShadows (enableCSM).
         [HideInInspector]
         public BoolParameter enableVirtualShadowMapPrototype = new(true);
         internal bool UseVirtualShadowMaps => true;

@@ -407,19 +407,7 @@ float3 VividToonEvaluateLighting(
         }
     }
 
-    // Protect curved low-poly meshes against VSM/CSM shadow-terminator self-shadowing:
-    // flat triangle faces become grazing/backlit earlier than smoothly interpolated vertex normals.
-    float3 dpdxWS = ddx(s.positionWS);
-    float3 dpdyWS = ddy(s.positionWS);
-    float3 rawFaceN = cross(dpdyWS, dpdxWS);
-    float rawFaceLenSq = dot(rawFaceN, rawFaceN);
-    float3 geomFaceN = rawFaceLenSq > 1e-12f ? rawFaceN * rsqrt(rawFaceLenSq) : N;
-    if (dot(geomFaceN, N) < 0.0f)
-        geomFaceN = -geomFaceN;
-
     float smoothNdotL = dot(N, mainLightDirWS);
-    float geomNdotL = dot(geomFaceN, mainLightDirWS);
-    float terminatorGuard = smoothstep(0.02f, 0.28f, min(smoothNdotL, geomNdotL));
 
     // Intrinsic cel terminator (Half-Lambert or custom FaceSDF/BangShadow)
     float intrinsicLitFactor;
@@ -457,8 +445,10 @@ float3 VividToonEvaluateLighting(
     float3 pbrDiffuseResponse = lerp(shadowFloorRamp, 1.0f.xxx, wrappedPbrLit);
     float3 intrinsicResponse = lerp(pbrDiffuseResponse, celRamp, saturate(s.celDiffuseBlend));
 
-    // Decoupled stylized cast shadow + optional short-range screen-space contact shadow (e.g. hair locks)
-    float castShadowWeight = saturate(s.envShadowWeight) * terminatorGuard;
+    // Decoupled stylized cast shadow + optional short-range screen-space contact shadow (e.g. hair locks).
+    // Apply uniform C1-smooth weight (avoid per-triangle flat-normal ddx/ddy gating, which stamps
+    // bright faceted triangles across curved low-poly cloth folds inside real cast shadows).
+    float castShadowWeight = saturate(s.envShadowWeight);
     float castShadowMix = 1.0f;
     if (castShadowWeight > 1e-4f)
     {

@@ -505,7 +505,9 @@ Shader "VividRP/Material/Toon/ToonEye"
                 #else
                     // GFL2 EID 3180 EyesPlus directional shadow attenuation: saturate(NdotL) * dirShadow * 0.8 + 0.2
                     // Keeps corneal catchlights sparkling in direct light while dimming smoothly to 20% in shadow.
-                    float ovDirShadow = smoothstep(0.18f, 0.82f, VividToonSampleFilteredDirShadow(ovScreenUV, ovLinearEyeZ, 1.0f));
+                    // Weight VSM cast shadow by _EnvShadowWeight so hat brims harmonize with Face instead of killing one eye.
+                    float ovRawDirShadow = smoothstep(0.18f, 0.82f, VividToonSampleFilteredDirShadow(ovScreenUV, ovLinearEyeZ, _EnvShadowWeight));
+                    float ovDirShadow = lerp(1.0f, ovRawDirShadow, saturate(_EnvShadowWeight));
                     float ovBangVis = lerp(1.0f, VividToonEvaluateScreenSpaceBangShadow(
                         ovScreenUV, ovLinearEyeZ, ovMainL, ovHeadU,
                         _BangShadowOffset, _BangShadowDepthBias, _BangShadowMaxThickness,
@@ -623,7 +625,8 @@ Shader "VividRP/Material/Toon/ToonEye"
                     float c2 = VividToonEvalCatchlightDot(catchUV, _CatchlightSecondary);
                     float3 catchlights = _CatchlightColor.rgb * (saturate(c1 + c2 * 0.75f) * _CatchlightIntensity);
 
-                    float irisDirShadow = smoothstep(0.18f, 0.82f, VividToonSampleFilteredDirShadow(screenUV, linearEyeZ, 1.0f));
+                    float irisRawDirShadow = smoothstep(0.18f, 0.82f, VividToonSampleFilteredDirShadow(screenUV, linearEyeZ, _EnvShadowWeight));
+                    float irisDirShadow = lerp(1.0f, irisRawDirShadow, saturate(_EnvShadowWeight));
                     float irisFrontLit = saturate(dot(headF, mainL) * 1.15f + 0.15f);
                     float irisCatchAtten = lerp(1.0f, saturate(irisFrontLit * irisDirShadow * bangVis) * 0.80f + 0.20f, saturate(_EyeHighlightShadowWeight));
 

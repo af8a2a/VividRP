@@ -1458,7 +1458,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 && (!m_CompactTraceSupported || (m_FeedbackCompactResolveMeshKernel >= 0
                     && System.Array.IndexOf(m_FeedbackCompactResolveKernels, -1) < 0));
             m_Scene = new VividMeshSdfGpuScene(
-                Shader.Find("VividRP/Material/Archived/StandardLit (Archived)"),
+                null,
                 Shader.Find("VividRP/Material/StandardLitSlab"));
         }
 

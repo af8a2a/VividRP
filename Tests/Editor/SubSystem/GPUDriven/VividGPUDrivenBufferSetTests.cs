@@ -1502,13 +1502,11 @@ namespace VividRP.Editor.Tests
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 Assert.Ignore("Mesh SDF scene uploads require a graphics device.");
 
-            var standardLitShader = Shader.Find("VividRP/Material/Archived/StandardLit (Archived)");
             var standardLitSlabShader = Shader.Find("VividRP/Material/StandardLitSlab");
-            Assert.That(standardLitShader, Is.Not.Null);
             Assert.That(standardLitSlabShader, Is.Not.Null);
 
             var material = new Material(standardLitSlabShader);
-            using var scene = new VividMeshSdfGpuScene(standardLitShader, standardLitSlabShader);
+            using var scene = new VividMeshSdfGpuScene(null, standardLitSlabShader);
             var database = new VividMeshletRendererDatabase();
             var mesh = new Mesh { subMeshCount = 1 };
             var texture = new Texture3D(2, 2, 2, GraphicsFormat.R16_SFloat, TextureCreationFlags.None);
@@ -1555,15 +1553,13 @@ namespace VividRP.Editor.Tests
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 Assert.Ignore("Mesh SDF scene uploads require a graphics device.");
 
-            var standardLitShader = Shader.Find("VividRP/Material/Archived/StandardLit (Archived)");
             var standardLitSlabShader = Shader.Find("VividRP/Material/StandardLitSlab");
-            Assert.That(standardLitShader, Is.Not.Null);
             Assert.That(standardLitSlabShader, Is.Not.Null);
 
             var material = new Material(standardLitSlabShader);
             material.SetColor("_BaseColor", Color.white);
             using var globalScene = new VividMeshSdfGpuScene(new VividSparseMeshSdfAtlas());
-            using var lumenScene = new VividMeshSdfGpuScene(standardLitShader, standardLitSlabShader);
+            using var lumenScene = new VividMeshSdfGpuScene(null, standardLitSlabShader);
             var database = new VividMeshletRendererDatabase();
             var mesh = new Mesh { subMeshCount = 1 };
             var texture = new Texture3D(2, 2, 2, GraphicsFormat.R16_SFloat, TextureCreationFlags.None);

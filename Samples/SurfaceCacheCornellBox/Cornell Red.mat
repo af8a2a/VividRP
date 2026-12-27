@@ -8,7 +8,7 @@ Material:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_Name: Cornell Red
-  m_Shader: {fileID: 4800000, guid: 6bdfd222b85296d48b7290da4927c3bb, type: 3}
+  m_Shader: {fileID: -6465566751694194690, guid: 7d654241d929fd2498b1c1e71c423e57, type: 3}
   m_Parent: {fileID: 0}
   m_ModifiedSerializedProperties: 0
   m_ValidKeywords: []

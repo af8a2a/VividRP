@@ -159,8 +159,6 @@ namespace VividRP.Editor.Tests
         }
 
         [TestCase("VividRP/Material/StandardLitSlab")]
-        [TestCase("VividRP/Material/Archived/StandardLit (Archived)")]
-        [TestCase("VividRP/Material/Archived/StandardLayeredLit (Archived)")]
         [TestCase("VividRP/Experimental/Material/StandardLit")]
         [TestCase("VividRP/Material/Unlit")]
         [TestCase("VividRP/Terrain/TerrainLit")]
@@ -198,8 +196,6 @@ namespace VividRP.Editor.Tests
         }
 
         [TestCase("VividRP/Material/StandardLitSlab", true)]
-        [TestCase("VividRP/Material/Archived/StandardLit (Archived)", true)]
-        [TestCase("VividRP/Material/Archived/StandardLayeredLit (Archived)", true)]
         [TestCase("VividRP/Experimental/Material/StandardLit", true)]
         [TestCase("VividRP/Material/Unlit", true)]
         [TestCase("Hidden/VividRP/Tests/PerObjectBuffer", false)]

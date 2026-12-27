@@ -313,8 +313,7 @@ namespace VividRP.Editor.GPUDriven.Meshlets
         private static bool IsSupportedSurfaceCacheMaterial(Material material)
         {
             return material != null && material.shader != null
-                && (material.shader.name == "VividRP/Material/Archived/StandardLit (Archived)"
-                    || material.shader.name == "VividRP/Material/StandardLitSlab")
+                && material.shader.name == "VividRP/Material/StandardLitSlab"
                 && (!material.HasProperty("_Surface") || material.GetFloat("_Surface") == 0f);
         }
 

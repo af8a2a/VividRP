@@ -28,8 +28,8 @@ namespace VividRP.Editor.Tests
             "Shaders/Material/Fur/FurSlab.slab.shader";
         private const string BaseTemplateRelativePath =
             "Shaders/Material/Templates/SubstrateOpaque.slab.template";
-        private const string StandardLitRelativePath =
-            "Shaders/Material/Archived/StandardLit/StandardLit.shader";
+        private const string RegularShaderRelativePath =
+            "Shaders/Material/Fabric/SheerFabric.shader";
         private const string StandardLitSlabRelativePath =
             "Shaders/Material/StandardLit/StandardLitSlab.slab.shader";
         private const string StandardLitTemplateRelativePath =
@@ -538,11 +538,11 @@ namespace VividRP.Editor.Tests
                 Is.True);
             Assert.That(lookedUp, Is.SameAs(descriptor));
 
-            string stdLitPath = VividPackagePathUtility.GetPreferredAssetPath(StandardLitRelativePath);
-            AssetImporter stdLitImporter = AssetImporter.GetAtPath(stdLitPath);
-            Assert.That(stdLitImporter, Is.Not.Null);
+            string regularShaderPath = VividPackagePathUtility.GetPreferredAssetPath(RegularShaderRelativePath);
+            AssetImporter regularShaderImporter = AssetImporter.GetAtPath(regularShaderPath);
+            Assert.That(regularShaderImporter, Is.Not.Null);
             Assert.That(
-                stdLitImporter,
+                regularShaderImporter,
                 Is.Not.TypeOf<VividSlabShaderImporter>(),
                 "Regular .shader files must continue using Unity's built-in ShaderImporter.");
         }
@@ -699,11 +699,9 @@ namespace VividRP.Editor.Tests
         {
             string slabPath = VividPackagePathUtility.GetPreferredAssetPath(StandardLitSlabRelativePath);
             string templatePath = VividPackagePathUtility.GetPreferredAssetPath(StandardLitTemplateRelativePath);
-            string legacyPath = VividPackagePathUtility.GetPreferredAssetPath(StandardLitRelativePath);
 
             string slabSource = File.ReadAllText(slabPath);
             string templateSource = File.ReadAllText(templatePath);
-            string legacySource = File.ReadAllText(legacyPath);
 
             VividSlabShaderAssemblyResult assembled = VividSlabShaderAssembler.Assemble(
                 slabPath,
@@ -748,18 +746,6 @@ namespace VividRP.Editor.Tests
             StringAssert.Contains("VIVID_GPU_DRIVEN_TEXTURE_BACKEND_VIRTUAL_TEXTURE", assembled.ComputeResolveSource);
             StringAssert.DoesNotContain("switch(", assembled.ComputeResolveSource);
             StringAssert.DoesNotContain("switch (", assembled.ComputeResolveSource);
-
-            // Verify 100% property parity with StandardLit.shader.
-            var propRegex = new System.Text.RegularExpressions.Regex(@"(_[A-Za-z0-9_]+)\s*\(");
-            int legacyPropsEnd = legacySource.IndexOf("SubShader", StringComparison.Ordinal);
-            foreach (System.Text.RegularExpressions.Match m in propRegex.Matches(legacySource.Substring(0, legacyPropsEnd)))
-            {
-                string propName = m.Groups[1].Value;
-                StringAssert.Contains(
-                    propName + "(",
-                    slabSource,
-                    $"StandardLitSlab.slab.shader is missing StandardLit property '{propName}'.");
-            }
 
             // Verify custom @vivid-surface-begin..end post-hook injects into BOTH Raster and Compute.
             string withHook = slabSource.Replace(

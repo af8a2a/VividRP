@@ -39,9 +39,7 @@ namespace VividRP.Runtime.GPUDriven
         private static readonly int s_SpecularIORPropertyId = Shader.PropertyToID("_SpecularIOR");
         private static readonly int s_ClearCoatMaskPropertyId = Shader.PropertyToID("_ClearCoatMask");
         private static readonly int s_ClearCoatSmoothnessPropertyId = Shader.PropertyToID("_ClearCoatSmoothness");
-        private const string StandardLitShaderName = "VividRP/Material/Archived/StandardLit (Archived)";
         private const string StandardLitSlabShaderName = "VividRP/Material/StandardLitSlab";
-        private const string SimpleForwardShaderName = "VividRP/Material/Archived/SimpleForward (Archived)";
         private static readonly EntityIdComparer s_EntityIdComparer = new();
         private static readonly EntityIdSubMeshIndexComparer s_EntityIdSubMeshIndexComparer = new();
 
@@ -97,9 +95,6 @@ namespace VividRP.Runtime.GPUDriven
         private uint m_RenderabilityFrozenCatalogGlobalRevision;
         private uint m_RenderabilityMeshDestructionRevision;
         private readonly List<VividInstanceData> m_PreviousInstanceData = new();
-        private static readonly Dictionary<Shader, bool> s_SimpleForwardShaderMatchCache = new();
-        private static Shader s_SimpleForwardShader;
-        private static bool s_SimpleForwardShaderResolved;
         private bool m_HasBuiltStaticData;
         private IGPUDrivenTextureBackend m_PreviousTextureBackend;
         private uint m_PreviousSurfaceBindingRevision;
@@ -3252,53 +3247,16 @@ namespace VividRP.Runtime.GPUDriven
 
         private static VividMaterialFlags GetMaterialFlags(Material material)
         {
-            if (IsSimpleForwardShader(material != null ? material.shader : null))
-            {
-                return VividMaterialFlags.Unlit;
-            }
-
             return VividMaterialFlags.None;
-        }
-
-        private static bool IsSimpleForwardShader(Shader shader)
-        {
-            if (shader == null)
-            {
-                return false;
-            }
-
-            if (!s_SimpleForwardShaderResolved)
-            {
-                s_SimpleForwardShader = Shader.Find(SimpleForwardShaderName);
-                s_SimpleForwardShaderResolved = true;
-            }
-
-            if (s_SimpleForwardShader != null)
-            {
-                return shader == s_SimpleForwardShader;
-            }
-
-            if (s_SimpleForwardShaderMatchCache.TryGetValue(shader, out bool isSimpleForwardShader))
-            {
-                return isSimpleForwardShader;
-            }
-
-            isSimpleForwardShader = string.Equals(shader.name, SimpleForwardShaderName, StringComparison.Ordinal);
-            s_SimpleForwardShaderMatchCache.Add(shader, isSimpleForwardShader);
-            return isSimpleForwardShader;
         }
 
         private static bool IsStandardLitShader(Shader shader)
         {
             return shader != null
-                && (string.Equals(
-                        shader.name,
-                        StandardLitShaderName,
-                        StringComparison.Ordinal)
-                    || string.Equals(
-                        shader.name,
-                        StandardLitSlabShaderName,
-                        StringComparison.Ordinal));
+                && string.Equals(
+                    shader.name,
+                    StandardLitSlabShaderName,
+                    StringComparison.Ordinal);
         }
 
         private static VividRendererListID GetRendererListId(Material material)

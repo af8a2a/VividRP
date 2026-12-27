@@ -19,11 +19,12 @@ namespace VividRP.Runtime.ToonCharacter
         public const string EyeOverlayShaderTagName = "VividToonEyeOverlay";
 
         // Stencil Allocation:
-        // Bit 4 (16) is unused during Toon passes and tags exposed Eyes / Sclera / Brows / Lashes
+        // Bit 4 (16) is unused during Toon passes and tags ALL exposed Eyes / Sclera / Brows / Lashes
         // so ToonBang outlines never slice across eyes or eyebrows (matching GFL2 EID 3564).
         // Bit 5 (32) is owned by MotionVectorPass (StencilUsage.ObjectMotionVector).
         // Bits 6 & 7 reuse free UserBit0/UserBit1 without interfering with Bit 5.
-        // Test both bits for visible bangs. Skin uses 64, shadowed skin temporarily uses 128.
+        // Test both bits for visible bangs. Skin uses 64 (01_0); Sclera/Iris receiving stencil bang shadow
+        // use 80 (01_1 = 64|16) so VividCharHairShadow flips 80 -> 144 (10_1) while preserving Bit 4!
         public const int EyeBrowStencilBit = (int)StencilUsage.Decals;        // 16  (1 << 4)
         public const int SkinStencilRef = (int)StencilUsage.UserBit0;
         public const int BangStencilBit = (int)StencilUsage.UserBit0;         // 64  (1 << 6)
@@ -32,8 +33,9 @@ namespace VividRP.Runtime.ToonCharacter
         public const int ToonEyeStencilWriteMask = ToonStencilWriteMask | EyeBrowStencilBit; // 208
         public const int BangStencilRef = BangStencilBit | CharacterStencilBit;       // 192
         public const int NonBangStencilRef = CharacterStencilBit;                     // 128
-        public const int EyeBrowStencilRef = CharacterStencilBit | EyeBrowStencilBit; // 144
-        public const int BangOutlineStencilRef = EyeBrowStencilRef | (int)StencilUsage.ObjectMotionVector; // 176
+        public const int EyeBangReceiverStencilRef = SkinStencilRef | EyeBrowStencilBit; // 80 (Sclera/Iris receiver)
+        public const int EyeBrowStencilRef = CharacterStencilBit | EyeBrowStencilBit;    // 144 (Brow/Lash non-receiver)
+        public const int BangOutlineStencilRef = EyeBrowStencilBit | (int)StencilUsage.ObjectMotionVector; // 48 (ReadMask 16 != 16, WriteMask 32 -> 32)
 
         // Global Shader Property IDs
         public static readonly int ToonScreenSizeId = Shader.PropertyToID("_ToonScreenSize");

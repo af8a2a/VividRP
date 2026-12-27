@@ -156,7 +156,9 @@ namespace VividRP.Editor
         private static readonly int s_SrcBlendId = Shader.PropertyToID("_SrcBlend");
         private static readonly int s_DstBlendId = Shader.PropertyToID("_DstBlend");
         private static readonly int s_ZTestId = Shader.PropertyToID("_ZTest");
+        private static readonly int s_StencilRefId = Shader.PropertyToID("_StencilRef");
         private static readonly int s_StencilWriteMaskId = Shader.PropertyToID("_StencilWriteMask");
+        private static readonly int s_BangShadowStrengthId = Shader.PropertyToID("_BangShadowStrength");
         private static readonly int s_ShellHeightId = Shader.PropertyToID("_ShellHeight");
         private static readonly int s_BodyStockingGroupId = Shader.PropertyToID("_BodyStockingGroup");
         private static readonly int s_BodySheerStrengthId = Shader.PropertyToID("_BodySheerStrength");
@@ -398,14 +400,21 @@ namespace VividRP.Editor
 
             bool isTransparentEyeOverlay = false;
             bool isEyeShadowOverlay = false;
+            int eyePart = -1;
             bool isToonEyeMaterial = material.HasProperty(s_ToonEyePartId);
             if (isToonEyeMaterial)
             {
                 SyncEnumKeywords(material, s_ToonEyePartId, s_EyePartKeywords);
-                int eyePart = Mathf.Clamp(Mathf.RoundToInt(material.GetFloat(s_ToonEyePartId)), 0, s_EyePartKeywords.Length - 1);
+                eyePart = Mathf.Clamp(Mathf.RoundToInt(material.GetFloat(s_ToonEyePartId)), 0, s_EyePartKeywords.Length - 1);
                 isTransparentEyeOverlay = eyePart >= 3; // CorneaBlend (3) or EyeShadow (4)
                 isEyeShadowOverlay = eyePart == 4;
             }
+            bool eyeReceivesStencilBangShadow = isToonEyeMaterial
+                && !isTransparentEyeOverlay
+                && (eyePart == 0 || eyePart == 1) // Iris (0) or Sclera (1)
+                && (!material.HasProperty(s_BangShadowStrengthId) || material.GetFloat(s_BangShadowStrengthId) > 1e-4f);
+            if (isToonEyeMaterial)
+                material.SetShaderPassEnabled(VividToonConstants.FaceShadowShaderTagName, eyeReceivesStencilBangShadow);
 
             int softAlphaMode = material.HasProperty(s_SoftAlphaFringeId)
                 ? Mathf.RoundToInt(material.GetFloat(s_SoftAlphaFringeId))
@@ -472,6 +481,10 @@ namespace VividRP.Editor
                     material.SetFloat(s_DstBlendId, (float)BlendMode.Zero);
                 if (material.HasProperty(s_ZTestId))
                     material.SetFloat(s_ZTestId, (float)CompareFunction.Equal);
+                if (material.HasProperty(s_StencilRefId))
+                    material.SetFloat(s_StencilRefId, eyeReceivesStencilBangShadow
+                        ? VividToonConstants.EyeBangReceiverStencilRef
+                        : VividToonConstants.EyeBrowStencilRef);
                 if (material.HasProperty(s_StencilWriteMaskId))
                     material.SetFloat(s_StencilWriteMaskId, isToonEyeMaterial
                         ? VividToonConstants.ToonEyeStencilWriteMask

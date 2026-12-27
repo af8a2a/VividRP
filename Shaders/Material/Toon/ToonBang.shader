@@ -445,13 +445,13 @@ Shader "VividRP/Material/Toon/ToonBang"
             ZWrite On
             ZTest LEqual
             Cull Front
-            // Avoid drawing bang outlines across exposed Eyes / Sclera / Brows / Lashes (EyeBrowStencilRef = 144).
-            // Ref 176 = 144 (tested under ReadMask 208) | 32 (written to ObjectMotionVector bit under WriteMask 32).
+            // Avoid drawing bang outlines across ALL exposed Eyes / Sclera / Brows / Lashes (Bit 4 = 16, whether 80 or 144).
+            // Ref 48 = 16 (tested under ReadMask 16: fails whenever Bit 4 == 1) | 32 (written to Bit 5 MV under WriteMask 32).
             Stencil
             {
-                ReadMask 208
+                ReadMask 16
                 WriteMask 32
-                Ref 176
+                Ref 48
                 Comp NotEqual
                 Pass Replace
             }
@@ -504,9 +504,9 @@ Shader "VividRP/Material/Toon/ToonBang"
             ColorMask RG
             Stencil
             {
-                ReadMask 208
+                ReadMask 16
                 WriteMask 0
-                Ref 144
+                Ref 16
                 Comp NotEqual
             }
 

@@ -21,6 +21,7 @@ Shader "VividRP/Material/Toon/ToonEye"
         [HideInInspector] _SrcBlend("Src Blend", Float) = 1
         [HideInInspector] _DstBlend("Dst Blend", Float) = 0
         [HideInInspector] _ZTest("ZTest Mode", Float) = 3
+        [HideInInspector] _StencilRef("Stencil Ref", Float) = 144
         [HideInInspector] _StencilWriteMask("Stencil Write Mask", Float) = 208
 
         [Main(BaseInputs, _, on, off)] _BaseInputs("Eye Albedo & Masks", Float) = 1
@@ -350,7 +351,7 @@ Shader "VividRP/Material/Toon/ToonEye"
             Stencil
             {
                 WriteMask [_StencilWriteMask]
-                Ref 144
+                Ref [_StencilRef]
                 Comp Always
                 Pass Replace
             }
@@ -733,6 +734,98 @@ Shader "VividRP/Material/Toon/ToonEye"
 
                     float3 finalColor = VividToonEvaluateLighting(s, TEXTURE2D_ARGS(_RampAtlas, sampler_RampAtlas));
                     return float4(finalColor, 1.0f);
+                }
+            ENDHLSL
+        }
+
+        // Stencil Bang Shadow receiver pass for Sclera (seamless with Face) and optional soft Iris shading.
+        // Executes inside ToonBangProjection after VividCharHairShadow flips Bit6/Bit7 (80 -> 144 while keeping Bit 4).
+        // Uses pure hardware Multiply (Blend DstColor Zero) with ZTest Equal so pre-rendered EyeShadow & EyesPlus
+        // overlays are preserved and naturally attenuated without overwriting or double-exposing.
+        Pass
+        {
+            Name "VividCharFaceShadow"
+            Tags { "LightMode" = "VividCharFaceShadow" }
+
+            Blend DstColor Zero
+            ZWrite Off
+            ZTest Equal
+            Cull [_Cull]
+            Stencil
+            {
+                Ref 144
+                ReadMask 208
+                WriteMask 192
+                Comp Equal
+                Pass Invert
+            }
+
+            HLSLPROGRAM
+                #pragma target 4.5
+                #pragma use_dxc
+                #pragma multi_compile_instancing
+                #pragma shader_feature_local_fragment _ALPHATEST_ON
+                #pragma vertex VertToonEyeBangShadow
+                #pragma fragment FragToonEyeBangShadow
+
+                #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonLighting.hlsl"
+
+                struct ToonEyeShadowAttributes
+                {
+                    float3 positionOS : POSITION;
+                    float2 uv0        : TEXCOORD0;
+                    UNITY_VERTEX_INPUT_INSTANCE_ID
+                };
+
+                struct ToonEyeShadowVaryings
+                {
+                    float4 positionCS : SV_POSITION;
+                    float2 uv0        : TEXCOORD0;
+                    UNITY_VERTEX_INPUT_INSTANCE_ID
+                    UNITY_VERTEX_OUTPUT_STEREO
+                };
+
+                ToonEyeShadowVaryings VertToonEyeBangShadow(ToonEyeShadowAttributes input)
+                {
+                    ToonEyeShadowVaryings o = (ToonEyeShadowVaryings)0;
+                    UNITY_SETUP_INSTANCE_ID(input);
+                    UNITY_TRANSFER_INSTANCE_ID(input, o);
+                    UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+
+                    o.positionCS = TransformWorldToHClip(TransformObjectToWorld(input.positionOS));
+                    o.uv0 = input.uv0 * _BaseMap_ST.xy + _BaseMap_ST.zw;
+                    return o;
+                }
+
+                float4 FragToonEyeBangShadow(ToonEyeShadowVaryings input) : SV_Target
+                {
+                    UNITY_SETUP_INSTANCE_ID(input);
+                    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                    VividToonSetupPerObject();
+
+                #if defined(_ALPHATEST_ON)
+                    float baseAlpha = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv0).a * _BaseColor.a;
+                    clip(baseAlpha - _Cutoff);
+                #else
+                    if (_AlphaClip > 0.5f)
+                    {
+                        float baseAlpha = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv0).a * _BaseColor.a;
+                        clip(baseAlpha - _Cutoff);
+                    }
+                #endif
+
+                    float3 headF, headR, headU;
+                    VividToonGetHeadBasisWS(headF, headR, headU);
+                    float3 mainL, mainLCol;
+                    float unusedShadow;
+                    VividToonGetMainDirectionalLight(mainL, mainLCol, unusedShadow);
+
+                    // Gate by front-facing key light & non-uplight so backlit/shadowed eyes are not double-darkened.
+                    float litGate = smoothstep(-0.20f, 0.35f, dot(headF, mainL));
+                    float uplightFade = smoothstep(-0.30f, -0.05f, dot(mainL, headU));
+                    float shadowWeight = saturate(_BangShadowStrength) * saturate(VividToonGetBangShadowScale()) * litGate * uplightFade;
+                    float3 mulFactor = lerp(1.0f.xxx, saturate(_BangShadowTint.rgb), shadowWeight);
+                    return float4(mulFactor, 1.0f);
                 }
             ENDHLSL
         }

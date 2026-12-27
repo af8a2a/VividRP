@@ -439,7 +439,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
             Stencil
             {
                 Ref 128
-                ReadMask 192
+                ReadMask 208
                 WriteMask 192
                 Comp Equal
                 Pass Invert

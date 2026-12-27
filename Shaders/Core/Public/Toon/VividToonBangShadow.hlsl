@@ -65,13 +65,31 @@ struct VividToonFaceSDFHorizonData
     float  fwdDot;
     float3 lightEffHS;
     float  d0;
+    float  gfl2Lit;
     float  shadowMask;
     float  softness;
+    bool   isDualHemisphere;
 };
+
+// Evaluates one hemisphere of GFL2's period-2.0 wrap-around Face SDF (front A=1 / back-underside A=0).
+float VividToonEvalGFL2Period2SDF(float phase, float sdfA, float sdfB, float softness)
+{
+    float invSoft = rcp(max(softness, 0.004f));
+    float aLo = frac((phase - 0.5f * softness + 4.0f) * 0.5f) * 2.0f;
+    float aHi = frac((phase + 0.5f * softness + 4.0f) * 0.5f) * 2.0f;
+
+    float tLoA = saturate((sdfB - aLo) * invSoft);
+    float tLoB = 1.0f - saturate((2.0f - aLo - sdfA) * invSoft);
+    float rLo = (aLo < 1.0f) ? tLoA : tLoB;
+
+    float tHiA = 1.0f - saturate((aHi - sdfB) * invSoft);
+    return (aHi < 1.0f) ? min(tHiA, rLo) : max(tLoB, rLo);
+}
 
 // Shared horizon Face SDF evaluation used by both Phase 1 (4a-Fix3b) and Phase 2 (3e-NonNeg):
 // computes physical-pole-safe pitch/light terms, wave-uniform smooth midline mirror blend (delta = 0.08),
-// and localized Fix 3b front/back endpoint margins.
+// localized Fix 3b front/back endpoint margins, and optional GFL2 360-degree dual-hemisphere alpha mode
+// (alphaMode > 0.5: A=1 front face, A=0 under-chin & behind-ear wrap-around hemisphere).
 VividToonFaceSDFHorizonData VividToonEvaluateFaceSDFHorizon(
     float2 sdfUV,
     float3 lightDirWS,
@@ -85,6 +103,7 @@ VividToonFaceSDFHorizonData VividToonEvaluateFaceSDFHorizon(
     float maxDownSin,
     bool hasUnflippedSample,
     float4 preSampledUnflipped,
+    float alphaMode,
     TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
 {
     VividToonFaceSDFHorizonData o;
@@ -107,9 +126,42 @@ VividToonFaceSDFHorizonData VividToonEvaluateFaceSDFHorizon(
     float forwardLift = max(cosEff - cosRaw, 0.0f);
     o.lightEffHS = float3(rightDot, o.lu, forwardDot + forwardLift * o.sin2Raw);
 
-    // Smooth midline mirror blend with wave-uniform fast-path (delta = 0.08 avoids 2nd tap for ~95% of light angles).
     // VividRP convention: flipHorizontal <= 0.5 flips UV when rightDot > 0; flipHorizontal > 0.5 flips when rightDot < 0.
     float signedLr = (flipHorizontal > 0.5f) ? -rightDot : rightDot;
+    o.softness = max(softness, 0.004f);
+    o.isDualHemisphere = (alphaMode > 0.5f);
+    o.gfl2Lit = 1.0f;
+
+    if (o.isDualHemisphere)
+    {
+        float4 sampleUnflipped = hasUnflippedSample
+            ? preSampledUnflipped
+            : SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, sdfUV);
+        float4 sampleFlipped = SAMPLE_TEXTURE2D(faceSdfMap, sampler_faceSdfMap, float2(1.0f - sdfUV.x, sdfUV.y));
+
+        // GFL2 convention: A=1 encodes the front-face hemisphere (phase = 0.5*fwd + 1.5),
+        // while A=0 encodes the under-chin / behind-ear neck skirt (phase = 0.5*fwd + 0.5, 180 deg offset).
+        float frontWeight = saturate(sampleUnflipped.a);
+        float rawFrontPhase = 0.5f * o.fwdDot + 1.5f;
+        float rawBackPhase = 0.5f * o.fwdDot + 0.5f;
+        float frontPhase = (signedLr < 0.0f) ? (2.0f - rawFrontPhase) : rawFrontPhase;
+        float backPhase = (signedLr < 0.0f) ? (2.0f - rawBackPhase) : rawBackPhase;
+
+        float frontLit = (frontWeight > 1e-4f)
+            ? VividToonEvalGFL2Period2SDF(frontPhase, sampleFlipped.r, sampleUnflipped.r, o.softness)
+            : 0.0f;
+        float backLit = (frontWeight < 0.9999f)
+            ? VividToonEvalGFL2Period2SDF(backPhase, sampleUnflipped.r, sampleFlipped.r, o.softness)
+            : 0.0f;
+
+        o.gfl2Lit = lerp(backLit, frontLit, frontWeight);
+        o.shadowMask = frontWeight;
+        o.d0 = (o.gfl2Lit - 0.5f) * (2.0f * o.softness);
+        return o;
+    }
+
+    // Legacy / VividRP-baked mode: smooth midline mirror blend with wave-uniform fast-path
+    // (delta = 0.08 avoids 2nd tap for ~95% of light angles).
     const float kMirrorBlendHalfWidth = 0.08f;
 
     float s0Eff;
@@ -138,8 +190,6 @@ VividToonFaceSDFHorizonData VividToonEvaluateFaceSDFHorizon(
         o.shadowMask = sampleUnflipped.a;
     }
 
-    o.softness = max(softness, 0.004f);
-
     // Fix 3b: localized endpoint margin eliminates front/back lighting leaks while keeping
     // mid-azimuth thresholds [~23 deg, ~157 deg] strictly unshifted.
     float tau01 = 1.0f - saturate(o.fwdDot * 0.5f + 0.5f);
@@ -156,7 +206,8 @@ VividToonFaceSDFHorizonData VividToonEvaluateFaceSDFHorizon(
 //   R = Face Shadow SDF (0 dark -> 1 lit, authored for one horizontal side and mirrored automatically)
 //   G = Left-facing Nose/Lip Specular SDF  (1 on left flank -> 0 moving left-to-right, 0 outside)
 //   B = Right-facing Nose/Lip Specular SDF (1 on right flank -> 0 moving right-to-left, 0 outside)
-//   A = Face Shadow Mask (1 = apply Face SDF shadow, 0 = unshadowed; legacy RGB maps default to 1)
+//   A = Alpha Mode 0 (Legacy/Baked): Face Shadow Mask (1 = apply Face SDF shadow, 0 = unshadowed)
+//       Alpha Mode 1 (GFL2 DualHemisphere360): 1 = front hemisphere, 0 = under-chin & behind-ear wrap-around hemisphere
 float VividToonEvaluateFaceSDF(
     float2 sdfUV,
     float3 lightDirWS,
@@ -171,7 +222,8 @@ float VividToonEvaluateFaceSDF(
     bool hasUnflippedSample,
     float4 preSampledUnflipped,
     out float outShadowMask,
-    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap),
+    float alphaMode = 0.0f)
 {
     VividToonFaceSDFHorizonData h = VividToonEvaluateFaceSDFHorizon(
         sdfUV,
@@ -186,10 +238,19 @@ float VividToonEvaluateFaceSDF(
         maxDownSin,
         hasUnflippedSample,
         preSampledUnflipped,
+        alphaMode,
         TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
     outShadowMask = h.shadowMask;
 
     float3 nEllip = VividToonComputeFaceEllipsoidNormalHS(sdfUV, flipHorizontal);
+    if (h.isDualHemisphere)
+    {
+        float poleLit = smoothstep(-h.softness, h.softness, 0.55f * dot(nEllip, h.lightEffHS));
+        // Blend smoothly toward ellipsoid pole only at elevated pitch, preserving exact GFL2 360-deg chin/ear wrap at horizon.
+        float pitchT = saturate(pitchStrength) * saturate(h.sin2Raw * h.shadowMask);
+        return lerp(h.gfl2Lit, poleLit, pitchT);
+    }
+
     float d = h.cos2Raw * (h.d0 + 0.28f * h.lu * nEllip.y) + h.sin2Raw * (0.55f * dot(nEllip, h.lightEffHS));
     float faceLit = smoothstep(-h.softness, h.softness, d);
     return lerp(1.0f, faceLit, saturate(h.shadowMask));
@@ -223,7 +284,8 @@ float VividToonEvaluateFaceSDF(
         false,
         0.0f.xxxx,
         unusedShadowMask,
-        TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
+        TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap),
+        0.0f);
 }
 
 // Evaluates Phase 2 (3e-NonNeg) omnidirectional anime Face SDF shadow using intact _FaceSDFMap + optional
@@ -249,7 +311,8 @@ float VividToonEvaluateFaceSDFOmni(
     float4 omniSample,
     out float3 outBentNormalHS,
     out float outShadowMask,
-    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap))
+    TEXTURE2D_PARAM(faceSdfMap, sampler_faceSdfMap),
+    float alphaMode = 0.0f)
 {
     VividToonFaceSDFHorizonData h = VividToonEvaluateFaceSDFHorizon(
         sdfUV,
@@ -264,6 +327,7 @@ float VividToonEvaluateFaceSDFOmni(
         maxDownSin,
         hasUnflippedSample,
         preSampledUnflipped,
+        alphaMode,
         TEXTURE2D_ARGS(faceSdfMap, sampler_faceSdfMap));
     outShadowMask = h.shadowMask;
 
@@ -274,11 +338,26 @@ float VividToonEvaluateFaceSDFOmni(
 
     float dtPole = (st - 0.78f * max(h.lu, 0.0f)) * 2.0f;
     float dbPole = (sb - 0.78f * max(-h.lu, 0.0f)) * 2.0f;
-    float dBase = h.cos2Raw * h.d0 + h.sin2Raw * ((h.lu >= 0.0f) ? dtPole : dbPole);
     float dVert = ((h.lu >= 0.0f) ? (st - 0.78f * h.lu) : (sb + 0.78f * h.lu)) * 1.6f;
     float wFront = (h.horizLenSq > 1e-5f) ? smoothstep(0.55f, 0.98f, h.fwdDot) : 1.0f;
     float wMid = 4.0f * h.cos2Raw * h.sin2Raw;
     float dMid = lerp(0.55f * dot(nBentHS, h.lightEffHS), dVert, wFront);
+
+    if (h.isDualHemisphere)
+    {
+        // In GFL2 360-deg Dual-Hemisphere mode, gfl2Lit already handles the full 360-deg chin/ear
+        // transition without forcing A=0 to 1.0. Blend Omni vertical pitch response smoothly in lit
+        // space scaled by pitchStrength & elevation^2 so overhead/nadir lighting remains C1-continuous
+        // while keeping mid-elevation jawline transitions clean without hard black ring cuts.
+        float poleLit = smoothstep(-h.softness, h.softness, (h.lu >= 0.0f) ? dtPole : dbPole);
+        float midLit = smoothstep(-h.softness, h.softness, dMid);
+        float baseLit = h.cos2Raw * h.gfl2Lit + h.sin2Raw * poleLit;
+        float omniLit = lerp(baseLit, midLit, 0.40f * wMid);
+        float pitchBlend = saturate(pitchStrength) * saturate(h.sin2Raw * 1.8f);
+        return lerp(h.gfl2Lit, omniLit, pitchBlend);
+    }
+
+    float dBase = h.cos2Raw * h.d0 + h.sin2Raw * ((h.lu >= 0.0f) ? dtPole : dbPole);
     float d = lerp(dBase, dMid, 0.40f * wMid);
     float faceLit = smoothstep(-h.softness, h.softness, d);
     return lerp(1.0f, faceLit, saturate(h.shadowMask));

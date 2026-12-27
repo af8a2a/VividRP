@@ -9,7 +9,7 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividProbeVolume.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
-#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapAddressing.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapWorldSample.hlsl"
 
 // Unified VSM One-Pass Local Light Shadow Mask (4-bit x 32 lights/pixel, bound by ToonCharacterForwardPass).
 Texture2D<uint4> _VSMLocalShadowMaskBits;
@@ -65,6 +65,7 @@ struct VividToonSurfaceData
     float3 customShadowTint;        // Optional secondary tint (e.g. BangShadow color) blended by customShadowTintWeight
     float  customShadowTintWeight;
     float  envShadowWeight;         // Weight of _DirectionalShadowTexture on this material
+    float  dirShadowLightOffset;    // >= 0: GFL2-style world-space offset (m) along mainLightDirWS for directional VSM (skips near hat/hair self-shadows)
 
     // Custom specular / Rim / Emission
     float3 directSpecular;          // Additional bespoke specular response (Hair AngelRing / Eye Caustic / MatCap)
@@ -123,6 +124,7 @@ VividToonSurfaceData VividCreateDefaultToonSurfaceData()
     s.customShadowTint = float3(0.62f, 0.56f, 0.66f);
     s.customShadowTintWeight = 0.0f;
     s.envShadowWeight = 1.0f;
+    s.dirShadowLightOffset = 0.0f;
     s.directSpecShadowWeight = 0.0f;
     s.contactShadow = 1.0f;
     s.rimColor = 1.0f.xxx;
@@ -352,6 +354,230 @@ float VividToonSampleFilteredDirShadow(float2 screenUV, float centerLinearZ, flo
     return saturate(shadowSum * rcp(max(weightSum, 1e-4f)));
 }
 
+// GFL2-style world-space directional VSM lookup shifted along the VSM directional light axis
+// (e.g. +0.10 m on Face/HairBangs). Cleanly bypasses close-range occluders (5-7 cm hat brims & hair slivers)
+// while preserving >10 cm real scene shadows (walls, pillars, doorways) across all clipmap levels via a
+// level-invariant 2-texel depth bias (~2.5e-7) and an 8-tap light-plane Vogel-disk PCF.
+float VividToonSampleOffsetDirShadowVSM(
+    float3 positionWS,
+    float3 mainLightDirWS,
+    uint2 pixelCoord,
+    float lightOffsetMeters,
+    out bool outValid)
+{
+    outValid = false;
+    if (_VSMWorldSampleEnabled == 0 || _VSMWorldProjectionCount <= 0 || _VSMWorldVirtualResolution <= 0)
+        return 1.0f;
+
+    VividVSMProjection baseProj = _VSMProjections[0];
+    if (!VividVSMProjectionIsDirectional(baseProj))
+        return 1.0f;
+
+    // Shift strictly along the VSM directional light axis so uvz.xy stays locked to the pixel's marked
+    // VSM page and 8x8 receiver-mask cell while advancing uvz.z toward the light by lightOffsetMeters.
+    float3 vsmLightVec = baseProj.lightDirectionAndSpot.xyz;
+    float vsmLightLenSq = dot(vsmLightVec, vsmLightVec);
+    float3 offsetDirWS = (vsmLightLenSq > 1e-6f)
+        ? (vsmLightVec * rsqrt(vsmLightLenSq))
+        : SafeNormalize(mainLightDirWS);
+    float3 offsetPosWS = positionWS + offsetDirWS * lightOffsetMeters;
+
+    uint pageSize = (uint)max(_VSMWorldPageSize, 1);
+    uint pagesPerAxis = (uint)max(_VSMWorldPagesPerAxis, 1);
+    uint pagesPerLevel = pagesPerAxis * pagesPerAxis;
+    uint resolution = (uint)max(_VSMWorldVirtualResolution, 1);
+    uint physPagesPerRow = (uint)max(_VSMWorldPhysicalPagesPerRow, 0);
+
+    int startLevel = VividVSMComputeWorldStartLevel(offsetPosWS, 0.0f);
+    int lastLevel = _VSMWorldProjectionCount - 1;
+
+    bool resolved = false;
+    int hitLevel = -1;
+    uint2 hitVPage = 0u.xx;
+    uint2 hitPhysOrigin = 0u.xx;
+    uint2 hitReceiverMask = 0xFFFFFFFFu.xx;
+    bool hitUseReceiverMask = false;
+    float hitDepthBias = 2.5e-7f;
+    float3 uvzCenter = 0.0f.xxx;
+    float invWCenter = 1.0f;
+    float tap0 = 1.0f;
+    VividVSMProjection hitProj = baseProj;
+
+    [loop]
+    for (int level = startLevel; level <= lastLevel; level++)
+    {
+        VividVSMProjection proj = _VSMProjections[level];
+        // Stop before local spot/point VSM projections appended after directional clipmaps.
+        if (!VividVSMProjectionIsDirectional(proj))
+            break;
+
+        float4 p = mul(proj.worldToShadow, float4(offsetPosWS, 1.0f));
+        float invW = rcp(max(abs(p.w), 1e-6f));
+        float3 uvz = p.xyz * invW;
+        if (any(uvz.xy < 0.0f) || any(uvz.xy >= 1.0f) || uvz.z <= 0.0f || uvz.z >= 1.0f)
+            continue;
+
+        uint2 vTexel = min((uint2)(uvz.xy * (float)resolution), resolution - 1u);
+        uint2 vPage = vTexel / pageSize;
+        uint pageIdx = (uint)level * pagesPerLevel + vPage.y * pagesPerAxis + vPage.x;
+        uint entry = _VSMWorldPageTable[pageIdx];
+
+        if ((entry & VIVID_VSM_PAGE_TABLE_VALID) == 0u)
+            break;
+
+        if (!VividVSMPageTableIsNative(entry))
+        {
+            uint lodOffset = VividVSMPageTableLOD(entry);
+            level += max((int)lodOffset, 1) - 1;
+            continue;
+        }
+
+        uint2 texelInPage = vTexel % pageSize;
+        uint2 physOrigin = VividVSMPageTableAddress(entry) * pageSize;
+        uint storedDepthBits = _VSMWorldPhysicalPagePool.Load(int4(physOrigin + texelInPage, VIVID_VSM_FINAL_DEPTH_SLICE, 0));
+        bool useReceiverMask = (proj.meta.y & VIVID_VSM_PROJ_FLAG_USE_RECEIVER_MASK) != 0u;
+        uint2 receiverMask = 0xFFFFFFFFu.xx;
+
+        if (storedDepthBits == 0u && useReceiverMask)
+        {
+            if (physPagesPerRow > 0u)
+            {
+                uint slot = VividVSMPageTableSlot(entry, physPagesPerRow);
+                receiverMask = _VSMWorldPhysicalReceiverMasks[slot];
+                if (!VividVSMReceiverMaskTexel(receiverMask, texelInPage, pageSize))
+                    continue;
+            }
+            else
+            {
+                continue;
+            }
+        }
+        else if (useReceiverMask && physPagesPerRow > 0u)
+        {
+            uint slot = VividVSMPageTableSlot(entry, physPagesPerRow);
+            receiverMask = _VSMWorldPhysicalReceiverMasks[slot];
+        }
+
+        // Level-invariant ~2-texel depth bias (~2.5e-7 = 4 float32 ULPs at 0.5) so coarser clipmaps
+        // never inflate bias into meters and swallow real >10 cm walls/pillars.
+        float worldTexelSize = max(proj.parameters.x, 1e-4f);
+        float zScale = length(proj.worldToShadow[2].xyz);
+        float levelDepthBias = max(worldTexelSize * zScale * 2.0f, 2.5e-7f);
+
+        resolved = true;
+        hitLevel = level;
+        hitVPage = vPage;
+        hitPhysOrigin = physOrigin;
+        hitReceiverMask = receiverMask;
+        hitUseReceiverMask = useReceiverMask;
+        hitDepthBias = levelDepthBias;
+        hitProj = proj;
+        uvzCenter = uvz;
+        invWCenter = invW;
+        uint receiverDepthBits = asuint(saturate(uvz.z + levelDepthBias));
+        tap0 = (storedDepthBits == 0u || receiverDepthBits >= storedDepthBits) ? 1.0f : 0.0f;
+        break;
+    }
+
+    if (!resolved || hitLevel < 0)
+        return 1.0f;
+
+    outValid = true;
+    float worldTexelSize = max(hitProj.parameters.x, 1e-4f);
+    float filterRadius = max(worldTexelSize * 4.5f, 0.012f);
+
+    float3 upRef = (abs(offsetDirWS.y) < 0.92f) ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+    float3 lightT = SafeNormalize(cross(upRef, offsetDirWS));
+    float3 lightB = cross(offsetDirWS, lightT);
+
+    float baseAngle = frac(52.9829189f * frac(dot((float2)pixelCoord, float2(0.06711056f, 0.00583715f)))) * (2.0f * PI);
+    float3 dUvzT = mul((float3x3)hitProj.worldToShadow, lightT) * invWCenter;
+    float3 dUvzB = mul((float3x3)hitProj.worldToShadow, lightB) * invWCenter;
+
+    float sumVis = tap0;
+    [unroll]
+    for (int s = 1; s < 8; s++)
+    {
+        float r = sqrt(((float)s + 0.5f) * 0.125f) * filterRadius;
+        float ang = baseAngle + (float)s * 2.3999632f;
+        float sa, ca;
+        sincos(ang, sa, ca);
+        float3 uvz = uvzCenter + dUvzT * (ca * r) + dUvzB * (sa * r);
+
+        float tapVis = tap0;
+        if (all(uvz.xy >= 0.0f) && all(uvz.xy < 1.0f) && uvz.z > 0.0f && uvz.z < 1.0f)
+        {
+            uint2 vTexel = min((uint2)(uvz.xy * (float)resolution), resolution - 1u);
+            uint2 vPage = vTexel / pageSize;
+            uint2 texelInPage = vTexel % pageSize;
+            if (all(vPage == hitVPage))
+            {
+                uint storedDepthBits = _VSMWorldPhysicalPagePool.Load(int4(hitPhysOrigin + texelInPage, VIVID_VSM_FINAL_DEPTH_SLICE, 0));
+                if (storedDepthBits != 0u)
+                {
+                    uint receiverDepthBits = asuint(saturate(uvz.z + hitDepthBias));
+                    tapVis = receiverDepthBits >= storedDepthBits ? 1.0f : 0.0f;
+                }
+                else if (!hitUseReceiverMask || VividVSMReceiverMaskTexel(hitReceiverMask, texelInPage, pageSize))
+                {
+                    tapVis = 1.0f;
+                }
+            }
+            else
+            {
+                uint pageIdx = (uint)hitLevel * pagesPerLevel + vPage.y * pagesPerAxis + vPage.x;
+                uint entry = _VSMWorldPageTable[pageIdx];
+                if (VividVSMPageTableIsNative(entry))
+                {
+                    uint2 physTexel = VividVSMPageTableAddress(entry) * pageSize + texelInPage;
+                    uint storedDepthBits = _VSMWorldPhysicalPagePool.Load(int4(physTexel, VIVID_VSM_FINAL_DEPTH_SLICE, 0));
+                    if (storedDepthBits != 0u)
+                    {
+                        uint receiverDepthBits = asuint(saturate(uvz.z + hitDepthBias));
+                        tapVis = receiverDepthBits >= storedDepthBits ? 1.0f : 0.0f;
+                    }
+                    else if (!hitUseReceiverMask
+                        || (physPagesPerRow > 0u
+                            && VividVSMReceiverMaskTexel(
+                                _VSMWorldPhysicalReceiverMasks[VividVSMPageTableSlot(entry, physPagesPerRow)],
+                                texelInPage,
+                                pageSize)))
+                    {
+                        tapVis = 1.0f;
+                    }
+                }
+            }
+        }
+        sumVis += tapVis;
+    }
+
+    return sumVis * 0.125f;
+}
+
+float VividToonSampleDirectionalShadow(
+    float2 screenUV,
+    float centerLinearZ,
+    float3 positionWS,
+    float3 mainLightDirWS,
+    uint2 pixelCoord,
+    float envShadowWeight,
+    float dirShadowLightOffset)
+{
+    if (envShadowWeight <= 1e-4f)
+        return 1.0f;
+
+    if (dirShadowLightOffset > 1e-4f)
+    {
+        bool vsmValid = false;
+        float vsmVis = VividToonSampleOffsetDirShadowVSM(
+            positionWS, mainLightDirWS, pixelCoord, dirShadowLightOffset, vsmValid);
+        if (vsmValid)
+            return vsmVis;
+    }
+
+    return VividToonSampleFilteredDirShadow(screenUV, centerLinearZ, envShadowWeight);
+}
+
 struct VividToonLocalShadowContext
 {
     bool  active;
@@ -576,8 +802,6 @@ float3 VividToonEvaluateLighting(
     float globalRimScale = _ToonGlobalParams0.w;
     float maxLocalLum = _ToonGlobalParams1.w;
 
-    float sceneDirShadow = VividToonSampleFilteredDirShadow(s.screenUV, max(s.linearEyeZ, 1e-4f), s.envShadowWeight);
-
     // 1. Main Directional Light + Secondary Directional Lights
     float3 mainLightDirWS = float3(0.35f, 0.80f, 0.48f);
     float3 mainLightColor = 0.0f.xxx;
@@ -613,6 +837,15 @@ float3 VividToonEvaluateLighting(
             }
         }
     }
+
+    float sceneDirShadow = VividToonSampleDirectionalShadow(
+        s.screenUV,
+        max(s.linearEyeZ, 1e-4f),
+        s.positionWS,
+        mainLightDirWS,
+        s.pixelCoord,
+        s.envShadowWeight,
+        s.dirShadowLightOffset);
 
     float smoothNdotL = dot(N, mainLightDirWS);
 

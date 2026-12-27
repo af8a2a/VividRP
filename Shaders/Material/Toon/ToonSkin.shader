@@ -55,6 +55,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
         [SubToggle(FaceSDFAndBangShadow, _)] _UseFaceSDF("Enable Face SDF Shadow", Float) = 1
         [SubToggle(FaceSDFAndBangShadow, _)] _FaceSDFUseUV1("Sample Face SDF With UV1", Float) = 0
         [SubToggle(FaceSDFAndBangShadow, _)] _FaceSDFFlipX("Flip Face SDF Left/Right", Float) = 0
+        [SubEnum(FaceSDFAndBangShadow, UnshadowedMask, 0, GFL2DualHemisphere360, 1)] _FaceSDFAlphaMode("Face SDF Alpha Mode", Float) = 0
         [Sub(FaceSDFAndBangShadow)] _FaceSDFSoftness("Face SDF Softness", Range(0.005, 0.25)) = 0.045
         [Sub(FaceSDFAndBangShadow)] _FaceSDFPitchStrength("Omnidirectional Pitch Strength", Range(0.0, 1.0)) = 1.0
         [Sub(FaceSDFAndBangShadow)] _FaceSDFMaxUpSin("Pitch Soft-Knee Max Up Sin", Range(0.15, 1.0)) = 1.0
@@ -101,6 +102,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
         [Sub(ToonShading)] [ShowIf(_ToonSkinMode, Less, 2)] _LipSpecularIntensity("Lip / Skin Highlight Intensity", Range(0.0, 2.0)) = 0.0
         [Sub(ToonShading)] [ShowIf(_ToonSkinMode, Less, 2)] _LipSpecularPower("Lip / Skin Highlight Power", Range(8.0, 128.0)) = 42.0
         [Sub(ToonShading)] _EnvShadowWeight("Scene Shadow Weight (Low for Face)", Range(0.0, 1.0)) = 0.25
+        [Sub(ToonShading)] _DirShadowLightOffset("Shadow Light-Dir Offset (m, GFL2=0.10)", Range(0.0, 0.35)) = 0.0
         [Sub(ToonShading)] _AmbientWeight("Sky Ambient Weight", Range(0.0, 1.5)) = 0.80
         [Sub(ToonShading)] _MinAmbientFloor("Min Ambient Floor", Range(0.0, 0.5)) = 0.06
         [Sub(ToonShading)] _FogWeight("Environment Fog Weight", Range(0.0, 1.0)) = 1.0
@@ -199,6 +201,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
                 float _UseFaceSDF;
                 float _FaceSDFUseUV1;
                 float _FaceSDFFlipX;
+                float _FaceSDFAlphaMode;
                 float _FaceSDFSoftness;
                 float _FaceSDFPitchStrength;
                 float _FaceSDFMaxUpSin;
@@ -242,6 +245,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
                 float _LipSpecularIntensity;
                 float _LipSpecularPower;
                 float _EnvShadowWeight;
+                float _DirShadowLightOffset;
                 float _AmbientWeight;
                 float _MinAmbientFloor;
                 float _FogWeight;

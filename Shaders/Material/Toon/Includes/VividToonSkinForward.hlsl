@@ -225,7 +225,7 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
     bool needFaceNose = (_UseFaceNoseLine > 0.5f && (_NoseLineStrength > 1e-4f || _NoseSideShadowStrength > 1e-4f));
     bool needFaceDiffuseNormal = (useFaceSdf && _FaceLocalLightEllipsoidBlend > 1e-4f);
     // Hoist a single unflipped _FaceSDFMap sample shared across Face SDF, G/B Specular, Nose-Flank Shadow, and diffuse proxy mask.
-    bool hasUnflippedSdf = needFaceSpec || (needFaceNose && _NoseSideShadowStrength > 1e-4f) || needFaceDiffuseNormal;
+    bool hasUnflippedSdf = needFaceSpec || (needFaceNose && _NoseSideShadowStrength > 1e-4f) || needFaceDiffuseNormal || (useFaceSdf && _FaceSDFAlphaMode > 0.5f);
     float4 sdfSampleUnflipped = float4(1.0f, 0.0f, 0.0f, 1.0f);
     if (hasUnflippedSdf)
         sdfSampleUnflipped = SAMPLE_TEXTURE2D(_FaceSDFMap, sampler_FaceSDFMap, sdfUV);
@@ -268,7 +268,8 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
             omniSample,
             omniBentNormalHS,
             evalShadowMask,
-            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap),
+            _FaceSDFAlphaMode);
 #else
         faceLit = VividToonEvaluateFaceSDF(
             sdfUV,
@@ -284,7 +285,8 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
             hasUnflippedSdf,
             sdfSampleUnflipped,
             evalShadowMask,
-            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap));
+            TEXTURE2D_ARGS(_FaceSDFMap, sampler_FaceSDFMap),
+            _FaceSDFAlphaMode);
 #endif
         if (!hasUnflippedSdf)
             faceMask = saturate(evalShadowMask);
@@ -464,6 +466,7 @@ float4 FragToonSkin(ToonSkinVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FA
     s.indirectChromaPreserve = _IndirectChromaPreserve;
     s.rampSoftness = _RampSoftness;
     s.envShadowWeight = _EnvShadowWeight;
+    s.dirShadowLightOffset = _DirShadowLightOffset;
     s.rimIntensity = _RimIntensity * skinMask.a;
     s.minAmbientFloor = _MinAmbientFloor;
     s.ambientWeight = _AmbientWeight;

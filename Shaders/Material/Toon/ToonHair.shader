@@ -30,6 +30,7 @@ Shader "VividRP/Material/Toon/ToonHair"
         [Sub(ToonShading)] _RampOffset("Terminator Offset", Range(-0.5, 0.5)) = 0.0
         [Sub(ToonShading)] _RampSoftness("Terminator Softness", Range(0.004, 0.5)) = 0.07
         [Sub(ToonShading)] _EnvShadowWeight("Scene Shadow Weight", Range(0.0, 1.0)) = 0.80
+        [Sub(ToonShading)] _DirShadowLightOffset("Shadow Light-Dir Offset (m, GFL2=0.10)", Range(0.0, 0.35)) = 0.0
         [Sub(ToonShading)] _HairSphereCenterOS("Diffuse Sphere Center (OS)", Vector) = (0.0, 1.0, 0.0, 0.0)
         [Sub(ToonShading)] _HairSphereNormalBlend("Diffuse Sphere Normal Blend", Range(0.0, 1.0)) = 0.0
         [Sub(ToonShading)] _HairContactShadowStrength("Hair Lock Contact Shadow", Range(0.0, 1.0)) = 0.50
@@ -155,6 +156,7 @@ Shader "VividRP/Material/Toon/ToonHair"
                 float _RampOffset;
                 float _RampSoftness;
                 float _EnvShadowWeight;
+                float _DirShadowLightOffset;
                 float4 _HairSphereCenterOS;
                 float _HairSphereNormalBlend;
                 float _HairContactShadowStrength;

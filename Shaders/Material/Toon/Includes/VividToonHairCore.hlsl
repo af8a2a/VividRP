@@ -460,6 +460,7 @@ float4 FragToonHair(VividToonHairVaryings input, FRONT_FACE_TYPE frontFace : FRO
     s.rampOffset = _RampOffset + (rmoAO - 1.0f) * 0.20f + (hairMask.g - 0.5f) * 0.35f + (input.color.b - 1.0f) * 0.28f;
     s.rampSoftness = _RampSoftness;
     s.envShadowWeight = _EnvShadowWeight;
+    s.dirShadowLightOffset = _DirShadowLightOffset;
     s.contactShadow = hairContactShadow;
     s.directSpecular = directSpec;
     s.directSpecShadowWeight = _HairSpecShadowSuppress;

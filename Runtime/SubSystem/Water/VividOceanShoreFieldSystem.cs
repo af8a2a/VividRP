@@ -8,7 +8,7 @@ namespace VividRP.Runtime
 {
     /// <summary>
     /// Zero-GC World-Space Coastal Height &amp; 2D Jump Flooding Algorithm (JFA) Shore Distance Field System.
-    /// Captures a cached camera-centered 256 m x 256 m top-down orthographic heightmap of all opaque scene geometry
+    /// Captures a cached camera-centered 256 m x 256 m top-down orthographic heightmap of solid scene geometry
     /// (MeshRenderers, Terrains, rocks, piers) and runs a 9-step 2D JFA compute pipeline to produce a bilinear
     /// <c>RGBA16F</c> world-space shore field:
     /// <list type="bullet">
@@ -71,7 +71,6 @@ namespace VividRP.Runtime
         private static readonly int ShoreTerrainInvSizeZAndFlagsId = Shader.PropertyToID("_ShoreTerrainInvSizeZAndFlags");
 
         private const int TerrainHeightCapturePassIndex = 3;
-        private const int TerrainWaterlineSlicePassIndex = 4;
 
         private static readonly ProfilingSampler s_CaptureSampler = new("Ocean.ShoreFieldCaptureAndJFA");
         private static readonly ProfilingSampler s_MoistureSampler = new("Ocean.SandMoisture");
@@ -741,7 +740,7 @@ namespace VividRP.Runtime
 #if UNITY_EDITOR
             // An async placeholder writes zero height. Caching that draw would turn
             // the whole bay into shoreline until the capture window moves.
-            int capturePassCount = Mathf.Min(s_HeightCaptureMaterial.passCount, 5);
+            int capturePassCount = Mathf.Min(s_HeightCaptureMaterial.passCount, TerrainHeightCapturePassIndex + 1);
             for (int pass = 0; pass < capturePassCount; pass++)
             {
                 if (!UnityEditor.ShaderUtil.IsPassCompiled(s_HeightCaptureMaterial, pass))
@@ -789,7 +788,11 @@ namespace VividRP.Runtime
             for (int i = 1; i < s_CaptureShaderTags.Length; i++)
                 drawingSettings.SetShaderPassName(i, s_CaptureShaderTags[i]);
 
-            var filteringSettings = new FilteringSettings(RenderQueueRange.opaque, activeCamera.cullingMask);
+            // The override material has no source alpha mask. Rasterizing cutout
+            // cards as solid surfaces would replace the beach with the canopy.
+            var solidQueues = RenderQueueRange.opaque;
+            solidQueues.upperBound = (int)RenderQueue.AlphaTest - 1;
+            var filteringSettings = new FilteringSettings(solidQueues, activeCamera.cullingMask);
             var rlParams = new RendererListParams(cullResults, drawingSettings, filteringSettings);
             RendererList rendererList = context.CreateRendererList(ref rlParams);
             // A renderer list is single-use, but both draws share the same cull.
@@ -852,7 +855,7 @@ namespace VividRP.Runtime
                 cmd.SetRenderTarget(s_HeightRT, depthId);
                 cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                 cmd.DrawRendererList(rendererList);
-                DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, HalfSizeMeters, TerrainHeightCapturePassIndex);
+                DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, HalfSizeMeters);
 
                 // Reuse the culled geometry and depth scratch at 12.5 cm per cell.
                 // Leave the height map used by FFT attenuation and coastal foam intact.
@@ -863,7 +866,7 @@ namespace VividRP.Runtime
                     cmd.SetRenderTarget(s_RockBed.nameID, depthId);
                     cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                     cmd.DrawRendererList(bedList);
-                    DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, rockHalfExtent, TerrainHeightCapturePassIndex);
+                    DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, rockHalfExtent);
                     cmd.SetGlobalVector(ShoreCaptureBoundsId, new Vector4(centerX, centerZ, 1.0f / HalfSizeMeters, topY));
                 }
 
@@ -881,7 +884,10 @@ namespace VividRP.Runtime
                     cmd.SetRenderTarget(pongId, depthId);
                     cmd.ClearRenderTarget(true, true, new Color(-100.0f, 0.0f, 0.0f, 1.0f));
                     cmd.DrawRendererList(waterlineList);
-                    DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, HalfSizeMeters, TerrainWaterlineSlicePassIndex);
+                    // Terrain is the floor even where a neighbouring rock underside
+                    // intersects it. Keep that height for the air-gap test in
+                    // CleanSuspendedOverhangsCS instead of leaving a deep void.
+                    DrawActiveTerrainsToShoreCapture(cmd, activeCamera, centerX, centerZ, HalfSizeMeters);
 
                     cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreHeightTexRWId, s_HeightRT);
                     cmd.SetComputeTextureParam(s_JfaCompute, s_CleanOverhangsKernel, ShoreUndersideTexId, pingId);
@@ -951,10 +957,9 @@ namespace VividRP.Runtime
             Camera activeCamera,
             float centerX,
             float centerZ,
-            float halfSize,
-            int passIndex)
+            float halfSize)
         {
-            if (s_HeightCaptureMaterial == null || passIndex < 0 || passIndex >= s_HeightCaptureMaterial.passCount)
+            if (s_HeightCaptureMaterial == null || TerrainHeightCapturePassIndex >= s_HeightCaptureMaterial.passCount)
                 return;
 
             s_TerrainCaptureProperties ??= new MaterialPropertyBlock();
@@ -1014,7 +1019,6 @@ namespace VividRP.Runtime
 
                 DrawSingleTerrainToShoreCapture(
                     cmd,
-                    passIndex,
                     heightTex,
                     holesTex,
                     origin,
@@ -1047,7 +1051,6 @@ namespace VividRP.Runtime
 
                 DrawSingleTerrainToShoreCapture(
                     cmd,
-                    passIndex,
                     td.heightmapTexture,
                     td.holesTexture,
                     terrain.transform.position,
@@ -1064,7 +1067,6 @@ namespace VividRP.Runtime
 
         private static void DrawSingleTerrainToShoreCapture(
             CommandBuffer cmd,
-            int passIndex,
             Texture heightTex,
             Texture holesTex,
             Vector3 origin,
@@ -1107,7 +1109,7 @@ namespace VividRP.Runtime
             cmd.DrawProcedural(
                 Matrix4x4.identity,
                 s_HeightCaptureMaterial,
-                passIndex,
+                TerrainHeightCapturePassIndex,
                 MeshTopology.Triangles,
                 3,
                 1,

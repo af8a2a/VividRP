@@ -1331,8 +1331,11 @@ Shader "VividRP/Material/Water/Ocean"
             }
 
             #if defined(VIVID_OCEAN_SHORE_FIELD)
-            // A per-triangle grade makes the drawdown time jump at terrain edges.
-            // Measure downhill slope across a metre of the signed bed instead.
+            // Use the same upper grade for the visible wash and the pore history.
+            static const float kMaxBeachSlopeSq = 0.70f * 0.70f;
+
+            // Measure downhill slope across a metre of the signed bed. Both foam
+            // coverage and drawdown time need to vary continuously across the mesh.
             float2 OceanSwashSlope(float2 uv, float bedY, float2 localSlope)
             {
                 const float radius = 0.50f;
@@ -1439,8 +1442,10 @@ Shader "VividRP/Material/Water/Ocean"
                     return wash;
                 float3 n = cross(dx, dy);
                 float slopeSq = dot(n.xz, n.xz) / max(n.y * n.y, 1e-12f);
+                // Only reject walls here. Classify sloping sand after filtering.
+                if (slopeSq >= 1.0f)
+                    return wash;
                 float beach = (1.0f - rockReceiver) * (1.0f - roller.reefContact.x)
-                    * (1.0f - smoothstep(0.13f, 0.25f, slopeSq))
                     * (1.0f - smoothstep(0.39f, 0.62f, abs(h + trueDepth)))
                     * smoothstep(-0.30f, -0.09f, exposed) * (1.0f - smoothstep(50.0f, 95.0f, camDist))
                     * saturate(_ShoreFoamLifecycle);
@@ -1450,22 +1455,24 @@ Shader "VividRP/Material/Water/Ocean"
                 float footprintSq = max(dot(dx.xz, dx.xz), dot(dy.xz, dy.xz));
                 wash.grainWeight = 1.0f - smoothstep(0.025f * 0.025f, 0.065f * 0.065f, footprintSq);
 
-                // The rolling field wraps in world XZ. Sample it even at low tide,
-                // before the current breaker's age or supply can reject the wash.
                 float2 uv = (bed.xz - _VividOceanShoreFieldParams.xy) * _VividOceanShoreFieldParams.z;
-                if (beach > 1e-3f && all(uv > 0.02f) && all(uv < 0.98f))
+                bool onBed = all(uv > 0.02f) && all(uv < 0.98f);
+                if (beach > 1e-3f && onBed)
                 {
                     wash.bedSlope = OceanSwashSlope(uv, bed.y, wash.bedSlope);
                     slopeSq = dot(wash.bedSlope, wash.bedSlope);
-                    if (!contactOnly && _SandDryHalfLife > 0.0f)
-                        wash.moisture = beach * max(0.0f, _VividOceanSandMoisture.SampleLevel(sampler_LinearRepeat,
-                            bed.xz * _VividOceanShoreFieldParams.z, 0.0f));
                 }
+                beach *= 1.0f - smoothstep(0.24f, kMaxBeachSlopeSq, slopeSq);
+                if (beach <= 1e-3f)
+                    return wash;
 
                 // Sample before testing this breaker's age, including during a dry trough.
                 // The history update must only see fresh bubbles, never its own output.
-                if (!contactOnly && beach > 1e-3f)
+                if (!contactOnly)
                 {
+                    if (onBed && _SandDryHalfLife > 0.0f)
+                        wash.moisture = beach * max(0.0f, _VividOceanSandMoisture.SampleLevel(sampler_LinearRepeat,
+                            bed.xz * _VividOceanShoreFieldParams.z, 0.0f));
                     wash.foam = beach * OceanHistoryBubbles(bed.xz, dx.xz, dy.xz, wash.bedSlope, true,
                         OceanFilmPhase(roller), wash.bubbles);
                     wash.bubbles.opacity *= beach;
@@ -2198,6 +2205,7 @@ Shader "VividRP/Material/Water/Ocean"
                 float shelfWater = 0.0f;
                 float2 bedFacing = -windDir;
                 float bedGrade = 0.0f;
+                float sandSupport = 0.0f;
                 bool hasShoreSample = false;
                 #if defined(VIVID_OCEAN_SHORE_FIELD)
                 {
@@ -2246,6 +2254,13 @@ Shader "VividRP/Material/Water/Ocean"
                     shelf = OceanRockReceiver(sfUV, sfDepthRock);
                     bedGrade = length(downhill);
                     bedFacing = OceanShelfFacing(downhill, sfNormalRock);
+                    // Wind ripples belong to the shading normal. They must not
+                    // raise the splash line like a wall. Keep exposed rocks above
+                    // the captured bed and offshore shelves on the rock path.
+                    float3 bedN = cross(dRockWS_dx, dRockWS_dy);
+                    float gradeSq = dot(bedN.xz, bedN.xz) / max(bedN.y * bedN.y, 1e-12f);
+                    sandSupport = (1.0f - shelf) * (1.0f - smoothstep(0.42f, 0.90f, gradeSq))
+                        * (1.0f - smoothstep(0.045f, 0.16f, rockWS.y - gH0));
                     // Only the upper surface owns the 2D film. Do not project it up a cliff.
                     [branch]
                     if (shelf > 0.0f)
@@ -2321,9 +2336,9 @@ Shader "VividRP/Material/Water/Ocean"
                 // Small variations in the normal map must not turn a level shelf
                 // into a windward wall. Use one facing for run-up and drainage.
                 float rockHorizLen = length(macroN.xz);
-                float surfaceSteepness = smoothstep(0.15f, 0.62f, rockHorizLen);
+                float surfaceSteepness = smoothstep(0.15f, 0.62f, rockHorizLen) * (1.0f - sandSupport);
                 float2 faceDir = macroN.xz * rcp(max(rockHorizLen, 1e-4f));
-                float wallWeight = smoothstep(0.36f, 0.82f, rockHorizLen);
+                float wallWeight = smoothstep(0.36f, 0.82f, rockHorizLen) * (1.0f - sandSupport);
                 float2 rockOutwardXZ = OceanBlendFacing(bedFacing, faceDir, wallWeight);
                 float cosHit = dot(-rockOutwardXZ, windDir);
                 // Keep flat horizontal surfaces neutral (no phantom windward cliff-splash boost on flat decks/ledges)
@@ -4685,7 +4700,7 @@ Shader "VividRP/Material/Water/Ocean"
                 float4 field = _VividOceanShoreFieldMap.SampleLevel(sampler_PointClamp, uv, 0.0f);
                 float rockWeight = OceanRockReceiver(uv, field.y);
                 bool shelf = rockWeight > 0.5f;
-                if (shelf ? _RockCrashWashIntensity <= 1e-3f : (_SandDryHalfLife <= 0.0f || dot(gradient, gradient) > 0.25f))
+                if (shelf ? _RockCrashWashIntensity <= 1e-3f : (_SandDryHalfLife <= 0.0f || dot(gradient, gradient) > kMaxBeachSlopeSq))
                     return float4(0, 0, 0, 1);
 
                 float dt = _OceanSandUpdate.w;

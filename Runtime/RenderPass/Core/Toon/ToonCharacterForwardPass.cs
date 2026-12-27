@@ -20,6 +20,7 @@ namespace VividRP.Runtime.RenderPass.Core
     [FrameResourceSlot(FrameResourceSlots.ClusteredDecalGridName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenDiffuseHistoryName, AccessFlags.Read, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.LumenDiffuseCoverageName, AccessFlags.Read, Optional = true)]
+    [FrameResourceSlot(FrameResourceSlots.VirtualShadowMapLocalMaskName, AccessFlags.Read, Optional = true)]
     public sealed class ToonCharacterForwardPass : UnsafePass,
         IAllowGlobalStateModificationPass,
         IRenderGraphPreparePass,
@@ -102,6 +103,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private VividLumenIndirectDiffuseFrameData m_LumenDiffuseData;
         private bool m_VsmWorldShadowPrepared;
         private TextureHandle m_VsmWorldPoolHandle;
+        private VirtualShadowMapLocalMaskBinding m_VsmLocalMaskBinding;
         private Camera m_ActiveCamera;
 
         public ToonCharacterForwardPass()
@@ -223,6 +225,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 this,
                 m_ShadowData,
                 out m_VsmWorldPoolHandle);
+            VirtualShadowMapPrototypeRuntime.LocalShadowResolver.PrepareForGlobalPass(
+                this,
+                VirtualShadowMapPrototypeRuntime.LocalLightGrid,
+                out m_VsmLocalMaskBinding);
 
             m_HasOpaqueDepth = false;
             m_OpaqueDepthHandle = default;
@@ -347,6 +353,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_ShadowData,
                     m_VsmWorldShadowPrepared,
                     m_VsmWorldPoolHandle);
+                VirtualShadowMapLocalShadowResolver.BindGlobal(nativeCmd, in m_VsmLocalMaskBinding);
 
                 CoreUtils.SetRenderTarget(
                     nativeCmd,
@@ -384,6 +391,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_LumenDiffuseData = null;
             m_VsmWorldShadowPrepared = false;
             m_VsmWorldPoolHandle = default;
+            m_VsmLocalMaskBinding = default;
             m_ActiveCamera = null;
             m_HasOpaqueDepth = false;
             m_OpaqueDepthHandle = default;

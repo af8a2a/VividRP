@@ -7,8 +7,15 @@
 //
 // Expects the including shader's HLSLINCLUDE to declare:
 //   - UnityPerMaterial CBUFFER with all ToonFur geometry & coverage uniforms
-//   - float _ShellStep; and UNITY_INSTANCING_BUFFER(VividFurInstancedProps) with _ShellHeight
-//   - TEXTURE2D(_FurMaskMap) / TEXTURE2D(_FurPatternMap)
+//   - TEXTURE2D(_FurMaskMap) / TEXTURE2D(_BaseMap) / TEXTURE2D(_RampAtlas)
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Texture.hlsl"
+
+float _ShellStep;
+UNITY_INSTANCING_BUFFER_START(VividFurInstancedProps)
+    UNITY_DEFINE_INSTANCED_PROP(float, _ShellHeight)
+UNITY_INSTANCING_BUFFER_END(VividFurInstancedProps)
 
 struct VividToonFurStrandSample
 {

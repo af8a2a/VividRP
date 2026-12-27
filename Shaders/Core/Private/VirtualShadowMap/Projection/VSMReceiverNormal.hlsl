@@ -52,3 +52,28 @@ float3 ReconstructVSMReceiverNormal(uint2 pixelCoord, float deviceDepth,
     return dot(normal, fallbackNormal) < 0.0 ? -normal : normal;
 }
 
+// Loads the shading normal from GBuffer1 for deferred receivers, or reconstructs the outward
+// geometric surface normal from PreDepth for forward-only opaque receivers (e.g. Route A Toon
+// characters) whose GBuffer1 remains cleared to (0, 0, 0, 0).
+float3 LoadVSMReceiverNormalWS(
+    uint2 pixelCoord,
+    float deviceDepth,
+    float3 positionWS,
+    out bool isForwardOnlyReceiver)
+{
+    float4 gb1 = _GBuffer1.Load(int3(pixelCoord, 0));
+    if (any(gb1 != 0.0))
+    {
+        isForwardOnlyReceiver = false;
+        float3 n = DecodeVividNormalOct(gb1.xy);
+        float lenSq = dot(n, n);
+        return lenSq > 1e-8 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
+    }
+
+    isForwardOnlyReceiver = true;
+    float3 toCamera = _WorldSpaceCameraPos - positionWS;
+    float camLenSq = dot(toCamera, toCamera);
+    float3 fallbackNormal = camLenSq > 1e-8 ? toCamera * rsqrt(camLenSq) : float3(0.0, 1.0, 0.0);
+    return ReconstructVSMReceiverNormal(pixelCoord, deviceDepth, positionWS, fallbackNormal);
+}
+

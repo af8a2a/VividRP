@@ -724,11 +724,13 @@ void VSMMarkLocalReceiverPages(uint3 id : SV_DispatchThreadID, uint groupIndex :
         return;
 
     float3 positionWS = ReconstructWorldPosition(pixel, depth);
-    float3 normalWS = _VSMCullBackfacingPixels != 0u
-        ? DecodeVividNormalOct(_GBuffer1.Load(int3(pixel, 0)).xy)
+    float4 gb1 = _VSMCullBackfacingPixels != 0u ? _GBuffer1.Load(int3(pixel, 0)) : 0.0;
+    bool isForwardOnlyReceiver = _VSMCullBackfacingPixels != 0u && all(gb1 == 0.0);
+    float3 normalWS = (_VSMCullBackfacingPixels != 0u && !isForwardOnlyReceiver)
+        ? DecodeVividNormalOct(gb1.xy)
         : float3(0.0, 1.0, 0.0);
-    bool shadingFlagsLoaded = false;
-    bool disableBackfaceCull = false;
+    bool shadingFlagsLoaded = isForwardOnlyReceiver;
+    bool disableBackfaceCull = isForwardOnlyReceiver;
 
     float3 positionVS = mul(_VSMCameraViewMatrix, float4(positionWS, 1.0)).xyz;
     float viewDepth = max(-positionVS.z, max(_VSMClusterDepthParams.x, 0.0001));

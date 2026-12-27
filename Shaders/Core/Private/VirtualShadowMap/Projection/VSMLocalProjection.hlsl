@@ -1219,9 +1219,8 @@ void ResolveLocalShadowsMain(uint3 id)
     }
 
     float3 positionWS = ReconstructWorldPosition(pixelPos, depth);
-    float3 normalWS = DecodeVividNormalOct(_GBuffer1.Load(int3(pixelPos, 0)).xy);
-    float normLenSq = dot(normalWS, normalWS);
-    normalWS = normLenSq > 1e-8 ? normalWS * rsqrt(normLenSq) : float3(0.0, 1.0, 0.0);
+    bool isForwardOnlyReceiver = false;
+    float3 normalWS = LoadVSMReceiverNormalWS(pixelPos, depth, positionWS, isForwardOnlyReceiver);
 
     float3 positionVS = mul(_VSMCameraViewMatrix, float4(positionWS, 1.0)).xyz;
     float viewDepth = max(-positionVS.z, max(_VSMClusterDepthParams.x, 0.0001));
@@ -1237,6 +1236,8 @@ void ResolveLocalShadowsMain(uint3 id)
     // Apply UE receiver normal bias once in world space (consistent with directional resolve).
     // Subsurface/thin-walled receivers bypass normal bias and use ScreenRayLength as rayStartOffset.
     VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixelPos);
+    if (isForwardOnlyReceiver)
+        shadingFlags.disableBackfaceCulling = true;
     float3 biasedPosWS = positionWS;
     float rayStartOffset = 0.0;
     if (_VSMReceiverOffsetParameters.x > 0.0)
@@ -1466,9 +1467,8 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
     }
 
     float3 positionWS = ReconstructWorldPosition(pixelPos, depth);
-    float3 normalWS = DecodeVividNormalOct(_GBuffer1.Load(int3(pixelPos, 0)).xy);
-    float normLenSq = dot(normalWS, normalWS);
-    normalWS = normLenSq > 1e-8 ? normalWS * rsqrt(normLenSq) : float3(0.0, 1.0, 0.0);
+    bool isForwardOnlyReceiver = false;
+    float3 normalWS = LoadVSMReceiverNormalWS(pixelPos, depth, positionWS, isForwardOnlyReceiver);
 
     float3 positionVS = mul(_VSMCameraViewMatrix, float4(positionWS, 1.0)).xyz;
     float viewDepth = max(-positionVS.z, max(_VSMClusterDepthParams.x, 0.0001));
@@ -1481,6 +1481,8 @@ void VSMLocalReceiverDebug(uint3 id : SV_DispatchThreadID)
     }
 
     VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixelPos);
+    if (isForwardOnlyReceiver)
+        shadingFlags.disableBackfaceCulling = true;
     float3 biasedPosWS = positionWS;
     float rayStartOffset = 0.0;
     if (_VSMReceiverOffsetParameters.x > 0.0)

@@ -7,6 +7,20 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.VirtualShadowMap
 {
+    /// <summary>
+    /// Zero-GC per-pass read binding for the packed 4-bit x 32 local-light VSM shadow mask
+    /// (<c>_VSMLocalShadowMaskBits</c> + pruned light grid buffers). Allows forward passes such as
+    /// <c>ToonCharacterForwardPass</c> to bind the mask globally without clobbering
+    /// <c>DeferredLightingPass</c>'s RenderGraph handles during the shared Prepare phase.
+    /// </summary>
+    internal struct VirtualShadowMapLocalMaskBinding
+    {
+        internal bool Enabled;
+        internal TextureHandle MaskHandle;
+        internal BufferHandle PrunedOffsetsHandle;
+        internal BufferHandle PrunedIndicesHandle;
+    }
+
     // Phase 3: Zero-GC One-Pass Local Light Shadow Projection resolver and mask manager.
     // Owns the R32G32B32A32_UInt packed mask (4-bit x 32 local lights/pixel + blue-noise dither)
     // and bridges VSMShadowPass -> ScreenSpaceShadowPass -> DeferredLightingPass without graph asset edits.
@@ -381,6 +395,73 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeBufferParam(shader, kernel, VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, m_DeferredPrunedOffsetsHandle);
             if (m_DeferredPrunedIndicesHandle.IsValid())
                 cmd.SetComputeBufferParam(shader, kernel, VirtualShadowMapLocalLightGrid.PrunedLightIndicesId, m_DeferredPrunedIndicesHandle);
+        }
+
+        internal void PrepareForGlobalPass(
+            IRenderPass pass,
+            VirtualShadowMapLocalLightGrid localGrid,
+            out VirtualShadowMapLocalMaskBinding binding)
+        {
+            binding = default;
+            EnsureFallbackResources();
+            if (pass == null)
+                return;
+
+            bool active = Active
+                && m_LocalShadowMaskBits?.rt != null
+                && localGrid != null && localGrid.Active
+                && localGrid.PrunedLightOffsetCount != null && localGrid.PrunedLightOffsetCount.IsValid()
+                && localGrid.PrunedLightIndices != null && localGrid.PrunedLightIndices.IsValid();
+
+            if (active)
+            {
+                binding.MaskHandle = PassRecorder.ImportTextureForPass(pass, m_LocalShadowMaskBits, AccessFlags.Read);
+                binding.PrunedOffsetsHandle = PassRecorder.ImportBufferForPass(pass, localGrid.PrunedLightOffsetCount, AccessFlags.Read);
+                binding.PrunedIndicesHandle = PassRecorder.ImportBufferForPass(pass, localGrid.PrunedLightIndices, AccessFlags.Read);
+                binding.Enabled = binding.MaskHandle.IsValid()
+                    && binding.PrunedOffsetsHandle.IsValid()
+                    && binding.PrunedIndicesHandle.IsValid();
+                return;
+            }
+
+            PrepareDisabledGlobalFallback(pass, out binding);
+        }
+
+        internal void PrepareDisabledGlobalFallback(
+            IRenderPass pass,
+            out VirtualShadowMapLocalMaskBinding binding)
+        {
+            binding = default;
+            EnsureFallbackResources();
+            if (pass == null)
+                return;
+
+            if (m_FallbackMaskBits != null)
+                binding.MaskHandle = PassRecorder.ImportTextureForPass(pass, m_FallbackMaskBits, AccessFlags.Read);
+            if (m_FallbackPrunedBuffer != null && m_FallbackPrunedBuffer.IsValid())
+            {
+                binding.PrunedOffsetsHandle = PassRecorder.ImportBufferForPass(pass, m_FallbackPrunedBuffer, AccessFlags.Read);
+                binding.PrunedIndicesHandle = binding.PrunedOffsetsHandle;
+            }
+        }
+
+        internal static void BindGlobal(CommandBuffer cmd, in VirtualShadowMapLocalMaskBinding binding)
+        {
+            if (cmd == null)
+                return;
+
+            bool enabled = binding.Enabled
+                && binding.MaskHandle.IsValid()
+                && binding.PrunedOffsetsHandle.IsValid()
+                && binding.PrunedIndicesHandle.IsValid();
+
+            cmd.SetGlobalInt(LocalShadowMaskEnabledId, enabled ? 1 : 0);
+            if (binding.MaskHandle.IsValid())
+                cmd.SetGlobalTexture(LocalShadowMaskBitsId, binding.MaskHandle);
+            if (binding.PrunedOffsetsHandle.IsValid())
+                cmd.SetGlobalBuffer(VirtualShadowMapLocalLightGrid.PrunedLightOffsetCountId, binding.PrunedOffsetsHandle);
+            if (binding.PrunedIndicesHandle.IsValid())
+                cmd.SetGlobalBuffer(VirtualShadowMapLocalLightGrid.PrunedLightIndicesId, binding.PrunedIndicesHandle);
         }
 
         internal void EnsureMaskTexture(int width, int height)

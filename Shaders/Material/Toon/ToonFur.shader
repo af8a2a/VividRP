@@ -117,10 +117,11 @@ Shader "VividRP/Material/Toon/ToonFur"
             "RenderPipeline" = "VividRenderPipeline"
         }
 
-        // Unified SRP-Batcher CBUFFER + Instanced Shell Buffer shared identically by all 5 passes.
+        // Unified SRP-Batcher CBUFFER shared identically by all 5 passes.
+        // Core.hlsl and VividToonFurCore.hlsl are included per pass so ShadowCaster can define
+        // VIVIDRP_SHADERPASS_SHADOW_CASTER before Core.hlsl selects unity_MatrixVP.
         HLSLINCLUDE
-            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
-            #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Texture.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 float _ReceiveDecals;
@@ -198,16 +199,9 @@ Shader "VividRP/Material/Toon/ToonFur"
                 float _FresnelRimWeight;
             CBUFFER_END
 
-            float _ShellStep;
-            UNITY_INSTANCING_BUFFER_START(VividFurInstancedProps)
-                UNITY_DEFINE_INSTANCED_PROP(float, _ShellHeight)
-            UNITY_INSTANCING_BUFFER_END(VividFurInstancedProps)
-
             TEXTURE2D(_BaseMap);     SAMPLER(sampler_BaseMap);
             TEXTURE2D(_FurMaskMap);  SAMPLER(sampler_FurMaskMap);
             TEXTURE2D(_RampAtlas);   SAMPLER(sampler_RampAtlas);
-
-            #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
         ENDHLSL
 
         // =====================================================================
@@ -230,6 +224,8 @@ Shader "VividRP/Material/Toon/ToonFur"
                 #pragma multi_compile_instancing
                 #pragma vertex VertToonFurDepth
                 #pragma fragment FragToonFurDepth
+
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
 
                 struct ToonFurDepthAttributes
                 {
@@ -321,6 +317,8 @@ Shader "VividRP/Material/Toon/ToonFur"
                 #pragma vertex VertToonFurShadow
                 #pragma fragment FragToonFurShadow
 
+                #define VIVIDRP_SHADERPASS_SHADOW_CASTER 1
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapCaster.hlsl"
                 float4 _ShadowBias;
 
@@ -351,6 +349,11 @@ Shader "VividRP/Material/Toon/ToonFur"
                 ToonFurShadowVaryings VertToonFurShadow(ToonFurShadowAttributes input)
                 {
                     ToonFurShadowVaryings o = (ToonFurShadowVaryings)0;
+                    if (VividVSMShouldCullUnityTile())
+                    {
+                        o.positionCS = float4(2.0f, 2.0f, 2.0f, 1.0f);
+                        return o;
+                    }
                     UNITY_SETUP_INSTANCE_ID(input);
                     UNITY_TRANSFER_INSTANCE_ID(input, o);
                     UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
@@ -426,6 +429,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 #pragma vertex VertToonFurGBuffer
                 #pragma fragment FragToonFurGBuffer
 
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/SurfaceSummaryGBuffer.hlsl"
 
                 struct ToonFurGBufferAttributes
@@ -528,6 +532,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 #pragma vertex VertToonFurMotion
                 #pragma fragment FragToonFurMotion
 
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/MotionVectorsCommon.hlsl"
 
                 struct ToonFurMotionAttributes
@@ -627,6 +632,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 #pragma vertex VertToonFurForward
                 #pragma fragment FragToonFurForward
 
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
                 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Toon/VividToonLighting.hlsl"
 
                 struct ToonFurForwardAttributes

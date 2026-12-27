@@ -67,6 +67,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private VividShadowData m_ShadowData;
         private bool m_VsmWorldShadowPrepared;
         private TextureHandle m_VsmWorldPoolHandle;
+        private VirtualShadowMapLocalMaskBinding m_VsmLocalMaskFallback;
 
         public ToonOutlinePass()
         {
@@ -154,12 +155,16 @@ namespace VividRP.Runtime.RenderPass.Core
                     this,
                     m_ShadowData,
                     out m_VsmWorldPoolHandle);
+                VirtualShadowMapPrototypeRuntime.LocalShadowResolver.PrepareDisabledGlobalFallback(
+                    this,
+                    out m_VsmLocalMaskFallback);
             }
             else
             {
                 m_ShadowData = null;
                 m_VsmWorldShadowPrepared = false;
                 m_VsmWorldPoolHandle = default;
+                m_VsmLocalMaskFallback = default;
             }
         }
 
@@ -285,6 +290,7 @@ namespace VividRP.Runtime.RenderPass.Core
                         m_ShadowData,
                         m_VsmWorldShadowPrepared,
                         m_VsmWorldPoolHandle);
+                    VirtualShadowMapLocalShadowResolver.BindGlobal(nativeCmd, in m_VsmLocalMaskFallback);
 
                     if (hasAlphaFringeBack)
                     {
@@ -337,6 +343,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ShadowData = null;
             m_VsmWorldShadowPrepared = false;
             m_VsmWorldPoolHandle = default;
+            m_VsmLocalMaskFallback = default;
             m_OutlineEnabled = false;
             m_AlphaFringeEnabled = false;
         }

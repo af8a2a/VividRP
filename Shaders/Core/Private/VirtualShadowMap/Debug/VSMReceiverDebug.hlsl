@@ -41,7 +41,8 @@ void VSMReceiverDebug(uint3 id : SV_DispatchThreadID)
         return;
     }
     float3 position = ReconstructWorldPosition(pixel, depth);
-    float3 normal = DecodeVividNormalOct(_GBuffer1.Load(int3(pixel, 0)).xy);
+    bool isForwardOnlyReceiver = false;
+    float3 normal = LoadVSMReceiverNormalWS(pixel, depth, position, isForwardOnlyReceiver);
     VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixel);
     float shadow = ResolveVSMReceiver(position, normal, pixel, shadingFlags);
     float4 data = float4(g_VSMDebugLevels, g_VSMDebugBlend);

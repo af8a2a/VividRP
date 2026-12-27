@@ -14,6 +14,15 @@
 //   - UnityPerMaterial CBUFFER containing _BaseColor, _BaseMap_ST, _Cutoff, _AlphaClip, _ReceiveDecals
 //   - TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
 
+#if defined(VIVID_TOON_PASS_SHADOW_CASTER)
+    #if defined(VIVIDRP_CORE_INCLUDED) && !defined(VIVIDRP_SHADERPASS_SHADOW_CASTER)
+        #error Toon ShadowCaster pass must define VIVIDRP_SHADERPASS_SHADOW_CASTER before including Core.hlsl.
+    #endif
+    #if !defined(VIVIDRP_SHADERPASS_SHADOW_CASTER)
+        #define VIVIDRP_SHADERPASS_SHADOW_CASTER 1
+    #endif
+#endif
+
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Texture.hlsl"
 
@@ -206,6 +215,13 @@ float4 ApplyVividToonShadowClamping(float4 positionCS)
 VividToonDepthVaryings VertToonDepth(VividToonDepthAttributes input)
 {
     VividToonDepthVaryings output = (VividToonDepthVaryings)0;
+#if defined(VIVID_TOON_PASS_SHADOW_CASTER)
+    if (VividVSMShouldCullUnityTile())
+    {
+        output.positionCS = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return output;
+    }
+#endif
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_TRANSFER_INSTANCE_ID(input, output);
     UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);

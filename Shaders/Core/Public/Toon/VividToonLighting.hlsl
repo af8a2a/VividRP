@@ -9,6 +9,13 @@
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividSkyLighting.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividProbeVolume.hlsl"
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Environment/VividEnvironmentFogSampling.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Shadow/VirtualShadowMap/VividVirtualShadowMapAddressing.hlsl"
+
+// Unified VSM One-Pass Local Light Shadow Mask (4-bit x 32 lights/pixel, bound by ToonCharacterForwardPass).
+Texture2D<uint4> _VSMLocalShadowMaskBits;
+StructuredBuffer<uint> _VSMPrunedLightOffsetCount;
+StructuredBuffer<uint> _VSMPrunedLightIndices;
+uint _VSMLocalShadowMaskEnabled;
 
 struct VividToonSurfaceData
 {
@@ -345,6 +352,206 @@ float VividToonSampleFilteredDirShadow(float2 screenUV, float centerLinearZ, flo
     return saturate(shadowSum * rcp(max(weightSum, 1e-4f)));
 }
 
+struct VividToonLocalShadowContext
+{
+    bool  active;
+    bool  hasBilateral;
+    uint4 maskBits;
+    uint4 nbMaskBits[8];
+    float nbWeights[8];
+    float bilateralWeightSum;
+    uint  prunedOffset;
+    uint  prunedCount;
+    uint  rawPrunedCount;
+    uint  areaPrunedOffset;
+    uint  areaPrunedCount;
+};
+
+VividToonLocalShadowContext VividToonCreateLocalShadowContext(
+    uint2 pixelCoord,
+    float centerLinearZ,
+    VividLightCluster cluster,
+    float envShadowWeight)
+{
+    VividToonLocalShadowContext ctx = (VividToonLocalShadowContext)0;
+    if (_VSMLocalShadowMaskEnabled == 0u
+        || envShadowWeight <= 1e-4f
+        || !cluster.HasShadowedLocalLights()
+        || (_ClusteredPunctualLightGridEnabled == 0u && _ClusteredAreaLightGridEnabled == 0u))
+        return ctx;
+
+    uint punctualCount = 0u;
+    uint rawPunctualCount = 0u;
+    uint punctualOffset = 0u;
+    if (_ClusteredPunctualLightGridEnabled != 0u)
+    {
+        uint clusterIndex = VividClusteredLighting::GetLayeredOffsetBufferIndex(
+            LIGHTCATEGORY_PUNCTUAL, cluster.tileCoord, cluster.sliceIndex);
+        uint packed = _VSMPrunedLightOffsetCount[clusterIndex];
+        punctualOffset = packed & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
+        rawPunctualCount = (packed >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK;
+        punctualCount = min(rawPunctualCount, VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS);
+    }
+
+    uint areaCount = 0u;
+    uint areaOffset = 0u;
+    if (_ClusteredAreaLightGridEnabled != 0u && cluster.Areas().HasShadowed()
+        && punctualCount < VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS)
+    {
+        uint areaClusterIndex = VividClusteredLighting::GetLayeredOffsetBufferIndex(
+            LIGHTCATEGORY_AREA, cluster.tileCoord, cluster.sliceIndex);
+        uint areaPacked = _VSMPrunedLightOffsetCount[areaClusterIndex];
+        areaOffset = areaPacked & LIGHT_CLUSTER_PACKING_OFFSET_MASK;
+        areaCount = min(
+            (areaPacked >> LIGHT_CLUSTER_PACKING_OFFSET_BITS) & LIGHT_CLUSTER_PACKING_COUNT_MASK,
+            VIVID_VSM_MAX_PACKED_LOCAL_LIGHTS - punctualCount);
+    }
+
+    if (punctualCount == 0u && areaCount == 0u)
+        return ctx;
+
+    ctx.active = true;
+    ctx.maskBits = _VSMLocalShadowMaskBits.Load(int3(pixelCoord, 0));
+    ctx.prunedOffset = punctualOffset;
+    ctx.prunedCount = punctualCount;
+    ctx.rawPrunedCount = rawPunctualCount;
+    ctx.areaPrunedOffset = areaOffset;
+    ctx.areaPrunedCount = areaCount;
+
+    // Depth-aware & cluster-exact 3x3 bilateral prefetch: removes 4-bit blue-noise/SMRT stippling
+    // on stylized anime cloth/skin while strictly preserving depth silhouettes and pruned slot bijection.
+    ctx.bilateralWeightSum = 1.0f;
+    if (_ToonHasOpaqueDepth != 0u)
+    {
+        static const int2 kOffsets[8] =
+        {
+            int2( 1,  0), int2(-1,  0),
+            int2( 0,  1), int2( 0, -1),
+            int2( 1,  1), int2(-1,  1),
+            int2( 1, -1), int2(-1, -1),
+        };
+        static const float kWeights[8] =
+        {
+            0.85f, 0.85f, 0.85f, 0.85f,
+            0.60f, 0.60f, 0.60f, 0.60f,
+        };
+
+        int2 screenLimit = max(int2(VividToonGetScreenDimensions()) - 1, int2(0, 0));
+        float depthTol = max(centerLinearZ * 0.015f, 0.012f);
+        float invDepthTol = rcp(depthTol);
+        float weightSum = 1.0f;
+
+        [unroll]
+        for (int i = 0; i < 8; i++)
+        {
+            int2 nbInt = int2(pixelCoord) + kOffsets[i];
+            if (any(nbInt < 0) || any(nbInt > screenLimit))
+                continue;
+
+            uint2 nbCoord = uint2(nbInt);
+            if (any(VividClusteredLighting::GetTileCoord(nbCoord) != cluster.tileCoord))
+                continue;
+
+            float rawDepth = _OpaqueDepthTexture.Load(int3(nbCoord, 0)).r;
+            if (rawDepth == UNITY_RAW_FAR_CLIP_VALUE)
+                continue;
+
+            float nbLinearZ = VividToonRawDepthToLinearEyeDepth(rawDepth);
+            if (VividClusteredLighting::GetSliceIndex(nbLinearZ) != cluster.sliceIndex)
+                continue;
+
+            float depthDelta = abs(nbLinearZ - centerLinearZ) * invDepthTol;
+            float w = exp(-depthDelta * depthDelta) * kWeights[i];
+            if (w > 0.02f)
+            {
+                ctx.nbWeights[i] = w;
+                ctx.nbMaskBits[i] = _VSMLocalShadowMaskBits.Load(int3(nbCoord, 0));
+                weightSum += w;
+            }
+        }
+
+        ctx.hasBilateral = (weightSum > 1.01f);
+        ctx.bilateralWeightSum = weightSum;
+    }
+
+    return ctx;
+}
+
+float VividToonSampleFilteredLocalShadowMask(VividToonLocalShadowContext ctx, uint slot)
+{
+    float shadowSum = VividVSMUnpackShadowMask4Bit(ctx.maskBits, slot);
+    if (!ctx.hasBilateral)
+        return shadowSum;
+
+    [unroll]
+    for (int i = 0; i < 8; i++)
+    {
+        float w = ctx.nbWeights[i];
+        if (w > 0.0f)
+            shadowSum += VividVSMUnpackShadowMask4Bit(ctx.nbMaskBits[i], slot) * w;
+    }
+
+    return saturate(shadowSum * rcp(max(ctx.bilateralWeightSum, 1e-4f)));
+}
+
+float VividToonEvaluateLocalPunctualShadow(
+    VividToonLocalShadowContext ctx,
+    bool directPruned,
+    uint directSlot,
+    uint punctualLightIndex,
+    float shadowStrength,
+    float envShadowWeight)
+{
+    if (!ctx.active || ctx.prunedCount == 0u || shadowStrength <= 0.0f)
+        return 1.0f;
+
+    float rawShadow = 1.0f;
+    if (directPruned)
+    {
+        rawShadow = VividToonSampleFilteredLocalShadowMask(ctx, directSlot);
+    }
+    else
+    {
+        [loop]
+        for (uint slot = 0u; slot < ctx.prunedCount; ++slot)
+        {
+            if (_VSMPrunedLightIndices[ctx.prunedOffset + slot] == punctualLightIndex)
+            {
+                rawShadow = VividToonSampleFilteredLocalShadowMask(ctx, slot);
+                break;
+            }
+        }
+    }
+
+    // Additive local lights never darken below key/IBL baseline, so occluded local light must be
+    // blocked cleanly by shadowStrength rather than weakened by directional face envShadowWeight
+    // (otherwise rear/overhead spots bleed through hats, skulls, and walls onto anime skin/eyes).
+    float attenuated = lerp(1.0f, rawShadow, saturate(shadowStrength));
+    return smoothstep(0.14f, 0.86f, attenuated);
+}
+
+float VividToonEvaluateLocalAreaShadow(
+    VividToonLocalShadowContext ctx,
+    uint areaLightIndex,
+    float envShadowWeight)
+{
+    if (!ctx.active || ctx.areaPrunedCount == 0u)
+        return 1.0f;
+
+    [loop]
+    for (uint a = 0u; a < ctx.areaPrunedCount; ++a)
+    {
+        if (_VSMPrunedLightIndices[ctx.areaPrunedOffset + a] == areaLightIndex)
+        {
+            // AreaLight shadowStrength is pre-applied during VSMResolveLocalShadows packing.
+            float rawShadow = VividToonSampleFilteredLocalShadowMask(ctx, ctx.prunedCount + a);
+            return smoothstep(0.14f, 0.86f, rawShadow);
+        }
+    }
+
+    return 1.0f;
+}
+
 float3 VividToonEvaluateLighting(
     VividToonSurfaceData s,
     TEXTURE2D_PARAM(rampAtlas, sampler_rampAtlas))
@@ -477,15 +684,24 @@ float3 VividToonEvaluateLighting(
             * (mainLightColor * s.sheenWeight * specVis);
     }
 
-    // 2. Clustered Punctual & Area Local Lights (Hybrid PBR Diffuse + Stylized GGX Specular)
+    // 2. Clustered Punctual & Area Local Lights (Hybrid PBR Diffuse + Stylized GGX Specular + Unified Local VSM Shadows)
     float3 localDiffuseAccum = 0.0f.xxx;
     float3 localSpecAccum = 0.0f.xxx;
     VividLightCluster cluster = VividLight::Cluster(s.pixelCoord, max(s.linearEyeZ, 1e-4f));
+    VividToonLocalShadowContext localShadowCtx = VividToonCreateLocalShadowContext(
+        s.pixelCoord, max(s.linearEyeZ, 1e-4f), cluster, s.envShadowWeight);
 
     VividLocalLightRange punctuals = cluster.Punctuals();
+    bool directPrunedPunctual = localShadowCtx.active
+        && punctuals.shadowedCount > 0u
+        && localShadowCtx.prunedOffset == punctuals.shadowedOffset
+        && localShadowCtx.rawPrunedCount == punctuals.shadowedCount
+        && localShadowCtx.prunedCount == punctuals.shadowedCount;
     PunctualLightData pl;
+    uint punctualSlot;
+    bool punctualIsShadowed;
     [loop]
-    while (punctuals.NextPunctual(pl))
+    while (punctuals.NextPunctual(pl, punctualSlot, punctualIsShadowed))
     {
         float3 L;
         float4 distances;
@@ -496,7 +712,15 @@ float3 VividToonEvaluateLighting(
         if (atten <= 0.0f)
             continue;
 
-        float3 pCol = max(pl.color, 0.0f.xxx) * atten;
+        float localShadowVis = 1.0f;
+        if (punctualIsShadowed && localShadowCtx.active)
+        {
+            uint directSlot = punctuals.cursor - 1u;
+            localShadowVis = VividToonEvaluateLocalPunctualShadow(
+                localShadowCtx, directPrunedPunctual, directSlot, punctualSlot, pl.shadowStrength, s.envShadowWeight);
+        }
+
+        float3 pCol = max(pl.color, 0.0f.xxx) * (atten * localShadowVis);
         float wrapLocal = saturate((dot(diffuseN, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
         float celLocal = smoothstep(0.28f, 0.72f, dot(diffuseN, L) * 0.5f + 0.5f);
         localDiffuseAccum += pCol * lerp(wrapLocal, celLocal, saturate(s.celDiffuseBlend));
@@ -509,8 +733,10 @@ float3 VividToonEvaluateLighting(
     if (areas.HasAny())
     {
         AreaLightData al;
+        uint areaSlot;
+        bool areaIsShadowed;
         [loop]
-        while (areas.NextArea(al))
+        while (areas.NextArea(al, areaSlot, areaIsShadowed))
         {
             float3 toCenter = al.positionWS - s.positionWS;
             float centerDist = length(toCenter);
@@ -521,7 +747,10 @@ float3 VividToonEvaluateLighting(
             float distSq = max(centerDist * centerDist, 1e-4f);
             float atten = rcp(distSq) * saturate(1.0f - pow(centerDist / max(al.range, 1e-3f), 4.0f));
             float solidAngle = max(al.width * max(al.height, 0.05f), 0.01f);
-            float3 aCol = max(al.color, 0.0f.xxx) * (atten * min(solidAngle, 4.0f));
+            float areaShadowVis = (areaIsShadowed && localShadowCtx.active)
+                ? VividToonEvaluateLocalAreaShadow(localShadowCtx, areaSlot, s.envShadowWeight)
+                : 1.0f;
+            float3 aCol = max(al.color, 0.0f.xxx) * (atten * min(solidAngle, 4.0f) * areaShadowVis);
             float wrapArea = saturate((dot(diffuseN, L) + s.pbrDiffuseWrap) * rcp(1.0f + s.pbrDiffuseWrap));
             float celArea = smoothstep(0.25f, 0.75f, dot(diffuseN, L) * 0.5f + 0.5f);
             localDiffuseAccum += aCol * lerp(wrapArea, celArea, saturate(s.celDiffuseBlend));

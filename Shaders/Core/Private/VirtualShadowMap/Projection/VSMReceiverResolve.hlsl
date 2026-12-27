@@ -563,7 +563,8 @@ void ResolveVSMScreenPixel(uint3 id)
     if (!IsSkyPixel(depth))
     {
         float3 position = ReconstructWorldPosition(id.xy, depth);
-        float3 normal = DecodeVividNormalOct(_GBuffer1.Load(int3(id.xy, 0)).xy);
+        bool isForwardOnlyReceiver = false;
+        float3 normal = LoadVSMReceiverNormalWS(id.xy, depth, position, isForwardOnlyReceiver);
         VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(id.xy);
         // Single UE trace; page misses are handled inside each ray sample.
         shadow = ResolveVSMReceiver(position, normal, id.xy, shadingFlags);
@@ -594,7 +595,8 @@ void VSMReceiverCost(uint3 id : SV_DispatchThreadID)
     {
         VSM_COST_ADD(0, 1u);
         float3 position = ReconstructWorldPosition(id.xy, depth);
-        float3 normal = DecodeVividNormalOct(_GBuffer1.Load(int3(id.xy, 0)).xy);
+        bool isForwardOnlyReceiver = false;
+        float3 normal = LoadVSMReceiverNormalWS(id.xy, depth, position, isForwardOnlyReceiver);
         VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(id.xy);
         shadow = ResolveVSMReceiver(position, normal, id.xy, shadingFlags);
     }

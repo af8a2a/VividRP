@@ -305,10 +305,15 @@ void VSMMarkReceiverPagesUE(uint3 id : SV_DispatchThreadID, uint groupIndex : SV
     {
         // Use the shading normal, as UE does, not the reconstructed depth-plane
         // normal used for receiver bias. Match UE VirtualShadowMapPageMarking.usf:378:
-        // subsurface, thin-walled foliage, hair, and dual-normal receivers bypass backface culling.
-        float3 normalWS = DecodeVividNormalOct(_GBuffer1.Load(int3(pixel, 0)).xy);
-        if (IsVSMMarkingBackface(normalWS) && !LoadVSMReceiverShadingFlags(pixel).disableBackfaceCulling)
-            return;
+        // subsurface, thin-walled foliage, hair, dual-normal, and forward-only opaque
+        // receivers (cleared GBuffer1) bypass backface culling.
+        float4 gb1 = _GBuffer1.Load(int3(pixel, 0));
+        if (any(gb1 != 0.0))
+        {
+            float3 normalWS = DecodeVividNormalOct(gb1.xy);
+            if (IsVSMMarkingBackface(normalWS) && !LoadVSMReceiverShadingFlags(pixel).disableBackfaceCulling)
+                return;
+        }
     }
     float3 position = ReconstructWorldPosition(pixel, depth);
     MarkVSMReceiverUE(position, groupIndex);

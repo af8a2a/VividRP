@@ -907,7 +907,8 @@ void ScreenSpaceShadow(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (_VSMPrototypeEnabled != 0 || _VSMPrototypeRequestEnabled != 0)
     {
-        float3 vsmNormal = DecodeVividNormalOct(_GBuffer1.Load(int3(pixelCoord, 0)).xy);
+        bool isForwardOnlyReceiver = false;
+        float3 vsmNormal = LoadVSMReceiverNormalWS(pixelCoord, deviceDepth, positionWS, isForwardOnlyReceiver);
         VSMReceiverShadingFlags shadingFlags = LoadVSMReceiverShadingFlags(pixelCoord);
         float vsmShadow = ResolveVSMReceiver(positionWS, vsmNormal, pixelCoord, shadingFlags);
         if (_VSMPrototypeEnabled != 0)

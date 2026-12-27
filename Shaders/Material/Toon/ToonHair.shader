@@ -138,7 +138,7 @@ Shader "VividRP/Material/Toon/ToonHair"
         }
 
         HLSLINCLUDE
-            #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 float4 _BaseColor;
@@ -283,6 +283,7 @@ Shader "VividRP/Material/Toon/ToonHair"
                 #pragma vertex VertToonDepth
                 #pragma fragment FragToonDepth
 
+                #define VIVIDRP_SHADERPASS_SHADOW_CASTER 1
                 #define VIVID_TOON_PASS_SHADOW_CASTER 1
                 #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonUtilityPasses.hlsl"
             ENDHLSL

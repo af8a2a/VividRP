@@ -525,10 +525,14 @@ namespace VividRP.Runtime.VirtualShadowMap
                 cmd.SetComputeIntParam(shader, VirtualShadowMapProjectionSet.CountId, projCount);
                 cmd.SetComputeIntParam(shader, RasterWindowPagesId, rasterWindowPages);
 
-                // 1. Cross-frame physical-slot remap for local lights.
-                if (m_Registry.RequiresRemap && m_Registry.NextMapCount > 0)
+                // 1. Cross-frame physical-slot remap / camera-switch invalidation for local lights.
+                // Must still dispatch UpdatePhysicalAddressesUnified when NextMapCount == 0 (e.g.,
+                // SceneView <-> GameView camera switches where sameCamera == false) so stale page table,
+                // metadata, and physical owner entries from the previous camera are cleared cleanly.
+                if (m_Registry.RequiresRemap)
                 {
-                    cmd.SetBufferData(m_NextMapBuffer, m_Registry.NextMap, 0, 0, m_Registry.NextMapCount);
+                    if (m_Registry.NextMapCount > 0)
+                        cmd.SetBufferData(m_NextMapBuffer, m_Registry.NextMap, 0, 0, m_Registry.NextMapCount);
                     cmd.SetComputeIntParam(shader, VirtualShadowMapProjectionSet.NextMapCountId, m_Registry.NextMapCount);
                     cmd.SetComputeBufferParam(shader, kernels.UpdatePhysicalAddressesUnified, VirtualShadowMapProjectionSet.BufferId, localGrid.UnifiedProjections);
                     cmd.SetComputeBufferParam(shader, kernels.UpdatePhysicalAddressesUnified, VirtualShadowMapProjectionSet.NextMapId, m_NextMapBuffer);
@@ -539,12 +543,15 @@ namespace VividRP.Runtime.VirtualShadowMap
                     cmd.SetComputeBufferParam(shader, kernels.UpdatePhysicalAddressesUnified, WritablePageTableId, m_PageTable);
                     cmd.DispatchCompute(shader, kernels.UpdatePhysicalAddressesUnified, physGroups, 1, 1);
 
-                    cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, RemapPageMetadataId, m_RemapPageMetadata);
-                    cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, WritablePageTableId, m_PageTable);
-                    cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, PageMetadataId, m_PageMetadata);
-                    cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, PhysicalPageOwnersId, m_PhysicalPageOwners);
-                    cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, VirtualShadowMapPrototypeRuntime.PhysicalPageDescriptorsId, m_PhysicalPageDescriptors);
-                    cmd.DispatchCompute(shader, kernels.RemapPagesUnified, physGroups, 1, 1);
+                    if (m_Registry.NextMapCount > 0)
+                    {
+                        cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, RemapPageMetadataId, m_RemapPageMetadata);
+                        cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, WritablePageTableId, m_PageTable);
+                        cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, PageMetadataId, m_PageMetadata);
+                        cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, PhysicalPageOwnersId, m_PhysicalPageOwners);
+                        cmd.SetComputeBufferParam(shader, kernels.RemapPagesUnified, VirtualShadowMapPrototypeRuntime.PhysicalPageDescriptorsId, m_PhysicalPageDescriptors);
+                        cmd.DispatchCompute(shader, kernels.RemapPagesUnified, physGroups, 1, 1);
+                    }
                 }
 
                 // 2. Unified physical page LRU update + two-pass allocation (Coarse/Single-Page -> Local Primary).

@@ -66,6 +66,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private bool m_UseMeshletMotion;
         private Material m_ObjectMotionVectorFallbackMaterial;
         private Camera m_Camera;
+        private int m_FrameIndex;
         private readonly string[] m_MotionVectorShaderTagNames;
         private readonly string[] m_FallbackShaderTagNames;
 
@@ -117,6 +118,7 @@ namespace VividRP.Runtime.RenderPass.Core
 
             var cameraData = frameData.GetOrCreate<VividCameraData>();
             m_Camera = cameraData.camera;
+            m_FrameIndex = cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount;
             VividCameraData.EnsureCameraDepthTextureMode(m_Camera);
 
             ConfigureRenderLists();
@@ -162,6 +164,8 @@ namespace VividRP.Runtime.RenderPass.Core
             if (m_RenderList != null && m_RenderList.IsValid)
                 context.cmd.DrawRendererList(m_RenderList);
 
+            VividFurShellRenderUtility.DrawMotionVectors(context.cmd, m_Camera, m_FrameIndex);
+
             if (m_ObjectMotionVectorFallbackMaterial != null
                 && m_FallbackRenderList != null
                 && m_FallbackRenderList.IsValid)
@@ -206,6 +210,7 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 
             m_Camera = null;
+            m_FrameIndex = 0;
         }
 
         private void EnsureMaterialsCreated()

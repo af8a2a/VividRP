@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -6,10 +7,13 @@ using UnityEngine.Rendering;
 namespace VividRP.Runtime
 {
     /// <summary>
-    /// Submits stacked fur shells for a single mesh using GPU instancing (<see cref="Graphics.RenderMeshInstanced"/>)
-    /// and a per-instance <c>_ShellHeight</c> array (<c>VividRP/Material/FurSlab</c>).
+    /// Drives stacked fur shells for a single mesh via GPU instancing (<see cref="CommandBuffer.DrawMeshInstanced"/> /
+    /// <see cref="RasterCommandBuffer.DrawMeshInstanced"/>) inside VividRP RenderGraph passes
+    /// (<c>VividPreDepth</c>, <c>VividGBuffer</c>, <c>MotionVectors</c>, <c>VividToonForward</c>, and VSM <c>ShadowCaster</c>)
+    /// with a per-instance <c>_ShellHeight</c> array (<c>VividRP/Material/Toon/ToonFur</c> or <c>VividRP/Material/FurSlab</c>).
     /// Shells are sorted outside-in (h: 1 -> 0) by default so hardware Early-Z and PreDepth Early-Z
-    /// reject occluded inner shells and minimize overdraw.
+    /// reject occluded inner shells and minimize overdraw with zero GC allocations and zero
+    /// <see cref="Graphics.RenderMeshInstanced"/> scene-queue overhead.
     /// </summary>
     [ExecuteAlways]
     [DisallowMultipleComponent]
@@ -24,17 +28,57 @@ namespace VividRP.Runtime
 
         private static readonly int s_ShellHeightId = Shader.PropertyToID("_ShellHeight");
         private static readonly int s_ShellStepId = Shader.PropertyToID("_ShellStep");
+        private static readonly int s_FurPrevObjectToWorldId = Shader.PropertyToID("_VividFurPrevObjectToWorld");
+        private static readonly int s_FurUsePrevObjectToWorldId = Shader.PropertyToID("_VividFurUsePrevObjectToWorld");
+        private static readonly int s_FurObjectMovedId = Shader.PropertyToID("_VividFurObjectMoved");
         private static readonly int s_FurLengthId = Shader.PropertyToID("_FurLength");
         private static readonly int s_CombBendStrengthId = Shader.PropertyToID("_CombBendStrength");
         private static readonly int s_GravityWSId = Shader.PropertyToID("_GravityWS");
         private static readonly int s_GravityStrengthId = Shader.PropertyToID("_GravityStrength");
         private static readonly int s_WindStrengthId = Shader.PropertyToID("_WindStrength");
 
+        private static readonly List<VividFurShellRenderer> s_ActiveRenderers = new();
+        private static uint s_ShadowCasterTopologyVersion;
+        internal static IReadOnlyList<VividFurShellRenderer> ActiveRenderers => s_ActiveRenderers;
+        internal static uint ShadowCasterTopologyVersion => s_ShadowCasterTopologyVersion;
+
+#if UNITY_EDITOR
+        private static readonly int s_CullId = Shader.PropertyToID("_Cull");
+        private static readonly int s_PickingShellHeightId = Shader.PropertyToID("_PickingShellHeight");
+        private static readonly int s_UseUv7SmoothNormalId = Shader.PropertyToID("_UseUv7SmoothNormal");
+        private static readonly int s_UseUv2CombFlowId = Shader.PropertyToID("_UseUv2CombFlow");
+        private static readonly int s_VertexLengthMaskWeightId = Shader.PropertyToID("_VertexLengthMaskWeight");
+        private static readonly int s_CombDirWSId = Shader.PropertyToID("_CombDirWS");
+
+        internal static IReadOnlyList<VividFurShellRenderer> ActiveEditorRenderers => s_ActiveRenderers;
+#endif
+
+        internal enum FurPassSlot
+        {
+            PreDepth = 0,
+            GBuffer = 1,
+            MotionVectors = 2,
+            ToonForward = 3,
+            ShadowCaster = 4,
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         internal struct ShellInstanceData
         {
             public Matrix4x4 objectToWorld;
             public Matrix4x4 prevObjectToWorld;
+        }
+
+        internal struct PreparedCommandDraw
+        {
+            public Mesh Mesh;
+            public int SubMeshIndex;
+            public Material Material;
+            public int PassIndex;
+            public Matrix4x4[] Matrices;
+            public int ShellCount;
+            public MaterialPropertyBlock PropertyBlock;
+            public Bounds WorldBounds;
         }
 
         [Header("Source Geometry & Material")]
@@ -45,7 +89,7 @@ namespace VividRP.Runtime
         [Min(0)]
         [SerializeField] private int m_SubMeshIndex;
 
-        [Tooltip("FurSlab material with GPU Instancing enabled (VividRP/Material/FurSlab).")]
+        [Tooltip("Instancing-enabled fur material (VividRP/Material/Toon/ToonFur or VividRP/Material/FurSlab).")]
         [SerializeField] private Material m_Material;
 
         [Tooltip("Automatically disable a sibling MeshRenderer on the same GameObject to prevent Z-fighting with shell h = 0.")]
@@ -108,17 +152,25 @@ namespace VividRP.Runtime
         [SerializeField] private uint m_RenderingLayerMask = 1u;
 
         // Pre-allocated, zero-GC runtime buffers
-        private ShellInstanceData[] m_InstanceData;
+        private Matrix4x4[] m_InstanceMatrices;
+        private ShellInstanceData[] m_TestInstanceData;
         private float[] m_VisualShellHeights;
         private float[] m_ShadowShellHeights;
         private MaterialPropertyBlock m_VisualPropertyBlock;
         private MaterialPropertyBlock m_ShadowPropertyBlock;
-        private Action<ScriptableRenderContext, Camera> m_BeginCameraRenderingCallback;
 
-        // Cached sibling components & material property capability flags
+        // Cached sibling components, pass indices & material property capability flags
         private MeshFilter m_CachedMeshFilter;
         private MeshRenderer m_CachedSiblingRenderer;
         private Material m_CachedBoundsMaterial;
+        private Material m_CachedPassMaterial;
+        private Shader m_CachedPassShader;
+        private int m_CachedPassCount = -1;
+        private int m_PreDepthPassIndex = -1;
+        private int m_GBufferPassIndex = -1;
+        private int m_MotionVectorsPassIndex = -1;
+        private int m_ToonForwardPassIndex = -1;
+        private int m_ShadowCasterPassIndex = -1;
         private bool m_HasFurLengthProp;
         private bool m_HasCombBendStrengthProp;
         private bool m_HasGravityWSProp;
@@ -136,11 +188,22 @@ namespace VividRP.Runtime
         private float m_UploadedShadowHeightPower = -1.0f;
         private bool m_UploadedShadowOutsideIn;
 
-        // Per-frame transform history for accurate multi-camera Object motion vectors
+        // Per-frame transform history for accurate multi-camera Object motion vectors & VSM invalidation
         private Matrix4x4 m_CurrentLocalToWorld = Matrix4x4.identity;
         private Matrix4x4 m_PreviousLocalToWorld = Matrix4x4.identity;
         private int m_LastTransformFrameCount = -1;
         private bool m_HasTransformHistory;
+        private bool m_MovedThisFrame;
+
+        // Per-camera frame preparation cache shared across PreDepth -> GBuffer -> MotionVectors -> ToonForward
+        private EntityId m_PreparedCameraEntityId;
+        private int m_PreparedFrameCount = -1;
+        private Mesh m_PreparedMesh;
+        private int m_PreparedSubMeshIndex;
+        private Material m_PreparedMaterial;
+        private int m_PreparedVisualShellCount;
+        private Bounds m_PreparedWorldBounds;
+        private bool m_PreparedVisualValid;
 
         // Live diagnostics
         public int LastRenderedShellCount { get; private set; }
@@ -151,13 +214,28 @@ namespace VividRP.Runtime
         public Mesh Mesh
         {
             get => m_Mesh;
-            set => m_Mesh = value;
+            set
+            {
+                if (m_Mesh != value)
+                {
+                    m_Mesh = value;
+                    unchecked { s_ShadowCasterTopologyVersion++; }
+                }
+            }
         }
 
         public int SubMeshIndex
         {
             get => m_SubMeshIndex;
-            set => m_SubMeshIndex = Mathf.Max(0, value);
+            set
+            {
+                int clamped = Mathf.Max(0, value);
+                if (m_SubMeshIndex != clamped)
+                {
+                    m_SubMeshIndex = clamped;
+                    unchecked { s_ShadowCasterTopologyVersion++; }
+                }
+            }
         }
 
         public Material Material
@@ -169,7 +247,11 @@ namespace VividRP.Runtime
                 {
                     m_Material = value;
                     m_CachedBoundsMaterial = null;
+                    m_CachedPassMaterial = null;
+                    m_CachedPassShader = null;
+                    m_CachedPassCount = -1;
                     m_WarnedNonInstancedMaterialId = EntityId.None;
+                    unchecked { s_ShadowCasterTopologyVersion++; }
                 }
             }
         }
@@ -250,13 +332,27 @@ namespace VividRP.Runtime
         public ShadowCastingMode ShadowCastingMode
         {
             get => m_ShadowCastingMode;
-            set => m_ShadowCastingMode = value;
+            set
+            {
+                if (m_ShadowCastingMode != value)
+                {
+                    m_ShadowCastingMode = value;
+                    unchecked { s_ShadowCasterTopologyVersion++; }
+                }
+            }
         }
 
         public bool SparseShadowShells
         {
             get => m_SparseShadowShells;
-            set => m_SparseShadowShells = value;
+            set
+            {
+                if (m_SparseShadowShells != value)
+                {
+                    m_SparseShadowShells = value;
+                    unchecked { s_ShadowCasterTopologyVersion++; }
+                }
+            }
         }
 
         public int ShadowShellCount
@@ -264,8 +360,13 @@ namespace VividRP.Runtime
             get => m_ShadowShellCount;
             set
             {
-                m_ShadowShellCount = Mathf.Clamp(value, MinShellCount, MaxShellCount);
-                InvalidateShellHeightUploads();
+                int clamped = Mathf.Clamp(value, MinShellCount, MaxShellCount);
+                if (m_ShadowShellCount != clamped)
+                {
+                    m_ShadowShellCount = clamped;
+                    InvalidateShellHeightUploads();
+                    unchecked { s_ShadowCasterTopologyVersion++; }
+                }
             }
         }
 
@@ -274,8 +375,13 @@ namespace VividRP.Runtime
             get => m_ShadowMaxHeight;
             set
             {
-                m_ShadowMaxHeight = Mathf.Clamp01(value);
-                InvalidateShellHeightUploads();
+                float clamped = Mathf.Clamp01(value);
+                if (!Mathf.Approximately(m_ShadowMaxHeight, clamped))
+                {
+                    m_ShadowMaxHeight = clamped;
+                    InvalidateShellHeightUploads();
+                    unchecked { s_ShadowCasterTopologyVersion++; }
+                }
             }
         }
 
@@ -324,27 +430,36 @@ namespace VividRP.Runtime
             CacheSiblingComponents();
             SyncSiblingMeshRendererState();
             InvalidateShellHeightUploads();
+            InvalidatePassCache();
 
             Matrix4x4 localToWorld = transform.localToWorldMatrix;
             m_CurrentLocalToWorld = localToWorld;
             m_PreviousLocalToWorld = localToWorld;
             m_LastTransformFrameCount = Time.frameCount;
             m_HasTransformHistory = true;
+            m_MovedThisFrame = false;
+            m_PreparedFrameCount = -1;
+            m_PreparedVisualValid = false;
             m_WarnedNonInstancedMaterialId = EntityId.None;
 
-            RenderPipelineManager.beginCameraRendering -= m_BeginCameraRenderingCallback;
-            RenderPipelineManager.beginCameraRendering += m_BeginCameraRenderingCallback;
+            if (!s_ActiveRenderers.Contains(this))
+                s_ActiveRenderers.Add(this);
+
+            unchecked { s_ShadowCasterTopologyVersion++; }
         }
 
         private void OnDisable()
         {
-            if (m_BeginCameraRenderingCallback != null)
-                RenderPipelineManager.beginCameraRendering -= m_BeginCameraRenderingCallback;
+            s_ActiveRenderers.Remove(this);
+            unchecked { s_ShadowCasterTopologyVersion++; }
 
             LastRenderedShellCount = 0;
             LastShadowShellCount = 0;
             LastDrawCallCount = 0;
             m_HasTransformHistory = false;
+            m_MovedThisFrame = false;
+            m_PreparedFrameCount = -1;
+            m_PreparedVisualValid = false;
         }
 
         private void OnValidate()
@@ -359,62 +474,224 @@ namespace VividRP.Runtime
             m_ShadowMaxHeight = Mathf.Clamp01(m_ShadowMaxHeight);
             m_ExtraBoundsPadding = Mathf.Max(0.0f, m_ExtraBoundsPadding);
             m_CachedBoundsMaterial = null;
+            InvalidatePassCache();
             m_WarnedNonInstancedMaterialId = EntityId.None;
             InvalidateShellHeightUploads();
+            unchecked { s_ShadowCasterTopologyVersion++; }
 
             if (isActiveAndEnabled)
                 SyncSiblingMeshRendererState();
         }
 
-        private void OnBeginCameraRendering(ScriptableRenderContext context, Camera camera)
+        internal bool TryPrepareVisualPass(
+            Camera camera,
+            int frameCount,
+            Plane[] frustumPlanes,
+            FurPassSlot passSlot,
+            out PreparedCommandDraw draw)
         {
-            if (camera == null || !isActiveAndEnabled)
-                return;
+            draw = default;
 
-            // Do not inject scene fur shells into Inspector material preview cameras.
-            if (camera.cameraType == CameraType.Preview)
-                return;
+            if (!isActiveAndEnabled || !gameObject.activeInHierarchy || camera == null)
+                return false;
 
-            int objectLayer = gameObject.layer;
-            if ((camera.cullingMask & (1 << objectLayer)) == 0)
-                return;
+            if (m_ShadowCastingMode == ShadowCastingMode.ShadowsOnly)
+                return false;
+
+            if (passSlot == FurPassSlot.MotionVectors && m_MotionVectorMode == MotionVectorGenerationMode.ForceNoMotion)
+                return false;
+
+            if ((camera.cullingMask & (1 << gameObject.layer)) == 0)
+                return false;
+
+#if UNITY_EDITOR
+            if (camera.cameraType == CameraType.SceneView)
+            {
+                if (!UnityEditor.SceneManagement.StageUtility.IsGameObjectRenderedByCamera(gameObject, camera))
+                    return false;
+
+                if (UnityEditor.SceneVisibilityManager.instance.IsHidden(gameObject))
+                    return false;
+            }
+#endif
+
+            EntityId camId = camera.GetEntityId();
+            bool cacheHit = m_PreparedFrameCount == frameCount
+                && m_PreparedCameraEntityId == camId
+                && m_PreparedVisualValid
+                && m_PreparedMesh != null
+                && m_PreparedMaterial != null;
+
+            if (!cacheHit)
+            {
+                if (!PrepareVisualForCamera(camera, camId, frameCount))
+                    return false;
+            }
+
+            int passIndex = ResolvePassIndex(m_PreparedMaterial, passSlot);
+            if (passIndex < 0)
+                return false;
+
+            if (frustumPlanes != null && !GeometryUtility.TestPlanesAABB(frustumPlanes, m_PreparedWorldBounds))
+                return false;
+
+            draw = new PreparedCommandDraw
+            {
+                Mesh = m_PreparedMesh,
+                SubMeshIndex = m_PreparedSubMeshIndex,
+                Material = m_PreparedMaterial,
+                PassIndex = passIndex,
+                Matrices = m_InstanceMatrices,
+                ShellCount = m_PreparedVisualShellCount,
+                PropertyBlock = m_VisualPropertyBlock,
+                WorldBounds = m_PreparedWorldBounds,
+            };
+            return true;
+        }
+
+        internal bool IsShadowCasterEligible(int cameraCullingMask, int frameCount, out bool movedThisFrame)
+        {
+            movedThisFrame = false;
+
+            if (!isActiveAndEnabled || !gameObject.activeInHierarchy)
+                return false;
+
+            if (m_ShadowCastingMode == ShadowCastingMode.Off)
+                return false;
+
+            if ((cameraCullingMask & (1 << gameObject.layer)) == 0)
+                return false;
+
+            Mesh mesh = ResolveMesh();
+            Material material = m_Material;
+            if (mesh == null || material == null || mesh.subMeshCount <= 0)
+                return false;
+
+            if (!ValidateMaterialInstancing(material))
+                return false;
+
+            if (ResolvePassIndex(material, FurPassSlot.ShadowCaster) < 0)
+                return false;
+
+            UpdateTransformHistory(transform.localToWorldMatrix, frameCount);
+            movedThisFrame = m_MovedThisFrame;
+            return true;
+        }
+
+        internal bool TryPrepareShadowCaster(
+            int cameraCullingMask,
+            Vector3 lodCameraPosWS,
+            bool hasLodCamera,
+            int frameCount,
+            out PreparedCommandDraw draw)
+        {
+            draw = default;
+
+            if (!isActiveAndEnabled || !gameObject.activeInHierarchy)
+                return false;
+
+            if (m_ShadowCastingMode == ShadowCastingMode.Off)
+                return false;
+
+            if ((cameraCullingMask & (1 << gameObject.layer)) == 0)
+                return false;
 
             Mesh mesh = ResolveMesh();
             Material material = m_Material;
             if (mesh == null || material == null)
-                return;
+                return false;
 
             int subMeshCount = mesh.subMeshCount;
             if (subMeshCount <= 0)
-                return;
+                return false;
 
-            int subMeshIndex = m_SubMeshIndex < subMeshCount ? m_SubMeshIndex : 0;
+            if (!ValidateMaterialInstancing(material))
+                return false;
 
-            if (!material.enableInstancing)
-            {
-                EntityId matId = material.GetEntityId();
-                if (m_WarnedNonInstancedMaterialId != matId)
-                {
-                    m_WarnedNonInstancedMaterialId = matId;
-                    Debug.LogWarning(
-                        $"[VividFurShellRenderer] Material '{material.name}' on '{name}' does not have GPU Instancing enabled. Enable Instancing on the material to render fur shells.",
-                        this);
-                }
-
-                return;
-            }
+            int shadowPassIndex = ResolvePassIndex(material, FurPassSlot.ShadowCaster);
+            if (shadowPassIndex < 0)
+                return false;
 
             EnsureRuntimeStorage();
 
             Matrix4x4 localToWorld = transform.localToWorldMatrix;
-            UpdateTransformHistory(localToWorld, Time.frameCount);
+            UpdateTransformHistory(localToWorld, frameCount);
 
             float maxExtrusion = EvaluateMaterialWorldExtrusion(material);
             Bounds worldBounds = ComputeExpandedWorldBounds(mesh.bounds, localToWorld, maxExtrusion);
             LastWorldBounds = worldBounds;
 
-            Vector3 cameraPosWS = camera.transform.position;
-            float distanceToCamera = Vector3.Distance(cameraPosWS, worldBounds.center);
+            int visualShellCount = hasLodCamera
+                ? ComputeLodShellCount(
+                    m_ShellCount,
+                    m_EnableDistanceLod,
+                    Vector3.Distance(lodCameraPosWS, worldBounds.center),
+                    m_LodNearDistance,
+                    m_LodFarDistance,
+                    m_MinLodShellCount)
+                : m_ShellCount;
+
+            bool useSparseShadows = m_SparseShadowShells;
+            int shadowShellCount = useSparseShadows
+                ? Mathf.Min(Mathf.Clamp(m_ShadowShellCount, MinShellCount, MaxShellCount), visualShellCount)
+                : visualShellCount;
+
+            if (shadowShellCount <= 0)
+                return false;
+
+            PopulateInstanceMatrices(shadowShellCount, m_CurrentLocalToWorld);
+
+            float shadowMaxHeight = useSparseShadows ? m_ShadowMaxHeight : 1.0f;
+            EnsureShadowShellHeightsUploaded(shadowShellCount, shadowMaxHeight, m_HeightDistributionPower, m_OutsideInOrder);
+            MaterialPropertyBlock shadowBlock = m_ShadowPropertyBlock;
+
+            LastShadowShellCount = shadowShellCount;
+            if (m_ShadowCastingMode == ShadowCastingMode.ShadowsOnly)
+            {
+                LastRenderedShellCount = 0;
+                LastDrawCallCount = 1;
+            }
+
+            draw = new PreparedCommandDraw
+            {
+                Mesh = mesh,
+                SubMeshIndex = m_SubMeshIndex < subMeshCount ? m_SubMeshIndex : 0,
+                Material = material,
+                PassIndex = shadowPassIndex,
+                Matrices = m_InstanceMatrices,
+                ShellCount = shadowShellCount,
+                PropertyBlock = shadowBlock,
+                WorldBounds = worldBounds,
+            };
+            return true;
+        }
+
+        private bool PrepareVisualForCamera(Camera camera, EntityId camId, int frameCount)
+        {
+            m_PreparedVisualValid = false;
+
+            Mesh mesh = ResolveMesh();
+            Material material = m_Material;
+            if (mesh == null || material == null)
+                return false;
+
+            int subMeshCount = mesh.subMeshCount;
+            if (subMeshCount <= 0)
+                return false;
+
+            if (!ValidateMaterialInstancing(material))
+                return false;
+
+            EnsureRuntimeStorage();
+
+            Matrix4x4 localToWorld = transform.localToWorldMatrix;
+            UpdateTransformHistory(localToWorld, frameCount);
+
+            float maxExtrusion = EvaluateMaterialWorldExtrusion(material);
+            Bounds worldBounds = ComputeExpandedWorldBounds(mesh.bounds, localToWorld, maxExtrusion);
+            LastWorldBounds = worldBounds;
+
+            float distanceToCamera = Vector3.Distance(camera.transform.position, worldBounds.center);
             int visualShellCount = ComputeLodShellCount(
                 m_ShellCount,
                 m_EnableDistanceLod,
@@ -423,93 +700,107 @@ namespace VividRP.Runtime
                 m_LodFarDistance,
                 m_MinLodShellCount);
 
-            bool shouldCastShadows = m_ShadowCastingMode != ShadowCastingMode.Off;
-            bool shadowsOnly = m_ShadowCastingMode == ShadowCastingMode.ShadowsOnly;
-            bool useSparseShadows = shouldCastShadows && m_SparseShadowShells;
-            int shadowShellCount = shouldCastShadows
-                ? (useSparseShadows ? Mathf.Min(Mathf.Clamp(m_ShadowShellCount, MinShellCount, MaxShellCount), visualShellCount) : visualShellCount)
-                : 0;
+            if (visualShellCount <= 0)
+                return false;
 
-            int maxInstanceCount = shadowsOnly ? shadowShellCount : visualShellCount;
-            if (maxInstanceCount <= 0)
-                return;
-
-            PopulateInstanceData(maxInstanceCount, m_CurrentLocalToWorld, m_PreviousLocalToWorld);
-
-            RenderParams renderParams = new RenderParams(material)
-            {
-                layer = objectLayer,
-                renderingLayerMask = m_RenderingLayerMask,
-                worldBounds = worldBounds,
-                camera = camera,
-                receiveShadows = m_ReceiveShadows,
-                reflectionProbeUsage = ReflectionProbeUsage.BlendProbes,
-                lightProbeUsage = LightProbeUsage.BlendProbes,
-                motionVectorMode = m_MotionVectorMode,
-            };
-
-            if (shadowsOnly)
-            {
-                if (useSparseShadows)
-                {
-                    EnsureShadowShellHeightsUploaded(shadowShellCount, m_ShadowMaxHeight, m_HeightDistributionPower, m_OutsideInOrder);
-                    renderParams.matProps = m_ShadowPropertyBlock;
-                }
-                else
-                {
-                    EnsureVisualShellHeightsUploaded(visualShellCount, m_HeightDistributionPower, m_OutsideInOrder);
-                    renderParams.matProps = m_VisualPropertyBlock;
-                }
-
-                renderParams.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
-                Graphics.RenderMeshInstanced(renderParams, mesh, subMeshIndex, m_InstanceData, shadowShellCount);
-
-                LastRenderedShellCount = 0;
-                LastShadowShellCount = shadowShellCount;
-                LastDrawCallCount = 1;
-                return;
-            }
-
+            PopulateInstanceMatrices(visualShellCount, m_CurrentLocalToWorld);
             EnsureVisualShellHeightsUploaded(visualShellCount, m_HeightDistributionPower, m_OutsideInOrder);
 
-            if (useSparseShadows)
+            // Upload previous transform into the shared MaterialPropertyBlock so CommandBuffer.DrawMeshInstanced
+            // preserves exact Object Motion Vectors for moving/animating fur objects.
+            Matrix4x4 prevMatrix = m_MotionVectorMode == MotionVectorGenerationMode.Object
+                ? m_PreviousLocalToWorld
+                : m_CurrentLocalToWorld;
+            bool objectMoved = m_MotionVectorMode == MotionVectorGenerationMode.Object && m_MovedThisFrame;
+            m_VisualPropertyBlock.SetMatrix(s_FurPrevObjectToWorldId, prevMatrix);
+            m_VisualPropertyBlock.SetFloat(s_FurUsePrevObjectToWorldId, 1.0f);
+            m_VisualPropertyBlock.SetFloat(s_FurObjectMovedId, objectMoved ? 1.0f : 0.0f);
+
+            m_PreparedCameraEntityId = camId;
+            m_PreparedFrameCount = frameCount;
+            m_PreparedMesh = mesh;
+            m_PreparedSubMeshIndex = m_SubMeshIndex < subMeshCount ? m_SubMeshIndex : 0;
+            m_PreparedMaterial = material;
+            m_PreparedVisualShellCount = visualShellCount;
+            m_PreparedWorldBounds = worldBounds;
+            m_PreparedVisualValid = true;
+
+            bool castsShadow = m_ShadowCastingMode != ShadowCastingMode.Off;
+            LastRenderedShellCount = visualShellCount;
+            if (!castsShadow)
+                LastShadowShellCount = 0;
+            LastDrawCallCount = castsShadow ? 2 : 1;
+            return true;
+        }
+
+        private bool ValidateMaterialInstancing(Material material)
+        {
+            if (material.enableInstancing)
+                return true;
+
+            EntityId matId = material.GetEntityId();
+            if (m_WarnedNonInstancedMaterialId != matId)
             {
-                // Pass 1: Visual shells (PreDepth, GBuffer, MotionVectors) without shadow overdraw.
-                renderParams.shadowCastingMode = ShadowCastingMode.Off;
-                renderParams.matProps = m_VisualPropertyBlock;
-                Graphics.RenderMeshInstanced(renderParams, mesh, subMeshIndex, m_InstanceData, visualShellCount);
-
-                // Pass 2: Sparse core shells for VSM / CSM shadow passes only.
-                EnsureShadowShellHeightsUploaded(shadowShellCount, m_ShadowMaxHeight, m_HeightDistributionPower, m_OutsideInOrder);
-                renderParams.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
-                renderParams.matProps = m_ShadowPropertyBlock;
-                Graphics.RenderMeshInstanced(renderParams, mesh, subMeshIndex, m_InstanceData, shadowShellCount);
-
-                LastRenderedShellCount = visualShellCount;
-                LastShadowShellCount = shadowShellCount;
-                LastDrawCallCount = 2;
+                m_WarnedNonInstancedMaterialId = matId;
+                Debug.LogWarning(
+                    $"[VividFurShellRenderer] Material '{material.name}' on '{name}' does not have GPU Instancing enabled. Enable Instancing on the material to render fur shells.",
+                    this);
             }
-            else
+
+            return false;
+        }
+
+        private int ResolvePassIndex(Material material, FurPassSlot slot)
+        {
+            if (material == null)
+                return -1;
+
+            Shader shader = material.shader;
+            int passCount = material.passCount;
+            if (!ReferenceEquals(m_CachedPassMaterial, material)
+                || !ReferenceEquals(m_CachedPassShader, shader)
+                || m_CachedPassCount != passCount)
             {
-                // Single instanced draw call for both visual and shadow passes (or shadows disabled).
-                renderParams.shadowCastingMode = m_ShadowCastingMode;
-                renderParams.matProps = m_VisualPropertyBlock;
-                Graphics.RenderMeshInstanced(renderParams, mesh, subMeshIndex, m_InstanceData, visualShellCount);
-
-                LastRenderedShellCount = visualShellCount;
-                LastShadowShellCount = shouldCastShadows ? visualShellCount : 0;
-                LastDrawCallCount = 1;
+                m_CachedPassMaterial = material;
+                m_CachedPassShader = shader;
+                m_CachedPassCount = passCount;
+                m_PreDepthPassIndex = material.FindPass("VividPreDepth");
+                m_GBufferPassIndex = material.FindPass("VividGBuffer");
+                m_MotionVectorsPassIndex = material.FindPass("MotionVectors");
+                m_ToonForwardPassIndex = material.FindPass("VividToonForward");
+                m_ShadowCasterPassIndex = material.FindPass("ShadowCaster");
             }
+
+            return slot switch
+            {
+                FurPassSlot.PreDepth => m_PreDepthPassIndex,
+                FurPassSlot.GBuffer => m_GBufferPassIndex,
+                FurPassSlot.MotionVectors => m_MotionVectorsPassIndex,
+                FurPassSlot.ToonForward => m_ToonForwardPassIndex,
+                FurPassSlot.ShadowCaster => m_ShadowCasterPassIndex,
+                _ => -1,
+            };
+        }
+
+        private void InvalidatePassCache()
+        {
+            m_CachedPassMaterial = null;
+            m_CachedPassShader = null;
+            m_CachedPassCount = -1;
+            m_PreDepthPassIndex = -1;
+            m_GBufferPassIndex = -1;
+            m_MotionVectorsPassIndex = -1;
+            m_ToonForwardPassIndex = -1;
+            m_ShadowCasterPassIndex = -1;
         }
 
         private void EnsureRuntimeStorage()
         {
-            m_InstanceData ??= new ShellInstanceData[MaxShellCount];
+            m_InstanceMatrices ??= new Matrix4x4[MaxShellCount];
             m_VisualShellHeights ??= new float[MaxShellCount];
             m_ShadowShellHeights ??= new float[MaxShellCount];
             m_VisualPropertyBlock ??= new MaterialPropertyBlock();
             m_ShadowPropertyBlock ??= new MaterialPropertyBlock();
-            m_BeginCameraRenderingCallback ??= OnBeginCameraRendering;
         }
 
         private void CacheSiblingComponents()
@@ -542,6 +833,7 @@ namespace VividRP.Runtime
         {
             m_UploadedVisualShellCount = -1;
             m_UploadedShadowShellCount = -1;
+            m_PreparedVisualValid = false;
         }
 
         private void UpdateTransformHistory(Matrix4x4 localToWorld, int frameCount)
@@ -552,6 +844,7 @@ namespace VividRP.Runtime
                 m_PreviousLocalToWorld = localToWorld;
                 m_LastTransformFrameCount = frameCount;
                 m_HasTransformHistory = true;
+                m_MovedThisFrame = false;
                 return;
             }
 
@@ -560,23 +853,19 @@ namespace VividRP.Runtime
                 m_PreviousLocalToWorld = m_CurrentLocalToWorld;
                 m_CurrentLocalToWorld = localToWorld;
                 m_LastTransformFrameCount = frameCount;
+                m_MovedThisFrame = m_CurrentLocalToWorld != m_PreviousLocalToWorld;
             }
-            else
+            else if (localToWorld != m_CurrentLocalToWorld)
             {
                 m_CurrentLocalToWorld = localToWorld;
+                m_MovedThisFrame = true;
             }
         }
 
-        private void PopulateInstanceData(int instanceCount, Matrix4x4 currentLocalToWorld, Matrix4x4 previousLocalToWorld)
+        private void PopulateInstanceMatrices(int instanceCount, Matrix4x4 currentLocalToWorld)
         {
-            ShellInstanceData entry = new ShellInstanceData
-            {
-                objectToWorld = currentLocalToWorld,
-                prevObjectToWorld = previousLocalToWorld,
-            };
-
             for (int i = 0; i < instanceCount; i++)
-                m_InstanceData[i] = entry;
+                m_InstanceMatrices[i] = currentLocalToWorld;
         }
 
         private void EnsureVisualShellHeightsUploaded(int shellCount, float heightPower, bool outsideInOrder)
@@ -757,7 +1046,7 @@ namespace VividRP.Runtime
 
         /// <summary>
         /// Runs the complete steady-state per-camera preparation path (bounds, distance LOD, shell height upload,
-        /// instance buffer fill) without submitting a GPU draw call. Used by allocation regression tests.
+        /// instance matrix buffer fill) without submitting a GPU draw call. Used by allocation regression tests.
         /// </summary>
         internal void PrepareFrameDataForTest(
             Vector3 cameraPositionWS,
@@ -788,8 +1077,11 @@ namespace VividRP.Runtime
                 ? (useSparseShadows ? Mathf.Min(Mathf.Clamp(m_ShadowShellCount, MinShellCount, MaxShellCount), visualShellCount) : visualShellCount)
                 : 0;
 
-            PopulateInstanceData(visualShellCount, m_CurrentLocalToWorld, m_PreviousLocalToWorld);
+            PopulateInstanceMatrices(visualShellCount, m_CurrentLocalToWorld);
             EnsureVisualShellHeightsUploaded(visualShellCount, m_HeightDistributionPower, m_OutsideInOrder);
+            m_VisualPropertyBlock.SetMatrix(s_FurPrevObjectToWorldId, m_PreviousLocalToWorld);
+            m_VisualPropertyBlock.SetFloat(s_FurUsePrevObjectToWorldId, 1.0f);
+            m_VisualPropertyBlock.SetFloat(s_FurObjectMovedId, m_MovedThisFrame ? 1.0f : 0.0f);
             if (useSparseShadows && shadowShellCount > 0)
                 EnsureShadowShellHeightsUploaded(shadowShellCount, m_ShadowMaxHeight, m_HeightDistributionPower, m_OutsideInOrder);
         }
@@ -809,10 +1101,106 @@ namespace VividRP.Runtime
         internal ShellInstanceData GetInstanceDataForTest(int index)
         {
             EnsureRuntimeStorage();
-            return m_InstanceData[index];
+            m_TestInstanceData ??= new ShellInstanceData[MaxShellCount];
+            m_TestInstanceData[index] = new ShellInstanceData
+            {
+                objectToWorld = m_InstanceMatrices[index],
+                prevObjectToWorld = m_PreviousLocalToWorld,
+            };
+            return m_TestInstanceData[index];
         }
 
 #if UNITY_EDITOR
+        internal bool TryGetEditorPickingGeometry(
+            out Mesh mesh,
+            out int subMeshIndex,
+            out Material sourceMaterial,
+            out Bounds worldBounds,
+            out Matrix4x4 localToWorld)
+        {
+            mesh = ResolveMesh();
+            sourceMaterial = m_Material;
+            subMeshIndex = 0;
+            worldBounds = default;
+            localToWorld = default;
+
+            if (mesh == null)
+                return false;
+
+            int subMeshCount = mesh.subMeshCount;
+            if (subMeshCount <= 0)
+                return false;
+
+            subMeshIndex = m_SubMeshIndex < subMeshCount ? m_SubMeshIndex : 0;
+            localToWorld = transform.localToWorldMatrix;
+            float maxExtrusion = sourceMaterial != null
+                ? EvaluateMaterialWorldExtrusion(sourceMaterial)
+                : m_ExtraBoundsPadding;
+            worldBounds = ComputeExpandedWorldBounds(mesh.bounds, localToWorld, maxExtrusion);
+            return true;
+        }
+
+        internal void CopyEditorPickingProperties(MaterialPropertyBlock mpb, Mesh mesh, Material sourceMaterial)
+        {
+            mpb.Clear();
+
+            float cull = sourceMaterial != null && sourceMaterial.HasProperty(s_CullId)
+                ? sourceMaterial.GetFloat(s_CullId)
+                : (float)CullMode.Back;
+            mpb.SetFloat(s_CullId, cull);
+
+            if (sourceMaterial == null || m_ShellCount <= 1)
+            {
+                mpb.SetFloat(s_FurLengthId, 0.0f);
+                mpb.SetFloat(s_PickingShellHeightId, 0.0f);
+                return;
+            }
+
+            float furLength = sourceMaterial.HasProperty(s_FurLengthId)
+                ? sourceMaterial.GetFloat(s_FurLengthId)
+                : 0.0f;
+            mpb.SetFloat(s_FurLengthId, furLength);
+            mpb.SetFloat(s_PickingShellHeightId, 0.55f);
+
+            bool hasUv7 = mesh != null && mesh.HasVertexAttribute(VertexAttribute.TexCoord7);
+            float useUv7 = hasUv7 && sourceMaterial.HasProperty(s_UseUv7SmoothNormalId)
+                ? sourceMaterial.GetFloat(s_UseUv7SmoothNormalId)
+                : 0.0f;
+            mpb.SetFloat(s_UseUv7SmoothNormalId, useUv7);
+
+            bool hasUv2 = mesh != null && mesh.HasVertexAttribute(VertexAttribute.TexCoord2);
+            float useUv2 = hasUv2 && sourceMaterial.HasProperty(s_UseUv2CombFlowId)
+                ? sourceMaterial.GetFloat(s_UseUv2CombFlowId)
+                : 0.0f;
+            mpb.SetFloat(s_UseUv2CombFlowId, useUv2);
+
+            bool hasColor = mesh != null && mesh.HasVertexAttribute(VertexAttribute.Color);
+            float vertexMaskWeight = hasColor && sourceMaterial.HasProperty(s_VertexLengthMaskWeightId)
+                ? sourceMaterial.GetFloat(s_VertexLengthMaskWeightId)
+                : 0.0f;
+            mpb.SetFloat(s_VertexLengthMaskWeightId, vertexMaskWeight);
+
+            Vector4 combDir = sourceMaterial.HasProperty(s_CombDirWSId)
+                ? sourceMaterial.GetVector(s_CombDirWSId)
+                : new Vector4(0.0f, -1.0f, 0.0f, 0.0f);
+            mpb.SetVector(s_CombDirWSId, combDir);
+
+            float combBend = sourceMaterial.HasProperty(s_CombBendStrengthId)
+                ? sourceMaterial.GetFloat(s_CombBendStrengthId)
+                : 0.0f;
+            mpb.SetFloat(s_CombBendStrengthId, combBend);
+
+            Vector4 gravityWS = sourceMaterial.HasProperty(s_GravityWSId)
+                ? sourceMaterial.GetVector(s_GravityWSId)
+                : new Vector4(0.0f, -1.0f, 0.0f, 0.0f);
+            mpb.SetVector(s_GravityWSId, gravityWS);
+
+            float gravityStrength = sourceMaterial.HasProperty(s_GravityStrengthId)
+                ? sourceMaterial.GetFloat(s_GravityStrengthId)
+                : 0.0f;
+            mpb.SetFloat(s_GravityStrengthId, gravityStrength);
+        }
+
         private void OnDrawGizmosSelected()
         {
             Mesh mesh = ResolveMesh();

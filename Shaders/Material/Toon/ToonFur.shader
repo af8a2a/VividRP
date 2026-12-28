@@ -1,5 +1,5 @@
 // VividRP Route A Stylized Character Shell-Based Fur Shader (Cat Tail / Fox Tail / Fluffy Ears / Plush Trim)
-// Driven via VividFurShellRenderer (Graphics.RenderMeshInstanced, outside-in h: 1 -> 0, zero GC):
+// Driven via VividFurShellRenderer (CommandBuffer.DrawMeshInstanced, outside-in h: 1 -> 0, zero GC):
 //   - Pass 1 (VividPreDepth)    : Combed curved shell WPO + clumped fur strand AlphaClip (Early-Z gate)
 //   - Pass 2 (ShadowCaster)     : Sparse core-shell CSM + VirtualShadowMap (VSM) shadow caster
 //   - Pass 3 (VividGBuffer)     : Lightweight UNLIT SurfaceSummary stub (ZTest Equal + [earlydepthstencil], 0 UAV writes)
@@ -28,8 +28,16 @@ Shader "VividRP/Material/Toon/ToonFur"
         [Sub(FurGeometry)] _WindFrequency("Wind Frequency", Range(0.1, 10.0)) = 2.0
 
         [Main(FurStrands, _, on, off)] _FurStrands("Anime Fur Clumps & Strands", Float) = 1
+        [SubEnum(FurStrands, Procedural Strands, 0, Heightfield Plush, 1)] _FurPatternMode("Fur Pattern Mode", Float) = 0
         [SubToggle(FurStrands, _)] _FurUseUV1("Sample Fur Lattice With Cylindrical UV1", Float) = 1
         [SubToggle(FurStrands, _)] _CylindricalWrapU("Seamless 360 Cylindrical U Wrap", Float) = 1
+        [Tex(FurStrands)] _FurHeightMap("Plush Curl Height Map (Linear R)", 2D) = "white" {}
+        [Sub(FurStrands)] _FurHeightTiling("Plush Height Tiling & Offset", Vector) = (6.0, 6.0, 0.0, 0.0)
+        [Sub(FurStrands)] _PlushHeightPower("Plush Curl Dome Profile", Range(0.35, 2.5)) = 0.85
+        [Sub(FurStrands)] _PlushSoftness("Plush Curl Edge Softness", Range(0.01, 0.35)) = 0.08
+        [Sub(FurStrands)] _PlushFuzzDetail("Downy Micro-Fuzz Wisp Blend", Range(0.0, 0.85)) = 0.28
+        [Sub(FurStrands)] _PlushFuzzFreq("Downy Micro-Fuzz Frequency", Range(12.0, 140.0)) = 52.0
+        [Sub(FurStrands)] _PlushSlopeNormal("Plush Heightfield Slope Normal", Range(0.0, 1.5)) = 0.55
         [Tex(FurStrands)] _FurMaskMap("Fur Density Mask (R: Length/Density, G: AO)", 2D) = "white" {}
         [Sub(FurStrands)] _StrandTiling("Strand UV Tiling (X:Around, Y:Along)", Vector) = (2.0, 7.5, 0.0, 0.0)
         [Sub(FurStrands)] _FurDensity("Fine Strand Density", Range(8.0, 180.0)) = 44.0
@@ -50,6 +58,8 @@ Shader "VividRP/Material/Toon/ToonFur"
         [MainTexture] [Tex(BaseColors, _BaseColor)] _BaseMap("Base Albedo Map (sRGB UV0)", 2D) = "white" {}
         [HideInInspector] [MainColor] _BaseColor("Base Color", Color) = (1, 1, 1, 1)
         [TilingOffset(BaseColors)] _BaseMap_ST("Base UV Tiling & Offset", Vector) = (1, 1, 0, 0)
+        [Tex(BaseColors)] _BumpMap("Plush Micro Normal Map (Tangent)", 2D) = "bump" {}
+        [Sub(BaseColors)] _BumpScale("Plush Micro Normal Scale", Range(0.0, 2.0)) = 0.0
         [Sub(BaseColors)] _RootTint("Fur Root Tint (Inner Shell)", Color) = (0.58, 0.44, 0.74, 1.0)
         [Sub(BaseColors)] _TipTint("Fur Tip Tint (Outer Shell)", Color) = (1.12, 1.06, 1.18, 1.0)
         [Sub(BaseColors)] _ColorGradientPower("Root-to-Tip Gradient Power", Range(0.25, 3.0)) = 1.05
@@ -77,6 +87,7 @@ Shader "VividRP/Material/Toon/ToonFur"
         [Sub(ToonShading)] _GTAOWeight("GTAO Crevice Weight", Range(0.0, 1.0)) = 0.32
         [Sub(ToonShading)] _LumenGIWeight("Lumen Real-Time GI Weight", Range(0.0, 1.0)) = 0.88
         [Sub(ToonShading)] _IndirectChromaPreserve("GI Shadow Chroma Preserve", Range(0.0, 1.0)) = 0.75
+        [Sub(ToonShading)] _AmbientShDcLock("SH-DC Ambient Luminance Lock", Range(0.0, 1.0)) = 0.0
         [Sub(ToonShading)] _AmbientWeight("Sky Ambient Weight", Range(0.0, 1.5)) = 0.90
         [Sub(ToonShading)] _MinAmbientFloor("Min Ambient Floor", Range(0.0, 0.5)) = 0.05
         [Sub(ToonShading)] _FogWeight("Environment Fog Weight", Range(0.0, 1.0)) = 1.0
@@ -90,6 +101,7 @@ Shader "VividRP/Material/Toon/ToonFur"
         [Sub(FurSpecAndFuzz)] _FuzzRimIntensity("Backlit Fuzz Halo Intensity", Range(0.0, 3.0)) = 0.95
         [Sub(FurSpecAndFuzz)] _FuzzRimPower("Backlit Fuzz Rim Power", Range(1.0, 8.0)) = 2.6
         [Sub(FurSpecAndFuzz)] _FuzzBacklitBoost("Backlit Transmission Boost", Range(0.0, 2.0)) = 0.85
+        [Sub(FurSpecAndFuzz)] _LitGrazingIbl("Lit-Side Grazing IBL Rim", Range(0.0, 2.5)) = 0.0
 
         [Main(RimLight, _, on, off)] _RimGroup("Depth Rim Light", Float) = 1
         [Sub(RimLight)] _RimColor("Depth Rim Color", Color) = (0.96, 0.88, 1.0, 1.0)
@@ -136,8 +148,15 @@ Shader "VividRP/Material/Toon/ToonFur"
                 float4 _WindDirWS;
                 float _WindStrength;
                 float _WindFrequency;
+                float _FurPatternMode;
                 float _FurUseUV1;
                 float _CylindricalWrapU;
+                float4 _FurHeightTiling;
+                float _PlushHeightPower;
+                float _PlushSoftness;
+                float _PlushFuzzDetail;
+                float _PlushFuzzFreq;
+                float _PlushSlopeNormal;
                 float4 _StrandTiling;
                 float _FurDensity;
                 float _ClumpScale;
@@ -154,6 +173,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 float _HybridMaxParallax;
                 float4 _BaseColor;
                 float4 _BaseMap_ST;
+                float _BumpScale;
                 float4 _RootTint;
                 float4 _TipTint;
                 float _ColorGradientPower;
@@ -178,6 +198,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 float _GTAOWeight;
                 float _LumenGIWeight;
                 float _IndirectChromaPreserve;
+                float _AmbientShDcLock;
                 float _AmbientWeight;
                 float _MinAmbientFloor;
                 float _FogWeight;
@@ -189,6 +210,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                 float _FuzzRimIntensity;
                 float _FuzzRimPower;
                 float _FuzzBacklitBoost;
+                float _LitGrazingIbl;
                 float4 _RimColor;
                 float _RimIntensity;
                 float _RimWidthPx;
@@ -199,9 +221,11 @@ Shader "VividRP/Material/Toon/ToonFur"
                 float _FresnelRimWeight;
             CBUFFER_END
 
-            TEXTURE2D(_BaseMap);     SAMPLER(sampler_BaseMap);
-            TEXTURE2D(_FurMaskMap);  SAMPLER(sampler_FurMaskMap);
-            TEXTURE2D(_RampAtlas);   SAMPLER(sampler_RampAtlas);
+            TEXTURE2D(_BaseMap);      SAMPLER(sampler_BaseMap);
+            TEXTURE2D(_BumpMap);      SAMPLER(sampler_BumpMap);
+            TEXTURE2D(_FurHeightMap); SAMPLER(sampler_FurHeightMap);
+            TEXTURE2D(_FurMaskMap);   SAMPLER(sampler_FurMaskMap);
+            TEXTURE2D(_RampAtlas);    SAMPLER(sampler_RampAtlas);
         ENDHLSL
 
         // =====================================================================
@@ -573,15 +597,34 @@ Shader "VividRP/Material/Toon/ToonFur"
                     float3 curPosWS = basePosWS + VividToonFurEvaluateVertexOffset(
                         basePosWS, normalWS, combWS, input.color.r, h, _TimeParameters.x);
 
-                    float4 prevPosOS = unity_MotionVectorsParams.x == 1.0f
-                        ? float4(input.positionOld, 1.0f)
-                        : input.positionOS;
-                    float3 prevBasePosWS = mul(UNITY_PREV_MATRIX_M, prevPosOS).xyz;
-                    float3 prevNormalWS = SafeNormalize(mul((float3x3)UNITY_PREV_MATRIX_M, smoothNOS));
-                    float3 prevCombWS = (_UseUv2CombFlow > 0.5f && dot(input.uv2CombOS, input.uv2CombOS) > 0.01f)
-                        ? SafeNormalize(mul((float3x3)UNITY_PREV_MATRIX_M, input.uv2CombOS))
-                        : combWS;
-                    prevCombWS = SafeNormalize(prevCombWS - prevNormalWS * dot(prevCombWS, prevNormalWS));
+                    bool useCustomPrevMatrix = _VividFurUsePrevObjectToWorld > 0.5f;
+                    float3 prevBasePosWS;
+                    float3 prevNormalWS;
+                    float3 prevCombWS;
+                    if (useCustomPrevMatrix && _VividFurObjectMoved < 0.5f)
+                    {
+                        prevBasePosWS = basePosWS;
+                        prevNormalWS = normalWS;
+                        prevCombWS = combWS;
+                    }
+                    else
+                    {
+                        // CommandBuffer.DrawMeshInstanced does not populate UnityPerDraw.unity_MotionVectorsParams,
+                        // so never read unity_MotionVectorsParams.x / input.positionOld on the custom-matrix rigid path
+                        // (stale 1.0 from a preceding SkinnedMeshRenderer would read zeroed UV4 as prevPosOS).
+                        float4 prevPosOS = (!useCustomPrevMatrix && unity_MotionVectorsParams.x == 1.0f)
+                            ? float4(input.positionOld, 1.0f)
+                            : input.positionOS;
+                        float4x4 prevMatrixM = useCustomPrevMatrix
+                            ? _VividFurPrevObjectToWorld
+                            : UNITY_PREV_MATRIX_M;
+                        prevBasePosWS = mul(prevMatrixM, prevPosOS).xyz;
+                        prevNormalWS = SafeNormalize(mul((float3x3)prevMatrixM, smoothNOS));
+                        prevCombWS = (_UseUv2CombFlow > 0.5f && dot(input.uv2CombOS, input.uv2CombOS) > 0.01f)
+                            ? SafeNormalize(mul((float3x3)prevMatrixM, input.uv2CombOS))
+                            : combWS;
+                        prevCombWS = SafeNormalize(prevCombWS - prevNormalWS * dot(prevCombWS, prevNormalWS));
+                    }
                     float3 prevPosWS = prevBasePosWS + VividToonFurEvaluateVertexOffset(
                         prevBasePosWS, prevNormalWS, prevCombWS, input.color.r, h, _LastTimeParameters.x);
 
@@ -597,6 +640,13 @@ Shader "VividRP/Material/Toon/ToonFur"
                 {
                     UNITY_SETUP_INSTANCE_ID(input);
                     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+
+                    if (_VividFurUsePrevObjectToWorld > 0.5f)
+                    {
+                        if (input.moved > 0.0f)
+                            return EncodeMotionVectorFromCsPositionsUnchecked(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+                        return EncodeCameraMotionVectorFromCsPositionsUnchecked(input.positionCSNoJitter, input.previousPositionCSNoJitter);
+                    }
 
                     if (input.moved > 0.0f)
                         return EncodeMotionVectorFromCsPositions(input.positionCSNoJitter, input.previousPositionCSNoJitter);
@@ -657,6 +707,7 @@ Shader "VividRP/Material/Toon/ToonFur"
                     float2 uv0        : TEXCOORD3;
                     float2 uv1        : TEXCOORD4;
                     float4 color      : TEXCOORD5;
+                    float4 tangentWS  : TEXCOORD6;
                     UNITY_VERTEX_INPUT_INSTANCE_ID
                     UNITY_VERTEX_OUTPUT_STEREO
                 };
@@ -684,6 +735,9 @@ Shader "VividRP/Material/Toon/ToonFur"
                     o.uv0 = input.uv0;
                     o.uv1 = input.uv1;
                     o.color = input.color;
+                    o.tangentWS = float4(
+                        TransformObjectToWorldDir(input.tangentOS.xyz),
+                        input.tangentOS.w * GetOddNegativeScale());
                     return o;
                 }
 
@@ -694,7 +748,8 @@ Shader "VividRP/Material/Toon/ToonFur"
                 {
                     UNITY_SETUP_INSTANCE_ID(input);
                     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
-                    VividToonSetupPerObject();
+                    if (_VividFurUsePrevObjectToWorld <= 0.5f)
+                        VividToonSetupPerObject();
 
                     float h = saturate(UNITY_ACCESS_INSTANCED_PROP(VividFurInstancedProps, _ShellHeight));
                     float faceSign = IS_FRONT_VFACE(frontFace, 1.0f, -1.0f);
@@ -716,13 +771,30 @@ Shader "VividRP/Material/Toon/ToonFur"
                         unusedAlpha, unusedCutoff, hEff, strand);
                     h = hEff;
 
-                    // Perturb shading normal softly around macro fur tufts + fine strands for tactile 3D relief
+                    // Perturb shading normal softly around macro fur tufts + fine strands + optional plush micro-normal
                     float3 N = geomN;
-                    if (_StrandNormalStrength > 1e-4f && h > 1e-4f)
+                    float3 surfT, surfB;
+                    VividToonFurBuildTangentFrame(geomN, input.tangentWS, surfT, surfB);
+                    if (_BumpScale > 1e-4f)
                     {
-                        float2 combinedTilt = (strand.clumpOffsetTS * 0.65f + strand.strandOffsetTS * 0.35f)
-                            * saturate(_StrandNormalStrength) * sqrt(h);
-                        N = SafeNormalize(geomN + combB * combinedTilt.x + combT * combinedTilt.y);
+                        float3 microTS = UnpackNormalScale(SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, baseUv), _BumpScale);
+                        N = SafeNormalize(surfT * microTS.x + surfB * microTS.y + geomN * microTS.z);
+                    }
+                    if (_StrandNormalStrength > 1e-4f)
+                    {
+                        float reliefWeight = (_FurPatternMode > 0.5f) ? lerp(0.55f, 1.0f, sqrt(h)) : sqrt(h);
+                        if (_FurPatternMode > 0.5f)
+                        {
+                            float2 curlTilt = (strand.clumpOffsetTS * 0.78f + strand.strandOffsetTS * 0.22f)
+                                * saturate(_StrandNormalStrength) * reliefWeight;
+                            N = SafeNormalize(N + surfT * curlTilt.x + surfB * curlTilt.y);
+                        }
+                        else if (h > 1e-4f)
+                        {
+                            float2 combinedTilt = (strand.clumpOffsetTS * 0.65f + strand.strandOffsetTS * 0.35f)
+                                * saturate(_StrandNormalStrength) * reliefWeight;
+                            N = SafeNormalize(N + combB * combinedTilt.x + combT * combinedTilt.y);
+                        }
                     }
                     float NdotV = saturate(dot(N, V));
 
@@ -798,10 +870,12 @@ Shader "VividRP/Material/Toon/ToonFur"
                     s.sheenColor = _FuzzRimColor.rgb;
                     s.sheenWeight = 0.35f * fuzzShellWeight;
                     s.envSpecIntensity = _EnvSpecIntensity * tipSpecMask;
+                    s.litGrazingIblIntensity = max(_LitGrazingIbl, 0.0f) * tipSpecMask;
                     // Dampen screen-space GTAO gently on outer wispy tips so tips stay airy and never turn grey
                     s.gtaoWeight = _GTAOWeight * lerp(1.0f, 0.35f, h);
                     s.lumenGiWeight = _LumenGIWeight;
                     s.indirectChromaPreserve = _IndirectChromaPreserve;
+                    s.ambientShDcLock = saturate(_AmbientShDcLock);
                     s.useRampAtlas = _UseRampAtlas;
                     s.rampRowUV = _RampRowIndex;
                     s.rampOffset = _RampOffset + (shellAO - 1.0f) * 0.28f;
@@ -827,6 +901,147 @@ Shader "VividRP/Material/Toon/ToonFur"
                     // Add directional backlit fuzz sheen cleanly on top without double-counting shadow darkness
                     finalColor += fuzzHalo * 0.65f * lerp(0.45f, 1.0f, litWrap);
                     return float4(finalColor, 1.0f);
+                }
+            ENDHLSL
+        }
+
+        // =====================================================================
+        // Pass 6: ScenePickingPass (Editor SceneView clicking / marquee)
+        // =====================================================================
+        Pass
+        {
+            Name "ScenePickingPass"
+            Tags { "LightMode" = "Picking" }
+
+            ZWrite On
+            ZTest LEqual
+            Cull [_Cull]
+
+            HLSLPROGRAM
+                #pragma target 4.5
+                #pragma use_dxc
+                #pragma editor_sync_compilation
+                #pragma multi_compile_instancing
+                #pragma vertex VertToonFurPicking
+                #pragma fragment FragToonFurPicking
+
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
+
+                float4 _SelectionID;
+
+                struct ToonFurPickingAttributes
+                {
+                    float3 positionOS : POSITION;
+                    float3 normalOS   : NORMAL;
+                    float4 tangentOS  : TANGENT;
+                    float3 uv2CombOS  : TEXCOORD2;
+                    float4 uv7Smooth  : TEXCOORD7;
+                    float4 color      : COLOR;
+                    UNITY_VERTEX_INPUT_INSTANCE_ID
+                };
+
+                struct ToonFurPickingVaryings
+                {
+                    float4 positionCS : SV_POSITION;
+                    UNITY_VERTEX_INPUT_INSTANCE_ID
+                    UNITY_VERTEX_OUTPUT_STEREO
+                };
+
+                ToonFurPickingVaryings VertToonFurPicking(ToonFurPickingAttributes input)
+                {
+                    ToonFurPickingVaryings o = (ToonFurPickingVaryings)0;
+                    UNITY_SETUP_INSTANCE_ID(input);
+                    UNITY_TRANSFER_INSTANCE_ID(input, o);
+                    UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+
+                    float h = saturate(UNITY_ACCESS_INSTANCED_PROP(VividFurInstancedProps, _ShellHeight));
+                    float3 smoothNOS = VividToonFurResolveSmoothNormalOS(input.normalOS, input.tangentOS, input.uv7Smooth.xyz);
+                    float3 normalWS = TransformObjectToWorldNormal(smoothNOS);
+                    float3 combWS = VividToonFurResolveCombDirWS(input.uv2CombOS, normalWS);
+                    float3 basePosWS = TransformObjectToWorld(input.positionOS);
+                    float3 posWS = basePosWS + VividToonFurEvaluateVertexOffset(
+                        basePosWS, normalWS, combWS, input.color.r, h, 0.0f);
+
+                    o.positionCS = TransformWorldToHClip(posWS);
+                    return o;
+                }
+
+                float4 FragToonFurPicking(ToonFurPickingVaryings input) : SV_Target
+                {
+                    UNITY_SETUP_INSTANCE_ID(input);
+                    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                    return _SelectionID;
+                }
+            ENDHLSL
+        }
+
+        // =====================================================================
+        // Pass 7: SceneSelectionPass (Editor SceneView selection outline)
+        // =====================================================================
+        Pass
+        {
+            Name "SceneSelectionPass"
+            Tags { "LightMode" = "SceneSelectionPass" }
+
+            ZWrite On
+            ZTest LEqual
+            Cull [_Cull]
+
+            HLSLPROGRAM
+                #pragma target 4.5
+                #pragma use_dxc
+                #pragma editor_sync_compilation
+                #pragma multi_compile_instancing
+                #pragma vertex VertToonFurSelection
+                #pragma fragment FragToonFurSelection
+
+                #include "Packages/com.vivid.render-pipelines/Shaders/Material/Toon/Includes/VividToonFurCore.hlsl"
+
+                int _ObjectId;
+                int _PassValue;
+
+                struct ToonFurSelectionAttributes
+                {
+                    float3 positionOS : POSITION;
+                    float3 normalOS   : NORMAL;
+                    float4 tangentOS  : TANGENT;
+                    float3 uv2CombOS  : TEXCOORD2;
+                    float4 uv7Smooth  : TEXCOORD7;
+                    float4 color      : COLOR;
+                    UNITY_VERTEX_INPUT_INSTANCE_ID
+                };
+
+                struct ToonFurSelectionVaryings
+                {
+                    float4 positionCS : SV_POSITION;
+                    UNITY_VERTEX_INPUT_INSTANCE_ID
+                    UNITY_VERTEX_OUTPUT_STEREO
+                };
+
+                ToonFurSelectionVaryings VertToonFurSelection(ToonFurSelectionAttributes input)
+                {
+                    ToonFurSelectionVaryings o = (ToonFurSelectionVaryings)0;
+                    UNITY_SETUP_INSTANCE_ID(input);
+                    UNITY_TRANSFER_INSTANCE_ID(input, o);
+                    UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+
+                    float h = saturate(UNITY_ACCESS_INSTANCED_PROP(VividFurInstancedProps, _ShellHeight));
+                    float3 smoothNOS = VividToonFurResolveSmoothNormalOS(input.normalOS, input.tangentOS, input.uv7Smooth.xyz);
+                    float3 normalWS = TransformObjectToWorldNormal(smoothNOS);
+                    float3 combWS = VividToonFurResolveCombDirWS(input.uv2CombOS, normalWS);
+                    float3 basePosWS = TransformObjectToWorld(input.positionOS);
+                    float3 posWS = basePosWS + VividToonFurEvaluateVertexOffset(
+                        basePosWS, normalWS, combWS, input.color.r, h, 0.0f);
+
+                    o.positionCS = TransformWorldToHClip(posWS);
+                    return o;
+                }
+
+                float4 FragToonFurSelection(ToonFurSelectionVaryings input) : SV_Target
+                {
+                    UNITY_SETUP_INSTANCE_ID(input);
+                    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                    return float4(_ObjectId, _PassValue, 1.0f, 1.0f);
                 }
             ENDHLSL
         }

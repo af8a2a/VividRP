@@ -113,6 +113,11 @@ namespace VividRP.Runtime
                 && cullingResults.GetShadowCasterBounds(
                     mainLightVisibleIndex,
                     out unityShadowCasterBounds);
+            VividFurShellRenderUtility.TryAccumulateShadowCasterBounds(
+                cameraData?.camera,
+                cameraData != null && cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount,
+                ref hasUnityShadowCasters,
+                ref unityShadowCasterBounds);
 
             Vector3 splitRatios = csmSettings.GetCascadeSplitRatios();
             Vector4 borderRatios = csmSettings.GetCascadeBorderRatios();

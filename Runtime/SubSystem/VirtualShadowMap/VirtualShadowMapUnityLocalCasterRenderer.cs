@@ -95,6 +95,8 @@ namespace VividRP.Runtime.VirtualShadowMap
 
         // Reusable zero-GC scratch storage for per-layer preparation, tile binning, and GPU instancing.
         private PreparedCaster[] m_PreparedCasters = new PreparedCaster[64];
+        private VividFurShellRenderer.PreparedCommandDraw[] m_PreparedFurCasters = new VividFurShellRenderer.PreparedCommandDraw[8];
+        private int m_PreparedFurCasterCount;
         private int[] m_PerTileNextInGroup = new int[64];
         private LocalVisibleCaster[] m_LocalVisible = new LocalVisibleCaster[64];
         private InstancedBatchDesc[] m_BatchGroups = new InstancedBatchDesc[16];
@@ -499,13 +501,20 @@ namespace VividRP.Runtime.VirtualShadowMap
             int entryCount,
             int cameraCullingMask,
             out Bounds layerBounds,
-            out int batchGroupCount)
+            out int batchGroupCount,
+            bool includeFurCasters = false,
+            Vector3 lodCameraPosWS = default,
+            bool hasLodCamera = false,
+            int frameCount = 0)
         {
             layerBounds = default;
             batchGroupCount = 0;
             m_BatchKeyToGroup.Clear();
+            m_PreparedFurCasterCount = 0;
 
-            if (entries == null || entryCount <= 0)
+            bool hasUnityEntries = entries != null && entryCount > 0;
+            bool hasFurCandidates = includeFurCasters && VividFurShellRenderUtility.HasActiveRenderers;
+            if (!hasUnityEntries && !hasFurCandidates)
                 return 0;
 
             bool supportsGpuInstancing = SystemInfo.supportsInstancing;
@@ -513,6 +522,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             Vector3 layerMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
             Vector3 layerMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
 
+            if (hasUnityEntries)
             for (int i = 0; i < entryCount; i++)
             {
                 ref readonly var entry = ref entries[i];
@@ -603,6 +613,60 @@ namespace VividRP.Runtime.VirtualShadowMap
                 };
             }
 
+            if (hasFurCandidates)
+            {
+                IReadOnlyList<VividFurShellRenderer> furRenderers = VividFurShellRenderer.ActiveRenderers;
+                int furCount = furRenderers.Count;
+                for (int i = 0; i < furCount; i++)
+                {
+                    VividFurShellRenderer furRenderer = furRenderers[i];
+                    if (furRenderer == null)
+                        continue;
+
+                    if (!furRenderer.TryPrepareShadowCaster(
+                            cameraCullingMask,
+                            lodCameraPosWS,
+                            hasLodCamera,
+                            frameCount,
+                            out VividFurShellRenderer.PreparedCommandDraw furDraw))
+                    {
+                        continue;
+                    }
+
+                    int furIdx = m_PreparedFurCasterCount++;
+                    if (furIdx >= m_PreparedFurCasters.Length)
+                        Array.Resize(ref m_PreparedFurCasters, Mathf.NextPowerOfTwo(furIdx + 1));
+                    m_PreparedFurCasters[furIdx] = furDraw;
+
+                    Vector3 center = furDraw.WorldBounds.center;
+                    Vector3 extents = furDraw.WorldBounds.extents;
+                    Vector3 bMin = center - extents;
+                    Vector3 bMax = center + extents;
+                    if (bMin.x < layerMin.x) layerMin.x = bMin.x;
+                    if (bMin.y < layerMin.y) layerMin.y = bMin.y;
+                    if (bMin.z < layerMin.z) layerMin.z = bMin.z;
+                    if (bMax.x > layerMax.x) layerMax.x = bMax.x;
+                    if (bMax.y > layerMax.y) layerMax.y = bMax.y;
+                    if (bMax.z > layerMax.z) layerMax.z = bMax.z;
+
+                    if (preparedCount >= m_PreparedCasters.Length)
+                    {
+                        int newLen = Mathf.NextPowerOfTwo(preparedCount + 1);
+                        Array.Resize(ref m_PreparedCasters, newLen);
+                        Array.Resize(ref m_PerTileNextInGroup, newLen);
+                    }
+
+                    m_PreparedCasters[preparedCount++] = new PreparedCaster
+                    {
+                        EntryIndex = -(furIdx + 1),
+                        BatchGroupId = -1,
+                        BoundsCenter = center,
+                        BoundsExtents = extents,
+                        LocalToWorld = default,
+                    };
+                }
+            }
+
             if (preparedCount > 0)
                 layerBounds.SetMinMax(layerMin, layerMax);
 
@@ -613,6 +677,11 @@ namespace VividRP.Runtime.VirtualShadowMap
         {
             if (batchGroupCount > 0)
                 Array.Clear(m_BatchGroups, 0, batchGroupCount);
+            if (m_PreparedFurCasterCount > 0)
+            {
+                Array.Clear(m_PreparedFurCasters, 0, m_PreparedFurCasterCount);
+                m_PreparedFurCasterCount = 0;
+            }
             m_BatchKeyToGroup.Clear();
         }
 
@@ -633,10 +702,29 @@ namespace VividRP.Runtime.VirtualShadowMap
                 int groupId = m_PreparedCasters[pIdx].BatchGroupId;
                 if (groupId < 0)
                 {
-                    ref readonly var entry = ref entries[m_PreparedCasters[pIdx].EntryIndex];
-                    cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
-                    drawCalls++;
-                    fallbackRendererDrawCalls++;
+                    int entryIndex = m_PreparedCasters[pIdx].EntryIndex;
+                    if (entryIndex < 0)
+                    {
+                        ref readonly var fur = ref m_PreparedFurCasters[-(entryIndex + 1)];
+                        cmd.DrawMeshInstanced(
+                            fur.Mesh,
+                            fur.SubMeshIndex,
+                            fur.Material,
+                            fur.PassIndex,
+                            fur.Matrices,
+                            fur.ShellCount,
+                            fur.PropertyBlock);
+                        drawCalls++;
+                        instancedDrawCalls++;
+                        instancedInstances += fur.ShellCount;
+                    }
+                    else
+                    {
+                        ref readonly var entry = ref entries[entryIndex];
+                        cmd.DrawRenderer(entry.Renderer, entry.Material, entry.SubmeshIndex, entry.ShadowCasterPassIndex);
+                        drawCalls++;
+                        fallbackRendererDrawCalls++;
+                    }
                 }
                 else
                 {
@@ -692,7 +780,11 @@ namespace VividRP.Runtime.VirtualShadowMap
             int cameraCullingMask,
             bool drawStaticLayer,
             bool fallbackOnly = false,
-            GraphicsBuffer uncachedPageRectBounds = null)
+            GraphicsBuffer uncachedPageRectBounds = null,
+            bool includeFurCasters = false,
+            Vector3 lodCameraPosWS = default,
+            bool hasLodCamera = false,
+            int frameCount = 0)
         {
             ResetFrameTelemetry();
 
@@ -709,7 +801,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             int dynamicCount = fallbackOnly ? unityScene.DynamicFallbackEntryCount : unityScene.DynamicEntryCount;
 
             bool runStatic = drawStaticLayer && staticCount > 0;
-            bool runDynamic = dynamicCount > 0;
+            bool runDynamic = dynamicCount > 0 || (includeFurCasters && VividFurShellRenderUtility.HasActiveRenderers);
             if (!runStatic && !runDynamic)
                 return 0;
 
@@ -742,7 +834,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                         dynamicEntries, dynamicCount,
                         casterLayer: 1, localPhysicalPagePool, localPageTable, localPageMetadata,
                         uncachedPageRectBounds, unityRasterDepth, pageSize, maxTileSize, uvStartsAtTop,
-                        cameraCullingMask, ref stateBound);
+                        cameraCullingMask, ref stateBound,
+                        includeFurCasters, lodCameraPosWS, hasLodCamera, frameCount);
                 }
 
                 if (stateBound)
@@ -776,11 +869,16 @@ namespace VividRP.Runtime.VirtualShadowMap
             int maxTileSize,
             bool uvStartsAtTop,
             int cameraCullingMask,
-            ref bool stateBound)
+            ref bool stateBound,
+            bool includeFurCasters = false,
+            Vector3 lodCameraPosWS = default,
+            bool hasLodCamera = false,
+            int frameCount = 0)
         {
             int preparedCount = PrepareLayerCasters(
                 entries, entryCount, cameraCullingMask,
-                out Bounds layerBounds, out int batchGroupCount);
+                out Bounds layerBounds, out int batchGroupCount,
+                includeFurCasters, lodCameraPosWS, hasLodCamera, frameCount);
             if (preparedCount == 0)
                 return 0;
 
@@ -995,7 +1093,11 @@ namespace VividRP.Runtime.VirtualShadowMap
             int cameraCullingMask,
             bool drawStaticLayer,
             bool fallbackOnly = false,
-            GraphicsBuffer uncachedPageRectBounds = null)
+            GraphicsBuffer uncachedPageRectBounds = null,
+            bool includeFurCasters = false,
+            Vector3 lodCameraPosWS = default,
+            bool hasLodCamera = false,
+            int frameCount = 0)
         {
             ResetFrameTelemetry();
 
@@ -1011,7 +1113,7 @@ namespace VividRP.Runtime.VirtualShadowMap
             int dynamicCount = fallbackOnly ? unityScene.DynamicFallbackEntryCount : unityScene.DynamicEntryCount;
 
             bool runStatic = drawStaticLayer && staticCount > 0;
-            bool runDynamic = dynamicCount > 0;
+            bool runDynamic = dynamicCount > 0 || (includeFurCasters && VividFurShellRenderUtility.HasActiveRenderers);
             if (!runStatic && !runDynamic)
                 return 0;
 
@@ -1036,7 +1138,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                     LastDynamicDrawCalls = RecordDirectionalUnityLayer(
                         cmd, projections, dynamicEntries, dynamicCount,
                         casterLayer: 1, physicalPagePool, uncachedPageRectBounds, unityRasterDepth, shadowBias,
-                        resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound);
+                        resolution, tileSize, tilesPerAxis, uvStartsAtTop, cameraCullingMask, ref stateBound,
+                        includeFurCasters, lodCameraPosWS, hasLodCamera, frameCount);
                 }
 
                 if (stateBound)
@@ -1065,11 +1168,16 @@ namespace VividRP.Runtime.VirtualShadowMap
             int tilesPerAxis,
             bool uvStartsAtTop,
             int cameraCullingMask,
-            ref bool stateBound)
+            ref bool stateBound,
+            bool includeFurCasters = false,
+            Vector3 lodCameraPosWS = default,
+            bool hasLodCamera = false,
+            int frameCount = 0)
         {
             int preparedCount = PrepareLayerCasters(
                 entries, entryCount, cameraCullingMask,
-                out Bounds layerBounds, out int batchGroupCount);
+                out Bounds layerBounds, out int batchGroupCount,
+                includeFurCasters, lodCameraPosWS, hasLodCamera, frameCount);
             if (preparedCount == 0)
                 return 0;
 

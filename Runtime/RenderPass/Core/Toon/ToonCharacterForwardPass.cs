@@ -105,6 +105,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_VsmWorldPoolHandle;
         private VirtualShadowMapLocalMaskBinding m_VsmLocalMaskBinding;
         private Camera m_ActiveCamera;
+        private int m_FrameIndex;
 
         public ToonCharacterForwardPass()
         {
@@ -167,6 +168,7 @@ namespace VividRP.Runtime.RenderPass.Core
             var cameraData = frameData.Get<VividCameraData>();
             var camera = cameraData?.camera;
             m_ActiveCamera = camera;
+            m_FrameIndex = cameraData != null && cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount;
 
             m_Width = CameraDimensionUtility.ResolveCameraDimension(
                 cameraData?.actualWidth ?? 0, cameraData?.pixelWidth ?? 0, Screen.width);
@@ -361,11 +363,18 @@ namespace VividRP.Runtime.RenderPass.Core
                     m_DepthTexture.innerHandle,
                     ClearFlag.None);
 
-                if (m_RenderList != null && m_RenderList.IsValid)
+                bool hasRenderList = m_RenderList != null && m_RenderList.IsValid;
+                bool hasFurRenderers = VividFurShellRenderUtility.HasActiveRenderers;
+                if (hasRenderList || hasFurRenderers)
                 {
                     using (new ProfilingScope(nativeCmd, s_BasePassSampler))
-                        ToonOutlineTsrComparison.DrawToonList(context, nativeCmd, m_RenderList);
-                    if (m_DrawStencilBangShadow)
+                    {
+                        if (hasRenderList)
+                            ToonOutlineTsrComparison.DrawToonList(context, nativeCmd, m_RenderList);
+                        if (hasFurRenderers)
+                            VividFurShellRenderUtility.DrawToonForward(nativeCmd, m_ActiveCamera, m_FrameIndex);
+                    }
+                    if (hasRenderList && m_DrawStencilBangShadow)
                         m_BangProjection.Draw(nativeCmd);
                 }
             }
@@ -393,6 +402,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VsmWorldPoolHandle = default;
             m_VsmLocalMaskBinding = default;
             m_ActiveCamera = null;
+            m_FrameIndex = 0;
             m_HasOpaqueDepth = false;
             m_OpaqueDepthHandle = default;
             m_HasBangDepth = false;

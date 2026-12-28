@@ -140,6 +140,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private int m_ClearSubstrateClosureHeadersKernel = -1;
         private VividSubstrateMaterialFrameData m_SubstrateFrameData;
         private TextureHandle m_SubstrateClosureBufferHandle;
+        private Camera m_Camera;
+        private int m_FrameIndex;
 
         public GBufferPass()
         {
@@ -184,6 +186,8 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Prepare(ContextContainer frameData)
         {
             var cameraData = frameData.Get<VividCameraData>();
+            m_Camera = cameraData.camera;
+            m_FrameIndex = cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount;
 
             var width = cameraData.actualWidth > 0 ? cameraData.actualWidth : cameraData.pixelWidth;
             var height = cameraData.actualHeight > 0 ? cameraData.actualHeight : cameraData.pixelHeight;
@@ -257,6 +261,8 @@ namespace VividRP.Runtime.RenderPass.Core
             if (m_RenderList != null && m_RenderList.IsValid)
                 nativeCmd.DrawRendererList(m_RenderList);
 
+            VividFurShellRenderUtility.DrawGBuffer(nativeCmd, m_Camera, m_FrameIndex);
+
             if (bindSubstrateUav)
             {
                 nativeCmd.ClearRandomWriteTargets();
@@ -265,6 +271,8 @@ namespace VividRP.Runtime.RenderPass.Core
 
         public override void Dispose()
         {
+            m_Camera = null;
+            m_FrameIndex = 0;
             m_MaterialClassificationCompute = null;
             m_ClearSubstrateClosureHeadersKernel = -1;
             m_SubstrateFrameData = null;

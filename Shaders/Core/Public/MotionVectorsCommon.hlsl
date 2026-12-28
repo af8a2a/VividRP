@@ -33,11 +33,8 @@ bool ForceNoMotionVector()
 #endif
 }
 
-float2 CalcNdcMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS, float maxClipMotion)
+float2 CalcNdcMotionVectorFromCsPositionsUnchecked(float4 positionCS, float4 previousPositionCS, float maxClipMotion)
 {
-    if (ForceNoMotionVector())
-        return float2(0.0, 0.0);
-
     float2 positionNDC = positionCS.xy * rcp(positionCS.w);
     float2 previousPositionNDC = previousPositionCS.xy * rcp(previousPositionCS.w);
     float2 velocity = positionNDC - previousPositionNDC;
@@ -56,6 +53,14 @@ float2 CalcNdcMotionVectorFromCsPositions(float4 positionCS, float4 previousPosi
     return velocity * 0.5;
 }
 
+float2 CalcNdcMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS, float maxClipMotion)
+{
+    if (ForceNoMotionVector())
+        return float2(0.0, 0.0);
+
+    return CalcNdcMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS, maxClipMotion);
+}
+
 float2 CalcNdcMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
 {
     return CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS, 2.0);
@@ -71,7 +76,7 @@ float2 EncodeMotionUVFromCsPositions(float4 positionCS, float4 previousPositionC
     if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
         return float2(0.0, 0.0);
 
-    return CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+    return CalcNdcMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS, 2.0);
 }
 
 float2 EncodeCameraMotionUVFromCsPositions(float4 positionCS, float4 previousPositionCS)
@@ -79,31 +84,47 @@ float2 EncodeCameraMotionUVFromCsPositions(float4 positionCS, float4 previousPos
     if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
         return float2(0.0, 0.0);
 
-    return CalcCameraNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+    return CalcNdcMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS, 1.0);
 }
 
-VividMotionVectorOutput EncodeMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+VividMotionVectorOutput EncodeMotionVectorFromCsPositionsUnchecked(float4 positionCS, float4 previousPositionCS)
 {
-    if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
+    if (positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
         return EncodeNoMotionVector();
 
     VividMotionVectorOutput output;
-    output.motionUV = CalcNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+    output.motionUV = CalcNdcMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS, 2.0);
     output.objectMotionDepth = VividEncodeObjectMotionDepthRatio(
         positionCS.z * rcp(positionCS.w),
         previousPositionCS.z * rcp(previousPositionCS.w));
     return output;
 }
 
-VividMotionVectorOutput EncodeCameraMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+VividMotionVectorOutput EncodeCameraMotionVectorFromCsPositionsUnchecked(float4 positionCS, float4 previousPositionCS)
 {
-    if (ForceNoMotionVector() || positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
+    if (positionCS.w <= 0.0 || previousPositionCS.w <= 0.0)
         return EncodeNoMotionVector();
 
     VividMotionVectorOutput output;
-    output.motionUV = CalcCameraNdcMotionVectorFromCsPositions(positionCS, previousPositionCS);
+    output.motionUV = CalcNdcMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS, 1.0);
     output.objectMotionDepth = VIVIDRP_OBJECT_MOTION_DEPTH_NONE;
     return output;
+}
+
+VividMotionVectorOutput EncodeMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+{
+    if (ForceNoMotionVector())
+        return EncodeNoMotionVector();
+
+    return EncodeMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS);
+}
+
+VividMotionVectorOutput EncodeCameraMotionVectorFromCsPositions(float4 positionCS, float4 previousPositionCS)
+{
+    if (ForceNoMotionVector())
+        return EncodeNoMotionVector();
+
+    return EncodeCameraMotionVectorFromCsPositionsUnchecked(positionCS, previousPositionCS);
 }
 
 #endif

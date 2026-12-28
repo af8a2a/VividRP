@@ -203,6 +203,14 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private bool m_HasLocalUnityShadowCasters;
 
+        private bool m_HasActiveFurShadowCasters;
+
+        private bool m_AnyFurShadowCasterMoved;
+
+        private uint m_LastFurShadowTopologyVersion;
+
+        private Camera m_ActiveCamera;
+
         private bool m_NeedsStaticUnityRaster;
 
         private bool m_UseSplitDirectionalUnityRaster;
@@ -396,6 +404,9 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VirtualShadowMapPrototypeActive = false;
             m_LocalOnlyVSMActive = false;
             m_HasLocalUnityShadowCasters = false;
+            m_HasActiveFurShadowCasters = false;
+            m_AnyFurShadowCasterMoved = false;
+            m_ActiveCamera = null;
             m_NeedsStaticUnityRaster = true;
             m_UseSplitDirectionalUnityRaster = false;
             m_StaticUnityInvalidationBoundsCount = 0;
@@ -413,12 +424,21 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RasterVertexBudget = 0; // Vertex quotas are not UE Nanite load/time feedback.
             var unityScene = VirtualShadowMapPrototypeRuntime.UnityCasterScene;
             unityScene.BeginFrameUpdate();
-            m_HasLocalUnityShadowCasters = unityScene.StaticEntryCount > 0
-                || unityScene.DynamicEntryCount > 0
-                || unityScene.TrackedTerrainCount > 0;
             base.Prepare(frameData);
             var cameraData = frameData.GetOrCreate<VividCameraData>();
-            m_CameraCullingMask = cameraData.camera != null ? cameraData.camera.cullingMask : ~0;
+            m_ActiveCamera = cameraData.camera;
+            m_CameraCullingMask = m_ActiveCamera != null ? m_ActiveCamera.cullingMask : ~0;
+            int currentFrameCount = cameraData.frameIndex >= 0 ? cameraData.frameIndex : Time.frameCount;
+            uint furTopologyVersion = VividFurShellRenderer.ShadowCasterTopologyVersion;
+            bool furTopologyChanged = m_LastFurShadowTopologyVersion != furTopologyVersion;
+            m_LastFurShadowTopologyVersion = furTopologyVersion;
+            m_HasActiveFurShadowCasters = VividFurShellRenderUtility.HasActiveShadowCasters(
+                m_CameraCullingMask, currentFrameCount, out bool furMoved);
+            m_AnyFurShadowCasterMoved = furMoved || furTopologyChanged;
+            m_HasLocalUnityShadowCasters = unityScene.StaticEntryCount > 0
+                || unityScene.DynamicEntryCount > 0
+                || unityScene.TrackedTerrainCount > 0
+                || m_HasActiveFurShadowCasters;
             if (!m_IsActive)
             {
                 PrepareLocalOnlyVirtualShadowMap(cameraData, frameData, shadowSettings);
@@ -981,13 +1001,15 @@ namespace VividRP.Runtime.RenderPass.Core
             VividPrimitiveScene dynamicScene = gpuDrivenSystem?.PrimitiveScene;
             m_DynamicShadowRevision = dynamicScene?.DynamicShadowRevision ?? 0u;
             m_UseSplitDirectionalUnityRaster = m_HasUnityShadowCasters && !unityScene.HasTrulyUnboundedCasters
-                && (unityScene.StaticEntryCount > 0 || unityScene.DynamicEntryCount > 0 || unityScene.TrackedTerrainCount > 0);
+                && (unityScene.StaticEntryCount > 0 || unityScene.DynamicEntryCount > 0
+                    || unityScene.TrackedTerrainCount > 0 || m_HasActiveFurShadowCasters);
             m_HasUntrackedDynamicCasters = m_HasUnityShadowCasters
                 && (unityScene.HasTrulyUnboundedCasters
                     || !VividShadowData.IsBoundsUsable(m_ShadowData.unityShadowCasterBounds));
             m_DynamicPoolNeedsFullRefresh = VirtualShadowMapPrototypeRuntime.RequiresFullDynamicCacheRefresh(
                 m_VirtualShadowMapPrototypeCacheKey, m_HasUntrackedDynamicCasters)
-                || (m_UseGPUCacheInvalidation && VirtualShadowMapCacheInvalidation.NeedsFullRefresh);
+                || (m_UseGPUCacheInvalidation && VirtualShadowMapCacheInvalidation.NeedsFullRefresh)
+                || m_AnyFurShadowCasterMoved;
 
             // When GPU cache invalidation is active on the split path, directional Unity static/dynamic
             // invalidations are already executed inside VSMCacheInvalidation (with Static HZB culling).
@@ -1609,7 +1631,8 @@ namespace VividRP.Runtime.RenderPass.Core
             bool hasDirectionalDynamicUnity = m_HasUnityShadowCasters
                 && (!m_UseSplitDirectionalUnityRaster
                     || directionalUnityScene == null
-                    || directionalUnityScene.DynamicEntryCount > 0);
+                    || directionalUnityScene.DynamicEntryCount > 0
+                    || m_HasActiveFurShadowCasters);
             bool hasDirectionalDynamicCasters = hasDirectionalDynamicMeshlets || hasDirectionalDynamicUnity;
             int directionalDynamicSkipMode = VirtualShadowMapPrototypeRuntime
                 .GetDirectionalDynamicCasterSkipMode(hasDirectionalDynamicCasters);
@@ -2079,6 +2102,9 @@ namespace VividRP.Runtime.RenderPass.Core
                         }
                     }
 
+                    Camera furLodCamera = m_ActiveCamera != null ? m_ActiveCamera : m_LODCamera;
+                    bool hasFurLodCamera = furLodCamera != null;
+                    Vector3 furLodCameraPosWS = hasFurLodCamera ? furLodCamera.transform.position : Vector3.zero;
                     m_DirectionalUnityCasterRenderer.RecordDirectionalUnityRaster(
                         nativeCmd,
                         VirtualShadowMapPrototypeRuntime.Projections,
@@ -2089,7 +2115,11 @@ namespace VividRP.Runtime.RenderPass.Core
                         m_CameraCullingMask,
                         m_NeedsStaticUnityRaster,
                         fallbackOnly: useRigidIndirect,
-                        uncachedPageRectBounds: VirtualShadowMapPrototypeRuntime.UncachedPageRectBounds);
+                        uncachedPageRectBounds: VirtualShadowMapPrototypeRuntime.UncachedPageRectBounds,
+                        includeFurCasters: m_HasActiveFurShadowCasters,
+                        lodCameraPosWS: furLodCameraPosWS,
+                        hasLodCamera: hasFurLodCamera,
+                        frameCount: m_FrameIndex);
                 }
                 else
                 {
@@ -2125,6 +2155,11 @@ namespace VividRP.Runtime.RenderPass.Core
                                 new Vector4(originX, originY, 0, 0));
                             nativeCmd.SetRandomWriteTarget(0, physicalPagePool);
                             nativeCmd.DrawRendererList(rendererList);
+                            VividFurShellRenderUtility.DrawFallbackShadowCasters(
+                                nativeCmd,
+                                m_CameraCullingMask,
+                                m_ActiveCamera != null ? m_ActiveCamera : m_LODCamera,
+                                m_FrameIndex);
                             nativeCmd.ClearRandomWriteTargets();
                         }
                         nativeCmd.DisableKeyword(s_VirtualShadowMapCasterKeyword);
@@ -2729,6 +2764,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_PageTable.ClearImportedBuffer();
             m_SubstrateClosureBufferHandle = default;
             m_HasSubstrateClosureBuffer = false;
+            m_ActiveCamera = null;
             m_VirtualShadowMapPrototypeActive = false;
             VirtualShadowMapPrototypeRuntime.ReleaseResources();
         }

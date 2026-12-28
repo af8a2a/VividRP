@@ -173,6 +173,9 @@ Shader "VividRP/Material/FurSlab"
 
     // @vivid-instancing-begin
     float _ShellStep;
+    float4x4 _VividFurPrevObjectToWorld;
+    float _VividFurUsePrevObjectToWorld;
+    float _VividFurObjectMoved;
     UNITY_INSTANCING_BUFFER_START(VividFurInstancedProps)
         UNITY_DEFINE_INSTANCED_PROP(float, _ShellHeight)
     UNITY_INSTANCING_BUFFER_END(VividFurInstancedProps)
@@ -195,6 +198,7 @@ Shader "VividRP/Material/FurSlab"
     #define VIVID_SLAB_HAS_VERTEX_OFFSET 1
     #define VIVID_SLAB_HAS_PREV_VERTEX_OFFSET 1
     #define VIVID_SLAB_HAS_SHELL_PARAMS_HOOK 1
+    #define VIVID_SLAB_HAS_CUSTOM_PREV_MATRIX 1
 
     bool VividSlabResolveShellLayer(
         const VividSlabVertexContext ctx,

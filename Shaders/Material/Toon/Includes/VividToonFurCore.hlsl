@@ -3,7 +3,7 @@
 
 // Shared shell-extrusion, dual-frequency clumped anime fur strand lattice, grazing silhouette
 // fullness, and spatio-temporal IGN dither helpers for VividRP/Material/Toon/ToonFur.
-// Designed for zero-GC GPU instancing via VividFurShellRenderer (outside-in h: 1 -> 0).
+// Designed for zero-GC GPU instancing via VividFurShellRenderer + CommandBuffer.DrawMeshInstanced (outside-in h: 1 -> 0).
 //
 // Expects the including shader's HLSLINCLUDE to declare:
 //   - UnityPerMaterial CBUFFER with all ToonFur geometry & coverage uniforms
@@ -13,6 +13,9 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Texture.hlsl"
 
 float _ShellStep;
+float4x4 _VividFurPrevObjectToWorld;
+float _VividFurUsePrevObjectToWorld;
+float _VividFurObjectMoved;
 UNITY_INSTANCING_BUFFER_START(VividFurInstancedProps)
     UNITY_DEFINE_INSTANCED_PROP(float, _ShellHeight)
 UNITY_INSTANCING_BUFFER_END(VividFurInstancedProps)
@@ -118,6 +121,24 @@ float3 VividToonFurEvaluateVertexOffset(
     }
 
     return offset;
+}
+
+// Resolves tangent-space basis (T, B) orthogonal to geomN for heightfield slope & micro-normal relief.
+void VividToonFurBuildTangentFrame(float3 geomN, float4 tangentWS, out float3 outT, out float3 outB)
+{
+    float3 t = tangentWS.xyz - geomN * dot(tangentWS.xyz, geomN);
+    float tLenSq = dot(t, t);
+    if (tLenSq > 1e-6f)
+    {
+        outT = t * rsqrt(tLenSq);
+        outB = SafeNormalize(cross(geomN, outT) * (tangentWS.w < 0.0f ? -1.0f : 1.0f));
+    }
+    else
+    {
+        float3 upRef = abs(geomN.y) < 0.92f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+        outT = SafeNormalize(cross(upRef, geomN));
+        outB = SafeNormalize(cross(geomN, outT));
+    }
 }
 
 // Dual-frequency stylized anime fur strand field:
@@ -245,6 +266,107 @@ VividToonFurStrandSample VividToonFurEvaluateStrands(
     return result;
 }
 
+// Texture-driven curly plush / shearling heightfield + fine downy micro-fuzz tip carving.
+// Compatible with Hybrid Slab Raymarch (uses explicit texture gradients for loop-safe sampling).
+VividToonFurStrandSample VividToonFurEvaluateHeightfieldPlush(
+    float2 furUv,
+    float2 dUvDx,
+    float2 dUvDy,
+    float shellHeight,
+    float densityMask,
+    float grazingBoost,
+    bool computeGradientNormal)
+{
+    VividToonFurStrandSample result;
+    result.alpha = 1.0f;
+    result.strandOffsetTS = 0.0f.xx;
+    result.clumpOffsetTS = 0.0f.xx;
+    result.strandVariation = 0.5f;
+    result.clumpVariation = 0.5f;
+    result.tipFactor = saturate(shellHeight);
+
+    float h = saturate(shellHeight);
+    float2 tiling = max(_FurHeightTiling.xy, 0.01f.xx);
+    float2 huv = furUv * tiling + _FurHeightTiling.zw;
+    float2 dHuvDx = dUvDx * tiling;
+    float2 dHuvDy = dUvDy * tiling;
+
+    float rawH = SAMPLE_TEXTURE2D_GRAD(_FurHeightMap, sampler_FurHeightMap, huv, dHuvDx, dHuvDy).r;
+    float curlH = pow(saturate(rawH), clamp(_PlushHeightPower, 0.35f, 2.5f));
+    result.clumpVariation = curlH;
+
+    // Fine downy micro-fuzz cell field adds delicate feathery wool wisps along curl crests & silhouettes.
+    float fuzzDetail = saturate(_PlushFuzzDetail);
+    float fuzzVal = 0.5f;
+    float2 fineDelta = 0.0f.xx;
+    if (fuzzDetail > 1e-4f)
+    {
+        float fuzzFreq = max(_PlushFuzzFreq, 8.0f);
+        float2 fuzzGrid = huv * (fuzzFreq / 6.0f);
+        float2 fuzzCell = floor(fuzzGrid);
+        float2 fuzzLocal = frac(fuzzGrid);
+        float3 fuzzRand = VividToonFurHash23(fuzzCell + 13.71f);
+        float2 fuzzCenter = 0.22f + 0.56f * fuzzRand.xy;
+        fineDelta = fuzzLocal - fuzzCenter;
+        float fuzzDist = length(fineDelta);
+        float fuzzRadius = lerp(0.56f, 0.24f, h);
+        float wisp = saturate(1.0f - fuzzDist / max(fuzzRadius, 0.08f));
+        fuzzVal = lerp(fuzzRand.z, wisp, 0.65f);
+        result.strandVariation = fuzzRand.z;
+        result.strandOffsetTS = clamp(fineDelta * 2.0f, -1.0f.xx, 1.0f.xx);
+    }
+
+    if (computeGradientNormal && _PlushSlopeNormal > 1e-4f)
+    {
+        // Fast 3-tap finite-difference curl slope for crisp 3D shearling relief even under front lighting.
+        float eps = 0.008f;
+        float hR = pow(saturate(SAMPLE_TEXTURE2D_GRAD(_FurHeightMap, sampler_FurHeightMap, huv + float2(eps, 0.0f), dHuvDx, dHuvDy).r), clamp(_PlushHeightPower, 0.35f, 2.5f));
+        float hU = pow(saturate(SAMPLE_TEXTURE2D_GRAD(_FurHeightMap, sampler_FurHeightMap, huv + float2(0.0f, eps), dHuvDx, dHuvDy).r), clamp(_PlushHeightPower, 0.35f, 2.5f));
+        float2 slope = float2(curlH - hR, curlH - hU) * (4.5f * _PlushSlopeNormal);
+        result.clumpOffsetTS = clamp(slope, -1.0f.xx, 1.0f.xx);
+    }
+
+    if (h <= 1e-4f)
+    {
+        result.alpha = 1.0f;
+        result.tipFactor = 0.0f;
+        return result;
+    }
+
+    // Blend macro curly shearling envelope with fine outer downy wisps + grazing silhouette fullness.
+    float wispMod = (fuzzVal - 0.45f) * (fuzzDetail * lerp(0.18f, 0.52f, h));
+    float maxLen = saturate((curlH + wispMod) * saturate(densityMask) + grazingBoost * 0.14f);
+
+    if (maxLen <= 1e-3f)
+    {
+        result.alpha = 0.0f;
+        result.tipFactor = 1.0f;
+        return result;
+    }
+
+    result.tipFactor = saturate(h / max(maxLen, 1e-3f));
+    float softness = clamp(_PlushSoftness, 0.01f, 0.35f);
+    result.alpha = smoothstep(h - softness, h + softness, maxLen);
+    return result;
+}
+
+VividToonFurStrandSample VividToonFurEvaluatePattern(
+    float2 furUv,
+    float2 dUvDx,
+    float2 dUvDy,
+    float shellHeight,
+    float densityMask,
+    float grazingBoost,
+    bool computeGradientNormal)
+{
+    if (_FurPatternMode > 0.5f)
+    {
+        return VividToonFurEvaluateHeightfieldPlush(
+            furUv, dUvDx, dUvDy, shellHeight, densityMask, grazingBoost, computeGradientNormal);
+    }
+    return VividToonFurEvaluateStrands(furUv, shellHeight, densityMask, grazingBoost);
+}
+
 struct VividToonFurHybridHit
 {
     bool hit;
@@ -310,18 +432,18 @@ VividToonFurHybridHit VividToonFurEvaluateHybridSlab(
     hitResult.strand.tipFactor = 1.0f;
 
     float hTop = saturate(shellHeightTop);
-    if (hTop <= 1e-4f || effFurLength <= 1e-5f)
-    {
-        hitResult.hit = true;
-        hitResult.hitShellHeight = 0.0f;
-        hitResult.strand = VividToonFurEvaluateStrands(furUv, 0.0f, densityMask, grazingBoost);
-        return hitResult;
-    }
-
     float3 dPosDx = ddx(positionWS);
     float3 dPosDy = ddy(positionWS);
     float2 dUvDx = ddx(furUv);
     float2 dUvDy = ddy(furUv);
+
+    if (hTop <= 1e-4f || effFurLength <= 1e-5f)
+    {
+        hitResult.hit = true;
+        hitResult.hitShellHeight = 0.0f;
+        hitResult.strand = VividToonFurEvaluatePattern(furUv, dUvDx, dUvDy, 0.0f, densityMask, grazingBoost, true);
+        return hitResult;
+    }
 
     // Slight 1.15x slab overlap bridges non-uniform shell height power spacing cleanly.
     float slabDeltaH = min(hTop, max(shellStep * 1.15f, 1e-4f));
@@ -364,12 +486,21 @@ VividToonFurHybridHit VividToonFurEvaluateHybridSlab(
         float hSample = max(hTop - slabDeltaH * s, 0.0f);
         float2 uvSample = furUv + uvDeltaPerSlab * s;
 
-        VividToonFurStrandSample sampleVal = VividToonFurEvaluateStrands(uvSample, hSample, densityMask, grazingBoost);
+        VividToonFurStrandSample sampleVal = VividToonFurEvaluatePattern(
+            uvSample, dUvDx, dUvDy, hSample, densityMask, grazingBoost, false);
         if (sampleVal.alpha >= threshold)
         {
             hitResult.hit = true;
             hitResult.hitShellHeight = hSample;
-            hitResult.strand = sampleVal;
+            if (_FurPatternMode > 0.5f && _PlushSlopeNormal > 1e-4f)
+            {
+                hitResult.strand = VividToonFurEvaluateHeightfieldPlush(
+                    uvSample, dUvDx, dUvDy, hSample, densityMask, grazingBoost, true);
+            }
+            else
+            {
+                hitResult.strand = sampleVal;
+            }
             return hitResult;
         }
     }
@@ -425,7 +556,7 @@ void VividToonFurEvaluateCoverage(
 
     if (h <= 1e-4f)
     {
-        outStrand = VividToonFurEvaluateStrands(furUv, 0.0f, densityMask, grazing);
+        outStrand = VividToonFurEvaluatePattern(furUv, ddx(furUv), ddy(furUv), 0.0f, densityMask, grazing, true);
         outAlpha = 1.0f;
         outCutoff = 0.0f;
         outEffectiveHeight = 0.0f;
@@ -446,7 +577,7 @@ void VividToonFurEvaluateCoverage(
         return;
     }
 
-    outStrand = VividToonFurEvaluateStrands(furUv, h, densityMask, grazing);
+    outStrand = VividToonFurEvaluatePattern(furUv, ddx(furUv), ddy(furUv), h, densityMask, grazing, true);
     outAlpha = outStrand.alpha;
     float ditherCutoff = lerp(0.05f, 0.95f, ign);
     float baseCut = saturate(_AlphaCutoff - grazing * 0.10f);

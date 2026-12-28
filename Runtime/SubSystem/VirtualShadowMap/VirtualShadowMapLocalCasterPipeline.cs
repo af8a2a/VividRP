@@ -762,7 +762,9 @@ namespace VividRP.Runtime.VirtualShadowMap
                                 cmd, m_Registry, unityScene, m_PhysicalPagePool, m_PageTable, m_PageMetadata,
                                 unityRasterDepth, cameraCullingMask, drawStaticUnityLayer,
                                 fallbackOnly: useRigidIndirect,
-                                uncachedPageRectBounds: m_UncachedPageRectBounds);
+                                uncachedPageRectBounds: m_UncachedPageRectBounds,
+                                includeFurCasters: VividFurShellRenderUtility.HasActiveRenderers,
+                                frameCount: frameIndex);
                         }
                         LastLocalUnityDrawCalls = LastLocalUnityStaticIndirectDraws + LastLocalUnityDynamicIndirectDraws + fallbackDraws;
                     }

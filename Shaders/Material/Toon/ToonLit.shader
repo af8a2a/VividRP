@@ -44,6 +44,7 @@ Shader "VividRP/Material/Toon/ToonLit"
         [Sub(ToonShading)] _RampOffset("Terminator Offset", Range(-0.5, 0.5)) = 0.0
         [Sub(ToonShading)] _RampSoftness("Terminator Softness", Range(0.004, 0.5)) = 0.06
         [Sub(ToonShading)] _EnvShadowWeight("Scene Shadow Weight", Range(0.0, 1.0)) = 0.85
+        [Sub(ToonShading)] _DirShadowLightOffset("Shadow Light-Dir Offset (m, GFL2=0.10)", Range(0.0, 0.35)) = 0.0
         [Sub(ToonShading)] _AmbientWeight("Sky Ambient Weight", Range(0.0, 1.5)) = 0.85
         [Sub(ToonShading)] _MinAmbientFloor("Min Ambient Floor", Range(0.0, 0.5)) = 0.03
         [Sub(ToonShading)] _FogWeight("Environment Fog Weight", Range(0.0, 1.0)) = 1.0
@@ -184,6 +185,7 @@ Shader "VividRP/Material/Toon/ToonLit"
                 float _RampOffset;
                 float _RampSoftness;
                 float _EnvShadowWeight;
+                float _DirShadowLightOffset;
                 float _AmbientWeight;
                 float _MinAmbientFloor;
                 float _FogWeight;

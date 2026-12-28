@@ -377,6 +377,7 @@ float4 FragToonLit(ToonLitVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FACE
     s.rampOffset = _RampOffset + (rmoAO - 1.0f) * 0.22f + (ilm.g - 0.5f) * 0.55f + (input.color.b - 1.0f) * 0.25f;
     s.rampSoftness = _RampSoftness;
     s.envShadowWeight = _EnvShadowWeight;
+    s.dirShadowLightOffset = _DirShadowLightOffset;
     s.directSpecular = directSpec;
 #if defined(_TOONMATERIALTYPE_STOCKING)
     s.directSpecShadowWeight = 0.65f;
@@ -407,7 +408,8 @@ float4 FragToonLit(ToonLitVaryings input, FRONT_FACE_TYPE frontFace : FRONT_FACE
         // Dual-Pass Soft-Alpha Cards evaluate 100% 3D world-space shadow & indirect lighting
         // identically across Core (Pass 1) and Fringe (Pass 2), eliminating both background-depth
         // shadow/GTAO/LumenGI bleed onto overhanging wisps and any brightness cliff at alpha == _Cutoff.
-        float worldVsm = VividSampleDirectionalVSMWorldSpace(input.positionWS, geomN, 2.0f, 2.0f / 65536.0f);
+        float3 fringeShadowPosWS = input.positionWS + mainL * max(_DirShadowLightOffset, 0.0f);
+        float worldVsm = VividSampleDirectionalVSMWorldSpace(fringeShadowPosWS, geomN, 2.0f, 2.0f / 65536.0f);
         float cleanWorldVis = smoothstep(0.18f, 0.82f, worldVsm);
         s.contactShadow = lerp(1.0f, cleanWorldVis, saturate(_EnvShadowWeight));
         s.envShadowWeight = 0.0f;

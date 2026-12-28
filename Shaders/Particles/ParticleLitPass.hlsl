@@ -180,13 +180,13 @@ VividMotionVectorOutput FragMotionVectors(Varyings input)
     if (input.motionMode > 1.5)
         return EncodeNoMotionVector();
 
-    return input.motionMode > 0.5
-        ? EncodeMotionVectorFromCsPositions(
-            input.positionCSNoJitter,
-            input.previousPositionCSNoJitter)
-        : EncodeCameraMotionVectorFromCsPositions(
+    if (input.motionMode > 0.5)
+        return EncodeMotionVectorFromCsPositions(
             input.positionCSNoJitter,
             input.previousPositionCSNoJitter);
+    return EncodeCameraMotionVectorFromCsPositions(
+        input.positionCSNoJitter,
+        input.previousPositionCSNoJitter);
 }
 
 #endif // VIVIDRP_PARTICLE_LIT_PASS_INCLUDED

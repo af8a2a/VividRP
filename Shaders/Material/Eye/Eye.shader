@@ -743,9 +743,9 @@ Shader "VividRP/Material/Eye/SubstrateEye"
             VividMotionVectorOutput FragMotion(Varyings input)
             {
                 UNITY_SETUP_INSTANCE_ID(input);
-                return input.moved > 0.0f
-                    ? EncodeMotionVectorFromCsPositions(input.currClipPos, input.prevClipPos)
-                    : EncodeCameraMotionVectorFromCsPositions(input.currClipPos, input.prevClipPos);
+                if (input.moved > 0.0f)
+                    return EncodeMotionVectorFromCsPositions(input.currClipPos, input.prevClipPos);
+                return EncodeCameraMotionVectorFromCsPositions(input.currClipPos, input.prevClipPos);
             }
             ENDHLSL
         }

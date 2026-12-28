@@ -481,6 +481,7 @@ Shader "VividRP/Material/Toon/ToonLit"
             // Only scene color is coverage blended. The motion target still stores a full vector.
             Blend 0 SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha
             Blend 1 One Zero
+            Blend 2 One Zero
             ZWrite On
             ZTest LEqual
             Cull Front
@@ -497,6 +498,7 @@ Shader "VividRP/Material/Toon/ToonLit"
                 #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma multi_compile _ VIVID_TOON_OUTLINE_MOTION_VECTORS
+                #pragma multi_compile_fragment _ VIVID_TOON_OUTLINE_TSR_COVERAGE
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonOutline
                 #pragma fragment FragToonOutline

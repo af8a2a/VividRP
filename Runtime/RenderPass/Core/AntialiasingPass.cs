@@ -6,6 +6,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace VividRP.Runtime.RenderPass.Core
 {
+    [FrameResourceSlot(FrameResourceSlots.ToonOutlineCoverageName, AccessFlags.Read, Optional = true)]
     public sealed class AntialiasingPass : UnsafePass, IRenderGraphRecordingPass, IStablePassResourceLayout, ISceneColorBoundaryPass
     {
         private static readonly int InputColorId = Shader.PropertyToID("_InputColor");
@@ -423,6 +424,10 @@ namespace VividRP.Runtime.RenderPass.Core
             var renderSize = antialiasingData?.renderSize ?? new Vector2Int(m_Width, m_Height);
             var outputSize = antialiasingData?.outputSize ?? ResolveOutputDimensions(cameraData, antialiasingData);
 
+            TextureHandle outlineCoverage = default;
+            if (FrameResourceTable.TryGet(context.FrameData, out var frameResources))
+                frameResources.TryGetTexture(FrameResourceSlots.ToonOutlineCoverage, out outlineCoverage);
+
             return m_TsrPass.Record(
                 context.RenderGraph,
                 cameraData,
@@ -435,7 +440,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 outputSize,
                 context.TextureCache,
                 m_ResetHistory,
-                VividAutoExposureSystem.ResolvePreExposureBuffer(context.FrameData.Get<VividExposureData>()));
+                VividAutoExposureSystem.ResolvePreExposureBuffer(context.FrameData.Get<VividExposureData>()),
+                outlineCoverage);
         }
 
 #if DLSS_PLUGIN_INTEGRATE

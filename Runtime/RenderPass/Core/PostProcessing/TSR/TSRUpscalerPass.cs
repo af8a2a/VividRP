@@ -49,6 +49,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly RenderGraphTextureDesc m_FlickerGradientDescriptor = new();
         private const int CameraStateExpirationFrames = 400;
         private const int KernelThreadGroupSize = 8;
+        private const string TsrToonOutlineKeyword = "VIVID_TSR_TOON_OUTLINE";
         private const string TsrWaveOpsKeyword = "VIVID_TSR_WAVE_OPS";
         private static readonly int FramePreExposureId = Shader.PropertyToID("_TSRFramePreExposure");
         private static readonly int PreviousPreExposureId = Shader.PropertyToID("_TSRPreviousPreExposure");
@@ -105,6 +106,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int DilatedDepthId = Shader.PropertyToID("_DilatedDepth");
         private static readonly int DepthErrorId = Shader.PropertyToID("_DepthError");
         private static readonly int ReprojectionBoundaryId = Shader.PropertyToID("_ReprojectionBoundary");
+        private static readonly int ToonOutlineCoverageId = Shader.PropertyToID("_ToonOutlineCoverage");
         private static readonly int ThinGeometryCoverageId = Shader.PropertyToID("_ThinGeometryCoverage");
         private static readonly int LumaInstabilityId = Shader.PropertyToID("_LumaInstability");
         private static readonly int ReprojectedHistoryColorId = Shader.PropertyToID("_ReprojectedHistoryColor");
@@ -183,7 +185,8 @@ namespace VividRP.Runtime.RenderPass.Core
             Vector2Int requestedRenderSize,
             Vector2Int requestedOutputSize,
             Dictionary<RenderGraphTexture, TextureHandle> textureCache,
-            bool forceResetHistory = false, GraphicsBuffer framePreExposure = null)
+            bool forceResetHistory = false, GraphicsBuffer framePreExposure = null,
+            TextureHandle toonOutlineCoverage = default)
         {
             using var recordGraphScope = s_RecordGraphMarker.Auto();
             if (renderGraph == null
@@ -268,7 +271,7 @@ namespace VividRP.Runtime.RenderPass.Core
                     "TSR_ThinGeometryCoverage",
                     renderSize.x,
                     renderSize.y,
-                    GraphicsFormat.R8_UNorm));
+                    toonOutlineCoverage.IsValid() ? GraphicsFormat.R8G8_UNorm : GraphicsFormat.R8_UNorm));
             var lumaInstability = renderGraph.CreateTexture(
                 ConfigureColorDescriptor(
                     m_LumaInstabilityDescriptor,
@@ -390,6 +393,9 @@ namespace VividRP.Runtime.RenderPass.Core
                 passData.CurrentPreExposure = handles.CurrentPreExposure;
                 passData.Source = sourceTexture.innerHandle;
                 passData.Depth = depthTexture.innerHandle;
+                passData.ToonOutlineCoverage = toonOutlineCoverage;
+                if (toonOutlineCoverage.IsValid())
+                    builder.UseTexture(toonOutlineCoverage, AccessFlags.Read);
                 passData.MotionVectors = motionTexture.innerHandle;
                 passData.Output = outputHandle;
                 passData.DilatedMotion = dilatedMotion;
@@ -754,6 +760,8 @@ namespace VividRP.Runtime.RenderPass.Core
             var shader = data.Shaders.DilateVelocity;
             var kernel = data.Shaders.DilateVelocityKernel;
             SetCommonConstants(cmd, shader, data);
+            if (data.ToonOutlineCoverage.IsValid())
+                cmd.SetComputeTextureParam(shader, kernel, ToonOutlineCoverageId, data.ToonOutlineCoverage);
             BindPreExposure(cmd, data, shader, kernel);
             cmd.SetComputeTextureParam(shader, kernel, InputColorId, data.Source);
             cmd.SetComputeTextureParam(shader, kernel, InputDepthId, data.Depth);
@@ -927,6 +935,8 @@ namespace VividRP.Runtime.RenderPass.Core
             }
 #endif
             SetCommonConstants(cmd, shader, data);
+            if (data.ToonOutlineCoverage.IsValid())
+                cmd.SetComputeTextureParam(shader, kernel, ThinGeometryCoverageId, data.ThinGeometryCoverage);
             cmd.SetComputeTextureParam(shader, kernel, InputColorId, data.Source);
             cmd.SetComputeTextureParam(shader, kernel, InputDepthId, data.Depth);
             cmd.SetComputeTextureParam(shader, kernel, DilatedDepthId, data.DilatedDepth);
@@ -1018,7 +1028,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static void SetCommonConstants(CommandBuffer cmd, ComputeShader shader, PassData data)
         {
             var keywords = data.ShaderKeywords.Get(shader);
-            keywords.Set(cmd, shader, data.EnableWaveOps, data.EnablePairedGuides);
+            keywords.Set(cmd, shader, data.EnableWaveOps, data.EnablePairedGuides, data.ToonOutlineCoverage.IsValid());
             cmd.SetComputeVectorParam(
                 shader,
                 RenderSizeId,
@@ -1099,15 +1109,17 @@ namespace VividRP.Runtime.RenderPass.Core
             internal readonly LocalKeywordSpace Space;
             internal readonly LocalKeyword WaveOps;
             internal readonly LocalKeyword PairedGuides;
+            internal readonly LocalKeyword ToonOutline;
 
             internal ShaderKeywords(LocalKeywordSpace space)
             {
                 Space = space;
                 WaveOps = space.FindKeyword(TsrWaveOpsKeyword);
                 PairedGuides = space.FindKeyword(TsrPairedGuidesKeyword);
+                ToonOutline = space.FindKeyword(TsrToonOutlineKeyword);
             }
 
-            internal void Set(CommandBuffer cmd, ComputeShader shader, bool waveOps, bool pairedGuides)
+            internal void Set(CommandBuffer cmd, ComputeShader shader, bool waveOps, bool pairedGuides, bool toonOutline)
             {
                 if (cmd == null || shader == null)
                     return;
@@ -1116,6 +1128,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.SetKeyword(shader, WaveOps, waveOps);
                 if (PairedGuides.isValid)
                     cmd.SetKeyword(shader, PairedGuides, pairedGuides);
+                if (ToonOutline.isValid)
+                    cmd.SetKeyword(shader, ToonOutline, toonOutline);
             }
         }
 
@@ -1436,6 +1450,7 @@ namespace VividRP.Runtime.RenderPass.Core
             public TextureHandle DilatedDepth;
             public TextureHandle DepthError;
             public TextureHandle ReprojectionBoundary;
+            public TextureHandle ToonOutlineCoverage;
             public TextureHandle ThinGeometryCoverage;
             public TextureHandle LumaInstability;
             public TextureHandle FlickerInput, ReprojectedFlickerHistory, FlickerGradient;

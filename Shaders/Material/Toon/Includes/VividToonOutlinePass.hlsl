@@ -258,6 +258,9 @@ struct VividToonOutlineFragOutput
 {
     float4 color        : SV_Target0;
     float4 motionVector : SV_Target1;
+#if defined(VIVID_TOON_OUTLINE_TSR_COVERAGE)
+    float coverage      : SV_Target2;
+#endif
 };
 
 VividToonOutlineFragOutput FragToonOutline(VividToonOutlineVaryings input)
@@ -336,6 +339,18 @@ float4 FragToonOutline(VividToonOutlineVaryings input) : SV_Target0
     writeVelocity = step(0.5f, _ToonSkinMode);
 #endif
     fragOut.motionVector = float4(velocity, 0.0f, writeVelocity);
+#if defined(VIVID_TOON_OUTLINE_TSR_COVERAGE)
+    // Opacity is the fill fraction of the protected close-up footprint. Full-width,
+    // distant and bypassed lines have unit fill. Ignore subpixel tracking roundoff.
+    #if defined(VIVID_TOON_HAIR_OUTLINE)
+        float speedPx = length(velocity * VividToonGetScreenDimensions());
+        float thin = 1.0f - smoothstep(0.4f, 0.65f, input.uv0AndCoverage.w);
+        float protectedLine = 1.0f - smoothstep(0.55f, 0.85f, opacity);
+        fragOut.coverage = thin * protectedLine * smoothstep(0.003f, 0.012f, speedPx);
+    #else
+        fragOut.coverage = 0.0f;
+    #endif
+#endif
     return fragOut;
 #else
     return float4(preExposed, opacity);

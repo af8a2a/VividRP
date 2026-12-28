@@ -9,6 +9,7 @@
 #pragma kernel CSPropagateShadingConfidence
 #pragma kernel CSHistoryDiagnostics VIVID_TSR_HISTORY_DIAGNOSTICS
 #pragma multi_compile_local _ VIVID_TSR_WAVE_OPS
+#pragma multi_compile_local _ VIVID_TSR_TOON_OUTLINE
 #pragma multi_compile_local _ VIVID_TSR_PAIRED_GUIDES
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_NATIVE_16BIT
 
@@ -22,6 +23,9 @@ Texture2D<float2> _ReprojectionValidity;
 Texture2D<float> _DepthError;
 Texture2D<float> _ReprojectionBoundary;
 Texture2D<float> _LumaInstability;
+#if defined(VIVID_TSR_TOON_OUTLINE)
+Texture2D<float2> _ThinGeometryCoverage;
+#endif
 Texture2D<float4> _ReprojectedHistoryColor;
 Texture2D<float2> _ReprojectedHistoryMeta;
 Texture2D<float4> _ReprojectedResurrectionColor;
@@ -305,8 +309,8 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 clampMax;
     TSR_NeighborhoodYCoCgBounds(_InputColor, renderCoord, renderSize, clampMin, clampMax);
 
-    float3 historyYCoCg = TSR_RGBToYCoCg(historyColor);
-    historyYCoCg = TSR_ClipToAABB(historyYCoCg, clampMin, clampMax);
+    float3 unclippedYCoCg = TSR_RGBToYCoCg(historyColor);
+    float3 historyYCoCg = TSR_ClipToAABB(unclippedYCoCg, clampMin, clampMax);
     historyColor = max(TSR_YCoCgToRGB(historyYCoCg), 0.0);
 
     float currentDepth = _InputDepth[renderCoord];
@@ -333,7 +337,6 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     bool depthRejected = _ReprojectionValidity[renderCoord].x < 0.5;
     // Lighting can change without receiver motion. Compare the clipped history
     // to retain the existing neighborhood tolerance for detail and sample noise.
-    bool colorRejected = hasSignificantMotion && (lumaDiff > lumaThreshold || chromaDiff > chromaThreshold);
     bool stationaryShadingChange = false;
     float pendingShadingChange = 0.0;
 #if UNITY_REVERSED_Z
@@ -404,6 +407,34 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
         pendingShadingChange = candidateChange && !stationaryShadingChange ? (float)(direction * 4u + count) : 0.0;
     }
 
+#if defined(VIVID_TSR_TOON_OUTLINE)
+    float coverage = _ThinGeometryCoverage[renderCoord].y;
+    float fastOutline = 0.0;
+    if (coverage > 0.0 && !stationaryShadingChange && pendingShadingChange == 0.0)
+    {
+        // Clipping to the box center couples luma to narrow chroma ranges. Bound
+        // each channel independently for strokes, keeping the same neighborhood.
+        float3 bounded = clamp(unclippedYCoCg, clampMin, clampMax);
+        float outside = abs(unclippedYCoCg.x - bounded.x) / max(clampMax.x, 0.2);
+        float confidence = coverage * (1.0 - smoothstep(0.25, 0.5, outside));
+        confidence *= smoothstep(0.5, 0.95, _ReprojectionValidity[renderCoord].x);
+
+        // Restore a little of the contrast lost to repeated subpixel reprojection.
+        // Neither extreme can go beyond the current 3x3 luma interval.
+        float moving = smoothstep(0.5, 1.0, motionPixels);
+        float midLuma = 0.5 * (clampMin.x + clampMax.x);
+        bounded.x = clamp(bounded.x + (bounded.x - midLuma) * (0.125 * moving), clampMin.x, clampMax.x);
+        historyColor = lerp(historyColor, max(TSR_YCoCgToRGB(bounded), 0.0), confidence);
+
+        // A thin edge crossing a pixel can change luma substantially in one frame.
+        // Keep geometry and chroma rejection authoritative even for coherent motion.
+        fastOutline = moving * confidence;
+        motionLimit = lerp(motionLimit, 2.0 * _TSRRejectionParams.y, fastOutline);
+        lumaThreshold = lerp(lumaThreshold, 2.5 * _TSRRejectionParams.z, fastOutline);
+    }
+#endif
+
+    bool colorRejected = hasSignificantMotion && (lumaDiff > lumaThreshold || chromaDiff > chromaThreshold);
     bool accepted = historyMeta.x > 0.0
         && motionPixels <= motionLimit
         && !depthRejected
@@ -481,6 +512,10 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     // are disabled or hide a coherent lighting change inside their neighborhood.
     if (stationaryShadingChange)
         weightControl.y = 1.0;
+#if defined(VIVID_TSR_TOON_OUTLINE)
+    // Use short history for fast outlines to avoid trails on reversals.
+    weightControl.x = min(weightControl.x, 1.0 - fastOutline * 0.4);
+#endif
     _HistoryWeightControl[pixelCoord] = float4(accepted ? weightControl : float2(0.0, 1.0), 0.0, 0.0);
 #if defined(VIVID_TSR_HISTORY_DIAGNOSTICS)
     // Bits: valid, significant motion, motion limit, depth rejection, color

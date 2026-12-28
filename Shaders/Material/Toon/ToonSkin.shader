@@ -476,6 +476,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
             // Only the velocity attachment is masked, never the visible outline.
             Blend 0 One Zero
             Blend 1 SrcAlpha OneMinusSrcAlpha
+            Blend 2 One Zero
             ZWrite On
             ZTest LEqual
             Cull Front
@@ -492,6 +493,7 @@ Shader "VividRP/Material/Toon/ToonSkin"
                 #pragma use_dxc
                 #pragma multi_compile_instancing
                 #pragma multi_compile _ VIVID_TOON_OUTLINE_MOTION_VECTORS
+                #pragma multi_compile_fragment _ VIVID_TOON_OUTLINE_TSR_COVERAGE
                 #pragma shader_feature_local_fragment _ALPHATEST_ON
                 #pragma vertex VertToonOutline
                 #pragma fragment FragToonOutline

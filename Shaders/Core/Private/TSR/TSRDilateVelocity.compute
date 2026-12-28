@@ -1,6 +1,7 @@
 #pragma use_dxc
 #pragma kernel CS
 #pragma multi_compile_local _ VIVID_TSR_WAVE_OPS
+#pragma multi_compile_local _ VIVID_TSR_TOON_OUTLINE
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_NATIVE_16BIT
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/TSR/TSRCommon.hlsl"
@@ -15,7 +16,12 @@ RWTexture2D<float2> _DilatedMotion;
 RWTexture2D<float> _DilatedDepth;
 RWTexture2D<float> _DepthError;
 RWTexture2D<float> _ReprojectionBoundary;
+#if defined(VIVID_TSR_TOON_OUTLINE)
+Texture2D<float> _ToonOutlineCoverage;
+RWTexture2D<float2> _ThinGeometryCoverage;
+#else
 RWTexture2D<float> _ThinGeometryCoverage;
+#endif
 RWTexture2D<float> _LumaInstability;
 
 float4 _RenderSize;
@@ -45,6 +51,12 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float maxDepthError = 0.0;
     float maxMotionDelta = 0.0;
 
+#if defined(VIVID_TSR_TOON_OUTLINE)
+    float outlineCoverage = 0.0;
+    float2 outlineMotion = centerMotion;
+    float bestOutlineScore = 0.0;
+#endif
+
     [unroll]
     for (int y = -1; y <= 1; y++)
     {
@@ -61,6 +73,15 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
             maxDepthError = max(maxDepthError, depthError);
             maxMotionDelta = max(maxMotionDelta, motionDelta);
 
+#if defined(VIVID_TSR_TOON_OUTLINE)
+            // Pick a covered stroke from the depth dilation footprint.
+            // Favor the center, then axial neighbors, over equally covered diagonal taps.
+            float coverage = _ToonOutlineCoverage[sampleCoord];
+            float score = coverage * (1.0 - 0.25 * (x * x + y * y));
+            outlineMotion = score > bestOutlineScore ? motion : outlineMotion;
+            bestOutlineScore = max(bestOutlineScore, score);
+            outlineCoverage = max(outlineCoverage, coverage);
+#endif
             bool closerDepth = TSR_IsDepthCloser(sampleDepth, selectedDepth);
             bool equalDepthHigherMotion = abs(sampleDepth - selectedDepth) <= 1e-6
                 && motionLength > selectedMotionLength;
@@ -99,11 +120,24 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     reprojectionBoundary = max(reprojectionBoundary, waveReprojectionBoundary * 0.2);
     thinGeometryCoverage = max(thinGeometryCoverage, waveThinGeometryCoverage * 0.15);
 
+#if defined(VIVID_TSR_TOON_OUTLINE)
+    // Nearest depth tends to pick the hair surface inside an extruded line. Its velocity
+    // can lead the silhouette on a head turn. Keep the depth test and only adjust the
+    // motion when the two projections agree to within one render pixel.
+    float2 motionDeltaPx = (outlineMotion - selectedMotion) * _RenderSize.xy;
+    outlineCoverage *= 1.0 - smoothstep(0.36, 1.0, dot(motionDeltaPx, motionDeltaPx));
+    float moving = smoothstep(0.5, 1.0, length(selectedMotion * _RenderSize.xy));
+    // Keep a share of the surface velocity at the inner edge of the stroke.
+    selectedMotion = lerp(selectedMotion, outlineMotion, outlineCoverage * moving * 0.7);
+    _ThinGeometryCoverage[pixelCoord] = float2(thinGeometryCoverage, outlineCoverage);
+#else
+    _ThinGeometryCoverage[pixelCoord] = thinGeometryCoverage;
+#endif
+
     _DilatedMotion[pixelCoord] = selectedMotion;
     _DilatedDepth[pixelCoord] = selectedDepth;
     _DepthError[pixelCoord] = maxDepthError;
     _ReprojectionBoundary[pixelCoord] = reprojectionBoundary;
-    _ThinGeometryCoverage[pixelCoord] = thinGeometryCoverage;
     // Initialized before reprojection; the dedicated flicker pass overwrites it.
     _LumaInstability[pixelCoord] = 0.0;
 }

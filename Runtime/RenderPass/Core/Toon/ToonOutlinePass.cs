@@ -16,13 +16,15 @@ namespace VividRP.Runtime.RenderPass.Core
     /// foreground translucent tips blend cleanly over rear character outlines (matching
     /// GFL2's post-outline transparent pass) yet remain depth-occluded by closer foreground
     /// outlines. When the optional MotionVectors attachment is wired, outlines emit
-    /// synchronized per-pixel motion vectors in MRT before switching back to single-target
-    /// Color + Depth for the fringe draw.
+    /// per-pixel motion vectors and, for Balanced TSR, a mask of moving thin hair before
+    /// switching back to single-target Color + Depth for the fringe draw.
     /// </summary>
+    [FrameResourceSlot(FrameResourceSlots.ToonOutlineCoverageName, AccessFlags.Write, Optional = true)]
     [FrameResourceSlot(FrameResourceSlots.DebugViewOutputName, AccessFlags.Write, Optional = true)]
     public sealed class ToonOutlinePass : UnsafePass, IAllowGlobalStateModificationPass, IRenderGraphRecordingPass
     {
         private static GlobalKeyword s_WriteMotionVectorsKeyword;
+        private static GlobalKeyword s_WriteOutlineCoverageKeyword;
         private static bool s_KeywordInitialized;
         private static readonly ProfilingSampler s_AlphaFringeBackSampler = new("VividCharAlphaFringeBack");
         private static readonly ProfilingSampler s_AlphaFringeSampler = new("VividCharAlphaFringe");
@@ -47,6 +49,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private readonly ToonOutlineDebugViewPass m_OutlineDebug = new();
         private readonly RenderGraphTexture m_LocalMotionVectorSentinel;
         private readonly RenderTargetIdentifier[] m_MrtTargets = new RenderTargetIdentifier[2];
+        private readonly RenderTargetIdentifier[] m_CoverageTargets = new RenderTargetIdentifier[3];
         private readonly VividForwardLightingBinder m_LightingBinder = new();
         private readonly RenderGraphBuffer m_LocalDirectionalLightBuffer;
         private readonly RenderGraphBuffer m_LocalReflectionProbeBuffer;
@@ -58,6 +61,11 @@ namespace VividRP.Runtime.RenderPass.Core
 
         private int m_Width = 1;
         private int m_Height = 1;
+
+        private readonly RenderGraphTexture m_CoverageTexture =
+            RenderGraphTexture.CreateColorTarget("ToonOutlineCoverage", GraphicsFormat.R8_UNorm);
+        private bool m_SupportsOutlineCoverage;
+        private TextureHandle m_OutlineCoverage;
         private bool m_OutlineEnabled;
         private bool m_AlphaFringeEnabled;
         private Vector4 m_GlobalParams0;
@@ -96,6 +104,13 @@ namespace VividRP.Runtime.RenderPass.Core
         {
             EnsureKeywordInitialized();
             m_LightingBinder.EnsureDummyBuffers();
+            m_SupportsOutlineCoverage = SystemInfo.supportedRenderTargetCount >= 3
+                && SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Render)
+                && SystemInfo.IsFormatSupported(GraphicsFormat.R8G8_UNorm, GraphicsFormatUsage.LoadStore);
+            m_CoverageTexture.desc.ClearBuffer = true;
+            m_CoverageTexture.desc.ClearColor = Color.clear;
+            m_CoverageTexture.desc.FilterMode = FilterMode.Point;
+            m_CoverageTexture.desc.WrapMode = TextureWrapMode.Clamp;
         }
 
         public override bool IsActive(ContextContainer frameData)
@@ -125,6 +140,23 @@ namespace VividRP.Runtime.RenderPass.Core
 
             m_OutlineEnabled = EnableOutline && outlineEnabled;
             m_AlphaFringeEnabled = ToonCharacterForwardPass.EnableToonForward && toonEnabled;
+
+            // A per-camera transient. Only publish it when the outline owns its velocity;
+            // leave the comparison camera on the unmodified hull reconstruction.
+            m_OutlineCoverage = default;
+            if (m_OutlineEnabled && m_SupportsOutlineCoverage && PassRecorder.HasActiveRenderGraph
+                && m_MotionVectorTexture != null && !ReferenceEquals(m_MotionVectorTexture, m_LocalMotionVectorSentinel)
+                && camera != null && cameraData.additionalData != null
+                && cameraData.additionalData.tsrQuality == VividTsrQualityMode.Balanced
+                && cameraData.toonOutlineComparison?.Reference != camera
+                && frameData.Contains<VividAntialiasingData>()
+                && frameData.Get<VividAntialiasingData>().effectiveMode == VividAntialiasingMode.TemporalSuperResolution)
+            {
+                m_CoverageTexture.Resize(m_Width, m_Height);
+                TextureDesc desc = m_CoverageTexture.desc;
+                m_OutlineCoverage = FrameResourceTable.GetOrCreate(frameData).CreateAndPublishTextureForPass(
+                    this, FrameResourceSlots.ToonOutlineCoverage, in desc, AccessFlags.Write);
+            }
 
             if (m_OutlineEnabled)
                 m_OutlineDebug.Prepare(this, frameData, cameraData, m_Width, m_Height);
@@ -232,13 +264,18 @@ namespace VividRP.Runtime.RenderPass.Core
                         && m_MotionVectorTexture != null
                         && m_MotionVectorTexture.innerHandle.IsValid();
 
+                    bool writeCoverage = writeMotionVectors && m_OutlineCoverage.IsValid();
                     nativeCmd.SetKeyword(in s_WriteMotionVectorsKeyword, writeMotionVectors);
+                    nativeCmd.SetKeyword(in s_WriteOutlineCoverageKeyword, writeCoverage);
 
                     if (writeMotionVectors)
                     {
-                        m_MrtTargets[0] = m_ColorTexture.innerHandle;
-                        m_MrtTargets[1] = m_MotionVectorTexture.innerHandle;
-                        nativeCmd.SetRenderTarget(m_MrtTargets, m_DepthTexture.innerHandle);
+                        var targets = writeCoverage ? m_CoverageTargets : m_MrtTargets;
+                        targets[0] = m_ColorTexture.innerHandle;
+                        targets[1] = m_MotionVectorTexture.innerHandle;
+                        if (writeCoverage)
+                            targets[2] = m_OutlineCoverage;
+                        nativeCmd.SetRenderTarget(targets, m_DepthTexture.innerHandle);
                     }
                     else
                     {
@@ -252,6 +289,8 @@ namespace VividRP.Runtime.RenderPass.Core
                     if (m_RenderList != null && m_RenderList.IsValid)
                         ToonOutlineTsrComparison.DrawToonList(context, nativeCmd, m_RenderList);
 
+                    if (writeCoverage)
+                        nativeCmd.SetKeyword(in s_WriteOutlineCoverageKeyword, false);
                     if (writeMotionVectors)
                         nativeCmd.SetKeyword(in s_WriteMotionVectorsKeyword, false);
 
@@ -344,6 +383,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_VsmWorldShadowPrepared = false;
             m_VsmWorldPoolHandle = default;
             m_VsmLocalMaskFallback = default;
+            m_OutlineCoverage = default;
             m_OutlineEnabled = false;
             m_AlphaFringeEnabled = false;
         }
@@ -354,6 +394,7 @@ namespace VividRP.Runtime.RenderPass.Core
                 return;
 
             s_WriteMotionVectorsKeyword = GlobalKeyword.Create("VIVID_TOON_OUTLINE_MOTION_VECTORS");
+            s_WriteOutlineCoverageKeyword = GlobalKeyword.Create("VIVID_TOON_OUTLINE_TSR_COVERAGE");
             s_KeywordInitialized = true;
         }
     }

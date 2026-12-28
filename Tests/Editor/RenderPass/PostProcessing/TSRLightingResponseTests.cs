@@ -1125,6 +1125,49 @@ namespace VividRP.Editor.Tests
         }
 
         [Test]
+        public void MovingOutline_RelaxesSpeedOnlyWithValidCoveredHistory()
+        {
+            using var fixture = new Fixture(toonOutline: true);
+            var input = new Input { Current = Gray(0.5f), History = Gray(0.45f), MotionPixels = 20 };
+            Assert.That(fixture.Run(input).Accepted, Is.Zero);
+            input.OutlineCoverage = 1;
+            Assert.That(fixture.Run(input).Accepted, Is.EqualTo(1));
+            input.MotionPixels = 40;
+            Assert.That(fixture.Run(input).Accepted, Is.Zero);
+
+            input.MotionPixels = 20;
+            input.GeometricValidity = 0;
+            Assert.That(fixture.Run(input).Accepted, Is.Zero);
+            input.GeometricValidity = 1;
+            input.HistorySamples = 0;
+            Assert.That(fixture.Run(input).Accepted, Is.Zero);
+
+            input.HistorySamples = 16;
+            input.ChromaPattern = true;
+            input.Current = input.NeighborhoodColorA;
+            input.History = input.NeighborhoodColorB;
+            Assert.That(fixture.Run(input).Accepted, Is.Zero);
+        }
+
+        [Test]
+        public void SubpixelOutline_DampsCoveredSamplesOnlyUntilDisocclusion()
+        {
+            using var fixture = new Fixture(toonOutline: true);
+            var input = new Input { Current = Gray(0.5f), History = Gray(0.4f),
+                MotionPixels = 0.25f, WeightControl = new Vector2(0.5f, 0) };
+            var uncovered = fixture.Run(input);
+            input.OutlineCoverage = 1;
+            var covered = fixture.Run(input);
+            Assert.That(covered.Accepted, Is.EqualTo(1));
+            Assert.That(covered.Updated.r, Is.InRange(input.History.r, uncovered.Updated.r - 0.01f));
+
+            input.GeometricValidity = 0;
+            var invalid = fixture.Run(input);
+            Assert.That(invalid.Accepted, Is.Zero);
+            Assert.That(invalid.Updated.r, Is.EqualTo(input.Current.r).Within(0.001f));
+        }
+
+        [Test]
         public void InvalidHistory_CannotBeRestoredByFullConfidence()
         {
             using var fixture = new Fixture();
@@ -1527,6 +1570,7 @@ namespace VividRP.Editor.Tests
             internal Vector2Int NearbyDepthFeatureOffset;
             internal bool EvaluateResurrection;
             internal Matrix4x4 PersistentTransform = Matrix4x4.identity;
+            internal float OutlineCoverage;
             internal float GeometricValidity = 1f;
             internal float DepthError, MotionPixels, LumaInstability, HistorySamples = 16, HistoryDepth = 0.5f, ResurrectionFrames;
             internal float NeighborhoodLow = 0.1f, NeighborhoodHigh = 0.9f;
@@ -1567,11 +1611,19 @@ namespace VividRP.Editor.Tests
             private readonly Texture2D previousGuide, guideBoundary;
             private readonly Texture2D reprojectionValidity = CreateInput(GraphicsFormat.R32G32_SFloat);
 
-            internal Fixture(bool waveOps = false)
+            private readonly Texture2D outlineCoverage;
+
+            internal Fixture(bool waveOps = false, bool toonOutline = false)
             {
                 reject = Load("TSRRejectShading.compute", waveOps);
                 reject.EnableKeyword("VIVID_TSR_PAIRED_GUIDES");
                 update = Load("TSRUpdateHistory.compute", waveOps);
+                if (toonOutline)
+                {
+                    reject.EnableKeyword("VIVID_TSR_TOON_OUTLINE");
+                    update.EnableKeyword("VIVID_TSR_TOON_OUTLINE");
+                    outlineCoverage = CreateInput(GraphicsFormat.R32G32_SFloat);
+                }
                 color = CreateInput(GraphicsFormat.R32G32B32A32_SFloat);
                 history = CreateInput(GraphicsFormat.R32G32B32A32_SFloat);
                 resurrection = CreateInput(GraphicsFormat.R32G32B32A32_SFloat);
@@ -1756,6 +1808,11 @@ namespace VividRP.Editor.Tests
                 reject.SetTexture(kernel, "_LumaInstability", instability); reject.SetTexture(kernel, "_ReprojectedHistoryColor", history);
                 reject.SetTexture(kernel, "_ReprojectedHistoryMeta", historyMeta);
                 reject.SetTexture(kernel, "_ReprojectedResurrectionColor", resurrection);
+                if (outlineCoverage != null)
+                {
+                    SetConstant(outlineCoverage, 2, 0, input.OutlineCoverage);
+                    reject.SetTexture(kernel, "_ThinGeometryCoverage", outlineCoverage);
+                }
                 reject.SetTexture(kernel, "_HistoryWeightControl", weightControl);
                 reject.SetTexture(kernel, "_AcceptedHistoryColor", acceptedColor); reject.SetTexture(kernel, "_RejectionMask", rejection);
                 reject.Dispatch(kernel, 1, 1, 1);
@@ -1782,7 +1839,7 @@ namespace VividRP.Editor.Tests
                 update.SetTexture(kernel, "_HistoryWeightControl", input.WeightControl.HasValue ? (Texture)weightControlOverride : weightControl);
                 update.SetTexture(kernel, "_CurrentFrameColor", color); update.SetTexture(kernel, "_DilatedMotion", motion);
                 update.SetTexture(kernel, "_DilatedDepth", depth); update.SetTexture(kernel, "_ReprojectionBoundary", zero);
-                update.SetTexture(kernel, "_ThinGeometryCoverage", zero); update.SetTexture(kernel, "_LumaInstability", instability);
+                update.SetTexture(kernel, "_ThinGeometryCoverage", outlineCoverage ?? zero); update.SetTexture(kernel, "_LumaInstability", instability);
                 update.SetTexture(kernel, "_AcceptedHistoryColor", input.ForceUpdateState ? (Texture)history : acceptedColor);
                 update.SetTexture(kernel, "_ReprojectedHistoryMeta", historyMeta);
                 update.SetTexture(kernel, "_ReprojectedResurrectionColor", resurrection);
@@ -1824,6 +1881,7 @@ namespace VividRP.Editor.Tests
             {
                 frameExposure.Dispose();
                 Object.DestroyImmediate(previousExposure);
+                Object.DestroyImmediate(outlineCoverage);
                 outputExposure.Release(); Object.DestroyImmediate(outputExposure);
                 foreach (Texture2D texture in new[] { reprojectionValidity, weightControlOverride, color, history, resurrection, depth, depthError, zero, instability, motion, historyMeta, resurrectionMeta, previousGuide, guideBoundary })
                     Object.DestroyImmediate(texture);

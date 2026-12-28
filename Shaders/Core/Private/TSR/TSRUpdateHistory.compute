@@ -2,6 +2,7 @@
 #pragma kernel CS
 #pragma kernel CSHistoryDiagnostics VIVID_TSR_HISTORY_DIAGNOSTICS
 #pragma multi_compile_local _ VIVID_TSR_WAVE_OPS
+#pragma multi_compile_local _ VIVID_TSR_TOON_OUTLINE
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_NATIVE_16BIT
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/TSR/TSRCommon.hlsl"
@@ -10,7 +11,11 @@ Texture2D<float4> _CurrentFrameColor;
 Texture2D<float2> _DilatedMotion;
 Texture2D<float> _DilatedDepth;
 Texture2D<float> _ReprojectionBoundary;
+#if defined(VIVID_TSR_TOON_OUTLINE)
+Texture2D<float2> _ThinGeometryCoverage;
+#else
 Texture2D<float> _ThinGeometryCoverage;
+#endif
 Texture2D<float> _LumaInstability;
 Texture2D<float4> _AcceptedHistoryColor;
 Texture2D<float2> _ReprojectedHistoryMeta;
@@ -70,7 +75,7 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float shadingState = _AcceptedHistoryColor[pixelCoord].a;
     bool stationaryShadingChange = shadingState < -1.5;
     float reprojectionBoundary = _ReprojectionBoundary[renderCoord];
-    float thinGeometryCoverage = _ThinGeometryCoverage[renderCoord];
+    float thinGeometryCoverage = _ThinGeometryCoverage[renderCoord].x;
     float lumaInstability = _LumaInstability[renderCoord];
     float2 motion = resurrected ? _ReprojectedResurrectionMeta[pixelCoord].zw : _DilatedMotion[renderCoord];
     float velocityPixels = length(motion * float2(renderSize));
@@ -127,6 +132,15 @@ void CS(uint3 dispatchThreadId : SV_DispatchThreadID)
     float historyLuma = max(dot(historyColor, float3(1.0, 2.0, 1.0)), 0.0);
     float contrastValidity = abs(currentLuma - historyLuma) / max(max(currentLuma, historyLuma), 1e-8);
     previousWeight = min(previousWeight, max(maxMovingValidity, contrastValidity));
+#if defined(VIVID_TSR_TOON_OUTLINE)
+    // Temper individual raster samples during subpixel swings. Only use an
+    // accepted primary history and preserve lighting changes and disocclusions.
+    if (accepted > 0.5 && !resurrected && shadingState == 0.0)
+    {
+        float slowOutline = _ThinGeometryCoverage[renderCoord].y * (1.0 - smoothstep(0.5, 1.0, velocityPixels));
+        currentWeight *= 1.0 - 0.625 * slowOutline;
+    }
+#endif
     float outputValidity = saturate(currentWeight + previousWeight);
     // Keep the public metadata in sample-count units, with UE's upward 8-bit
     // validity quantization. Color uses the unquantized contribution weights.

@@ -84,9 +84,11 @@ Shader "VividRP/Material/Toon/ToonHair"
         [Tex(AngelRing)] _HairSpecMap("GFL2 Sliding Spec Map (UV1 hair_spc)", 2D) = "black" {}
         [SubToggle(AngelRing, _)] _HairSpecMapUseUV1("Sample Spec Map With UV1", Float) = 1
         [Sub(AngelRing)] _HairSpecMapIntensity("Spec Map Intensity", Range(0.0, 3.0)) = 0.0
-        [Sub(AngelRing)] _HairSpecMapSlideV("Spec Map Pitch Slide (V)", Range(-0.35, 0.35)) = 0.14
-        [Sub(AngelRing)] _HairSpecMapSlideU("Spec Map Azimuth Slide (U)", Range(-0.20, 0.20)) = 0.04
+        [Sub(AngelRing)] _HairSpecMapSlideV("Spec Map Pitch Slide (V, GFL2=0.05)", Range(-0.35, 0.35)) = 0.06
+        [Sub(AngelRing)] _HairSpecMapSlideU("Spec Map Azimuth Slide (U, GFL2=0)", Range(-0.20, 0.20)) = 0.0
         [Sub(AngelRing)] _HairSpecMapOffsetV("Spec Map Vertical Offset (V)", Range(-0.5, 0.5)) = 0.0
+        [Sub(AngelRing)] _HairSpecMapSphereNormalBlend("Spec Map Crown Normal Blend", Range(0.0, 1.0)) = 0.75
+        [Sub(AngelRing)] _HairSpecMapViewPower("Spec Map View Sweep Focus", Range(0.5, 6.0)) = 1.6
         [Sub(AngelRing)] _HairSpecMapColorPreserve("Spec Map Multi-Color Preserve", Range(0.0, 1.0)) = 0.85
         [Tex(AngelRing)] _HairMatCapMap("Hair Studio MatCap (Optional)", 2D) = "black" {}
         [Sub(AngelRing)] _HairMatCapIntensity("Hair MatCap Intensity", Range(0.0, 1.5)) = 0.0
@@ -204,6 +206,8 @@ Shader "VividRP/Material/Toon/ToonHair"
                 float _HairSpecMapSlideV;
                 float _HairSpecMapSlideU;
                 float _HairSpecMapOffsetV;
+                float _HairSpecMapSphereNormalBlend;
+                float _HairSpecMapViewPower;
                 float _HairSpecMapColorPreserve;
                 float _HairMatCapIntensity;
                 float _HairMatCapTintBlend;

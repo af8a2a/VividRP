@@ -392,19 +392,43 @@ float4 FragToonHair(VividToonHairVaryings input, FRONT_FACE_TYPE frontFace : FRO
     float3 secondarySpec = trtSecondaryTint * (secondaryShape * _HairSecondaryIntensity);
     float3 directSpec = (primarySpec + secondarySpec) * angelRingMask * clampedMainLCol;
 
-    // 3b. GFL2-style UV1-Driven Artist-Authored Sliding Angel-Ring Specular Map (_HairSpecMap / hair_spc)
-    //     Supports razor-crisp hand-drawn jagged anime comb highlights & multi-color lock accents
-    //     while naturally keeping back hair clean when its UV1 sits in the black corner.
+    // 3b. GFL2-faithful UV1 Sliding Angel-Ring Specular Map (_HairSpecMap / hair_spc, PS 6786 / 6290):
+    //     1) Vertical pitch & perspective slide: shifts UV1.y by -dot(V, headUpWS) * _HairSpecMapSlideV
+    //        (exact GFL2 DXBC line 184: `mad r8.y, -r2.y, cb2[16].w, r0.w`), so raising the camera
+    //        lifts the highlight toward the crown and lowering the camera drops it toward the tips,
+    //        while per-pixel V creates a natural 3D perspective arc up close.
+    //     2) Horizontal orbit spotlight sweep: evaluates saturate(dot(V, crownN))^power on a
+    //        cylindrical-dome crown normal (matching GFL2's sphericalized hair vertex normals even on
+    //        raw-normal imported meshes), sweeping the highlight smoothly across camera-facing locks
+    //        without shifting UV1.x across hand-painted strand notches.
+    //     3) Shadow-side energy retention: preserves GFL2's (0.9 * d + 0.1) subtle sheen on shadowed locks.
     if (_HairSpecMapIntensity > 1e-4f)
     {
         float2 specMapBaseUV = (_HairSpecMapUseUV1 > 0.5f) ? uv1 : uv0;
-        float hUp = dot(H, headUpWS);
-        float hRight = dot(H, headRightWS);
-        float2 specMapUV = saturate(specMapBaseUV + float2(hRight * _HairSpecMapSlideU, _HairSpecMapOffsetV + hUp * _HairSpecMapSlideV));
+        float vUp = dot(V, headUpWS);
+        float vRight = dot(V, headRightWS);
+        float2 specMapUV = saturate(specMapBaseUV + float2(
+            vRight * _HairSpecMapSlideU,
+            _HairSpecMapOffsetV - vUp * _HairSpecMapSlideV));
         float3 specMapRaw = SAMPLE_TEXTURE2D(_HairSpecMap, sampler_HairSpecMap, specMapUV).rgb;
         float specMapLum = dot(specMapRaw, float3(0.2126f, 0.7152f, 0.0722f));
         float3 specMapColored = lerp(specMapLum.xxx, specMapRaw, saturate(_HairSpecMapColorPreserve)) * _HairSpecularColor.rgb;
-        float specMapGate = viewFrontMask * lightSideGate * (1.0f - creviceMask * 0.65f);
+
+        // Cylindrical-dome crown normal around _HairSphereCenterOS: dome above head center,
+        // gentle vertical damping below center so hanging bangs & long back hair keep outward
+        // cylindrical normals for clean 360-degree horizontal NdotV spotlight tracking.
+        // Smooth hemisphere gate prevents hard snaps on thin lock bevels or uncalibrated sphere centers.
+        float3 crownRelOS = float3(relOS.x, relOS.y >= 0.0f ? relOS.y : relOS.y * 0.25f, relOS.z);
+        float crownLenSq = dot(crownRelOS, crownRelOS);
+        float3 crownNWS = crownLenSq > 1e-6f
+            ? SafeNormalize(TransformObjectToWorldNormal(crownRelOS * rsqrt(crownLenSq)))
+            : specN;
+        float crownAlignGate = smoothstep(0.05f, 0.45f, dot(crownNWS, geomN));
+
+        float3 specMapCrownN = SafeNormalize(lerp(specN, crownNWS, saturate(_HairSpecMapSphereNormalBlend) * crownAlignGate));
+        float specMapNdotV = pow(saturate(dot(specMapCrownN, V)), max(_HairSpecMapViewPower, 0.5f));
+        float specMapLightMod = lerp(0.10f, 1.0f, lightSideGate);
+        float specMapGate = specMapNdotV * specMapLightMod * (1.0f - creviceMask * 0.65f);
         directSpec += specMapColored * (_HairSpecMapIntensity * specMapGate) * clampedMainLCol;
     }
 

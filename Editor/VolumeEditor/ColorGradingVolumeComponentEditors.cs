@@ -1424,11 +1424,11 @@ namespace VividRP.Editor
 
                 var lut = m_LutTexture.value.objectReferenceValue;
                 if (lut != null && !((Tonemapping)target).ValidateLUT())
-                    EditorGUILayout.HelpBox("Invalid lookup texture. It must be a 3D Texture or a Render Texture and have the same size as set in the HDRP settings.", MessageType.Warning);
+                    EditorGUILayout.HelpBox("Invalid lookup texture. It must be a cubic 3D Texture (e.g. a 16³, 32³, or 64³ .cube LUT) or cubic 3D RenderTexture.", MessageType.Warning);
 
                 PropertyField(m_LutContribution, EditorGUIUtility.TrTextContent("Contribution"));
 
-                EditorGUILayout.HelpBox("Use \"Edit > Rendering > Render Selected HDRP Camera to Log EXR\" to export a log-encoded frame for external grading.", MessageType.Info);
+                EditorGUILayout.HelpBox("External LUTs expect ARRI LogC3 [0, 1] input and linear Rec.709 output. Standard 16³, 32³, and 64³ .cube files are imported directly as linear RGBAHalf Texture3D assets.", MessageType.Info);
             }
             else if (m_Mode.value.intValue == (int)TonemappingMode.ACES)
             {

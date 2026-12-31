@@ -793,8 +793,9 @@ namespace VividRP.Runtime
                 cmd.SetComputeVectorParam(m_Shader, HDROutputParams2Id, settings.hdrOutputParameters2);
             }
 
+            var externalLutSize = externalLut != null && externalLut.width > 0 ? externalLut.width : LutSize;
             cmd.SetComputeVectorParam(m_Shader, SizeId, new Vector4(LutSize, 1f / (LutSize - 1f), 0f, 0f));
-            cmd.SetComputeVectorParam(m_Shader, LogLut3DParamsId, new Vector4(1f / LutSize, LutSize - 1f, settings.externalLutContribution, 0f));
+            cmd.SetComputeVectorParam(m_Shader, LogLut3DParamsId, new Vector4(1f / externalLutSize, externalLutSize - 1f, settings.externalLutContribution, 0f));
             cmd.SetComputeVectorParam(m_Shader, ColorBalanceId, settings.colorBalance);
             cmd.SetComputeVectorParam(m_Shader, ColorFilterId, settings.colorFilter);
             cmd.SetComputeVectorParam(m_Shader, ChannelMixerRedId, settings.channelMixerRed);

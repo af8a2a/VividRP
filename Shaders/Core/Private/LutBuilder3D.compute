@@ -449,22 +449,28 @@ float3 NeutralColorGrade(float3 colorLutSpace)
 #ifdef HDR_COLORSPACE_CONVERSION
     // For LUT purposes, we assume 1.0 == 100 nits (max PQ value is 10k nits)
     float3 colorLinear = PQToLinear(colorLutSpace, 100.0f);
-#if defined(GRADE_IN_ACESCG) || defined(TONEMAPPING_ACES2)
-    // In ACEScg grading / ACES 2.0 mode, RotateToColorGradeOutputSpace expects ACEScg (AP1).
+#if defined(GRADE_IN_ACESCG) || defined(TONEMAPPING_ACES) || defined(TONEMAPPING_ACES2)
+    // In ACEScg grading / ACES / ACES 2.0 mode, RotateToColorGradeOutputSpace expects ACEScg (AP1).
     #if defined(TONEMAPPING_ACES2)
     colorLinear = mul(ACES2_XYZ_2_AP1_MAT, mul(ACES2_D65_2_D60_CAT, mul(ACES2_sRGB_2_XYZ_MAT, colorLinear)));
     #else
     colorLinear = unity_to_ACEScg(half3(colorLinear));
     #endif
 #endif
+    return RotateToColorGradeOutputSpace(colorLinear);
 #else
     float3 colorLinear = LogCToLinear(colorLutSpace);
 #if defined(TONEMAPPING_ACES2)
-    colorLinear = mul(ACES2_XYZ_2_AP1_MAT, mul(ACES2_D65_2_D60_CAT, mul(ACES2_sRGB_2_XYZ_MAT, colorLinear)));
+    return mul(ACES2_XYZ_2_AP1_MAT, mul(ACES2_D65_2_D60_CAT, mul(ACES2_sRGB_2_XYZ_MAT, colorLinear)));
+#elif defined(TONEMAPPING_ACES)
+    return unity_to_ACEScg(half3(colorLinear));
+#else
+    // In SDR non-ACES modes, Tonemap() expects linear Rec.709 / Unity working space.
+    // Returning colorLinear directly avoids erroneously applying ACEScg_to_unity() to Rec.709 values
+    // when GRADE_IN_ACESCG is active and ColorGrade() is bypassed.
+    return colorLinear;
 #endif
 #endif
-
-    return RotateToColorGradeOutputSpace(colorLinear);
 }
 
 #if defined(TONEMAPPING_ACES2)

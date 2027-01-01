@@ -89,9 +89,13 @@ float ContactSupport(float2 uv, float3 position, float3 normal, float invRadius2
     return smoothstep(0.19f, 0.56f, dot(p - position, normal) * sqrt(invRadius2));
 }
 
-float ContactPixelRadius(float sceneDepth, bool ortho)
+float ContactPixelSize(float sceneDepth, bool ortho)
 {
-    float pixelSize = 2.0f * abs(_SdfBentInverseProjection._m11) * (ortho ? 1.0f : sceneDepth) * _SdfDiffuseScreenSize.w;
+    return 2.0f * abs(_SdfBentInverseProjection._m11) * (ortho ? 1.0f : sceneDepth) * _SdfDiffuseScreenSize.w;
+}
+
+float ContactPixelRadius(float pixelSize)
+{
     return min(_SdfScreenContactRadius / max(pixelSize, 1e-7f), 0.095f * _SdfDiffuseScreenSize.y);
 }
 
@@ -210,7 +214,7 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, 
     // motion of the outermost tap when changing blue-noise frames at a silhouette.
     const float EffectiveSliceCount = 4.0f;
     const uint StepsPerSliceForAO = 3u;
-    float pixelRadius = ContactPixelRadius(SceneDepth, ortho);
+    float pixelRadius = ContactPixelRadius(ContactPixelSize(SceneDepth, ortho));
     float2 MaxScreenFractionForAO = pixelRadius * _SdfDiffuseScreenSize.zw;
     float openArc = 0.0f;
 #else
@@ -342,7 +346,9 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
 
     uint2 last = uint2(_SdfDiffuseScreenSize.xy) - 1u;
     float3 p = ShortRangeAOViewPosition((pixel + 0.5f) * _SdfDiffuseScreenSize.zw, z);
-    float radius = ContactPixelRadius(p.z, abs(_SdfBentInverseProjection._m32) < 1e-6f);
+    bool ortho = abs(_SdfBentInverseProjection._m32) < 1e-6f;
+    float pixelSize = ContactPixelSize(p.z, ortho);
+    float radius = ContactPixelRadius(pixelSize);
     float3 normal = mul((float3x3)_SdfBentWorldToView, worldNormal) * float3(1, 1, -1);
 
     // Permute 32 distinct diameters over each tile without rotating the
@@ -357,15 +363,26 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
 #if UNITY_UV_STARTS_AT_TOP
     slope.y = -slope.y;
 #endif
-    // Midpoints of the cubic search strata, far to near. Ignore small
-    // surface relief at each scale, with a radius-relative cap for small AO.
+    // Use the projected footprint of each probe, not just a fixed height:
+    // the same slope spans more world units as the receiver gets farther away.
+    // Keep the old sensitivity at grazing angles; cap the nearest threshold
+    // close to the 0.18 mm coplanar fade. The horizon weights are unchanged.
     const float3 fractions = float3(0.577f, 0.125f, 0.00463f);
-    const float3 minHeights = float3(0.007f, 0.00215f, 0.00015f);
+    float3 steps = 1.0f + radius * fractions;
+    float3 floorHeight = min(float3(0.007f, 0.00215f, 0.00015f), _SdfScreenContactRadius * 0.0625f);
+    float3 limit = min(float3(0.010f, 0.0036f, 0.00022f), _SdfScreenContactRadius * 0.09f);
+    float3 slopeBias = steps * pixelSize * float3(0.50f, 0.65f, 0.40f);
+    float facing = ortho ? -normal.z : dot(-normalize(p), normal);
+    // A well-resolved pixel can still contain narrow gaps. Start relaxing
+    // the thresholds only beyond two to three coplanar-fade widths per pixel.
+    float footprint = smoothstep(2.0f * 0.00018f, 3.0f * 0.00018f, pixelSize);
+    float3 minHeights = lerp(floorHeight, clamp(slopeBias, floorHeight, limit),
+        footprint * smoothstep(0.10f, 0.25f, facing));
     uint mask = 0u;
     [unroll]
     for (uint scale = 0u; scale < 3u; ++scale)
     {
-        int2 offset = int2(round(direction * (1.0f + radius * fractions[scale])));
+        int2 offset = int2(round(direction * steps[scale]));
         [unroll]
         for (int signTap = -1; signTap <= 1; signTap += 2)
         {
@@ -373,7 +390,7 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
             float tapZ = _SdfDiffuseDepth.Load(int3(coord, 0));
             float h = dot(float2(coord - int2(pixel)), slope) + (tapZ - z) * plane.z;
             float w = tapZ * _SdfBentInverseProjection._m32 + _SdfBentInverseProjection._m33;
-            if (h > min(minHeights[scale], _SdfScreenContactRadius * 0.0625f) * w && h < _SdfScreenContactRadius * w)
+            if (h > minHeights[scale] * w && h < _SdfScreenContactRadius * w)
                 mask |= scale == 2u ? 2u : 1u;
             // A thin silhouette may sit between probes. Preserve the nearest
             // stratum across sharp perspective depth jumps in either direction.

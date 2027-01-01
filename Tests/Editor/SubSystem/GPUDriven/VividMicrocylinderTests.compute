@@ -1,0 +1,188 @@
+#pragma kernel EvaluateDirections
+#pragma kernel EvaluateDoubleGaussian
+#pragma kernel EvaluateProfile
+#pragma kernel EvaluateCurvature
+#pragma kernel EvaluateBend
+#pragma kernel WriteCloth
+#pragma kernel ReadCloth
+#pragma use_dxc
+#pragma target 5.0
+
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividMicrocylinderClosure.hlsl"
+
+StructuredBuffer<float4> _Directions;
+RWStructuredBuffer<float4> _Output;
+RWTexture2DArray<uint> _ClothRW;
+Texture2DArray<uint> _Cloth;
+
+VividMicrocylinderCloth MakeCloth(float coverage, float shareU, float4 profile)
+{
+    VividMicrocylinderCloth cloth;
+    cloth.tangentWS = float3(1, 0, 0);
+    cloth.albedo = float3(0.023f, 0.12f, 0.41f);
+    cloth.eta = profile.z;
+    cloth.correlationWidth = radians(profile.w);
+    cloth.coverage = coverage;
+    cloth.shareU = shareU;
+    cloth.haloU = 0.0f;
+    cloth.yarnU.gammaS = radians(2.5f);
+    cloth.yarnU.gammaV = radians(5.0f);
+    cloth.yarnU.kd = 0.1f;
+    cloth.yarnU.bend = radians(profile.x);
+    cloth.yarnV.gammaS = radians(30.0f);
+    cloth.yarnV.gammaV = radians(60.0f);
+    cloth.yarnV.kd = 0.7f;
+    cloth.yarnV.bend = radians(profile.y);
+    return cloth;
+}
+
+float4 EvaluateDirection(uint index, bool doubleGaussian)
+{
+    float4 l = _Directions[3 * index];
+    float4 v = _Directions[3 * index + 1];
+    VividMicrocylinderCloth cloth = MakeCloth(l.w, v.w, _Directions[3 * index + 2]);
+    if (doubleGaussian)
+    {
+        cloth.yarnU.gammaS = radians(1.5f);
+        cloth.haloU = float2(radians(3.0f), 0.25f);
+    }
+    return float4(VividEvaluateMicrocylinder(cloth, float3(0, 0, 1), normalize(v.xyz), normalize(l.xyz)), 1);
+}
+
+[numthreads(1, 1, 1)]
+void EvaluateDirections(uint3 id : SV_DispatchThreadID)
+{
+    _Output[id.x] = EvaluateDirection(id.x, false);
+}
+
+[numthreads(1, 1, 1)]
+void EvaluateDoubleGaussian(uint3 id : SV_DispatchThreadID)
+{
+    _Output[id.x] = EvaluateDirection(id.x, true);
+}
+
+[numthreads(1, 1, 1)]
+void EvaluateProfile(uint3 id : SV_DispatchThreadID)
+{
+    float thetaH = radians((float(id.x) - 360.0f) / 16.0f);
+    float2 halo = float2(radians(3.0f), 0.25f);
+    float base = radians(1.5f);
+    float wide = radians(2.5f);
+    _Output[id.x] = float4(
+        VividMicrocylinderG(base, thetaH),
+        VividMicrocylinderSurfaceG(base, thetaH, halo),
+        VividMicrocylinderSurfaceG(wide, thetaH, halo),
+        VividMicrocylinderSurfaceG(base, thetaH, float2(halo.x, 0.0f)));
+}
+
+[numthreads(1, 1, 1)]
+void EvaluateCurvature(uint3 id : SV_DispatchThreadID)
+{
+    float4 chord = _Directions[id.x];
+    float k = VividMicrocylinderSectionCurvature(chord.xy, chord.zw);
+    float reversed = VividMicrocylinderSectionCurvature(chord.zw, chord.xy);
+    VividMicrocylinderCurvature curve;
+    curve.maxWidth = radians(2.5f);
+    curve.start = 5.0f;
+    curve.full = 15.0f;
+    float width = VividMicrocylinderSurfaceWidth(radians(1.5f), curve, k);
+    curve.maxWidth = 0.0f;
+    float disabled = VividMicrocylinderSurfaceWidth(radians(1.75f), curve, k);
+    _Output[id.x] = float4(k, reversed, degrees(width), degrees(disabled));
+}
+
+[numthreads(1, 1, 1)]
+void EvaluateBend()
+{
+    // (.6,.2) and (.8,.4) are points on the same unit circle through the origin.
+    float2 a = float2(-.8f, .4f) * .1f;
+    float2 b = float2(-.6f, .2f) * .1f;
+    float2 c = float2(.6f, .2f) * .1f;
+    float2 d = float2(.8f, .4f) * .1f;
+    _Output[0] = float4(
+        VividMicrocylinderBendCurvature(a, b, c, d, 1.0f),
+        VividMicrocylinderBendCurvature(a, b, -b, -a, 1.0f),
+        VividMicrocylinderBendCurvature(a, b, c, d, float4(1, 1, 0, 0)),
+        VividMicrocylinderBendCurvature(a, b, c, d, 0.0f));
+}
+
+[numthreads(1, 1, 1)]
+void WriteCloth(uint3 id : SV_DispatchThreadID)
+{
+    VividOpenPBRV2Inputs skin = VividCreateDefaultOpenPBRV2Inputs();
+    skin.core.normalWS = float3(0, 0, 1);
+    skin.core.specularWeight = 0.0f;
+    skin.core.baseColor = float3(0.61f, 0.34f, 0.21f);
+    skin.subsurfaceWeight = 0.43f;
+    skin.subsurfaceMfpMeters = float3(0.004f, 0.003f, 0.002f);
+    VividMicrocylinderCloth cloth = MakeCloth(0.28f, 0.9f, float4(0, 25, 1.539f, 20));
+    if (id.x == 2u)
+        cloth.haloU = float2(radians(3.0f), 0.25f);
+    if (id.x == 0u)
+        VividWriteSubstrateMicrocylinder(_ClothRW, id.xy, skin, cloth);
+    else
+    {
+        VividMicrocylinderCurvature curve;
+        curve.maxWidth = radians(3.25f);
+        curve.start = 3.0f;
+        curve.full = 12.0f;
+        VividWriteSubstrateMicrocylinder(_ClothRW, id.xy, skin, cloth, curve);
+    }
+}
+
+[numthreads(1, 1, 1)]
+void ReadCloth(uint3 id : SV_DispatchThreadID)
+{
+    uint headerWord = _Cloth.Load(int4(id.xy, 0, 0));
+    VividSubstratePixelHeader header = VividUnpackSubstratePixelHeader(headerWord);
+    VividMicrocylinderCloth cloth;
+    VividOpenPBROpaqueInputs skin;
+    if (id.x == 2u)
+    {
+        VividMicrocylinderCurvature curve;
+        bool decoded = VividTryLoadSubstrateMicrocylinder(_Cloth, id.xy, header, skin, cloth, curve);
+        uint different = 0u;
+        for (uint i = 0u; i <= VIVID_SUBSTRATE_MICROCYLINDER_PAYLOAD_UINT_COUNT; ++i)
+        {
+            uint mask = i == 2u ? ~VIVID_MICROCYLINDER_HALO_MASK : 0xFFFFFFFFu;
+            different |= (_Cloth.Load(int4(1, 0, i, 0)) ^ _Cloth.Load(int4(2, 0, i, 0))) & mask;
+        }
+        uint skinWord = _Cloth.Load(int4(2, 0, 2, 0));
+        VividMicrocylinderUnpackHalo(skinWord, header.featureMask);
+        different |= skinWord ^ _Cloth.Load(int4(1, 0, 2, 0));
+        _Output[10] = float4(degrees(cloth.haloU.x), cloth.haloU.y, decoded ? 1 : 0, different == 0u ? 1 : 0);
+        return;
+    }
+    if (id.x == 1u)
+    {
+        VividMicrocylinderCurvature curve;
+        bool decoded = VividTryLoadSubstrateMicrocylinder(_Cloth, id.xy, header, skin, cloth, curve);
+        _Output[8] = float4(degrees(curve.maxWidth), curve.start, curve.full, decoded ? 1 : 0);
+        // Both pixels must match bit for bit outside the two reserved fields.
+        uint different = 0u;
+        for (uint i = 0u; i <= VIVID_SUBSTRATE_MICROCYLINDER_PAYLOAD_UINT_COUNT; ++i)
+        {
+            uint mask = i == 1u ? 0x0FFFFFFFu : (i == 13u ? 0x00FFFFFFu : 0xFFFFFFFFu);
+            different |= (_Cloth.Load(int4(0, 0, i, 0)) ^ _Cloth.Load(int4(1, 0, i, 0))) & mask;
+        }
+        _Output[9] = float4(_Cloth.Load(int4(0, 0, 1, 0)) >> 28u, _Cloth.Load(int4(0, 0, 13, 0)) >> 24u,
+            different == 0u ? 1 : 0, degrees(cloth.yarnU.gammaS));
+        return;
+    }
+    bool valid = VividTryLoadSubstrateMicrocylinder(_Cloth, uint2(0, 0), header, skin, cloth);
+    VividSubstrateSubsurfaceData sss;
+    bool hasSSS = VividTryLoadSubstrateSubsurfaceData(_Cloth, uint2(0, 0), sss);
+    uint type = _Cloth.Load(int4(0, 0, 1, 0)) & VIVID_SUBSTRATE_CLOSURE_TYPE_MASK;
+    _Output[0] = float4(header.mode, header.payloadUintCount, type, VividGetSubstrateTileClassBit(headerWord));
+    _Output[1] = float4(valid ? 1 : 0, hasSSS ? sss.weight : -1.0f, skin.baseColor.x, skin.specularWeight);
+    _Output[2] = float4(cloth.coverage, cloth.shareU, cloth.eta, cloth.correlationWidth);
+    _Output[3] = float4(cloth.yarnU.gammaS, cloth.yarnU.gammaV, cloth.yarnU.kd, cloth.yarnU.bend);
+    _Output[4] = float4(cloth.yarnV.gammaS, cloth.yarnV.gammaV, cloth.yarnV.kd, cloth.yarnV.bend);
+    _Output[5] = float4(cloth.albedo, dot(cloth.tangentWS, float3(1, 0, 0)));
+    float3 n = float3(0, 0, 1);
+    _Output[6] = float4(VividEvaluateMicrocylinder(cloth, skin.normalWS, n, n), sss.mfpMeters.x);
+    float2 legacyHalo = cloth.haloU;
+    header.payloadUintCount--;
+    bool acceptsTruncated = VividTryLoadSubstrateMicrocylinder(_Cloth, uint2(0, 0), header, skin, cloth);
+    _Output[7] = float4(acceptsTruncated ? 1 : 0, legacyHalo, 1);
+}

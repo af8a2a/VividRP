@@ -27,6 +27,9 @@
 #define VIVID_SUBSTRATE_EYE_PAYLOAD_UINT_COUNT 8u
 #define VIVID_SUBSTRATE_EYE_SINGLE_TOTAL_SLICES 9u
 #define VIVID_SUBSTRATE_EYE_MAX_CAUSTIC_STRENGTH 4.0f
+#define VIVID_SUBSTRATE_MICROCYLINDER_CORE_UINT_COUNT 6u
+#define VIVID_SUBSTRATE_MICROCYLINDER_PAYLOAD_UINT_COUNT 15u
+#define VIVID_SUBSTRATE_MICROCYLINDER_SINGLE_TOTAL_SLICES 16u
 #define VIVID_SUBSTRATE_COAT_BASE_EXT_UINTS 2u
 #define VIVID_SUBSTRATE_COAT_DUAL_NORMAL_EXT_UINTS 3u
 #define VIVID_SUBSTRATE_FUZZ_EXT_UINTS 2u
@@ -49,6 +52,7 @@
 #define VIVID_SUBSTRATE_MODE_MULTI_CLOSURE 3u
 #define VIVID_SUBSTRATE_MODE_HAIR 4u
 #define VIVID_SUBSTRATE_MODE_EYE 5u
+#define VIVID_SUBSTRATE_MODE_MICROCYLINDER 6u
 #define VIVID_SUBSTRATE_MODE_ERROR 15u
 
 // Multi-closure topology operator (4 bits, Phase 2+)
@@ -77,6 +81,7 @@
 #define VIVID_SUBSTRATE_CLOSURE_TYPE_OPENPBR_SLAB 1u
 #define VIVID_SUBSTRATE_CLOSURE_TYPE_HAIR 2u
 #define VIVID_SUBSTRATE_CLOSURE_TYPE_EYE 3u
+#define VIVID_SUBSTRATE_CLOSURE_TYPE_MICROCYLINDER 4u
 
 // Slice 0 Header bit layout (4 + 3 + 4 + 8 + 6 + 3 + 4 = 32 bits)
 #define VIVID_SUBSTRATE_HEADER_MODE_SHIFT 0u
@@ -1718,7 +1723,7 @@ VividSurfaceSummaryData VividBuildEyeSubstrateTopLayerSummary(
 
 // Fast O(1) Subsurface reader for DeferredLighting split and SubsurfaceScatteringPass.
 // Supports SingleComplex direct jump (2 uint loads), MultiClosure per-pixel SSS fold,
-// and Substrate Eye sclera SSS direct jump (slices 7..8).
+// and Eye sclera / Microcylinder underlayer direct jump (slices 7..8).
 bool VividTryLoadSubstrateSubsurfaceData(
     Texture2DArray<uint> closureBuffer,
     uint2 pixelCoord,
@@ -1740,9 +1745,10 @@ bool VividTryLoadSubstrateSubsurfaceData(
     }
 
     uint maxSlices = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + header.payloadUintCount;
-    if (header.mode == VIVID_SUBSTRATE_MODE_EYE)
+    if (header.mode == VIVID_SUBSTRATE_MODE_EYE || header.mode == VIVID_SUBSTRATE_MODE_MICROCYLINDER)
     {
-        uint sssSlice = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + VIVID_SUBSTRATE_EYE_CORE_UINT_COUNT;
+        uint sssSlice = VIVID_SUBSTRATE_HEADER_SLICE_COUNT + (header.mode == VIVID_SUBSTRATE_MODE_EYE
+            ? VIVID_SUBSTRATE_EYE_CORE_UINT_COUNT : VIVID_SUBSTRATE_MICROCYLINDER_CORE_UINT_COUNT);
         if (sssSlice + VIVID_SUBSTRATE_SSS_EXT_UINTS > maxSlices)
             return false;
 

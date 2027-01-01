@@ -583,42 +583,11 @@ void VividClampOpaqueDeferredBasisToView(inout OpenPBR_Basis basis, float3 viewD
     }
 }
 
-bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
-    uint2 pixelCoord, float3 positionWS, out VividSimpleSlabDeferredLighting result,
-    out float3 diffuseBounce)
+bool TryEvaluateDeferredOpaqueInputs(VividOpenPBROpaqueInputs inputs, VividSurfaceSummaryData summary,
+    uint2 pixelCoord, float3 positionWS, out VividSimpleSlabDeferredLighting result, out float3 diffuseBounce)
 {
     result = (VividSimpleSlabDeferredLighting)0;
-    diffuseBounce = 0.0;
-    if (_VividOpenPBRLutsReady == 0u)
-        return false;
-
-    VividOpenPBROpaqueInputs inputs;
-    bool loadedInputs = false;
-    if (_SubstrateClosureBufferEnabled != 0u)
-    {
-        loadedInputs = VividTryLoadSubstrateOpenPBROpaqueSingle(
-            _SubstrateClosureBuffer,
-            pixelCoord,
-            inputs);
-    }
-    if (!loadedInputs)
-    {
-        uint width, height, auxWidth, auxHeight, aux1Width, aux1Height;
-        _GBuffer0.GetDimensions(width, height);
-        _LayerAux0.GetDimensions(auxWidth, auxHeight);
-        _LayerAux1.GetDimensions(aux1Width, aux1Height);
-        if (width != auxWidth || height != auxHeight
-            || width != aux1Width || height != aux1Height)
-            return false;
-        loadedInputs = VividTryUnpackOpenPBROpaqueGBuffer(
-            summary,
-            _DiffuseIrradiance.Load(int3(pixelCoord, 0)),
-            _LayerAux0.Load(int3(pixelCoord, 0)),
-            _LayerAux1.Load(int3(pixelCoord, 0)),
-            inputs);
-    }
-    if (!loadedInputs)
-        return false;
+    diffuseBounce = 0.0f;
     if (VividValidateOpenPBROpaqueInputs(inputs, 0u) != 0u)
         return false;
     float3 viewDirectionWS = SafeNormalize(GetWorldSpaceCameraViewDir(positionWS));
@@ -744,6 +713,45 @@ bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
         }
     }
     return true;
+}
+
+bool TryEvaluateDeferredOpenPBROpaqueLighting(VividSurfaceSummaryData summary,
+    uint2 pixelCoord, float3 positionWS, out VividSimpleSlabDeferredLighting result,
+    out float3 diffuseBounce)
+{
+    result = (VividSimpleSlabDeferredLighting)0;
+    diffuseBounce = 0.0;
+    if (_VividOpenPBRLutsReady == 0u)
+        return false;
+
+    VividOpenPBROpaqueInputs inputs;
+    bool loadedInputs = false;
+    if (_SubstrateClosureBufferEnabled != 0u)
+    {
+        loadedInputs = VividTryLoadSubstrateOpenPBROpaqueSingle(
+            _SubstrateClosureBuffer,
+            pixelCoord,
+            inputs);
+    }
+    if (!loadedInputs)
+    {
+        uint width, height, auxWidth, auxHeight, aux1Width, aux1Height;
+        _GBuffer0.GetDimensions(width, height);
+        _LayerAux0.GetDimensions(auxWidth, auxHeight);
+        _LayerAux1.GetDimensions(aux1Width, aux1Height);
+        if (width != auxWidth || height != auxHeight
+            || width != aux1Width || height != aux1Height)
+            return false;
+        loadedInputs = VividTryUnpackOpenPBROpaqueGBuffer(
+            summary,
+            _DiffuseIrradiance.Load(int3(pixelCoord, 0)),
+            _LayerAux0.Load(int3(pixelCoord, 0)),
+            _LayerAux1.Load(int3(pixelCoord, 0)),
+            inputs);
+    }
+    if (!loadedInputs)
+        return false;
+    return TryEvaluateDeferredOpaqueInputs(inputs, summary, pixelCoord, positionWS, result, diffuseBounce);
 }
 
 // Thin-walled backlit transmission & terminator wrap approximation for fur/fuzz slabs
@@ -2133,13 +2141,14 @@ bool TryEvaluateDeferredEyeLighting(
 //   Tier 0 (VIVID_DEFERRED_TIER_0): FastSlab only (minimal VGPR footprint)
 //   Tier 1 (VIVID_DEFERRED_TIER_1): FastSlab + OpenPBR Single Simple
 //   Tier 2 (VIVID_DEFERRED_TIER_2): FastSlab + OpenPBR Single Simple/Complex (Coat/Fuzz/Aniso) + DualSlab
-//   Tier 3 (default):               Full catch-all (Multi-Closure / Hair BCSDF / Eye BSDF / Error fallback)
+//   Tier 3 (default):               Full catch-all (Multi-Closure / Hair / Eye / Microcylinder / Error)
 #if defined(VIVID_DEFERRED_TIER_0)
     #define VIVID_DEFERRED_ENABLE_OPENPBR 0
     #define VIVID_DEFERRED_ENABLE_OPENPBR_V2 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 0
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MICROCYLINDER 0
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 0
 #elif defined(VIVID_DEFERRED_TIER_1)
     #define VIVID_DEFERRED_ENABLE_OPENPBR 1
@@ -2147,6 +2156,7 @@ bool TryEvaluateDeferredEyeLighting(
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 0
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MICROCYLINDER 0
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 0
 #elif defined(VIVID_DEFERRED_TIER_2)
     #define VIVID_DEFERRED_ENABLE_OPENPBR 1
@@ -2154,6 +2164,7 @@ bool TryEvaluateDeferredEyeLighting(
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 0
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 0
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MICROCYLINDER 0
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 1
 #else
     #define VIVID_DEFERRED_ENABLE_OPENPBR 1
@@ -2161,7 +2172,12 @@ bool TryEvaluateDeferredEyeLighting(
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MULTI_CLOSURE 1
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_HAIR 1
     #define VIVID_DEFERRED_ENABLE_SUBSTRATE_EYE 1
+    #define VIVID_DEFERRED_ENABLE_SUBSTRATE_MICROCYLINDER 1
     #define VIVID_DEFERRED_ENABLE_DUAL_SLAB 1
+#endif
+
+#if VIVID_DEFERRED_ENABLE_SUBSTRATE_MICROCYLINDER
+    #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividMicrocylinderLighting.hlsl"
 #endif
 
 // Non-sky pixels only. Returns complete pre-exposed lighting (including emission).
@@ -2246,6 +2262,13 @@ float3 VividEvaluateDeferredSurfacePixel(
             {
                 evaluatedOpenPbr = TryEvaluateDeferredEyeLighting(
                     summary, pixelCoord, positionWS, lightLoopOutput, nativeDiffuseBounce);
+            }
+            #endif
+            #if VIVID_DEFERRED_ENABLE_SUBSTRATE_MICROCYLINDER
+            else if (subHeader.mode == VIVID_SUBSTRATE_MODE_MICROCYLINDER)
+            {
+                evaluatedOpenPbr = TryEvaluateDeferredMicrocylinderLighting(
+                    subHeader, summary, pixelCoord, positionWS, lightLoopOutput, nativeDiffuseBounce);
             }
             #endif
             else

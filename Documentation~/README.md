@@ -47,6 +47,7 @@
 | [Material/SimpleSlabV1.md](Material/SimpleSlabV1.md) | 第一代默认实时 BSDF（`SimpleSlabV1`）冻结合约：版本指纹、单层/双层 Slab 输入、Kulla-Conty 能量补偿、LUT 规范与延迟光照集成 |
 | [SolidOpticalGlass.md](SolidOpticalGlass.md) | 实体光学玻璃与实时焦散架构：`TransparentBackfacePass` + `ForwardRefractionPass` + `TransmissiveCausticsPass`、双面 Snell 折射、RGB 色散、Beer–Lambert 吸收与 HG 内散射 |
 | [Material/FurDCCAuthoringGuide.md](Material/FurDCCAuthoringGuide.md) | `FurSlab` DCC 毛发贴图通道契约（FlowMap / 2D Pattern / 3D Flipbook 图集）、Houdini 22 `hython` 烘焙脚本与 GPUDriven DesktopBCn SVT 绑定指南 |
+| [Material/MicrocylinderCloth.md](Material/MicrocylinderCloth.md) | 8D 丝袜的纱线散射、双向切线分布、论文公式与参数假设、延迟光照和验证 |
 | [Material/MaterialLookDev.md](Material/MaterialLookDev.md) | 展亭材质与灯光样例、同机位导出、曝光与白平衡、间接光和阴影分项对照 |
 | [Material/ToonCharacterAssetSpec.md](Material/ToonCharacterAssetSpec.md) | Route A 卡通角色资产制作与验收规范：5 类材质拆分、面数/缩放/骨骼、UV0–UV7 与 `UV4` 保留契约、顶点色、贴图色彩空间与 `gemini.fbx` 实机诊断案例 |
 | [LWGUI.md](LWGUI.md) | 内嵌 LWGUI 版本说明、相对路径图标适配，以及面向 D3D12 Shader Model 6 DXIL 的 DXC 静态性能分析后端 |

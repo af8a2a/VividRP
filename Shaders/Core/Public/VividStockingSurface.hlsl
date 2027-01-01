@@ -2,6 +2,7 @@
 #define VIVIDRP_STOCKING_SURFACE_INCLUDED
 
 #include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividFabricSurface.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Public/VividMaterialNodeLibrary.hlsl"
 
 // Procedural stocking pattern modes (when no external _PatternMap is used, or combined with it):
 //   0 = Plain Sheer (pure knitted nylon/silk hosiery)
@@ -28,12 +29,13 @@ struct VividStockingSurfaceParams
     // Sheer Stocking Fiber Layer (Beer-Lambert Denier Grazing Thickening)
     float denier;                    // [5, 120]: 15D ultra-sheer, 40D classic black, 80D opaque tights
     float densityScale;              // Local density multiplier (e.g. from mask or material tweak)
-    float rimThicknessPower;         // [0.5, 2.5]: shapes NdotV grazing darkening falloff
+    float rimThicknessPower;         // [0.5, 4]: shapes NdotV grazing darkening falloff
     float stretchFactor;             // [0, 1]: stretched fabric opens pores & reveals more skin
     float3 stockingColor;            // Fiber dye / diffuse color (e.g. charcoal black, espresso, burgundy, nude)
     float3 stockingSheenColor;       // Specular & grazing nylon/silk sheen tint
     float stockingSmoothness;        // [0, 1]: glossy silk hose (~0.74) vs matte velvet tights (~0.25)
     float stockingSpecularBoost;     // [0, 1]: scales nylon/silk dielectric F0 / IOR
+    float oilGloss;                  // [0, 1]: aligned glossy filaments retain their lobe through sparse coverage
     float anisotropy;                // [-1, 1]: circumferential / longitudinal knit highlight streak
     float anisotropyRotation;        // radians
     float fuzzWeight;                // [0, 1]: grazing nylon micro-filament rim sheen
@@ -73,6 +75,7 @@ VividStockingSurfaceParams VividCreateDefaultStockingSurfaceParams()
     p.stockingSheenColor = float3(0.45f, 0.46f, 0.52f);
     p.stockingSmoothness = 0.62f;
     p.stockingSpecularBoost = 0.65f;
+    p.oilGloss = 0.0f;
     p.anisotropy = 0.68f;
     p.anisotropyRotation = 0.0f;
     p.fuzzWeight = 0.42f;
@@ -110,10 +113,117 @@ float VividEvaluateStockingSkinTransmission(
     //   40D -> T(1.0) ~ 0.17 (smoky charcoal center), T(0.45) ~ 0.06, T(0.25) ~ 0.008 (deep black rim)
     //   80D -> T(1.0) ~ 0.03 (rich opaque velvet tights)
     float sigma = clampedDenier * 0.022f * max(densityScale, 0.0f) * stretchAtten;
-    float rimPow = clamp(rimThicknessPower, 0.45f, 2.5f);
-    float cosTerm = max(pow(max(saturate(NdotV), 1e-4f), rimPow), 0.085f);
+    float rimPow = clamp(rimThicknessPower, 0.5f, 4.0f);
+    float projected = pow(max(saturate(NdotV), 1e-4f), rimPow);
+    // A high rim power reaches the path limit well inside the silhouette. Round that knee
+    // for the extended range, retaining the original response for existing presets.
+    const float minCos = 0.085f;
+    float cosTerm = lerp(max(projected, minCos), sqrt(lerp(minCos * minCos, 1.0f, projected * projected)),
+                         smoothstep(2.2f, 3.2f, rimPow));
     float opticalPath = 1.05f + rcp(cosTerm);
     return exp(-sigma * opticalPath);
+}
+
+// Parallel and perpendicular projections give two zero-centred components
+// from the same gradient. The short filament field has no constant cell tint.
+float2 VividStockingKnitProjection(float2 g, float2 p)
+{
+    return float2(dot(g, p), g.x * p.y - g.y * p.x);
+}
+
+// Use the same lattice for smooth tension offsets and gradient noise. The
+// caller wraps UV0 before scaling. Wrap the last knot to the first as well.
+float2 VividStockingKnitNoise(float2 uv, float2 cells, bool filament)
+{
+    float2 p = uv * cells;
+    float2 a = floor(p);
+    float2 b = a + 1.0f;
+    b -= cells * step(cells, b);
+    float2 f = frac(p);
+    float2 w = f * f * (3.0f - 2.0f * f);
+    float2 n00 = VividAOTHash22(a);
+    float2 n10 = VividAOTHash22(float2(b.x, a.y));
+    float2 n01 = VividAOTHash22(float2(a.x, b.y));
+    float2 n11 = VividAOTHash22(b);
+    if (filament)
+    {
+        n00 = VividStockingKnitProjection(n00, f);
+        n10 = VividStockingKnitProjection(n10, f - float2(1, 0));
+        n01 = VividStockingKnitProjection(n01, f - float2(0, 1));
+        n11 = VividStockingKnitProjection(n11, f - 1.0f);
+    }
+    return lerp(lerp(n00, n10, w.x), lerp(n01, n11, w.x), w.y);
+}
+
+// Measure the shear of the knit in world space. Inverting the UV Jacobian
+// gives the course and wale up to a common factor, which cancels in the cosine.
+float VividStockingDiagonalCrest(
+    const VividSlabEvalContext ctx, float2 uvScale, float2 drift, float2 filament,
+    float contrast, float crest, float balance, inout float poreGain)
+{
+    float2 dx = ctx.uv0Ddx;
+    float2 dy = ctx.uv0Ddy;
+    float3 course = ctx.positionWSDdx * dy.y - ctx.positionWSDdy * dx.y;
+    float3 wale = ctx.positionWSDdy * dx.x - ctx.positionWSDdx * dy.x;
+    float axisProduct = dot(course, course) * dot(wale, wale);
+    float2 areaTerms = dx * dy.yx;
+    if (axisProduct < 1e-35f || abs(areaTerms.x - areaTerms.y) <= 1e-5f * (abs(areaTerms.x) + abs(areaTerms.y)))
+        return crest;
+
+    float shear = dot(course, wale) * rsqrt(axisProduct);
+    float2 uv = frac(ctx.uv0);
+    // The two sloping arms of the loop repeat an integer number of times.
+    // The existing pitch drift and filaments break up long, straight ribs.
+    float2 phase = float2(dot(uv, round(uvScale * float2(-0.29f, 0.96f))),
+                          dot(uv, round(uvScale * float2(0.69f, 0.43f))));
+    phase += float2(0.81f, 0.42f) * drift + 0.19f * filament.yx;
+
+    // Cross-fade the arms to keep one direction dominant. Modulate the pore
+    // locally, with less headroom at the densest and most open stitches.
+    float2 arms = float2(0.78f, 1.0f) * sin(TWO_PI * phase);
+    float weight = smoothstep(-0.115f, -0.010f, shear + 0.025f * drift.y);
+    float thread = lerp(arms.x, arms.y, weight) * (1.0f + 0.54f * drift.x);
+    float opening = 4.0f * crest * (1.0f - crest);
+    float original = saturate(crest + contrast * opening * thread);
+
+    // Only resolve extra yarn detail where the steep arm is visible.
+    [branch]
+    if (balance <= 0.0f)
+        return original;
+    float aspect = dot(course, course) * rsqrt(axisProduct) * (uvScale.y / uvScale.x);
+    // A wide loop, or one pulled to the side, exposes more of its other arm.
+    float exposure = aspect + 0.15f * smoothstep(0.0f, 0.065f, shear);
+    float openness = smoothstep(0.62f, 0.82f, exposure) * smoothstep(0.29f, 0.80f, weight);
+    // A wide or skewed head of the loop shortens the exposed run.
+    float elongated = 1.0f - smoothstep(0.95f, 1.02f, aspect + 0.60f * abs(shear));
+    float amount = saturate(balance) * openness * elongated * smoothstep(0.05f, 0.57f, contrast);
+    [branch]
+    if (amount > 0.0f)
+    {
+        // The transverse course, tuck and rising arm can show through in
+        // different proportions as the loops open and shear.
+        float2 runSlope = round(uvScale * float2(0.60f, 0.417f));
+        float bend = cos(TWO_PI * dot(uv, float2(2.0f, 6.0f)));
+        float run = dot(uv, runSlope) - 0.0064f * uvScale.y * bend;
+        float row = uv.y * round(uvScale.y * 0.69f);
+        float tuck = dot(uv, round(uvScale * float2(0.32f, -0.25f)));
+        float relaxed = smoothstep(-0.046f, -0.014f, shear + 0.006f * drift.y);
+        float spread = smoothstep(0.67f, 0.80f, aspect);
+        // Break up the aligned filaments where the run turns back into the loop.
+        float taut = smoothstep(0.82f, 0.94f, aspect) * relaxed * (1.0f - 0.5f * saturate(-bend));
+        float3 stitch = float3(row, tuck, run);
+        stitch += float3(0.73f, 0.73f, lerp(0.27f, 0.08f, taut)) * drift.yxy
+                + float3(0.25f, 0.25f, lerp(0.16f, 0.08f, taut)) * filament.xyx;
+        float3 part = sin(TWO_PI * stitch);
+        float yarn = lerp(part.x, lerp(part.y, part.z, spread), relaxed);
+        // As the stitch opens, more of the straight run is visible between
+        // turns of the loop. Keep pore modulation centred at half coverage.
+        poreGain += lerp(0.13f, 0.64f, taut) * amount;
+        float amplitude = lerp(0.58f, 0.88f, taut) + 0.21f * drift.x;
+        float alternating = saturate(0.5f + amplitude * yarn + lerp(0.74f, 0.37f, taut) * (crest - 0.5f));
+        return lerp(original, alternating, amount);
+    }
+    return original;
 }
 
 // Derivative-antialiased procedural micro-knit nylon structure (fine tricot loops).
@@ -123,39 +233,97 @@ void VividApplyProceduralStockingKnit(
     float knitScale,
     float knitStrength,
     float stretchFactor,
+    float oilGloss,
     inout float3 normalTS,
     inout float densityScale,
-    inout float ambientOcclusion)
+    inout float ambientOcclusion,
+    float irregularity = 0.0f,
+    float biasStrength = 0.0f,
+    float biasBalance = 0.0f)
 {
     float strength = saturate(knitStrength);
     if (strength <= 1e-4f)
         return;
 
+    float variation = saturate(irregularity);
     float2 uvScale = float2(1.0f, 1.35f) * max(knitScale, 16.0f);
+    // A course repeats after two rows. Use whole repeats for the wrapped cloth.
+    if (variation > 0.0f)
+        uvScale = float2(round(uvScale.x), 2.0f * round(0.5f * uvScale.y));
     float2 grid = ctx.uv0 * uvScale;
     float filterWidth = max(length(ctx.uv0Ddx * uvScale), length(ctx.uv0Ddy * uvScale));
     float aaAtten = 1.0f - smoothstep(0.28f, 1.15f, filterWidth);
+    // Level the loop normals before the reflection gets narrow enough to split into multiple lines.
+    float leveling = oilGloss * (2.0f - oilGloss);
+    aaAtten *= 1.0f - leveling * smoothstep(0.22f, 0.52f, filterWidth);
     float effStrength = strength * aaAtten;
     if (effStrength <= 1e-4f)
         return;
 
+    // Vary the pitch over several loops, then the filament shape within a
+    // loop. Both fields stay attached to UV0 and use the existing footprint.
+    float2 drift = 0.0f;
+    float2 filament = 0.0f;
+    if (variation > 0.0f)
+    {
+        float2 uv = frac(ctx.uv0);
+        drift = VividStockingKnitNoise(uv, round(uvScale * float2(0.23f, 0.29f)), false);
+        float2 fibers = round(uvScale * float2(1.0f, 2.7f));
+        float footprint = max(length(ctx.uv0Ddx * fibers), length(ctx.uv0Ddy * fibers));
+        float fade = 1.0f - smoothstep(0.32f, 0.9f, footprint);
+        // Follow the stretched course instead of breaking up into round spots.
+        float2 fiberUv = frac(uv + 0.32f * drift / uvScale);
+        filament = VividStockingKnitNoise(fiberUv, fibers, true) * (2.25f * fade);
+        grid = uv * uvScale + variation * (0.62f * drift + 0.08f * filament);
+    }
+
     // Interlocking knitted wale/course loop pattern (chevron V-loops characteristic of jersey/tricot hosiery)
     float2 cellUv = frac(grid);
-    float rowShift = 0.5f * frac(floor(grid.y) * 0.5f) * 2.0f;
+    float rowShift = frac(floor(grid.y) * 0.5f);
+    float tension = 0.0f;
+    if (oilGloss > 1e-4f)
+    {
+        // Join adjacent courses continuously across the glint. Vary the yarn tension in UV space,
+        // tapering to zero at cell boundaries so neighbouring stitches share the same endpoints.
+        float2 window = 4.0f * cellUv * (1.0f - cellUv);
+        float2 stitch = floor(grid);
+        if (variation > 0.0f)
+            stitch -= floor(stitch / uvScale) * uvScale;
+        tension = (VividAOTHash21(stitch) - 0.5f) * window.x * window.y * oilGloss;
+        rowShift = lerp(rowShift, abs(frac(grid.y * 0.5f) - 0.5f), leveling) + tension;
+    }
     float loopU = frac(grid.x + rowShift * 0.5f);
     float loopV = cellUv.y;
 
     float vRib = sin(loopU * TWO_PI);
     float hCourse = sin((loopV + 0.18f * abs(loopU - 0.5f)) * TWO_PI);
-    float fiberCrest = saturate(0.5f + 0.35f * vRib + 0.25f * hCourse);
+    float fiberCrest = saturate(0.5f + 0.35f * vRib + 0.25f * hCourse + tension);
 
-    float slopeX = cos(loopU * TWO_PI) * 0.55f;
+    float slopeX = cos(loopU * TWO_PI) * 0.55f + tension;
     float slopeY = cos((loopV + 0.18f * abs(loopU - 0.5f)) * TWO_PI) * 0.45f;
-    float3 knitNormalTS = SafeNormalize(float3(-slopeX * effStrength, -slopeY * effStrength, 1.0f));
+    if (variation > 0.0f)
+    {
+        // Trade part of the coherent ribs for fine, zero-centred irregularity.
+        // Keep the same 0.5 pore midpoint, strength and glossy relief.
+        float blend = 0.66f * variation;
+        fiberCrest = saturate(lerp(fiberCrest, 0.5f + 0.76f * filament.x, blend));
+        slopeX = lerp(slopeX, filament.y, blend);
+        slopeY = lerp(slopeY, -0.8f * filament.x, blend);
+    }
+    float poreGain = 1.0f;
+    float contrast = saturate(biasStrength) * (1.0f - smoothstep(0.155f, 0.265f, filterWidth));
+    [branch]
+    if (contrast > 0.0f)
+        fiberCrest = VividStockingDiagonalCrest(ctx, uvScale, drift, filament, contrast, fiberCrest, biasBalance, poreGain);
+
+    // The glossy finish levels the yarn surface without filling the gaps between loops.
+    float relief = effStrength * lerp(1.0f, 0.03f, leveling);
+    float3 knitNormalTS = SafeNormalize(float3(-slopeX * relief, -slopeY * relief, 1.0f));
     normalTS = VividBlendNormalRNM(normalTS, knitNormalTS);
 
     // Stretched knit opens slightly wider pores between loops
     float poreContrast = lerp(0.18f, 0.34f, saturate(stretchFactor));
+    poreContrast = saturate(poreContrast * (1.0f + 2.0f * oilGloss) * poreGain);
     densityScale *= lerp(1.0f, lerp(1.0f - poreContrast, 1.0f + poreContrast, fiberCrest), effStrength);
     ambientOcclusion *= lerp(1.0f, lerp(0.88f, 1.0f, fiberCrest), effStrength);
 }
@@ -347,7 +515,8 @@ float VividEvaluateProceduralStockingPattern(
 //   - Beer-Lambert Denier view-angle thickening (sheer skin center -> opaque fiber rim)
 //   - Underlying Skin Burley Inline MFP Subsurface Scattering attenuated by sheer transmission
 //   - Anisotropic nylon/silk specular highlight & Disney LTC grazing micro-filament Fuzz sheen
-VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfaceParams p)
+VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(
+    VividStockingSurfaceParams p, out float3 visibleSkin, out float3 fiberAlbedo)
 {
     VividOpenPBRV2Inputs v2 = VividCreateDefaultOpenPBRV2Inputs();
 
@@ -376,11 +545,12 @@ VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfacePa
     float3 skinColor = saturate(p.skinColor);
     float3 stockingColor = saturate(p.stockingColor);
     float3 patternColor = saturate(p.patternColor);
-    float3 fiberAlbedo = lerp(stockingColor, patternColor, patternMask);
+    fiberAlbedo = lerp(stockingColor, patternColor, patternMask);
     float skinLuma = dot(skinColor, float3(0.2126f, 0.7152f, 0.0722f));
     float3 desaturatedSkin = lerp(skinColor, skinLuma.xxx, (1.0f - sheerTransmission) * 0.28f);
     float3 dyeFilter = lerp(1.0f.xxx, lerp(float3(0.76f, 0.75f, 0.78f), saturate(stockingColor + 0.55f), 0.45f), 1.0f - sheerTransmission);
     float3 transmittedSkinColor = saturate(desaturatedSkin * dyeFilter);
+    visibleSkin = transmittedSkinColor * skinVisibility;
     float3 compositeAlbedo = saturate(lerp(fiberAlbedo, transmittedSkinColor, skinVisibility));
 
     // 3. Dual-layer specular & anisotropy blending (skin epidermal lobe -> nylon/silk anisotropic lobe)
@@ -392,6 +562,10 @@ VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfacePa
 
     // Even at 15D center, nylon threads sit on top of skin so specular retains partial stocking character
     float fiberSpecBlend = saturate(lerp(0.32f, 1.0f, fiberCoverage));
+    // Aligned, polished yarn can dominate the shape of the reflection even through a very open knit.
+    // Keep dye transmission, IOR and tint tied to coverage, and let opaque embroidery stay matte.
+    float finish = saturate(p.oilGloss) * (1.0f - patternMask);
+    float fiberLobeBlend = lerp(fiberSpecBlend, 1.0f, finish);
     float targetNylonF0 = clamp(lerp(0.035f, 0.14f, saturate(p.stockingSpecularBoost)) * max(sheenMax, 0.30f), 0.025f, 0.16f);
     float sqrtF0 = sqrt(targetNylonF0);
     float nylonIor = clamp((1.0f + sqrtF0) / max(1.0f - sqrtF0, 0.15f), 1.38f, 2.35f);
@@ -400,7 +574,7 @@ VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfacePa
 
     // Opaque embroidered lace is matte velvet-like so floral motifs never show harsh glossy glints
     float effectiveNylonRoughness = lerp(nylonRoughness, max(nylonRoughness, 0.72f), patternMask * 0.90f);
-    float compositeRoughness = lerp(skinRoughness, effectiveNylonRoughness, fiberSpecBlend);
+    float compositeRoughness = lerp(skinRoughness, effectiveNylonRoughness, fiberLobeBlend);
     // Specular AA: fold filtered-out procedural cord normal variance into microfacet roughness
     float normalVar = max(p.patternNormalVariance, 0.0f);
     if (normalVar > 1e-6f)
@@ -428,11 +602,25 @@ VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfacePa
 
     // 4. Anisotropic stocking highlight (stretched along knitted cylinder direction)
     float anisoClamped = clamp(p.anisotropy, -1.0f, 1.0f);
-    float effectiveAniso = abs(anisoClamped) * fiberSpecBlend * (1.0f - patternMask * 0.65f);
+    float effectiveAniso = abs(anisoClamped) * fiberLobeBlend * (1.0f - patternMask * 0.65f);
     v2.tangentWS = unitTangent;
     v2.tangentHandedness = handedness;
-    v2.specularAnisotropy = effectiveAniso;
     v2.specularAnisotropyRotation = (anisoClamped < 0.0f ? (PI * 0.5f) : 0.0f) + p.anisotropyRotation;
+    if (finish > 0.0f)
+    {
+        // Adjacent yarns mask the glint more across the knit than along its long axis. Match
+        // OpenPBR's rotation around the normal, so looking down the leg preserves the streak.
+        float s, c;
+        sincos(v2.specularAnisotropyRotation, s, c);
+        float3 longAxis = unitTangent * c + cross(unitNormal, unitTangent) * s;
+        float along = dot(viewDir, longAxis);
+        float visibility = saturate(NdotV * NdotV + effectiveAniso * along * along);
+        v2.core.specularColor *= lerp(1.0f, visibility * visibility, finish);
+        // Broaden the narrow GGX axis at grazing angles and avoid a delta lobe at full anisotropy.
+        float grazing = 1.0f - sqrt(visibility);
+        effectiveAniso = lerp(effectiveAniso, min(effectiveAniso, 0.97f) * (1.0f - grazing * grazing), finish);
+    }
+    v2.specularAnisotropy = effectiveAniso;
 
     // 5. Grazing nylon/silk micro-filament Fuzz sheen (lifts black stocking silhouettes realistically)
     v2.fuzzWeight = saturate(p.fuzzWeight * lerp(0.35f, 1.0f, fiberCoverage));
@@ -460,6 +648,12 @@ VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfacePa
     }
 
     return v2;
+}
+
+VividOpenPBRV2Inputs VividStockingParamsToOpenPBRV2Inputs(VividStockingSurfaceParams p)
+{
+    float3 visibleSkin, fiberAlbedo;
+    return VividStockingParamsToOpenPBRV2Inputs(p, visibleSkin, fiberAlbedo);
 }
 
 #endif // VIVIDRP_STOCKING_SURFACE_INCLUDED

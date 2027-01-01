@@ -60,7 +60,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
                 throw new InvalidOperationException("Could not copy the original Stocking LookDev studio.");
 
             var scene = EditorSceneManager.OpenScene(PressurePath, OpenSceneMode.Single);
-            var studio = GetPressureStudio(scene);
+            var studio = GetStockingStudio(scene);
             if (studio == null)
                 throw new InvalidOperationException("The copied studio hierarchy is missing.");
 
@@ -69,6 +69,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
             RemovePressureChild(studio, "Station02_40D_ClassicBlack");
             RemovePressureChild(studio, "Station03_80D_OpaqueVelvet");
             RemovePressureChild(studio, "Station04_25D_FloralLace");
+            RemovePressureChild(studio, OilGlossStation);
             RemovePressureChild(studio, "CameraRigs");
             RemovePressureChild(studio, PressureRoot);
             var cases = CreatePressureChild(studio, PressureRoot);
@@ -191,7 +192,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
         {
             StopFishnetSweep();
             var scene = SceneManager.GetActiveScene();
-            var studio = scene.path == PressurePath ? GetPressureStudio(scene) : null;
+            var studio = scene.path == PressurePath ? GetStockingStudio(scene) : null;
             var cases = studio == null ? null : studio.Find(PressureRoot);
             var camera = studio == null ? null : studio.Find("Main Camera")?.GetComponent<Camera>();
             if (cases == null || camera == null)
@@ -215,14 +216,6 @@ namespace VividRP.Samples.FabricLookDev.Editor
             camera.transform.SetPositionAndRotation(position, Quaternion.LookRotation(aim - position));
             EditorApplication.QueuePlayerLoopUpdate();
             UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
-        }
-
-        private static Transform GetPressureStudio(Scene scene)
-        {
-            foreach (var root in scene.GetRootGameObjects())
-                if (root.name == "StockingLookDev_Studio")
-                    return root.transform;
-            return null;
         }
 
         private static Transform CreatePressureChild(Transform parent, string name)

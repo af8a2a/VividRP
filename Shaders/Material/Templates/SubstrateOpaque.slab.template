@@ -707,6 +707,15 @@ SubShader
             }
             #else
             {
+                #if defined(VIVID_SLAB_HAS_CUSTOM_SINGLE_CLOSURE)
+                if (VividSlabUseCustomClosure(ctx))
+                {
+                    VividSurfaceSummaryData customSummary = VividSlabWriteCustomClosure(
+                        ctx, pixelCoord, _OutSubstrateClosureBuffer, _WriteSubstrateClosureBuffer != 0u);
+                    return VividPackSurfaceSummaryGBuffer(customSummary);
+                }
+                #endif
+
                 #if defined(VIVID_SLAB_SUPPORTS_HAIR_CLOSURE)
                 {
                     VividSubstrateHairInputs hairInputs = VividCreateDefaultSubstrateHairInputs();
@@ -961,6 +970,15 @@ SubShader
             }
             #else
             {
+                #if defined(VIVID_SLAB_HAS_CUSTOM_SINGLE_CLOSURE)
+                if (VividSlabUseCustomClosure(ctx))
+                {
+                    VividSurfaceSummaryData customSummary = VividSlabWriteCustomClosure(
+                        ctx, pixelCoord, _OutSubstrateClosureBuffer, _WriteSubstrateClosureBuffer != 0u);
+                    return VividPackSurfaceSummaryGBuffer(customSummary);
+                }
+                #endif
+
                 #if defined(VIVID_SLAB_SUPPORTS_HAIR_CLOSURE)
                 {
                     VividSubstrateHairInputs hairInputs = VividCreateDefaultSubstrateHairInputs();

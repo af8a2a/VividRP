@@ -49,7 +49,7 @@ VividRP has transitioned its default pipeline materials onto a modern **Substrat
 | ![SkinSlab Burley SSS LookDev](Documentation~/Image/Material_Skin_BurleySSS.png) | ![SubstrateEye LookDev](Documentation~/Image/Material_Eye_Overview.png) |
 | **`OpticalGlass`: Solid Optical Glass & Real-Time Caustics (Amber Dragon + 4 Presets)** | **`FabricSlab`: Classic Silk / Satin & Two-Tone Shot Silk Drape Showcase** |
 | ![OpticalGlass LookDev](Documentation~/Image/Material_Glass_OpticalOverview.png) | ![FabricSlab Silk & Shot Silk LookDev](Documentation~/Image/Material_Fabric_SilkOverview.png) |
-| **`StockingSlab` (Phase 1): Deferred Single-Mesh Hosiery (15D / 40D / 80D / 25D Lace + Skin SSS)** | **`SheerFabric` (Phase 2): Two-Pass Organza / Aurora Iridescent / Chiffon / Embroidered Tulle** |
+| **`StockingSlab` (Phase 1) Deferred Single-Mesh Hosiery with Skin SSS (15D / 40D / 8D Oil Gloss Black / 80D / 25D Lace)** | **`SheerFabric` (Phase 2): Two-Pass Organza / Aurora Iridescent / Chiffon / Embroidered Tulle** |
 | ![StockingSlab LookDev](Documentation~/Image/Material_Fabric_StockingOverview.png) | ![SheerFabric LookDev](Documentation~/Image/Material_Fabric_SheerOverview.png) |
 
 ---
@@ -227,6 +227,7 @@ VividRP unifies Raster and GPUDriven material authoring via IDE-valid `.slab.sha
   - **Native Eye**: Open `Samples/EyeLookDev/EyeLookDev.unity` to inspect `SubstrateEye` (`36 B/px`) corneal refraction parallax, analytical caustics, dynamic pupil dilation, and sclera SSS.
   - **Optical Glass & Caustics**: Open `Samples/GlassLookDev/GlassLookDev.unity` to inspect `OpticalGlass` double-sided refraction, RGB dispersion, Beer-Lambert absorption, HG scattering, and real-time caustics (see [Solid Optical Glass Architecture](Documentation~/SolidOpticalGlass.md)).
   - **Fabrics & Sheer Textiles**: Open `Samples/FabricLookDev/FabricLookDev.unity` (Classic Silk / Shot Silk), `StockingLookDev.unity` (Phase 1 `StockingSlab` 5D–120D hosiery + skin SSS), and `SheerFabricLookDev.unity` (Phase 2 `SheerFabric` two-pass organza / chiffon / embroidered tulle).
+    - In `StockingLookDev`, choose `VividRP > Fabric > Stocking LookDev > 8D Oil Gloss Close-Up` to inspect the sheer knit and the highlight along the leg in Game view. Choose `Overview` in the same menu to return to the full studio. Only the 8D sample enables `Oil Gloss Finish` by default.
 - **Hybrid Shells Real-Time Fur Workflow (`FurSlab` & `Samples/FurLookDev`)**:
   - Attach `VividFurShellRenderer` to a target mesh and assign a `VividRP/Material/FurSlab` material. **Hybrid 8×4** (hero grazing silhouettes) or **6×4** (best quality/cost balance) is recommended, paired with distance shell LOD and sparse VSM shadow casting.
   - Switch cleanly in `FurShaderGUI` between **OpenPBR V2 (Fuzz + Anisotropy)** and **Marschner Hair/Fur (R/TT/TRT + Dual Scattering + Yan Medulla)**; the Inspector automatically filters shading controls by the active lighting model.

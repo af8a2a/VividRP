@@ -49,7 +49,7 @@ VividRP 已将管线默认材质全面迁移至基于 **Substrate Closure Buffer
 | ![SkinSlab Burley SSS LookDev](Documentation~/Image/Material_Skin_BurleySSS.png) | ![SubstrateEye LookDev](Documentation~/Image/Material_Eye_Overview.png) |
 | **`OpticalGlass`：实体光学玻璃与实时焦散（琥珀龙 + 4 组光学材质预设）** | **`FabricSlab`：经典真丝 / 缎面与双色闪光丝（Shot Silk）垂坠对照** |
 | ![OpticalGlass LookDev](Documentation~/Image/Material_Glass_OpticalOverview.png) | ![FabricSlab Silk & Shot Silk LookDev](Documentation~/Image/Material_Fabric_SilkOverview.png) |
-| **`StockingSlab`（Phase 1）：延迟单网格丝袜（15D / 40D / 80D / 25D 蕾丝 + 皮肤 SSS）** | **`SheerFabric`（Phase 2）：双 Pass 薄纱（珍珠欧根纱 / 极光虹彩 / 雪纺 / 刺绣黑纱）** |
+| **`StockingSlab`（Phase 1）延迟单网格丝袜与皮肤 SSS（15D / 40D / 8D 马油亮面黑丝 / 80D / 25D 蕾丝）** | **`SheerFabric`（Phase 2）：双 Pass 薄纱（珍珠欧根纱 / 极光虹彩 / 雪纺 / 刺绣黑纱）** |
 | ![StockingSlab LookDev](Documentation~/Image/Material_Fabric_StockingOverview.png) | ![SheerFabric LookDev](Documentation~/Image/Material_Fabric_SheerOverview.png) |
 
 ---
@@ -227,6 +227,7 @@ VividRP 通过 `.slab.shader` 将光栅与 GPUDriven 材质统一到同一份 ID
   - **原生眼球**：打开 `Samples/EyeLookDev/EyeLookDev.unity` 检视 `SubstrateEye`（`36 B/px`）的角膜折射视差、解析焦散、动态瞳孔与巩膜 SSS。
   - **光学玻璃与焦散**：打开 `Samples/GlassLookDev/GlassLookDev.unity` 检视 `OpticalGlass` 的双面折射、RGB 色散、Beer-Lambert 吸收、HG 内散射与实时焦散（架构见 [实体光学玻璃文档](Documentation~/SolidOpticalGlass.md)）。
   - **织物与半透明织物**：分别打开 `Samples/FabricLookDev/FabricLookDev.unity`（丝绸 / 闪光丝）、`StockingLookDev.unity`（Phase 1 `StockingSlab` 5D–120D 丝袜 + 皮肤 SSS）与 `SheerFabricLookDev.unity`（Phase 2 `SheerFabric` 双 Pass 欧根纱 / 雪纺 / 刺绣薄纱）。
+    - 在 `StockingLookDev` 中选择 `VividRP > Fabric > Stocking LookDev > 8D Oil Gloss Close-Up`，在 Game 视图近看中央展台的透肤、细织纹与纵向高光。选择同一菜单的 `Overview` 返回全景。材质的 `Oil Gloss Finish` 默认关闭，仅 8D 示例开启。
 - **Hybrid Shells 实时毛发工作流（`FurSlab` & `Samples/FurLookDev`）**：
   - 在目标网格上挂载 `VividFurShellRenderer` 并指定 `VividRP/Material/FurSlab` 材质，推荐使用 **Hybrid 8×4（极致掠射轮廓）** 或 **6×4（最佳性价比）** 配置，开启距离壳 LOD 与稀疏 VSM 阴影以兼顾性能与画质。
   - 在 `FurShaderGUI` Inspector 中可无缝切换 **OpenPBR V2（Fuzz + Anisotropy）** 与 **Marschner Hair/Fur（R/TT/TRT + Dual Scattering + Yan Medulla）** 两种光照模型，面板会自动按当前光照模型过滤对应参数。

@@ -14,6 +14,7 @@ namespace VividRP.Runtime.GPUDriven
         MultiClosure = 3u,
         Hair = 4u,
         Eye = 5u,
+        Microcylinder = 6u,
         Error = 15u,
     }
 
@@ -54,6 +55,7 @@ namespace VividRP.Runtime.GPUDriven
         OpenPBRSlab = 1u,
         Hair = 2u,
         Eye = 3u,
+        Microcylinder = 4u,
     }
 
     internal struct VividSubstratePixelHeader
@@ -105,6 +107,11 @@ namespace VividRP.Runtime.GPUDriven
         internal const int EyePayloadUintCount = EyeCoreUintCount + SubsurfaceExtUintCount; // 8 uints
         internal const int EyeSingleTotalSlices = HeaderSliceCount + EyePayloadUintCount;   // 9 uints = 36 B/px
         internal const float EyeMaxCausticStrength = 4.0f;
+
+        // One cloth descriptor, the diffuse underlayer, inline SSS, then the two yarns.
+        internal const int MicrocylinderCoreUintCount = 1 + OpenPBRCoreUintCount;
+        internal const int MicrocylinderPayloadUintCount = MicrocylinderCoreUintCount + SubsurfaceExtUintCount + 7;
+        internal const int MicrocylinderSingleTotalSlices = HeaderSliceCount + MicrocylinderPayloadUintCount;
 
         // Phase 2.1 optional single-closure extension slice counts (written in canonical bit order: Coat -> Fuzz -> Anisotropy -> Subsurface)
         internal const int CoatBaseExtUintCount = 2;      // weight/rough/darkening/ior + coatColor/flags

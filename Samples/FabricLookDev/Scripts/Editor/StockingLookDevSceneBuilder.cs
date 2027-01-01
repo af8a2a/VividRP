@@ -4,6 +4,7 @@ using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 using VividRP.Runtime;
 using VividRP.Runtime.RenderPass.Core;
 
@@ -16,6 +17,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
     ///   - 02: 40D Classic Semi-Sheer Black (iconic 40D smoky-sheer transition & anisotropic nylon highlight)
     ///   - 03: 80D Opaque Velvet Espresso Tights (rich matte velvet-tights density with soft fuzz rim)
     ///   - 04: 25D Sheer Black Floral Lace (ornamental diamond trellis + floral lace medallion over sheer base)
+    ///   - 05: 8D Oil Gloss Black (open knit with a narrow longitudinal glint over pale skin)
     /// </summary>
     public static partial class StockingLookDevSceneBuilder
     {
@@ -23,6 +25,10 @@ namespace VividRP.Samples.FabricLookDev.Editor
         private const string MeshesRoot = PackageRoot + "/Meshes";
         private const string MaterialsRoot = PackageRoot + "/Materials";
         private const string ScenePath = PackageRoot + "/StockingLookDev.unity";
+        private const string OilGlossMaterialPath = MaterialsRoot + "/Stocking_05_8D_OilGlossBlack.mat";
+        private const string OilGlossStation = "Station05_8D_OilGlossBlack";
+        private const string OilGlossRig = "Rig_8D_OilGloss_CloseUp";
+        private const string OverviewRig = "Rig_Overview";
         private const string LegFormMeshAssetPath = MeshesRoot + "/StockingLegForm.asset";
         private const string SwatchSphereMeshAssetPath = MeshesRoot + "/SilkSwatchSphere.asset";
         private const string VolumeProfilePath = PackageRoot + "/StockingLookDev_StudioVolume.asset";
@@ -59,7 +65,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
                 MaterialsRoot + "/FabricStudio_BrushedBrass.mat", standardShader,
                 new Color(0.76f, 0.62f, 0.36f, 1.0f), metallic: 0.92f, smoothness: 0.72f);
 
-            // Warm natural human skin base shared across all 4 Denier comparisons
+            // Warm natural human skin base shared by the original four comparisons
             var skinBase = new Color(0.80f, 0.59f, 0.48f, 1.0f);
 
             // 01: 15D Ultra-Sheer Black Silk Hose (with subtle couture back seam)
@@ -150,6 +156,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
                 patternWeight: 0.95f,
                 patternColor: new Color(0.015f, 0.015f, 0.022f, 1.0f));
 
+            CreateOrUpdateOilGlossMaterial(stockingShader);
             CreateOrUpdateStudioVolumeProfile();
             AssetDatabase.SaveAssets();
 
@@ -166,6 +173,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
             var mat02 = AssetDatabase.LoadAssetAtPath<Material>(MaterialsRoot + "/Stocking_02_40D_ClassicBlack.mat");
             var mat03 = AssetDatabase.LoadAssetAtPath<Material>(MaterialsRoot + "/Stocking_03_80D_OpaqueVelvet.mat");
             var mat04 = AssetDatabase.LoadAssetAtPath<Material>(MaterialsRoot + "/Stocking_04_25D_FloralLace.mat");
+            var mat05 = AssetDatabase.LoadAssetAtPath<Material>(OilGlossMaterialPath);
             var tmpMat = AssetDatabase.LoadAssetAtPath<Material>(TmpMaterialPath);
 
             var studioRoot = new GameObject("StockingLookDev_Studio");
@@ -240,22 +248,26 @@ namespace VividRP.Samples.FabricLookDev.Editor
                 range: 10.0f,
                 spotAngle: 84.0f);
 
-            // 4. Four Stocking Showcase Stations
+            // 4. Shallow arc with the oil gloss sample facing the overview camera.
             CreateStockingStation(
                 studioRoot.transform, "Station01_15D_UltraSheer",
-                new Vector3(-1.26f, 0.0f, 0.06f), yawDeg: 14.0f,
+                new Vector3(-1.26f, 0.0f, 0.14f), yawDeg: 10.0f,
                 legFormMesh, sphereMesh, matPlinth, matBrass, mat01);
             CreateStockingStation(
                 studioRoot.transform, "Station02_40D_ClassicBlack",
-                new Vector3(-0.42f, 0.0f, -0.04f), yawDeg: 5.0f,
+                new Vector3(-0.63f, 0.0f, -0.01f), yawDeg: 5.0f,
                 legFormMesh, sphereMesh, matPlinth, matBrass, mat02);
             CreateStockingStation(
+                studioRoot.transform, OilGlossStation,
+                new Vector3(0.0f, 0.0f, -0.06f), yawDeg: 0.0f,
+                legFormMesh, sphereMesh, matPlinth, matBrass, mat05);
+            CreateStockingStation(
                 studioRoot.transform, "Station03_80D_OpaqueVelvet",
-                new Vector3(0.42f, 0.0f, -0.04f), yawDeg: -5.0f,
+                new Vector3(0.63f, 0.0f, -0.01f), yawDeg: -5.0f,
                 legFormMesh, sphereMesh, matPlinth, matBrass, mat03);
             CreateStockingStation(
                 studioRoot.transform, "Station04_25D_FloralLace",
-                new Vector3(1.26f, 0.0f, 0.06f), yawDeg: -14.0f,
+                new Vector3(1.26f, 0.0f, 0.14f), yawDeg: -10.0f,
                 legFormMesh, sphereMesh, matPlinth, matBrass, mat04);
 
             // 5. Camera Rigs + Main Camera
@@ -263,21 +275,25 @@ namespace VividRP.Samples.FabricLookDev.Editor
             rigsRoot.transform.SetParent(studioRoot.transform, false);
 
             var overviewRig = CreateCameraRig(
-                rigsRoot.transform, "Rig_Overview",
-                new Vector3(0.0f, 0.86f, -2.75f),
-                new Vector3(0.0f, 0.72f, 0.0f));
+                rigsRoot.transform, OverviewRig,
+                new Vector3(0.0f, 0.86f, -3.01f),
+                new Vector3(0.0f, 0.64f, 0.0f));
             CreateCameraRig(
                 rigsRoot.transform, "Rig_Sheer15D_40D_CloseUp",
-                new Vector3(-0.84f, 0.80f, -1.82f),
-                new Vector3(-0.84f, 0.72f, 0.0f));
+                new Vector3(-1.15f, 0.84f, -1.66f),
+                new Vector3(-1.15f, 0.745f, 0.0f));
             CreateCameraRig(
                 rigsRoot.transform, "Rig_80D_Lace_CloseUp",
-                new Vector3(0.84f, 0.80f, -1.82f),
-                new Vector3(0.84f, 0.72f, 0.0f));
+                new Vector3(1.18f, 0.84f, -1.66f),
+                new Vector3(1.18f, 0.745f, 0.0f));
             CreateCameraRig(
                 rigsRoot.transform, "Rig_LaceMacro",
-                new Vector3(1.02f, 0.84f, -0.68f),
-                new Vector3(1.26f, 0.78f, 0.06f));
+                new Vector3(1.02f, 0.84f, -0.60f),
+                new Vector3(1.26f, 0.78f, 0.14f));
+            CreateCameraRig(
+                rigsRoot.transform, OilGlossRig,
+                new Vector3(0.0f, 1.03f, -0.435f),
+                new Vector3(-0.07f, 0.85f, -0.115f)).Rotate(0.0f, 0.0f, -40.0f);
 
             var camGo = new GameObject("Main Camera");
             camGo.tag = "MainCamera";
@@ -298,6 +314,38 @@ namespace VividRP.Samples.FabricLookDev.Editor
             Debug.Log("[StockingLookDev] Successfully built and saved " + ScenePath);
         }
 
+        [MenuItem("VividRP/Fabric/Stocking LookDev/Overview")]
+        private static void FrameOverview() => FrameStockingRig(OverviewRig);
+
+        [MenuItem("VividRP/Fabric/Stocking LookDev/8D Oil Gloss Close-Up")]
+        private static void FrameOilGloss() => FrameStockingRig(OilGlossRig);
+
+        private static void FrameStockingRig(string rigName)
+        {
+            var scene = SceneManager.GetActiveScene();
+            var studio = scene.path == ScenePath ? GetStockingStudio(scene) : null;
+            var camera = studio?.Find("Main Camera")?.GetComponent<Camera>();
+            var rig = studio?.Find("CameraRigs/" + rigName);
+            if (camera == null || rig == null)
+            {
+                Debug.LogWarning("[StockingLookDev] Open the StockingLookDev studio scene first.");
+                return;
+            }
+
+            camera.transform.SetPositionAndRotation(rig.position, rig.rotation);
+            camera.GetComponent<VividAdditionalCameraData>().ResetPostProcessingHistory();
+            EditorApplication.QueuePlayerLoopUpdate();
+            UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+        }
+
+        private static Transform GetStockingStudio(Scene scene)
+        {
+            foreach (var root in scene.GetRootGameObjects())
+                if (root.name == "StockingLookDev_Studio")
+                    return root.transform;
+            return null;
+        }
+
         private static void CreateStockingStation(
             Transform parent,
             string name,
@@ -315,7 +363,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
             station.transform.localRotation = Quaternion.Euler(0.0f, yawDeg, 0.0f);
 
             const float plinthHeight = 0.30f;
-            CreateBox(station.transform, "Plinth", new Vector3(0.0f, plinthHeight * 0.5f, 0.0f), new Vector3(0.68f, plinthHeight, 0.44f), matPlinth);
+            CreateBox(station.transform, "Plinth", new Vector3(0.0f, plinthHeight * 0.5f, 0.0f), new Vector3(0.58f, plinthHeight, 0.44f), matPlinth);
 
             // Brass mounting collar at base of mannequin leg form
             CreateCylinder(
@@ -437,6 +485,16 @@ namespace VividRP.Samples.FabricLookDev.Editor
             mesh.uv = uvs;
             mesh.triangles = triangles;
             mesh.RecalculateNormals();
+            // U=0 and U=1 are split for texturing. Keep the front-facing seam smooth so a
+            // narrow anisotropic highlight can cross it without dropping out.
+            var normals = mesh.normals;
+            for (int r = 0; r <= rings; r++)
+            {
+                int first = r * stride;
+                int last = first + slices;
+                normals[first] = normals[last] = (normals[first] + normals[last]).normalized;
+            }
+            mesh.normals = normals;
             mesh.tangents = tangents;
             mesh.RecalculateBounds();
 
@@ -462,6 +520,32 @@ namespace VividRP.Samples.FabricLookDev.Editor
                  - 0.012f * Mathf.Exp(-Mathf.Pow((v - 0.66f) / 0.14f, 2.0f));
         }
 
+        private static void CreateOrUpdateOilGlossMaterial(Shader shader)
+        {
+            // U runs around the form. Negative anisotropy puts the broad axis along V, leaving
+            // a narrow reflection across the leg while following its changing slope lengthwise.
+            CreateOrUpdateStockingMaterial(
+                OilGlossMaterialPath, shader,
+                skinColor: new Color(0.99f, 0.835f, 0.83f, 1.0f),
+                denier: 8.0f,
+                rimThicknessPower: 4.0f,
+                stretchFactor: 0.14f,
+                stockingColor: new Color(0.018f, 0.014f, 0.045f, 1.0f),
+                sheenColor: new Color(0.90f, 0.89f, 0.93f, 1.0f),
+                smoothness: 0.42f,
+                specularBoost: 0.98f,
+                anisotropy: -0.935f,
+                fuzzWeight: 0.04f,
+                fuzzRoughness: 0.42f,
+                knitScale: 240.0f,
+                knitStrength: 0.35f,
+                patternMode: 0,
+                patternScale: 14.0f,
+                patternWeight: 0.0f,
+                patternColor: new Color(0.015f, 0.015f, 0.020f, 1.0f),
+                oilGloss: 1.0f);
+        }
+
         private static Material CreateOrUpdateStockingMaterial(
             string assetPath,
             Shader shader,
@@ -481,7 +565,8 @@ namespace VividRP.Samples.FabricLookDev.Editor
             int patternMode,
             float patternScale,
             float patternWeight,
-            Color patternColor)
+            Color patternColor,
+            float oilGloss = 0.0f)
         {
             var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath);
             if (mat == null)
@@ -508,6 +593,7 @@ namespace VividRP.Samples.FabricLookDev.Editor
             mat.SetColor("_SheenColor", sheenColor);
             mat.SetFloat("_Smoothness", smoothness);
             mat.SetFloat("_SilkSpecularBoost", specularBoost);
+            mat.SetFloat("_OilGloss", oilGloss);
             mat.SetFloat("_Anisotropy", anisotropy);
             mat.SetFloat("_AnisotropyRotation", 0.0f);
             mat.SetFloat("_FuzzWeight", fuzzWeight);

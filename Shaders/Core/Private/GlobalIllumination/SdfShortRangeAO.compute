@@ -89,7 +89,13 @@ float ContactSupport(float2 uv, float3 position, float3 normal, float invRadius2
     return smoothstep(0.19f, 0.56f, dot(p - position, normal) * sqrt(invRadius2));
 }
 
-// Keep the three horizon candidates until we know whether the outer depth can affect any of them.
+float ContactPixelRadius(float sceneDepth, bool ortho)
+{
+    float pixelSize = 2.0f * abs(_SdfBentInverseProjection._m11) * (ortho ? 1.0f : sceneDepth) * _SdfDiffuseScreenSize.w;
+    return min(_SdfScreenContactRadius / max(pixelSize, 1e-7f), 0.095f * _SdfDiffuseScreenSize.y);
+}
+
+// Keep the horizon candidates until we know whether the outer depth can affect any of them.
 struct ContactHorizonTap
 {
     float cosine;
@@ -99,13 +105,13 @@ struct ContactHorizonTap
 
 ContactHorizonTap LoadContactTap(float2 screenPos, float2 screenScale, float3 position, float3 view, float3 normal, float invRadius2)
 {
-    if (any(abs(screenPos) >= 1.0f))
-        return (ContactHorizonTap)0;
+    // Keep the depth read coherent near screen edges. Out-of-frame and sky taps
+    // use a finite reconstruction depth and contribute zero weight.
     float2 uv = screenPos * screenScale + 0.5f;
-    uint2 pixel = min(uint2(uv * _SdfDiffuseScreenSize.xy), uint2(_SdfDiffuseScreenSize.xy) - 1u);
+    uint2 pixel = uint2(clamp(uv * _SdfDiffuseScreenSize.xy, 0.0f, _SdfDiffuseScreenSize.xy - 1.0f));
     float z = _SdfDiffuseDepth.Load(int3(pixel, 0));
-    if (z == UNITY_RAW_FAR_CLIP_VALUE)
-        return (ContactHorizonTap)0;
+    bool valid = all(abs(screenPos) < 1.0f) && z != UNITY_RAW_FAR_CLIP_VALUE;
+    z = valid ? z : 0.5f;
 
     // Reconstruct the texel that actually supplied the depth, especially for the closest tap.
     float3 delta = ShortRangeAOViewPosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z) - position;
@@ -117,6 +123,7 @@ ContactHorizonTap LoadContactTap(float2 screenPos, float2 screenScale, float3 po
     tap.weight = 1.0f - smoothstep(0.04f, 1.0f, distSq * invRadius2);
     tap.weight *= smoothstep(0.0f, 0.00018f, height);
     tap.fade = smoothstep(0.19f, 0.435f, height * sqrt(invRadius2));
+    tap.weight = valid ? tap.weight : 0.0f;
     return tap;
 }
 
@@ -129,7 +136,7 @@ float ContactHorizon(ContactHorizonTap taps[3], float low, float2 edgeUV,
     // The outer test can only move a raised horizon back toward the tangent.
     // Skip the read if every tap is below it, rejected by distance, or too low to fade.
     [branch]
-    if (any((cosine > low) & (weight > 0.0f) & (fade > 0.0f)))
+    if (any((cosine - low) * weight * fade > 0.0f))
     {
         float support = ContactSupport(edgeUV, position, normal, invRadius2);
         weight *= 1.0f - (1.0f - support) * 0.97f * fade;
@@ -162,7 +169,7 @@ void UpdateOccludedHorizonForStep(float2 SampleScreenPos, float3 ViewSpacePositi
 }
 #endif
 
-float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
+float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, bool skipInner = false)
 {
     const float2 ScreenUV = (Pixel + 0.5f) * _SdfDiffuseScreenSize.zw;
     // SliceDirection is expressed in view space. Undo both the render-target
@@ -203,8 +210,7 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
     // motion of the outermost tap when changing blue-noise frames at a silhouette.
     const float EffectiveSliceCount = 4.0f;
     const uint StepsPerSliceForAO = 3u;
-    float pixelSize = 2.0f * abs(_SdfBentInverseProjection._m11) * (ortho ? 1.0f : SceneDepth) * _SdfDiffuseScreenSize.w;
-    float pixelRadius = min(_SdfScreenContactRadius / max(pixelSize, 1e-7f), 0.095f * _SdfDiffuseScreenSize.y);
+    float pixelRadius = ContactPixelRadius(SceneDepth, ortho);
     float2 MaxScreenFractionForAO = pixelRadius * _SdfDiffuseScreenSize.zw;
     float openArc = 0.0f;
 #else
@@ -241,6 +247,13 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
         [unroll]
         for (uint tap = 0; tap < StepsPerSliceForAO; ++tap)
         {
+            // A zero-weight slot leaves the tangent horizon unchanged.
+            [branch]
+            if (tap == 0u && skipInner)
+            {
+                positive[tap] = negative[tap] = (ContactHorizonTap)0;
+                continue;
+            }
             float StepBaseNoise = (SliceIndex + float(tap) * StepsPerSliceForAO) * 0.6180339887498948482f;
             float StepNoise = frac(UniformRandom.y + StepBaseNoise);
             float t = (float(tap) + 0.48f + 0.04f * StepNoise) / StepsPerSliceForAO;
@@ -311,12 +324,96 @@ void ScreenSpaceShortRangeAOCS(uint2 DispatchThreadId : SV_DispatchThreadID)
     _SdfLumenBentNormalOutput[DispatchThreadId] = PackScreenBentNormal(BentNormal);
 }
 
-[numthreads(8, 8, 1)]
 #if defined(VIVID_SDF_SCREEN_CONTACT)
-void ScreenSpaceContactAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
-#else
-void ScreenSpaceShortRangeAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+// Two independent 8x4 tiles per group. Bit 0 requests the middle and far
+// horizons, bit 1 requests all three distances to protect nearby contacts.
+groupshared uint ContactOccluderMask;
+
+uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
+{
+    // This shortcut assumes clip-to-view W depends on depth alone. Oblique
+    // projections take the full search. The condition is uniform across the group.
+    if (any(_SdfBentInverseProjection._m30_m31 != 0.0f))
+        return 3u;
+    uint2 lane = cell & 7u;
+    if (all(lane == 0u))
+        ContactOccluderMask = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 last = uint2(_SdfDiffuseScreenSize.xy) - 1u;
+    float3 p = ShortRangeAOViewPosition((pixel + 0.5f) * _SdfDiffuseScreenSize.zw, z);
+    float radius = ContactPixelRadius(p.z, abs(_SdfBentInverseProjection._m32) < 1e-6f);
+    float3 normal = mul((float3x3)_SdfBentWorldToView, worldNormal) * float3(1, 1, -1);
+
+    // Permute 32 distinct diameters over each tile without rotating the
+    // classification pattern with the blue-noise phase.
+    float phi = float((cell.x * 13u + cell.y * 8u) & 31u) * (PI / 32.0f);
+    float2 direction = float2(cos(phi), sin(phi));
+
+    // Transform the receiver's tangent plane once. At a probe the signed
+    // height is h / w, so the tests need no per-probe perspective divide.
+    float4 plane = mul(float4(normal.xy, -normal.z, -dot(normal, p)), _SdfBentInverseProjection);
+    float2 slope = plane.xy * 2.0f * _SdfDiffuseScreenSize.zw;
+#if UNITY_UV_STARTS_AT_TOP
+    slope.y = -slope.y;
 #endif
+    // Midpoints of the cubic search strata, far to near. Ignore small
+    // surface relief at each scale, with a radius-relative cap for small AO.
+    const float3 fractions = float3(0.577f, 0.125f, 0.00463f);
+    const float3 minHeights = float3(0.007f, 0.00215f, 0.00015f);
+    uint mask = 0u;
+    [unroll]
+    for (uint scale = 0u; scale < 3u; ++scale)
+    {
+        int2 offset = int2(round(direction * (1.0f + radius * fractions[scale])));
+        [unroll]
+        for (int signTap = -1; signTap <= 1; signTap += 2)
+        {
+            int2 coord = clamp(int2(pixel) + signTap * offset, 0, int2(last));
+            float tapZ = _SdfDiffuseDepth.Load(int3(coord, 0));
+            float h = dot(float2(coord - int2(pixel)), slope) + (tapZ - z) * plane.z;
+            float w = tapZ * _SdfBentInverseProjection._m32 + _SdfBentInverseProjection._m33;
+            if (h > min(minHeights[scale], _SdfScreenContactRadius * 0.0625f) * w && h < _SdfScreenContactRadius * w)
+                mask |= scale == 2u ? 2u : 1u;
+            // A thin silhouette may sit between probes. Preserve the nearest
+            // stratum across sharp perspective depth jumps in either direction.
+            if (scale == 2u && abs((tapZ - z) * _SdfBentInverseProjection._m32) > 0.10f * w)
+                mask |= 2u;
+        }
+    }
+    uint shift = (lane.y >> 2u) * 2u;
+    if (mask != 0u)
+        InterlockedOr(ContactOccluderMask, mask << shift);
+    GroupMemoryBarrierWithGroupSync();
+    return (ContactOccluderMask >> shift) & 3u;
+}
+
+[numthreads(8, 8, 1)]
+void ScreenSpaceContactAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+{
+    // BentDownsampledReceiver clamps padded lanes. They must participate in
+    // both group barriers even when there is no output cell or valid surface.
+    uint2 Pixel = BentDownsampledReceiver(DispatchThreadId);
+    float3 Position, WorldNormal;
+    float DeviceZ, Roughness;
+    bool receiver = LoadReceiverWithDepthAndRoughness(Pixel, DeviceZ, Position, WorldNormal, Roughness);
+    uint contactMask = ClassifyContactTile(DispatchThreadId, Pixel, receiver ? DeviceZ : 0.5f, WorldNormal);
+    if (any(DispatchThreadId * 2u >= uint2(_SdfDiffuseScreenSize.xy)))
+        return;
+
+    float3 BentNormal = float3(0, 1, 0);
+    if (receiver)
+    {
+        BentNormal = WorldNormal;
+        [branch]
+        if (contactMask != 0u)
+            BentNormal = CalculateAOHorizonSearch(Pixel, DeviceZ, WorldNormal, contactMask == 1u);
+    }
+    _SdfLumenBentNormalOutput[DispatchThreadId] = PackScreenBentNormal(BentNormal);
+}
+#else
+[numthreads(8, 8, 1)]
+void ScreenSpaceShortRangeAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 {
     if (any(DispatchThreadId * 2u >= uint2(_SdfDiffuseScreenSize.xy)))
         return;
@@ -331,6 +428,7 @@ void ScreenSpaceShortRangeAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
     }
     _SdfLumenBentNormalOutput[DispatchThreadId] = PackScreenBentNormal(BentNormal);
 }
+#endif
 
 [numthreads(8, 8, 1)]
 void ApplySdfNearOcclusion(uint3 id : SV_DispatchThreadID)

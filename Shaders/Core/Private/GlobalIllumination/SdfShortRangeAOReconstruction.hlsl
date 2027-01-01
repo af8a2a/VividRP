@@ -5,6 +5,7 @@
 
 // UE's stochastic lighting coordinates start at the top-left of the view.
 uint _SdfBentFlipY;
+float _SdfScreenContactRadius;
 
 uint2 BentScreenPixel(uint2 Pixel)
 {

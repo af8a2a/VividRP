@@ -244,6 +244,59 @@ void PreloadShortRangeAOTile(uint3 group, uint lane, int2 screenSize, out int2 r
     }
 }
 
+// The contact variant gathers actual receiver positions, including the 01 tap. Reuse
+// the same nine shared entries for reconstruction and history bounds so an adjacent
+// occluder does not enlarge the acceptable history range on the receiving surface.
+half4 ResolveScreenContactAO(uint2 pixel, float3 position, float3 normal, int2 reconBase,
+    int2 aoBase, bool hasHistory, half4 historyAO, float historyAge)
+{
+    int2 screen = int2(BentScreenPixel(pixel));
+    int2 center = clamp(screen / 2 - reconBase, 1, 4);
+    float depth = dot(float4(position, 1.0f), _SdfProbeCameraForward);
+    float invTolerance = rcp(max(0.0008f, 0.004f * depth));
+    float4 sum = 0, sumSq = 0;
+    float total = 0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            int2 rel = center + int2(x, y);
+            int index = rel.y * 6 + rel.x;
+            float4 receiver = SharedBentPosAndDepth[index];
+            float plane = dot(receiver.xyz - position, normal) * invTolerance;
+            float agreement = saturate(4.0f * dot(SharedBentNormal[index], normal) - 3.0f);
+            int2 cell = reconBase + rel;
+            // Anchor the spatial kernel to cell centers, not the cycling 2x2 jitter.
+            float2 offset = float2(cell * 2 - screen) + 0.5f;
+            float w = exp2(-0.05f * dot(offset, offset) - plane * plane) * agreement * agreement;
+            w = receiver.w > 0.0f ? w : 0.0f;
+            int2 aoRel = cell - aoBase;
+            float4 sampleAO = SharedBentUnpackedAO[aoRel.y * 8 + aoRel.x];
+            sum += sampleAO * w;
+            sumSq += sampleAO * sampleAO * w;
+            total += w;
+        }
+    }
+    if (total < 0.01f)
+        return hasHistory ? historyAO : half4(half3(normal), 1.0h);
+
+    float4 current = sum / total;
+    if (hasHistory)
+    {
+        float4 sigma = sqrt(max(0.0f, sumSq / total - current * current));
+        float4 extent = 1.5f * sigma + 0.025f;
+        float4 prior = clamp(float4(historyAO), current - extent, current + extent);
+        // Use surface history independently of GI radiance changes. Reject stale AO
+        // when a moving caster uncovers an otherwise stationary receiver.
+        float residual = abs(current.w - historyAO.w) - sigma.w;
+        float alpha = rcp(1.0f + min(24.0f, historyAge * 1.75f));
+        current = lerp(prior, current, max(alpha, 0.5f * smoothstep(0.10f, 0.35f, residual)));
+    }
+    return half4(current);
+}
+
 // StochasticLightingTileClassification.usf, 2x2 triangle/depth/normal footprint backed by groupshared LDS.
 // When needFilteredOnly == false (99%+ history-valid pixels), skip dead 4-tap FilteredAO + sqrt/div completely.
 // When needFilteredOnly == true (<1% freshly disoccluded pixels), compute FilteredAO and skip IGN + stochastic CDF.
@@ -2316,7 +2369,14 @@ void ScreenProbeTemporalReprojectionCS(uint3 id : SV_DispatchThreadID, uint3 gro
 
 #if defined(VIVID_SDF_SCREEN_PROBE_AO)
     half4 OutShortRangeAO = half4(0.0, 1.0, 0.0, 1.0);
-    if (receiver)
+    [branch]
+    if (receiver && _SdfScreenContactRadius > 0.0f)
+    {
+        bool valid = historyRead && _SdfBentHistoryValid != 0u;
+        OutShortRangeAO = ResolveScreenContactAO(id.xy, position, normal, reconBase, aoBase,
+            valid, valid ? history.shortRangeAO : half4(0, 0, 0, 0), valid ? history.age : 0.0f);
+    }
+    else if (receiver)
     {
         bool useHistoryAO = historyRead && _SdfBentHistoryValid != 0u;
         bool bValidReconstruction = true;

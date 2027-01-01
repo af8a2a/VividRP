@@ -406,6 +406,8 @@ namespace VividRP.Runtime.RenderPass.Core
             sizeof(uint), GraphicsBuffer.Target.Structured);
         private static readonly ProfilingSampler FarCacheSampler = new("Lumen Radiance Cache Update");
         private static readonly ProfilingSampler NearOcclusionSampler = new("Lumen Short Range AO");
+        private static readonly ProfilingSampler GeometryContactSampler = new("Lumen Geometry Contact AO");
+        private static readonly int ContactSceneId = Shader.PropertyToID("_ContactScene");
         private static readonly int FarRadianceId = Shader.PropertyToID("_SdfFarRadiance");
         private static readonly int FarOutputId = Shader.PropertyToID("_SdfFarOutput");
         private static readonly int FarHitIdsId = Shader.PropertyToID("_SdfFarHitIds");
@@ -441,6 +443,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private static readonly int BentBlueNoiseId = Shader.PropertyToID("_SdfBentBlueNoise");
         private static readonly int BentScalarNoiseId = Shader.PropertyToID("_SdfBentScalarNoise");
         private static readonly int BentFlipYId = Shader.PropertyToID("_SdfBentFlipY");
+        private static readonly int ScreenContactRadiusId = Shader.PropertyToID("_SdfScreenContactRadius");
         private static readonly int BentHistoryValidId = Shader.PropertyToID("_SdfBentHistoryValid");
         private static readonly int BentWorldToViewId = Shader.PropertyToID("_SdfBentWorldToView");
         private static readonly int BentInverseProjectionId = Shader.PropertyToID("_SdfBentInverseProjection");
@@ -661,6 +664,8 @@ namespace VividRP.Runtime.RenderPass.Core
             internal float MeshDetailDistance;
             internal bool GlobalClipmapUsed;
             internal Vector4 NearOcclusion;
+            internal float GeometryContactRadius;
+            internal float ScreenContactRadius;
             internal Vector2 ScreenJitterUv;
             internal Vector4 LightPositionRange, LightColorShadow;
             internal uint SceneRevision;
@@ -878,6 +883,8 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_BentBlueNoise;
         private TextureHandle m_BentScalarNoise;
         private int m_LumenBentHalfKernel = -1;
+        private int m_ScreenContactKernel = -1;
+        private float m_ScreenContactRadius;
         private bool m_BentComposite, m_BentFlipY;
         private Matrix4x4 m_BentWorldToView, m_BentInverseProjection;
         private bool m_BentDuringIntegration;
@@ -988,6 +995,10 @@ namespace VividRP.Runtime.RenderPass.Core
         private ComputeShader m_RadiosityCompute;
         private ComputeShader m_FarCompute;
         private ComputeShader m_NearOcclusionCompute;
+        private ComputeShader m_GeometryAOCompute;
+        private int m_GeometryAOKernel = -1;
+        private readonly SdfContactScene m_ContactScene = new();
+        private bool m_GeometryAOActive;
         private CameraHistoryTexture m_ProbeHistory, m_GeometryHistory;
         private CameraHistoryTexture m_ScreenProbeMomentsHistory;
         private CameraHistoryTexture m_DirectionalHistory, m_DirectionalGuideHistory, m_ProposalHistory;
@@ -1196,6 +1207,13 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RadiosityCompute = resources?.SdfRadiosityCompute;
             m_FarCompute = resources?.SdfRadianceCacheUpdateCompute;
             m_NearOcclusionCompute = resources?.SdfShortRangeAOCompute;
+            m_GeometryAOCompute = resources?.SdfGeometryContactAOCompute;
+            if (SystemInfo.supportsInlineRayTracing && HasKernel(m_GeometryAOCompute, "TraceGeometryContactAO"))
+            {
+                int contactKernel = m_GeometryAOCompute.FindKernel("TraceGeometryContactAO");
+                if (m_GeometryAOCompute.IsSupported(contactKernel))
+                    m_GeometryAOKernel = contactKernel;
+            }
             m_LumenReflections.Initialize(resources);
             m_SampledCardLighting.Initialize(resources);
             if (m_TraceCompute == null || !SystemInfo.supportsComputeShaders
@@ -1300,6 +1318,8 @@ namespace VividRP.Runtime.RenderPass.Core
                 && SystemInfo.IsFormatSupported(PixelGeometryFormat, GraphicsFormatUsage.LoadStore)
                 && HasKernel(m_NearOcclusionCompute, "ScreenSpaceShortRangeAOHalfCS"))
                 m_LumenBentHalfKernel = m_NearOcclusionCompute.FindKernel("ScreenSpaceShortRangeAOHalfCS");
+            if (m_LumenBentHalfKernel >= 0 && HasKernel(m_NearOcclusionCompute, "ScreenSpaceContactAOHalfCS"))
+                m_ScreenContactKernel = m_NearOcclusionCompute.FindKernel("ScreenSpaceContactAOHalfCS");
             m_ResolveKernel = m_GatherCompute.FindKernel("ResolveSdfDiffuseGI");
             if (HasKernel(m_GatherCompute, "ResolveSdfRestirOpenPBR"))
             {
@@ -1571,6 +1591,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_ProbeDirectionNoise = m_ScatterNoise = default;
             m_SpatialFilterScalarNoise = m_SpatialFilterVectorNoise = default;
             m_BentComposite = false;
+            m_GeometryAOActive = false;
+            m_ScreenContactRadius = 0f;
             m_BentDuringIntegration = false;
             m_ScreenProbeMomentsHistory = null;
             m_FastUpdateHistory = null;
@@ -1838,6 +1860,15 @@ namespace VividRP.Runtime.RenderPass.Core
                 bool directional = strength > 0f && !bent && settings.directionalNearOcclusion.value;
                 m_NearOcclusion = new Vector4(worldRadius, strength, directional ? 1f : 0f,
                     m_BentComposite ? 3f : m_BentDuringIntegration ? 2f : bent ? 1f : 0f);
+                float screenRadius = settings.screenSpaceContactRadius.value;
+                if (m_BentComposite && m_ScreenContactKernel >= 0 && float.IsFinite(screenRadius) && screenRadius > 0f)
+                    m_ScreenContactRadius = screenRadius;
+                if (m_BentComposite && settings.geometryContactAO.value && m_GeometryAOKernel >= 0 && worldRadius > 0f
+                    && (camera.cameraType == CameraType.Game || camera.cameraType == CameraType.SceneView))
+                {
+                    m_ContactScene.Prepare(frameData, camera);
+                    m_GeometryAOActive = true;
+                }
                 m_DirectionalProbes |= directional && !m_RestirPixelIntegration;
             }
             m_DirectionalGuide = m_DirectionalCache && (m_FullSphere ? m_SphereGuideKernel : m_DirectionalGuideKernel) >= 0 && settings.screenProbeSamplingGuide.value;
@@ -2722,7 +2753,14 @@ namespace VividRP.Runtime.RenderPass.Core
                     cmd.SetComputeTextureParam(m_FilterCompute, m_FilterKernel, FilteredProbesId, m_FilteredProbes.innerHandle);
                     cmd.DispatchCompute(m_FilterCompute, m_FilterKernel, groupsX, groupsY, 1);
                 }
-                if (m_BentDuringIntegration || compositeBent)
+                if (compositeBent && m_GeometryAOActive)
+                    m_GeometryAOActive = RecordGeometryContacts(cmd, frame);
+                if (!compositeBent || m_GeometryAOActive)
+                    m_ScreenContactRadius = 0f;
+                if (m_State.GeometryContactRadius != (m_GeometryAOActive ? m_NearOcclusion.x : 0f)
+                    || m_State.ScreenContactRadius != m_ScreenContactRadius)
+                    m_BentNormalHistoryValid = false;
+                if (m_BentDuringIntegration || (compositeBent && !m_GeometryAOActive))
                     RecordLumenBentNormal(cmd, frame, compositeBent);
                 RecordResolve(context, placement, pixelTemporal, repairScreenRays, black);
 #if UNITY_EDITOR
@@ -2807,6 +2845,8 @@ namespace VividRP.Runtime.RenderPass.Core
             m_State.HasScreenRays = useScreenRays;
             m_State.DirectionalProbes = m_DirectionalProbes;
             m_State.NearOcclusion = m_NearOcclusion;
+            m_State.GeometryContactRadius = m_GeometryAOActive ? m_NearOcclusion.x : 0f;
+            m_State.ScreenContactRadius = m_ScreenContactRadius;
             m_State.DirectionalCache = m_DirectionalCache;
             m_State.DirectionalGuide = m_DirectionalGuide;
             m_State.LumenScreenTrace = m_LumenScreenTrace;
@@ -2916,6 +2956,9 @@ namespace VividRP.Runtime.RenderPass.Core
         public override void Dispose()
         {
             m_Cameras.Dispose();
+            m_ContactScene.Dispose();
+            m_GeometryAOCompute = null;
+            m_GeometryAOKernel = -1;
             m_ReceiverEntities?.Dispose();
             m_ReceiverEntities = null;
             m_ReceiverSources = null;
@@ -2949,6 +2992,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_RadiosityRescaleKernel = -1;
             m_FarKernel = m_NearOcclusionKernel = m_BentSearchKernel = m_BentTemporalKernel = -1;
             m_LumenBentHalfKernel = -1;
+            m_ScreenContactKernel = -1;
             m_BentFurthestHzbKernel = m_LumenBentKernel = -1;
             m_OpenPbrResolveKernel = -1;
             m_PlacementKernel = m_FilterKernel = m_HitFilterKernel = -1;
@@ -4297,12 +4341,34 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeVectorArrayParam(shader, GlobalScrollId, m_GlobalClipmap.Scroll);
         }
 
+        private bool RecordGeometryContacts(ComputeCommandBuffer cmd, int frame)
+        {
+            using var scope = new ProfilingScope(cmd, GeometryContactSampler);
+            var scene = m_ContactScene.Resolve(cmd);
+            if (scene == null)
+                return false;
+
+            var shader = m_GeometryAOCompute;
+            int kernel = m_GeometryAOKernel;
+            BindProbeFrame(cmd, shader);
+            BindReceiver(cmd, shader, kernel);
+            cmd.SetRayTracingAccelerationStructure(shader, kernel, ContactSceneId, scene);
+            cmd.SetComputeIntParam(shader, FrameId, frame);
+            cmd.SetComputeIntParam(shader, BentFlipYId, m_BentFlipY ? 1 : 0);
+            cmd.SetComputeVectorParam(shader, NearOcclusionId, m_NearOcclusion);
+            cmd.SetComputeTextureParam(shader, kernel, LumenBentNormalOutputId, m_LumenBentNormal.innerHandle);
+            cmd.DispatchCompute(shader, kernel, CoreUtils.DivRoundUp(m_Width, GroupSize * 2),
+                CoreUtils.DivRoundUp(m_Height, GroupSize * 2), 1);
+            return true;
+        }
+
         private void RecordLumenBentNormal(ComputeCommandBuffer cmd, int frame, bool halfResolution)
         {
             using var scope = new ProfilingScope(cmd, NearOcclusionSampler);
             var shader = m_NearOcclusionCompute;
             BindProbeFrame(cmd, shader);
-            int kernel = halfResolution ? m_LumenBentHalfKernel : m_LumenBentKernel;
+            int kernel = !halfResolution ? m_LumenBentKernel :
+                m_ScreenContactRadius > 0f ? m_ScreenContactKernel : m_LumenBentHalfKernel;
             if (!halfResolution)
             {
                 cmd.SetComputeTextureParam(shader, m_BentFurthestHzbKernel, DepthId, m_Depth.innerHandle);
@@ -4312,7 +4378,10 @@ namespace VividRP.Runtime.RenderPass.Core
                 cmd.SetComputeTextureParam(shader, kernel, BentFurthestHzbId, m_BentFurthestHzb.innerHandle);
             }
             else
+            {
                 cmd.SetComputeIntParam(shader, BentFlipYId, m_BentFlipY ? 1 : 0);
+                cmd.SetComputeFloatParam(shader, ScreenContactRadiusId, m_ScreenContactRadius);
+            }
             BindReceiver(cmd, shader, kernel);
             cmd.SetComputeIntParam(shader, FrameId, frame);
             cmd.SetComputeMatrixParam(shader, BentWorldToViewId, m_BentWorldToView);
@@ -4848,6 +4917,7 @@ namespace VividRP.Runtime.RenderPass.Core
             {
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, FrameId, frame);
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, BentFlipYId, m_BentFlipY ? 1 : 0);
+                cmd.SetComputeFloatParam(m_GatherTemporalCompute, ScreenContactRadiusId, m_ScreenContactRadius);
                 cmd.SetComputeIntParam(m_GatherTemporalCompute, BentHistoryValidId, m_BentNormalHistoryValid ? 1 : 0);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, BentScalarNoiseId, m_BentScalarNoise);
                 cmd.SetComputeTextureParam(m_GatherTemporalCompute, kernel, LumenBentNormalId, m_LumenBentNormal.innerHandle);

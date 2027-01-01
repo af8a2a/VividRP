@@ -1,0 +1,29 @@
+fileFormatVersion: 2
+guid: 0ccc5fa086704d04e932ed1a529dc2f7
+ScriptedImporter:
+  internalIDToNameTable: []
+  externalObjects: {}
+  serializedVersion: 2
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+  script: {fileID: 11500000, guid: d3fc5143bbbaeb046b733a171ff8c758, type: 3}
+  OptimizeVertexCache: 0
+  TargetError: 0.01
+  TargetErrorSloppy: 0.001
+  NormalWeight: 0.1
+  UVWeight: 0.05
+  MinTriangleReductionPerStep: 0.8
+  MaxMeshLODLevelCount: 0
+  PreserveArea: 0
+  PreserveSubmeshSeams: 1
+  GenerateMeshSdf: 1
+  SdfTargetVoxelSize: 0.03125
+  SdfMaxAxisSamples: 128
+  SdfSignMode: 0
+  SdfShellThickness: 0
+  SdfGenerateAsIfTwoSided: 0
+  SdfReplacementMesh: {instanceID: 0}
+  GenerateLocalCards: 1
+  LocalCardReferenceWorldScale: 3.2
+  MaxLumenMeshCards: 12

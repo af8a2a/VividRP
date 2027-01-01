@@ -161,6 +161,8 @@ MonoBehaviour:
     ResourceObject: {fileID: 7200000, guid: 607475cf82417d740964e503423c2041, type: 3}
   - ResourceName: Shaders/Core/Private/GlobalIllumination/ReferencedPathtracing/ReferencedPathtracingEnvironmentSampling.compute
     ResourceObject: {fileID: 7200000, guid: bcb75d6339176b94d809ad625c5695b7, type: 3}
+  - ResourceName: Shaders/Core/Private/GlobalIllumination/SdfGeometryContactAO.compute
+    ResourceObject: {fileID: 7200000, guid: 99adabb1d2934ac438e0d0b33a609c90, type: 3}
   - ResourceName: Shaders/Core/Private/GlobalIllumination/SdfRadianceCacheUpdate.compute
     ResourceObject: {fileID: 7200000, guid: af8c6ee437c3ce7488857c6b3ded5641, type: 3}
   - ResourceName: Shaders/Core/Private/GlobalIllumination/SdfRadiosity.compute

@@ -15,7 +15,7 @@ namespace VividRP.Runtime.VirtualShadowMap
     /// <summary>
     /// VSM UnityCaster domain ingestion module for SceneWorld (Phase 2C).
     /// - Owns MeshRenderer / SkinnedMeshRenderer / Terrain EntityId-only ObjectDispatcher channels
-    ///   (noScriptingArray: true) and the shared Renderer GlobalTRS TransformTracker.
+    ///   (noScriptingArray: true) and GlobalTRS channels for the two concrete renderer types.
     /// - Bootstraps existing scene casters once via native ObjectDispatcher EntityId snapshots
     ///   (eliminating Object.FindObjectsByType&lt;Renderer/Terrain&gt; calls and scene load/unload rescans).
     /// - Drives rigid Renderer transforms through Burst SceneTransformFastPath, updating
@@ -126,7 +126,9 @@ namespace VividRP.Runtime.VirtualShadowMap
             }
         }
 
-        private sealed class RendererTransformTracker : TransformTracker<Renderer>
+        // GlobalTRS tracks the exact component type. Registering Renderer misses changes
+        // to MeshRenderer children when a prop is moved through its parent transform.
+        private sealed class RendererTransformTracker<T> : TransformTracker<T> where T : Renderer
         {
             private readonly VividUnityCasterEcsModule m_Owner;
 
@@ -182,7 +184,8 @@ namespace VividRP.Runtime.VirtualShadowMap
         private readonly MeshRendererTracker m_MeshRendererTracker;
         private readonly SkinnedMeshRendererTracker m_SkinnedMeshRendererTracker;
         private readonly TerrainTracker m_TerrainTracker;
-        private readonly RendererTransformTracker m_RendererTransformTracker;
+        private readonly RendererTransformTracker<MeshRenderer> m_MeshTransforms;
+        private readonly RendererTransformTracker<SkinnedMeshRenderer> m_SkinnedTransforms;
 
         private readonly Dictionary<EntityId, int> m_TrackedRendererSlotById = new(64);
         private readonly Dictionary<EntityId, int> m_TrackedTerrainSlotById = new(4);
@@ -248,7 +251,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             m_MeshRendererTracker = new MeshRendererTracker(this);
             m_SkinnedMeshRendererTracker = new SkinnedMeshRendererTracker(this);
             m_TerrainTracker = new TerrainTracker(this);
-            m_RendererTransformTracker = new RendererTransformTracker(this);
+            m_MeshTransforms = new RendererTransformTracker<MeshRenderer>(this);
+            m_SkinnedTransforms = new RendererTransformTracker<SkinnedMeshRenderer>(this);
         }
 
         public SceneDomainMask DomainMask => SceneDomainMask.UnityCaster;
@@ -400,7 +404,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 ObjectDispatcherService.RegisterObjectTracker(m_MeshRendererTracker);
                 ObjectDispatcherService.RegisterObjectTracker(m_SkinnedMeshRendererTracker);
                 ObjectDispatcherService.RegisterObjectTracker(m_TerrainTracker);
-                ObjectDispatcherService.RegisterTransformTracker(m_RendererTransformTracker);
+                ObjectDispatcherService.RegisterTransformTracker(m_MeshTransforms);
+                ObjectDispatcherService.RegisterTransformTracker(m_SkinnedTransforms);
                 m_TrackersRegistered = true;
             }
 
@@ -453,7 +458,8 @@ namespace VividRP.Runtime.VirtualShadowMap
             ObjectDispatcherService.EnsureTypeSyncedIfOutsidePipelineFrame(typeof(Terrain));
             AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Material);
             AssetRevisionBus.EnsureSyncedIfOutsidePipelineFrame(VividTrackedAssetKind.Shader);
-            ObjectDispatcherService.EnsureTransformSyncedIfOutsidePipelineFrame(typeof(Renderer));
+            ObjectDispatcherService.EnsureTransformSyncedIfOutsidePipelineFrame(typeof(MeshRenderer));
+            ObjectDispatcherService.EnsureTransformSyncedIfOutsidePipelineFrame(typeof(SkinnedMeshRenderer));
         }
 
         public void OnSceneUnloaded(SceneWorld world, int sceneHandle)
@@ -2264,7 +2270,8 @@ namespace VividRP.Runtime.VirtualShadowMap
                 ObjectDispatcherService.UnregisterObjectTracker(m_MeshRendererTracker);
                 ObjectDispatcherService.UnregisterObjectTracker(m_SkinnedMeshRendererTracker);
                 ObjectDispatcherService.UnregisterObjectTracker(m_TerrainTracker);
-                ObjectDispatcherService.UnregisterTransformTracker(m_RendererTransformTracker);
+                ObjectDispatcherService.UnregisterTransformTracker(m_MeshTransforms);
+                ObjectDispatcherService.UnregisterTransformTracker(m_SkinnedTransforms);
                 m_TrackersRegistered = false;
             }
 

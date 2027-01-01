@@ -1,0 +1,8 @@
+{
+    "name": "VividRP.Samples.MaterialLookDev",
+    "rootNamespace": "VividRP.Samples.MaterialLookDev",
+    "references": [
+        "VividRP.Runtime",
+        "Unity.RenderPipelines.Core.Runtime"
+    ]
+}

@@ -167,10 +167,16 @@ namespace VividRP.Runtime.RenderPass.Core
         [Tooltip("Use half-resolution horizon search and a separate per-camera bent-normal history for Screen Probe Gather. Overrides directional near occlusion.")]
         public BoolParameter screenProbeBentNormalAO = new(true);
 
+        [Tooltip("Trace short rays against opaque triangles in the half-resolution Screen Probe bent-normal pass. Falls back to screen-space horizons without inline ray tracing.")]
+        public BoolParameter geometryContactAO = new(false);
+
+        [Tooltip("World-space contact radius in metres for half-resolution screen-space bent normals. Zero preserves the original two-probe search. Geometry Contact AO takes priority when available.")]
+        public ClampedFloatParameter screenSpaceContactRadius = new(0f, 0f, 1f);
+
         [Tooltip("Use Lumen's full-resolution short-range AO during SH3 integration. With this disabled, Bent Normal AO uses its separate history.")]
         public BoolParameter screenProbeBentNormalApplyDuringIntegration = new(false);
 
-        [Tooltip("World-space radius for scalar and directional contact occlusion. Bent Normal AO uses two screen probe spacings.")]
+        [Tooltip("World-space radius for geometry, scalar and directional contact occlusion. Screen-space bent normals use two screen probe spacings.")]
         public ClampedFloatParameter nearOcclusionRadius = new(0.35f, 0.05f, 1f);
 
         [HideInInspector]

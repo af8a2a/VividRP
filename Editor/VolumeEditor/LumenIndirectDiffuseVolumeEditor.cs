@@ -108,6 +108,8 @@ namespace VividRP.Editor
         private SerializedDataParameter m_RestirOpenPbrDiffuse;
         private SerializedDataParameter m_PixelTemporal;
         private SerializedDataParameter m_ScreenProbeBentNormalAO;
+        private SerializedDataParameter m_GeometryContactAO;
+        private SerializedDataParameter m_ScreenSpaceContactRadius;
         private SerializedDataParameter m_ScreenProbeBentNormalApplyDuringIntegration;
         private SerializedDataParameter m_DirectionalNearOcclusion;
         private SerializedDataParameter m_NearOcclusionRadius;
@@ -206,6 +208,8 @@ namespace VividRP.Editor
             m_RestirOpenPbrDiffuse = Unpack(o.Find(x => x.restirOpenPbrDiffuse));
             m_PixelTemporal = Unpack(o.Find(x => x.pixelTemporal));
             m_ScreenProbeBentNormalAO = Unpack(o.Find(x => x.screenProbeBentNormalAO));
+            m_GeometryContactAO = Unpack(o.Find(x => x.geometryContactAO));
+            m_ScreenSpaceContactRadius = Unpack(o.Find(x => x.screenSpaceContactRadius));
             m_ScreenProbeBentNormalApplyDuringIntegration = Unpack(o.Find(x => x.screenProbeBentNormalApplyDuringIntegration));
             m_DirectionalNearOcclusion = Unpack(o.Find(x => x.directionalNearOcclusion));
             m_NearOcclusionRadius = Unpack(o.Find(x => x.nearOcclusionRadius));
@@ -372,6 +376,8 @@ namespace VividRP.Editor
             }
 
             PropertyField(m_ScreenProbeBentNormalAO);
+            PropertyField(m_GeometryContactAO);
+            PropertyField(m_ScreenSpaceContactRadius);
             PropertyField(m_ScreenProbeBentNormalApplyDuringIntegration);
             PropertyField(m_DirectionalNearOcclusion);
             PropertyField(m_NearOcclusionRadius);

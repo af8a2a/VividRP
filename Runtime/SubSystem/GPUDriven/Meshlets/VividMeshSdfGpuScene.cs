@@ -1049,8 +1049,15 @@ namespace VividRP.Runtime.GPUDriven.Meshlets
                     m_BrickPages, field.PageOffset, texels, layout.x);
             }
 
+            // The pass can reuse its RTHandle across scene reloads with the same SDF sources.
+            // Keep the underlying texture alive until ReleaseBrickAtlas destroys it.
             var atlas = new Texture3D(dimensions.x, dimensions.y, dimensions.z, format, TextureCreationFlags.None)
-                { name = "Mesh SDF Brick Atlas", wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
+            {
+                name = "Mesh SDF Brick Atlas",
+                hideFlags = HideFlags.HideAndDontSave,
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear
+            };
             try
             {
                 atlas.SetPixelData(texels, 0);

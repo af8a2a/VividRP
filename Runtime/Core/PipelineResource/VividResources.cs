@@ -284,6 +284,9 @@ namespace VividRP.Runtime
         [VividResourcePath("Shaders/Core/Private/GlobalIllumination/SdfShortRangeAO.compute")]
         public ComputeShader SdfShortRangeAOCompute;
 
+        [VividResourcePath("Shaders/Core/Private/GlobalIllumination/SdfGeometryContactAO.compute")]
+        public ComputeShader SdfGeometryContactAOCompute;
+
         [VividResourcePath("Shaders/Core/Private/Debug/ReflectionProbeAtlasDebug")]
         public Shader ReflectionProbeAtlasDebugShader;
 

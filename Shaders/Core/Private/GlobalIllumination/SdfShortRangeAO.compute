@@ -4,6 +4,7 @@
 #pragma kernel BuildShortRangeAOFurthestHZB
 #pragma kernel ScreenSpaceShortRangeAOCS
 #pragma kernel ScreenSpaceShortRangeAOHalfCS VIVID_SDF_HALF_AO
+#pragma kernel ScreenSpaceContactAOHalfCS VIVID_SDF_HALF_AO VIVID_SDF_SCREEN_CONTACT
 
 #include "SdfScreenProbeCommon.hlsl"
 #include "SdfShortRangeAOCommon.hlsl"
@@ -72,6 +73,71 @@ float3x3 BuildRotationMatrix(float3 FromDirection, float3 ToDirection)
     return mtx;
 }
 
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+// At most one extra depth check per direction. A blocker that continues above
+// the tangent plane here can cast a full shadow. Outside the frame keep the
+// original horizon rather than assuming the blocker ends at the screen edge.
+float ContactSupport(float2 uv, float3 position, float3 normal, float invRadius2)
+{
+    if (any(uv <= 0.0f) || any(uv >= 1.0f))
+        return 1.0f;
+    uint2 pixel = min(uint2(uv * _SdfDiffuseScreenSize.xy), uint2(_SdfDiffuseScreenSize.xy) - 1u);
+    float z = _SdfDiffuseDepth.Load(int3(pixel, 0));
+    if (z == UNITY_RAW_FAR_CLIP_VALUE)
+        return 1.0f;
+    float3 p = ShortRangeAOViewPosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z);
+    return smoothstep(0.19f, 0.56f, dot(p - position, normal) * sqrt(invRadius2));
+}
+
+// Keep the three horizon candidates until we know whether the outer depth can affect any of them.
+struct ContactHorizonTap
+{
+    float cosine;
+    float weight;
+    float fade;
+};
+
+ContactHorizonTap LoadContactTap(float2 screenPos, float2 screenScale, float3 position, float3 view, float3 normal, float invRadius2)
+{
+    if (any(abs(screenPos) >= 1.0f))
+        return (ContactHorizonTap)0;
+    float2 uv = screenPos * screenScale + 0.5f;
+    uint2 pixel = min(uint2(uv * _SdfDiffuseScreenSize.xy), uint2(_SdfDiffuseScreenSize.xy) - 1u);
+    float z = _SdfDiffuseDepth.Load(int3(pixel, 0));
+    if (z == UNITY_RAW_FAR_CLIP_VALUE)
+        return (ContactHorizonTap)0;
+
+    // Reconstruct the texel that actually supplied the depth, especially for the closest tap.
+    float3 delta = ShortRangeAOViewPosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z) - position;
+    float distSq = dot(delta, delta);
+    ContactHorizonTap tap;
+    tap.cosine = clamp(dot(delta, view) * rsqrt(max(distSq, 1e-12f)), -1.0f, 1.0f);
+    float height = max(dot(delta, normal), 0.0f);
+    // Preserve the contact sphere falloff and the 0.18 mm coplanar fade.
+    tap.weight = 1.0f - smoothstep(0.04f, 1.0f, distSq * invRadius2);
+    tap.weight *= smoothstep(0.0f, 0.00018f, height);
+    tap.fade = smoothstep(0.19f, 0.435f, height * sqrt(invRadius2));
+    return tap;
+}
+
+float ContactHorizon(ContactHorizonTap taps[3], float low, float2 edgeUV,
+    float3 position, float3 normal, float invRadius2)
+{
+    float3 cosine = float3(taps[0].cosine, taps[1].cosine, taps[2].cosine);
+    float3 weight = float3(taps[0].weight, taps[1].weight, taps[2].weight);
+    float3 fade = float3(taps[0].fade, taps[1].fade, taps[2].fade);
+    // The outer test can only move a raised horizon back toward the tangent.
+    // Skip the read if every tap is below it, rejected by distance, or too low to fade.
+    [branch]
+    if (any((cosine > low) & (weight > 0.0f) & (fade > 0.0f)))
+    {
+        float support = ContactSupport(edgeUV, position, normal, invRadius2);
+        weight *= 1.0f - (1.0f - support) * 0.97f * fade;
+    }
+    float3 horizon = lerp(low, cosine, weight);
+    return max(low, max(horizon.x, max(horizon.y, horizon.z)));
+}
+#else
 void UpdateOccludedHorizonForStep(float2 SampleScreenPos, float3 ViewSpacePosition, float3 ViewVector,
     float2 ScreenPositionScale, float InvForegroundDistance, float LowHorizonCos, inout float HorizonCos)
 {
@@ -94,6 +160,7 @@ void UpdateOccludedHorizonForStep(float2 SampleScreenPos, float3 ViewSpacePositi
         saturate(pow(abs(SampleDelta.z) * InvForegroundDistance, ForegroundSampleRejectPower)));
     HorizonCos = max(HorizonCos, NewHorizonCos);
 }
+#endif
 
 float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
 {
@@ -107,10 +174,16 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
     float2 ScreenPos = (ScreenUV - 0.5f) / ScreenPositionScale;
     float3 ViewSpacePosition = ShortRangeAOViewPosition(ScreenUV, DeviceZ);
     float SceneDepth = ViewSpacePosition.z;
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+    bool ortho = abs(_SdfBentInverseProjection._m32) < 1e-6f;
+    float3 ViewVector = ortho ? float3(0, 0, -1) : -normalize(ViewSpacePosition);
+    float InvForegroundDistance = rcp(max(1e-10f, _SdfScreenContactRadius * _SdfScreenContactRadius));
+#else
     const float ForegroundSampleRejectDistanceFraction = .3f;
     float InvForegroundDistance = 1.0f / (SceneDepth * ForegroundSampleRejectDistanceFraction);
     float DistanceToCamera = length(ViewSpacePosition);
     float3 ViewVector = -ViewSpacePosition / DistanceToCamera;
+#endif
     float3 ViewNormal = mul((float3x3)_SdfBentWorldToView, WorldNormal) * float3(1, 1, -1);
 
     uint2 SvPosition = Pixel;
@@ -120,9 +193,25 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
     // Unity imports the STBN strip with its rows reversed relative to UE.
     uint3 TextureCoordinate = uint3(WrappedCoordinate.x, 8191u - (WrappedCoordinate.z * 128u + WrappedCoordinate.y), 0);
     float2 UniformRandom = _SdfBentBlueNoise.Load(TextureCoordinate, 0).xy;
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+    // Every 3x3 reconstruction footprint covers all nine angular and radial strata.
+    // Jitter within each stratum instead of letting neighboring cells choose the same slice.
+    uint2 cell = SvPosition / 2u;
+    uint2 strata = (cell * 5u + cell.yx * 3u) % 9u;
+    UniformRandom = (float2(strata) + 0.45f + UniformRandom * 0.10f) / 9.0f;
+    // Four paired slices share the same projected contact radius. Limit screen-space
+    // motion of the outermost tap when changing blue-noise frames at a silhouette.
+    const float EffectiveSliceCount = 4.0f;
+    const uint StepsPerSliceForAO = 3u;
+    float pixelSize = 2.0f * abs(_SdfBentInverseProjection._m11) * (ortho ? 1.0f : SceneDepth) * _SdfDiffuseScreenSize.w;
+    float pixelRadius = min(_SdfScreenContactRadius / max(pixelSize, 1e-7f), 0.095f * _SdfDiffuseScreenSize.y);
+    float2 MaxScreenFractionForAO = pixelRadius * _SdfDiffuseScreenSize.zw;
+    float openArc = 0.0f;
+#else
     const float EffectiveSliceCount = 2.0f;
     const float StepsPerSliceForAO = 3.0f;
     float2 MaxScreenFractionForAO = (ProbeSpacing * 2.0f) * _SdfDiffuseScreenSize.zw;
+#endif
     float Visibility = 0;
     float3 ViewBentNormal = 0;
 
@@ -140,12 +229,33 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
         float ProjectedNormalLength = length(ProjectedNormal);
         float CosNormal = (float)saturate(dot(ProjectedNormal, ViewVector) / ProjectedNormalLength);
         float NormalAngle = SignNorm * VividBentNormalAcosFast(CosNormal);
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+        // The open hemisphere integral varies with slice orientation at grazing angles.
+        openArc += ProjectedNormalLength * (CosNormal + NormalAngle * sin(NormalAngle));
+#endif
 
         float LowHorizonCos0 = cos(NormalAngle + .5f * PI);
         float LowHorizonCos1 = cos(NormalAngle - .5f * PI);
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+        ContactHorizonTap positive[StepsPerSliceForAO], negative[StepsPerSliceForAO];
+        [unroll]
+        for (uint tap = 0; tap < StepsPerSliceForAO; ++tap)
+        {
+            float StepBaseNoise = (SliceIndex + float(tap) * StepsPerSliceForAO) * 0.6180339887498948482f;
+            float StepNoise = frac(UniformRandom.y + StepBaseNoise);
+            float t = (float(tap) + 0.48f + 0.04f * StepNoise) / StepsPerSliceForAO;
+            float2 offset = 2.0f * (t * t * t * MaxScreenFractionForAO + _SdfDiffuseScreenSize.zw) * SliceDirection.xy;
+            positive[tap] = LoadContactTap(ScreenPos + offset, ScreenPositionScale, ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance);
+            negative[tap] = LoadContactTap(ScreenPos - offset, ScreenPositionScale, ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance);
+        }
+        float2 edge = 2.0f * MaxScreenFractionForAO * SliceDirection.xy * ScreenPositionScale;
+        float HorizonCos0 = ContactHorizon(positive, LowHorizonCos0, ScreenUV + edge,
+            ViewSpacePosition, ViewNormal, InvForegroundDistance);
+        float HorizonCos1 = ContactHorizon(negative, LowHorizonCos1, ScreenUV - edge,
+            ViewSpacePosition, ViewNormal, InvForegroundDistance);
+#else
         float HorizonCos0 = LowHorizonCos0;
         float HorizonCos1 = LowHorizonCos1;
-
         for (float StepIndex = 0; StepIndex < StepsPerSliceForAO; StepIndex++)
         {
             float StepBaseNoise = float(SliceIndex + StepIndex * StepsPerSliceForAO) * 0.6180339887498948482f;
@@ -162,6 +272,7 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
                 UpdateOccludedHorizonForStep(SampleScreenPos1, ViewSpacePosition, ViewVector,
                     ScreenPositionScale, InvForegroundDistance, LowHorizonCos1, HorizonCos1);
         }
+#endif
 
         float H0 = -VividBentNormalAcosFast(HorizonCos1);
         float H1 = VividBentNormalAcosFast(HorizonCos0);
@@ -176,7 +287,12 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal)
         Visibility += SliceVisibility;
     }
 
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+    Visibility = saturate(Visibility / max(openArc, 1e-4f));
+    Visibility = max(0.04f, lerp(Visibility, Visibility * Visibility, 0.75f));
+#else
     Visibility = max(Visibility / EffectiveSliceCount, 0.03f);
+#endif
     return mul(normalize(ViewBentNormal) * float3(1, 1, -1), (float3x3)_SdfBentWorldToView) * Visibility;
 }
 
@@ -196,7 +312,11 @@ void ScreenSpaceShortRangeAOCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 }
 
 [numthreads(8, 8, 1)]
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+void ScreenSpaceContactAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+#else
 void ScreenSpaceShortRangeAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+#endif
 {
     if (any(DispatchThreadId * 2u >= uint2(_SdfDiffuseScreenSize.xy)))
         return;

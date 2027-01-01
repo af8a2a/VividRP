@@ -1,0 +1,78 @@
+#pragma kernel TraceGeometryContactAO
+#pragma use_dxc
+#pragma require inlineraytracing
+#pragma only_renderers d3d11 xboxseries ps5
+
+#include "UnityRayQuery.cginc"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/GlobalIllumination/SdfScreenProbeCommon.hlsl"
+#include "Packages/com.vivid.render-pipelines/Shaders/Core/Private/GlobalIllumination/SdfShortRangeAOReconstruction.hlsl"
+
+RaytracingAccelerationStructure _ContactScene;
+RWTexture2D<uint> _SdfLumenBentNormalOutput;
+
+float ContactWeight(float3 origin, float3 direction, float radius)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.0001;
+    ray.TMax = radius;
+
+    // We need the nearest intersection for separation falloff, even behind a visible edge.
+    const uint flags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE;
+    UnityRayQuery<flags> query;
+    query.TraceRayInline(_ContactScene, flags, 0xff, ray);
+    while (query.Proceed()) {}
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        return 0.0;
+    float separation = saturate(query.CommittedRayT() / radius);
+    return 1.0 - smoothstep(0.0, 1.0, separation);
+}
+
+float3 TraceBentVisibility(uint2 cell, float3 position, float3 normal)
+{
+    float radius = _SdfNearOcclusion.x;
+    float3 origin = position + normal * min(0.00045, radius * 0.005);
+    float3 axis = abs(normal.y) < 0.95 ? float3(0,1,0) : float3(1,0,0);
+    float3 tangent = normalize(cross(axis, normal));
+    float3 bitangent = cross(normal, tangent);
+
+    // Stratified cosine hemisphere. Rotate the set in space and time for the existing
+    // per-camera bent-normal reconstruction. Subtract blocked directions from the
+    // analytic first moment, so an open hemisphere always retains its exact normal.
+    const uint count = 8;
+    uint hash = HashProbe(cell.x + 65537u * cell.y);
+    float2 rotation = frac(float2(hash & 65535u, hash >> 16u) / 65536.0
+        + float(_SdfDiffuseFrame & 255u) * float2(0.754877666, 0.569840291));
+    float occluded = 0.0;
+    float3 blocked = 0.0;
+    [loop]
+    for (uint i = 0; i < count; i++)
+    {
+        float r2 = (float(i) + rotation.x) / float(count);
+        float sn, cs;
+        sincos(2.0 * PI * frac(rotation.y + float(i) * 0.618033989), sn, cs);
+        float3 dir = normal * sqrt(1.0 - r2) + (tangent * cs + bitangent * sn) * sqrt(r2);
+        float weight = ContactWeight(origin, dir, radius);
+        occluded += weight;
+        blocked += weight * dir;
+    }
+    float visibility = saturate(1.0 - occluded / float(count));
+    float strength = saturate(_SdfNearOcclusion.y);
+    float3 moment = (2.0 / 3.0) * normal - strength * blocked / float(count);
+    float3 bent = normalize(moment + normal * max(0.0, 0.05 - dot(moment, normal)));
+    return bent * lerp(1.0, max(0.035, visibility * visibility), strength);
+}
+
+[numthreads(8, 8, 1)]
+void TraceGeometryContactAO(uint2 cell : SV_DispatchThreadID)
+{
+    if (any(cell * 2u >= uint2(_SdfDiffuseScreenSize.xy)))
+        return;
+    uint2 pixel = BentDownsampledReceiver(cell);
+    float3 position, normal;
+    float3 bent = float3(0, 1, 0);
+    if (LoadReceiver(pixel, position, normal))
+        bent = TraceBentVisibility(cell, position, normal);
+    _SdfLumenBentNormalOutput[cell] = PackScreenBentNormal(bent);
+}

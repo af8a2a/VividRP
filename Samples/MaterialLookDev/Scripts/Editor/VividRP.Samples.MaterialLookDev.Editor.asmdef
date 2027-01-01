@@ -1,0 +1,10 @@
+{
+    "name": "VividRP.Samples.MaterialLookDev.Editor",
+    "rootNamespace": "VividRP.Samples.MaterialLookDev.Editor",
+    "references": [
+        "VividRP.Samples.MaterialLookDev",
+        "VividRP.Runtime",
+        "Unity.RenderPipelines.Core.Runtime"
+    ],
+    "includePlatforms": ["Editor"]
+}

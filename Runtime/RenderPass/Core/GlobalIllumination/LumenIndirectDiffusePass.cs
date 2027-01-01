@@ -884,6 +884,7 @@ namespace VividRP.Runtime.RenderPass.Core
         private TextureHandle m_BentScalarNoise;
         private int m_LumenBentHalfKernel = -1;
         private int m_ScreenContactKernel = -1;
+        private Vector2Int m_ScreenContactPixelsPerGroup;
         private float m_ScreenContactRadius;
         private bool m_BentComposite, m_BentFlipY;
         private Matrix4x4 m_BentWorldToView, m_BentInverseProjection;
@@ -1319,7 +1320,12 @@ namespace VividRP.Runtime.RenderPass.Core
                 && HasKernel(m_NearOcclusionCompute, "ScreenSpaceShortRangeAOHalfCS"))
                 m_LumenBentHalfKernel = m_NearOcclusionCompute.FindKernel("ScreenSpaceShortRangeAOHalfCS");
             if (m_LumenBentHalfKernel >= 0 && HasKernel(m_NearOcclusionCompute, "ScreenSpaceContactAOHalfCS"))
+            {
                 m_ScreenContactKernel = m_NearOcclusionCompute.FindKernel("ScreenSpaceContactAOHalfCS");
+                m_NearOcclusionCompute.GetKernelThreadGroupSizes(m_ScreenContactKernel, out uint contactX, out uint contactY, out _);
+                // Each contact thread writes a half-resolution cell covering 2x2 screen pixels.
+                m_ScreenContactPixelsPerGroup = new Vector2Int((int)contactX * 2, (int)contactY * 2);
+            }
             m_ResolveKernel = m_GatherCompute.FindKernel("ResolveSdfDiffuseGI");
             if (HasKernel(m_GatherCompute, "ResolveSdfRestirOpenPBR"))
             {
@@ -2993,6 +2999,7 @@ namespace VividRP.Runtime.RenderPass.Core
             m_FarKernel = m_NearOcclusionKernel = m_BentSearchKernel = m_BentTemporalKernel = -1;
             m_LumenBentHalfKernel = -1;
             m_ScreenContactKernel = -1;
+            m_ScreenContactPixelsPerGroup = default;
             m_BentFurthestHzbKernel = m_LumenBentKernel = -1;
             m_OpenPbrResolveKernel = -1;
             m_PlacementKernel = m_FilterKernel = m_HitFilterKernel = -1;
@@ -4389,8 +4396,10 @@ namespace VividRP.Runtime.RenderPass.Core
             cmd.SetComputeTextureParam(shader, kernel, BentBlueNoiseId, m_BentBlueNoise);
             cmd.SetComputeTextureParam(shader, kernel, LumenBentNormalOutputId, m_LumenBentNormal.innerHandle);
             int groupSize = halfResolution ? GroupSize * 2 : GroupSize;
-            cmd.DispatchCompute(shader, kernel, CoreUtils.DivRoundUp(m_Width, groupSize),
-                CoreUtils.DivRoundUp(m_Height, groupSize), 1);
+            Vector2Int pixelsPerGroup = kernel == m_ScreenContactKernel
+                ? m_ScreenContactPixelsPerGroup : new Vector2Int(groupSize, groupSize);
+            cmd.DispatchCompute(shader, kernel, CoreUtils.DivRoundUp(m_Width, pixelsPerGroup.x),
+                CoreUtils.DivRoundUp(m_Height, pixelsPerGroup.y), 1);
         }
 
         private void RecordBentNormal(ComputeCommandBuffer cmd, int frame, bool geometryWritten, TextureHandle black)

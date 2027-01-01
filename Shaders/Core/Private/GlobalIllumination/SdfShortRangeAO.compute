@@ -251,8 +251,10 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, 
 #if defined(VIVID_SDF_SCREEN_CONTACT)
         ContactHorizonTap positive[StepsPerSliceForAO], negative[StepsPerSliceForAO];
         [unroll]
-        for (uint tap = 0; tap < StepsPerSliceForAO; ++tap)
+        for (uint step = 0; step < StepsPerSliceForAO; ++step)
         {
+            // Issue the two unconditional pairs before the optional near pair.
+            const uint tap = (step + 1u) % StepsPerSliceForAO;
             // A zero-weight slot leaves the tangent horizon unchanged.
             [branch]
             if (tap == 0u && skipInner)
@@ -331,17 +333,18 @@ void ScreenSpaceShortRangeAOCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 }
 
 #if defined(VIVID_SDF_SCREEN_CONTACT)
-// Two independent 8x4 tiles per group. Bit 0 requests the middle and far
+// Eight 8x4 tiles share a 16x16 group for depth locality. Each tile owns
+// two independent bits. Bit 0 requests the middle and far
 // horizons, bit 1 requests all three distances to protect nearby contacts.
 groupshared uint ContactOccluderMask;
 
-uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
+uint ClassifyContactTile(uint2 cell, uint tile, uint2 pixel, float z, float3 worldNormal)
 {
     // This shortcut assumes clip-to-view W depends on depth alone. Oblique
     // projections take the full search. The condition is uniform across the group.
     if (any(_SdfBentInverseProjection._m30_m31 != 0.0f))
         return 3u;
-    uint2 lane = cell & 7u;
+    uint2 lane = cell & uint2(15u, 15u);
     uint2 last = uint2(_SdfDiffuseScreenSize.xy) - 1u;
     float3 p = ShortRangeAOViewPosition((pixel + 0.5f) * _SdfDiffuseScreenSize.zw, z);
     bool ortho = abs(_SdfBentInverseProjection._m32) < 1e-6f;
@@ -411,26 +414,35 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
                 mask |= 2u;
         }
     }
-    uint shift = (lane.y >> 2u) * 2u;
-#if defined(UNITY_DEVICE_SUPPORTS_WAVE_32)
-    // On a pair of 32-lane waves the two 8x4 tiles are either both
-    // intact or both split. Use the group path for a split tile.
-    if (WaveGetLaneCount() == 32u && WaveActiveAllEqual(shift))
-        return WaveActiveBitOr(mask);
-#endif
+    uint shift = tile * 2u;
     if (all(lane == 0u))
         ContactOccluderMask = 0u;
     GroupMemoryBarrierWithGroupSync();
 
+#if defined(UNITY_DEVICE_SUPPORTS_WAVE_32)
+    if (WaveGetLaneCount() == 32u)
+    {
+        // Shift before voting so a wave spanning multiple tiles is valid too.
+        uint packed = WaveActiveBitOr(mask << shift);
+        if (WaveIsFirstLane() && packed != 0u)
+            InterlockedOr(ContactOccluderMask, packed);
+    }
+    else
+#endif
     if (mask != 0u)
         InterlockedOr(ContactOccluderMask, mask << shift);
     GroupMemoryBarrierWithGroupSync();
     return (ContactOccluderMask >> shift) & 3u;
 }
 
-[numthreads(8, 8, 1)]
-void ScreenSpaceContactAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+[numthreads(16, 16, 1)]
+void ScreenSpaceContactAOHalfCS(uint2 group : SV_GroupID, uint index : SV_GroupIndex)
 {
+    uint2 groupStart = group * uint2(16u, 16u);
+    // Keep 32 consecutive indices on one 8x4 footprint when scheduled together.
+    uint tile = index >> 5u;
+    uint2 origin = uint2(tile & 1u, tile >> 1u) * uint2(8u, 4u);
+    uint2 DispatchThreadId = groupStart + origin + uint2(index & 7u, (index >> 3u) & 3u);
     // BentDownsampledReceiver clamps padded lanes. They must participate in
     // the tile vote even when there is no output cell or valid surface.
     uint2 Pixel = BentDownsampledReceiver(DispatchThreadId);
@@ -444,7 +456,7 @@ void ScreenSpaceContactAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
     bool receiver = DeviceZ != UNITY_RAW_FAR_CLIP_VALUE && VividIsSurfaceSummaryGBufferABIValid(rt1.a)
         && IsSdfDiffuseReceiver(surfaceClass, exportHeader);
     float3 WorldNormal = receiver ? VividDecodeSurfaceSummaryNormal(rt1.xy) : 0.0f;
-    uint contactMask = ClassifyContactTile(DispatchThreadId, Pixel, receiver ? DeviceZ : 0.5f, WorldNormal);
+    uint contactMask = ClassifyContactTile(DispatchThreadId, tile, Pixel, receiver ? DeviceZ : 0.5f, WorldNormal);
     if (any(DispatchThreadId * 2u >= uint2(_SdfDiffuseScreenSize.xy)))
         return;
 

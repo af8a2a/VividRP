@@ -253,6 +253,16 @@ float3 SdfQuantizeR11G11B10F(float3 value, float dither)
     return (x <= 0.0f) ? 0.0f : ((x < 6.103515625e-5f) ? subQ : normQ);
 }
 
+bool IsSdfDiffuseReceiver(uint surfaceClass, uint exportHeader)
+{
+    bool isStylizedDiffuseGiReceiver = (surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_UNLIT)
+        && VividHasDeferredExportFlag(exportHeader, VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_SSR);
+    return surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_FAST_SLAB
+        || surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_DUAL_SLAB
+        || surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE
+        || isStylizedDiffuseGiReceiver;
+}
+
 bool LoadReceiverFromDepthWithRoughnessAndExport(uint2 pixel, float depth, out float3 position, out float3 normal,
     out float roughness, out float3 diffuseAlbedoRaw, out uint surfaceClass)
 {
@@ -269,12 +279,7 @@ bool LoadReceiverFromDepthWithRoughnessAndExport(uint2 pixel, float depth, out f
     float4 rt0 = _SdfDiffuseGBuffer0.Load(int3(pixel, 0));
     uint exportHeader = VividDecodeDeferredExportHeader(rt0.a);
     surfaceClass = VividGetDeferredExportClass(exportHeader);
-    bool isStylizedDiffuseGiReceiver = (surfaceClass == VIVID_DEFERRED_EXPORT_CLASS_UNLIT)
-        && VividHasDeferredExportFlag(exportHeader, VIVID_DEFERRED_EXPORT_FLAG_RECEIVE_SSR);
-    if (surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_FAST_SLAB
-        && surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_DUAL_SLAB
-        && surfaceClass != VIVID_DEFERRED_EXPORT_CLASS_OPENPBR_OPAQUE
-        && !isStylizedDiffuseGiReceiver)
+    if (!IsSdfDiffuseReceiver(surfaceClass, exportHeader))
         return false;
 
     float2 uv = (float2(pixel) + 0.5) * _SdfDiffuseScreenSize.zw;

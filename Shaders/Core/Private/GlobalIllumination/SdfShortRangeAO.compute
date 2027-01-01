@@ -5,6 +5,8 @@
 #pragma kernel ScreenSpaceShortRangeAOCS
 #pragma kernel ScreenSpaceShortRangeAOHalfCS VIVID_SDF_HALF_AO
 #pragma kernel ScreenSpaceContactAOHalfCS VIVID_SDF_HALF_AO VIVID_SDF_SCREEN_CONTACT
+#pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_32
+#pragma require wavebasic waveballot wavemath : UNITY_DEVICE_SUPPORTS_WAVE_32
 
 #include "SdfScreenProbeCommon.hlsl"
 #include "SdfShortRangeAOCommon.hlsl"
@@ -340,10 +342,6 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
     if (any(_SdfBentInverseProjection._m30_m31 != 0.0f))
         return 3u;
     uint2 lane = cell & 7u;
-    if (all(lane == 0u))
-        ContactOccluderMask = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
     uint2 last = uint2(_SdfDiffuseScreenSize.xy) - 1u;
     float3 p = ShortRangeAOViewPosition((pixel + 0.5f) * _SdfDiffuseScreenSize.zw, z);
     bool ortho = abs(_SdfBentInverseProjection._m32) < 1e-6f;
@@ -356,6 +354,25 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
     float phi = float((cell.x * 13u + cell.y * 8u) & 31u) * (PI / 32.0f);
     float2 direction = float2(cos(phi), sin(phi));
 
+    const float3 fractions = float3(0.577f, 0.125f, 0.00463f);
+    float3 steps = 1.0f + radius * fractions;
+    // Request the six independent depths before building the plane and its
+    // tolerances. Use the clamped displacements again when the loads return.
+    int2 displacements[3][2];
+    float depths[3][2];
+    [unroll]
+    for (uint scale = 0u; scale < 3u; ++scale)
+    {
+        int2 offset = int2(round(direction * steps[scale]));
+        [unroll]
+        for (uint side = 0u; side < 2u; ++side)
+        {
+            int2 coord = clamp(int2(pixel) + (side == 0u ? -offset : offset), 0, int2(last));
+            displacements[scale][side] = coord - int2(pixel);
+            depths[scale][side] = _SdfDiffuseDepth.Load(int3(coord, 0));
+        }
+    }
+
     // Transform the receiver's tangent plane once. At a probe the signed
     // height is h / w, so the tests need no per-probe perspective divide.
     float4 plane = mul(float4(normal.xy, -normal.z, -dot(normal, p)), _SdfBentInverseProjection);
@@ -367,8 +384,6 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
     // the same slope spans more world units as the receiver gets farther away.
     // Keep the old sensitivity at grazing angles; cap the nearest threshold
     // close to the 0.18 mm coplanar fade. The horizon weights are unchanged.
-    const float3 fractions = float3(0.577f, 0.125f, 0.00463f);
-    float3 steps = 1.0f + radius * fractions;
     float3 floorHeight = min(float3(0.007f, 0.00215f, 0.00015f), _SdfScreenContactRadius * 0.0625f);
     float3 limit = min(float3(0.010f, 0.0036f, 0.00022f), _SdfScreenContactRadius * 0.09f);
     float3 slopeBias = steps * pixelSize * float3(0.50f, 0.65f, 0.40f);
@@ -382,13 +397,11 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
     [unroll]
     for (uint scale = 0u; scale < 3u; ++scale)
     {
-        int2 offset = int2(round(direction * steps[scale]));
         [unroll]
-        for (int signTap = -1; signTap <= 1; signTap += 2)
+        for (uint side = 0u; side < 2u; ++side)
         {
-            int2 coord = clamp(int2(pixel) + signTap * offset, 0, int2(last));
-            float tapZ = _SdfDiffuseDepth.Load(int3(coord, 0));
-            float h = dot(float2(coord - int2(pixel)), slope) + (tapZ - z) * plane.z;
+            float tapZ = depths[scale][side];
+            float h = dot(float2(displacements[scale][side]), slope) + (tapZ - z) * plane.z;
             float w = tapZ * _SdfBentInverseProjection._m32 + _SdfBentInverseProjection._m33;
             if (h > minHeights[scale] * w && h < _SdfScreenContactRadius * w)
                 mask |= scale == 2u ? 2u : 1u;
@@ -399,6 +412,16 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
         }
     }
     uint shift = (lane.y >> 2u) * 2u;
+#if defined(UNITY_DEVICE_SUPPORTS_WAVE_32)
+    // On a pair of 32-lane waves the two 8x4 tiles are either both
+    // intact or both split. Use the group path for a split tile.
+    if (WaveGetLaneCount() == 32u && WaveActiveAllEqual(shift))
+        return WaveActiveBitOr(mask);
+#endif
+    if (all(lane == 0u))
+        ContactOccluderMask = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
     if (mask != 0u)
         InterlockedOr(ContactOccluderMask, mask << shift);
     GroupMemoryBarrierWithGroupSync();
@@ -409,11 +432,18 @@ uint ClassifyContactTile(uint2 cell, uint2 pixel, float z, float3 worldNormal)
 void ScreenSpaceContactAOHalfCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 {
     // BentDownsampledReceiver clamps padded lanes. They must participate in
-    // both group barriers even when there is no output cell or valid surface.
+    // the tile vote even when there is no output cell or valid surface.
     uint2 Pixel = BentDownsampledReceiver(DispatchThreadId);
-    float3 Position, WorldNormal;
-    float DeviceZ, Roughness;
-    bool receiver = LoadReceiverWithDepthAndRoughness(Pixel, DeviceZ, Position, WorldNormal, Roughness);
+    // Fetch the receiver inputs together. Serial early-outs otherwise put
+    // the two GBuffer reads on the critical path after the depth test.
+    float DeviceZ = _SdfDiffuseDepth.Load(int3(Pixel, 0));
+    float4 rt1 = _SdfDiffuseGBuffer1.Load(int3(Pixel, 0));
+    float4 rt0 = _SdfDiffuseGBuffer0.Load(int3(Pixel, 0));
+    uint exportHeader = VividDecodeDeferredExportHeader(rt0.a);
+    uint surfaceClass = VividGetDeferredExportClass(exportHeader);
+    bool receiver = DeviceZ != UNITY_RAW_FAR_CLIP_VALUE && VividIsSurfaceSummaryGBufferABIValid(rt1.a)
+        && IsSdfDiffuseReceiver(surfaceClass, exportHeader);
+    float3 WorldNormal = receiver ? VividDecodeSurfaceSummaryNormal(rt1.xy) : 0.0f;
     uint contactMask = ClassifyContactTile(DispatchThreadId, Pixel, receiver ? DeviceZ : 0.5f, WorldNormal);
     if (any(DispatchThreadId * 2u >= uint2(_SdfDiffuseScreenSize.xy)))
         return;

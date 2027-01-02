@@ -76,10 +76,26 @@ float3x3 BuildRotationMatrix(float3 FromDirection, float3 ToDirection)
 }
 
 #if defined(VIVID_SDF_SCREEN_CONTACT)
+// For the sparse matrix selected at the call site, only one of the first
+// two columns contributes to each row. Schedule those products independently
+// of sampled Z. Keep the depth column and the final translation separate.
+float3 ContactSamplePosition(float2 uv, float z, bool sparseProjection)
+{
+    if (!sparseProjection)
+        return ShortRangeAOViewPosition(uv, z);
+
+    float2 clip = ComputeClipSpacePosition(uv, z).xy;
+    float2 xy = clip * _SdfBentInverseProjection._m00_m11;
+    float2 zw = clip.x * _SdfBentInverseProjection._m20_m30;
+    float4 p = mad(_SdfBentInverseProjection._m02_m12_m22_m32, z, float4(xy, zw));
+    p += _SdfBentInverseProjection._m03_m13_m23_m33;
+    return (p.xyz / p.w) * float3(1, 1, -1);
+}
+
 // At most one extra depth check per direction. A blocker that continues above
 // the tangent plane here can cast a full shadow. Outside the frame keep the
 // original horizon rather than assuming the blocker ends at the screen edge.
-float ContactSupport(float2 uv, float3 position, float3 normal, float invRadius2)
+float ContactSupport(float2 uv, float3 position, float3 normal, float invRadius2, bool sparseProjection)
 {
     if (any(uv <= 0.0f) || any(uv >= 1.0f))
         return 1.0f;
@@ -87,7 +103,7 @@ float ContactSupport(float2 uv, float3 position, float3 normal, float invRadius2
     float z = _SdfDiffuseDepth.Load(int3(pixel, 0));
     if (z == UNITY_RAW_FAR_CLIP_VALUE)
         return 1.0f;
-    float3 p = ShortRangeAOViewPosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z);
+    float3 p = ContactSamplePosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z, sparseProjection);
     return smoothstep(0.19f, 0.56f, dot(p - position, normal) * sqrt(invRadius2));
 }
 
@@ -109,18 +125,43 @@ struct ContactHorizonTap
     float fade;
 };
 
-ContactHorizonTap LoadContactTap(float2 screenPos, float2 screenScale, float3 position, float3 view, float3 normal, float invRadius2)
+static const uint ContactStepCount = 3u;
+
+float2 ContactTapOffset(float slice, uint tap, float jitter, float2 radius, float2 direction)
+{
+    float baseNoise = (slice + float(tap) * ContactStepCount) * 0.6180339887498948482f;
+    float t = (float(tap) + 0.48f + 0.04f * frac(jitter + baseNoise)) / ContactStepCount;
+    return 2.0f * (t * t * t * radius + _SdfDiffuseScreenSize.zw) * direction;
+}
+
+struct ContactDepth
+{
+    uint2 pixel;
+    float z;
+    bool inside;
+};
+
+ContactDepth LoadContactDepth(float2 screenPos, float2 screenScale)
 {
     // Keep the depth read coherent near screen edges. Out-of-frame and sky taps
     // use a finite reconstruction depth and contribute zero weight.
     float2 uv = screenPos * screenScale + 0.5f;
     uint2 pixel = uint2(clamp(uv * _SdfDiffuseScreenSize.xy, 0.0f, _SdfDiffuseScreenSize.xy - 1.0f));
-    float z = _SdfDiffuseDepth.Load(int3(pixel, 0));
-    bool valid = all(abs(screenPos) < 1.0f) && z != UNITY_RAW_FAR_CLIP_VALUE;
-    z = valid ? z : 0.5f;
+    ContactDepth depth;
+    depth.pixel = pixel;
+    depth.z = _SdfDiffuseDepth.Load(int3(pixel, 0));
+    depth.inside = all(abs(screenPos) < 1.0f);
+    return depth;
+}
+
+ContactHorizonTap EvaluateContactTap(ContactDepth depth, float3 position, float3 view, float3 normal, float invRadius2, bool sparseProjection)
+{
+    uint2 pixel = depth.pixel;
+    bool valid = depth.inside && depth.z != UNITY_RAW_FAR_CLIP_VALUE;
+    float z = valid ? depth.z : 0.5f;
 
     // Reconstruct the texel that actually supplied the depth, especially for the closest tap.
-    float3 delta = ShortRangeAOViewPosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z) - position;
+    float3 delta = ContactSamplePosition((float2(pixel) + 0.5f) * _SdfDiffuseScreenSize.zw, z, sparseProjection) - position;
     float distSq = dot(delta, delta);
     ContactHorizonTap tap;
     tap.cosine = clamp(dot(delta, view) * rsqrt(max(distSq, 1e-12f)), -1.0f, 1.0f);
@@ -134,7 +175,7 @@ ContactHorizonTap LoadContactTap(float2 screenPos, float2 screenScale, float3 po
 }
 
 float ContactHorizon(ContactHorizonTap taps[3], float low, float2 edgeUV,
-    float3 position, float3 normal, float invRadius2)
+    float3 position, float3 normal, float invRadius2, bool sparseProjection)
 {
     float3 cosine = float3(taps[0].cosine, taps[1].cosine, taps[2].cosine);
     float3 weight = float3(taps[0].weight, taps[1].weight, taps[2].weight);
@@ -144,7 +185,7 @@ float ContactHorizon(ContactHorizonTap taps[3], float low, float2 edgeUV,
     [branch]
     if (any((cosine - low) * weight * fade > 0.0f))
     {
-        float support = ContactSupport(edgeUV, position, normal, invRadius2);
+        float support = ContactSupport(edgeUV, position, normal, invRadius2, sparseProjection);
         weight *= 1.0f - (1.0f - support) * 0.97f * fade;
     }
     float3 horizon = lerp(low, cosine, weight);
@@ -175,7 +216,7 @@ void UpdateOccludedHorizonForStep(float2 SampleScreenPos, float3 ViewSpacePositi
 }
 #endif
 
-float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, bool skipInner = false)
+float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, bool skipInner = false, bool sparseProjection = false)
 {
     const float2 ScreenUV = (Pixel + 0.5f) * _SdfDiffuseScreenSize.zw;
     // SliceDirection is expressed in view space. Undo both the render-target
@@ -215,7 +256,6 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, 
     // Four paired slices share the same projected contact radius. Limit screen-space
     // motion of the outermost tap when changing blue-noise frames at a silhouette.
     const float EffectiveSliceCount = 4.0f;
-    const uint StepsPerSliceForAO = 3u;
     float pixelRadius = ContactPixelRadius(ContactPixelSize(SceneDepth, ortho));
     float2 MaxScreenFractionForAO = pixelRadius * _SdfDiffuseScreenSize.zw;
     float openArc = 0.0f;
@@ -234,6 +274,20 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, 
         float CosPhi = cos(Phi);
         float SinPhi = sin(Phi);
         float3 SliceDirection = float3(CosPhi, SinPhi, 0);
+#if defined(VIVID_SDF_SCREEN_CONTACT)
+        // Every active tile needs the middle and far samples. Issue both
+        // directions before projecting the normal, without speculating on
+        // the optional inner pair or changing the integration order.
+        ContactDepth plus[ContactStepCount - 1u], minus[ContactStepCount - 1u];
+        [unroll]
+        for (uint k = 0u; k < ContactStepCount - 1u; ++k)
+        {
+            const uint tap = k + 1u;
+            float2 offset = ContactTapOffset(SliceIndex, tap, UniformRandom.y, MaxScreenFractionForAO, SliceDirection.xy);
+            plus[k] = LoadContactDepth(ScreenPos + offset, ScreenPositionScale);
+            minus[k] = LoadContactDepth(ScreenPos - offset, ScreenPositionScale);
+        }
+#endif
         float3 OrthogonalSliceDirection = SliceDirection - (dot(SliceDirection, ViewVector) * ViewVector);
         float3 AxisVector = normalize(cross(OrthogonalSliceDirection, ViewVector));
         float3 ProjectedNormal = ViewNormal - AxisVector * dot(ViewNormal, AxisVector);
@@ -249,31 +303,28 @@ float3 CalculateAOHorizonSearch(uint2 Pixel, float DeviceZ, float3 WorldNormal, 
         float LowHorizonCos0 = cos(NormalAngle + .5f * PI);
         float LowHorizonCos1 = cos(NormalAngle - .5f * PI);
 #if defined(VIVID_SDF_SCREEN_CONTACT)
-        ContactHorizonTap positive[StepsPerSliceForAO], negative[StepsPerSliceForAO];
+        ContactHorizonTap positive[ContactStepCount], negative[ContactStepCount];
         [unroll]
-        for (uint step = 0; step < StepsPerSliceForAO; ++step)
+        for (uint k = 0u; k < ContactStepCount - 1u; ++k)
         {
-            // Issue the two unconditional pairs before the optional near pair.
-            const uint tap = (step + 1u) % StepsPerSliceForAO;
-            // A zero-weight slot leaves the tangent horizon unchanged.
-            [branch]
-            if (tap == 0u && skipInner)
-            {
-                positive[tap] = negative[tap] = (ContactHorizonTap)0;
-                continue;
-            }
-            float StepBaseNoise = (SliceIndex + float(tap) * StepsPerSliceForAO) * 0.6180339887498948482f;
-            float StepNoise = frac(UniformRandom.y + StepBaseNoise);
-            float t = (float(tap) + 0.48f + 0.04f * StepNoise) / StepsPerSliceForAO;
-            float2 offset = 2.0f * (t * t * t * MaxScreenFractionForAO + _SdfDiffuseScreenSize.zw) * SliceDirection.xy;
-            positive[tap] = LoadContactTap(ScreenPos + offset, ScreenPositionScale, ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance);
-            negative[tap] = LoadContactTap(ScreenPos - offset, ScreenPositionScale, ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance);
+            positive[k + 1u] = EvaluateContactTap(plus[k], ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance, sparseProjection);
+            negative[k + 1u] = EvaluateContactTap(minus[k], ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance, sparseProjection);
+        }
+        positive[0] = negative[0] = (ContactHorizonTap)0;
+        [branch]
+        if (!skipInner)
+        {
+            float2 offset = ContactTapOffset(SliceIndex, 0u, UniformRandom.y, MaxScreenFractionForAO, SliceDirection.xy);
+            ContactDepth a = LoadContactDepth(ScreenPos + offset, ScreenPositionScale);
+            ContactDepth b = LoadContactDepth(ScreenPos - offset, ScreenPositionScale);
+            positive[0] = EvaluateContactTap(a, ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance, sparseProjection);
+            negative[0] = EvaluateContactTap(b, ViewSpacePosition, ViewVector, ViewNormal, InvForegroundDistance, sparseProjection);
         }
         float2 edge = 2.0f * MaxScreenFractionForAO * SliceDirection.xy * ScreenPositionScale;
         float HorizonCos0 = ContactHorizon(positive, LowHorizonCos0, ScreenUV + edge,
-            ViewSpacePosition, ViewNormal, InvForegroundDistance);
+            ViewSpacePosition, ViewNormal, InvForegroundDistance, sparseProjection);
         float HorizonCos1 = ContactHorizon(negative, LowHorizonCos1, ScreenUV - edge,
-            ViewSpacePosition, ViewNormal, InvForegroundDistance);
+            ViewSpacePosition, ViewNormal, InvForegroundDistance, sparseProjection);
 #else
         float HorizonCos0 = LowHorizonCos0;
         float HorizonCos1 = LowHorizonCos1;
@@ -490,7 +541,15 @@ void ScreenSpaceContactAOHalfCS(uint2 group : SV_GroupID, uint index : SV_GroupI
         BentNormal = WorldNormal;
         [branch]
         if (contactMask != 0u)
-            BentNormal = CalculateAOHorizonSearch(Pixel, DeviceZ, WorldNormal, contactMask == 1u);
+        {
+            // Select once per search. Skewed matrices retain the full transform.
+            bool sparseProjection = all(_SdfBentInverseProjection._m01_m10_m21_m31 == 0.0f);
+            [branch]
+            if (sparseProjection)
+                BentNormal = CalculateAOHorizonSearch(Pixel, DeviceZ, WorldNormal, contactMask == 1u, true);
+            else
+                BentNormal = CalculateAOHorizonSearch(Pixel, DeviceZ, WorldNormal, contactMask == 1u);
+        }
     }
     _SdfLumenBentNormalOutput[DispatchThreadId] = PackScreenBentNormal(BentNormal);
 }

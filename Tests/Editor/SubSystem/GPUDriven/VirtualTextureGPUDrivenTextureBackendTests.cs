@@ -322,6 +322,228 @@ namespace VividRP.Editor.Tests
             Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, sourceCoord), Is.Zero);
         }
 
+        [Test]
+        public void TerrainRVTDecalUpload_AcquireRetireAndReleaseCycles_AllocateZeroBytesAfterWarmup()
+        {
+            var desc = new VirtualTextureSpaceDesc(
+                "TerrainRVTDecalZeroAlloc",
+                pageSize: 128,
+                borderSize: 4,
+                virtualPageCountX: 32,
+                virtualPageCountY: 32,
+                mipCount: 6,
+                cachePageCount: 8,
+                graphicsFormat: GraphicsFormat.R8G8B8A8_UNorm,
+                maxUploadsPerFrame: 4,
+                feedbackCapacity: 32);
+            int spaceId = VirtualTextureSystem.RegisterAddressSpace(
+                desc,
+                VTProceduralPageProducer.Instance);
+            var sourceCoordA = new VirtualTexturePageCoord(1, 1, 0);
+            var sourceCoordB = new VirtualTexturePageCoord(2, 1, 0);
+            Assert.That(
+                VirtualTextureSystem.TryMakePageResident(
+                    spaceId,
+                    sourceCoordA,
+                    locked: false,
+                    frameIndex: 1),
+                Is.True);
+            Assert.That(
+                VirtualTextureSystem.TryMakePageResident(
+                    spaceId,
+                    sourceCoordB,
+                    locked: false,
+                    frameIndex: 1),
+                Is.True);
+            Assert.That(VirtualTextureSystem.RefreshPageTableBufferImmediatelyForTesting(spaceId), Is.True);
+
+            TerrainRuntimeVirtualTextureClipmap.Level level = CreateTerrainRVTLevel();
+            try
+            {
+                var dependencies = new List<VirtualTexturePageCoord> { sourceCoordA, sourceCoordB };
+                level.SetPageDecalData(
+                    cellIndex: 0,
+                    startIndex: 0,
+                    count: 2,
+                    dependencies: dependencies);
+                Assert.That(level.TryApproveAndQueue(spaceId, frameIndex: 2, cellIndex: 0), Is.True);
+                Assert.That(VirtualTextureSystem.TryGetPendingRequests(spaceId, out var pending), Is.True);
+                VTRequest baseRequest = pending.Single(request =>
+                    request.PageCoord.Equals(new VirtualTexturePageCoord(11, 13, 0)));
+
+                var requestA = new VTRequest(
+                    baseRequest.SpaceId,
+                    baseRequest.PageCoord,
+                    physicalPageId: 3,
+                    generation: 10,
+                    baseRequest.Priority,
+                    baseRequest.RequestFrame,
+                    baseRequest.CameraPriority,
+                    baseRequest.IsActiveView);
+                var requestB = new VTRequest(
+                    baseRequest.SpaceId,
+                    baseRequest.PageCoord,
+                    physicalPageId: 4,
+                    generation: 11,
+                    baseRequest.Priority,
+                    baseRequest.RequestFrame,
+                    baseRequest.CameraPriority,
+                    baseRequest.IsActiveView);
+                var liveWithRequestA = new List<VTRequest> { requestA };
+                var emptyLiveRequests = new List<VTRequest>();
+
+                // Warm up dictionary, scratch sets/lists, pin pool, and page-pin map.
+                for (int warmup = 0; warmup < 4; warmup++)
+                {
+                    Assert.That(
+                        level.GetPageUploadStatus(spaceId, requestA),
+                        Is.EqualTo(VTPageRequestStatus.Available));
+                    Assert.That(
+                        level.GetPageUploadStatus(spaceId, requestB),
+                        Is.EqualTo(VTPageRequestStatus.Available));
+                    level.RetirePageUploadDependencies(liveWithRequestA);
+                    level.RetirePageUploadDependencies(emptyLiveRequests);
+
+                    Assert.That(
+                        level.GetPageUploadStatus(spaceId, requestA),
+                        Is.EqualTo(VTPageRequestStatus.Available));
+                    level.ReleasePageUploadDependencies(requestA);
+                }
+
+                bool allAvailable = true;
+                long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int iteration = 0; iteration < 16; iteration++)
+                {
+                    if (level.GetPageUploadStatus(spaceId, requestA) != VTPageRequestStatus.Available)
+                        allAvailable = false;
+                    if (level.GetPageUploadStatus(spaceId, requestB) != VTPageRequestStatus.Available)
+                        allAvailable = false;
+                    level.RetirePageUploadDependencies(liveWithRequestA);
+                    level.RetirePageUploadDependencies(emptyLiveRequests);
+
+                    if (level.GetPageUploadStatus(spaceId, requestA) != VTPageRequestStatus.Available)
+                        allAvailable = false;
+                    level.ReleasePageUploadDependencies(requestA);
+                }
+                long allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+                Assert.That(allAvailable, Is.True);
+                Assert.That(allocatedBytes, Is.Zero);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, sourceCoordA), Is.Zero);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, sourceCoordB), Is.Zero);
+                Assert.That(level.PooledPinListCountForTesting, Is.GreaterThanOrEqualTo(2));
+            }
+            finally
+            {
+                level.Dispose();
+            }
+        }
+
+        [Test]
+        public void TerrainRVTDecalUpload_PartialPinFailureAndCancel_ReleasesPinsAndReusesPooledLists()
+        {
+            var desc = new VirtualTextureSpaceDesc(
+                "TerrainRVTDecalPartialPinFailure",
+                pageSize: 128,
+                borderSize: 4,
+                virtualPageCountX: 32,
+                virtualPageCountY: 32,
+                mipCount: 6,
+                cachePageCount: 8,
+                graphicsFormat: GraphicsFormat.R8G8B8A8_UNorm,
+                maxUploadsPerFrame: 4,
+                feedbackCapacity: 32);
+            int spaceId = VirtualTextureSystem.RegisterAddressSpace(
+                desc,
+                VTProceduralPageProducer.Instance);
+            var residentCoord = new VirtualTexturePageCoord(1, 1, 0);
+            var missingCoord = new VirtualTexturePageCoord(2, 1, 0);
+            Assert.That(
+                VirtualTextureSystem.TryMakePageResident(
+                    spaceId,
+                    residentCoord,
+                    locked: false,
+                    frameIndex: 1),
+                Is.True);
+            Assert.That(VirtualTextureSystem.RefreshPageTableBufferImmediatelyForTesting(spaceId), Is.True);
+
+            TerrainRuntimeVirtualTextureClipmap.Level level = CreateTerrainRVTLevel();
+            try
+            {
+                var dependencies = new List<VirtualTexturePageCoord> { residentCoord, missingCoord };
+                level.SetPageDecalData(
+                    cellIndex: 0,
+                    startIndex: 0,
+                    count: 2,
+                    dependencies: dependencies);
+                Assert.That(level.TryApproveAndQueue(spaceId, frameIndex: 2, cellIndex: 0), Is.True);
+                Assert.That(VirtualTextureSystem.TryGetPendingRequests(spaceId, out var pending), Is.True);
+                VTRequest baseRequest = pending.Single(request =>
+                    request.PageCoord.Equals(new VirtualTexturePageCoord(11, 13, 0)));
+                var physicalTargetRequest = new VTRequest(
+                    baseRequest.SpaceId,
+                    baseRequest.PageCoord,
+                    physicalPageId: 5,
+                    generation: 12,
+                    baseRequest.Priority,
+                    baseRequest.RequestFrame,
+                    baseRequest.CameraPriority,
+                    baseRequest.IsActiveView);
+
+                // First dependency pins successfully; second dependency is not resident, forcing rollback.
+                Assert.That(
+                    level.TryAcquireUploadPinsForTesting(spaceId, physicalTargetRequest, dependencies),
+                    Is.False);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, residentCoord), Is.Zero);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, missingCoord), Is.Zero);
+                Assert.That(
+                    VirtualTextureSystem.TryGetPageTableEntry(spaceId, residentCoord, out var unlockedEntry),
+                    Is.True);
+                Assert.That(unlockedEntry.Locked, Is.False);
+                Assert.That(level.PooledPinListCountForTesting, Is.EqualTo(1));
+
+                // Make the second dependency resident; next upload should reuse the pooled list.
+                Assert.That(
+                    VirtualTextureSystem.TryMakePageResident(
+                        spaceId,
+                        missingCoord,
+                        locked: false,
+                        frameIndex: 3),
+                    Is.True);
+                Assert.That(VirtualTextureSystem.RefreshPageTableBufferImmediatelyForTesting(spaceId), Is.True);
+
+                Assert.That(
+                    level.GetPageUploadStatus(spaceId, physicalTargetRequest),
+                    Is.EqualTo(VTPageRequestStatus.Available));
+                Assert.That(level.PooledPinListCountForTesting, Is.Zero);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, residentCoord), Is.EqualTo(1));
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, missingCoord), Is.EqualTo(1));
+
+                // Cancelling the upload releases all pins and returns the list to the pool.
+                level.CancelPageUpload(physicalTargetRequest);
+                Assert.That(level.IsPageApproved(baseRequest.PageCoord), Is.False);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, residentCoord), Is.Zero);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, missingCoord), Is.Zero);
+                Assert.That(level.PooledPinListCountForTesting, Is.EqualTo(1));
+
+                // Re-approving and preparing the next upload reuses the pooled list again.
+                Assert.That(level.TryApproveAndQueue(spaceId, frameIndex: 4, cellIndex: 0), Is.True);
+                Assert.That(
+                    level.GetPageUploadStatus(spaceId, physicalTargetRequest),
+                    Is.EqualTo(VTPageRequestStatus.Available));
+                Assert.That(level.PooledPinListCountForTesting, Is.Zero);
+
+                level.ReleasePageUploadDependencies(physicalTargetRequest);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, residentCoord), Is.Zero);
+                Assert.That(VirtualTextureSystem.GetPagePinCountForTesting(spaceId, missingCoord), Is.Zero);
+                Assert.That(level.PooledPinListCountForTesting, Is.EqualTo(1));
+            }
+            finally
+            {
+                level.Dispose();
+            }
+        }
+
         [TestCase(GPUDrivenVirtualTexturePhysicalPoolQuality.Low, 256, 4, true)]
         [TestCase(GPUDrivenVirtualTexturePhysicalPoolQuality.Medium, 512, 4, true)]
         [TestCase(GPUDrivenVirtualTexturePhysicalPoolQuality.High, 1024, 8, true)]

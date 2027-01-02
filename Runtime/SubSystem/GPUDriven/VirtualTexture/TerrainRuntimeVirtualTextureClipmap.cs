@@ -125,7 +125,23 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             private readonly int[] m_PageDecalCounts = new int[PagesPerLevel];
             private readonly List<VirtualTexturePageCoord>[] m_PageSourceDependencies =
                 new List<VirtualTexturePageCoord>[PagesPerLevel];
-            private readonly Dictionary<long, List<VTPagePinLease>> m_UploadPinLeases = new();
+            private readonly struct PagePinRef
+            {
+                internal PagePinRef(int spaceId, in VirtualTexturePageCoord coord)
+                {
+                    SpaceId = spaceId;
+                    Coord = coord;
+                }
+
+                internal int SpaceId { get; }
+
+                internal VirtualTexturePageCoord Coord { get; }
+            }
+
+            private readonly Dictionary<long, List<PagePinRef>> m_UploadPinLeases = new();
+            private readonly HashSet<long> m_LiveRuntimeRequestsScratch = new();
+            private readonly List<long> m_RetiredRequestsScratch = new();
+            private readonly Stack<List<PagePinRef>> m_PinListPool = new();
             private bool m_WindowInitialized;
 
             internal Level(
@@ -156,6 +172,23 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
             internal Vector2Int TotalPageCount { get; }
 
             internal Vector2Int WindowPageOrigin { get; private set; }
+
+            internal int PooledPinListCountForTesting => m_PinListPool.Count;
+
+            internal bool TryAcquireUploadPinsForTesting(
+                int spaceId,
+                in VTRequest request,
+                List<VirtualTexturePageCoord> dependencies)
+            {
+                if (request.PhysicalPageId < 0 || dependencies == null || dependencies.Count == 0)
+                    return false;
+
+                long uploadKey = GetUploadKey(request);
+                if (m_UploadPinLeases.ContainsKey(uploadKey))
+                    return true;
+
+                return TryAcquireUploadPins(spaceId, uploadKey, dependencies);
+            }
 
             internal Vector2Int ResolveLogicalPageForTesting(int ringX, int ringY)
             {
@@ -238,25 +271,9 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 if (dependencies.Count == 0 || !hasPhysicalUploadIdentity)
                     return VTPageRequestStatus.Available;
 
-                var leases = new List<VTPagePinLease>(dependencies.Count);
-                for (int dependencyIndex = 0; dependencyIndex < dependencies.Count; dependencyIndex++)
-                {
-                    if (VirtualTextureSystem.TryAcquirePagePinLease(
-                            spaceId,
-                            dependencies[dependencyIndex],
-                            out VTPagePinLease lease))
-                    {
-                        leases.Add(lease);
-                        continue;
-                    }
-
-                    for (int leaseIndex = 0; leaseIndex < leases.Count; leaseIndex++)
-                        leases[leaseIndex].Dispose();
-                    return VTPageRequestStatus.Pending;
-                }
-
-                m_UploadPinLeases.Add(uploadKey, leases);
-                return VTPageRequestStatus.Available;
+                return TryAcquireUploadPins(spaceId, uploadKey, dependencies)
+                    ? VTPageRequestStatus.Available
+                    : VTPageRequestStatus.Pending;
             }
 
             internal void ReleasePageUploadDependencies(in VTRequest request)
@@ -264,11 +281,10 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 if (request.PhysicalPageId < 0)
                     return;
 
-                if (!m_UploadPinLeases.Remove(GetUploadKey(request), out List<VTPagePinLease> leases))
+                if (!m_UploadPinLeases.Remove(GetUploadKey(request), out List<PagePinRef> pins))
                     return;
 
-                for (int leaseIndex = 0; leaseIndex < leases.Count; leaseIndex++)
-                    leases[leaseIndex].Dispose();
+                ReleasePinsAndReturnList(pins);
             }
 
             internal void CancelPageUpload(in VTRequest request)
@@ -286,31 +302,38 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
                 if (m_UploadPinLeases.Count == 0)
                     return;
 
-                var liveRuntimeRequests = new HashSet<long>();
-                if (liveRequests != null)
+                m_LiveRuntimeRequestsScratch.Clear();
+                m_RetiredRequestsScratch.Clear();
+                try
                 {
-                    for (int requestIndex = 0; requestIndex < liveRequests.Count; requestIndex++)
+                    if (liveRequests != null)
                     {
-                        VTRequest request = liveRequests[requestIndex];
-                        if (request.PhysicalPageId >= 0
-                            && TryGetCellIndex(request.PageCoord.X, request.PageCoord.Y, out _))
-                            liveRuntimeRequests.Add(GetUploadKey(request));
+                        for (int requestIndex = 0; requestIndex < liveRequests.Count; requestIndex++)
+                        {
+                            VTRequest request = liveRequests[requestIndex];
+                            if (request.PhysicalPageId >= 0
+                                && TryGetCellIndex(request.PageCoord.X, request.PageCoord.Y, out _))
+                                m_LiveRuntimeRequestsScratch.Add(GetUploadKey(request));
+                        }
+                    }
+
+                    foreach (KeyValuePair<long, List<PagePinRef>> pair in m_UploadPinLeases)
+                    {
+                        if (!m_LiveRuntimeRequestsScratch.Contains(pair.Key))
+                            m_RetiredRequestsScratch.Add(pair.Key);
+                    }
+
+                    for (int retiredIndex = 0; retiredIndex < m_RetiredRequestsScratch.Count; retiredIndex++)
+                    {
+                        long retiredRequest = m_RetiredRequestsScratch[retiredIndex];
+                        if (m_UploadPinLeases.Remove(retiredRequest, out List<PagePinRef> pins))
+                            ReleasePinsAndReturnList(pins);
                     }
                 }
-
-                var retiredRequests = new List<long>();
-                foreach (KeyValuePair<long, List<VTPagePinLease>> pair in m_UploadPinLeases)
+                finally
                 {
-                    if (!liveRuntimeRequests.Contains(pair.Key))
-                        retiredRequests.Add(pair.Key);
-                }
-                for (int retiredIndex = 0; retiredIndex < retiredRequests.Count; retiredIndex++)
-                {
-                    long retiredRequest = retiredRequests[retiredIndex];
-                    List<VTPagePinLease> leases = m_UploadPinLeases[retiredRequest];
-                    for (int leaseIndex = 0; leaseIndex < leases.Count; leaseIndex++)
-                        leases[leaseIndex].Dispose();
-                    m_UploadPinLeases.Remove(retiredRequest);
+                    m_LiveRuntimeRequestsScratch.Clear();
+                    m_RetiredRequestsScratch.Clear();
                 }
             }
 
@@ -659,12 +682,68 @@ namespace VividRP.Runtime.GPUDriven.VirtualTexture
 
             internal void Dispose()
             {
-                foreach (List<VTPagePinLease> leases in m_UploadPinLeases.Values)
+                foreach (List<PagePinRef> pins in m_UploadPinLeases.Values)
                 {
-                    for (int leaseIndex = 0; leaseIndex < leases.Count; leaseIndex++)
-                        leases[leaseIndex].Dispose();
+                    for (int pinIndex = 0; pinIndex < pins.Count; pinIndex++)
+                    {
+                        PagePinRef pin = pins[pinIndex];
+                        VirtualTextureSystem.ReleasePagePin(pin.SpaceId, pin.Coord);
+                    }
+                    pins.Clear();
                 }
                 m_UploadPinLeases.Clear();
+                m_PinListPool.Clear();
+                m_LiveRuntimeRequestsScratch.Clear();
+                m_RetiredRequestsScratch.Clear();
+            }
+
+            private bool TryAcquireUploadPins(
+                int spaceId,
+                long uploadKey,
+                List<VirtualTexturePageCoord> dependencies)
+            {
+                List<PagePinRef> pins = RentPinList(dependencies.Count);
+                for (int dependencyIndex = 0; dependencyIndex < dependencies.Count; dependencyIndex++)
+                {
+                    VirtualTexturePageCoord dependency = dependencies[dependencyIndex];
+                    if (VirtualTextureSystem.TryAcquirePagePin(spaceId, dependency))
+                    {
+                        pins.Add(new PagePinRef(spaceId, dependency));
+                        continue;
+                    }
+
+                    ReleasePinsAndReturnList(pins);
+                    return false;
+                }
+
+                m_UploadPinLeases.Add(uploadKey, pins);
+                return true;
+            }
+
+            private List<PagePinRef> RentPinList(int minimumCapacity)
+            {
+                if (m_PinListPool.Count > 0)
+                {
+                    List<PagePinRef> pooled = m_PinListPool.Pop();
+                    pooled.Clear();
+                    if (pooled.Capacity < minimumCapacity)
+                        pooled.Capacity = minimumCapacity;
+                    return pooled;
+                }
+
+                return new List<PagePinRef>(minimumCapacity);
+            }
+
+            private void ReleasePinsAndReturnList(List<PagePinRef> pins)
+            {
+                for (int pinIndex = 0; pinIndex < pins.Count; pinIndex++)
+                {
+                    PagePinRef pin = pins[pinIndex];
+                    VirtualTextureSystem.ReleasePagePin(pin.SpaceId, pin.Coord);
+                }
+
+                pins.Clear();
+                m_PinListPool.Push(pins);
             }
 
             internal TerrainRuntimeVirtualTextureLevelGPUData CreateGPUData()

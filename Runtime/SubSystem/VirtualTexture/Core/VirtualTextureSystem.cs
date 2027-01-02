@@ -2979,18 +2979,15 @@ namespace VividRP.Runtime
                    && addressSpace.IsPageRefreshPending(coord);
         }
 
-        internal static bool TryAcquirePagePinLease(
+        internal static bool TryAcquirePagePin(
             int spaceId,
-            in VirtualTexturePageCoord coord,
-            out VTPagePinLease lease)
+            in VirtualTexturePageCoord coord)
         {
-            lease = null;
             var key = new PagePinKey(spaceId, coord);
             if (s_PagePins.TryGetValue(key, out PagePinState existing))
             {
                 existing.RefCount += 1;
                 s_PagePins[key] = existing;
-                lease = new VTPagePinLease(spaceId, coord);
                 return true;
             }
 
@@ -3008,6 +3005,20 @@ namespace VividRP.Runtime
                 RefCount = 1,
                 WasLocked = entry.Locked,
             });
+            return true;
+        }
+
+        internal static bool TryAcquirePagePinLease(
+            int spaceId,
+            in VirtualTexturePageCoord coord,
+            out VTPagePinLease lease)
+        {
+            if (!TryAcquirePagePin(spaceId, coord))
+            {
+                lease = null;
+                return false;
+            }
+
             lease = new VTPagePinLease(spaceId, coord);
             return true;
         }
